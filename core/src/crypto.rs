@@ -68,7 +68,7 @@ impl MeshCipher {
     /// Derive the sealing key from `secret` and build the cipher.
     pub fn from_secret(secret: &[u8; SECRET_LEN]) -> Self {
         let key = blake3::derive_key(AEAD_CONTEXT, secret);
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
+        let cipher = XChaCha20Poly1305::new(&Key::from(key));
         MeshCipher { cipher }
     }
 
@@ -77,7 +77,7 @@ impl MeshCipher {
     /// never yield the same AEAD key.
     pub fn from_epoch(epoch_key: &[u8; 32]) -> Self {
         let key = blake3::derive_key(EPOCH_CONTENT_CONTEXT, epoch_key);
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
+        let cipher = XChaCha20Poly1305::new(&Key::from(key));
         MeshCipher { cipher }
     }
 
@@ -96,7 +96,7 @@ impl MeshCipher {
         // is at most a few KiB, so this cannot fail in practice.
         let ct = self
             .cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad })
+            .encrypt(&XNonce::from(nonce), Payload { msg: plaintext, aad })
             .expect("AEAD seal");
         let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
         out.extend_from_slice(&nonce);
@@ -118,7 +118,8 @@ impl MeshCipher {
             return None;
         }
         let (nonce, ct) = framed.split_at(NONCE_LEN);
-        self.cipher.decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad }).ok()
+        let nonce = XNonce::try_from(nonce).ok()?;
+        self.cipher.decrypt(&nonce, Payload { msg: ct, aad }).ok()
     }
 }
 

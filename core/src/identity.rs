@@ -745,7 +745,7 @@ mod tests {
 
     fn soft_passkey(seed: u8, rp: &str) -> (p256::ecdsa::SigningKey, PasskeyCredential) {
         let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-        let point = p256::ecdsa::VerifyingKey::from(&sk).to_encoded_point(false);
+        let point = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
         let cred = PasskeyCredential {
             id: vec![seed; 16],
             alg: crate::passkey::ALG_ES256,

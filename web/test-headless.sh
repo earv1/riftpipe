@@ -47,14 +47,16 @@ if [ ! -x "$DRIVER" ]; then
 fi
 "$DRIVER" --version
 
-# 3. The wasm-bindgen test runner wasm-pack installed (version-matched to the crate).
-RUNNER=$(ls -t ~/Library/Caches/.wasm-pack/wasm-bindgen-cargo-install-*/wasm-bindgen-test-runner 2>/dev/null | head -1 || true)
-if [ -z "${RUNNER:-}" ] || [ ! -x "$RUNNER" ]; then
-  echo "priming the test runner via wasm-pack (one-time; its own driver may fail — that's fine)..."
+# 3. The wasm-bindgen test runner wasm-pack installed for the crate's exact
+#    wasm-bindgen version (from Cargo.lock) — a runner of another version rejects
+#    the test binary, so a cached older one must not be picked.
+WBG_VER=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+RUNNER="$HOME/Library/Caches/.wasm-pack/wasm-bindgen-cargo-install-$WBG_VER/wasm-bindgen-test-runner"
+if [ ! -x "$RUNNER" ]; then
+  echo "priming the wasm-bindgen $WBG_VER test runner via wasm-pack (one-time; its own driver may fail — that's fine)..."
   wasm-pack test --headless --chrome >/dev/null 2>&1 || true
-  RUNNER=$(ls -t ~/Library/Caches/.wasm-pack/wasm-bindgen-cargo-install-*/wasm-bindgen-test-runner 2>/dev/null | head -1 || true)
 fi
-[ -x "${RUNNER:-/nonexistent}" ] || { echo "could not locate wasm-bindgen-test-runner"; exit 1; }
+[ -x "$RUNNER" ] || { echo "could not locate wasm-bindgen-test-runner $WBG_VER"; exit 1; }
 
 # 4. Start the native signaling server on :9011 for the end-to-end signaling test.
 echo "starting signaling server (riftpipe signal) on :9011..."
