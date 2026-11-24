@@ -98,6 +98,11 @@ impl Manifest {
             .find(|r| glob_match(&r.glob, rel_path))
             .and_then(|r| r.backing)
     }
+
+    /// Whether any rule pins its resources to RAM (`backing = "memory"`).
+    pub fn has_memory_rule(&self) -> bool {
+        self.rules.iter().any(|r| r.backing == Some(BackingChoice::Memory))
+    }
 }
 
 /// Glob match against a `/`-separated path. `*` = any run of non-`/`; `**` = any
@@ -209,6 +214,15 @@ mod tests {
         assert_eq!(m.backing_for("notes.txt"), None);
         // …and so does an unmatched path.
         assert_eq!(m.backing_for("blob.bin"), None);
+    }
+
+    #[test]
+    fn has_memory_rule_detects_any_memory_backing() {
+        assert!(!Manifest::default().has_memory_rule());
+        let m = Manifest::parse("default = \"rsync-file\"\n[[rule]]\nglob = \"**/*.md\"\nalgo = \"text-crdt\"\nbacking = \"file\"\n").unwrap();
+        assert!(!m.has_memory_rule());
+        let m = Manifest::parse("default = \"rsync-file\"\n[[rule]]\nglob = \"state/**\"\nalgo = \"wal-db\"\nbacking = \"memory\"\n").unwrap();
+        assert!(m.has_memory_rule());
     }
 
     #[test]

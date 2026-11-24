@@ -573,8 +573,10 @@ retries. (Correct, occasionally one round slower.)
 A `SyncStrategy` only sees `&[u8]`; *where those bytes live* is a separate seam
 (`sync::backing::Backing`): `FileBacking` (mirror a path, today's behavior) or
 `MemoryBacking` (hold bytes in RAM, never touch disk). The two coexist — chosen
-per run, and later per-resource in the manifest. In-memory resources register
-with a `MemoryRegistry` so they can be observed together.
+per run (`--memory`) and per glob by a manifest rule's `backing = "memory" |
+"file"` (the first matching rule wins, as for `algo`; absent, the run's mode).
+In-memory resources register with a `MemoryRegistry` so they can be observed
+together.
 
 ### 17.6 The `process` file
 
