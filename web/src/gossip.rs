@@ -265,7 +265,7 @@ impl Mesh {
 /// core so native and browser peers speak the same layout.
 use riftpipe_core::sync::MeshMsg;
 
-use riftpipe_core::epoch::{AccessMode, EpochAnnounce, EpochBook, Ingested};
+use riftpipe_core::epoch::{AccessMode, AuthResend, EpochAnnounce, EpochBook, Ingested};
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::JoinRequest;
@@ -338,6 +338,8 @@ pub struct Auth {
     claimed_hint: bool,
     /// The OPFS claimed-marker is (being) written for this board.
     claim_marked: bool,
+    /// Admin: when to re-send our auth state to a wrapped member that still asks.
+    auth_resend: AuthResend,
 }
 
 impl Auth {
@@ -359,6 +361,7 @@ impl Auth {
             my_request: None,
             claimed_hint: false,
             claim_marked: false,
+            auth_resend: AuthResend::new(),
         };
         for e in load_trust_entries(&topic, &a.identity.id()) {
             a.add_trust(e);
@@ -672,6 +675,17 @@ impl Auth {
     /// founder mints epoch 1, an epoch still wrapping a revoked device is rotated
     /// away, newly authorized devices are wrapped in (then our full state goes out
     /// so they catch up). Empty on an open board or for non-admins.
+    /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
+    /// still asks gets our trust log and the latest epoch's announces again.
+    fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
+        let now = js_sys::Date::now() as u64;
+        if !self.auth_resend.due(&requester, &self.my_id(), &self.trust, &self.epochs, now) {
+            return Vec::new();
+        }
+        let trust = self.entries.iter().cloned().map(MeshMsg::Trust);
+        trust.chain(self.epochs.latest_announces().into_iter().map(MeshMsg::Epoch)).collect()
+    }
+
     fn maintain(&mut self) -> Accepted {
         let mut acc = Accepted::default();
         if !self.mode().seals_content() {
@@ -747,8 +761,13 @@ impl Auth {
                 acc
             }
             MeshMsg::Request(req) => {
+                let requester = req.verify().then_some(req.device_id);
                 self.ingest_request(req);
-                self.maintain()
+                let mut acc = self.maintain();
+                if let Some(requester) = requester {
+                    acc.send.extend(self.auth_resend(requester));
+                }
+                acc
             }
             MeshMsg::Epoch(a) => {
                 let ing = self.epochs.ingest(a, &self.trust);
@@ -2081,9 +2100,13 @@ pub fn routing_map() -> String {
 /// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
 ///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
 ///   peer";
-/// - the trust log, then the epoch announces, then our whole (signed, sealed) tree
-///   (neighbors): gossip is ephemeral, so a new neighbor learns the authorized set,
-///   any wrapped keys and the content from us;
+/// - the trust log, then the epoch announces (swarm on a restricted board, else
+///   neighbors), then our whole (signed, sealed) tree (neighbors): gossip is
+///   ephemeral, so a new neighbor learns the authorized set, any wrapped keys and
+///   the content from us. A lost content catch-up is repaired by the Hello below
+///   and by anti-entropy; nothing repairs lost auth state on its own (an Admin's
+///   `AuthResend` only answers a member that keeps asking), so on a restricted
+///   board it goes swarm-wide like the Hello;
 /// - our read request while approved but keyless (swarm): the admin may not be a
 ///   direct neighbor;
 /// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
@@ -2095,7 +2118,8 @@ pub fn routing_map() -> String {
 fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let ours = riftpipe_core::sync::PROTOCOL_VERSION;
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
-    out.extend(au.catchup().into_iter().map(|m| (Scope::Neighbors, None, m)));
+    let auth_scope = if au.mode().seals_content() { Scope::Swarm } else { Scope::Neighbors };
+    out.extend(au.catchup().into_iter().map(|m| (auth_scope, None, m)));
     out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(au.sign(sy.hello()).map(|h| (Scope::Swarm, None, h)));
     for msg in sy.full_state() {
@@ -2294,6 +2318,45 @@ mod tests {
     /// Offline: a claimed board seals content under an epoch key that only
     /// approved devices hold, and removing a device rotates it out — it can't
     /// open anything sealed afterwards while the remaining member still can.
+    /// On a claimed (restricted) board the NeighborUp auth catch-up goes
+    /// swarm-wide: nothing else repairs lost auth state.
+    #[wasm_bindgen_test]
+    fn neighbor_up_auth_catchup_is_swarm_wide_on_a_claimed_board() {
+        let mut a = Auth::load(DeviceKey::from_seed(&[72; 32]), riftpipe_core::crypto::generate_secret());
+        a.lock_as_author().expect("unclaimed board locks");
+        let sy = riftpipe_core::sync::Syncer::new("nu");
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32]);
+        let auth: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert!(auth.len() >= 2, "genesis + epoch 1: {auth:?}");
+        assert!(auth.iter().all(|s| *s == Scope::Swarm), "{auth:?}");
+    }
+
+    /// A wrapped member whose auth catch-up got lost keeps asking: the owner
+    /// re-sends its trust log + the current epoch, once per `AUTH_RESEND_MIN_MS`.
+    #[wasm_bindgen_test]
+    fn a_wrapped_members_repeated_request_draws_the_auth_state_again() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[73; 32]), topic());
+        a.lock_as_author().expect("unclaimed board locks");
+        let mut b = Auth::load(DeviceKey::from_seed(&[74; 32]), topic());
+        a.accept(MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new())));
+        a.make_grant(b.my_id()).expect("owner grants b");
+        assert_eq!(b.epochs.latest_held_seq(), None, "b never got the grant nor the wrap");
+
+        let ask = || MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new()));
+        let again = a.accept(ask());
+        assert!(again.send.iter().any(|m| matches!(m, MeshMsg::Trust(_))), "trust log re-sent");
+        assert!(again.send.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "current epoch re-sent");
+        deliver(&again, &mut b);
+        assert!(b.locked() && b.can_read(), "b knows the board is claimed and reads again");
+        assert_eq!(b.epochs.latest_held_seq(), Some(1));
+        assert!(a.accept(ask()).send.is_empty(), "rate-limited: nothing within the window");
+    }
+
     #[wasm_bindgen_test]
     fn claimed_board_seals_and_revoke_rotates() {
         // The three devices share one page's localStorage: give each its own

@@ -214,6 +214,17 @@ impl EpochBook {
     pub fn announces(&self) -> &[EpochAnnounce] {
         &self.announces
     }
+    /// The accepted announces of the latest epoch: its rotation and its add-wraps.
+    pub fn latest_announces(&self) -> Vec<EpochAnnounce> {
+        let Some(latest) = self.latest_known() else { return Vec::new() };
+        self.announces.iter().filter(|a| (a.seq, a.id) == latest).cloned().collect()
+    }
+    /// Whether `device` is wrapped into the latest epoch.
+    pub fn wraps_latest(&self, device: &DeviceId) -> bool {
+        self.latest_known()
+            .and_then(|latest| self.wrapped.get(&latest))
+            .is_some_and(|ds| ds.contains(device))
+    }
 
     /// Record a device's encryption key from its self-signed request (the only
     /// trusted id → key binding). `false` if the signature doesn't verify.
@@ -399,6 +410,41 @@ impl EpochBook {
     }
 }
 
+/// At most one [`AuthResend`] per device per this window.
+pub const AUTH_RESEND_MIN_MS: u64 = 30_000;
+
+/// An Admin's repair path for lost auth state. A device that still announces its
+/// `JoinRequest` although it is authorized and wrapped into the latest epoch never
+/// got our trust log or that epoch's announces: the `NeighborUp` catch-up can be
+/// lost (see `docs/planned/iroh-gossip-upstream.md`), and anti-entropy covers only
+/// content. The Admin then re-sends both, swarm-wide, at most once per device per
+/// [`AUTH_RESEND_MIN_MS`]. Pure: callers pass ms `now`.
+#[derive(Debug, Default)]
+pub struct AuthResend {
+    last: BTreeMap<DeviceId, u64>,
+}
+impl AuthResend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Whether to re-send our trust log and the latest epoch's announces for a
+    /// verified request from `requester`: we (`admin`) are an Admin, the requester
+    /// is authorized and wrapped into the latest epoch, and its window is open.
+    pub fn due(&mut self, requester: &DeviceId, admin: &DeviceId, trust: &TrustLog, book: &EpochBook, now: u64) -> bool {
+        self.last.retain(|_, t| now < *t + AUTH_RESEND_MIN_MS);
+        if trust.role(admin) != Some(Role::Admin)
+            || requester == admin
+            || !trust.is_authorized(requester)
+            || !book.wraps_latest(requester)
+            || self.last.contains_key(requester)
+        {
+            return false;
+        }
+        self.last.insert(*requester, now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +552,22 @@ mod tests {
         assert_eq!(bb.latest_held_seq(), Some(1));
         assert_eq!(cb.latest_held_seq(), Some(1));
         (f, b, c, trust, fb, bb, cb)
+    }
+
+    /// A wrapped member that still asks gets the auth state again, once per window;
+    /// a device the Admin can't vouch for, or a non-Admin, gets nothing.
+    #[test]
+    fn auth_resend_only_for_wrapped_members_and_rate_limited() {
+        let (f, b, c, trust, fb, bb, _) = three_wrapped();
+        let mut r = AuthResend::new();
+        assert!(r.due(&b.id(), &f.id(), &trust, &fb, 0), "wrapped member asks: resend");
+        assert!(!r.due(&b.id(), &f.id(), &trust, &fb, AUTH_RESEND_MIN_MS - 1), "within the window");
+        assert!(r.due(&b.id(), &f.id(), &trust, &fb, AUTH_RESEND_MIN_MS), "window open again");
+        assert!(r.due(&c.id(), &f.id(), &trust, &fb, 1), "per device");
+        assert!(!r.due(&key(9).id(), &f.id(), &trust, &fb, 0), "not authorized");
+        assert!(!r.due(&c.id(), &b.id(), &trust, &bb, 0), "a Member doesn't resend");
+        assert_eq!(fb.latest_announces().len(), 2, "epoch 1's rotation + its add-wrap");
+        assert!(fb.wraps_latest(&b.id()) && !fb.wraps_latest(&key(9).id()));
     }
 
     #[test]

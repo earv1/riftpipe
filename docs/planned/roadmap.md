@@ -96,13 +96,25 @@ sense to do it, not strict priority.
     silently miss the asker; this made `run-cli-host-restart-restricted.sh` (three
     peers) fail about 1 run in 6. The native driver now sends a `Hello`'s replies
     swarm-wide, which reaches a lazy peer via `IHave` → `Graft`. The cost: each reply
-    (only the asker's diff) floods the swarm once. The `Hello` and the NeighborUp
-    `full_state` stay neighbors-only. The browser driver still replies
-    neighbors-only. Known limit: the NeighborUp `Hello` itself is neighbors-only
-    and can be dropped by the same pruning. With the fix, the e2e failed 1 run
-    in 45, with no trace. A general "the request and its reply must reach each
-    other" fix (anti-entropy) is planned separately. Draft upstream issue:
+    (only the asker's diff) floods the swarm once. Both drivers reply swarm-wide.
+    On iroh-gossip 0.103 both ends of an edge can hold each other lazy after a
+    restart, so no neighbors-only frame crosses it in either direction, and the
+    NeighborUp `Hello` itself got lost (the e2e failed 4 runs in 21). Now the
+    NeighborUp `Hello` goes swarm-wide too (`neighbor_up_catchup` in both
+    drivers), and so does the NeighborUp auth catch-up (trust log + epoch
+    announces) on a restricted board. Anti-entropy rounds stay neighbors-only
+    but escalate: after `AE_ESCALATE_AFTER` (2) rounds an unconfirmed neighbor
+    left unanswered, the next round goes swarm-wide (sim:
+    `lazy_isolated_peer_converges`). The NeighborUp `full_state` stays
+    neighbors-only; the `Hello` repairs it. Draft upstream issue:
     `docs/planned/iroh-gossip-upstream.md`.
+  - *Auth state has no anti-entropy (known limit):* a `Hello` digests content
+    only, so a lost trust entry or epoch announce is repaired only by a later
+    NeighborUp catch-up, or by an Admin's `AuthResend` (`core::epoch`): a member
+    that is authorized and wrapped into the latest epoch but still re-announces
+    its join request gets the trust log + the latest epoch's announces again,
+    swarm-wide, at most once per device per 30 s. The full fix is a trust/epoch
+    digest in the `Hello`; not planned yet.
   - *Durable sync records (D4):* `Syncer::durable/restore` + one `DurablePath` per
     path in the never-synced `.riftpipe-sync/` (OPFS per board, natively
     `<dir>/.riftpipe-sync/<hex topic>/` — also per board, so a reused dir never

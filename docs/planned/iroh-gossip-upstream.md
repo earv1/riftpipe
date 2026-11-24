@@ -92,8 +92,11 @@ guess, not a traced cause. The lazy-lazy edge can form on 0.101 too.
   `GossipAccept` wrappers that only feed it). Problem 1 is fixed upstream, and
   the workaround cannot fire any more.
 - Swarm-wide replies to a `Hello`: keep them until upstream fixes problem 2.
-- The catch-up `Hello` sent on `NeighborUp` must go swarm-wide as well: on a
-  lazy-lazy edge a neighbors-only request is lost, and with it the reply.
+- Done: the catch-up `Hello` sent on `NeighborUp` goes swarm-wide as well (on
+  a lazy-lazy edge a neighbors-only request is lost, and with it the reply), and
+  so does the NeighborUp auth catch-up on a restricted board. Anti-entropy rounds
+  go swarm-wide after two that an unconfirmed neighbor left unanswered
+  (`core::antientropy::AE_ESCALATE_AFTER`).
 
 The rest of this document is the original report against 0.101.0. The problem 2
 section and its suggested fixes still apply to 0.103.0.

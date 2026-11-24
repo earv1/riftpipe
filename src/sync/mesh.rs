@@ -987,9 +987,13 @@ pub async fn run(
 /// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
 ///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
 ///   peer";
-/// - the trust log and epoch announces, then our whole tree (neighbors): gossip is
-///   ephemeral, so a new neighbor learns the authorized set, any wrapped keys and
-///   the content from us;
+/// - the trust log and epoch announces (swarm on a restricted board, else
+///   neighbors), then our whole tree (neighbors): gossip is ephemeral, so a new
+///   neighbor learns the authorized set, any wrapped keys and the content from us.
+///   A lost content catch-up is repaired by the Hello below and by anti-entropy;
+///   nothing repairs lost auth state on its own (an Admin's `AuthResend` only
+///   answers a member that keeps asking), so on a restricted board it goes
+///   swarm-wide like the Hello;
 /// - our read request while restricted and keyless (swarm): the Admin who can wrap
 ///   us may not be a direct neighbor;
 /// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
@@ -1000,7 +1004,8 @@ pub async fn run(
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
 fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
-    out.extend(peer.auth_catchup().into_iter().map(|m| (Scope::Neighbors, None, m)));
+    let auth_scope = if peer.mode().seals_content() { Scope::Swarm } else { Scope::Neighbors };
+    out.extend(peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)));
     out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
     for msg in peer.full_state() {
@@ -1039,6 +1044,34 @@ mod tests {
         assert!(content.iter().all(|s| *s == Scope::Neighbors), "full state stays neighbors-only");
         assert!(matches!(batch[0], (Scope::Swarm, None, MeshMsg::Version { .. })), "Version first");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The NeighborUp auth catch-up (trust log + epoch announces) goes swarm-wide on
+    /// a restricted board, where nothing else repairs it, and stays neighbors-only
+    /// on an open one.
+    #[test]
+    fn neighbor_up_auth_catchup_scope_follows_the_board() {
+        use riftpipe_core::identity::DeviceKey;
+        let key = || DeviceKey::from_seed(&[3; 32]);
+        let auth_scopes = |restricted: bool| {
+            let mut peer = TreePeer::new();
+            peer.set_identity(key(), restricted);
+            peer.add_trust(key().genesis());
+            peer.startup();
+            let batch = neighbor_up_catchup(&peer, [7; 32]);
+            let scopes: Vec<Scope> = batch
+                .iter()
+                .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
+                .map(|(s, _, _)| *s)
+                .collect();
+            assert!(!scopes.is_empty(), "the trust log goes out");
+            scopes
+        };
+        let restricted = auth_scopes(true);
+        assert!(restricted.iter().all(|s| *s == Scope::Swarm), "restricted: {restricted:?}");
+        assert!(restricted.len() >= 2, "trust log + epoch 1 announce: {restricted:?}");
+        let open = auth_scopes(false);
+        assert!(open.iter().all(|s| *s == Scope::Neighbors), "open: {open:?}");
     }
 
     fn dir(tag: &str) -> PathBuf {
