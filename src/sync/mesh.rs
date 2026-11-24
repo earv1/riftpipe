@@ -894,7 +894,7 @@ pub async fn run(
                         for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes) {
                             out.push(scope, key, &m);
                         }
-                        ae.on_sent(ae_now());
+                        ae.on_neighbor_up(ae_now(), *id.as_bytes());
                         let list: Vec<[u8; 32]> =
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());

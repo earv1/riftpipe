@@ -1500,7 +1500,7 @@ impl GossipTreeSync {
                         for (scope, key, m) in batch {
                             out.push(scope, key, &m);
                         }
-                        ae.on_sent(js_sys::Date::now() as u64);
+                        ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
                         rt.borrow_mut().insert(my_id, list.clone());

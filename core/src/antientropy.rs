@@ -121,6 +121,18 @@ impl AntiEntropy {
         self.schedule_next(now);
     }
 
+    /// A neighbor came up and the driver just sent it the NeighborUp Hello: count
+    /// that Hello as this round, and probe again soon — the backoff restarts at
+    /// [`AE_IMIN_MS`] (rounds at 1–2 s, 2–4 s, 4–8 s, …) until the neighbor
+    /// confirms us. Otherwise a lost catch-up waits out an idle mesh's interval
+    /// (up to [`AE_IMAX_MS`]).
+    pub fn on_neighbor_up(&mut self, now: u64, peer: [u8; 32]) {
+        self.confirmed.remove(&peer);
+        self.unanswered.remove(&peer);
+        self.interval = AE_IMIN_MS;
+        self.on_sent(now);
+    }
+
     pub fn on_loss(&mut self, now: u64) {
         self.confirmed.clear();
         self.changed = true;
@@ -330,6 +342,32 @@ mod tests {
         }
         assert!(rounds.len() >= 3, "rounds: {rounds:?}");
         assert!(rounds.iter().all(|s| *s == Scope::Neighbors), "{rounds:?}");
+    }
+
+    /// After an idle backoff to `AE_IMAX_MS`, a NeighborUp restarts the rounds at
+    /// `AE_IMIN_MS` until the new neighbor confirms us.
+    #[test]
+    fn neighbor_up_restarts_fast_rounds() {
+        let mut ae = AntiEntropy::new(0, 7);
+        let mut now = 0;
+        while now < 600_000 {
+            if ae.poll(now, 0, &[N1]).is_some() {
+                ae.on_hello(now, N1, true);
+            }
+            now += AE_TICK_MS;
+        }
+        assert_eq!(ae.interval_ms(), AE_IMAX_MS, "idle and confirmed: backed off");
+        let up = now;
+        ae.on_neighbor_up(up, N2);
+        let mut rounds = Vec::new();
+        while now < up + 20_000 {
+            if ae.poll(now, 0, &[N1, N2]).is_some() {
+                rounds.push(now - up);
+            }
+            now += AE_TICK_MS;
+        }
+        assert!(rounds.len() >= 3, "fast rounds after NeighborUp: {rounds:?}");
+        assert!(rounds[0] <= AE_IMIN_MS && rounds[2] <= 7 * AE_IMIN_MS, "{rounds:?}");
     }
 
     #[test]
