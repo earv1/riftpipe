@@ -1,8 +1,102 @@
 # Draft upstream issue: iroh-gossip — a peer that restarts under the same key
 
-Target: `iroh-gossip` 0.101.0 (`src/net.rs`, `src/proto/hyparview.rs`,
-`src/proto/plumtree.rs`). Workarounds live in `core::reconnect::SwapRejoin` and
-the native mesh driver (`src/sync/tree.rs` `Outbound`, `src/sync/mesh.rs`).
+Originally written against `iroh-gossip` 0.101.0 (`src/net.rs`,
+`src/proto/hyparview.rs`, `src/proto/plumtree.rs`). Rechecked against 0.103.0
+(see [Status in 0.103.0](#status-in-01030)). Workarounds live in
+`core::reconnect::SwapRejoin` (used by `src/sync/mesh.rs` and `web/src/gossip.rs`)
+and in the mesh drivers' reply scope (`src/sync/tree.rs` `Outbound`,
+`web/src/gossip.rs`).
+
+## Status in 0.103.0
+
+| Problem | 0.103.0 | Our workaround |
+|---|---|---|
+| 1. stale `pending_neighbor_requests` silences the reply to a restarted peer's `Join` | **fixed** (since 0.102.0) | `SwapRejoin` — now a no-op |
+| 2. `Scope::Neighbors` skips lazy peers; fresh neighbors are pruned to lazy | **not fixed** | replies to a `Hello` go swarm-wide — still needed |
+| the connection swap itself is silent (no `NeighborDown`/`NeighborUp`) | unchanged | — |
+
+### Problem 1: fixed
+
+- `hyparview::State::on_join` now drops any pending neighbor request to the
+  joining peer before it answers, with a comment that names our case: the peer
+  "is joining, usually after a restart, so it has no memory of a request we sent
+  it before". Unit test `join_from_a_held_neighbor_is_answered`. Every `Neighbor`
+  sent also arms its timeout now (`neighbor_request_schedules_a_timeout`), so no
+  entry stays forever. The same code is in 0.102.0.
+- The restarted peer's `Join` therefore gets its `Neighbor` reply, and the
+  restarted peer emits `NeighborUp` and runs its catch-up. The peer that kept it
+  still emits no event (it never left that peer's active view).
+- `SwapRejoin` no longer does anything: `handle_join` now returns early for a peer
+  that is already in the active view ("join: already a neighbor", from
+  "Retry a lost Join once, and skip a Join to a neighbor", #217). Our re-Join of
+  the restarted neighbor is dropped there, so it sends nothing. It is harmless,
+  but the `[mesh] neighbor … re-dialed us (restarted) — re-joining it` line no
+  longer describes what happens.
+- The swap is still silent. `net::peers::PeerState::handle_connection` lets an
+  accepted connection take over as the writer ("An accepted one always takes
+  over"). When the old connection ends, `connection_finished` sees that it is no
+  longer the writer and reports `Finished::Quiet`, so the topic gets no
+  `PeerDisconnected`, and no `NeighborDown`/`NeighborUp` follows.
+
+### Problem 2: not fixed
+
+- `plumtree::State::broadcast` still calls only `eager_push` for
+  `Scope::Neighbors`: lazy peers get nothing, not even an `IHave`.
+- `on_gossip` still moves the sender of a duplicate to lazy and sends it a
+  `Prune` (now only for a sender that is a current peer, `from_peer`). So a fresh
+  neighbor still turns lazy within milliseconds in a mesh with a cycle. The
+  changes in 0.102/0.103 (grafted peers kept more stable, re-announcing dropped
+  pushes) only touch swarm-scoped messages.
+- A silently swapped peer still keeps its old eager/lazy state, because
+  `on_neighbor_up` (`add_eager`) runs only on `NeighborUp`.
+- The public API still has no direct send to one neighbor.
+
+### E2e evidence on 0.103.0
+
+Each workaround was turned off in a scratch build (an env guard on the native
+driver, a compile-time guard in the web driver) and the repro was run against
+the same build with it on. Every run started at a 1-minute load of 12 or less.
+The repro is `projects/kanban/e2e/run-cli-host-restart-restricted.sh`.
+
+| Build | Hello replies | Passed |
+|---|---|---|
+| 0.103.0 | neighbors-only (workaround off) | 11/14 |
+| 0.103.0 | swarm-wide (workaround on) | 22/27 |
+| 0.101.0 (`main`) | swarm-wide (workaround on) | 20/20 |
+
+Every failure was the same: the restarted host never pulled the member's gap
+edit.
+
+- With the workaround off, the member received the restarted host's `Hello`
+  (five times, `Neighbors` scope) and produced its reply each time. The host
+  received nothing from the member. This is problem 2 as described below.
+- With the workaround on, traces of each delivery show a new case. After the
+  restart the host and the member each hold the other as **lazy**: the host
+  gets `NeighborUp` for the member, then prunes it on the first duplicate that
+  arrives through the third peer, and the member never re-adds the host (the
+  swap is silent, so its stale lazy entry stays). From then on no
+  `Neighbors`-scoped frame crosses that edge in either direction. The host's
+  catch-up `Hello` never reaches the member, so there is no reply to send
+  swarm-wide, and the periodic anti-entropy `Hello`s are lost the same way.
+  Swarm frames still cross, through the third peer or `IHave` → `Graft`.
+- The member logged `join: already a neighbor` (iroh-gossip debug) for its
+  `SwapRejoin` re-Join, which confirms that the re-Join is dropped.
+
+Why 0.101 passed: on 0.101 the restarted host got `NeighborUp` for the member
+only from the member's `SwapRejoin` Join, half a second later. That is our
+guess, not a traced cause. The lazy-lazy edge can form on 0.101 too.
+
+### What to do with the workarounds
+
+- `SwapRejoin`: remove it (core, `src/sync/mesh.rs`, `web/src/gossip.rs`, and the
+  `GossipAccept` wrappers that only feed it). Problem 1 is fixed upstream, and
+  the workaround cannot fire any more.
+- Swarm-wide replies to a `Hello`: keep them until upstream fixes problem 2.
+- The catch-up `Hello` sent on `NeighborUp` must go swarm-wide as well: on a
+  lazy-lazy edge a neighbors-only request is lost, and with it the reply.
+
+The rest of this document is the original report against 0.101.0. The problem 2
+section and its suggested fixes still apply to 0.103.0.
 
 ## Setup
 
@@ -50,7 +144,8 @@ swarm flood per reply, where one message to one peer would do.
   neighbor, treat it as a reconnect: reset that peer's protocol state (drop
   `pending_neighbor_requests` for it, and `add_eager` in plumtree). Or emit
   `NeighborDown` + `NeighborUp` so applications can redo their per-neighbor
-  catch-up.
+  catch-up. (0.102 fixed the hyparview half; the plumtree half and the missing
+  events remain.)
 - Make `Scope::Neighbors` deliver to all active-view peers, eager or lazy. The
   scope is documented as "direct neighbors", and lazy peers are direct neighbors
   too. Or add a direct send to one neighbor (`send_to(peer)`), which is what a
