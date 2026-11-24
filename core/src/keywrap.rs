@@ -83,7 +83,7 @@ pub fn generate_epoch() -> EpochKey {
 
 /// Derive the per-recipient AEAD key from an ECDH shared secret.
 fn wrap_key(shared: &[u8; 32]) -> Key {
-    *Key::from_slice(&blake3::derive_key(WRAP_CONTEXT, shared))
+    Key::from(blake3::derive_key(WRAP_CONTEXT, shared))
 }
 
 /// Wrap `epoch` to each recipient public key — a sealed box per client. The set
@@ -101,7 +101,7 @@ pub fn wrap_epoch(epoch: &EpochKey, recipients: &[EncPublic]) -> Vec<WrappedEpoc
             let cipher = XChaCha20Poly1305::new(&wrap_key(shared.as_bytes()));
             let mut nonce = [0u8; NONCE_LEN];
             getrandom::getrandom(&mut nonce).expect("OS RNG unavailable");
-            let ct = cipher.encrypt(XNonce::from_slice(&nonce), epoch.as_slice()).expect("seal");
+            let ct = cipher.encrypt(&XNonce::from(nonce), epoch.as_slice()).expect("seal");
             WrappedEpoch {
                 recipient: *recipient,
                 eph_pub: PublicKey::from(&eph).to_bytes(),
@@ -119,7 +119,7 @@ pub fn open_epoch(wrapped: &[WrappedEpoch], me: &ClientEncKey) -> Option<EpochKe
     for w in wrapped.iter().filter(|w| w.recipient == my_pub) {
         let shared = me.secret.diffie_hellman(&PublicKey::from(w.eph_pub));
         let cipher = XChaCha20Poly1305::new(&wrap_key(shared.as_bytes()));
-        if let Ok(pt) = cipher.decrypt(XNonce::from_slice(&w.nonce), w.ct.as_slice()) {
+        if let Ok(pt) = cipher.decrypt(&XNonce::from(w.nonce), w.ct.as_slice()) {
             if let Ok(epoch) = <[u8; 32]>::try_from(pt.as_slice()) {
                 return Some(epoch);
             }

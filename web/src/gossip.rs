@@ -12,15 +12,14 @@
 //! secret, so the relay and non-holders see only ciphertext.
 //!
 //! A restarted peer re-dials its remembered peers; total neighbor loss retries
-//! with backoff; NeighborUp sends a Hello so a one-sided reconnect pulls the
-//! other side's missed edits; a current neighbor that re-dials us (it restarted
-//! under the same key) is re-Joined (`SwapRejoin`: hyparview stale-pending
-//! workaround).
+//! with backoff; NeighborUp sends a swarm-wide Hello so a one-sided reconnect
+//! pulls the other side's missed edits (`neighbor_up_catchup`).
 //!
 //! Periodic anti-entropy (`core::antientropy`): a jittered, backing-off `Hello`
 //! to direct neighbors repairs any dropped broadcast; gossip `Lagged`, a dropped
-//! partial chunked message, or a shed queued message force a round. Replies to a
-//! `Hello` go swarm-wide (see `SyncMsg::Hello`). Every send
+//! partial chunked message, or a shed queued message force a round, and a round
+//! goes swarm-wide once a neighbor left `AE_ESCALATE_AFTER` rounds unanswered.
+//! Replies to a `Hello` go swarm-wide (see `SyncMsg::Hello`). Every send
 //! goes through ONE ordered outbound queue (`core::outqueue`) drained by one
 //! task, so a message's chunk frames go out back-to-back and a queued LWW update
 //! is replaced by a newer one for the same path. `meshStats()` reports both.
@@ -30,50 +29,15 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
-use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use riftpipe_core::antientropy::{AeStats, AntiEntropy, AE_TICK_MS};
 use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
-use riftpipe_core::reconnect::{
-    link_state, rejoin_targets, LinkState, PeerBook, Rejoin, SwapRejoin,
-};
+use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin};
 
 /// The gossip topic for a board secret — `H(secret)`, underivable without the
 /// share link. Identical to the native `sync::mesh::topic_of`.
 pub fn topic_of(secret: &[u8; 32]) -> TopicId {
     TopicId::from_bytes(riftpipe_core::crypto::topic_from_secret(secret))
-}
-
-/// Where [`GossipAccept`] reports accepted connections: the ACTIVE board session's
-/// channel (each [`Node::join`] installs its own, replacing the previous one).
-type IncomingSink =
-    std::sync::Arc<std::sync::Mutex<Option<futures_channel::mpsc::UnboundedSender<EndpointId>>>>;
-
-/// The gossip protocol handler, wrapped to report each accepted connection's
-/// remote id (a current neighbor dialing us anew has restarted — see
-/// [`SwapRejoin`]). The connection itself goes to gossip unchanged.
-#[derive(Debug, Clone)]
-struct GossipAccept {
-    gossip: Gossip,
-    incoming: IncomingSink,
-}
-
-impl iroh::protocol::ProtocolHandler for GossipAccept {
-    async fn accept(
-        &self,
-        conn: iroh::endpoint::Connection,
-    ) -> Result<(), iroh::protocol::AcceptError> {
-        let id = conn.remote_id();
-        self.gossip
-            .handle_connection(conn)
-            .await
-            .map_err(iroh::protocol::AcceptError::from_err)?;
-        if let Some(tx) = self.incoming.lock().ok().and_then(|g| g.clone()) {
-            let _ = tx.unbounded_send(id);
-        }
-        Ok(())
-    }
 }
 
 /// A page-lifetime iroh endpoint with gossip mounted — bound ONCE per identity and
@@ -87,7 +51,6 @@ pub struct Node {
     /// Shared by every board joined on this endpoint: a joiner seeds its host's
     /// address here so it can dial it without waiting on discovery.
     lookup: MemoryLookup,
-    incoming: IncomingSink,
 }
 
 impl Node {
@@ -104,11 +67,10 @@ impl Node {
         // chunked (`core::sync::encode_mesh_frames`) so no peer — however old —
         // ever receives an over-limit frame.
         let gossip = Gossip::builder().spawn(endpoint.clone());
-        let incoming = IncomingSink::default();
         let router = Router::builder(endpoint.clone())
-            .accept(GOSSIP_ALPN, GossipAccept { gossip: gossip.clone(), incoming: incoming.clone() })
+            .accept(iroh_gossip::ALPN, gossip.clone())
             .spawn();
-        Ok(Node { endpoint, _router: router, gossip, lookup, incoming })
+        Ok(Node { endpoint, _router: router, gossip, lookup })
     }
 
     pub fn id(&self) -> EndpointId {
@@ -160,15 +122,10 @@ impl Node {
             .await
             .map_err(|e| e.to_string())?;
         let (sender, receiver) = topic.split();
-        let (incoming_tx, incoming) = futures_channel::mpsc::unbounded();
-        if let Ok(mut sink) = self.incoming.lock() {
-            *sink = Some(incoming_tx);
-        }
         Ok(Mesh {
             node: self.clone(),
             sender,
             receiver,
-            incoming,
             my_id,
             bootstrap: bootstrap_id,
             cipher: riftpipe_core::crypto::MeshCipher::from_secret(&secret),
@@ -182,8 +139,6 @@ pub struct Mesh {
     node: Node,
     sender: GossipSender,
     receiver: GossipReceiver,
-    /// Remote ids of connections this endpoint accepted while this board is active.
-    incoming: futures_channel::mpsc::UnboundedReceiver<EndpointId>,
     my_id: EndpointId,
     /// The peer we bootstrapped off (`None` when we host) — kept so a TOTAL
     /// neighbor loss can re-join it: hyparview heals only from its passive
@@ -238,9 +193,8 @@ impl Mesh {
 
     /// Split into a broadcast sender, an event receiver, the bootstrap peer
     /// (for a re-join after total neighbor loss), the frame cipher (shared —
-    /// the recv task and the push path both seal/open with it), the `Node`
-    /// (the endpoint/router/gossip must outlive both), and the accepted-
-    /// connection ids.
+    /// the recv task and the push path both seal/open with it), and the `Node`
+    /// (the endpoint/router/gossip must outlive both).
     fn into_parts(
         self,
     ) -> (
@@ -249,7 +203,6 @@ impl Mesh {
         Option<EndpointId>,
         std::rc::Rc<riftpipe_core::crypto::MeshCipher>,
         Node,
-        futures_channel::mpsc::UnboundedReceiver<EndpointId>,
     ) {
         (
             self.sender,
@@ -257,7 +210,6 @@ impl Mesh {
             self.bootstrap,
             std::rc::Rc::new(self.cipher),
             self.node,
-            self.incoming,
         )
     }
 }
@@ -266,7 +218,7 @@ impl Mesh {
 /// core so native and browser peers speak the same layout.
 use riftpipe_core::sync::MeshMsg;
 
-use riftpipe_core::epoch::{AccessMode, EpochAnnounce, EpochBook, Ingested};
+use riftpipe_core::epoch::{AccessMode, AuthResend, EpochAnnounce, EpochBook, Ingested};
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::JoinRequest;
@@ -339,6 +291,8 @@ pub struct Auth {
     claimed_hint: bool,
     /// The OPFS claimed-marker is (being) written for this board.
     claim_marked: bool,
+    /// Admin: when to re-send our auth state to a wrapped member that still asks.
+    auth_resend: AuthResend,
 }
 
 impl Auth {
@@ -360,6 +314,7 @@ impl Auth {
             my_request: None,
             claimed_hint: false,
             claim_marked: false,
+            auth_resend: AuthResend::new(),
         };
         for e in load_trust_entries(&topic, &a.identity.id()) {
             a.add_trust(e);
@@ -673,6 +628,17 @@ impl Auth {
     /// founder mints epoch 1, an epoch still wrapping a revoked device is rotated
     /// away, newly authorized devices are wrapped in (then our full state goes out
     /// so they catch up). Empty on an open board or for non-admins.
+    /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
+    /// still asks gets our trust log and the latest epoch's announces again.
+    fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
+        let now = js_sys::Date::now() as u64;
+        if !self.auth_resend.due(&requester, &self.my_id(), &self.trust, &self.epochs, now) {
+            return Vec::new();
+        }
+        let trust = self.entries.iter().cloned().map(MeshMsg::Trust);
+        trust.chain(self.epochs.latest_announces().into_iter().map(MeshMsg::Epoch)).collect()
+    }
+
     fn maintain(&mut self) -> Accepted {
         let mut acc = Accepted::default();
         if !self.mode().seals_content() {
@@ -748,8 +714,13 @@ impl Auth {
                 acc
             }
             MeshMsg::Request(req) => {
+                let requester = req.verify().then_some(req.device_id);
                 self.ingest_request(req);
-                self.maintain()
+                let mut acc = self.maintain();
+                if let Some(requester) = requester {
+                    acc.send.extend(self.auth_resend(requester));
+                }
+                acc
             }
             MeshMsg::Epoch(a) => {
                 let ing = self.epochs.ingest(a, &self.trust);
@@ -1116,11 +1087,6 @@ impl Out {
     fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
-    /// Direct neighbors only (plumtree-eager ones — iroh-gossip skips lazy peers):
-    /// the `NeighborUp` catch-up and anti-entropy Hellos.
-    fn neighbors(&self, m: &MeshMsg) {
-        self.push(Scope::Neighbors, None, m)
-    }
     fn swarm_all(&self, msgs: Vec<MeshMsg>) {
         for m in &msgs {
             self.swarm(m)
@@ -1267,7 +1233,7 @@ impl GossipTreeSync {
         use std::cell::RefCell;
         use std::rc::Rc;
         let my_id = *mesh.my_id().as_bytes();
-        let (sender, mut receiver, bootstrap, cipher, node, mut incoming) = mesh.into_parts();
+        let (sender, mut receiver, bootstrap, cipher, node) = mesh.into_parts();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         let syncer = Rc::new(RefCell::new(syncer));
         let neighbors = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
@@ -1328,8 +1294,6 @@ impl GossipTreeSync {
             let mut rejoin = Rejoin::new();
             rejoin.on_neighbors(0, js_sys::Date::now() as u64);
             let mut ticks = gloo_timers::future::IntervalStream::new(1_000).fuse();
-            // Neighbors that restarted and re-dialed us: re-Join them (see `SwapRejoin`).
-            let mut swap = SwapRejoin::new();
             // Connection status for `status()` / `meshStatus()`: `ever` turns a
             // total neighbor loss into "reconnecting" rather than "waiting";
             // `online` (navigator.onLine, kept live by the online/offline
@@ -1363,8 +1327,7 @@ impl GossipTreeSync {
                 Tick,
                 Ae,
                 Net(Option<bool>),
-                Incoming(Option<EndpointId>),
-                Ev(Option<Result<Event, iroh_gossip::api::ApiError>>),
+                Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
             let mut stop = stop_rx.fuse();
             loop {
@@ -1373,28 +1336,12 @@ impl GossipTreeSync {
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
                     n = net_rx.next() => Wake::Net(n),
-                    id = incoming.next() => Wake::Incoming(id),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
                     Wake::Stop => break,
                     Wake::Tick => {
                         let now = js_sys::Date::now() as u64;
-                        let swapped: Vec<EndpointId> = swap
-                            .due(now, &snapshot(&receiver))
-                            .iter()
-                            .filter_map(|b| EndpointId::from_bytes(b).ok())
-                            .collect();
-                        if !swapped.is_empty() {
-                            for id in &swapped {
-                                web_sys::console::info_1(
-                                    &format!("[mesh] neighbor {id} re-dialed us (restarted) — re-joining it").into(),
-                                );
-                            }
-                            if let Err(e) = snd.join_peers(swapped).await {
-                                web_sys::console::warn_1(&format!("[mesh] re-join failed: {e}").into());
-                            }
-                        }
                         if online && rejoin.due(now) {
                             let targets: Vec<EndpointId> =
                                 rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id)
@@ -1441,11 +1388,13 @@ impl GossipTreeSync {
                         }
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
-                        if ae.poll(now, gen, &nbrs) {
+                        // Neighbors-only, or swarm-wide once a neighbor stayed
+                        // silent (see `AE_ESCALATE_AFTER`).
+                        if let Some(scope) = ae.poll(now, gen, &nbrs) {
                             let hello = sy.borrow().hello();
                             let mm = au.borrow().sign(hello);
                             if let Some(mm) = mm {
-                                out.neighbors(&mm);
+                                out.push(scope, None, &mm);
                             }
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
@@ -1461,20 +1410,13 @@ impl GossipTreeSync {
                         continue;
                     }
                     Wake::Net(None) => continue,
-                    // An accepted connection: from a current neighbor, it means that
-                    // neighbor restarted and swapped its connection in — queue a re-Join.
-                    Wake::Incoming(Some(id)) => {
-                        let is_neighbor = snapshot(&receiver).contains(id.as_bytes());
-                        swap.on_incoming(*id.as_bytes(), is_neighbor, js_sys::Date::now() as u64);
-                        continue;
-                    }
-                    Wake::Incoming(None) => continue,
                     Wake::Ev(Some(Ok(ev))) => ev,
                     Wake::Ev(_) => break,
                 };
                 match ev {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
+                        let direct = m.scope.is_direct();
                         // Open the sealed frame (an outsider's or a corrupt frame
                         // won't decrypt — drop it). Then plain frames pass through
                         // and chunk frames buffer until whole.
@@ -1518,7 +1460,10 @@ impl GossipTreeSync {
                                 for msg in acc.apply {
                                     // An applied Hello feeds anti-entropy: does the
                                     // sender agree with us, or must one side catch up?
-                                    let cmp = sy.borrow().compare_hello(&msg);
+                                    // Only a Hello straight from its sender says how
+                                    // that neighbor compares to us: a relayed (swarm)
+                                    // one names the relayer in `delivered_from`.
+                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
                                     if let Some(c) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c.consistent());
                                     }
@@ -1551,43 +1496,11 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
-                        // Announce our protocol version BEFORE the Presence —
-                        // that ordering is what lets peers deduce "Presence
-                        // but no Version = pre-versioning peer".
-                        let ours = riftpipe_core::sync::PROTOCOL_VERSION;
-                        out.swarm(&MeshMsg::Version { id: my_id, proto: ours });
-                        // Catch the new neighbor up: the trust log first (so it
-                        // learns the authorized set — gossip is ephemeral), then
-                        // the epoch announces, then our whole (signed, sealed)
-                        // tree. Direct neighbors only — except our read request
-                        // (approved but keyless), which goes to the whole swarm
-                        // since the admin may not be a direct neighbor.
-                        let catchup = au.borrow().catchup();
-                        for m in catchup {
-                            out.neighbors(&m);
+                        let batch = neighbor_up_catchup(&au.borrow(), &sy.borrow(), my_id);
+                        for (scope, key, m) in batch {
+                            out.push(scope, key, &m);
                         }
-                        let rr = au.borrow().read_request();
-                        if let Some(r) = rr {
-                            out.swarm(&r);
-                        }
-                        // A Hello makes a one-sided reconnect bidirectional: the
-                        // peer replies with what WE lack (e.g. its gap edits while
-                        // we were down). iroh-gossip emits NeighborUp only on the
-                        // side that sees a new active peer.
-                        let hello = sy.borrow().hello();
-                        let mm = au.borrow().sign(hello);
-                        if let Some(mm) = mm {
-                            out.neighbors(&mm);
-                        }
-                        ae.on_sent(js_sys::Date::now() as u64);
-                        let full = sy.borrow().full_state();
-                        for msg in full {
-                            let key = coalesce_key(&msg);
-                            let mm = au.borrow().sign(msg);
-                            if let Some(mm) = mm {
-                                out.push(Scope::Neighbors, key, &mm);
-                            }
-                        }
+                        ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
                         rt.borrow_mut().insert(my_id, list.clone());
@@ -1625,6 +1538,8 @@ impl GossipTreeSync {
                         ae.on_loss(now_ms as u64);
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                     }
+                    // `Event` is non_exhaustive; a future variant carries nothing we act on.
+                    _ => {}
                 }
             }
         });
@@ -2106,10 +2021,69 @@ pub fn routing_map() -> String {
     })
 }
 
+/// What we send when a neighbor comes up, in send order, each with its scope and
+/// outbound-queue coalescing key:
+/// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
+///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
+///   peer";
+/// - the trust log, then the epoch announces (swarm on a restricted board, else
+///   neighbors), then our whole (signed, sealed) tree (neighbors): gossip is
+///   ephemeral, so a new neighbor learns the authorized set, any wrapped keys and
+///   the content from us. A lost content catch-up is repaired by the Hello below
+///   and by anti-entropy; nothing repairs lost auth state on its own (an Admin's
+///   `AuthResend` only answers a member that keeps asking), so on a restricted
+///   board it goes swarm-wide like the Hello;
+/// - our read request while approved but keyless (swarm): the admin may not be a
+///   direct neighbor;
+/// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
+///   made while we were down. iroh-gossip emits NeighborUp only on the side that
+///   sees a new active peer, and a neighbors-only Hello reaches only
+///   plumtree-eager peers: after a restart both ends of an edge can hold each
+///   other lazy, and the Hello would never arrive (see
+///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
+fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    let ours = riftpipe_core::sync::PROTOCOL_VERSION;
+    let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
+    let auth_scope = if au.mode().seals_content() { Scope::Swarm } else { Scope::Neighbors };
+    out.extend(au.catchup().into_iter().map(|m| (auth_scope, None, m)));
+    out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
+    out.extend(au.sign(sy.hello()).map(|h| (Scope::Swarm, None, h)));
+    for msg in sy.full_state() {
+        let key = coalesce_key(&msg);
+        out.extend(au.sign(msg).map(|m| (Scope::Neighbors, key, m)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wasm_bindgen_test::*;
+
+    /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
+    /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.
+    #[wasm_bindgen_test]
+    fn neighbor_up_hello_goes_swarm_wide() {
+        let au = Auth::load(DeviceKey::from_seed(&[71; 32]), riftpipe_core::crypto::generate_secret());
+        let mut sy = riftpipe_core::sync::Syncer::new("nu");
+        sy.local_text("a.md", "alpha\n").expect("a local edit");
+        let batch = neighbor_up_catchup(&au, &sy, [7; 32]);
+        let is_hello = |m: &MeshMsg| match m {
+            MeshMsg::Sync(s) => matches!(s, SyncMsg::Hello { .. }),
+            MeshMsg::SignedSync(w) => matches!(postcard::from_bytes(&w.payload), Ok(SyncMsg::Hello { .. })),
+            _ => false,
+        };
+        let hellos: Vec<Scope> = batch.iter().filter(|(_, _, m)| is_hello(m)).map(|(s, _, _)| *s).collect();
+        assert_eq!(hellos, vec![Scope::Swarm], "exactly one Hello, swarm-wide");
+        let content: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(_) | MeshMsg::SignedSync(_)) && !is_hello(m))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert!(!content.is_empty(), "the tree goes out as catch-up");
+        assert!(content.iter().all(|s| *s == Scope::Neighbors), "full state stays neighbors-only");
+        assert!(matches!(batch[0], (Scope::Swarm, None, MeshMsg::Version { .. })), "Version first");
+    }
 
     async fn sleep_ms(ms: u32) {
         gloo_timers::future::TimeoutFuture::new(ms).await;
@@ -2270,6 +2244,45 @@ mod tests {
     /// Offline: a claimed board seals content under an epoch key that only
     /// approved devices hold, and removing a device rotates it out — it can't
     /// open anything sealed afterwards while the remaining member still can.
+    /// On a claimed (restricted) board the NeighborUp auth catch-up goes
+    /// swarm-wide: nothing else repairs lost auth state.
+    #[wasm_bindgen_test]
+    fn neighbor_up_auth_catchup_is_swarm_wide_on_a_claimed_board() {
+        let mut a = Auth::load(DeviceKey::from_seed(&[72; 32]), riftpipe_core::crypto::generate_secret());
+        a.lock_as_author().expect("unclaimed board locks");
+        let sy = riftpipe_core::sync::Syncer::new("nu");
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32]);
+        let auth: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert!(auth.len() >= 2, "genesis + epoch 1: {auth:?}");
+        assert!(auth.iter().all(|s| *s == Scope::Swarm), "{auth:?}");
+    }
+
+    /// A wrapped member whose auth catch-up got lost keeps asking: the owner
+    /// re-sends its trust log + the current epoch, once per `AUTH_RESEND_MIN_MS`.
+    #[wasm_bindgen_test]
+    fn a_wrapped_members_repeated_request_draws_the_auth_state_again() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[73; 32]), topic());
+        a.lock_as_author().expect("unclaimed board locks");
+        let mut b = Auth::load(DeviceKey::from_seed(&[74; 32]), topic());
+        a.accept(MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new())));
+        a.make_grant(b.my_id()).expect("owner grants b");
+        assert_eq!(b.epochs.latest_held_seq(), None, "b never got the grant nor the wrap");
+
+        let ask = || MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new()));
+        let again = a.accept(ask());
+        assert!(again.send.iter().any(|m| matches!(m, MeshMsg::Trust(_))), "trust log re-sent");
+        assert!(again.send.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "current epoch re-sent");
+        deliver(&again, &mut b);
+        assert!(b.locked() && b.can_read(), "b knows the board is claimed and reads again");
+        assert_eq!(b.epochs.latest_held_seq(), Some(1));
+        assert!(a.accept(ask()).send.is_empty(), "rate-limited: nothing within the window");
+    }
+
     #[wasm_bindgen_test]
     fn claimed_board_seals_and_revoke_rotates() {
         // The three devices share one page's localStorage: give each its own
@@ -2528,7 +2541,7 @@ mod tests {
 
     fn soft_passkey(seed: u8, rp: &str) -> (p256::ecdsa::SigningKey, PasskeyCredential) {
         let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-        let point = p256::ecdsa::VerifyingKey::from(&sk).to_encoded_point(false);
+        let point = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
         let cred = PasskeyCredential {
             id: vec![seed; 16],
             alg: riftpipe_core::passkey::ALG_ES256,

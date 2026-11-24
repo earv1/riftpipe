@@ -25,7 +25,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 
-use riftpipe_core::epoch::{AccessMode, EpochBook, Ingested, OpenError};
+use riftpipe_core::epoch::{AccessMode, AuthResend, EpochBook, Ingested, OpenError};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::sync::{record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer};
@@ -229,6 +229,8 @@ pub struct TreePeer {
     /// Host only: every auth.state save also raises the high-water mark in
     /// `<dir>/.riftpipe-host` (see [`track_auth_mark`](Self::track_auth_mark)).
     auth_mark: bool,
+    /// Admin: when to re-send our auth state to a wrapped member that still asks.
+    auth_resend: AuthResend,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -291,6 +293,7 @@ impl TreePeer {
             auth_saved: (0, 0),
             auth_save_failing: false,
             auth_mark: false,
+            auth_resend: AuthResend::new(),
         }
     }
 
@@ -516,6 +519,18 @@ impl TreePeer {
         trust.chain(epochs).collect()
     }
 
+    /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
+    /// still asks gets our trust log and the latest epoch's announces again.
+    fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
+        let (Some(me), Some(book)) = (self.device_id(), self.epochs.as_ref()) else { return Vec::new() };
+        if !self.auth_resend.due(&requester, &me, &self.trust, book, now_ms()) {
+            return Vec::new();
+        }
+        eprintln!("[auth] re-sending the trust log + current epoch to {} (it still asks)", hex32(&requester));
+        let trust = self.trust_entries.iter().cloned().map(MeshMsg::Trust);
+        trust.chain(book.latest_announces().into_iter().map(MeshMsg::Epoch)).collect()
+    }
+
     /// Our signed join request, while we can't read the board (restricted, and not
     /// holding the latest epoch key) — broadcast to the whole swarm so an Admin
     /// (maybe not a direct neighbor) can wrap us in once we're granted.
@@ -653,8 +668,13 @@ impl TreePeer {
                 Outbound::swarm(self.epoch_followups(ing, dir, was_held))
             }
             MeshMsg::Request(req) => {
+                let requester = req.verify().then_some(req.device_id);
                 self.ingest_request(req, dir);
-                Outbound::swarm(self.maintenance())
+                let mut out = self.maintenance();
+                if let Some(requester) = requester {
+                    out.extend(self.auth_resend(requester));
+                }
+                Outbound::swarm(out)
             }
             MeshMsg::Sealed(s) => {
                 if !self.mode.seals_content() {
@@ -1713,6 +1733,35 @@ mod tests {
     /// Request-to-join on the native peer: the joiner's signed request lands in the
     /// founder's list (once per device), and `approve_request` grants it AND wraps
     /// the current epoch to it, so the joiner can read.
+    /// A wrapped member whose auth catch-up got lost keeps asking: the founder
+    /// re-sends its trust log + the current epoch (once per `AUTH_RESEND_MIN_MS`),
+    /// and the member can read again.
+    #[test]
+    fn a_wrapped_members_repeated_request_draws_the_auth_state_again() {
+        let (df, dj) = (dir("resend-f"), dir("resend-j"));
+        let mut founder = founder_peer();
+        let joiner = restricted_peer(5);
+        let jid = joiner.device_id().unwrap();
+        founder.authorize_and_apply(joiner.read_request().unwrap(), &df);
+        founder.approve_request(jid, &df);
+
+        // The member never got the approval nor the wrap.
+        let mut lost = restricted_peer(5);
+        let out = founder.authorize_and_apply(lost.read_request().unwrap(), &df);
+        assert!(out.swarm.iter().any(|m| matches!(m, MeshMsg::Trust(_))), "trust log re-sent");
+        assert!(out.swarm.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "current epoch re-sent");
+        for m in out.swarm {
+            lost.authorize_and_apply(m, &dj);
+        }
+        assert_eq!(lost.epoch_held(), Some(1), "the member reads again");
+
+        let again = founder.authorize_and_apply(restricted_peer(5).read_request().unwrap(), &df);
+        assert!(again.swarm.is_empty(), "rate-limited: nothing within the window");
+        for d in [&df, &dj] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
     #[test]
     fn a_join_request_lands_in_the_inbox_and_approve_wraps_it_in() {
         let (df, dj) = (dir("inbox-f"), dir("inbox-j"));

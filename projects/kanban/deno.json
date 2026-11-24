@@ -6,9 +6,9 @@
     "preview": "deno run -A npm:vite preview"
   },
   "imports": {
-    "solid-js": "npm:solid-js@^1.9.3",
-    "vite": "npm:vite@^6.0.7",
-    "vite-plugin-solid": "npm:vite-plugin-solid@^2.11.0"
+    "solid-js": "npm:solid-js@^1.9.20",
+    "vite": "npm:vite@^8.3.8",
+    "vite-plugin-solid": "npm:vite-plugin-solid@^2.11.17"
   },
   "compilerOptions": {
     "jsx": "preserve",

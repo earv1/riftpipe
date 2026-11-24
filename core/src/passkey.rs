@@ -239,7 +239,7 @@ mod tests {
         // Stand in for a platform authenticator holding a P-256 credential.
         let signing = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
         let vk = P256VerifyingKey::from(&signing);
-        let pub_sec1 = vk.to_encoded_point(false); // uncompressed 0x04‖x‖y
+        let pub_sec1 = vk.to_sec1_point(false); // uncompressed 0x04‖x‖y
 
         let ad = auth_data();
         let cd = client_data("ZGV2aWNlLWlk"); // base64url("device-id")
@@ -259,7 +259,7 @@ mod tests {
 
         // Wrong credential key → rejected.
         let other = P256VerifyingKey::from(&p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!verify_es256(other.to_encoded_point(false).as_bytes(), &ad, &cd, sig_der.as_bytes()));
+        assert!(!verify_es256(other.to_sec1_point(false).as_bytes(), &ad, &cd, sig_der.as_bytes()));
     }
 
     #[test]
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn from_spki_extracts_es256_and_eddsa_keys() {
         let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let point = P256VerifyingKey::from(&sk).to_encoded_point(false);
+        let point = P256VerifyingKey::from(&sk).to_sec1_point(false);
         let mut spki = SPKI_P256_PREFIX.to_vec();
         spki.extend_from_slice(point.as_bytes());
 
@@ -327,7 +327,7 @@ mod tests {
         let cred = PasskeyCredential {
             id: vec![1],
             alg: ALG_ES256,
-            public_key: vk.to_encoded_point(false).as_bytes().to_vec(),
+            public_key: vk.to_sec1_point(false).as_bytes().to_vec(),
             rp_id: "localhost".into(),
         };
         let mut ad = rp_id_hash("localhost").to_vec();
@@ -375,7 +375,7 @@ mod tests {
 
         let other_vk = P256VerifyingKey::from(&p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap());
         let other_cred =
-            PasskeyCredential { public_key: other_vk.to_encoded_point(false).as_bytes().to_vec(), ..cred.clone() };
+            PasskeyCredential { public_key: other_vk.to_sec1_point(false).as_bytes().to_vec(), ..cred.clone() };
         assert!(!other_cred.verify(&a, &[3u8; 32]), "different key");
     }
 

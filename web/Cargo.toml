@@ -12,8 +12,8 @@ crate-type = ["cdylib", "rlib"]
 riftpipe-core = { path = "../core" }
 # iroh in the browser (relay-only — browsers can't UDP-hole-punch). default-features
 # off drops `metrics` so the wasm build succeeds (n0's WASM/browser guidance).
-iroh = { version = "1", default-features = false, features = ["tls-ring"] }
-iroh-gossip = { version = "0.101", default-features = false, features = ["net"] }
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
@@ -24,7 +24,7 @@ serde_json = "1"
 postcard = { version = "1", features = ["alloc"] }
 # Dedup id for replicated trust entries (wasm-clean; already transitive via core).
 blake3 = { version = "1", default-features = false }
-gloo-timers = { version = "0.3", features = ["futures"] }
+gloo-timers = { version = "0.4", features = ["futures"] }
 
 [dependencies.web-sys]
 version = "0.3"
@@ -72,4 +72,4 @@ features = [
 wasm-bindgen-test = "0.3"
 # Same version core uses, so nothing new is downloaded — builds test-only helper
 # passkeys (soft authenticators) to exercise Auth's passkey ceremony offline.
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }

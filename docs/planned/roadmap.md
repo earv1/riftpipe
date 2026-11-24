@@ -74,19 +74,15 @@ sense to do it, not strict priority.
   - *Host finds its joiners (D3):* a restarted host dials its PeerBook at subscribe
     time, and every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided
     reconnect still pulls the other side's gap edits.
-  - *Swapped-connection re-Join (`core::reconnect::SwapRejoin`):* iroh-gossip's
-    hyparview leaves the peer that sent the last `Neighbor` of a handshake
-    (normally the joiner) with a stale `pending_neighbor_requests` entry. When the
-    other side restarts under the same key within the QUIC idle timeout and
-    re-dials, gossip silently swaps the connection in (no NeighborDown/Up), and the
-    joiner's reply to the new `Join` is suppressed by that stale entry — the
-    restarted host never gets a NeighborUp, the joiner never notices the loss, and
-    nothing syncs. Both drivers wrap the gossip protocol handler to see each
-    accepted connection's remote id; a connection from a *current neighbor* queues
-    a re-Join of it (≥0.5 s later, at most once per peer per 5 s, one log line).
-    Proven by `tests/mesh.rs::mesh_host_crash_restart_resyncs_gap_edits` (a
-    SIGKILLed CLI host; fails without the fix) and `run-reconnect.sh` /
-    `run-cli-host-restart.sh`. An upstream iroh-gossip fix would make it moot.
+  - *Swapped-connection re-Join (removed):* up to iroh-gossip 0.101 a peer that
+    restarted under the same key and re-dialed within the QUIC idle timeout never
+    got a NeighborUp: gossip swapped the connection in silently, and a stale
+    hyparview `pending_neighbor_requests` entry suppressed the reply to its
+    `Join`. A `SwapRejoin` workaround re-Joined such a neighbor. iroh-gossip 0.102
+    clears the stale entry on `Join` (and ignores a `Join` to a current neighbor,
+    which made the workaround a no-op), so it was removed with the 0.103 upgrade.
+    `tests/mesh.rs::mesh_host_crash_restart_resyncs_gap_edits` (a SIGKILLed CLI
+    host), `run-reconnect.sh` and `run-cli-host-restart.sh` cover the case.
   - *Hello replies go swarm-wide (native):* iroh-gossip sends `broadcast_neighbors`
     (Scope::Neighbors) to plumtree's EAGER peers only; lazy peers get nothing, not
     even an `IHave`. In a mesh with a cycle, plumtree prunes a fresh neighbor to lazy
@@ -96,14 +92,26 @@ sense to do it, not strict priority.
     silently miss the asker; this made `run-cli-host-restart-restricted.sh` (three
     peers) fail about 1 run in 6. The native driver now sends a `Hello`'s replies
     swarm-wide, which reaches a lazy peer via `IHave` → `Graft`. The cost: each reply
-    (only the asker's diff) floods the swarm once. The `Hello` and the NeighborUp
-    `full_state` stay neighbors-only. The browser driver still replies
-    neighbors-only. Known limit: the NeighborUp `Hello` itself is neighbors-only
-    and can be dropped by the same pruning. With the fix, the e2e failed 1 run
-    in 45, with no trace. A general "the request and its reply must reach each
-    other" fix (anti-entropy) is planned separately. Kept as an internal note,
-    not planned to file upstream (the project is local-only):
+    (only the asker's diff) floods the swarm once. Both drivers reply swarm-wide.
+    On iroh-gossip 0.103 both ends of an edge can hold each other lazy after a
+    restart, so no neighbors-only frame crosses it in either direction, and the
+    NeighborUp `Hello` itself got lost (the e2e failed 4 runs in 21). Now the
+    NeighborUp `Hello` goes swarm-wide too (`neighbor_up_catchup` in both
+    drivers), and so does the NeighborUp auth catch-up (trust log + epoch
+    announces) on a restricted board. Anti-entropy rounds stay neighbors-only
+    but escalate: after `AE_ESCALATE_AFTER` (2) rounds an unconfirmed neighbor
+    left unanswered, the next round goes swarm-wide (sim:
+    `lazy_isolated_peer_converges`). The NeighborUp `full_state` stays
+    neighbors-only; the `Hello` repairs it. Kept as an internal note, not
+    planned to file upstream (the project is local-only):
     `docs/planned/iroh-gossip-upstream.md`.
+  - *Auth state has no anti-entropy (known limit):* a `Hello` digests content
+    only, so a lost trust entry or epoch announce is repaired only by a later
+    NeighborUp catch-up, or by an Admin's `AuthResend` (`core::epoch`): a member
+    that is authorized and wrapped into the latest epoch but still re-announces
+    its join request gets the trust log + the latest epoch's announces again,
+    swarm-wide, at most once per device per 30 s. The full fix is a trust/epoch
+    digest in the `Hello`; not planned yet.
   - *Durable sync records (D4):* `Syncer::durable/restore` + one `DurablePath` per
     path in the never-synced `.riftpipe-sync/` (OPFS per board, natively
     `<dir>/.riftpipe-sync/<hex topic>/` — also per board, so a reused dir never
@@ -122,7 +130,7 @@ sense to do it, not strict priority.
     (kanban renders a pill), `[mesh] status=<s> peers=<n>` lines natively.
   - *Wire (D7):* unchanged, no `PROTOCOL_VERSION` bump; the `DurablePath` disk
     format is pinned by `durable_record_layout_is_pinned`.
-  - *Tests:* `core::reconnect` (incl. `SwapRejoin`) + `core::sync` durable/restore
+  - *Tests:* `core::reconnect` + `core::sync` durable/restore
     unit tests (incl. `host_restart_then_hello_pulls_a_joiners_gap_edits`),
     `sync::tree` record tests,
     `tests/mesh.rs::mesh_host_restart_resyncs_gap_edits` and
