@@ -1529,6 +1529,13 @@ mod tests {
         pump(&mut a, &mut b, hb, ha);
         assert_eq!(std::fs::read(rb.join("keep.txt")).unwrap(), b"");
 
+        // Same session, next heartbeat: B's advert still looks fresh, but A
+        // already caught it up — no second EMPTY_CONTENT.
+        let replies: Vec<Vec<u8>> = advertise_all(&mut b).iter().flat_map(|f| deliver(&mut a, f)).collect();
+        assert!(replies
+            .iter()
+            .all(|r| !matches!(postcard::from_bytes::<SyncMsg>(r), Ok(SyncMsg::StratDelta { .. }))));
+
         a.begin_session();
         b.begin_session();
         let replies: Vec<Vec<u8>> = advertise_all(&mut a).iter().flat_map(|f| deliver(&mut b, f)).collect();
