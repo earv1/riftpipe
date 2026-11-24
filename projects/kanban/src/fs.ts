@@ -1,11 +1,11 @@
 // The **file API** — a thin TS wrapper over riftpipe's generic wasm file exports
-// (`readFile`/`writeFile`/`deleteFile`/`listDir`). This is the whole surface the
+// (`readFile`/`writeFile`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`). This is the whole surface the
 // app uses to talk to the synced tree: read a path, write a path (which persists
 // to OPFS *and* pushes to peers), delete a path (removed from OPFS, the delete
 // synced to peers), list a directory, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, activeBoard } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard } from "../wasm/pkg/kanban_wasm.js";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init.
@@ -57,6 +57,21 @@ export async function isDeleted(path: string): Promise<boolean> {
 export async function list(path: string): Promise<string[]> {
   await ready();
   return await listDir(path);
+}
+
+/** Files kept aside in the never-synced quarantine (a pre-board-scoping tree), as `/`-paths. */
+export async function listQuarantine(): Promise<string[]> {
+  await ready();
+  return await wasmListQuarantine();
+}
+
+/** Move quarantined `paths` into the current board (persisted + synced, like `write`).
+ *  Returns those moved; a path the board already has is skipped, never overwritten. */
+export async function restoreQuarantine(paths: string[]): Promise<string[]> {
+  await ready();
+  const done = await wasmRestoreQuarantine(paths);
+  for (const p of done) fireChanged(p);
+  return done;
 }
 
 /** An opaque id of the board this file API currently addresses (changes when

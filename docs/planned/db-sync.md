@@ -2,7 +2,7 @@
 
 **Status:** alternatives considered — **NOT chosen.** Kept for the rationale /
 future reference. The kanban went with a **files-as-database** model instead
-(see [`kanban/`](kanban/README.md)): a directory tree synced by the existing
+(see [`projects/kanban/docs/planned.md`](../../projects/kanban/docs/planned.md)): a directory tree synced by the existing
 folder mode, with no native dependency and no new sync engine.
 
 Why set aside: the SQLite paths buy you "the `.db` file itself is the

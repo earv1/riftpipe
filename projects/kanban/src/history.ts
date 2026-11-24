@@ -1,4 +1,4 @@
-// Pure history helpers: device labels, relative times, per-kind English
+// Pure history helpers: device labels, relative times, comment-filename timestamps, per-kind English
 // descriptions, and the filters the Activity panel and per-card History use.
 // No imports — runs under `deno test` without wasm, and is easy to unit test
 // in isolation from the board/event-log machinery.
@@ -43,11 +43,14 @@ export function deviceLabel(device: string, v: Viewer): string {
 }
 
 /** A relative rendering of an ISO timestamp against `nowMs`, coarsening as the
- *  gap grows; falls back to the raw string for unparseable timestamps. */
+ *  gap grows; falls back to the raw string for unparseable timestamps. A stamp
+ *  well in the future (a peer's skewed clock, a hand-named file) shows its date
+ *  rather than "just now". */
 export function relativeTime(ts: string, nowMs: number): string {
   const t = Date.parse(ts);
   if (Number.isNaN(t)) return ts;
   const s = Math.round((nowMs - t) / 1000);
+  if (s < -45) return new Date(t).toISOString().slice(0, 10);
   if (s < 45) return "just now";
   const m = Math.round(s / 60);
   if (m < 60) return `${m} min ago`;
@@ -71,6 +74,14 @@ export function affectsEventLog(path: unknown): boolean {
 export function absoluteTime(ts: string): string {
   const t = Date.parse(ts);
   return Number.isNaN(t) ? ts : new Date(t).toLocaleString();
+}
+
+/** A comment filename's timestamp (`2026-11-23T20-39-25.925Z`: ISO with `:` → `-`, safe in a
+ *  filename — `board.ts`'s `isoNow`) back as ISO 8601 (`2026-11-23T20:39:25.925Z`), so it parses.
+ *  Anything else (a real ISO string, junk) comes back unchanged, and the renderers then show it raw. */
+export function isoFromFileStamp(stamp: string): string {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2}(?:\.\d+)?Z)$/.exec(stamp);
+  return m ? `${m[1]}:${m[2]}:${m[3]}` : stamp;
 }
 
 /** Whether `e` is one of the per-card event kinds (has a string `id`). */

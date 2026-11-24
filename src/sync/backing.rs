@@ -6,7 +6,7 @@
 //!   * [`FileBacking`]   — read/write a path (the original mirror behavior).
 //!   * [`MemoryBacking`] — hold bytes in process memory, never touching disk.
 //!
-//! The two **coexist**: a run (or, later, a per-resource manifest entry) picks
+//! The two **coexist**: a run (`--memory`) or a manifest rule's `backing` key picks
 //! which a resource uses. In-memory resources register with a
 //! [`MemoryRegistry`] so the `process` observability file (DESIGN.md §17.6) can
 //! report what we're holding — size + hash — out of band.

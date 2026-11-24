@@ -32,13 +32,14 @@ linearization of logs, not text merge.
 
 ## Transport
 
-Frames replicate over the same mesh as everything else: broadcast new frames, and a
-new neighbor is caught up with the frames it's missing (by `(writer, seq)` gaps).
-It rides `core::sync` alongside text/LWW — a WAL is just another resource kind.
+Today frames ride folder mode's strategy channel (`StratAdvert`/`StratDelta`)
+between native peers. Planned: broadcast new frames over the mesh too, catching
+a new neighbor up by `(writer, seq)` gaps.
 
 ## Status
 
-- [ ] `core::wal` — `Frame`, `Wal`, `Replica`, `linearize()` (this doc's core).
-- [ ] Missing-frame catch-up (gaps by writer/seq), like the text resync.
-- [ ] Wire as a `core::sync` resource kind + a `.wal` example.
+- [x] `core::wal` — `Frame`, `Wal`, `Replica`, `linearize()` (`core/src/wal.rs`).
+- [x] Missing-frame catch-up — in folder mode, per-writer watermarks (`src/sync/algo/wal.rs`).
+- [x] A folder-mode resource kind (`Kind::WalDb`, `algo = "wal-db"` in `riftpipe.toml`).
+- [ ] A `core::sync` resource kind, so browser (tree/mesh) peers speak WAL.
 - [ ] The DB binding (rows-as-documents) on top.

@@ -16,11 +16,11 @@ riftpipe.io/.sh available. "Open a rift, pipe through it.")
 
 ## Repo / branch state
 - GitHub: **https://github.com/earv1/riftpipe** (public).
-- Current state: everything is on **`main`** (PR #2 merged 2026-11-22:
-  protocol versioning v4, mesh sealing, signed writes + trust log, the browser
-  claim/request-to-join flow, the generic file API, the synced event log,
-  epoch-sealed content + read revocation, per-board OPFS, folder deletes —
-  see `What's done`). New work goes on feature branches + PRs.
+- Current state: PRs #2–#10 are merged (2026-11-22 … 11-24): #2 protocol
+  versioning + security series, #3 post-merge cleanup, #4 CLI request/approve,
+  #5 passkey ceremony, #6 live reconnection, #7 history view, #8 restricted-host
+  persistence, #9 mesh anti-entropy, #10 tree/mesh deletes (`PROTOCOL_VERSION`
+  6). New work goes on feature branches + PRs.
 - **Guardrail:** a hook blocks committing/pushing to `main` (and any command
   containing the word "main") — the user pushes branches and merges PRs. Claude
   does not commit on `main`; current work is left in the working tree.
@@ -54,7 +54,8 @@ RIFTPIPE_BIN=./target/debug/riftpipe RIFTPIPE_ARGS="share /path/file --pipe" \
 
 ## Module map
 Crates: `core/` (riftpipe-core: pure, wasm-safe — text CRDT, tree sync
-protocol, wal frames, crypto/identity/keywrap/onboard/passkey), `src/`
+protocol, wal frames, epoch keys, anti-entropy, outbound queue, reconnect
+backoff, crypto/identity/keywrap/onboard/passkey), `src/`
 (native binary), `web/` (riftpipe-web: app-generic wasm/browser — WebRTC/iroh
 links, gossip mesh, `opfs`, `tree_sync`, the `file` API, the `events` log;
 workspace-excluded), `projects/kanban/wasm/` (kanban-wasm: a thin passthrough
@@ -71,7 +72,8 @@ src/:
 - `sync/`  — sync_full (the shared full-state driver), pipe (the `--pipe`
   protocol: event-driven session, reconciliation, reconnection), mirror
   (file-mirror loop), folder (multiplexed reconnecting folder session), tree
-  (the riftpipe_core::sync file-tree driver — wire-compatible with browser peers)
+  (the riftpipe_core::sync file-tree driver — wire-compatible with browser peers),
+  mesh (the iroh-gossip mesh driver — joins browser share links)
   - `strategy` — the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, DESIGN §17)
   - `algo/`  — concrete algorithms: text_crdt, rsync, wal (real; wal's core
     primitive is `riftpipe_core::wal`), lww_record (per-key LWW), image (stub)
@@ -84,14 +86,15 @@ src/:
   TypeScript domain over the wasm file API, in the page.
 
 ## What's done
-- **Folder sync — CLI-wired (DESIGN §17, local on `main`):** `share <dir>` /
+- **Folder sync — CLI-wired (DESIGN §17):** `share <dir>` /
   `join <ticket> <dir>` sync a whole tree; each file gets the algorithm
   `riftpipe.toml` assigns (glob → `Kind`). Multiplexed reconnecting session
   (`sync::folder`, resource-id framing, REQ/REP advertise, poll-based local
   change detection, peer-driven discovery). `--memory` (RAM backing) + `--process
   <path>` (size+hash of all in-memory resources). **Verified end-to-end over
   loopback**: text-crdt + rsync files sync into nested subdirs, live edits
-  converge, memory/process file works. 46 tests green, 0 warnings.
+  converge, memory/process file works. Unit-tested in `sync::folder` /
+  `sync::workspace`.
 - **The adapter seam:** `SyncStrategy` trait + `Kind` factory; **rsync**
   (rolling weak + blake3 strong checksums, postcard wire, LWW `(version,hash)`
   convergence); text-crdt adapter; file/memory backings + `MemoryRegistry`.
@@ -164,28 +167,30 @@ src/:
   `run-cli-host-restart.sh`. A restricted CLI host/joiner persists its trust
   log + epoch announces (`.riftpipe-sync/<board>/auth.state`, MAC'd, 0600) and
   resumes without `--new-board`; e2e `run-cli-host-restart-restricted.sh`.
-  `run-cli-host-restart.sh`.
 - **Mesh anti-entropy** (branch `mesh-anti-entropy`): periodic neighbor
   `Hello`s repair any dropped gossip broadcast (Trickle-style backoff, silent
   when neighbors agree), Hello replies go swarm-wide (plumtree lazy peers miss
   neighbors-only ones), one ordered outbound queue per driver, `meshStats()`.
   No wire change. Details + follow-ups: `docs/planned/roadmap.md` item 21; e2e
   gate `projects/kanban/e2e/run-repeat.sh run-iroh-mesh-n.sh 10 9`.
+- **Tree/mesh (browser) deletes** (PR #10, `PROTOCOL_VERSION` 6):
+  `SyncMsg::Delete`/`Restore` tombstones with stale-safe apply, durable
+  `Deleted` records, `deleteFile`/`isDeleted` in the file API, kanban
+  card/comment delete + leftovers. Details: `docs/planned/roadmap.md`
+  §Smaller ("tree/mesh (browser) deletes"); e2e `run-delete-sync.sh`.
 
 ## Planned (design docs)
-- **P2P kanban — files as the database** — see [`docs/planned/`](docs/planned/).
-  Decision (June 2026): the board is a **directory tree** synced by the existing
-  folder mode — `board.md` + `tickets/<id>/{card.md, meta.toml, comments/*.md,
-  attachments/*}`. Each file gets the right `SyncStrategy` via the manifest (card/
-  comments → text-crdt; `meta.toml`/attachments → rsync). Ticket folders are
-  **stable**; column (incl. `archived`) is a **field** in `meta.toml` (path = sync
-  identity, so cards don't move between folders). The app composes with generic
-  riftpipe verbs (`riftpipe connect`, `riftpipe serve`) — there is no server,
-  the page's TypeScript (`board.ts`) reads/writes the files via the wasm file
-  API; vim plugin + any markdown editor
-  are interchangeable views. **No new sync engine, no native deps** — mostly wiring
-  + UI. SQLite/cr-sqlite was considered and set aside (see
-  `docs/planned/db-sync.md`).
+- **P2P kanban — files as the database** — *built*; the app's own roadmap is
+  [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). The
+  board is a directory tree — `board.md` +
+  `tickets/<id>/{card.md, meta.toml, comments/*.md, attachments/*}` +
+  `events/<device>.jsonl` — synced by the tree/mesh protocol (`core::sync`:
+  `.md` as text CRDT, everything else whole-file LWW) in the browser and via
+  `riftpipe connect`; `share`/`join` folder mode syncs the same tree by
+  `riftpipe.toml` (there `meta.toml` is `lww-record`). There is no server: the
+  page's TypeScript (`board.ts`) reads/writes the files via the wasm file API;
+  vim and any markdown editor are interchangeable views. SQLite/cr-sqlite was
+  considered and set aside (`docs/planned/db-sync.md`).
 
 ## TODO / next steps (rough priority)
 Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
@@ -194,8 +199,7 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
    materialization). Remaining design nuance lives in the roadmap.
 2. **Implement `image`** (tile merge) — eg-walker is the wrong granularity for
    pixels.
-3. **Per-resource backing in the manifest** — choose memory vs file per glob
-   (today `--memory` is all-or-nothing).
+3. ~~**Per-resource backing in the manifest**~~ — *done* (roadmap item 18).
 4. **Phase 2 nvim bridge** — granular `on_bytes` edits (DESIGN §15/§16).
 5. Robustness: rsync v1 caveat (Copy references advertiser's blocks — stale-basis
    reconstruction is rejected by hash + retried; consider basis-pinning).
@@ -223,7 +227,8 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
    flood, removing the event log's segment re-push).
 Older/parallel: file-mirror reconnection;
 verify connect-anywhere on real networks (§14.1); verify reconnection on real
-networks (see roadmap, "Live reconnection — done"); domain + landing.
+networks (see roadmap, "Live reconnection — done"); domain + landing page —
+**not planned for now** (the project is local-only).
 
 ## Key gotchas / decisions to remember
 - **Deltas must use ENCODE_PATCH**, not ENCODE_FULL (ENCODE_FULL embeds the whole

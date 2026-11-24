@@ -513,7 +513,7 @@ detects the drop, and re-syncs the returning peer.
 
 ---
 
-## 17. Folders & pluggable sync algorithms (SCAFFOLDED — rsync implemented)
+## 17. Folders & pluggable sync algorithms (IMPLEMENTED — text-crdt, rsync, wal-db, lww-record; image is a stub)
 
 riftpipe began as one document with one CRDT. The next step is a **folder**: a
 tree of heterogeneous resources where *different files want different sync
@@ -540,9 +540,9 @@ checksums). All payloads are opaque bytes, so a new algorithm is one `impl
 SyncStrategy`, nothing else. It is object-safe so heterogeneous resources can
 share one link in a `HashMap<ResourceId, Box<dyn SyncStrategy>>`.
 
-`Kind`: `text-crdt` (done) · `rsync-file` (done) · `wal-db` (stub) · `image`
-(stub). Stubs `todo!()` their sync methods so a misconfigured manifest fails
-loudly, never silently corrupts.
+`Kind`: `text-crdt` (done) · `rsync-file` (done) · `wal-db` (done) ·
+`lww-record` (done) · `image` (stub). The stub `todo!()`s its sync methods so
+a misconfigured manifest fails loudly, never silently corrupts.
 
 ### 17.2 rsync (IMPLEMENTED)
 
@@ -573,8 +573,10 @@ retries. (Correct, occasionally one round slower.)
 A `SyncStrategy` only sees `&[u8]`; *where those bytes live* is a separate seam
 (`sync::backing::Backing`): `FileBacking` (mirror a path, today's behavior) or
 `MemoryBacking` (hold bytes in RAM, never touch disk). The two coexist — chosen
-per run, and later per-resource in the manifest. In-memory resources register
-with a `MemoryRegistry` so they can be observed together.
+per run (`--memory`) and per glob by a manifest rule's `backing = "memory" |
+"file"` (the first matching rule wins, as for `algo`; absent, the run's mode).
+In-memory resources register with a `MemoryRegistry` so they can be observed
+together.
 
 ### 17.6 The `process` file
 
@@ -584,7 +586,7 @@ from the sync loop (a ~1s side-car task, like the metrics file): `cat` it
 whenever. Modeled on §14.2's "tmux is the compositor" — riftpipe writes a file,
 something else reads it.
 
-### 17.3 / 17.4 wal-db & image (PLANNED)
+### 17.3 / 17.4 wal-db (IMPLEMENTED — roadmap item 6) & image (PLANNED)
 
 - **wal-db** — append-only log: `state_vector` = per-writer highest-seq offset
   map; `delta_since` = missing frames; `merge` = append in writer order.

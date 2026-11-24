@@ -116,11 +116,12 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 }
 
 /// Where the in-memory `process` file goes: `--process <path>`, else `process`
-/// in memory mode, else none (file mode doesn't need it).
-fn process_path(opts: &Opts) -> Option<String> {
+/// when anything can be RAM-backed (`--memory`, or a manifest rule with
+/// `backing = "memory"`), else none.
+fn process_path(opts: &Opts, manifest: &Manifest) -> Option<String> {
     opts.process
         .clone()
-        .or_else(|| opts.memory.then(|| "process".to_string()))
+        .or_else(|| (opts.memory || manifest.has_memory_rule()).then(|| "process".to_string()))
 }
 
 #[tokio::main]
@@ -357,7 +358,7 @@ async fn main() {
             eprintln!("--memory   hold resources in RAM (no disk mirror); see them in the --process file.");
             eprintln!("           a rule's `backing = \"memory\"|\"file\"` in riftpipe.toml overrides this per glob");
             eprintln!("--manifest path to riftpipe.toml (default: <dir>/riftpipe.toml)");
-            eprintln!("--process  write size+hash of all in-memory resources to <path> (default: process)");
+            eprintln!("--process  write size+hash of all in-memory resources to <path> (default: process, with --memory or a backing = \"memory\" rule)");
             eprintln!("--metrics  write a one-line status to <path> for tmux to display");
             eprintln!("try ./run-local.sh for a two-peer tmux demo.");
         }
@@ -386,11 +387,13 @@ async fn share(file: &str, opts: &Opts) -> riftpipe::net::Result<()> {
     // the algorithm the manifest assigns (DESIGN.md §17). Reconnects on drop.
     if std::path::Path::new(file).is_dir() {
         let counters = Arc::new(Counters::default());
-        let ws = Workspace::new(file, load_manifest(opts, file)?, opts.memory).map_err(anyerr)?;
+        let manifest = load_manifest(opts, file)?;
+        let process = process_path(opts, &manifest);
+        let ws = Workspace::new(file, manifest, opts.memory).map_err(anyerr)?;
         let m = opts.metrics.clone().map(|p| (p, basename(file).to_string()));
         eprintln!("authenticated — live syncing folder {file} (end-to-end encrypted). ^C to stop.");
         return run_folder_reconnecting(
-            endpoint, Role::Accept, secret, counters, ws, m, process_path(opts),
+            endpoint, Role::Accept, secret, counters, ws, m, process,
         )
         .await;
     }
@@ -423,10 +426,12 @@ async fn join(ticket: &str, file: &str, opts: &Opts) -> riftpipe::net::Result<()
     // sharer's files as their frames arrive.
     if std::path::Path::new(file).is_dir() {
         let counters = Arc::new(Counters::default());
-        let ws = Workspace::new(file, load_manifest(opts, file)?, opts.memory).map_err(anyerr)?;
+        let manifest = load_manifest(opts, file)?;
+        let process = process_path(opts, &manifest);
+        let ws = Workspace::new(file, manifest, opts.memory).map_err(anyerr)?;
         let m = opts.metrics.clone().map(|p| (p, basename(file).to_string()));
         return run_folder_reconnecting(
-            endpoint, Role::Connect(ticket.addr), ticket.secret, counters, ws, m, process_path(opts),
+            endpoint, Role::Connect(ticket.addr), ticket.secret, counters, ws, m, process,
         )
         .await;
     }

@@ -24,6 +24,9 @@
 # where matching resources live — RAM (reported in the --process sidecar) or a
 # file on disk. Absent, the resource inherits the run's global mode (--memory
 # or the default file mirror). First matching rule wins, same as `algo`.
+# Any `backing = "memory"` rule turns the `process` sidecar on by default (as
+# --memory does). Under --memory, a file created on disk later is picked up
+# only if a `backing = "file"` rule matches it.
 #
 # Place this file at the root of the shared directory (or pass --manifest).
 

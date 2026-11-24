@@ -1,5 +1,6 @@
 //! The generic, app-agnostic **file API** riftpipe exposes to JS: read, write,
-//! delete (`deleteFile`) and list files on the synced OPFS tree. This is the library's honest surface
+//! delete (`deleteFile`), list, and quarantine (`listQuarantine`/`restoreQuarantine`) files on
+//! the synced OPFS tree. This is the library's honest surface
 //! — a shared file tree that syncs — the same shape the native CLI presents as
 //! real files. An app builds its domain model (a board, a wiki, …) on top in
 //! plain JS; the library never knows the layout.
@@ -54,6 +55,40 @@ pub async fn is_deleted(path: String) -> bool {
 #[wasm_bindgen(js_name = listDir)]
 pub async fn list_dir(path: String) -> Vec<String> {
     crate::opfs::list_path(&path).await
+}
+
+/// Files kept aside in the never-synced quarantine (`.legacy-root/`: a pre-board-scoping
+/// tree this browser could not safely give to any board), as `/`-separated paths.
+#[wasm_bindgen(js_name = listQuarantine)]
+pub async fn list_quarantine() -> Vec<String> {
+    crate::opfs::quarantine_files().await
+}
+
+/// Move quarantined `paths` into the current board: persist each **and** push it to
+/// peers, like `writeFile`. Resolves to the paths moved; a path the board already has
+/// (never overwritten), a dot-path, or one no longer quarantined is skipped. The board
+/// is the one current when the call starts: if the page switches boards meanwhile, it
+/// stops there (resolving to the paths moved so far), so nothing lands in — or is
+/// pushed to — a board the user didn't pick.
+#[wasm_bindgen(js_name = restoreQuarantine)]
+pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsValue> {
+    let topic = crate::opfs::active_board();
+    let mut restored = Vec::new();
+    for path in paths {
+        let moved = crate::opfs::restore_quarantined(&topic, &path).await?;
+        if crate::opfs::active_board() != topic {
+            // Switched mid-move: a file just moved is in `topic`'s storage, and
+            // syncs to its peers when the page next connects to it — never push
+            // it into the board now live.
+            restored.extend(moved.map(|_| path));
+            break;
+        }
+        if let Some(text) = moved {
+            crate::tree_sync::push(&path, text.as_bytes());
+            restored.push(path);
+        }
+    }
+    Ok(restored)
 }
 
 /// An opaque id (hex) of the board the file API currently addresses. It changes

@@ -9,6 +9,7 @@ import {
   deviceHandle,
   deviceLabel,
   type HistoryEvent,
+  isoFromFileStamp,
   isWellFormedEvent,
   keepIdentity,
   knownTitles,
@@ -27,6 +28,10 @@ Deno.test("relativeTime", () => {
   assert.equal(relativeTime("2026-07-17T12:00:00Z", NOW), "3 days ago");
   assert.equal(relativeTime("2026-07-01T12:00:00Z", NOW), "2026-07-01");
   assert.equal(relativeTime("bogus", NOW), "bogus");
+  // The future: a little clock skew still reads "just now"; far ahead shows the date.
+  assert.equal(relativeTime("2026-07-20T12:00:30Z", NOW), "just now");
+  assert.equal(relativeTime("2026-07-20T12:05:00Z", NOW), "2026-07-20");
+  assert.equal(relativeTime("2027-01-01T00:00:00Z", NOW), "2027-01-01");
   assert.equal(relativeTime(new Date(NOW + 10_000).toISOString(), NOW), "just now");
 });
 
@@ -227,6 +232,16 @@ Deno.test("absoluteTime — local date-time, raw string when unparseable", () =>
   const ts = "2026-07-20T12:00:00Z";
   assert.equal(absoluteTime(ts), new Date(ts).toLocaleString());
   assert.notEqual(absoluteTime(ts), "Invalid Date");
+});
+
+Deno.test("isoFromFileStamp", () => {
+  assert.equal(isoFromFileStamp("2026-11-23T20-39-25.925Z"), "2026-11-23T20:39:25.925Z");
+  assert.equal(isoFromFileStamp("2026-11-23T20-39-25Z"), "2026-11-23T20:39:25Z");
+  assert.equal(isoFromFileStamp("2026-11-23T20:39:25.925Z"), "2026-11-23T20:39:25.925Z");
+  assert.equal(isoFromFileStamp("bogus"), "bogus");
+  assert.equal(isoFromFileStamp(""), "");
+  assert.equal(relativeTime(isoFromFileStamp("2026-07-20T11-55-00.000Z"), NOW), "5 min ago");
+  assert.notEqual(absoluteTime(isoFromFileStamp("2026-11-23T20-39-25.925Z")), "2026-11-23T20-39-25.925Z");
 });
 
 Deno.test("affectsEventLog — events/* and the board-switch nudge, nothing else", () => {

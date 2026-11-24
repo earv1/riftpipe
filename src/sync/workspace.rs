@@ -108,6 +108,11 @@ pub struct Tombstone {
     /// Loop guard: one re-assert per heartbeat (in-memory only).
     #[serde(skip)]
     pub reasserted: bool,
+    /// An `EMPTY_CONTENT` for this path was already answered with the delete
+    /// this session (in-memory only): the next one means the peer kept its
+    /// empty file over our deletion, and resurrects it (`folder::delta_for_tombstone`).
+    #[serde(skip)]
+    pub empty_challenged: bool,
 }
 
 /// Folder index file (inside the root; dot-prefixed so the scan never
@@ -166,6 +171,10 @@ pub struct Workspace {
     resources: HashMap<String, Resource>,
     tombstones: HashMap<String, Tombstone>,
     dirty: bool,
+    /// Paths the peer is known to hold empty this session — we sent their
+    /// EMPTY_CONTENT, or received it (`folder::apply_inbound`) — so converged
+    /// peers stay quiet.
+    empty_announced: std::collections::HashSet<String>,
 }
 
 impl Workspace {
@@ -180,6 +189,7 @@ impl Workspace {
             resources: HashMap::new(),
             tombstones: HashMap::new(),
             dirty: false,
+            empty_announced: std::collections::HashSet::new(),
         };
         for rel in ws.scan_disk()? {
             ws.create(&rel);
@@ -226,14 +236,19 @@ impl Workspace {
         self.resources.get_mut(rel)
     }
 
-    /// File mode only: pick up files created on disk since the last scan.
+    /// Pick up files created on disk since the last scan. Under global
+    /// `--memory`, only paths a `backing = "file"` rule pins to disk (the rest
+    /// are RAM-backed and read disk once, at startup, as a seed).
     /// Returns the newly-added paths.
     pub fn refresh_disk(&mut self) -> std::io::Result<Vec<String>> {
-        if self.memory {
-            return Ok(Vec::new());
-        }
         let mut added = Vec::new();
+        if self.memory && !self.manifest.has_file_rule() {
+            return Ok(added); // nothing is file-backed: no walk
+        }
         for rel in self.scan_disk()? {
+            if self.memory && self.manifest.backing_for(&rel) != Some(BackingChoice::File) {
+                continue;
+            }
             if !self.resources.contains_key(&rel) {
                 self.create(&rel);
                 if self.resources.contains_key(&rel) {
@@ -271,6 +286,21 @@ impl Workspace {
         self.dirty = true;
     }
 
+    /// A new link session starts: the peer may lack any empty file again, and
+    /// every tombstone's EMPTY_CONTENT challenge starts over.
+    pub fn begin_session(&mut self) {
+        self.empty_announced.clear();
+        for t in self.tombstones.values_mut() {
+            t.empty_challenged = false;
+        }
+    }
+
+    /// Record that the peer holds `rel` empty this session (its EMPTY_CONTENT went
+    /// out or came in); true the first time.
+    pub fn note_empty_announced(&mut self, rel: &str) -> bool {
+        self.empty_announced.insert(rel.to_string())
+    }
+
     /// Clear every tombstone's re-assert guard — called once per heartbeat.
     pub fn rearm_tombstones(&mut self) {
         for t in self.tombstones.values_mut() {
@@ -295,6 +325,7 @@ impl Workspace {
             seen: res.seen,
             prior: res.superseded,
             reasserted: false,
+            empty_challenged: false,
         };
         self.tombstones.insert(rel.to_string(), t.clone());
         self.dirty = true;
@@ -318,7 +349,7 @@ impl Workspace {
         for h in seen {
             push_seen(&mut merged, *h);
         }
-        let mut t = Tombstone { ids: Vec::new(), seen: merged, prior, reasserted: false };
+        let mut t = Tombstone { ids: Vec::new(), seen: merged, prior, reasserted: false, empty_challenged: false };
         for id in ids {
             push_deletion_id(&mut t.ids, *id);
         }
@@ -439,7 +470,7 @@ impl Workspace {
                 // Live last run, gone now: deleted while we were offline. Same
                 // deterministic id the live delete would have minted.
                 let ids = vec![deletion_id(&rel, &e.seen, &e.superseded)];
-                let t = Tombstone { ids, seen: e.seen, prior: e.superseded, reasserted: false };
+                let t = Tombstone { ids, seen: e.seen, prior: e.superseded, reasserted: false, empty_challenged: false };
                 self.tombstones.insert(rel, t);
                 self.dirty = true;
             } // else: on disk but no resource (e.g. manifest now maps it to a stub) — leave it alone
@@ -629,6 +660,48 @@ mod tests {
         assert!(!names.contains(&"docs/keep.md".to_string()), "file-ruled stays off the registry");
         ws.get_mut("docs/keep.md").unwrap().backing.store(b"# still disk");
         assert_eq!(std::fs::read(root.join("docs/keep.md")).unwrap(), b"# still disk");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn memory_mode_picks_up_new_files_under_a_file_rule() {
+        let manifest = Manifest::parse(
+            r#"
+            default = "rsync-file"
+            [[rule]]
+            glob = "docs/**"
+            algo = "rsync-file"
+            backing = "file"
+            "#,
+        )
+        .unwrap();
+        let root = unique_dir("mem-file-rule");
+        let mut ws = Workspace::new(&root, manifest, true).unwrap();
+        std::fs::write(root.join("docs/new.bin"), b"later").unwrap();
+        std::fs::write(root.join("state/ram.bin"), b"not a seed: created after startup").unwrap();
+        let added = ws.refresh_disk().unwrap();
+        assert_eq!(added, vec!["docs/new.bin".to_string()]);
+        assert!(ws.get_mut("docs/new.bin").unwrap().backing.on_disk(), "file-ruled → file backing");
+        assert!(ws.get_mut("state/ram.bin").is_none(), "memory-backed paths only seed at startup");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Under `--memory` with no `backing = "file"` rule, a rescan has nothing
+    /// to pick up, so it doesn't walk the tree at all (an unreadable directory
+    /// would fail a walk).
+    #[cfg(unix)]
+    #[test]
+    fn memory_mode_without_a_file_rule_skips_the_rescan_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = unique_dir("mem-no-file-rule");
+        let mut ws = Workspace::new(&root, Manifest::default(), true).unwrap();
+        std::fs::write(root.join("docs/new.bin"), b"later").unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let rescan = ws.refresh_disk();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(rescan.unwrap(), Vec::<String>::new());
         std::fs::remove_dir_all(&root).ok();
     }
 
