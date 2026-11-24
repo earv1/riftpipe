@@ -2,17 +2,18 @@
 
 Originally written against `iroh-gossip` 0.101.0 (`src/net.rs`,
 `src/proto/hyparview.rs`, `src/proto/plumtree.rs`). Rechecked against 0.103.0
-(see [Status in 0.103.0](#status-in-01030)). Workarounds live in
-`core::reconnect::SwapRejoin` (used by `src/sync/mesh.rs` and `web/src/gossip.rs`)
-and in the mesh drivers' reply scope (`src/sync/tree.rs` `Outbound`,
-`web/src/gossip.rs`).
+(see [Status in 0.103.0](#status-in-01030)). The workaround for problem 1
+(`core::reconnect::SwapRejoin`) was removed after the upgrade; the one for
+problem 2 lives in the mesh drivers' scopes (`src/sync/tree.rs` `Outbound`,
+`neighbor_up_catchup` in `src/sync/mesh.rs` and `web/src/gossip.rs`,
+`core::antientropy::AE_ESCALATE_AFTER`).
 
 ## Status in 0.103.0
 
 | Problem | 0.103.0 | Our workaround |
 |---|---|---|
-| 1. stale `pending_neighbor_requests` silences the reply to a restarted peer's `Join` | **fixed** (since 0.102.0) | `SwapRejoin` — now a no-op |
-| 2. `Scope::Neighbors` skips lazy peers; fresh neighbors are pruned to lazy | **not fixed** | replies to a `Hello` go swarm-wide — still needed |
+| 1. stale `pending_neighbor_requests` silences the reply to a restarted peer's `Join` | **fixed** (since 0.102.0) | `SwapRejoin` — was a no-op, removed |
+| 2. `Scope::Neighbors` skips lazy peers; fresh neighbors are pruned to lazy | **not fixed** | `Hello` replies, the NeighborUp `Hello` and escalated anti-entropy rounds go swarm-wide |
 | the connection swap itself is silent (no `NeighborDown`/`NeighborUp`) | unchanged | — |
 
 ### Problem 1: fixed
@@ -88,9 +89,10 @@ guess, not a traced cause. The lazy-lazy edge can form on 0.101 too.
 
 ### What to do with the workarounds
 
-- `SwapRejoin`: remove it (core, `src/sync/mesh.rs`, `web/src/gossip.rs`, and the
-  `GossipAccept` wrappers that only feed it). Problem 1 is fixed upstream, and
-  the workaround cannot fire any more.
+- `SwapRejoin`: removed (core, `src/sync/mesh.rs`, `web/src/gossip.rs`, and the
+  `GossipAccept` wrappers that only fed it). Problem 1 is fixed upstream, and
+  the workaround could not fire any more. With it disabled, `run-reconnect.sh`
+  (host reload) and `run-cli-host-restart.sh` passed 9/10 and 5/5 (the one failure, a host-reload event log that did not converge in 60 s, is unrelated: the re-Join it would have sent is dropped as "already a neighbor"; with `SwapRejoin` still in, run-reconnect.sh passed 5/5).
 - Swarm-wide replies to a `Hello`: keep them until upstream fixes problem 2.
 - Done: the catch-up `Hello` sent on `NeighborUp` goes swarm-wide as well (on
   a lazy-lazy edge a neighbors-only request is lost, and with it the reply), and

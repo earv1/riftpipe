@@ -74,19 +74,15 @@ sense to do it, not strict priority.
   - *Host finds its joiners (D3):* a restarted host dials its PeerBook at subscribe
     time, and every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided
     reconnect still pulls the other side's gap edits.
-  - *Swapped-connection re-Join (`core::reconnect::SwapRejoin`):* iroh-gossip's
-    hyparview leaves the peer that sent the last `Neighbor` of a handshake
-    (normally the joiner) with a stale `pending_neighbor_requests` entry. When the
-    other side restarts under the same key within the QUIC idle timeout and
-    re-dials, gossip silently swaps the connection in (no NeighborDown/Up), and the
-    joiner's reply to the new `Join` is suppressed by that stale entry — the
-    restarted host never gets a NeighborUp, the joiner never notices the loss, and
-    nothing syncs. Both drivers wrap the gossip protocol handler to see each
-    accepted connection's remote id; a connection from a *current neighbor* queues
-    a re-Join of it (≥0.5 s later, at most once per peer per 5 s, one log line).
-    Proven by `tests/mesh.rs::mesh_host_crash_restart_resyncs_gap_edits` (a
-    SIGKILLed CLI host; fails without the fix) and `run-reconnect.sh` /
-    `run-cli-host-restart.sh`. An upstream iroh-gossip fix would make it moot.
+  - *Swapped-connection re-Join (removed):* up to iroh-gossip 0.101 a peer that
+    restarted under the same key and re-dialed within the QUIC idle timeout never
+    got a NeighborUp: gossip swapped the connection in silently, and a stale
+    hyparview `pending_neighbor_requests` entry suppressed the reply to its
+    `Join`. A `SwapRejoin` workaround re-Joined such a neighbor. iroh-gossip 0.102
+    clears the stale entry on `Join` (and ignores a `Join` to a current neighbor,
+    which made the workaround a no-op), so it was removed with the 0.103 upgrade.
+    `tests/mesh.rs::mesh_host_crash_restart_resyncs_gap_edits` (a SIGKILLed CLI
+    host), `run-reconnect.sh` and `run-cli-host-restart.sh` cover the case.
   - *Hello replies go swarm-wide (native):* iroh-gossip sends `broadcast_neighbors`
     (Scope::Neighbors) to plumtree's EAGER peers only; lazy peers get nothing, not
     even an `IHave`. In a mesh with a cycle, plumtree prunes a fresh neighbor to lazy
@@ -133,7 +129,7 @@ sense to do it, not strict priority.
     (kanban renders a pill), `[mesh] status=<s> peers=<n>` lines natively.
   - *Wire (D7):* unchanged, no `PROTOCOL_VERSION` bump; the `DurablePath` disk
     format is pinned by `durable_record_layout_is_pinned`.
-  - *Tests:* `core::reconnect` (incl. `SwapRejoin`) + `core::sync` durable/restore
+  - *Tests:* `core::reconnect` + `core::sync` durable/restore
     unit tests (incl. `host_restart_then_hello_pulls_a_joiners_gap_edits`),
     `sync::tree` record tests,
     `tests/mesh.rs::mesh_host_restart_resyncs_gap_edits` and

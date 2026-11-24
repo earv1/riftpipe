@@ -247,13 +247,13 @@ iroh-gossip topic. When one of them reloads or restarts, it comes back as the
 or `<dir>/.riftpipe-host`), and its per-path sync history persists in the
 never-synced `.riftpipe-sync/` dir and is restored before the mesh starts. A
 restricted peer likewise restores its trust log and verified epoch announces
-(`auth.state`) first, so a revoked device stays revoked. A `Hello` on every
-`NeighborUp` makes a one-sided reconnect pull what the other
-side has and we lack; a neighbor that re-dials us after a same-key restart is
-re-Joined, because iroh-gossip would otherwise leave the restarted side without
-a NeighborUp (`core::reconnect::SwapRejoin` documents the hyparview cause).
-Policy (backoff, peer book, swap re-Join, link state) lives in
-`core::reconnect`; both drivers (`src/sync/mesh.rs`, `web/src/gossip.rs`) apply it.
+(`auth.state`) first, so a revoked device stays revoked. A swarm-wide `Hello` on
+every `NeighborUp` makes a one-sided reconnect pull what the other side has and
+we lack. A neighbor that re-dials us after a same-key restart is swapped in
+silently by iroh-gossip (no NeighborDown/Up on our side); the restarted side's
+`Join` is answered (iroh-gossip ≥ 0.102), so it gets its NeighborUp and sends
+that `Hello`. Policy (backoff, peer book, link state) lives in `core::reconnect`;
+both drivers (`src/sync/mesh.rs`, `web/src/gossip.rs`) apply it.
 
 **Anti-entropy.** Between reconnects, any broadcast gossip drops is repaired
 by periodic `Hello`s to direct neighbors (`core::antientropy`: jittered, 2 s
@@ -275,10 +275,9 @@ sequenceDiagram
     Note over H: H reloads / restarts — J keeps editing (gap edits)
     Note over H: restore the Syncer from .riftpipe-sync records<br/>(same CRDT history + LWW versions) · same key ⇒ same EndpointId · same secret ⇒ same topic
     H->>J: subscribe with its PeerBook ⇒ dial J by id
-    Note over J: gossip silently swaps in H's new connection<br/>a stale hyparview pending entry<br/>suppresses J's reply to H's Join
-    Note over J: SwapRejoin: a new connection from<br/>a CURRENT neighbor ⇒ re-Join it
-    J->>H: Join ⇒ NeighborUp on H
-    H->>J: Hello (version vectors + LWW inventory) + full_state
+    Note over J: gossip silently swaps in H's new connection<br/>(no NeighborDown/Up on J)
+    J->>H: Neighbor (reply to H's Join) ⇒ NeighborUp on H
+    H->>J: Hello, swarm-wide (version vectors + LWW inventory) + full_state
     J->>H: reply to the Hello — exactly the gap ops / newer LWW files H lacks
     alt H never reaches J (J noticed the loss first)
         Note over J: NeighborDown ⇒ status reconnecting<br/>backoff rejoin to bootstrap + PeerBook (1 s, ×2, capped 16 s)

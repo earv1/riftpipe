@@ -563,10 +563,11 @@ async fn mesh_host_restart_resyncs_gap_edits() {
 /// A host that CRASHES (a killed `connect --accept` process: no QUIC close, so
 /// the joiner still holds the dead connection) and restarts within the idle
 /// timeout. The restarted host re-dials the joiner, whose gossip silently swaps
-/// the connection in while hyparview's stale `pending_neighbor_requests` entry
-/// suppresses its `Neighbor` reply — so without `SwapRejoin` the host never
-/// gets a NeighborUp and the gap edits never arrive. The joiner must notice
-/// the swapped-in connection and re-Join.
+/// the connection in (no NeighborDown/Up on the joiner). Up to iroh-gossip 0.101
+/// hyparview's stale `pending_neighbor_requests` entry then suppressed the
+/// joiner's `Neighbor` reply, so the host never got a NeighborUp and needed our
+/// `SwapRejoin` workaround; since 0.102 the `Join` is answered, the host gets its
+/// NeighborUp, and its `Hello` pulls the gap edits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_host_crash_restart_resyncs_gap_edits() {
     const RESTART_BUDGET: Duration = Duration::from_secs(90);
