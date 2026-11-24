@@ -855,6 +855,34 @@ mod tests {
         race_setup(EditOp::Snapshot { text: "helloX".into() });
     }
 
+    /// The bridge's desync recovery: a batch fails to apply, the bridge rolls it
+    /// back and resends its text acked at the last batch it fully applied (0).
+    /// The core then re-sends the batch; acking the failed batch instead would
+    /// make the snapshot delete the remote insert.
+    #[test]
+    fn v2_resync_at_the_last_applied_ack_redraws_the_failed_batch() {
+        let resync = |ack: u64| {
+            let mut remote = PipePeer::new("remote");
+            let mut core = PipePeer::new_v2("core");
+            let snap = |ack| FrontendMsg::Snapshot { text: "ab".into(), ack: Some(ack) };
+            assert!(core.apply_frontend(snap(0)).is_none());
+            remote.merge_remote(&core.encode_since_sent());
+            remote.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+            let failed = core.merge_remote_v2(&remote.encode_since_sent()).expect("batch");
+            assert!(matches!(failed, CoreMsg::Batch { seq: 1, lseq: 1, .. }));
+            let reply = core.apply_frontend(snap(ack));
+            (core.content(), reply)
+        };
+        let (content, reply) = resync(0);
+        assert_eq!(content, "Rab");
+        assert_eq!(
+            reply,
+            Some(CoreMsg::Batch { seq: 2, lseq: 2, ops: vec![EditOp::Insert { pos: 0, text: "R".into() }] })
+        );
+        let (content, _) = resync(1);
+        assert_eq!(content, "ab", "acking the failed batch reverts it");
+    }
+
     #[test]
     fn v1_snapshot_race_still_clobbers() {
         let mut c = PipePeer::new("c");

@@ -345,13 +345,20 @@ function Bridge:receive(line)
     self.stale = self.stale + 1 -- made before our latest edit; the core re-sends
     return
   end
+  local prev = self:text()
   local ok3, err = self:apply_ops(msg.ops)
-  self.applied = msg.seq
-  if not ok3 then
-    self.desyncs = self.desyncs + 1
-    vim.notify("riftpipe: bridge desync (" .. tostring(err) .. ") — resyncing", vim.log.levels.WARN)
-    self:send_snapshot(true)
+  if ok3 then
+    self.applied = msg.seq
+    return
   end
+  -- Roll the partial batch back and resync from the last batch fully applied:
+  -- the core diffs this snapshot against that version (a no-op) and re-sends
+  -- everything since as a correction computed from exact texts. Acking the
+  -- failed batch instead would revert its unapplied part for every peer.
+  self.desyncs = self.desyncs + 1
+  vim.notify("riftpipe: bridge desync (" .. tostring(err) .. ") — resyncing", vim.log.levels.WARN)
+  self:apply_ops({ { op = "snapshot", text = prev } })
+  self:send_snapshot(true)
 end
 
 function M.attach(buf, transport, opts)

@@ -93,10 +93,17 @@ test("multibyte positions", function()
   eq(buftext(buf), "aéXb")
 end)
 
-test("out-of-range batch: desync -> acked snapshot resync", function()
+test("out-of-range batch: desync -> roll back, snapshot acked at the last good batch", function()
   local buf, b, out = setup({ "ab" })
-  b:receive(batch(b, 1, { { op = "delete", pos = 1, len = 50 } }))
-  eq(b.desyncs, 1); eq(out[#out].op, "snapshot"); eq(out[#out].ack, 1); eq(b:text(), buftext(buf))
+  b:receive(batch(b, 1, { { op = "insert", pos = 0, text = "Q" } }))
+  eq(buftext(buf), "Qab"); eq(b.applied, 1)
+  -- the first op applies, the second fails: the partial batch must not stick
+  b:receive(batch(b, 2, { { op = "insert", pos = 0, text = "R" }, { op = "delete", pos = 1, len = 50 } }))
+  eq(b.desyncs, 1); eq(buftext(buf), "Qab", "rolled back"); eq(b:text(), buftext(buf)); eq(b.applied, 1)
+  eq(out[#out].op, "snapshot"); eq(out[#out].text, "Qab"); eq(out[#out].ack, 1, "acks the last fully applied batch")
+  -- the core's correction (lseq == sent) applies
+  b:receive(batch(b, 3, { { op = "insert", pos = 0, text = "R" } }))
+  eq(buftext(buf), "RQab"); eq(b.applied, 3)
 end)
 
 test("legacy line before hello -> snapshot fallback", function()
