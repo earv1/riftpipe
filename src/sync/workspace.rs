@@ -226,14 +226,16 @@ impl Workspace {
         self.resources.get_mut(rel)
     }
 
-    /// File mode only: pick up files created on disk since the last scan.
+    /// Pick up files created on disk since the last scan. Under global
+    /// `--memory`, only paths a `backing = "file"` rule pins to disk (the rest
+    /// are RAM-backed and read disk once, at startup, as a seed).
     /// Returns the newly-added paths.
     pub fn refresh_disk(&mut self) -> std::io::Result<Vec<String>> {
-        if self.memory {
-            return Ok(Vec::new());
-        }
         let mut added = Vec::new();
         for rel in self.scan_disk()? {
+            if self.memory && self.manifest.backing_for(&rel) != Some(BackingChoice::File) {
+                continue;
+            }
             if !self.resources.contains_key(&rel) {
                 self.create(&rel);
                 if self.resources.contains_key(&rel) {
@@ -629,6 +631,29 @@ mod tests {
         assert!(!names.contains(&"docs/keep.md".to_string()), "file-ruled stays off the registry");
         ws.get_mut("docs/keep.md").unwrap().backing.store(b"# still disk");
         assert_eq!(std::fs::read(root.join("docs/keep.md")).unwrap(), b"# still disk");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn memory_mode_picks_up_new_files_under_a_file_rule() {
+        let manifest = Manifest::parse(
+            r#"
+            default = "rsync-file"
+            [[rule]]
+            glob = "docs/**"
+            algo = "rsync-file"
+            backing = "file"
+            "#,
+        )
+        .unwrap();
+        let root = unique_dir("mem-file-rule");
+        let mut ws = Workspace::new(&root, manifest, true).unwrap();
+        std::fs::write(root.join("docs/new.bin"), b"later").unwrap();
+        std::fs::write(root.join("state/ram.bin"), b"not a seed: created after startup").unwrap();
+        let added = ws.refresh_disk().unwrap();
+        assert_eq!(added, vec!["docs/new.bin".to_string()]);
+        assert!(ws.get_mut("docs/new.bin").unwrap().backing.on_disk(), "file-ruled → file backing");
+        assert!(ws.get_mut("state/ram.bin").is_none(), "memory-backed paths only seed at startup");
         std::fs::remove_dir_all(&root).ok();
     }
 
