@@ -9,10 +9,10 @@
 //! - received `Sync` → merge via the shared `Syncer`, persist, broadcast replies
 //!   (on a restricted board content travels as epoch-`Sealed`; see `TreePeer`)
 //! - `NeighborUp` → trust log + epoch announces, our whole tree (`full_state`), a
-//!   `Hello` (so a one-sided reconnect also pulls what WE lack), and a `Presence`
-//! - a `Hello`'s replies go to the whole swarm (the browser still sends them
-//!   neighbors-only): iroh-gossip's neighbors scope misses a peer plumtree holds as
-//!   lazy — see `tree::Outbound`
+//!   swarm-wide `Hello` (so a one-sided reconnect also pulls what WE lack), and a
+//!   `Presence` — see `neighbor_up_catchup`
+//! - a `Hello`'s replies go to the whole swarm: iroh-gossip's neighbors scope
+//!   misses a peer plumtree holds as lazy — see `tree::Outbound`
 //! - `NeighborDown` → drop the neighbor + re-broadcast `Presence`; total neighbor
 //!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`)
 //! - local file change → `.md` as text CRDT, else LWW with a ms timestamp
@@ -26,7 +26,8 @@
 //! - periodic anti-entropy: a jittered, backing-off `Hello` to direct neighbors
 //!   (`core::antientropy`) repairs any dropped broadcast; gossip `Lagged`, a
 //!   dropped partial chunked message, or a shed queued message force a round.
-//!   Replies to a `Hello` go swarm-wide (see `SyncMsg::Hello`)
+//!   A round goes swarm-wide once a neighbor left `AE_ESCALATE_AFTER` rounds
+//!   unanswered. Replies to a `Hello` go swarm-wide (see `SyncMsg::Hello`)
 //! - one outbound queue (`core::outqueue`): whole messages in order, so a
 //!   message's chunk frames go out back-to-back; a queued LWW update is replaced
 //!   by a newer one for the same path
@@ -512,11 +513,6 @@ impl Out {
     fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
-    /// Direct neighbors only (plumtree-eager ones — iroh-gossip skips lazy peers):
-    /// the `NeighborUp` catch-up and anti-entropy Hellos.
-    fn neighbors(&self, m: &MeshMsg) {
-        self.push(Scope::Neighbors, None, m)
-    }
 }
 
 /// Aborts the drain task when `run` ends, however it ends.
@@ -868,9 +864,11 @@ pub async fn run(
                     ae.on_loss(now);
                 }
                 let neighbors: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
-                if ae.poll(now, peer.generation(), &neighbors) {
+                // Neighbors-only, or swarm-wide once a neighbor stayed silent (see
+                // `AE_ESCALATE_AFTER`).
+                if let Some(scope) = ae.poll(now, peer.generation(), &neighbors) {
                     if let Some(mm) = peer.sign_mesh(peer.hello()) {
-                        out.neighbors(&mm);
+                        out.push(scope, None, &mm);
                     }
                 }
             }
@@ -930,7 +928,10 @@ pub async fn run(
                                 if auth_msg {
                                     sync_state(peer, dir, &mut last_state);
                                 }
-                                if let Some(c) = ob.hello {
+                                // Only a Hello straight from its sender says how that
+                                // neighbor compares to us: a relayed (swarm) one names
+                                // the relayer in `delivered_from`.
+                                if let (Some(c), true) = (ob.hello, m.scope.is_direct()) {
                                     ae.on_hello(ae_now(), from, c.consistent());
                                 }
                                 for (key, r) in ob.keyed_swarm() {
@@ -941,37 +942,10 @@ pub async fn run(
                     }
                     Event::NeighborUp(id) => {
                         eprintln!("[mesh] neighbor up: {id}");
-                        // Announce our protocol version BEFORE the Presence —
-                        // that ordering is what lets peers deduce "Presence
-                        // but no Version = pre-versioning peer".
-                        out.swarm(&MeshMsg::Version { id: my_id_bytes, proto: PROTOCOL_VERSION });
-                        // Catch the new neighbor up: first the trust log and the
-                        // epoch announces (so it learns the authorized set and
-                        // any wrapped keys — gossip is ephemeral), then our whole
-                        // tree. Direct neighbors only.
-                        for m in peer.auth_catchup() {
-                            out.neighbors(&m);
-                        }
-                        // A restricted peer without the current key asks the
-                        // WHOLE swarm: the Admin who can wrap it may not be a
-                        // direct neighbor.
-                        if let Some(r) = peer.read_request() {
-                            out.swarm(&r);
-                        }
-                        // A Hello makes a one-sided reconnect bidirectional: the
-                        // peer replies with what WE lack (e.g. its gap edits
-                        // while we were down). iroh-gossip emits NeighborUp only
-                        // on the side that sees a new active peer.
-                        if let Some(mm) = peer.sign_mesh(peer.hello()) {
-                            out.neighbors(&mm);
+                        for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes) {
+                            out.push(scope, key, &m);
                         }
                         ae.on_sent(ae_now());
-                        for msg in peer.full_state() {
-                            let key = coalesce_key(&msg);
-                            if let Some(mm) = peer.sign_mesh(msg) {
-                                out.push(Scope::Neighbors, key, &mm);
-                            }
-                        }
                         let list: Vec<[u8; 32]> =
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());
@@ -1008,9 +982,64 @@ pub async fn run(
     }
 }
 
+/// What we send when a neighbor comes up, in send order, each with its scope and
+/// outbound-queue coalescing key:
+/// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
+///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
+///   peer";
+/// - the trust log and epoch announces, then our whole tree (neighbors): gossip is
+///   ephemeral, so a new neighbor learns the authorized set, any wrapped keys and
+///   the content from us;
+/// - our read request while restricted and keyless (swarm): the Admin who can wrap
+///   us may not be a direct neighbor;
+/// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
+///   made while we were down. iroh-gossip emits NeighborUp only on the side that
+///   sees a new active peer, and a neighbors-only Hello reaches only
+///   plumtree-eager peers: after a restart both ends of an edge can hold each
+///   other lazy, and the Hello would never arrive (see
+///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
+fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
+    out.extend(peer.auth_catchup().into_iter().map(|m| (Scope::Neighbors, None, m)));
+    out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
+    out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
+    for msg in peer.full_state() {
+        let key = coalesce_key(&msg);
+        out.extend(peer.sign_mesh(msg).map(|m| (Scope::Neighbors, key, m)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riftpipe_core::sync::SyncMsg;
+
+    /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
+    /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.
+    #[test]
+    fn neighbor_up_hello_goes_swarm_wide() {
+        let d = dir("neighbor-up");
+        std::fs::write(d.join("a.txt"), "alpha\n").unwrap();
+        let mut peer = TreePeer::new();
+        peer.seed(&d);
+        let batch = neighbor_up_catchup(&peer, [7; 32]);
+        let hellos: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. })))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert_eq!(hellos, vec![Scope::Swarm], "exactly one Hello, swarm-wide");
+        let content: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(s) if !matches!(s, SyncMsg::Hello { .. })))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert!(!content.is_empty(), "the tree goes out as catch-up");
+        assert!(content.iter().all(|s| *s == Scope::Neighbors), "full state stays neighbors-only");
+        assert!(matches!(batch[0], (Scope::Swarm, None, MeshMsg::Version { .. })), "Version first");
+        std::fs::remove_dir_all(&d).ok();
+    }
 
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("riftpipe-mesh-{}-{tag}", std::process::id()));

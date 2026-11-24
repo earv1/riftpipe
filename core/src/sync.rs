@@ -136,11 +136,13 @@ pub enum SyncMsg {
     /// Connect handshake: "here are the version vectors of the text docs I have,
     /// and the LWW versions of my structural files — reply with anything I'm
     /// missing or stale on." Sent by both peers on connect (empty lists are valid
-    /// and still solicit the other's files). On the gossip mesh a `Hello` goes to
-    /// direct neighbors only, but its replies go swarm-wide: iroh-gossip delivers a
-    /// neighbors-only message to plumtree-EAGER peers only, and the requester may
-    /// already be lazy on the replier's side (pruned right after NeighborUp, or a
-    /// stale entry after a same-key restart), so a neighbors-only reply can miss it.
+    /// and still solicit the other's files). On the gossip mesh an anti-entropy
+    /// `Hello` goes to direct neighbors, but the `NeighborUp` one, an escalated
+    /// anti-entropy round, and every reply go swarm-wide: iroh-gossip delivers a
+    /// neighbors-only message to plumtree-EAGER peers only, and the other side may
+    /// already be lazy (pruned right after NeighborUp, or a stale entry after a
+    /// same-key restart — both ends of an edge can be), so a neighbors-only message
+    /// can miss it.
     Hello { versions: Vec<(String, Vv)>, lww_versions: Vec<(String, u64)> },
     /// A text delta: the ops the recipient lacks for `path`, the sender's version
     /// vector (so the recipient learns what the sender has), and the doc's origin

@@ -12,15 +12,16 @@
 //! secret, so the relay and non-holders see only ciphertext.
 //!
 //! A restarted peer re-dials its remembered peers; total neighbor loss retries
-//! with backoff; NeighborUp sends a Hello so a one-sided reconnect pulls the
-//! other side's missed edits; a current neighbor that re-dials us (it restarted
+//! with backoff; NeighborUp sends a swarm-wide Hello so a one-sided reconnect
+//! pulls the other side's missed edits (`neighbor_up_catchup`); a current neighbor that re-dials us (it restarted
 //! under the same key) is re-Joined (`SwapRejoin`: hyparview stale-pending
 //! workaround).
 //!
 //! Periodic anti-entropy (`core::antientropy`): a jittered, backing-off `Hello`
 //! to direct neighbors repairs any dropped broadcast; gossip `Lagged`, a dropped
-//! partial chunked message, or a shed queued message force a round. Replies to a
-//! `Hello` go swarm-wide (see `SyncMsg::Hello`). Every send
+//! partial chunked message, or a shed queued message force a round, and a round
+//! goes swarm-wide once a neighbor left `AE_ESCALATE_AFTER` rounds unanswered.
+//! Replies to a `Hello` go swarm-wide (see `SyncMsg::Hello`). Every send
 //! goes through ONE ordered outbound queue (`core::outqueue`) drained by one
 //! task, so a message's chunk frames go out back-to-back and a queued LWW update
 //! is replaced by a newer one for the same path. `meshStats()` reports both.
@@ -1114,11 +1115,6 @@ impl Out {
     fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
-    /// Direct neighbors only (plumtree-eager ones — iroh-gossip skips lazy peers):
-    /// the `NeighborUp` catch-up and anti-entropy Hellos.
-    fn neighbors(&self, m: &MeshMsg) {
-        self.push(Scope::Neighbors, None, m)
-    }
     fn swarm_all(&self, msgs: Vec<MeshMsg>) {
         for m in &msgs {
             self.swarm(m)
@@ -1439,11 +1435,13 @@ impl GossipTreeSync {
                         }
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
-                        if ae.poll(now, gen, &nbrs) {
+                        // Neighbors-only, or swarm-wide once a neighbor stayed
+                        // silent (see `AE_ESCALATE_AFTER`).
+                        if let Some(scope) = ae.poll(now, gen, &nbrs) {
                             let hello = sy.borrow().hello();
                             let mm = au.borrow().sign(hello);
                             if let Some(mm) = mm {
-                                out.neighbors(&mm);
+                                out.push(scope, None, &mm);
                             }
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
@@ -1473,6 +1471,7 @@ impl GossipTreeSync {
                 match ev {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
+                        let direct = m.scope.is_direct();
                         // Open the sealed frame (an outsider's or a corrupt frame
                         // won't decrypt — drop it). Then plain frames pass through
                         // and chunk frames buffer until whole.
@@ -1516,7 +1515,10 @@ impl GossipTreeSync {
                                 for msg in acc.apply {
                                     // An applied Hello feeds anti-entropy: does the
                                     // sender agree with us, or must one side catch up?
-                                    let cmp = sy.borrow().compare_hello(&msg);
+                                    // Only a Hello straight from its sender says how
+                                    // that neighbor compares to us: a relayed (swarm)
+                                    // one names the relayer in `delivered_from`.
+                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
                                     if let Some(c) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c.consistent());
                                     }
@@ -1549,43 +1551,11 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
-                        // Announce our protocol version BEFORE the Presence —
-                        // that ordering is what lets peers deduce "Presence
-                        // but no Version = pre-versioning peer".
-                        let ours = riftpipe_core::sync::PROTOCOL_VERSION;
-                        out.swarm(&MeshMsg::Version { id: my_id, proto: ours });
-                        // Catch the new neighbor up: the trust log first (so it
-                        // learns the authorized set — gossip is ephemeral), then
-                        // the epoch announces, then our whole (signed, sealed)
-                        // tree. Direct neighbors only — except our read request
-                        // (approved but keyless), which goes to the whole swarm
-                        // since the admin may not be a direct neighbor.
-                        let catchup = au.borrow().catchup();
-                        for m in catchup {
-                            out.neighbors(&m);
-                        }
-                        let rr = au.borrow().read_request();
-                        if let Some(r) = rr {
-                            out.swarm(&r);
-                        }
-                        // A Hello makes a one-sided reconnect bidirectional: the
-                        // peer replies with what WE lack (e.g. its gap edits while
-                        // we were down). iroh-gossip emits NeighborUp only on the
-                        // side that sees a new active peer.
-                        let hello = sy.borrow().hello();
-                        let mm = au.borrow().sign(hello);
-                        if let Some(mm) = mm {
-                            out.neighbors(&mm);
+                        let batch = neighbor_up_catchup(&au.borrow(), &sy.borrow(), my_id);
+                        for (scope, key, m) in batch {
+                            out.push(scope, key, &m);
                         }
                         ae.on_sent(js_sys::Date::now() as u64);
-                        let full = sy.borrow().full_state();
-                        for msg in full {
-                            let key = coalesce_key(&msg);
-                            let mm = au.borrow().sign(msg);
-                            if let Some(mm) = mm {
-                                out.push(Scope::Neighbors, key, &mm);
-                            }
-                        }
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
                         rt.borrow_mut().insert(my_id, list.clone());
@@ -2106,10 +2076,64 @@ pub fn routing_map() -> String {
     })
 }
 
+/// What we send when a neighbor comes up, in send order, each with its scope and
+/// outbound-queue coalescing key:
+/// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
+///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
+///   peer";
+/// - the trust log, then the epoch announces, then our whole (signed, sealed) tree
+///   (neighbors): gossip is ephemeral, so a new neighbor learns the authorized set,
+///   any wrapped keys and the content from us;
+/// - our read request while approved but keyless (swarm): the admin may not be a
+///   direct neighbor;
+/// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
+///   made while we were down. iroh-gossip emits NeighborUp only on the side that
+///   sees a new active peer, and a neighbors-only Hello reaches only
+///   plumtree-eager peers: after a restart both ends of an edge can hold each
+///   other lazy, and the Hello would never arrive (see
+///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
+fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    let ours = riftpipe_core::sync::PROTOCOL_VERSION;
+    let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
+    out.extend(au.catchup().into_iter().map(|m| (Scope::Neighbors, None, m)));
+    out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
+    out.extend(au.sign(sy.hello()).map(|h| (Scope::Swarm, None, h)));
+    for msg in sy.full_state() {
+        let key = coalesce_key(&msg);
+        out.extend(au.sign(msg).map(|m| (Scope::Neighbors, key, m)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wasm_bindgen_test::*;
+
+    /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
+    /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.
+    #[wasm_bindgen_test]
+    fn neighbor_up_hello_goes_swarm_wide() {
+        let au = Auth::load(DeviceKey::from_seed(&[71; 32]), riftpipe_core::crypto::generate_secret());
+        let mut sy = riftpipe_core::sync::Syncer::new("nu");
+        sy.local_text("a.md", "alpha\n").expect("a local edit");
+        let batch = neighbor_up_catchup(&au, &sy, [7; 32]);
+        let is_hello = |m: &MeshMsg| match m {
+            MeshMsg::Sync(s) => matches!(s, SyncMsg::Hello { .. }),
+            MeshMsg::SignedSync(w) => matches!(postcard::from_bytes(&w.payload), Ok(SyncMsg::Hello { .. })),
+            _ => false,
+        };
+        let hellos: Vec<Scope> = batch.iter().filter(|(_, _, m)| is_hello(m)).map(|(s, _, _)| *s).collect();
+        assert_eq!(hellos, vec![Scope::Swarm], "exactly one Hello, swarm-wide");
+        let content: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(_) | MeshMsg::SignedSync(_)) && !is_hello(m))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert!(!content.is_empty(), "the tree goes out as catch-up");
+        assert!(content.iter().all(|s| *s == Scope::Neighbors), "full state stays neighbors-only");
+        assert!(matches!(batch[0], (Scope::Swarm, None, MeshMsg::Version { .. })), "Version first");
+    }
 
     async fn sleep_ms(ms: u32) {
         gloo_timers::future::TimeoutFuture::new(ms).await;

@@ -1,7 +1,10 @@
 //! Anti-entropy scheduling for the gossip mesh (Trickle-style, RFC 6206 flavour):
-//! when to send our `Hello` digest to direct neighbors. Pure — callers pass ms
-//! `now`, the Syncer `generation`, the current neighbor ids, and feed back what
-//! they hear. No I/O, no clock, deterministic given the seed.
+//! when to send our `Hello` digest to direct neighbors, and when a round must go
+//! to the whole swarm instead. Pure — callers pass ms `now`, the Syncer
+//! `generation`, the current neighbor ids, and feed back what they hear. No I/O,
+//! no clock, deterministic given the seed.
+
+use crate::outqueue::Scope;
 
 pub const AE_IMIN_MS: u64 = 2_000;
 pub const AE_IMAX_MS: u64 = 128_000;
@@ -15,6 +18,12 @@ pub const AE_INCONSISTENT_GAP_MIN_MS: u64 = 8_000;
 pub const AE_LOSS_GAP_MIN_MS: u64 = 8_000;
 /// How often drivers call `poll`.
 pub const AE_TICK_MS: u64 = 250;
+/// After this many rounds that an unconfirmed neighbor left unanswered, the next
+/// round goes swarm-wide. iroh-gossip delivers a neighbors-only message to
+/// plumtree-EAGER peers only, and an edge whose ends hold each other lazy (after a
+/// silent connection swap, for one) carries none in either direction; a swarm
+/// message still crosses it, relayed or by `IHave` → `Graft`.
+pub const AE_ESCALATE_AFTER: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AeStats {
@@ -22,6 +31,8 @@ pub struct AeStats {
     pub skipped: u64,
     pub resets: u64,
     pub losses: u64,
+    /// Rounds sent swarm-wide (see [`AE_ESCALATE_AFTER`]).
+    pub escalated: u64,
 }
 
 pub struct AntiEntropy {
@@ -36,6 +47,8 @@ pub struct AntiEntropy {
     activity_first: Option<u64>,
     activity_last: u64,
     confirmed: std::collections::HashSet<[u8; 32]>,
+    /// Per unconfirmed neighbor: our rounds since we last heard a Hello from it.
+    unanswered: std::collections::HashMap<[u8; 32], u32>,
     inc_gap: u64,
     last_inc_reset: Option<u64>,
     loss_gap: u64,
@@ -57,6 +70,7 @@ impl AntiEntropy {
             activity_first: None,
             activity_last: now,
             confirmed: std::collections::HashSet::new(),
+            unanswered: std::collections::HashMap::new(),
             inc_gap: AE_INCONSISTENT_GAP_MIN_MS,
             last_inc_reset: None,
             loss_gap: AE_LOSS_GAP_MIN_MS,
@@ -127,7 +141,10 @@ impl AntiEntropy {
         }
     }
 
+    /// A Hello that came straight from neighbor `from` (not relayed: a relayed one
+    /// names the relayer, not its sender), and whether it matched our state.
     pub fn on_hello(&mut self, now: u64, from: [u8; 32], consistent: bool) {
+        self.unanswered.remove(&from);
         if consistent {
             // Unconfirmed → confirmed: one Hello back. On the other side we are
             // then already confirmed, so the exchange ends there. (While our own
@@ -157,8 +174,12 @@ impl AntiEntropy {
         }
     }
 
-    pub fn poll(&mut self, now: u64, generation: u64, neighbors: &[[u8; 32]]) -> bool {
+    /// Whether to send a Hello now, and to whom: `Some(Scope::Neighbors)` for a
+    /// normal round, `Some(Scope::Swarm)` once an unconfirmed neighbor left
+    /// [`AE_ESCALATE_AFTER`] rounds unanswered.
+    pub fn poll(&mut self, now: u64, generation: u64, neighbors: &[[u8; 32]]) -> Option<Scope> {
         self.confirmed.retain(|n| neighbors.contains(n));
+        self.unanswered.retain(|n, _| neighbors.contains(n));
         if generation != self.generation {
             self.generation = generation;
             self.changed = true;
@@ -176,20 +197,35 @@ impl AntiEntropy {
             }
         }
         if now < self.next_at {
-            return false;
+            return None;
         }
         if self.last_sent.is_some_and(|t| now < t + AE_MIN_GAP_MS) {
-            return false;
+            return None;
         }
         if neighbors.is_empty()
             || (!self.changed && !self.ack && neighbors.iter().all(|n| self.confirmed.contains(n)))
         {
             self.schedule_next(now);
             self.stats.skipped += 1;
-            return false;
+            return None;
+        }
+        let escalate = neighbors.iter().any(|n| {
+            !self.confirmed.contains(n) && self.unanswered.get(n).copied().unwrap_or(0) >= AE_ESCALATE_AFTER
+        });
+        for n in neighbors {
+            if escalate || self.confirmed.contains(n) {
+                self.unanswered.remove(n);
+            } else {
+                *self.unanswered.entry(*n).or_insert(0) += 1;
+            }
         }
         self.on_sent(now);
-        true
+        if escalate {
+            self.stats.escalated += 1;
+            Some(Scope::Swarm)
+        } else {
+            Some(Scope::Neighbors)
+        }
     }
 
     pub fn stats(&self) -> AeStats {
@@ -223,7 +259,7 @@ mod tests {
         let mut now = start;
         while now < end {
             step(now, &mut generation);
-            if ae.poll(now, generation, neighbors) {
+            if ae.poll(now, generation, neighbors).is_some() {
                 sends.push(now);
             }
             now += AE_TICK_MS;
@@ -249,6 +285,51 @@ mod tests {
         assert_min_gap(&sends);
         assert!(!sends.is_empty());
         assert!(sends[0] <= AE_IMIN_MS, "first send at {}", sends[0]);
+    }
+
+    /// The scopes of the rounds `poll` starts between `start` and `end`.
+    fn scopes(ae: &mut AntiEntropy, start: u64, end: u64, neighbors: &[[u8; 32]]) -> Vec<Scope> {
+        let mut out = Vec::new();
+        let mut now = start;
+        while now < end {
+            out.extend(ae.poll(now, 0, neighbors));
+            now += AE_TICK_MS;
+        }
+        out
+    }
+
+    /// A neighbor that never answers gets every third round swarm-wide.
+    #[test]
+    fn unanswered_neighbor_escalates_every_third_round() {
+        let mut ae = AntiEntropy::new(0, 7);
+        let got = scopes(&mut ae, 0, 600_000, &[N1]);
+        assert!(got.len() >= 6, "rounds: {got:?}");
+        for (i, s) in got.iter().enumerate() {
+            let want = if i % 3 == 2 { Scope::Swarm } else { Scope::Neighbors };
+            assert_eq!(*s, want, "round {i} of {got:?}");
+        }
+        assert_eq!(ae.stats().escalated as usize, got.len() / 3);
+    }
+
+    /// A neighbor whose Hellos we hear (consistent or not) never draws a swarm round.
+    #[test]
+    fn answered_neighbor_never_escalates() {
+        let mut ae = AntiEntropy::new(0, 7);
+        let mut now = 0;
+        let mut rounds = Vec::new();
+        while now < 600_000 {
+            if let Some(s) = ae.poll(now, 0, &[N1, N2]) {
+                rounds.push(s);
+                // N1 answers every round, mismatched; N2 confirms us once.
+                ae.on_hello(now, N1, false);
+                if rounds.len() == 1 {
+                    ae.on_hello(now, N2, true);
+                }
+            }
+            now += AE_TICK_MS;
+        }
+        assert!(rounds.len() >= 3, "rounds: {rounds:?}");
+        assert!(rounds.iter().all(|s| *s == Scope::Neighbors), "{rounds:?}");
     }
 
     #[test]
@@ -300,11 +381,11 @@ mod tests {
                 a_gen += 1; // A applies the write B's Hello told it about
                 caught_up = true;
             }
-            if a.poll(now, a_gen, &[nb]) {
+            if a.poll(now, a_gen, &[nb]).is_some() {
                 sa.push(now);
                 b.on_hello(now, na, caught_up);
             }
-            if b.poll(now, 0, &[na]) {
+            if b.poll(now, 0, &[na]).is_some() {
                 sb.push(now);
                 a.on_hello(now, nb, caught_up);
             }
@@ -332,7 +413,7 @@ mod tests {
             if now < 605_000 {
                 generation += 1;
             }
-            if ae.poll(now, generation, &[N1]) {
+            if ae.poll(now, generation, &[N1]).is_some() {
                 sends.push(now);
             }
             now += AE_TICK_MS;
@@ -356,7 +437,7 @@ mod tests {
         let mut generation = 0u64;
         while now < t0 + 30_000 {
             generation += 1;
-            if ae.poll(now, generation, &[N1]) {
+            if ae.poll(now, generation, &[N1]).is_some() {
                 sends.push(now);
             }
             now += AE_TICK_MS;
@@ -385,10 +466,10 @@ mod tests {
         // Converge and confirm each other first.
         let mut now = 0;
         while now < 60_000 {
-            if a.poll(now, 0, &[nb]) {
+            if a.poll(now, 0, &[nb]).is_some() {
                 b.on_hello(now, na, true);
             }
-            if b.poll(now, 0, &[na]) {
+            if b.poll(now, 0, &[na]).is_some() {
                 a.on_hello(now, nb, true);
             }
             now += AE_TICK_MS;
@@ -398,11 +479,11 @@ mod tests {
         let mut generation = 0u64;
         while now < t0 + 30_000 {
             generation += 1;
-            if a.poll(now, generation, &[nb]) {
+            if a.poll(now, generation, &[nb]).is_some() {
                 sa.push(now);
                 b.on_hello(now, na, false);
             }
-            if b.poll(now, generation, &[na]) {
+            if b.poll(now, generation, &[na]).is_some() {
                 sb.push(now);
                 a.on_hello(now, nb, false);
             }
@@ -430,7 +511,7 @@ mod tests {
                 ae.on_hello(now, N1, false);
                 last_hello = now;
             }
-            if ae.poll(now, 0, &[N1]) {
+            if ae.poll(now, 0, &[N1]).is_some() {
                 sends.push(now);
             }
             now += AE_TICK_MS;
@@ -483,7 +564,7 @@ mod tests {
         let mut now = t0 + AE_TICK_MS;
         while now < t0 + 600_000 {
             ae.on_loss(now);
-            if ae.poll(now, 0, &[N1]) {
+            if ae.poll(now, 0, &[N1]).is_some() {
                 sends.push(now);
             }
             now += AE_TICK_MS;

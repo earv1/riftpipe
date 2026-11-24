@@ -1,11 +1,13 @@
 //! Deterministic lossy-mesh simulation: five `Syncer`s on a fixed gossip graph,
 //! every delivery dropped independently with probability `p_drop`, driven by the
 //! anti-entropy scheduler exactly as the mesh drivers drive it (`poll` every
-//! `AE_TICK_MS`, neighbors-only `Hello`, `compare_hello` → `on_hello`, every reply
+//! `AE_TICK_MS`, a neighbors-only `Hello` that goes swarm-wide once a neighbor stays
+//! silent, `compare_hello` → `on_hello` for direct deliveries, every reply
 //! swarm-wide). Proves that periodic `Hello`s repair whatever the lossy broadcasts
 //! dropped, and that a converged idle mesh goes silent — and converges also when, as in
 //! iroh-gossip's plumtree, a neighbors-only message never crosses a LAZY edge
-//! (pruned cycle edges, or one side's stale view after a restart), and when every
+//! (pruned cycle edges, one side's stale view after a restart, or a peer whose
+//! every edge is lazy both ways), and when every
 //! send goes through a bandwidth-limited `OutQueue` that coalesces and sheds
 //! (shed → `on_loss`, as the drivers do). Deletes ride the same machinery: a
 //! tombstone counts as converged state, and a lost `Delete` is repaired by
@@ -63,8 +65,12 @@ struct Net {
     /// to eager peers only). Swarm messages still reach everyone.
     lazy: &'static [(usize, usize)],
     rng: Rng,
-    /// `(to, from, encoded SyncMsg)`.
-    inflight: Vec<(usize, usize, Vec<u8>)>,
+    /// `(to, from, encoded SyncMsg, direct)`. `direct`: the copy came straight from
+    /// `from` (iroh-gossip's `DeliveryScope::is_direct`): a neighbors-only send, or a
+    /// swarm send to an eager neighbor. Any other swarm copy arrives relayed or
+    /// grafted, naming another peer as its sender, so the drivers don't feed it to
+    /// `on_hello` — neither does the sim.
+    inflight: Vec<(usize, usize, Vec<u8>, bool)>,
     /// Messages sent (one per `send`, whatever the fan-out).
     sent: u64,
 }
@@ -111,17 +117,14 @@ impl Net {
 
     fn send(&mut self, from: usize, scope: Scope, bytes: Vec<u8>) {
         self.sent += 1;
-        let targets: Vec<usize> = match scope {
-            Scope::Swarm => (0..PEERS).filter(|&p| p != from).collect(),
-            Scope::Neighbors => GRAPH[from]
-                .iter()
-                .copied()
-                .filter(|&to| !self.lazy.contains(&(from, to)))
-                .collect(),
+        let eager = |to: usize| GRAPH[from].contains(&to) && !self.lazy.contains(&(from, to));
+        let targets: Vec<(usize, bool)> = match scope {
+            Scope::Swarm => (0..PEERS).filter(|&p| p != from).map(|p| (p, eager(p))).collect(),
+            Scope::Neighbors => (0..PEERS).filter(|&p| eager(p)).map(|p| (p, true)).collect(),
         };
-        for to in targets {
+        for (to, direct) in targets {
             if !self.rng.chance(self.p_drop) {
-                self.inflight.push((to, from, bytes.clone()));
+                self.inflight.push((to, from, bytes.clone(), direct));
             }
         }
     }
@@ -360,10 +363,10 @@ impl Sim {
         let now = self.now();
         let mut inflight = std::mem::take(&mut self.net.inflight);
         inflight.sort();
-        for (to, from, bytes) in inflight {
+        for (to, from, bytes, direct) in inflight {
             let msg: SyncMsg = postcard::from_bytes(&bytes).unwrap();
             let peer = &mut self.peers[to];
-            if let Some(c) = peer.syncer.compare_hello(&msg) {
+            if let Some(c) = peer.syncer.compare_hello(&msg).filter(|_| direct) {
                 peer.ae.on_hello(now, id(from), c.consistent());
             }
             let a = peer.syncer.receive(msg);
@@ -376,10 +379,10 @@ impl Sim {
             for i in 0..PEERS {
                 let nbrs: Vec<[u8; 32]> = GRAPH[i].iter().map(|&n| id(n)).collect();
                 let peer = &mut self.peers[i];
-                if peer.ae.poll(now, peer.syncer.generation(), &nbrs) {
+                if let Some(scope) = peer.ae.poll(now, peer.syncer.generation(), &nbrs) {
                     peer.hellos.push(now);
                     let hello = canonical_hello(&peer.syncer);
-                    self.send(i, Scope::Neighbors, &[hello]);
+                    self.send(i, scope, &[hello]);
                 }
             }
         }
@@ -515,6 +518,31 @@ const PLUMTREE_LAZY: &[(usize, usize)] = &[(0, 4), (4, 0), (0, 2), (2, 0)];
 /// broadcast; in iroh that one-sided view heals by `IHave` → `Graft` on 3's
 /// next swarm message, which the sim doesn't model — so 4 makes no edits here.
 const PLUMTREE_LAZY_ASYMMETRIC: &[(usize, usize)] = &[(0, 4), (4, 0), (3, 4)];
+
+/// A peer cut off from every neighbors-only message: both of 4's edges are lazy
+/// both ways (as when a restarted peer's neighbors hold it lazy after a silent
+/// connection swap, and it prunes them back on the first duplicates). Swarm
+/// messages still reach 4 and leave it; neighbors-only Hellos never do.
+const LAZY_ISOLATED: &[(usize, usize)] = &[(0, 4), (4, 0), (3, 4), (4, 3)];
+
+/// Anti-entropy still repairs a peer that only lazy edges connect: an
+/// unanswered neighbor gets the Hello swarm-wide every few rounds.
+#[test]
+fn lazy_isolated_peer_converges() {
+    let mut max_ticks = 0;
+    for seed in 1..=20 {
+        let mut sim = Sim::with_lazy(seed, 0.30, true, LAZY_ISOLATED);
+        sim.run_workload(120);
+        let ticks = sim
+            .settle(1_200)
+            .unwrap_or_else(|| panic!("seed {seed}: not converged after 1200 ticks"));
+        max_ticks = max_ticks.max(ticks);
+    }
+    println!(
+        "lazy-isolated peer, 30% loss, W(120): converged within {max_ticks} ticks ({} ms)",
+        max_ticks * AE_TICK_MS
+    );
+}
 
 #[test]
 fn lazy_edges_still_converge() {
