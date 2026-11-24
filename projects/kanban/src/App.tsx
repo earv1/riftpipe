@@ -1,6 +1,6 @@
 import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
 
@@ -75,6 +75,25 @@ export function App() {
   // The board-wide Activity panel, and this device's id (for "You" labels).
   const [showActivity, setShowActivity] = createSignal(false);
   const [myId, setMyId] = createSignal("");
+  // Files a pre-board-scoping version left in the quarantine (.legacy-root/): listed in a small
+  // "Recovered files" panel; restoring copies them into this board.
+  const [quarantine, setQuarantine] = createSignal<string[]>([]);
+  const [showQuarantine, setShowQuarantine] = createSignal(false);
+  const [quarantineMsg, setQuarantineMsg] = createSignal("");
+  const refreshQuarantine = async () => {
+    try { setQuarantine(await listQuarantine()); } catch { /* storage unavailable */ }
+  };
+  const restoreFiles = async (paths: string[]) => {
+    const what = paths.length === 1 ? paths[0] : `${paths.length} files`;
+    if (!confirm(`Restore ${what} into this board? Everyone on this board will get ${paths.length === 1 ? "it" : "them"}.`)) return;
+    const done = await restoreQuarantine(paths);
+    const skipped = paths.filter((p) => !done.includes(p));
+    setQuarantineMsg(skipped.length > 0
+      ? `Not restored (this board already has a file there): ${skipped.join(", ")}`
+      : `Restored ${done.length} file${done.length === 1 ? "" : "s"}.`);
+    await refreshQuarantine();
+    void refresh();
+  };
 
   // Board reloads so far — exposed for e2e to prove events/* changes don't
   // trigger them.
@@ -136,8 +155,10 @@ export function App() {
 
     (async () => {
       await refresh();
+      await refreshQuarantine();
       setMyId(auth.deviceId());
       await connect();
+      await refreshQuarantine();
       setMesh(meshStatus());
       refreshAuth();
     })();
@@ -148,7 +169,7 @@ export function App() {
 
     // Pasting a share link into this tab changes the hash — reconnect to it.
     // The new board's status replaces the old one's on the pill straight away.
-    window.addEventListener("hashchange", () => void connect().then(() => setMesh(meshStatus())));
+    window.addEventListener("hashchange", () => void connect().then(() => { setMesh(meshStatus()); void refreshQuarantine(); }));
 
     // The library fires this when a peer speaks a different protocol version.
     window.addEventListener("riftpipe:protocol-mismatch", (e) => {
@@ -236,6 +257,17 @@ export function App() {
           >
             Activity
           </button>
+          <Show when={quarantine().length > 0}>
+            <button
+              classList={{ "quarantine-toggle": true, active: showQuarantine() }}
+              title="Files from an older version of this app, kept aside on this device (never synced)"
+              aria-expanded={showQuarantine()}
+              aria-controls="quarantine-panel"
+              onClick={() => setShowQuarantine((v) => !v)}
+            >
+              Recovered files ({quarantine().length})
+            </button>
+          </Show>
           <button
             class="new-board"
             title="Start a fresh, empty board with a new share link"
@@ -348,6 +380,26 @@ export function App() {
               </div>
             )}
           </For>
+        </div>
+      </Show>
+      <Show when={showQuarantine() && quarantine().length > 0}>
+        <div class="quarantine" id="quarantine-panel">
+          <p class="quarantine-intro">
+            These files are from an older version of this app, kept aside on this device only. They may
+            belong to another board — restoring one copies it into this board and syncs it to everyone here.
+          </p>
+          <ul class="quarantine-list">
+            <For each={quarantine()}>
+              {(p) => (
+                <li class="quarantine-item">
+                  <code>{p}</code>
+                  <button type="button" class="quarantine-restore" onClick={() => void restoreFiles([p])}>Restore here</button>
+                </li>
+              )}
+            </For>
+          </ul>
+          <button type="button" class="quarantine-restore-all" onClick={() => void restoreFiles(quarantine())}>Restore all</button>
+          <Show when={quarantineMsg()}><p class="quarantine-msg">{quarantineMsg()}</p></Show>
         </div>
       </Show>
       <main classList={{ columns: true, "with-activity": showActivity() }}>
