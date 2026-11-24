@@ -42,6 +42,9 @@ try {
   const ctext = await p.locator(".drawer .comment-text").first().textContent();
   if (!ctext?.includes("a smoke comment")) fail(`comment not shown, got ${ctext}`);
   console.log("✓ addComment wrote comments/<ts>__anon.md (comment visible)");
+  const cts = (await p.locator(".drawer .comment-ts").first().textContent())?.trim();
+  if (cts !== "just now") fail(`comment time should render relative ("just now"), got ${cts}`);
+  console.log("✓ comment time renders relative:", cts);
 
   // Reload — everything persists (OPFS via the file API).
   await p.reload({ waitUntil: "load" });

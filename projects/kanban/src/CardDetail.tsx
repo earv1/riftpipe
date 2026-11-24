@@ -8,21 +8,14 @@ import {
   cardHistory,
   historyEvents,
   startHistory,
+  absoluteTime,
+  historyNow,
+  isoFromFileStamp,
+  relativeTime,
   type CardDetail as CardDetailT,
   type Viewer,
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
-
-function formatTs(ts: string): string {
-  const d = new Date(ts);
-  if (isNaN(d.getTime())) return ts;
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 export function CardDetail(props: {
   id: string;
@@ -203,7 +196,9 @@ export function CardDetail(props: {
                   <div class="comment">
                     <div class="comment-head">
                       <span class="comment-author">{c.author}</span>
-                      <span class="comment-ts">{formatTs(c.ts)}</span>
+                      <time class="comment-ts" datetime={isoFromFileStamp(c.ts)} title={absoluteTime(isoFromFileStamp(c.ts))}>
+                        {relativeTime(isoFromFileStamp(c.ts), historyNow())}
+                      </time>
                       <button
                         class="comment-delete"
                         type="button"
