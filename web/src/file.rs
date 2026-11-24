@@ -66,12 +66,24 @@ pub async fn list_quarantine() -> Vec<String> {
 
 /// Move quarantined `paths` into the current board: persist each **and** push it to
 /// peers, like `writeFile`. Resolves to the paths moved; a path the board already has
-/// (never overwritten), a dot-path, or one no longer quarantined is skipped.
+/// (never overwritten), a dot-path, or one no longer quarantined is skipped. The board
+/// is the one current when the call starts: if the page switches boards meanwhile, it
+/// stops there (resolving to the paths moved so far), so nothing lands in — or is
+/// pushed to — a board the user didn't pick.
 #[wasm_bindgen(js_name = restoreQuarantine)]
 pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsValue> {
+    let topic = crate::opfs::active_board();
     let mut restored = Vec::new();
     for path in paths {
-        if let Some(text) = crate::opfs::restore_quarantined(&path).await? {
+        let moved = crate::opfs::restore_quarantined(&topic, &path).await?;
+        if crate::opfs::active_board() != topic {
+            // Switched mid-move: a file just moved is in `topic`'s storage, and
+            // syncs to its peers when the page next connects to it — never push
+            // it into the board now live.
+            restored.extend(moved.map(|_| path));
+            break;
+        }
+        if let Some(text) = moved {
             crate::tree_sync::push(&path, text.as_bytes());
             restored.push(path);
         }

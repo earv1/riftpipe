@@ -658,24 +658,24 @@ pub async fn quarantine_files() -> Vec<String> {
     paths
 }
 
-/// Move quarantined `path` into the active board's tree (same path) and return
+/// Move quarantined `path` into board `topic`'s tree (same path) and return
 /// its text — or `None`, moving nothing, if `path` has a dot-prefixed part, is
-/// not a quarantined text file, or the board already has a file there (board
-/// content is never overwritten). Dirs the move empties inside the quarantine
-/// are pruned; the quarantine dir itself stays. Storage only: the caller
-/// ([`crate::file::restore_quarantine`]) pushes the file to peers.
-pub async fn restore_quarantined(path: &str) -> Result<Option<String>, JsValue> {
+/// not a quarantined text file, the board already has a file there (board
+/// content is never overwritten), or the page no longer addresses `topic` (it
+/// switched boards since the caller captured it). Dirs the move empties inside
+/// the quarantine are pruned; the quarantine dir itself stays. Storage only:
+/// the caller ([`crate::file::restore_quarantine`]) pushes the file to peers.
+pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<String>, JsValue> {
     if path.split('/').any(|p| p.starts_with('.')) {
         return Ok(None);
     }
     let Ok(q) = subdir(&opfs_root().await?, LEGACY_QUARANTINE_DIR, false).await else { return Ok(None) };
     let Some(text) = read_path_under(&q, path).await else { return Ok(None) };
-    let topic = active_board();
-    writes_settled(topic, Some(path)).await;
-    if file_still_there(&topic, path).await {
+    writes_settled(*topic, Some(path)).await;
+    if active_board() != *topic || file_still_there(topic, path).await {
         return Ok(None);
     }
-    write_path_in(&topic, path, text.as_bytes()).await?;
+    write_path_in(topic, path, text.as_bytes()).await?;
     remove_path_under(&q, path).await?;
     Ok(Some(text))
 }
@@ -854,23 +854,61 @@ mod tests {
         assert!(listed.contains(&"qtickets/tk_r/meta.toml".to_string()));
         assert!(listed.contains(&"qboard.md".to_string()));
 
-        assert_eq!(restore_quarantined("qtickets/tk_r/card.md").await.unwrap(), Some("# Restored".to_string()));
+        assert_eq!(restore_quarantined(&c, "qtickets/tk_r/card.md").await.unwrap(), Some("# Restored".to_string()));
         assert_eq!(read_path("qtickets/tk_r/card.md").await.as_deref(), Some("# Restored"));
         assert!(!quarantine_files().await.contains(&"qtickets/tk_r/card.md".to_string()));
 
-        assert_eq!(restore_quarantined("qboard.md").await.unwrap(), None, "the board already has a file there");
+        assert_eq!(restore_quarantined(&c, "qboard.md").await.unwrap(), None, "the board already has a file there");
         assert_eq!(read_path("qboard.md").await.as_deref(), Some("# current board"), "never overwritten");
         assert!(quarantine_files().await.contains(&"qboard.md".to_string()), "still quarantined");
 
-        assert_eq!(restore_quarantined(".riftpipe-sync/x.rec").await.unwrap(), None, "dot-path");
-        assert_eq!(restore_quarantined("../x").await.unwrap(), None, "escaping path");
-        assert_eq!(restore_quarantined("missing.md").await.unwrap(), None, "not quarantined");
+        assert_eq!(restore_quarantined(&c, ".riftpipe-sync/x.rec").await.unwrap(), None, "dot-path");
+        assert_eq!(restore_quarantined(&c, "../x").await.unwrap(), None, "escaping path");
+        assert_eq!(restore_quarantined(&c, "missing.md").await.unwrap(), None, "not quarantined");
 
-        assert_eq!(restore_quarantined("qtickets/tk_r/meta.toml").await.unwrap(), Some("column = \"Todo\"\n".to_string()));
+        assert_eq!(restore_quarantined(&c, "qtickets/tk_r/meta.toml").await.unwrap(), Some("column = \"Todo\"\n".to_string()));
         assert!(subdir(&q, "qtickets", false).await.is_err(), "emptied dir pruned");
         assert!(subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, false).await.is_ok(), "quarantine dir stays");
 
         let _ = JsFuture::from(q.remove_entry("qboard.md")).await;
+    }
+
+    /// A restore captured for one board moves nothing once the page addresses
+    /// another (a board switch mid "Restore all"): the file stays quarantined
+    /// and neither board gets it.
+    #[wasm_bindgen_test]
+    async fn quarantine_restore_stops_when_the_board_switched() {
+        let (c, d) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let q = subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, true).await.unwrap();
+        write_path_under(&q, "qswitch/card.md", b"# Mine").await.unwrap();
+        set_active_board(d);
+        assert_eq!(restore_quarantined(&c, "qswitch/card.md").await.unwrap(), None, "page is on another board");
+        assert!(quarantine_files().await.contains(&"qswitch/card.md".to_string()), "still quarantined");
+        assert!(read_path("qswitch/card.md").await.is_none(), "not in the board the page switched to");
+        set_active_board(c);
+        assert!(read_path("qswitch/card.md").await.is_none(), "not in the captured board either");
+        assert_eq!(restore_quarantined(&c, "qswitch/card.md").await.unwrap(), Some("# Mine".to_string()));
+    }
+
+    /// "Restore all" while the page switches boards mid-run (a `hashchange` →
+    /// connect between the loop's awaits): it stops, so none of the files land
+    /// in the board switched to — they stay quarantined.
+    #[wasm_bindgen_test]
+    async fn restore_all_never_writes_into_a_board_switched_to_mid_run() {
+        let (c, d) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let q = subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, true).await.unwrap();
+        write_path_under(&q, "qmid/a.md", b"# A").await.unwrap();
+        write_path_under(&q, "qmid/b.md", b"# B").await.unwrap();
+        set_active_board(c);
+        wasm_bindgen_futures::spawn_local(async move { set_active_board(d) }); // runs at the first await
+        let restored = crate::file::restore_quarantine(vec!["qmid/a.md".to_string(), "qmid/b.md".to_string()]).await.unwrap();
+        assert!(restored.is_empty(), "stopped at the switch, got {restored:?}");
+        assert!(tree_files(board_root(&d).await.unwrap()).await.is_empty(), "nothing landed in the new board");
+        let left = quarantine_files().await;
+        assert!(left.contains(&"qmid/a.md".to_string()) && left.contains(&"qmid/b.md".to_string()), "both still quarantined");
+        set_active_board(c);
+        let restored = crate::file::restore_quarantine(vec!["qmid/a.md".to_string(), "qmid/b.md".to_string()]).await.unwrap();
+        assert_eq!(restored.len(), 2, "back on the captured board, both restore");
     }
 
     /// A pre-scoping tree at the OPFS root moves into the board it's adopted by.
