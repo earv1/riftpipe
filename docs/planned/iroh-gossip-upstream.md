@@ -64,6 +64,7 @@ The repro is `projects/kanban/e2e/run-cli-host-restart-restricted.sh`.
 | 0.103.0 | neighbors-only (workaround off) | 11/14 |
 | 0.103.0 | swarm-wide (workaround on) | 22/27 |
 | 0.101.0 (`main`) | swarm-wide (workaround on) | 20/20 |
+| 0.103.0 + swarm-wide NeighborUp `Hello` / auth catch-up, AE escalation | swarm-wide | 20/20 |
 
 Every failure was the same: the restarted host never pulled the member's gap
 edit.
