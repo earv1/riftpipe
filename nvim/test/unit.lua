@@ -129,5 +129,24 @@ test("snapshot mode sends whole buffer, no ack", function()
   eq(buftext(buf), "Wzy")
 end)
 
+test("snapshot mode: remote op with an unflushed local edit uses the live buffer", function()
+  local buf, b, out = setup({ "aé" }, { mode = "snapshot" })
+  api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "é" }) -- local edit, not flushed yet
+  b:receive('{"op":"insert","pos":1,"text":"X"}')
+  eq(buftext(buf), "éXaé"); eq(b:text(), buftext(buf), "shadow")
+  b:flush()
+  eq(out[#out].op, "snapshot"); eq(out[#out].text, "éXaé", "pending edit still sent")
+end)
+
+test("snapshot mode: a failed remote op keeps the pending local edit", function()
+  local buf, b, out = setup({ "ab" }, { mode = "snapshot" })
+  api.nvim_buf_set_text(buf, 0, 2, 0, 2, { "!" }) -- local edit, not flushed yet
+  local n0 = #out
+  b:receive('{"op":"delete","pos":1,"len":50}')
+  eq(b:text(), buftext(buf), "shadow")
+  b:flush()
+  eq(#out, n0 + 1, "pending edit sent"); eq(out[#out].text, "ab!")
+end)
+
 print(string.format("unit: %d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

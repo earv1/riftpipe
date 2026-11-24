@@ -322,11 +322,19 @@ function Bridge:receive(line)
     return
   end
   if self.mode == "snapshot" then
+    -- A pending (unflushed) local edit is in the buffer but not the shadow:
+    -- reload the shadow so positions map onto the live text, and keep the
+    -- pending window so the scheduled flush still sends that edit.
     local ops = msg.op == "batch" and msg.ops or { msg }
+    local w = self.win
+    if w then
+      self:reset_shadow()
+    end
     local ok2 = self:apply_ops(ops)
     if not ok2 then
       self:reset_shadow()
     end
+    self.win = w
     return
   end
   if msg.op ~= "batch" then
