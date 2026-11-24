@@ -19,7 +19,8 @@
 --     and the core re-sends a corrected one. This closes the §16 snapshot race.
 --   * snapshot (Phase 1 fallback): RIFTPIPE_MODE=snapshot, or no hello within
 --     HELLO_TIMEOUT_MS, or a non-hello first line (an older riftpipe). Every
---     change sends the whole buffer as {"op":"snapshot","text":...}.
+--     change sends the whole buffer as {"op":"snapshot","text":...}. A hello
+--     arriving (as the first line) after the timeout still upgrades to v2.
 --
 -- The file on disk is only read at startup; sync is buffer<->pipe.
 -- Tests: nvim --headless -u NONE -l nvim/test/unit.lua (and test/e2e.lua).

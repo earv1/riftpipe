@@ -363,12 +363,21 @@ Local stdio only; a frontend opts in by spawning the core with
 - **Frontend rule:** apply a batch only if `batch.lseq` equals the number of
   messages it has sent; otherwise drop it — it was computed before its latest
   edit and the core will send a corrected batch. Flush any pending local edit
-  before checking.
+  before checking. A batch that fails to apply (a desync) is rolled back and the
+  frontend resyncs with a snapshot acked at the last batch it fully applied; the
+  core re-sends everything since as one correction. (Acking the failed batch
+  would revert its unapplied part for every peer.)
 - **Core rule:** apply each frontend edit **at the CRDT version the frontend's
   buffer was at** (from `ack`), via diamond-types `add_insert_at`/`add_delete_at`
   with explicit parents; snapshots are diffed against that base, not the live
   tip. Then, if the frontend is missing anything, emit a correcting batch =
-  diff(content at the frontend's version → tip).
+  diff(content at the frontend's version → tip). Every stdin line counts toward
+  `lseq`, including one the core can't parse (anchored at its `ack` if readable,
+  logged on stderr, not applied) — the frontend counted it as sent.
+- **Late hello:** if the bridge fell back to snapshot mode on the hello timeout
+  and a `hello` then arrives as the core's first line, it upgrades to v2. Until
+  then its fallback snapshots are counted and carry `ack` 0 (no batch can
+  precede `hello`), so the core anchors them at the bridge's last edit.
 - **Initial state:** the frontend's first snapshot (ack 0) is applied at ROOT
   (empty doc), i.e. concurrent with whatever the peer already has: nothing of
   theirs is deleted, but joining with a non-empty file duplicates text.
@@ -525,7 +534,8 @@ ownership controls who may *write* each region (the guard), not who may *see* it
   CRDT version the frontend saw (its `ack`) and corrects it with a batch when the
   frontend is behind; the frontend drops batches computed before its latest edit
   (`lseq` ≠ its sent count). v1 (`RIFTPIPE_MODE=snapshot`, or any client without
-  `RIFTPIPE_PIPE_PROTO=2`) still has the race.
+  `RIFTPIPE_PIPE_PROTO=2`) still has the race; the bridge's hello-timeout fallback
+  upgrades to v2 when a slow v2 core's `hello` arrives late.
 
 **Mechanism (version-vector reconciliation):** peers exchange a compact **version
 vector** — the diamond-types frontier as portable `(agent, seq)` pairs
