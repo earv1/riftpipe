@@ -55,9 +55,10 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   approve click (`e2e/passkey-link.mjs`).
 - **Recovered files:** files a pre-board-scoping version left in the never-synced
   `.legacy-root/` quarantine are listed under the topbar's "Recovered files (N)";
-  "Restore here" / "Restore all" copy them into the current board and sync them
-  (never over an existing file) — generic `listQuarantine`/`restoreQuarantine` in
-  the file API (`e2e/run-quarantine.sh`).
+  "Restore here" / "Restore all" move them into the current board (out of the
+  quarantine) and sync them (never over an existing file; a board switch mid-run
+  stops the restore) — generic `listQuarantine`/`restoreQuarantine` in the file
+  API (`e2e/run-quarantine.sh`).
 - **Demos:** two/three-browser e2e flows over iroh + the gossip mesh
   (`e2e/run-iroh*.sh`).
 

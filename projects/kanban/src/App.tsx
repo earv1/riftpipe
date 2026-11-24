@@ -1,6 +1,7 @@
 import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { restoreMessage } from "./quarantine.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
 
@@ -76,7 +77,7 @@ export function App() {
   const [showActivity, setShowActivity] = createSignal(false);
   const [myId, setMyId] = createSignal("");
   // Files a pre-board-scoping version left in the quarantine (.legacy-root/): listed in a small
-  // "Recovered files" panel; restoring copies them into this board.
+  // "Recovered files" panel; restoring moves them into this board (out of the quarantine).
   const [quarantine, setQuarantine] = createSignal<string[]>([]);
   const [showQuarantine, setShowQuarantine] = createSignal(false);
   const [quarantineMsg, setQuarantineMsg] = createSignal("");
@@ -86,12 +87,17 @@ export function App() {
   const restoreFiles = async (paths: string[]) => {
     const what = paths.length === 1 ? paths[0] : `${paths.length} files`;
     if (!confirm(`Restore ${what} into this board? Everyone on this board will get ${paths.length === 1 ? "it" : "them"}.`)) return;
-    const done = await restoreQuarantine(paths);
-    const skipped = paths.filter((p) => !done.includes(p));
-    setQuarantineMsg(skipped.length > 0
-      ? `Not restored (this board already has a file there): ${skipped.join(", ")}`
-      : `Restored ${done.length} file${done.length === 1 ? "" : "s"}.`);
-    await refreshQuarantine();
+    const board = boardId();
+    let restored: string[] | null = null;
+    let error: string | undefined;
+    try {
+      restored = await restoreQuarantine(paths);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    let remaining = quarantine();
+    try { remaining = await listQuarantine(); setQuarantine(remaining); } catch { /* storage unavailable */ }
+    setQuarantineMsg(restoreMessage({ requested: paths, restored, remaining, error, boardChanged: boardId() !== board }));
     void refresh();
   };
 
@@ -386,7 +392,8 @@ export function App() {
         <div class="quarantine" id="quarantine-panel">
           <p class="quarantine-intro">
             These files are from an older version of this app, kept aside on this device only. They may
-            belong to another board — restoring one copies it into this board and syncs it to everyone here.
+            belong to another board — restoring one moves it into this board (it leaves this list) and syncs it
+            to everyone here.
           </p>
           <ul class="quarantine-list">
             <For each={quarantine()}>
