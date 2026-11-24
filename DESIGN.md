@@ -540,9 +540,9 @@ checksums). All payloads are opaque bytes, so a new algorithm is one `impl
 SyncStrategy`, nothing else. It is object-safe so heterogeneous resources can
 share one link in a `HashMap<ResourceId, Box<dyn SyncStrategy>>`.
 
-`Kind`: `text-crdt` (done) · `rsync-file` (done) · `wal-db` (stub) · `image`
-(stub). Stubs `todo!()` their sync methods so a misconfigured manifest fails
-loudly, never silently corrupts.
+`Kind`: `text-crdt` (done) · `rsync-file` (done) · `wal-db` (done) ·
+`lww-record` (done) · `image` (stub). The stub `todo!()`s its sync methods so
+a misconfigured manifest fails loudly, never silently corrupts.
 
 ### 17.2 rsync (IMPLEMENTED)
 

@@ -14,9 +14,10 @@ Several docs now also record what shipped — each one's **Status** line says ho
 
 ### kanban — a P2P kanban (files as the database) — planning lives with the project
 Flagship use case: a serverless, e2e-encrypted collaborative kanban. **Decision
-(June 2026): the board is a directory tree** synced by riftpipe's folder mode
-(text-crdt for prose, rsync for structural/binary) — the "database" is a
-*convention*, not new code. Source of truth = files; the web UI and any editor
+(June 2026): the board is a directory tree** synced by riftpipe's tree sync
+(`*.md` prose as text CRDTs, every other file as whole-file LWW —
+`riftpipe_core::sync::is_text_path`) — the "database" is a *convention*, not
+new code. Source of truth = files; the web UI and any editor
 are **interchangeable views** (we never build our own editor — we integrate).
 The kanban's planning + design now live **with the project**:
 
