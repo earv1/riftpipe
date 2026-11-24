@@ -30,9 +30,7 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
-use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use riftpipe_core::antientropy::{AeStats, AntiEntropy, AE_TICK_MS};
 use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::reconnect::{
@@ -106,7 +104,7 @@ impl Node {
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let incoming = IncomingSink::default();
         let router = Router::builder(endpoint.clone())
-            .accept(GOSSIP_ALPN, GossipAccept { gossip: gossip.clone(), incoming: incoming.clone() })
+            .accept(iroh_gossip::ALPN, GossipAccept { gossip: gossip.clone(), incoming: incoming.clone() })
             .spawn();
         Ok(Node { endpoint, _router: router, gossip, lookup, incoming })
     }
@@ -1364,7 +1362,7 @@ impl GossipTreeSync {
                 Ae,
                 Net(Option<bool>),
                 Incoming(Option<EndpointId>),
-                Ev(Option<Result<Event, iroh_gossip::api::ApiError>>),
+                Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
             let mut stop = stop_rx.fuse();
             loop {
@@ -1625,6 +1623,8 @@ impl GossipTreeSync {
                         ae.on_loss(now_ms as u64);
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                     }
+                    // `Event` is non_exhaustive; a future variant carries nothing we act on.
+                    _ => {}
                 }
             }
         });

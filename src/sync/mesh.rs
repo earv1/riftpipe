@@ -46,9 +46,7 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
-use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{interval, MissedTickBehavior};
 
@@ -349,7 +347,7 @@ impl MeshConn {
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let (incoming_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
         let router = Router::builder(endpoint.clone())
-            .accept(GOSSIP_ALPN, GossipAccept { gossip: gossip.clone(), incoming: incoming_tx })
+            .accept(iroh_gossip::ALPN, GossipAccept { gossip: gossip.clone(), incoming: incoming_tx })
             .spawn();
         let topic = gossip
             .subscribe(topic_of(&secret), boot)
@@ -580,7 +578,7 @@ pub async fn run(
     poll: bool,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
-    // its Router listening on GOSSIP_ALPN to accept joiners (a bare `..` would
+    // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
     // drop them here). Underscore-named bindings live to end of scope.
     let MeshConn {
         endpoint: _endpoint,
@@ -1002,6 +1000,8 @@ pub async fn run(
                         }
                         ae.on_loss(ae_now());
                     }
+                    // `Event` is non_exhaustive; a future variant carries nothing we act on.
+                    _ => {}
                 }
             }
         }
