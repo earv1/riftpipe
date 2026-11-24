@@ -75,16 +75,32 @@ pub enum FrontendMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ack: Option<u64>,
     },
+    /// A line the core can't parse (an unknown op, bad JSON); `ack` if readable.
+    /// Never on the wire — see [`parse_frontend_line`].
+    #[serde(skip)]
+    Unparsed { ack: Option<u64> },
 }
 
 impl FrontendMsg {
-    pub fn into_parts(self) -> (EditOp, Option<u64>) {
+    /// The edit (`None` for [`FrontendMsg::Unparsed`]) and the frontend's `ack`.
+    pub fn into_parts(self) -> (Option<EditOp>, Option<u64>) {
         match self {
-            FrontendMsg::Snapshot { text, ack } => (EditOp::Snapshot { text }, ack),
-            FrontendMsg::Insert { pos, text, ack } => (EditOp::Insert { pos, text }, ack),
-            FrontendMsg::Delete { pos, len, ack } => (EditOp::Delete { pos, len }, ack),
+            FrontendMsg::Snapshot { text, ack } => (Some(EditOp::Snapshot { text }), ack),
+            FrontendMsg::Insert { pos, text, ack } => (Some(EditOp::Insert { pos, text }), ack),
+            FrontendMsg::Delete { pos, len, ack } => (Some(EditOp::Delete { pos, len }), ack),
+            FrontendMsg::Unparsed { ack } => (None, ack),
         }
     }
+}
+
+/// Parse one stdin line. An unparseable line is kept as [`FrontendMsg::Unparsed`]
+/// rather than dropped: the v2 frontend counted it as sent, so it must bump `lseq`.
+pub fn parse_frontend_line(line: &str) -> FrontendMsg {
+    serde_json::from_str::<FrontendMsg>(line).unwrap_or_else(|_| FrontendMsg::Unparsed {
+        ack: serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("ack").and_then(|a| a.as_u64())),
+    })
 }
 
 impl From<EditOp> for FrontendMsg {
@@ -245,18 +261,22 @@ impl PipePeer {
     /// Apply one frontend message. v1: at the current doc (today's behaviour).
     /// v2: at the version the frontend saw (`ack`; absent = its latest), then a
     /// correcting batch if the frontend now lacks anything. EVERY message bumps
-    /// `lseq` (the frontend counts every message it sends), even a no-op.
+    /// `lseq` (the frontend counts every message it sends), even a no-op or an
+    /// unparseable line.
     pub fn apply_frontend(&mut self, msg: FrontendMsg) -> Option<CoreMsg> {
         let (op, ack) = msg.into_parts();
         let Some(fe) = self.fe.as_mut() else {
-            self.apply_local(&op);
+            if let Some(op) = op {
+                self.apply_local(&op);
+            }
             return None;
         };
         let parents = fe.version_for_ack(ack.unwrap_or(fe.out_seq));
         let new_v = match &op {
-            EditOp::Snapshot { text } => self.doc.edit_to_at_version(&parents, text),
-            EditOp::Insert { pos, text } => self.doc.insert_at_version(&parents, *pos, text),
-            EditOp::Delete { pos, len } => self.doc.delete_at_version(&parents, *pos, *len),
+            Some(EditOp::Snapshot { text }) => self.doc.edit_to_at_version(&parents, text),
+            Some(EditOp::Insert { pos, text }) => self.doc.insert_at_version(&parents, *pos, text),
+            Some(EditOp::Delete { pos, len }) => self.doc.delete_at_version(&parents, *pos, *len),
+            None => parents,
         };
         fe.lseq += 1;
         fe.base = new_v;
@@ -379,10 +399,13 @@ pub fn stdin_ops() -> UnboundedReceiver<FrontendMsg> {
             if line.is_empty() {
                 continue;
             }
-            if let Ok(msg) = serde_json::from_str::<FrontendMsg>(line) {
-                if tx.send(msg).is_err() {
-                    break;
-                }
+            let msg = parse_frontend_line(line);
+            if matches!(msg, FrontendMsg::Unparsed { .. }) {
+                let shown: String = line.chars().take(120).collect();
+                eprintln!("riftpipe: unparseable --pipe line (counted, not applied): {shown}");
+            }
+            if tx.send(msg).is_err() {
+                break;
             }
         }
     });
@@ -881,6 +904,32 @@ mod tests {
         );
         let (content, _) = resync(1);
         assert_eq!(content, "ab", "acking the failed batch reverts it");
+    }
+
+    /// The frontend counts every line it sends; a line the core can't parse (an
+    /// unknown future op, bad JSON) must still count, or every later batch
+    /// carries a too-low `lseq` and is dropped as stale forever.
+    #[test]
+    fn v2_unparseable_frontend_line_still_counts_toward_lseq() {
+        let mut remote = PipePeer::new("remote");
+        let mut core = PipePeer::new_v2("core");
+        let mut fe = FrontSim::default();
+        assert!(core.apply_frontend(fe.local(EditOp::Snapshot { text: "ab".into() })).is_none());
+        remote.merge_remote(&core.encode_since_sent());
+        for line in [r#"{"op":"cursor","pos":1,"ack":0}"#, "not json"] {
+            fe.sent += 1;
+            assert!(core.apply_frontend(parse_frontend_line(line)).is_none());
+        }
+        assert_eq!(
+            parse_frontend_line(r#"{"op":"cursor","pos":1,"ack":3}"#),
+            FrontendMsg::Unparsed { ack: Some(3) }
+        );
+        assert_eq!(parse_frontend_line("{"), FrontendMsg::Unparsed { ack: None });
+        remote.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        fe.receive(core.merge_remote_v2(&remote.encode_since_sent()).expect("batch"));
+        assert_eq!(fe.stale, 0);
+        assert_eq!(fe.text(), "Rab");
+        assert_eq!(core.content(), "Rab");
     }
 
     #[test]
