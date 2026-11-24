@@ -106,10 +106,15 @@ end
 function Bridge:send_snapshot(with_ack)
   self:reset_shadow()
   local msg = { op = "snapshot", text = self:text() }
-  if with_ack then
+  -- Until a late hello is ruled out, fallback snapshots carry ack 0 (no batch
+  -- applied — true, none precedes hello): a v2 core then anchors them at our
+  -- last edit, not at batches still in flight. v1 cores ignore `ack`.
+  if with_ack or self.awaiting_hello then
     msg.ack = self.applied
-    self.sent = self.sent + 1
   end
+  -- Counted even in snapshot mode: a v2 core counts every line toward lseq,
+  -- which matters if a late hello upgrades the hello-timeout fallback.
+  self.sent = self.sent + 1
   self:send(msg)
 end
 
@@ -301,8 +306,11 @@ function Bridge:start_v2()
   self:send_snapshot(true)
 end
 
-function Bridge:fallback()
+-- `awaiting_hello`: fell back on the hello timeout, so a v2 core that got
+-- online late may still send hello as its first line (see receive).
+function Bridge:fallback(awaiting_hello)
   self.mode = "snapshot"
+  self.awaiting_hello = awaiting_hello or false
   self:send_snapshot(false)
 end
 
@@ -317,6 +325,16 @@ function Bridge:receive(line)
       return
     end
     self:fallback()
+  end
+  if self.awaiting_hello then
+    -- First core line after the hello-timeout fallback. A hello upgrades to v2:
+    -- every fallback snapshot was counted in `sent`, and no batch precedes
+    -- hello, so `sent` matches the core's lseq and ack 0 is exact.
+    self.awaiting_hello = false
+    if msg.op == "hello" and (tonumber(msg.proto) or 0) >= M.PROTO then
+      self:start_v2()
+      return
+    end
   end
   if msg.op == "hello" then
     return
@@ -374,7 +392,7 @@ function M.attach(buf, transport, opts)
   if b.mode == nil then
     vim.defer_fn(function()
       if b.mode == nil then
-        b:fallback()
+        b:fallback(true)
       end
     end, M.HELLO_TIMEOUT_MS)
   else

@@ -127,6 +127,34 @@ test("hello timeout -> fallback", function()
   M.HELLO_TIMEOUT_MS = 15000
 end)
 
+test("hello after the timeout fallback upgrades to v2", function()
+  M.HELLO_TIMEOUT_MS = 30
+  local buf = api.nvim_create_buf(true, false)
+  api.nvim_buf_set_lines(buf, 0, -1, false, { "s" })
+  local out = {}
+  local b = M.attach(buf, { send = function(l) table.insert(out, vim.json.decode(l)) end })
+  vim.wait(500, function() return b.mode ~= nil end)
+  M.HELLO_TIMEOUT_MS = 15000
+  eq(b.mode, "snapshot")
+  api.nvim_buf_set_text(buf, 0, 1, 0, 1, { "t" }); b:flush()
+  eq(out[#out].text, "st"); eq(out[#out].ack, 0, "fallback snapshot anchored at our last edit")
+  -- a v2 core that got online late: hello is still its first line
+  b:receive('{"op":"hello","proto":2}')
+  eq(b.mode, "v2"); eq(out[#out].op, "snapshot"); eq(out[#out].ack, 0)
+  eq(b.sent, #out, "every fallback snapshot counted toward lseq")
+  b:receive(batch(b, 1, { { op = "insert", pos = 0, text = "R" } }))
+  eq(buftext(buf), "Rst"); eq(b.applied, 1)
+end)
+
+test("snapshot fallback after a legacy first line never upgrades", function()
+  local buf = api.nvim_create_buf(true, false)
+  local out = {}
+  local b = M.attach(buf, { send = function(l) table.insert(out, vim.json.decode(l)) end })
+  b:receive('{"op":"insert","pos":0,"text":"x"}')
+  b:receive('{"op":"hello","proto":2}')
+  eq(b.mode, "snapshot")
+end)
+
 test("snapshot mode sends whole buffer, no ack", function()
   local buf, b, out = setup({ "z" }, { mode = "snapshot" })
   eq(out[1].op, "snapshot"); eq(out[1].ack, nil)
