@@ -136,6 +136,13 @@ impl PipePeer {
     }
 }
 
+/// A CRDT agent name unique to this process. diamond-types identifies ops by
+/// (agent name, seq): two peers sharing a name treat each other's ops as
+/// already-known and silently diverge.
+pub fn pipe_agent_name() -> String {
+    format!("pipe-{:016x}", rand::random::<u64>())
+}
+
 // Wire message tags (prefix byte before the payload). The link otherwise carries
 // opaque bytes; this multiplexes ops vs. reconciliation.
 const TAG_DELTA: u8 = 0; // CRDT ops (push or sync response) -> merge
@@ -284,7 +291,7 @@ pub async fn run_pipe_reconnecting(
     counters: Arc<Counters>,
     metrics: Option<(String, String)>, // (path, title)
 ) -> Result<()> {
-    let mut peer = PipePeer::new("pipe");
+    let mut peer = PipePeer::new(&pipe_agent_name());
     let mut rx = stdin_ops();
     let mut out = tokio::io::stdout();
     let mut metrics_started = false;
@@ -384,6 +391,23 @@ mod tests {
         assert_eq!(buf_b, b.content(), "editor B out of sync with its CRDT");
         assert_eq!(buf_a, buf_b, "editors diverged: {buf_a:?} vs {buf_b:?}");
         assert!(buf_a.contains("hello") && buf_a.contains("world"));
+    }
+
+    #[test]
+    fn pipe_agent_names_are_unique_so_concurrent_edits_converge() {
+        let (na, nb) = (pipe_agent_name(), pipe_agent_name());
+        assert_ne!(na, nb);
+        assert!(na.starts_with("pipe-") && na.len() == 21);
+        let mut a = PipePeer::new(&na);
+        let mut b = PipePeer::new(&nb);
+        a.apply_local(&EditOp::Insert { pos: 0, text: "hello".into() });
+        let da = a.encode_since_sent();
+        b.apply_local(&EditOp::Insert { pos: 0, text: "world".into() });
+        let db = b.encode_since_sent();
+        b.merge_remote(&da);
+        a.merge_remote(&db);
+        assert_eq!(a.content(), b.content());
+        assert!(a.content().contains("hello") && a.content().contains("world"));
     }
 
     #[test]
