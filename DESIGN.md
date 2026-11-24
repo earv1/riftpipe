@@ -313,11 +313,15 @@ action-in/state-out seam (§5).
 
 ## 15. Editor bridges & the sync protocol (Unix decomposition — IMPLEMENTED)
 
-**Status:** `--pipe` core is event-driven (no lockstep, idle = silent); the
-neovim bridge (`nvim/riftpipe.lua`) is built and verified. Local→core uses
-snapshots (phase 1; core diffs them); core→local uses granular ops applied via
-`nvim_buf_set_text` (cursor-preserving). Phase 2 (granular local→core via
-`on_bytes`) is the remaining optimization.
+**Status:** the `--pipe` core is event-driven (no lockstep, idle = silent). The
+neovim bridge (`nvim/riftpipe.lua`) implements **Phase 2**: local→core edits are
+granular (row windows from `on_bytes`, diffed into minimal char-offset
+insert/delete), and core→local edits arrive as atomic batches applied with
+cursor-preserving `nvim_buf_set_text` (pipe protocol v2, below). Phase 1
+(whole-buffer snapshots) is kept as a fallback: `RIFTPIPE_MODE=snapshot`, or
+automatically for a core that doesn't send `hello`. Tests: `nvim/test/unit.lua`
+(bridge, in-memory core), `nvim/test/e2e.lua` (two headless nvims over a real
+share/join) and `tests/nvim_bridge.rs` (cargo wrapper; the e2e is `#[ignore]`d).
 
 
 **Direction:** keep the sync core **editor-agnostic** and expose a **local
@@ -338,6 +342,40 @@ bridge converts editor line/col ↔ char offset):
 - `{"op":"delete","pos":N,"len":M}`
 - *(later)* `{"op":"cursor","pos":N}` — peer cursors
 
+**Coordinates.** Every `pos`/`len` in the pipe protocol is a count of **Unicode
+scalar values**: Rust `char`, JS `[...s]`, nvim `strchars()`/`byteidxcomp()`/
+`strcharpart()` with composing characters counted separately. They index the
+document text = buffer lines joined by `"\n"`, with **no trailing newline**
+(nvim's implicit final EOL is not part of the doc). They are never UTF-8 bytes,
+UTF-16 units or graphemes. A combining accent (U+0301) is its own position. This
+matches diamond-types (char indices), the existing `diff_to_ops`, and npm
+`applyEditOp` (`[...text]`).
+
+### Pipe protocol v2 (opt-in, `RIFTPIPE_PIPE_PROTO=2`)
+Local stdio only; a frontend opts in by spawning the core with
+`RIFTPIPE_PIPE_PROTO=2` (absent = v1, unchanged).
+- **core → frontend:** the first stdout line is `{"op":"hello","proto":2}`. Each
+  remote change is one atomic `{"op":"batch","seq":S,"lseq":L,"ops":[insert|delete…]}`;
+  `seq` = 1,2,3… per batch, `lseq` = how many frontend messages the core had
+  applied when it computed the batch.
+- **frontend → core:** the v1 `snapshot`/`insert`/`delete`, plus `"ack":K` = the
+  `seq` of the last batch the frontend applied (0 = none).
+- **Frontend rule:** apply a batch only if `batch.lseq` equals the number of
+  messages it has sent; otherwise drop it — it was computed before its latest
+  edit and the core will send a corrected batch. Flush any pending local edit
+  before checking.
+- **Core rule:** apply each frontend edit **at the CRDT version the frontend's
+  buffer was at** (from `ack`), via diamond-types `add_insert_at`/`add_delete_at`
+  with explicit parents; snapshots are diffed against that base, not the live
+  tip. Then, if the frontend is missing anything, emit a correcting batch =
+  diff(content at the frontend's version → tip).
+- **Initial state:** the frontend's first snapshot (ack 0) is applied at ROOT
+  (empty doc), i.e. concurrent with whatever the peer already has: nothing of
+  theirs is deleted, but joining with a non-empty file duplicates text.
+
+The peer wire (`TAG_DELTA`/`TAG_SYNC`, diamond-types encoding) is unchanged — no
+`PROTOCOL_VERSION` bump.
+
 ### Core "pipe mode"
 `riftpipe sync --pipe`: read local edits from stdin → apply to the eg-walker
 CRDT → sync to peer; write remote edits to stdout → bridge applies them. Makes the
@@ -350,19 +388,25 @@ local edits → core; core's remote edits → `nvim_buf_set_text`. Separate bina
 other editors (vscode, emacs, helix) get their own bridge without touching core.
 
 ### Phasing
-- **Phase 1 — snapshot bridge:** on each buffer change send the whole buffer as a
-  `snapshot`; core diffs (existing `edit_to`) + syncs; remote merged snapshot →
-  set buffer. Simplest, reuses what we have; coarse cursor/undo.
-- **Phase 2 — granular ops:** map nvim line-change events to char-offset
-  insert/delete, apply remote ops via `set_text` — preserves cursor/undo,
-  char-level live sync.
+- **Phase 1 — snapshot bridge (implemented; kept as the fallback):** on each
+  buffer change send the whole buffer as a `snapshot`; core diffs (existing
+  `edit_to`) + syncs; remote merged snapshot → set buffer. Simplest, reuses what
+  we have; coarse cursor/undo.
+- **Phase 2 — granular ops (implemented, pipe protocol v2):** map nvim
+  line-change events to char-offset insert/delete, apply remote ops via
+  `set_text` — preserves cursor/undo, char-level live sync.
 
 ### Known challenges
-- **Coordinate mapping:** editor line/col ↔ CRDT char offset (UTF-8/grapheme).
-- **Echo suppression:** applying a remote edit fires nvim's change event — must
-  not loop it back as a local edit (guard flag / track expected changes).
-- **Cursor preservation:** snapshot-replace resets the cursor; granular
-  `set_text` avoids it.
+- **Coordinate mapping (resolved):** `on_bytes` only bounds the changed rows; the
+  bridge diffs its shadow copy against the buffer over that row window at flush
+  time (on_bytes' in-callback buffer state is not per-event during undo/`J`),
+  counts chars with `strchars`, and converts remote char offsets back to
+  (row, byte col) via per-row char counts + `byteidxcomp`.
+- **Echo suppression (resolved):** an `applying` flag — `on_bytes` ignores the
+  changes the bridge makes while applying a remote batch.
+- **Cursor preservation (resolved):** before a batch, an extmark (right gravity)
+  at each window's cursor rides the `set_text` edits; the cursor is moved back
+  to it afterwards, so it stays on its character.
 
 ---
 
@@ -477,6 +521,11 @@ ownership controls who may *write* each region (the guard), not who may *see* it
 - *Bridge snapshot race:* the nvim bridge sends whole-buffer snapshots; if you
   type in the window after riftpipe merged a remote op but before the bridge
   applied it, the snapshot diff can delete the remote edit → lasting divergence.
+  **Fixed in pipe protocol v2** (§15): the core applies each frontend edit at the
+  CRDT version the frontend saw (its `ack`) and corrects it with a batch when the
+  frontend is behind; the frontend drops batches computed before its latest edit
+  (`lseq` ≠ its sent count). v1 (`RIFTPIPE_MODE=snapshot`, or any client without
+  `RIFTPIPE_PIPE_PROTO=2`) still has the race.
 
 **Mechanism (version-vector reconciliation):** peers exchange a compact **version
 vector** — the diamond-types frontier as portable `(agent, seq)` pairs
