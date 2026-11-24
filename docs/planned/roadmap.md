@@ -384,6 +384,17 @@ over riftpipe's wasm file API). What remains:
     re-creator that knew only one of their ids can delete the LWW re-creation
     (DESIGN §17.7).
 
+- **Brand-new empty files sync in folder mode** — *done.* An empty file has no
+  strategy change to ship, so its first observation sends `EMPTY_CONTENT` and
+  marks it materialized (its delete now syncs); a peer that never had it
+  creates it empty and never truncates a held file; a fresh joiner or a
+  dropped link is caught up by answering a fresh-replica advert with
+  `EMPTY_CONTENT` once per session; a text file typed then cleared before its
+  first sync also arrives. Tests: `sync::folder`
+  (`brand_new_empty_files_sync`, `fresh_joiner_gets_an_existing_empty_file`,
+  `empty_content_never_truncates_a_held_file`,
+  `text_cleared_before_first_sync_reaches_a_fresh_peer`).
+
 - ~~Mesh messages over 4 KiB are silently lost~~ — *fixed, by chunking (no
   reload needed).* Rather than raising iroh-gossip's 4 KiB frame limit (it's
   enforced on receive too, so already-open tabs would error on bigger frames
@@ -625,9 +636,15 @@ over riftpipe's wasm file API). What remains:
     - *Remaining:* old segments are never deleted (now buildable on
       `deleteFile`);
       sibling tabs of one profile can still race.
-18. **Per-resource backing in the manifest** — `riftpipe.toml` rules gain an
-    optional `backing = "memory" | "file"` per glob (today `--memory` is
-    all-or-nothing); `--memory` stays as the global default override.
+18. ~~Per-resource backing in the manifest~~ — *done.* `riftpipe.toml` rules
+    take an optional `backing = "memory" | "file"` per glob (first matching
+    rule wins, as for `algo`); absent, a resource inherits the run's mode, so
+    `--memory` stays the global default. Any memory rule turns the `process`
+    sidecar on by default; under `--memory`, files created later under a
+    `backing = "file"` glob are picked up as in file mode. Tests:
+    `sync::manifest` / `sync::workspace` (`rule_level_backing_*`,
+    `memory_mode_picks_up_new_files_under_a_file_rule`,
+    `has_memory_rule_detects_any_memory_backing`).
 19. **`lww-record` strategy (resolve the sqlite orphan)** — *done.* Per-key LWW
     merge for `key = value` structural files (the kanban `meta.toml` case:
     concurrent edits to *different* fields both survive; whole-file LWW loses

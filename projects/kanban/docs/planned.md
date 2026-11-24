@@ -31,7 +31,8 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
 - **Ticket detail drawer:** live (debounce-free) title + description editing with
-  clobber-safety; comments (one file each under `comments/`, conflict-free).
+  clobber-safety; comments (one file each under `comments/`, conflict-free), shown
+  with relative times (local date-time on hover).
 - **Per-device append-only event log** (`events/<device-id>.jsonl`, one file
   per device → merges with zero conflicts) — a generic riftpipe-web primitive
   (`logEvent`/`readEvents`); `board.ts` logs card/comment events through
@@ -52,6 +53,11 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   owner without one, and **🔑 Link with my passkey** on a claimed board whose
   passkey is usable here — the owner's other devices join as admins with no
   approve click (`e2e/passkey-link.mjs`).
+- **Recovered files:** files a pre-board-scoping version left in the never-synced
+  `.legacy-root/` quarantine are listed under the topbar's "Recovered files (N)";
+  "Restore here" / "Restore all" copy them into the current board and sync them
+  (never over an existing file) — generic `listQuarantine`/`restoreQuarantine` in
+  the file API (`e2e/run-quarantine.sh`).
 - **Demos:** two/three-browser e2e flows over iroh + the gossip mesh
   (`e2e/run-iroh*.sh`).
 

@@ -199,8 +199,7 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
    materialization). Remaining design nuance lives in the roadmap.
 2. **Implement `image`** (tile merge) — eg-walker is the wrong granularity for
    pixels.
-3. **Per-resource backing in the manifest** — choose memory vs file per glob
-   (today `--memory` is all-or-nothing).
+3. ~~**Per-resource backing in the manifest**~~ — *done* (roadmap item 18).
 4. **Phase 2 nvim bridge** — granular `on_bytes` edits (DESIGN §15/§16).
 5. Robustness: rsync v1 caveat (Copy references advertiser's blocks — stale-basis
    reconstruction is rejected by hash + retried; consider basis-pinning).
