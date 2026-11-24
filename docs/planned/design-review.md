@@ -1,5 +1,15 @@
 # Design review — the serverless-browser-kanban branch
 
+**Historical (July 2026).** A snapshot of that branch; kept for the decision
+trail. Since then: `BoardSync` became the app-generic `TreeSync`
+(`web/src/tree_sync.rs`) and the default transport is the iroh-gossip mesh;
+the in-browser handler and the `riftpipe kanban connect` verb are gone (the
+board domain is TypeScript, the CLI verb is `riftpipe connect`); live
+cross-peer UI updates come from the `riftpipe:file-changed` event (no
+`EventSource`); the two `opfs_root` helpers were consolidated
+(`web/src/opfs.rs`). Current status: [`roadmap.md`](roadmap.md),
+[`PROJECT.md`](../../PROJECT.md).
+
 A re-review after unifying the data model. What's solid, what's still broken, and
 what's honestly deferred.
 
@@ -87,7 +97,7 @@ proven. A genuine hardware requirement, not a code gap.
 - **`EventSource('/api/events')` in no-server mode.** `App.tsx` opens an SSE stream
   the in-browser handler doesn't serve; live cross-peer updates need a local event
   channel fed by remote merges (ties into the sync wiring above). Until then the
-  UI updates only from its own mutations.
+  UI updates only from its own mutations. — *resolved: `riftpipe:file-changed`.*
 
 ## Smaller issues
 
@@ -95,7 +105,7 @@ proven. A genuine hardware requirement, not a code gap.
   every card for `/api/board`). Fine for small boards; a cache or index file is
   the optimization if boards grow.
 - **Two `opfs_root` helpers** (one in `lib.rs`, one in `kanban.rs`) — minor
-  duplication to consolidate.
+  duplication to consolidate. — *done (roadmap item 15).*
 - **Tooling**: the headless harness hand-pins a chromedriver and starts the signal
   server out-of-band. Reproducible, but a CI story would want this packaged.
 

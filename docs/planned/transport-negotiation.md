@@ -1,9 +1,13 @@
 # Planned: connection negotiation & multi-peer transport
 
-**Status:** planned (design only — thinking, not building). Extends the §8
-handshake and the §14.1 connection strategy; generalizes the 1:1 session to N
-peers. The browser arc (iroh→WebRTC) is the forcing function, but the design is
-transport- and count-agnostic.
+**Status:** the point-to-point half is built — `net::negotiate` (the `CAPS`
+exchange + ladder) and `net::webrtc` (iroh-brokered WebRTC upgrade) back
+`riftpipe connect <ticket>` / `connect --accept`. The multi-peer half (§4–5's
+peer set + fan-out) was superseded by the iroh-gossip mesh
+(`docs/planned/roadmap.md` item 5). Extends the §8 handshake and the §14.1
+connection strategy; generalizes the 1:1 session to N peers. The browser arc
+(iroh→WebRTC) is the forcing function, but the design is transport- and
+count-agnostic.
 
 ## The one-line model
 
@@ -151,7 +155,7 @@ away. **Multi-peer is a fan-out + membership problem, not a merge problem.**
 - Each peer keeps a distinct `agent_id` (eg-walker frame). Fine at N.
 - Open: revocation / per-peer caps (deferred; ties to the §6 guard).
 
-## 5. What it touches when built (not now)
+## 5. What it touches (net/ half built; sync/ half superseded by the gossip mesh)
 - `net/` — `Caps` descriptor + negotiation (extends `secure.rs` handshake or a new
   `caps` module); a WebRTC `Link` impl (`web-sys` browser / `webrtc-rs` native);
   iroh-as-signaling glue (SDP/ICE over the iroh `Link`).

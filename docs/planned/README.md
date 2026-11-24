@@ -5,6 +5,8 @@ for plans before they become code; once something ships, its authoritative desig
 moves into the top-level [`DESIGN.md`](../../DESIGN.md) and its status into
 [`PROJECT.md`](../../PROJECT.md).
 
+Several docs now also record what shipped — each one's **Status** line says how much.
+
 - `DESIGN.md` — what *is* built and why (source of truth for shipped design).
 - `docs/planned/` — what we *intend* to build (proposals, schemas, roadmaps).
 
@@ -29,8 +31,10 @@ mutually-supported transport (a ladder: webrtc-direct → iroh-direct → iroh-r
 and upgrade if it wins, never regressing below the floor. Extends the §8 handshake
 with a capability phase; folds in §14.1 (direct-first). Plus the **multi-peer**
 generalization — a session is a *peer set* with fan-out, made safe by §16's
-idempotent reconciliation (duplicate/multi-path delivery is a no-op). Thinking
-doc; not yet built.
+idempotent reconciliation (duplicate/multi-path delivery is a no-op). **Partly
+built:** the capability ladder + WebRTC upgrade for point-to-point native links
+(`src/net/negotiate.rs`, `riftpipe connect <ticket>`); the multi-peer half
+shipped differently, as the iroh-gossip mesh (roadmap item 5).
 
 ### [`db-integration.md`](db-integration.md) — using a real DB with riftpipe (brainstorm)
 Forward-looking options for backing riftpipe's sync pattern with an actual
@@ -42,3 +46,22 @@ engine — redb/sled, GlueSQL for SQL). Recommendations + non-fits. Builds on
 ### [`db-sync.md`](db-sync.md) — SQLite substrate — CONSIDERED, NOT CHOSEN
 The earlier cr-sqlite / SQLite-session analysis we evaluated and set aside.
 Superseded by `db-integration.md`'s broader survey; kept for rationale.
+
+### [`roadmap.md`](roadmap.md) — the core roadmap
+The core roadmap and its status — the authoritative "what's next".
+
+### [`auth.md`](auth.md) — identity and capabilities
+Device keys, trust log, passkey device-linking (built); Biscuit capabilities
+and Google OIDC (not built).
+
+### [`wal-db.md`](wal-db.md) — append-only WAL replication
+`core::wal` plus the folder-mode `Kind::WalDb` adapter are built; a `core::sync`
+resource kind for browser peers is not.
+
+### [`iroh-gossip-upstream.md`](iroh-gossip-upstream.md) — internal note (not filed upstream)
+Same-key restart and `Scope::Neighbors` vs lazy peers; the workarounds are
+shipped in the tree. Kept as an internal record, not planned to file with
+upstream iroh-gossip (the project is local-only).
+
+### [`design-review.md`](design-review.md) — historical review
+A review of the serverless-browser-kanban branch, July 2026.

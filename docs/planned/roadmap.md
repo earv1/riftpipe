@@ -101,7 +101,8 @@ sense to do it, not strict priority.
     neighbors-only. Known limit: the NeighborUp `Hello` itself is neighbors-only
     and can be dropped by the same pruning. With the fix, the e2e failed 1 run
     in 45, with no trace. A general "the request and its reply must reach each
-    other" fix (anti-entropy) is planned separately. Draft upstream issue:
+    other" fix (anti-entropy) is planned separately. Kept as an internal note,
+    not planned to file upstream (the project is local-only):
     `docs/planned/iroh-gossip-upstream.md`.
   - *Durable sync records (D4):* `Syncer::durable/restore` + one `DurablePath` per
     path in the never-synced `.riftpipe-sync/` (OPFS per board, natively
@@ -136,8 +137,9 @@ sense to do it, not strict priority.
     and the pill can read "connected" that long; the legacy WebRTC/signaling
     `connectAndSync` path has no records or reconnection;
     the npm wrapper doesn't parse `[mesh] status=` lines. Pre-existing and
-    separate: out-of-order OPFS writes of rapid merges to one
-    file, the fresh joiner's `ensureSeed` `board.md` origin race.
+    separate: the fresh joiner's `ensureSeed` `board.md` origin race. (Out-of-order
+    OPFS writes of rapid merges to one file are fixed: every merged write goes
+    through one serialized, latest-wins-per-path queue in `web/src/opfs.rs`.)
   - *Needs real-network verification:* the host re-dialling remembered peers by id
     only (n0 pkarr publish/resolve across real NATs; else recovery waits for the
     joiner's rejoin after QUIC idle), detection latency on real relays, relay-home
@@ -244,8 +246,8 @@ over riftpipe's wasm file API). What remains:
     a fresh, empty per-board OPFS tree), clears the hash, and reloads as the
     host of an empty board. The old board's files stay in its own tree.
 15. ~~Consolidate `opfs_root` helpers~~ — *done* (one `web/src/opfs.rs` module).
-16. ~~TypeScript-first glue (npm wrapper)~~ — *done (local package; publishing
-    is release engineering for later).* `npm/`: zero-runtime-dependency
+16. ~~TypeScript-first glue (npm wrapper)~~ — *done (local package; publishing is
+    **not planned** — the project is local-only).* `npm/`: zero-runtime-dependency
     TypeScript package typing the language-agnostic seams — `PipeSession`
     (the `--pipe` JSON-lines editor stream, `EditOp` typed as the wire's
     serde shape), `TreeSession` (`connect`/`connect --accept`, `SYNCED:`
@@ -474,7 +476,8 @@ over riftpipe's wasm file API). What remains:
   Ed25519-signed write. In restricted mode the native `TreePeer` rejects
   unsigned writes and signed writes from unauthorized devices; open mode (the
   default) is unchanged, so the shipped kanban flow and browser↔CLI sync keep
-  working (both APPENDED variants; browsers skip them for now). Enforcement is
+  working (both APPENDED variants; browsers skipped them at first — see "Browser
+  into signed boards — done", below). Enforcement is
   unit-tested at `authorize_and_apply` (authorized accepted, unauthorized/
   unsigned rejected, open-mode unsigned still applies); the wire bump is
   verified by the mesh integration test + the `board-cli-mesh` e2e (open mode
@@ -585,8 +588,9 @@ over riftpipe's wasm file API). What remains:
   against a root public key; data stays P2P). **Cemented identity: passkeys /
   WebAuthn** — no company, no hosting, no committed secret, verified in-core with
   pure-Rust `p256`/`ed25519-dalek`; **Google (OIDC + PKCE)** optional for
-  real-account gating. Build order: signing → Biscuit capabilities → passkey
-  front door → membership/roles → read-key rotation.
+  real-account gating. Planned build order was: signing → Biscuit capabilities →
+  passkey front door → membership/roles → read-key rotation; all but Biscuit
+  capabilities (and Google OIDC) have shipped (above).
 
 ## Iteration 2 (added 2026-07-04)
 
@@ -668,7 +672,8 @@ over riftpipe's wasm file API). What remains:
     - A merge that adds no ops persists nothing (duplicate deltas are common
       once several neighbors answer one Hello); a failed disk write is logged
       and retried on the next message instead.
-    - No wire change (`PROTOCOL_VERSION` stays 5); v5 peers without it still
+    - No wire change (`PROTOCOL_VERSION` stayed 5; the later tree/mesh deletes
+      bumped it to 6); v5 peers without it still
       answer Hellos. Browser diagnostics: `meshStats()`.
     - Tree/mesh deletes (v6, the "tree/mesh (browser) deletes" bullet) ride it
       unchanged: `Hello` stays wire-identical, `compare_hello` is

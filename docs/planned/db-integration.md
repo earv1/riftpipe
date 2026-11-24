@@ -122,9 +122,10 @@ now called "rows."
   - *Shape A, per row* = **one Automerge/Yrs document per row** → rich,
     field-level conflict-free merge of a single row, pure-Rust, for free.
   - *Shape B, per row* = **id-keyed blobs** (JSON/postcard) + our existing
-    per-row resolution: whole-document LWW now (rsync-style), the planned
-    `lww-record` (per-field LWW with a lamport) next — identical to how
-    `meta.toml` already works in the kanban.
+    per-row resolution: whole-document LWW now (rsync-style), or per-field LWW
+    via the shipped `lww-record` strategy (folder mode,
+    `src/sync/algo/lww_record.rs`; the browser tree sync still carries
+    `meta.toml` whole-file LWW).
 - **Storage & query are orthogonal and later.** Hold the id-keyed documents in
   redb (or just files, as the kanban does); add a query layer (GlueSQL over the
   materialized rows) only if "queryable" becomes a real need. The query engine
@@ -357,7 +358,7 @@ architecturally out regardless of Rust support.
 1. **Rows-as-documents — generalize the kanban (do this first).** Model each row
    as an id-keyed document synced as a riftpipe resource, with **per-row** conflict
    resolution. Start with whole-document LWW (rsync-style, already shipped), then
-   the planned `lww-record` for per-field LWW — the exact path `meta.toml` is on.
+   the shipped `lww-record` for per-field LWW (what folder mode uses for `meta.toml`).
    Lowest risk, highest alignment: it's the kanban model we already run, pointed at
    "rows" instead of "tickets," with **no new merge engine and no native build.**
    Storage can literally be files first, redb later.

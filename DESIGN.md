@@ -513,7 +513,7 @@ detects the drop, and re-syncs the returning peer.
 
 ---
 
-## 17. Folders & pluggable sync algorithms (SCAFFOLDED — rsync implemented)
+## 17. Folders & pluggable sync algorithms (IMPLEMENTED — text-crdt, rsync, wal-db, lww-record; image is a stub)
 
 riftpipe began as one document with one CRDT. The next step is a **folder**: a
 tree of heterogeneous resources where *different files want different sync
@@ -586,7 +586,7 @@ from the sync loop (a ~1s side-car task, like the metrics file): `cat` it
 whenever. Modeled on §14.2's "tmux is the compositor" — riftpipe writes a file,
 something else reads it.
 
-### 17.3 / 17.4 wal-db & image (PLANNED)
+### 17.3 / 17.4 wal-db (IMPLEMENTED — roadmap item 6) & image (PLANNED)
 
 - **wal-db** — append-only log: `state_vector` = per-writer highest-seq offset
   map; `delta_since` = missing frames; `merge` = append in writer order.
