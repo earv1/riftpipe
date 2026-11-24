@@ -70,6 +70,36 @@ test("pipe: edits round-trip host <-> joiner", async (t) => {
   );
 });
 
+test("pipe v2: hello first, then an atomic batch", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "riftpipe-npm-pipe-v2-"));
+  const fileA = join(dir, "a.md");
+  const fileB = join(dir, "b.md");
+  writeFileSync(fileA, "");
+  writeFileSync(fileB, "");
+
+  const host = PipeSession.share(fileA, { proto: 2 });
+  t.after(() => host.close());
+  const hostMsgs = [];
+  host.onMessage((m) => hostMsgs.push(m));
+  const ticket = await within(20_000, host.ticket(), "share ticket");
+
+  const peer = PipeSession.join(ticket, fileB, { proto: 2 });
+  t.after(() => peer.close());
+  const peerMsgs = [];
+  const peerBatch = new Promise((res) => {
+    peer.onMessage((m) => {
+      peerMsgs.push(m);
+      if (m.op === "batch") res(m);
+    });
+  });
+
+  host.send({ op: "snapshot", text: "hi\n", ack: 0 });
+  const batch = await within(30_000, peerBatch, "v2 batch reaching peer");
+  assert.deepEqual(peerMsgs[0], { op: "hello", proto: 2 });
+  assert.deepEqual(batch, { op: "batch", seq: 1, lseq: 0, ops: [{ op: "insert", pos: 0, text: "hi\n" }] });
+  assert.deepEqual(hostMsgs[0], { op: "hello", proto: 2 });
+});
+
 test("serve: static files + SSE change events, dotfiles silent", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "riftpipe-npm-serve-"));
   writeFileSync(join(dir, "index.html"), "<h1>riftpipe</h1>");

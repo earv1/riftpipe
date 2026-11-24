@@ -4,7 +4,14 @@
 // binary and types those protocols, so building on riftpipe needs no Rust.
 
 export { riftpipeBinary } from "./binary.js";
-export { PipeSession, applyEditOp, type EditOp, type PipeSessionOpts } from "./pipe.js";
+export {
+  PipeSession,
+  applyEditOp,
+  type EditOp,
+  type LocalOp,
+  type CoreMsg,
+  type PipeSessionOpts,
+} from "./pipe.js";
 export { TreeSession, type TreeSessionOpts, type ProtocolMismatch } from "./tree.js";
 export { Serve, type ChangeEvent, type ServeOpts } from "./serve.js";
 export { spawnRiftpipe, type SpawnHandle } from "./process.js";
