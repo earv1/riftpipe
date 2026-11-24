@@ -43,11 +43,14 @@ export function deviceLabel(device: string, v: Viewer): string {
 }
 
 /** A relative rendering of an ISO timestamp against `nowMs`, coarsening as the
- *  gap grows; falls back to the raw string for unparseable timestamps. */
+ *  gap grows; falls back to the raw string for unparseable timestamps. A stamp
+ *  well in the future (a peer's skewed clock, a hand-named file) shows its date
+ *  rather than "just now". */
 export function relativeTime(ts: string, nowMs: number): string {
   const t = Date.parse(ts);
   if (Number.isNaN(t)) return ts;
   const s = Math.round((nowMs - t) / 1000);
+  if (s < -45) return new Date(t).toISOString().slice(0, 10);
   if (s < 45) return "just now";
   const m = Math.round(s / 60);
   if (m < 60) return `${m} min ago`;
