@@ -103,6 +103,11 @@ impl Manifest {
     pub fn has_memory_rule(&self) -> bool {
         self.rules.iter().any(|r| r.backing == Some(BackingChoice::Memory))
     }
+
+    /// Whether any rule pins its resources to disk (`backing = "file"`).
+    pub fn has_file_rule(&self) -> bool {
+        self.rules.iter().any(|r| r.backing == Some(BackingChoice::File))
+    }
 }
 
 /// Glob match against a `/`-separated path. `*` = any run of non-`/`; `**` = any
@@ -223,6 +228,15 @@ mod tests {
         assert!(!m.has_memory_rule());
         let m = Manifest::parse("default = \"rsync-file\"\n[[rule]]\nglob = \"state/**\"\nalgo = \"wal-db\"\nbacking = \"memory\"\n").unwrap();
         assert!(m.has_memory_rule());
+    }
+
+    #[test]
+    fn has_file_rule_detects_any_file_backing() {
+        assert!(!Manifest::default().has_file_rule());
+        let m = Manifest::parse("default = \"rsync-file\"\n[[rule]]\nglob = \"state/**\"\nalgo = \"wal-db\"\nbacking = \"memory\"\n").unwrap();
+        assert!(!m.has_file_rule());
+        let m = Manifest::parse("default = \"rsync-file\"\n[[rule]]\nglob = \"**/*.md\"\nalgo = \"text-crdt\"\nbacking = \"file\"\n").unwrap();
+        assert!(m.has_file_rule());
     }
 
     #[test]

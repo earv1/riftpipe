@@ -242,6 +242,9 @@ impl Workspace {
     /// Returns the newly-added paths.
     pub fn refresh_disk(&mut self) -> std::io::Result<Vec<String>> {
         let mut added = Vec::new();
+        if self.memory && !self.manifest.has_file_rule() {
+            return Ok(added); // nothing is file-backed: no walk
+        }
         for rel in self.scan_disk()? {
             if self.memory && self.manifest.backing_for(&rel) != Some(BackingChoice::File) {
                 continue;
@@ -680,6 +683,25 @@ mod tests {
         assert_eq!(added, vec!["docs/new.bin".to_string()]);
         assert!(ws.get_mut("docs/new.bin").unwrap().backing.on_disk(), "file-ruled → file backing");
         assert!(ws.get_mut("state/ram.bin").is_none(), "memory-backed paths only seed at startup");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Under `--memory` with no `backing = "file"` rule, a rescan has nothing
+    /// to pick up, so it doesn't walk the tree at all (an unreadable directory
+    /// would fail a walk).
+    #[cfg(unix)]
+    #[test]
+    fn memory_mode_without_a_file_rule_skips_the_rescan_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = unique_dir("mem-no-file-rule");
+        let mut ws = Workspace::new(&root, Manifest::default(), true).unwrap();
+        std::fs::write(root.join("docs/new.bin"), b"later").unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let rescan = ws.refresh_disk();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(rescan.unwrap(), Vec::<String>::new());
         std::fs::remove_dir_all(&root).ok();
     }
 
