@@ -132,17 +132,16 @@ async fn write_path_under(root: &FileSystemDirectoryHandle, path: &str, bytes: &
     write_text(&dir, file, &String::from_utf8_lossy(bytes)).await
 }
 
-/// Delete the file at `path` on board `topic`'s tree, then remove the directories
-/// it leaves empty (never the board root). `Ok(false)` — nothing removed — if there
-/// was no file there (a directory isn't one), or `path` has a dot-prefixed part:
-/// machine-local entries (`.claimed`, `.riftpipe-sync`) are never deleted this way.
-pub async fn remove_path_in(topic: &[u8; 32], path: &str) -> Result<bool, JsValue> {
+/// Delete the file at `path` under `root`, then remove the directories it leaves
+/// empty (never `root` itself). `Ok(false)` — nothing removed — if there was no
+/// file there (a directory isn't one), or `path` has a dot-prefixed part.
+async fn remove_path_under(root: &FileSystemDirectoryHandle, path: &str) -> Result<bool, JsValue> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if parts.iter().any(|p| p.starts_with('.')) {
         return Ok(false);
     }
     let Some((file, dirs)) = parts.split_last() else { return Ok(false) };
-    let mut chain = vec![board_root(topic).await?];
+    let mut chain = vec![root.clone()];
     for d in dirs {
         match subdir(chain.last().expect("chain starts at the root"), d, false).await {
             Ok(sub) => chain.push(sub),
@@ -165,6 +164,14 @@ pub async fn remove_path_in(topic: &[u8; 32], path: &str) -> Result<bool, JsValu
         }
     }
     Ok(true)
+}
+
+/// Delete the file at `path` on board `topic`'s tree, then remove the directories
+/// it leaves empty (never the board root). `Ok(false)` — nothing removed — if there
+/// was no file there (a directory isn't one), or `path` has a dot-prefixed part:
+/// machine-local entries (`.claimed`, `.riftpipe-sync`) are never deleted this way.
+pub async fn remove_path_in(topic: &[u8; 32], path: &str) -> Result<bool, JsValue> {
+    remove_path_under(&board_root(topic).await?, path).await
 }
 
 /// Delete the file at `path` on the active board's tree ([`remove_path_in`]). An app
@@ -214,17 +221,23 @@ async fn file_exists_in(root: &FileSystemDirectoryHandle, path: &str) -> bool {
     JsFuture::from(dir.get_file_handle(file)).await.is_ok()
 }
 
-/// Read an OPFS file at a nested `path` like `tickets/<id>/card.md` as text, or
-/// `None` if it doesn't exist (or isn't UTF-8). The path-addressed read that the
-/// generic file API (`readFile`) exposes to JS.
-pub async fn read_path(path: &str) -> Option<String> {
+/// Read an OPFS file at a nested `path` like `tickets/<id>/card.md` under `root`
+/// as text, or `None` if it doesn't exist (or isn't UTF-8).
+async fn read_path_under(root: &FileSystemDirectoryHandle, path: &str) -> Option<String> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let (file, dirs) = parts.split_last()?;
-    let mut dir = board_root(&active_board()).await.ok()?;
+    let mut dir = root.clone();
     for d in dirs {
         dir = subdir(&dir, d, false).await.ok()?;
     }
     read_text(&dir, file).await
+}
+
+/// Read an OPFS file at a nested `path` like `tickets/<id>/card.md` as text, or
+/// `None` if it doesn't exist (or isn't UTF-8). The path-addressed read that the
+/// generic file API (`readFile`) exposes to JS.
+pub async fn read_path(path: &str) -> Option<String> {
+    read_path_under(&board_root(&active_board()).await.ok()?, path).await
 }
 
 /// Entry names directly under a nested directory `path` (`""` = root). Empty if
@@ -635,6 +648,38 @@ pub async fn quarantine_legacy_root() -> bool {
     move_entries(&root, names, &dest).await
 }
 
+/// Every file kept in [`LEGACY_QUARANTINE_DIR`], as sorted `/`-separated paths
+/// (text files — the only kind a quarantine move carries). Empty if none.
+pub async fn quarantine_files() -> Vec<String> {
+    let Ok(root) = opfs_root().await else { return Vec::new() };
+    let Ok(q) = subdir(&root, LEGACY_QUARANTINE_DIR, false).await else { return Vec::new() };
+    let mut paths: Vec<String> = tree_files(q).await.into_iter().map(|(p, _)| p).collect();
+    paths.sort();
+    paths
+}
+
+/// Move quarantined `path` into the active board's tree (same path) and return
+/// its text — or `None`, moving nothing, if `path` has a dot-prefixed part, is
+/// not a quarantined text file, or the board already has a file there (board
+/// content is never overwritten). Dirs the move empties inside the quarantine
+/// are pruned; the quarantine dir itself stays. Storage only: the caller
+/// ([`crate::file::restore_quarantine`]) pushes the file to peers.
+pub async fn restore_quarantined(path: &str) -> Result<Option<String>, JsValue> {
+    if path.split('/').any(|p| p.starts_with('.')) {
+        return Ok(None);
+    }
+    let Ok(q) = subdir(&opfs_root().await?, LEGACY_QUARANTINE_DIR, false).await else { return Ok(None) };
+    let Some(text) = read_path_under(&q, path).await else { return Ok(None) };
+    let topic = active_board();
+    writes_settled(topic, Some(path)).await;
+    if file_still_there(&topic, path).await {
+        return Ok(None);
+    }
+    write_path_in(&topic, path, text.as_bytes()).await?;
+    remove_path_under(&q, path).await?;
+    Ok(Some(text))
+}
+
 /// Move the entries `names` of `src` (files and whole directories) to the same
 /// paths under `dest`, never losing data: each text file is removed only after
 /// its copy was written; dot-prefixed and non-UTF-8 files are left where they
@@ -789,6 +834,43 @@ mod tests {
         assert_eq!(read_text(&q, "card.md").await.as_deref(), Some("secret card"), "kept, same path");
         assert!(!adopt_legacy_root(&c).await, "a later adoption finds nothing");
         assert!(tree_files(board_root(&c).await.unwrap()).await.is_empty());
+    }
+
+    /// `quarantine_files` lists every quarantined path; `restore_quarantined` moves one
+    /// into the active board (never overwriting), refuses dot-paths/escapes/absent paths,
+    /// and prunes directories the move empties inside the quarantine.
+    #[wasm_bindgen_test]
+    async fn quarantined_files_list_and_restore() {
+        let c = riftpipe_core::crypto::generate_secret();
+        set_active_board(c);
+        let q = subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, true).await.unwrap();
+        write_path_under(&q, "qtickets/tk_r/card.md", b"# Restored").await.unwrap();
+        write_path_under(&q, "qtickets/tk_r/meta.toml", b"column = \"Todo\"\n").await.unwrap();
+        write_path_under(&q, "qboard.md", b"# old board").await.unwrap();
+        write_path_in(&c, "qboard.md", b"# current board").await.unwrap();
+
+        let listed = quarantine_files().await;
+        assert!(listed.contains(&"qtickets/tk_r/card.md".to_string()));
+        assert!(listed.contains(&"qtickets/tk_r/meta.toml".to_string()));
+        assert!(listed.contains(&"qboard.md".to_string()));
+
+        assert_eq!(restore_quarantined("qtickets/tk_r/card.md").await.unwrap(), Some("# Restored".to_string()));
+        assert_eq!(read_path("qtickets/tk_r/card.md").await.as_deref(), Some("# Restored"));
+        assert!(!quarantine_files().await.contains(&"qtickets/tk_r/card.md".to_string()));
+
+        assert_eq!(restore_quarantined("qboard.md").await.unwrap(), None, "the board already has a file there");
+        assert_eq!(read_path("qboard.md").await.as_deref(), Some("# current board"), "never overwritten");
+        assert!(quarantine_files().await.contains(&"qboard.md".to_string()), "still quarantined");
+
+        assert_eq!(restore_quarantined(".riftpipe-sync/x.rec").await.unwrap(), None, "dot-path");
+        assert_eq!(restore_quarantined("../x").await.unwrap(), None, "escaping path");
+        assert_eq!(restore_quarantined("missing.md").await.unwrap(), None, "not quarantined");
+
+        assert_eq!(restore_quarantined("qtickets/tk_r/meta.toml").await.unwrap(), Some("column = \"Todo\"\n".to_string()));
+        assert!(subdir(&q, "qtickets", false).await.is_err(), "emptied dir pruned");
+        assert!(subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, false).await.is_ok(), "quarantine dir stays");
+
+        let _ = JsFuture::from(q.remove_entry("qboard.md")).await;
     }
 
     /// A pre-scoping tree at the OPFS root moves into the board it's adopted by.

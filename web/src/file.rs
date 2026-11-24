@@ -1,5 +1,6 @@
 //! The generic, app-agnostic **file API** riftpipe exposes to JS: read, write,
-//! delete (`deleteFile`) and list files on the synced OPFS tree. This is the library's honest surface
+//! delete (`deleteFile`), list, and quarantine (`listQuarantine`/`restoreQuarantine`) files on
+//! the synced OPFS tree. This is the library's honest surface
 //! — a shared file tree that syncs — the same shape the native CLI presents as
 //! real files. An app builds its domain model (a board, a wiki, …) on top in
 //! plain JS; the library never knows the layout.
@@ -54,6 +55,28 @@ pub async fn is_deleted(path: String) -> bool {
 #[wasm_bindgen(js_name = listDir)]
 pub async fn list_dir(path: String) -> Vec<String> {
     crate::opfs::list_path(&path).await
+}
+
+/// Files kept aside in the never-synced quarantine (`.legacy-root/`: a pre-board-scoping
+/// tree this browser could not safely give to any board), as `/`-separated paths.
+#[wasm_bindgen(js_name = listQuarantine)]
+pub async fn list_quarantine() -> Vec<String> {
+    crate::opfs::quarantine_files().await
+}
+
+/// Move quarantined `paths` into the current board: persist each **and** push it to
+/// peers, like `writeFile`. Resolves to the paths moved; a path the board already has
+/// (never overwritten), a dot-path, or one no longer quarantined is skipped.
+#[wasm_bindgen(js_name = restoreQuarantine)]
+pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsValue> {
+    let mut restored = Vec::new();
+    for path in paths {
+        if let Some(text) = crate::opfs::restore_quarantined(&path).await? {
+            crate::tree_sync::push(&path, text.as_bytes());
+            restored.push(path);
+        }
+    }
+    Ok(restored)
 }
 
 /// An opaque id (hex) of the board the file API currently addresses. It changes
