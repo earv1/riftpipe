@@ -183,5 +183,37 @@ test("snapshot mode: a failed remote op keeps the pending local edit", function(
   eq(#out, n0 + 1, "pending edit sent"); eq(out[#out].text, "ab!")
 end)
 
+-- CRLF: the doc is the buffer's lines joined by "\n". An ff=dos file's line
+-- endings are not in the doc; a literal "\r" inside a line is one character.
+test("ff=dos buffer: CR line endings are not part of the doc", function()
+  local f = vim.fn.tempname()
+  local fh = assert(io.open(f, "wb")); fh:write("ab\r\ncd\r\n"); fh:close()
+  vim.cmd("edit " .. vim.fn.fnameescape(f))
+  local buf = api.nvim_get_current_buf()
+  eq(vim.bo[buf].fileformat, "dos")
+  local out = {}
+  local b = M.attach(buf, { send = function(l) table.insert(out, vim.json.decode(l)) end })
+  b:receive('{"op":"hello","proto":2}')
+  eq(out[1].text, "ab\ncd")
+  api.nvim_buf_set_text(buf, 1, 0, 1, 0, { "é" }); b:flush()
+  eq(out[#out].op, "insert"); eq(out[#out].pos, 3); eq(out[#out].text, "é")
+  b:receive(batch(b, 1, { { op = "insert", pos = 2, text = "!" }, { op = "delete", pos = 5, len = 1 } }))
+  eq(buftext(buf), "ab!\néd"); eq(b:text(), buftext(buf))
+  vim.cmd("bwipeout! " .. buf)
+  os.remove(f)
+end)
+
+test("literal CR inside a line counts as one char both ways", function()
+  local buf, b, out = setup({ "a\rb", "c" })
+  eq(out[1].text, "a\rb\nc")
+  api.nvim_buf_set_text(buf, 0, 2, 0, 2, { "Z" }); b:flush()
+  eq(out[#out].op, "insert"); eq(out[#out].pos, 2); eq(out[#out].text, "Z")
+  -- remote "\r\n" splits on "\n" only: the "\r" stays a char at the line end
+  b:receive(batch(b, 1, { { op = "delete", pos = 1, len = 1 }, { op = "insert", pos = 4, text = "y\r\nz" } }))
+  eq(buftext(buf), "aZb\ny\r\nzc"); eq(b:text(), buftext(buf))
+  api.nvim_buf_set_text(buf, 1, 2, 1, 2, { "W" }); b:flush()
+  eq(out[#out].op, "insert"); eq(out[#out].pos, 6); eq(out[#out].text, "W")
+end)
+
 print(string.format("unit: %d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

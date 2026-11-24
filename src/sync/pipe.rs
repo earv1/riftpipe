@@ -46,8 +46,9 @@ pub enum EditOp {
 pub const PIPE_PROTO: u32 = 2;
 /// Env var a frontend sets on the spawned `riftpipe … --pipe` to opt into v2.
 pub const PIPE_PROTO_ENV: &str = "RIFTPIPE_PIPE_PROTO";
-/// Cap on remembered per-batch versions (a frontend that never types).
-const MAX_EMITTED: usize = 65_536;
+/// Cap on remembered per-batch versions (a frontend that never types). Small
+/// under test so the overflow path is exercised.
+const MAX_EMITTED: usize = if cfg!(test) { 64 } else { 65_536 };
 
 /// Parse the opt-in value: a number ≥ 2 → v2; absent/garbage → 1.
 pub fn pipe_proto(val: Option<&str>) -> u32 {
@@ -1152,5 +1153,70 @@ mod tests {
             }]
         );
         drop(tx);
+    }
+
+    /// v1 output is exactly today's: bare edit ops, never `hello`/`batch`.
+    #[tokio::test]
+    async fn session_v1_writes_plain_ops_never_hello_or_batch() {
+        let mut a = PipePeer::new("a");
+        a.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        let delta = a.encode_since_sent();
+
+        let mut b = PipePeer::with_proto("b", pipe_proto(None));
+        assert!(!b.is_v2());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FrontendMsg>();
+        let mut out: Vec<u8> = Vec::new();
+        let mut sink = MockSink { sent: vec![] };
+        let mut src = DroppingSource {
+            queue: VecDeque::from(vec![frame(TAG_DELTA, &delta)]),
+        };
+        let outcome = session(&mut b, &mut rx, &mut out, &mut sink, &mut src)
+            .await
+            .unwrap();
+        assert_eq!(outcome, SessionOutcome::LinkClosed);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "{\"op\":\"insert\",\"pos\":0,\"text\":\"R\"}\n");
+        assert!(serde_json::from_str::<CoreMsg>(out.trim()).is_err());
+        drop(tx);
+    }
+
+    /// Past MAX_EMITTED batches without a frontend edit the oldest versions are
+    /// dropped; an edit acking a retained batch still anchors exactly.
+    #[test]
+    fn v2_emitted_versions_are_capped_and_recent_acks_still_anchor() {
+        let mut remote = PipePeer::new("remote");
+        let mut core = PipePeer::new_v2("core");
+        let mut fe = FrontSim::default();
+        assert!(core.apply_frontend(fe.local(EditOp::Snapshot { text: "ab".into() })).is_none());
+        remote.merge_remote(&core.encode_since_sent());
+        let mut batches = VecDeque::new();
+        for i in 0..MAX_EMITTED + 8 {
+            let op = if i % 2 == 0 {
+                EditOp::Insert { pos: 0, text: "x".into() }
+            } else {
+                EditOp::Delete { pos: 0, len: 1 }
+            };
+            remote.apply_local(&op);
+            batches.push_back(core.merge_remote_v2(&remote.encode_since_sent()).expect("batch"));
+        }
+        assert_eq!(core.fe.as_ref().unwrap().emitted.len(), MAX_EMITTED);
+        // Apply all but the last three, then type: those three are in flight.
+        let in_flight = batches.split_off(batches.len() - 3);
+        for m in batches {
+            fe.receive(m);
+        }
+        assert_eq!(fe.applied, (MAX_EMITTED + 5) as u64);
+        let correction = core
+            .apply_frontend(fe.local(EditOp::Insert { pos: 2, text: "Z".into() }))
+            .expect("correction for the in-flight batches");
+        remote.merge_remote(&core.encode_since_sent());
+        for m in in_flight {
+            fe.receive(m);
+        }
+        assert_eq!(fe.stale, 3);
+        fe.receive(correction);
+        assert_eq!(fe.text(), core.content());
+        assert_eq!(core.content(), remote.content());
+        assert!(core.content().contains('Z'));
     }
 }
