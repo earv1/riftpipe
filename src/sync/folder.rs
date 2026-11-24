@@ -65,6 +65,15 @@
 //! delete as stale and answer with the content, the peer resurrects (adopting
 //! our chain step), and its next delete mints a fresh id and applies. So a
 //! deliberate delete can be reverted once per chain step the peer lags.
+//!
+//! ## Empty files
+//! A brand-new empty file has no strategy change to ship, so its first
+//! observation sends `EMPTY_CONTENT` (+ an advert) and notes it as
+//! materialized (its later delete syncs). A receiver that never had the path
+//! on disk creates it empty; a file it holds is never truncated. A peer that
+//! missed it (fresh joiner, dropped link) advertises a fresh replica, which we
+//! answer with `EMPTY_CONTENT` once per session per path. A delta with history
+//! but empty content (typed, then cleared) also creates the file.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,8 +119,9 @@ fn delete_frame(path: &str, t: &Tombstone) -> Vec<u8> {
 /// No strategy ever emits one (their deltas always carry encoding bytes), and
 /// no strategy can express "empty" as a self-contained delta (an empty
 /// replica has nothing to send), so this is the one strategy-agnostic way to
-/// say it. Only a tombstoned receiver acts on it (it resurrects the file
-/// empty); a live receiver ignores it.
+/// say it. A tombstoned receiver resurrects the file empty; a receiver that
+/// never had the file on disk creates it empty (a brand-new empty file); one
+/// holding the file ignores it.
 const EMPTY_CONTENT: &[u8] = b"";
 
 fn encode(msg: &SyncMsg) -> Vec<u8> {
@@ -157,6 +167,15 @@ fn collect_local(ws: &mut Workspace) -> Vec<Vec<u8>> {
 fn observe_local(res: &mut Resource, path: &str, out: &mut Vec<Vec<u8>>) -> bool {
     let bytes = res.backing.load();
     if !res.strategy.observe(&bytes) {
+        if res.seen.is_empty() && res.backing.on_disk() && res.backing.exists() {
+            // A brand-new EMPTY file: nothing for the strategy to ship (empty is
+            // a fresh replica's state). Announce it with EMPTY_CONTENT and note
+            // it, so it counts as materialized (a later delete of it syncs).
+            res.note_state();
+            out.push(delta(path, EMPTY_CONTENT.to_vec()));
+            out.push(advert(path, res.strategy.state_vector(), true));
+            return true;
+        }
         return false;
     }
     res.note_state();
@@ -209,12 +228,33 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
                 }
             }
             if bytes == EMPTY_CONTENT {
-                return out; // only matters to a tombstoned path
+                // The peer holds `path` as an EMPTY file. Create it only if we
+                // never had it on disk; a file we hold (even unscanned) is never
+                // truncated.
+                let mut stored = false;
+                if let Some(res) = ws.ensure(&path) {
+                    if res.backing.on_disk() && res.seen.is_empty() && !res.backing.exists() {
+                        res.store(b"");
+                        stored = true;
+                    }
+                }
+                if stored {
+                    ws.mark_dirty();
+                }
+                return out;
             }
             let mut stored = false;
             if let Some(res) = ws.ensure(&path) {
+                // Never on disk here: remember the state vector, so a delta that
+                // carries history but EMPTY content (typed, then cleared) still
+                // creates the file — as `delta_for_tombstone` does.
+                let unmaterialized = res.backing.on_disk() && res.seen.is_empty() && !res.backing.exists();
+                let before = unmaterialized.then(|| res.strategy.state_vector());
                 if let Some(nb) = res.strategy.merge(&bytes) {
                     res.store(&nb);
+                    stored = true;
+                } else if before.is_some_and(|b| b != res.strategy.state_vector()) {
+                    res.store(b"");
                     stored = true;
                 }
             }
@@ -227,12 +267,26 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
                 out.push(delete_frame(&path, t)); // we deleted it — tell them
                 return out;
             }
+            let mut empty_fp = None; // our fingerprint, if we may need to announce EMPTY
             if let Some(res) = ws.ensure(&path) {
-                if let Some(d) = res.strategy.delta_since(&sv) {
-                    out.push(delta(&path, d));
+                match res.strategy.delta_since(&sv) {
+                    Some(d) => out.push(delta(&path, d)),
+                    None if res.backing.on_disk() && !res.seen.is_empty() => {
+                        empty_fp = Some(res.strategy.fingerprint());
+                    }
+                    None => {}
                 }
                 if reply {
                     out.push(advert(&path, res.strategy.state_vector(), false));
+                }
+            }
+            // The peer advertises a fresh replica (it never had `path`) and ours is
+            // an empty file on disk: no delta can say "empty", so EMPTY_CONTENT
+            // does — once per session per path (a fresh joiner, a lost frame).
+            if let (Some(fp), Some(fresh)) = (empty_fp, ws.fresh_strategy(&path)) {
+                let exists = ws.get_mut(&path).is_some_and(|r| r.backing.exists());
+                if exists && sv == fresh.state_vector() && fp == fresh.fingerprint() && ws.note_empty_announced(&path) {
+                    out.push(delta(&path, EMPTY_CONTENT.to_vec()));
                 }
             }
         }
@@ -344,6 +398,7 @@ pub async fn session(
     sink: &mut dyn Sink,
     source: &mut dyn Source,
 ) -> Result<SessionOutcome> {
+    ws.begin_session();
     // Safety-net poll: watchers can drop events on some network/edge
     // filesystems, so we still rescan slowly. This is the fallback, NOT the
     // primary path — the `watch_rx` arm below is what reacts promptly.
@@ -1364,7 +1419,7 @@ mod tests {
         assert!(b.is_tombstoned("r.bin"));
 
         std::fs::write(ra.join("r.bin"), b"").unwrap();
-        let _ = collect_local(&mut a); // empty re-creation: nothing to send yet
+        let _ = collect_local(&mut a); // empty re-creation announced, but the frames are dropped (link down)
         std::fs::write(rb.join("r.bin"), b"B re-created this").unwrap(); // not scanned
         // A's heartbeat → B re-asserts its delete → A keeps (superseded) and
         // answers EMPTY_CONTENT → B must not truncate its own re-creation.
@@ -1374,6 +1429,135 @@ mod tests {
         assert_eq!(std::fs::read(rb.join("r.bin")).unwrap(), b"B re-created this");
         assert_eq!(std::fs::read(ra.join("r.bin")).unwrap(), b"B re-created this");
         assert!(!a.is_tombstoned("r.bin") && !b.is_tombstoned("r.bin"));
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// A brand-new empty file has no strategy change to ship, so its first
+    /// observation announces EMPTY_CONTENT directly (not via the fresh-replica
+    /// advert fallback) and both algorithms (rsync, text-crdt) pick it up. A
+    /// later empty file created mid-session syncs the same way, convergence is
+    /// quiet, and a delete of the (materialized) empty file still propagates.
+    #[test]
+    fn brand_new_empty_files_sync() {
+        let ra = dir("ne-a");
+        let rb = dir("ne-b");
+        std::fs::write(ra.join("e.bin"), b"").unwrap();
+        std::fs::write(ra.join("e.md"), b"").unwrap();
+        let mut a = Workspace::new(&ra, text_manifest(), false).unwrap();
+        let mut b = Workspace::new(&rb, text_manifest(), false).unwrap();
+        sync_pair(&mut a, &mut b);
+        assert_eq!(std::fs::read(rb.join("e.bin")).unwrap(), b"");
+        assert_eq!(std::fs::read(rb.join("e.md")).unwrap(), b"");
+
+        std::fs::create_dir_all(ra.join("sub")).unwrap();
+        std::fs::write(ra.join("sub/later.bin"), b"").unwrap();
+        let fa = collect_local(&mut a);
+        pump(&mut a, &mut b, vec![], fa);
+        assert_eq!(std::fs::read(rb.join("sub/later.bin")).unwrap(), b"");
+
+        // Converged: a heartbeat from either side draws no delete or delta from the other.
+        let replies: Vec<Vec<u8>> = advertise_all(&mut a).iter().flat_map(|f| deliver(&mut b, f)).collect();
+        assert!(replies.iter().all(|r| !matches!(
+            postcard::from_bytes::<SyncMsg>(r),
+            Ok(SyncMsg::StratDelete { .. } | SyncMsg::StratDelta { .. })
+        )));
+        let replies: Vec<Vec<u8>> = advertise_all(&mut b).iter().flat_map(|f| deliver(&mut a, f)).collect();
+        assert!(replies.iter().all(|r| !matches!(
+            postcard::from_bytes::<SyncMsg>(r),
+            Ok(SyncMsg::StratDelete { .. } | SyncMsg::StratDelta { .. })
+        )));
+
+        std::fs::remove_file(ra.join("e.bin")).unwrap();
+        let fa = collect_local(&mut a);
+        pump(&mut a, &mut b, vec![], fa);
+        assert!(!rb.join("e.bin").exists());
+        assert!(b.is_tombstoned("e.bin"));
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// A joiner that only shows up after an empty file already converged (its
+    /// own last session never saw it) still gets it: a fresh replica's advert
+    /// is answered with EMPTY_CONTENT once per session per path, not on every
+    /// heartbeat.
+    #[test]
+    fn fresh_joiner_gets_an_existing_empty_file() {
+        let ra = dir("nj-a");
+        let rb = dir("nj-b");
+        std::fs::write(ra.join("keep.txt"), b"").unwrap();
+        let mut a = Workspace::new(&ra, Manifest::default(), false).unwrap();
+        let _ = collect_local(&mut a);
+        a.save_index_if_dirty();
+        drop(a);
+        let mut a = Workspace::new(&ra, Manifest::default(), false).unwrap();
+        assert!(collect_local(&mut a).is_empty());
+
+        let mut b = Workspace::new(&rb, Manifest::default(), false).unwrap();
+        a.begin_session();
+        b.begin_session();
+        let (ha, hb) = (advertise_all(&mut a), advertise_all(&mut b));
+        pump(&mut a, &mut b, hb, ha);
+        assert_eq!(std::fs::read(rb.join("keep.txt")).unwrap(), b"");
+
+        a.begin_session();
+        b.begin_session();
+        let replies: Vec<Vec<u8>> = advertise_all(&mut a).iter().flat_map(|f| deliver(&mut b, f)).collect();
+        assert!(replies
+            .iter()
+            .all(|r| !matches!(postcard::from_bytes::<SyncMsg>(r), Ok(SyncMsg::StratDelete { .. }))));
+        assert_eq!(std::fs::read(rb.join("keep.txt")).unwrap(), b"");
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// EMPTY_CONTENT only ever creates a path we never had; it must never
+    /// truncate a file we already hold, scanned or not.
+    #[test]
+    fn empty_content_never_truncates_a_held_file() {
+        let rb = dir("nt-b");
+        std::fs::write(rb.join("kept.bin"), b"B data").unwrap();
+        let mut b = Workspace::new(&rb, text_manifest(), false).unwrap();
+
+        let frame = delta("kept.bin", EMPTY_CONTENT.to_vec());
+        assert!(deliver(&mut b, &frame).is_empty());
+        assert_eq!(std::fs::read(rb.join("kept.bin")).unwrap(), b"B data");
+
+        let _ = collect_local(&mut b);
+        assert!(deliver(&mut b, &frame).is_empty());
+        assert_eq!(std::fs::read(rb.join("kept.bin")).unwrap(), b"B data");
+
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// A text file typed then cleared before it ever reached a peer carries
+    /// real history (not a brand-new empty file), so it syncs via the normal
+    /// self-contained delta to a fresh peer — not the EMPTY_CONTENT fallback.
+    #[test]
+    fn text_cleared_before_first_sync_reaches_a_fresh_peer() {
+        let ra = dir("tcf-a");
+        let rb = dir("tcf-b");
+        std::fs::write(ra.join("e.md"), "x").unwrap();
+        let mut a = Workspace::new(&ra, text_manifest(), false).unwrap();
+        let _ = collect_local(&mut a);
+        std::fs::write(ra.join("e.md"), "").unwrap();
+        let _ = collect_local(&mut a);
+
+        let mut b = Workspace::new(&rb, text_manifest(), false).unwrap();
+        a.begin_session();
+        b.begin_session();
+        let (ha, hb) = (advertise_all(&mut a), advertise_all(&mut b));
+        pump(&mut a, &mut b, hb, ha);
+        assert_eq!(std::fs::read(rb.join("e.md")).unwrap(), b"");
+
+        let replies: Vec<Vec<u8>> = advertise_all(&mut a).iter().flat_map(|f| deliver(&mut b, f)).collect();
+        assert!(replies.iter().all(|r| !matches!(
+            postcard::from_bytes::<SyncMsg>(r),
+            Ok(SyncMsg::StratDelete { .. } | SyncMsg::StratDelta { .. })
+        )));
 
         std::fs::remove_dir_all(&ra).ok();
         std::fs::remove_dir_all(&rb).ok();

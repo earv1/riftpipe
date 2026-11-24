@@ -166,6 +166,9 @@ pub struct Workspace {
     resources: HashMap<String, Resource>,
     tombstones: HashMap<String, Tombstone>,
     dirty: bool,
+    /// Paths whose EMPTY_CONTENT we already sent in answer to an advert this
+    /// session (`folder::apply_inbound`), so converged peers stay quiet.
+    empty_announced: std::collections::HashSet<String>,
 }
 
 impl Workspace {
@@ -180,6 +183,7 @@ impl Workspace {
             resources: HashMap::new(),
             tombstones: HashMap::new(),
             dirty: false,
+            empty_announced: std::collections::HashSet::new(),
         };
         for rel in ws.scan_disk()? {
             ws.create(&rel);
@@ -271,6 +275,16 @@ impl Workspace {
     /// Mark the index dirty (needs persisting).
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    /// A new link session starts: the peer may lack any empty file again.
+    pub fn begin_session(&mut self) {
+        self.empty_announced.clear();
+    }
+
+    /// Record that `rel`'s EMPTY_CONTENT went out this session; true the first time.
+    pub fn note_empty_announced(&mut self, rel: &str) -> bool {
+        self.empty_announced.insert(rel.to_string())
     }
 
     /// Clear every tombstone's re-assert guard — called once per heartbeat.
