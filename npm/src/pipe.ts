@@ -46,7 +46,8 @@ export class PipeSession {
   private constructor(args: string[], opts: PipeSessionOpts) {
     this.#proc = spawnRiftpipe(args, {
       cwd: opts.cwd,
-      env: opts.proto === 2 ? { RIFTPIPE_PIPE_PROTO: "2" } : undefined,
+      // Always set: an inherited RIFTPIPE_PIPE_PROTO=2 must not flip a v1 client.
+      env: { RIFTPIPE_PIPE_PROTO: opts.proto === 2 ? "2" : "1" },
     });
     this.#proc.stdoutLines((line) => {
       let msg: EditOp | CoreMsg;

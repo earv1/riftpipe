@@ -70,6 +70,39 @@ test("pipe: edits round-trip host <-> joiner", async (t) => {
   );
 });
 
+test("pipe v1 stays v1 when RIFTPIPE_PIPE_PROTO=2 is inherited", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "riftpipe-npm-pipe-v1env-"));
+  const fileA = join(dir, "a.md");
+  const fileB = join(dir, "b.md");
+  writeFileSync(fileA, "");
+  writeFileSync(fileB, "");
+
+  const saved = process.env.RIFTPIPE_PIPE_PROTO;
+  process.env.RIFTPIPE_PIPE_PROTO = "2";
+  let host, peer;
+  try {
+    host = PipeSession.share(fileA);
+    t.after(() => host.close());
+    const ticket = await within(20_000, host.ticket(), "share ticket");
+    peer = PipeSession.join(ticket, fileB);
+    t.after(() => peer.close());
+  } finally {
+    if (saved === undefined) delete process.env.RIFTPIPE_PIPE_PROTO;
+    else process.env.RIFTPIPE_PIPE_PROTO = saved;
+  }
+  const peerMsgs = [];
+  peer.onMessage((m) => peerMsgs.push(m));
+  const peerGotEdit = new Promise((res) => peer.onRemote(res));
+
+  host.send({ op: "snapshot", text: "v1\n" });
+  assert.deepEqual(await within(30_000, peerGotEdit, "v1 edit reaching peer"), {
+    op: "insert",
+    pos: 0,
+    text: "v1\n",
+  });
+  assert.ok(!peerMsgs.some((m) => m.op === "hello" || m.op === "batch"), JSON.stringify(peerMsgs));
+});
+
 test("pipe v2: hello first, then an atomic batch", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "riftpipe-npm-pipe-v2-"));
   const fileA = join(dir, "a.md");
