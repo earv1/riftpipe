@@ -25,7 +25,7 @@ const TICKET = /^[A-Z2-7]{40,}$|^[0-9a-fA-F]{40,}$/;
 
 export function spawnRiftpipe(
   args: string[],
-  opts: { cwd?: string } = {},
+  opts: { cwd?: string; env?: Record<string, string> } = {},
 ): SpawnHandle & {
   stdoutLines(cb: (line: string) => void): void;
   stderrLines(cb: (line: string) => void): void;
@@ -34,6 +34,7 @@ export function spawnRiftpipe(
 } {
   const child = spawn(riftpipeBinary(), args, {
     cwd: opts.cwd,
+    env: opts.env ? { ...process.env, ...opts.env } : process.env,
     stdio: ["pipe", "pipe", "pipe"],
   });
 

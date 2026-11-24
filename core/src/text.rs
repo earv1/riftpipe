@@ -116,6 +116,68 @@ impl EgWalkerText {
         }
     }
 
+    /// The text as of `version` (a checkout from ROOT — O(history)).
+    pub fn content_at(&self, version: &[usize]) -> String {
+        self.oplog.checkout(version).content().to_string()
+    }
+
+    /// Insert `text` at char `pos` **as of `parents`** (clamped to that version's
+    /// length) — concurrent with anything after `parents`. Returns the new
+    /// version (`[lv]`), or `parents` unchanged when `text` is empty.
+    pub fn insert_at_version(&mut self, parents: &[usize], pos: usize, text: &str) -> Vec<usize> {
+        if text.is_empty() {
+            return parents.to_vec();
+        }
+        let len = self.content_at(parents).chars().count();
+        vec![self.oplog.add_insert_at(self.agent, parents, pos.min(len), text)]
+    }
+
+    /// Delete `len` chars at `pos` **as of `parents`** (clamped). Returns the new
+    /// version, or `parents` when nothing is deleted.
+    pub fn delete_at_version(&mut self, parents: &[usize], pos: usize, len: usize) -> Vec<usize> {
+        let total = self.content_at(parents).chars().count();
+        let pos = pos.min(total);
+        let end = pos.saturating_add(len).min(total);
+        if end <= pos {
+            return parents.to_vec();
+        }
+        vec![self.oplog.add_delete_at(self.agent, parents, pos..end)]
+    }
+
+    /// DESIGN.md §3 done right: diff against the producer's **base** version, not
+    /// the live tip. Diffs `content_at(parents)` → `new_text` and chains the ops
+    /// from `parents`; returns the resulting version (`parents` if unchanged).
+    pub fn edit_to_at_version(&mut self, parents: &[usize], new_text: &str) -> Vec<usize> {
+        let current = self.content_at(parents);
+        if current == new_text {
+            return parents.to_vec();
+        }
+        let old: Vec<char> = current.chars().collect();
+        let new: Vec<char> = new_text.chars().collect();
+        let mut v = parents.to_vec();
+        let mut pos = 0usize;
+        for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
+            match op {
+                DiffOp::Equal { len, .. } => pos += len,
+                DiffOp::Delete { old_len, .. } => {
+                    v = vec![self.oplog.add_delete_at(self.agent, &v, pos..pos + old_len)];
+                }
+                DiffOp::Insert { new_index, new_len, .. } => {
+                    let s: String = new[new_index..new_index + new_len].iter().collect();
+                    v = vec![self.oplog.add_insert_at(self.agent, &v, pos, &s)];
+                    pos += new_len;
+                }
+                DiffOp::Replace { old_len, new_index, new_len, .. } => {
+                    v = vec![self.oplog.add_delete_at(self.agent, &v, pos..pos + old_len)];
+                    let s: String = new[new_index..new_index + new_len].iter().collect();
+                    v = vec![self.oplog.add_insert_at(self.agent, &v, pos, &s)];
+                    pos += new_len;
+                }
+            }
+        }
+        v
+    }
+
     /// The local version (causal frontier) — capture before concurrent edits to
     /// later encode just the delta since this point.
     pub fn version(&self) -> Vec<usize> {
@@ -323,6 +385,54 @@ mod tests {
         assert_eq!(d.content(), "the quick brown fox");
         d.edit_to("the brown fox"); // mid-document delete
         assert_eq!(d.content(), "the brown fox");
+    }
+
+    #[test]
+    fn insert_at_version_is_concurrent_with_later_ops() {
+        let mut a = EgWalkerText::new("a");
+        a.insert_at(0, "ab");
+        let v1 = a.version();
+        let mut b = EgWalkerText::new("b");
+        assert!(b.merge(&a.encode_full()));
+        b.insert_at(1, "R");
+        assert!(a.merge(&b.encode_delta(&v1))); // a = "aRb"
+        let v = a.insert_at_version(&v1, 2, "L"); // typed at the old version
+        assert_eq!(a.content(), "aRbL");
+        assert_eq!(a.content_at(&v1), "ab");
+        assert_eq!(a.content_at(&v), "abL");
+        let tip = a.version();
+        let v2 = a.insert_at_version(&tip, 0, "z");
+        assert_eq!(a.version(), v2, "an edit at the tip returns the new tip");
+    }
+
+    #[test]
+    fn edit_to_at_version_diffs_against_the_base_not_the_tip() {
+        let mut a = EgWalkerText::new("a");
+        a.edit_to("hello");
+        let base = a.version();
+        let mut b = EgWalkerText::new("b");
+        assert!(b.merge(&a.encode_full()));
+        b.insert_at(0, "X");
+        assert!(a.merge(&b.encode_delta(&base))); // a = "Xhello"
+        let mut legacy = EgWalkerText::new("l");
+        assert!(legacy.merge(&a.encode_full()));
+        legacy.edit_to("hello!"); // diff vs tip: clobbers X
+        assert_eq!(legacy.content(), "hello!");
+        a.edit_to_at_version(&base, "hello!"); // diff vs base: X survives
+        assert_eq!(a.content(), "Xhello!");
+    }
+
+    #[test]
+    fn version_anchored_edits_clamp_to_that_versions_length() {
+        let mut a = EgWalkerText::new("a");
+        a.insert_at(0, "é😀");
+        let v = a.version();
+        a.insert_at_version(&v, 999, "Z");
+        assert_eq!(a.content(), "é😀Z");
+        let v = a.version();
+        assert_eq!(a.delete_at_version(&v, 50, 3), v);
+        a.delete_at_version(&v, 1, 99);
+        assert_eq!(a.content(), "é");
     }
 
     #[test]

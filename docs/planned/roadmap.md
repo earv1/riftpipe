@@ -726,6 +726,23 @@ over riftpipe's wasm file API). What remains:
       `tree::run` and WebRTC `TreeSync` (reliable streams) are untouched; no
       byte cap or expiry on `MeshAssembler`; a peer whose neighbors never
       confirm it (lazy edges, v5 peers) still sends one Hello per 64–128 s.
+22. **nvim bridge Phase 2** — *done.* Opt-in pipe protocol v2
+    (`RIFTPIPE_PIPE_PROTO=2`: `hello`, atomic `seq`/`lseq` batches, `ack`-anchored
+    frontend edits applied at the version the frontend saw) fixes the DESIGN §16
+    snapshot race; the nvim bridge sends granular `on_bytes` ops, applies batches
+    cursor-preserving, and keeps the Phase 1 snapshot fallback (DESIGN §15).
+    Also fixed: every `--pipe` process shared the CRDT agent name `"pipe"`.
+    - *Follow-ups:* the folder / file-mirror agent-name collision
+      (`Kind::build(name)`, `TextPeer::new(file)` — same root cause);
+      multi-hunk local diffs (one flush sends one span replace, so `:%s` across
+      many lines can resurrect a concurrent remote delete inside the span —
+      split into hunks via `vim.text.diff`, emit bottom-up); undo semantics
+      (remote edits enter nvim's undo history) and peer cursors
+      (`{"op":"cursor"}`); performance (O(history) checkout per op, O(rows)
+      bridge work); non-UTF-8 buffers; joining into a non-empty file duplicates
+      content (a seeding handshake would fix it); an npm client-side v2 state
+      machine; `run-local.sh`'s stale "Save (:w)" comment; multiple buffers per
+      nvim.
 
 ## Deliberately NOT doing
 

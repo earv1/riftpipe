@@ -50,6 +50,10 @@ nvim bridge (session-local, no install):
 ```sh
 RIFTPIPE_BIN=./target/debug/riftpipe RIFTPIPE_ARGS="share /path/file --pipe" \
   nvim -c 'luafile nvim/riftpipe.lua' /path/file
+# RIFTPIPE_MODE=snapshot forces the Phase 1 (whole-buffer snapshot) fallback.
+# Tests: nvim --headless -u NONE -l nvim/test/unit.lua
+#        cargo build && nvim --headless -u NONE -l nvim/test/e2e.lua
+#        cargo test --test nvim_bridge -- --include-ignored
 ```
 
 ## Module map
@@ -178,6 +182,16 @@ src/:
   `Deleted` records, `deleteFile`/`isDeleted` in the file API, kanban
   card/comment delete + leftovers. Details: `docs/planned/roadmap.md`
   §Smaller ("tree/mesh (browser) deletes"); e2e `run-delete-sync.sh`.
+- **nvim bridge Phase 2 + pipe protocol v2** (branch `nvim-phase2`): unique
+  CRDT agent name per `--pipe` process (a shared `"pipe"` name silently
+  diverged concurrent peers); version-anchored text edits
+  (`content_at`/`*_at_version`); opt-in pipe protocol v2
+  (`RIFTPIPE_PIPE_PROTO=2`: `hello`, atomic `seq`/`lseq` batches, `ack`-anchored
+  frontend edits) fixing the DESIGN §16 snapshot race; the nvim bridge sends
+  granular `on_bytes` ops and applies batches cursor-preserving, with the
+  Phase 1 snapshot fallback; headless unit + two-instance e2e
+  (`nvim/test/`, `tests/nvim_bridge.rs`); npm `PipeSession { proto: 2 }` /
+  `onMessage`. Details: DESIGN §15, roadmap item 22.
 
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is
@@ -200,7 +214,7 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
 2. **Implement `image`** (tile merge) — eg-walker is the wrong granularity for
    pixels.
 3. ~~**Per-resource backing in the manifest**~~ — *done* (roadmap item 18).
-4. **Phase 2 nvim bridge** — granular `on_bytes` edits (DESIGN §15/§16).
+4. ~~**Phase 2 nvim bridge**~~ — *done* (branch nvim-phase2).
 5. Robustness: rsync v1 caveat (Copy references advertiser's blocks — stale-basis
    reconstruction is rejected by hash + retried; consider basis-pinning).
    Folder deletes now sync (tombstones, edit-wins, `.riftpipe-folder-index`) —
@@ -225,6 +239,11 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
 9. **Mesh anti-entropy follow-ups** — roadmap item 21 *Follow-ups* (compact
    digest, trust-log/epoch anti-entropy, dropping the NeighborUp `full_state`
    flood, removing the event log's segment re-push).
+10. **Folder text-crdt agent-name collision** — `Kind::build(name)` uses the
+    resource path (the same on both peers) as the CRDT agent, and the
+    file-mirror `TextPeer::new(file)` uses the path too, so concurrent edits
+    from two peers may silently diverge. Fix like `pipe_agent_name()` (a
+    per-replica unique name).
 Older/parallel: file-mirror reconnection;
 verify connect-anywhere on real networks (§14.1); verify reconnection on real
 networks (see roadmap, "Live reconnection — done"); domain + landing page —
@@ -235,8 +254,10 @@ networks (see roadmap, "Live reconnection — done"); domain + landing page —
   doc → every "delta" shipped the full file).
 - **`session` returns LinkClosed on any link error** (never a hard error) so the
   reconnect loop can re-dial; `StdinClosed` means the frontend quit → exit.
-- **Bridge snapshot race** (DESIGN.md §16): typing in the window between merging a
-  remote op and the bridge applying it can clobber — Phase 2 granular ops fixes it.
+- **Bridge snapshot race** (DESIGN.md §16): fixed in pipe protocol v2; v1
+  snapshot mode (`RIFTPIPE_MODE=snapshot`, v1 clients) is still racy.
+- **CRDT agent names must be unique per replica** — diamond-types keys ops by
+  (agent, seq); a shared name silently diverges.
 - **Lockstep is gone from text sync.**
 - iroh `presets::N0` relays are dev-only / metadata-exposing — fine for bootstrap,
   go-direct removes them from the data path; self-host a relay for production.

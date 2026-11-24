@@ -4,11 +4,20 @@
 //! frontend (a neovim Lua bridge, a script, a test) drives it the same way; the
 //! core never knows what an editor is.
 //!
-//! Protocol (char-offset coordinates into the whole document):
+//! Protocol v1 (char-offset coordinates = Unicode scalar values into the whole
+//! document; lines joined by "\n"):
 //!   {"op":"snapshot","text":"..."}   full state (init / resync)
 //!   {"op":"insert","pos":N,"text":"..."}
 //!   {"op":"delete","pos":N,"len":M}
+//!
+//! Protocol v2 (opt-in: env RIFTPIPE_PIPE_PROTO=2; DESIGN.md §15/§16): first
+//! stdout line {"op":"hello","proto":2}; remote changes as atomic
+//! {"op":"batch","seq":S,"lseq":L,"ops":[insert|delete…]}; stdin ops carry
+//! "ack":K (seq of the last batch the frontend applied). The core applies each
+//! frontend edit at the version the frontend saw and re-sends a correcting
+//! batch when needed; the frontend drops a batch whose lseq != its sent count.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +32,7 @@ use crate::crdt::text::EgWalkerText;
 use crate::net::negotiate::negotiate_session_halves;
 use crate::net::secure::authenticate;
 use crate::net::transport::{accept_link, connect_link};
-use crate::net::{anyerr, Counters, Result, Sink, Source};
+use crate::net::{Counters, Result, Sink, Source};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -31,6 +40,147 @@ pub enum EditOp {
     Snapshot { text: String },
     Insert { pos: usize, text: String },
     Delete { pos: usize, len: usize },
+}
+
+/// Pipe-protocol version a frontend opts into via [`PIPE_PROTO_ENV`].
+pub const PIPE_PROTO: u32 = 2;
+/// Env var a frontend sets on the spawned `riftpipe … --pipe` to opt into v2.
+pub const PIPE_PROTO_ENV: &str = "RIFTPIPE_PIPE_PROTO";
+/// Cap on remembered per-batch versions (a frontend that never types). Small
+/// under test so the overflow path is exercised.
+const MAX_EMITTED: usize = if cfg!(test) { 64 } else { 65_536 };
+
+/// Parse the opt-in value: a number ≥ 2 → v2; absent/garbage → 1.
+pub fn pipe_proto(val: Option<&str>) -> u32 {
+    val.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1)
+}
+
+/// One stdin line: an [`EditOp`] plus (v2) the frontend's `ack`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum FrontendMsg {
+    Snapshot {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack: Option<u64>,
+    },
+    Insert {
+        pos: usize,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack: Option<u64>,
+    },
+    Delete {
+        pos: usize,
+        len: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack: Option<u64>,
+    },
+    /// A line the core can't parse (an unknown op, bad JSON); `ack` if readable.
+    /// Never on the wire — see [`parse_frontend_line`].
+    #[serde(skip)]
+    Unparsed { ack: Option<u64> },
+}
+
+impl FrontendMsg {
+    /// The edit (`None` for [`FrontendMsg::Unparsed`]) and the frontend's `ack`.
+    pub fn into_parts(self) -> (Option<EditOp>, Option<u64>) {
+        match self {
+            FrontendMsg::Snapshot { text, ack } => (Some(EditOp::Snapshot { text }), ack),
+            FrontendMsg::Insert { pos, text, ack } => (Some(EditOp::Insert { pos, text }), ack),
+            FrontendMsg::Delete { pos, len, ack } => (Some(EditOp::Delete { pos, len }), ack),
+            FrontendMsg::Unparsed { ack } => (None, ack),
+        }
+    }
+}
+
+/// Parse one stdin line. An unparseable line is kept as [`FrontendMsg::Unparsed`]
+/// rather than dropped: the v2 frontend counted it as sent, so it must bump `lseq`.
+pub fn parse_frontend_line(line: &str) -> FrontendMsg {
+    serde_json::from_str::<FrontendMsg>(line).unwrap_or_else(|_| FrontendMsg::Unparsed {
+        ack: serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("ack").and_then(|a| a.as_u64())),
+    })
+}
+
+impl From<EditOp> for FrontendMsg {
+    fn from(op: EditOp) -> Self {
+        match op {
+            EditOp::Snapshot { text } => FrontendMsg::Snapshot { text, ack: None },
+            EditOp::Insert { pos, text } => FrontendMsg::Insert { pos, text, ack: None },
+            EditOp::Delete { pos, len } => FrontendMsg::Delete { pos, len, ack: None },
+        }
+    }
+}
+
+/// v2 stdout messages.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum CoreMsg {
+    Hello { proto: u32 },
+    Batch { seq: u64, lseq: u64, ops: Vec<EditOp> },
+}
+
+/// The core's model of a v2 frontend's buffer (DESIGN §16 "bridge snapshot race").
+#[derive(Default)]
+struct FrontendView {
+    /// Frontend messages applied so far (the `lseq` stamped on batches).
+    lseq: u64,
+    /// `seq` of the last batch emitted (0 = none).
+    out_seq: u64,
+    /// Version the frontend's buffer equals right after its last message
+    /// (before any batch emitted since). ROOT (`[]`) initially.
+    base: Vec<usize>,
+    /// `out_seq` when `base` was set: `ack <= base_seq` ⇒ "no batch since my last edit".
+    base_seq: u64,
+    /// Batches emitted since `base`: (seq, doc version after it).
+    emitted: VecDeque<(u64, Vec<usize>)>,
+}
+
+impl FrontendView {
+    /// Where the frontend will be once it applies every batch it won't drop.
+    fn model(&self) -> Vec<usize> {
+        self.emitted
+            .back()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| self.base.clone())
+    }
+
+    /// The version the frontend's buffer was at when it made an edit stamped `ack`.
+    fn version_for_ack(&self, ack: u64) -> Vec<usize> {
+        if ack <= self.base_seq {
+            return self.base.clone();
+        }
+        self.emitted
+            .iter()
+            .find(|(s, _)| *s == ack)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| self.model())
+    }
+}
+
+fn emit_batch(fe: &mut FrontendView, doc: &EgWalkerText, ops: Vec<EditOp>) -> Option<CoreMsg> {
+    if ops.is_empty() {
+        return None;
+    }
+    fe.out_seq += 1;
+    fe.emitted.push_back((fe.out_seq, doc.version()));
+    if fe.emitted.len() > MAX_EMITTED {
+        fe.emitted.pop_front();
+    }
+    Some(CoreMsg::Batch {
+        seq: fe.out_seq,
+        lseq: fe.lseq,
+        ops,
+    })
+}
+
+async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(out: &mut W, msg: &T) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(msg).map_err(std::io::Error::other)?;
+    line.push('\n');
+    out.write_all(line.as_bytes()).await?;
+    out.flush().await
 }
 
 /// Translate the difference between two document states into edit ops that, when
@@ -76,13 +226,87 @@ pub fn diff_to_ops(before: &str, after: &str) -> Vec<EditOp> {
 pub struct PipePeer {
     doc: EgWalkerText,
     last_sent: Vec<usize>,
+    /// `Some` = protocol v2: the core's model of the frontend's buffer.
+    fe: Option<FrontendView>,
 }
 
 impl PipePeer {
     pub fn new(name: &str) -> Self {
         let doc = EgWalkerText::new(name);
         let last_sent = doc.version();
-        PipePeer { doc, last_sent }
+        PipePeer {
+            doc,
+            last_sent,
+            fe: None,
+        }
+    }
+
+    pub fn new_v2(name: &str) -> Self {
+        let mut p = Self::new(name);
+        p.fe = Some(FrontendView::default());
+        p
+    }
+
+    pub fn with_proto(name: &str, proto: u32) -> Self {
+        if proto >= PIPE_PROTO {
+            Self::new_v2(name)
+        } else {
+            Self::new(name)
+        }
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.fe.is_some()
+    }
+
+    /// Apply one frontend message. v1: at the current doc (today's behaviour).
+    /// v2: at the version the frontend saw (`ack`; absent = its latest), then a
+    /// correcting batch if the frontend now lacks anything. EVERY message bumps
+    /// `lseq` (the frontend counts every message it sends), even a no-op or an
+    /// unparseable line.
+    pub fn apply_frontend(&mut self, msg: FrontendMsg) -> Option<CoreMsg> {
+        let (op, ack) = msg.into_parts();
+        let Some(fe) = self.fe.as_mut() else {
+            if let Some(op) = op {
+                self.apply_local(&op);
+            }
+            return None;
+        };
+        let parents = fe.version_for_ack(ack.unwrap_or(fe.out_seq));
+        let new_v = match &op {
+            Some(EditOp::Snapshot { text }) => self.doc.edit_to_at_version(&parents, text),
+            Some(EditOp::Insert { pos, text }) => self.doc.insert_at_version(&parents, *pos, text),
+            Some(EditOp::Delete { pos, len }) => self.doc.delete_at_version(&parents, *pos, *len),
+            None => parents,
+        };
+        fe.lseq += 1;
+        fe.base = new_v;
+        fe.base_seq = fe.out_seq;
+        fe.emitted.clear();
+        if self.doc.version() == fe.base {
+            return None;
+        }
+        let have = self.doc.content_at(&fe.base);
+        let ops = diff_to_ops(&have, &self.doc.content());
+        emit_batch(fe, &self.doc, ops)
+    }
+
+    /// v2 `merge_remote`: diff from the frontend's model (not merely the pre-merge
+    /// tip) to the merged tip, as one batch. `None` if nothing visible changed
+    /// (or not v2).
+    pub fn merge_remote_v2(&mut self, bytes: &[u8]) -> Option<CoreMsg> {
+        let pre = self.doc.version();
+        let fe = self.fe.as_mut()?;
+        let model = fe.model();
+        let before = if model == pre {
+            self.doc.content()
+        } else {
+            self.doc.content_at(&model)
+        };
+        let _ = self.doc.merge(bytes);
+        self.last_sent = self.doc.version();
+        let after = self.doc.content();
+        emit_batch(fe, &self.doc, diff_to_ops(&before, &after))
     }
 
     pub fn apply_local(&mut self, op: &EditOp) {
@@ -136,6 +360,13 @@ impl PipePeer {
     }
 }
 
+/// A CRDT agent name unique to this process. diamond-types identifies ops by
+/// (agent name, seq): two peers sharing a name treat each other's ops as
+/// already-known and silently diverge.
+pub fn pipe_agent_name() -> String {
+    format!("pipe-{:016x}", rand::random::<u64>())
+}
+
 // Wire message tags (prefix byte before the payload). The link otherwise carries
 // opaque bytes; this multiplexes ops vs. reconciliation.
 const TAG_DELTA: u8 = 0; // CRDT ops (push or sync response) -> merge
@@ -160,7 +391,7 @@ pub enum SessionOutcome {
 /// Spawn a task reading edit ops from stdin into a channel. Runs once for the
 /// process lifetime, independent of sessions — so edits typed *during* a
 /// reconnect gap queue up and are applied when the next session resumes.
-pub fn stdin_ops() -> UnboundedReceiver<EditOp> {
+pub fn stdin_ops() -> UnboundedReceiver<FrontendMsg> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -169,10 +400,13 @@ pub fn stdin_ops() -> UnboundedReceiver<EditOp> {
             if line.is_empty() {
                 continue;
             }
-            if let Ok(op) = serde_json::from_str::<EditOp>(line) {
-                if tx.send(op).is_err() {
-                    break;
-                }
+            let msg = parse_frontend_line(line);
+            if matches!(msg, FrontendMsg::Unparsed { .. }) {
+                let shown: String = line.chars().take(120).collect();
+                eprintln!("riftpipe: unparseable --pipe line (counted, not applied): {shown}");
+            }
+            if tx.send(msg).is_err() {
+                break;
             }
         }
     });
@@ -186,7 +420,7 @@ pub fn stdin_ops() -> UnboundedReceiver<EditOp> {
 /// `LinkClosed`, never a hard error — so the loop reconnects.
 pub async fn session(
     peer: &mut PipePeer,
-    rx: &mut UnboundedReceiver<EditOp>,
+    rx: &mut UnboundedReceiver<FrontendMsg>,
     out: &mut (impl AsyncWrite + Unpin),
     sink: &mut dyn Sink,
     source: &mut dyn Source,
@@ -203,17 +437,22 @@ pub async fn session(
 
     loop {
         tokio::select! {
-            op = rx.recv() => {
-                match op {
+            msg = rx.recv() => {
+                match msg {
                     None => return Ok(SessionOutcome::StdinClosed), // frontend gone
-                    Some(op) => {
+                    Some(msg) => {
                         let before = peer.version();
-                        peer.apply_local(&op);
+                        let reply = peer.apply_frontend(msg);
                         if peer.version() != before {
                             if sink.send(frame(TAG_DELTA, &peer.encode_since_sent())).await.is_err() {
                                 return Ok(SessionOutcome::LinkClosed);
                             }
                             settle_at = Instant::now() + Duration::from_millis(500);
+                        }
+                        if let Some(m) = reply {
+                            if write_msg(out, &m).await.is_err() {
+                                return Ok(SessionOutcome::StdinClosed);
+                            }
                         }
                     }
                 }
@@ -225,14 +464,19 @@ pub async fn session(
                         let (tag, payload) = (bytes[0], &bytes[1..]);
                         match tag {
                             TAG_DELTA => {
-                                for op in peer.merge_remote(payload) {
-                                    let mut line = serde_json::to_string(&op).map_err(anyerr)?;
-                                    line.push('\n');
-                                    if out.write_all(line.as_bytes()).await.is_err() {
-                                        return Ok(SessionOutcome::StdinClosed);
+                                if peer.is_v2() {
+                                    if let Some(m) = peer.merge_remote_v2(payload) {
+                                        if write_msg(out, &m).await.is_err() {
+                                            return Ok(SessionOutcome::StdinClosed);
+                                        }
+                                    }
+                                } else {
+                                    for op in peer.merge_remote(payload) {
+                                        if write_msg(out, &op).await.is_err() {
+                                            return Ok(SessionOutcome::StdinClosed);
+                                        }
                                     }
                                 }
-                                let _ = out.flush().await;
                                 settle_at = Instant::now() + Duration::from_millis(500);
                             }
                             TAG_SYNC => {
@@ -284,9 +528,13 @@ pub async fn run_pipe_reconnecting(
     counters: Arc<Counters>,
     metrics: Option<(String, String)>, // (path, title)
 ) -> Result<()> {
-    let mut peer = PipePeer::new("pipe");
+    let proto = pipe_proto(std::env::var(PIPE_PROTO_ENV).ok().as_deref());
+    let mut peer = PipePeer::with_proto(&pipe_agent_name(), proto);
     let mut rx = stdin_ops();
     let mut out = tokio::io::stdout();
+    if peer.is_v2() {
+        let _ = write_msg(&mut out, &CoreMsg::Hello { proto: PIPE_PROTO }).await;
+    }
     let mut metrics_started = false;
     let base = Duration::from_millis(200);
     let mut backoff = base;
@@ -387,6 +635,23 @@ mod tests {
     }
 
     #[test]
+    fn pipe_agent_names_are_unique_so_concurrent_edits_converge() {
+        let (na, nb) = (pipe_agent_name(), pipe_agent_name());
+        assert_ne!(na, nb);
+        assert!(na.starts_with("pipe-") && na.len() == 21);
+        let mut a = PipePeer::new(&na);
+        let mut b = PipePeer::new(&nb);
+        a.apply_local(&EditOp::Insert { pos: 0, text: "hello".into() });
+        let da = a.encode_since_sent();
+        b.apply_local(&EditOp::Insert { pos: 0, text: "world".into() });
+        let db = b.encode_since_sent();
+        b.merge_remote(&da);
+        a.merge_remote(&db);
+        assert_eq!(a.content(), b.content());
+        assert!(a.content().contains("hello") && a.content().contains("world"));
+    }
+
+    #[test]
     fn version_vector_resync_recovers_a_dropped_delta() {
         let mut a = PipePeer::new("a");
         let mut b = PipePeer::new("b");
@@ -464,7 +729,7 @@ mod tests {
         let delta = a.encode_since_sent();
 
         let mut b = PipePeer::new("b");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EditOp>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FrontendMsg>();
         let mut out: Vec<u8> = Vec::new();
 
         // Session 1: deliver the delta, then the link drops.
@@ -496,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn session_quits_when_stdin_closes() {
         let mut b = PipePeer::new("b");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EditOp>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FrontendMsg>();
         drop(tx); // frontend gone
         let mut out: Vec<u8> = Vec::new();
         let mut sink = MockSink { sent: vec![] };
@@ -516,5 +781,442 @@ mod tests {
         let line = serde_json::to_string(&op).unwrap();
         assert_eq!(line, r#"{"op":"insert","pos":5,"text":"hi"}"#);
         assert_eq!(serde_json::from_str::<EditOp>(&line).unwrap(), op);
+    }
+
+    // --- protocol v2 (DESIGN §16 bridge snapshot race) ---
+
+    /// A v2 frontend, following the rules `nvim/riftpipe.lua` implements: local
+    /// edits land at once and are stamped with `ack` = last applied batch seq; a
+    /// batch applies only if its `lseq` equals the number of messages sent.
+    #[derive(Default)]
+    struct FrontSim {
+        text: Vec<char>,
+        sent: u64,
+        applied: u64,
+        stale: u64,
+    }
+
+    impl FrontSim {
+        fn text(&self) -> String {
+            self.text.iter().collect()
+        }
+
+        fn apply(&mut self, op: &EditOp) {
+            match op {
+                EditOp::Insert { pos, text } => {
+                    assert!(*pos <= self.text.len(), "insert out of range");
+                    let v: Vec<char> = text.chars().collect();
+                    self.text.splice(*pos..*pos, v);
+                }
+                EditOp::Delete { pos, len } => {
+                    assert!(pos + len <= self.text.len(), "delete out of range");
+                    self.text.drain(*pos..pos + len);
+                }
+                EditOp::Snapshot { text } => self.text = text.chars().collect(),
+            }
+        }
+
+        /// A local edit: lands in the buffer at once; sent stamped with `ack`.
+        fn local(&mut self, op: EditOp) -> FrontendMsg {
+            self.apply(&op);
+            self.sent += 1;
+            let ack = Some(self.applied);
+            match op {
+                EditOp::Snapshot { text } => FrontendMsg::Snapshot { text, ack },
+                EditOp::Insert { pos, text } => FrontendMsg::Insert { pos, text, ack },
+                EditOp::Delete { pos, len } => FrontendMsg::Delete { pos, len, ack },
+            }
+        }
+
+        fn receive(&mut self, msg: CoreMsg) {
+            if let CoreMsg::Batch { seq, lseq, ops } = msg {
+                if lseq != self.sent {
+                    self.stale += 1;
+                    return;
+                }
+                for op in &ops {
+                    self.apply(op);
+                }
+                self.applied = seq;
+            }
+        }
+    }
+
+    /// A remote edit merged while the frontend was typing, then the frontend's
+    /// edit: the in-flight batch is stale and dropped, the correction applies.
+    fn race_setup(stale_edit: EditOp) {
+        let mut remote = PipePeer::new("remote");
+        let mut core = PipePeer::new_v2("core");
+        let mut fe = FrontSim::default();
+        assert!(core
+            .apply_frontend(fe.local(EditOp::Snapshot { text: "hello".into() }))
+            .is_none());
+        remote.merge_remote(&core.encode_since_sent());
+
+        remote.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        let in_flight = core.merge_remote_v2(&remote.encode_since_sent()).expect("batch");
+        let correction = core
+            .apply_frontend(fe.local(stale_edit))
+            .expect("core corrects the stale frontend");
+        remote.merge_remote(&core.encode_since_sent());
+
+        fe.receive(in_flight);
+        assert_eq!(fe.text(), "helloX");
+        assert_eq!(fe.stale, 1);
+        fe.receive(correction);
+        assert_eq!(fe.text(), "RhelloX");
+        assert_eq!(core.content(), "RhelloX");
+        assert_eq!(remote.content(), "RhelloX");
+    }
+
+    #[test]
+    fn v2_typing_between_merge_and_apply_keeps_the_remote_edit() {
+        race_setup(EditOp::Insert { pos: 5, text: "X".into() });
+    }
+
+    #[test]
+    fn v2_stale_snapshot_is_diffed_against_the_frontends_base() {
+        race_setup(EditOp::Snapshot { text: "helloX".into() });
+    }
+
+    /// The bridge's desync recovery: a batch fails to apply, the bridge rolls it
+    /// back and resends its text acked at the last batch it fully applied (0).
+    /// The core then re-sends the batch; acking the failed batch instead would
+    /// make the snapshot delete the remote insert.
+    #[test]
+    fn v2_resync_at_the_last_applied_ack_redraws_the_failed_batch() {
+        let resync = |ack: u64| {
+            let mut remote = PipePeer::new("remote");
+            let mut core = PipePeer::new_v2("core");
+            let snap = |ack| FrontendMsg::Snapshot { text: "ab".into(), ack: Some(ack) };
+            assert!(core.apply_frontend(snap(0)).is_none());
+            remote.merge_remote(&core.encode_since_sent());
+            remote.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+            let failed = core.merge_remote_v2(&remote.encode_since_sent()).expect("batch");
+            assert!(matches!(failed, CoreMsg::Batch { seq: 1, lseq: 1, .. }));
+            let reply = core.apply_frontend(snap(ack));
+            (core.content(), reply)
+        };
+        let (content, reply) = resync(0);
+        assert_eq!(content, "Rab");
+        assert_eq!(
+            reply,
+            Some(CoreMsg::Batch { seq: 2, lseq: 2, ops: vec![EditOp::Insert { pos: 0, text: "R".into() }] })
+        );
+        let (content, _) = resync(1);
+        assert_eq!(content, "ab", "acking the failed batch reverts it");
+    }
+
+    /// The frontend counts every line it sends; a line the core can't parse (an
+    /// unknown future op, bad JSON) must still count, or every later batch
+    /// carries a too-low `lseq` and is dropped as stale forever.
+    #[test]
+    fn v2_unparseable_frontend_line_still_counts_toward_lseq() {
+        let mut remote = PipePeer::new("remote");
+        let mut core = PipePeer::new_v2("core");
+        let mut fe = FrontSim::default();
+        assert!(core.apply_frontend(fe.local(EditOp::Snapshot { text: "ab".into() })).is_none());
+        remote.merge_remote(&core.encode_since_sent());
+        for line in [r#"{"op":"cursor","pos":1,"ack":0}"#, "not json"] {
+            fe.sent += 1;
+            assert!(core.apply_frontend(parse_frontend_line(line)).is_none());
+        }
+        assert_eq!(
+            parse_frontend_line(r#"{"op":"cursor","pos":1,"ack":3}"#),
+            FrontendMsg::Unparsed { ack: Some(3) }
+        );
+        assert_eq!(parse_frontend_line("{"), FrontendMsg::Unparsed { ack: None });
+        remote.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        fe.receive(core.merge_remote_v2(&remote.encode_since_sent()).expect("batch"));
+        assert_eq!(fe.stale, 0);
+        assert_eq!(fe.text(), "Rab");
+        assert_eq!(core.content(), "Rab");
+    }
+
+    #[test]
+    fn v1_snapshot_race_still_clobbers() {
+        let mut c = PipePeer::new("c");
+        c.apply_local(&EditOp::Snapshot { text: "hello".into() });
+        let mut remote = PipePeer::new("remote");
+        remote.merge_remote(&c.encode_since_sent());
+        remote.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        c.merge_remote(&remote.encode_since_sent());
+        assert_eq!(c.content(), "Rhello");
+        // The frontend never saw "R": its snapshot is diffed against the tip.
+        c.apply_local(&EditOp::Snapshot { text: "helloX".into() });
+        assert_eq!(c.content(), "helloX");
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            if n == 0 {
+                0
+            } else {
+                self.0 % n
+            }
+        }
+    }
+
+    const TOKENS: [&str; 7] = ["a", "é", "😀", "e\u{301}", "\n", "xy", "漢"];
+
+    /// Two v2 cores, each with a frontend, and the queues between them; every
+    /// step is one arm of `session` or one frontend action.
+    struct Sim {
+        cores: [PipePeer; 2],
+        fronts: [FrontSim; 2],
+        to_core: [VecDeque<FrontendMsg>; 2],
+        to_front: [VecDeque<CoreMsg>; 2],
+        net: [VecDeque<Vec<u8>>; 2],
+    }
+
+    impl Sim {
+        fn new() -> Self {
+            Sim {
+                cores: [PipePeer::new_v2("A"), PipePeer::new_v2("B")],
+                fronts: [FrontSim::default(), FrontSim::default()],
+                to_core: [VecDeque::new(), VecDeque::new()],
+                to_front: [VecDeque::new(), VecDeque::new()],
+                net: [VecDeque::new(), VecDeque::new()],
+            }
+        }
+
+        fn random_local(&mut self, i: usize, r: &mut Rng) {
+            let len = self.fronts[i].text.len() as u64;
+            let op = if len > 0 && r.below(3) == 0 {
+                let pos = r.below(len) as usize;
+                let n = 1 + r.below((len - pos as u64).min(5)) as usize;
+                EditOp::Delete { pos, len: n }
+            } else {
+                let pos = r.below(len + 1) as usize;
+                let mut s = String::new();
+                for _ in 0..1 + r.below(3) {
+                    s.push_str(TOKENS[r.below(TOKENS.len() as u64) as usize]);
+                }
+                EditOp::Insert { pos, text: s }
+            };
+            let m = self.fronts[i].local(op);
+            self.to_core[i].push_back(m);
+        }
+
+        /// The session's stdin arm.
+        fn core_local(&mut self, i: usize) -> bool {
+            let Some(m) = self.to_core[i].pop_front() else {
+                return false;
+            };
+            let before = self.cores[i].version();
+            let reply = self.cores[i].apply_frontend(m);
+            if self.cores[i].version() != before {
+                let d = self.cores[i].encode_since_sent();
+                self.net[1 - i].push_back(d);
+            }
+            if let Some(r) = reply {
+                self.to_front[i].push_back(r);
+            }
+            true
+        }
+
+        /// The session's TAG_DELTA arm.
+        fn core_remote(&mut self, i: usize) -> bool {
+            let Some(d) = self.net[i].pop_front() else {
+                return false;
+            };
+            if let Some(r) = self.cores[i].merge_remote_v2(&d) {
+                self.to_front[i].push_back(r);
+            }
+            true
+        }
+
+        fn front_recv(&mut self, i: usize) -> bool {
+            let Some(m) = self.to_front[i].pop_front() else {
+                return false;
+            };
+            self.fronts[i].receive(m);
+            true
+        }
+
+        fn drain(&mut self) {
+            loop {
+                let mut any = false;
+                for i in 0..2 {
+                    while self.core_local(i) {
+                        any = true;
+                    }
+                    while self.core_remote(i) {
+                        any = true;
+                    }
+                    while self.front_recv(i) {
+                        any = true;
+                    }
+                }
+                if !any {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v2_random_interleavings_converge_with_multibyte_text() {
+        let mut stale = 0;
+        for seed in 1..=8u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut sim = Sim::new();
+            let m = sim.fronts[0].local(EditOp::Snapshot {
+                text: "seed\nline".into(),
+            });
+            sim.to_core[0].push_back(m);
+            for _ in 0..400 {
+                let i = r.below(2) as usize;
+                match r.below(4) {
+                    0 => sim.random_local(i, &mut r),
+                    1 => {
+                        sim.core_local(i);
+                    }
+                    2 => {
+                        sim.front_recv(i);
+                    }
+                    _ => {
+                        sim.core_remote(i);
+                    }
+                }
+            }
+            sim.drain();
+            assert_eq!(sim.cores[0].content(), sim.cores[1].content(), "cores diverged (seed {seed})");
+            assert_eq!(sim.fronts[0].text(), sim.cores[0].content(), "frontend A != core A (seed {seed})");
+            assert_eq!(sim.fronts[1].text(), sim.cores[1].content(), "frontend B != core B (seed {seed})");
+            stale += sim.fronts[0].stale + sim.fronts[1].stale;
+        }
+        assert!(stale > 0, "schedule never exercised the race");
+    }
+
+    #[test]
+    fn protocol_v2_wire_shapes() {
+        assert_eq!(
+            serde_json::to_string(&CoreMsg::Hello { proto: 2 }).unwrap(),
+            r#"{"op":"hello","proto":2}"#
+        );
+        let batch = CoreMsg::Batch {
+            seq: 1,
+            lseq: 0,
+            ops: vec![EditOp::Insert { pos: 0, text: "R".into() }],
+        };
+        assert_eq!(
+            serde_json::to_string(&batch).unwrap(),
+            r#"{"op":"batch","seq":1,"lseq":0,"ops":[{"op":"insert","pos":0,"text":"R"}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendMsg>(r#"{"op":"insert","pos":5,"text":"hi"}"#).unwrap(),
+            FrontendMsg::Insert { pos: 5, text: "hi".into(), ack: None }
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendMsg>(r#"{"op":"delete","pos":1,"len":2,"ack":7}"#).unwrap(),
+            FrontendMsg::Delete { pos: 1, len: 2, ack: Some(7) }
+        );
+        assert_eq!(pipe_proto(None), 1);
+        assert_eq!(pipe_proto(Some("2")), 2);
+        assert_eq!(pipe_proto(Some("x")), 1);
+        assert!(PipePeer::with_proto("p", 2).is_v2());
+    }
+
+    #[tokio::test]
+    async fn session_v2_writes_a_batch_for_a_remote_delta() {
+        let mut a = PipePeer::new("a");
+        a.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        let delta = a.encode_since_sent();
+
+        let mut b = PipePeer::new_v2("b");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FrontendMsg>();
+        let mut out: Vec<u8> = Vec::new();
+        let mut sink = MockSink { sent: vec![] };
+        let mut src = DroppingSource {
+            queue: VecDeque::from(vec![frame(TAG_DELTA, &delta)]),
+        };
+        let outcome = session(&mut b, &mut rx, &mut out, &mut sink, &mut src)
+            .await
+            .unwrap();
+        assert_eq!(outcome, SessionOutcome::LinkClosed);
+        let msgs: Vec<CoreMsg> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            msgs,
+            vec![CoreMsg::Batch {
+                seq: 1,
+                lseq: 0,
+                ops: vec![EditOp::Insert { pos: 0, text: "R".into() }],
+            }]
+        );
+        drop(tx);
+    }
+
+    /// v1 output is exactly today's: bare edit ops, never `hello`/`batch`.
+    #[tokio::test]
+    async fn session_v1_writes_plain_ops_never_hello_or_batch() {
+        let mut a = PipePeer::new("a");
+        a.apply_local(&EditOp::Insert { pos: 0, text: "R".into() });
+        let delta = a.encode_since_sent();
+
+        let mut b = PipePeer::with_proto("b", pipe_proto(None));
+        assert!(!b.is_v2());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FrontendMsg>();
+        let mut out: Vec<u8> = Vec::new();
+        let mut sink = MockSink { sent: vec![] };
+        let mut src = DroppingSource {
+            queue: VecDeque::from(vec![frame(TAG_DELTA, &delta)]),
+        };
+        let outcome = session(&mut b, &mut rx, &mut out, &mut sink, &mut src)
+            .await
+            .unwrap();
+        assert_eq!(outcome, SessionOutcome::LinkClosed);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "{\"op\":\"insert\",\"pos\":0,\"text\":\"R\"}\n");
+        assert!(serde_json::from_str::<CoreMsg>(out.trim()).is_err());
+        drop(tx);
+    }
+
+    /// Past MAX_EMITTED batches without a frontend edit the oldest versions are
+    /// dropped; an edit acking a retained batch still anchors exactly.
+    #[test]
+    fn v2_emitted_versions_are_capped_and_recent_acks_still_anchor() {
+        let mut remote = PipePeer::new("remote");
+        let mut core = PipePeer::new_v2("core");
+        let mut fe = FrontSim::default();
+        assert!(core.apply_frontend(fe.local(EditOp::Snapshot { text: "ab".into() })).is_none());
+        remote.merge_remote(&core.encode_since_sent());
+        let mut batches = VecDeque::new();
+        for i in 0..MAX_EMITTED + 8 {
+            let op = if i % 2 == 0 {
+                EditOp::Insert { pos: 0, text: "x".into() }
+            } else {
+                EditOp::Delete { pos: 0, len: 1 }
+            };
+            remote.apply_local(&op);
+            batches.push_back(core.merge_remote_v2(&remote.encode_since_sent()).expect("batch"));
+        }
+        assert_eq!(core.fe.as_ref().unwrap().emitted.len(), MAX_EMITTED);
+        // Apply all but the last three, then type: those three are in flight.
+        let in_flight = batches.split_off(batches.len() - 3);
+        for m in batches {
+            fe.receive(m);
+        }
+        assert_eq!(fe.applied, (MAX_EMITTED + 5) as u64);
+        let correction = core
+            .apply_frontend(fe.local(EditOp::Insert { pos: 2, text: "Z".into() }))
+            .expect("correction for the in-flight batches");
+        remote.merge_remote(&core.encode_since_sent());
+        for m in in_flight {
+            fe.receive(m);
+        }
+        assert_eq!(fe.stale, 3);
+        fe.receive(correction);
+        assert_eq!(fe.text(), core.content());
+        assert_eq!(core.content(), remote.content());
+        assert!(core.content().contains('Z'));
     }
 }

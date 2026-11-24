@@ -47,6 +47,18 @@ const site = await Serve.start("shared/", { port: 8080 });
 for await (const ev of site.events()) console.log("changed:", ev.path);
 ```
 
+### Protocol v2
+
+`PipeSession.share(file, { proto: 2 })` (or `join`) spawns the daemon with
+`RIFTPIPE_PIPE_PROTO=2`. Its first line is `{"op":"hello","proto":2}`, and each
+remote change arrives as one atomic `{"op":"batch","seq":S,"lseq":L,"ops":[…]}`
+— subscribe with `onMessage` (`onRemote` only sees v1 op lines). Local edits
+carry `"ack":K`. The client rule: apply a batch only if `lseq` equals the number
+of messages you have sent (otherwise drop it — the daemon sends a corrected
+one); stamp each edit with the last applied `seq` as `ack`. Without
+`proto: 2` the daemon is spawned with `RIFTPIPE_PIPE_PROTO=1`, so an inherited
+`=2` can't switch a v1 client.
+
 ## Develop
 
 ```sh
