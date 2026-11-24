@@ -108,6 +108,11 @@ pub struct Tombstone {
     /// Loop guard: one re-assert per heartbeat (in-memory only).
     #[serde(skip)]
     pub reasserted: bool,
+    /// An `EMPTY_CONTENT` for this path was already answered with the delete
+    /// this session (in-memory only): the next one means the peer kept its
+    /// empty file over our deletion, and resurrects it (`folder::delta_for_tombstone`).
+    #[serde(skip)]
+    pub empty_challenged: bool,
 }
 
 /// Folder index file (inside the root; dot-prefixed so the scan never
@@ -166,8 +171,9 @@ pub struct Workspace {
     resources: HashMap<String, Resource>,
     tombstones: HashMap<String, Tombstone>,
     dirty: bool,
-    /// Paths whose EMPTY_CONTENT we already sent in answer to an advert this
-    /// session (`folder::apply_inbound`), so converged peers stay quiet.
+    /// Paths the peer is known to hold empty this session — we sent their
+    /// EMPTY_CONTENT, or received it (`folder::apply_inbound`) — so converged
+    /// peers stay quiet.
     empty_announced: std::collections::HashSet<String>,
 }
 
@@ -277,12 +283,17 @@ impl Workspace {
         self.dirty = true;
     }
 
-    /// A new link session starts: the peer may lack any empty file again.
+    /// A new link session starts: the peer may lack any empty file again, and
+    /// every tombstone's EMPTY_CONTENT challenge starts over.
     pub fn begin_session(&mut self) {
         self.empty_announced.clear();
+        for t in self.tombstones.values_mut() {
+            t.empty_challenged = false;
+        }
     }
 
-    /// Record that `rel`'s EMPTY_CONTENT went out this session; true the first time.
+    /// Record that the peer holds `rel` empty this session (its EMPTY_CONTENT went
+    /// out or came in); true the first time.
     pub fn note_empty_announced(&mut self, rel: &str) -> bool {
         self.empty_announced.insert(rel.to_string())
     }
@@ -311,6 +322,7 @@ impl Workspace {
             seen: res.seen,
             prior: res.superseded,
             reasserted: false,
+            empty_challenged: false,
         };
         self.tombstones.insert(rel.to_string(), t.clone());
         self.dirty = true;
@@ -334,7 +346,7 @@ impl Workspace {
         for h in seen {
             push_seen(&mut merged, *h);
         }
-        let mut t = Tombstone { ids: Vec::new(), seen: merged, prior, reasserted: false };
+        let mut t = Tombstone { ids: Vec::new(), seen: merged, prior, reasserted: false, empty_challenged: false };
         for id in ids {
             push_deletion_id(&mut t.ids, *id);
         }
@@ -455,7 +467,7 @@ impl Workspace {
                 // Live last run, gone now: deleted while we were offline. Same
                 // deterministic id the live delete would have minted.
                 let ids = vec![deletion_id(&rel, &e.seen, &e.superseded)];
-                let t = Tombstone { ids, seen: e.seen, prior: e.superseded, reasserted: false };
+                let t = Tombstone { ids, seen: e.seen, prior: e.superseded, reasserted: false, empty_challenged: false };
                 self.tombstones.insert(rel, t);
                 self.dirty = true;
             } // else: on disk but no resource (e.g. manifest now maps it to a stub) — leave it alone

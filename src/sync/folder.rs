@@ -43,7 +43,8 @@
 //! resource had itself superseded — so an old copy of any deletion from any
 //! earlier delete/re-create step is rejected (if the re-created file is
 //! empty, the answer is a zero-length `StratDelta` — see `EMPTY_CONTENT` —
-//! and the deleter resurrects it empty). A delete for a
+//! which the deleter first answers with its delete again, once per session,
+//! then resurrects it empty). A delete for a
 //! path already deleted here merges its ids into the tombstone; ids are
 //! deterministic (same content + history → same id), so independent deletes
 //! that never met still match. Tombstones and last-known files persist in
@@ -72,8 +73,16 @@
 //! materialized (its later delete syncs). A receiver that never had the path
 //! on disk creates it empty; a file it holds is never truncated. A peer that
 //! missed it (fresh joiner, dropped link) advertises a fresh replica, which we
-//! answer with `EMPTY_CONTENT` once per session per path. A delta with history
+//! answer with `EMPTY_CONTENT` once per session per path — unless the path's
+//! EMPTY_CONTENT already went out or came in this session. A delta with history
 //! but empty content (typed, then cleared) also creates the file.
+//!
+//! Such a catch-up can arrive after the receiver deleted the file (an empty
+//! file's state vector can't tell "never had it" from "has it empty", so at
+//! session start converged peers each send one). It never resurrects on its
+//! own: a tombstoned receiver answers its first EMPTY_CONTENT per session
+//! with the delete, and resurrects only if the peer answers EMPTY_CONTENT
+//! again (it rejected the delete: it re-created the file after it).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,7 +99,7 @@ use crate::net::negotiate::negotiate_session_halves;
 use crate::net::transport::{accept_link, connect_link};
 use crate::net::{Counters, Result, Sink, Source};
 use crate::sync::pipe::{Role, SessionOutcome};
-use crate::sync::workspace::{Hash, Resource, Tombstone, Workspace, DELETION_IDS_CAP, SEEN_CAP};
+use crate::sync::workspace::{Hash, Tombstone, Workspace, DELETION_IDS_CAP, SEEN_CAP};
 
 /// Re-advertise cadence — and the liveness beat: every heartbeat starts with a
 /// `Version` frame, so even an empty workspace proves it's alive.
@@ -119,9 +128,10 @@ fn delete_frame(path: &str, t: &Tombstone) -> Vec<u8> {
 /// No strategy ever emits one (their deltas always carry encoding bytes), and
 /// no strategy can express "empty" as a self-contained delta (an empty
 /// replica has nothing to send), so this is the one strategy-agnostic way to
-/// say it. A tombstoned receiver resurrects the file empty; a receiver that
-/// never had the file on disk creates it empty (a brand-new empty file); one
-/// holding the file ignores it.
+/// say it. A tombstoned receiver answers the first one per session with its
+/// delete and resurrects the file empty on the next (the peer rejected the
+/// delete); a receiver that never had the file on disk creates it empty (a
+/// brand-new empty file); one holding the file ignores it.
 const EMPTY_CONTENT: &[u8] = b"";
 
 fn encode(msg: &SyncMsg) -> Vec<u8> {
@@ -148,7 +158,7 @@ fn collect_local(ws: &mut Workspace) -> Vec<Vec<u8>> {
             deleted.push(path);
             continue;
         }
-        changed |= observe_local(res, &path, &mut out);
+        changed |= observe_local(ws, &path, &mut out);
     }
     for path in deleted {
         if let Some(t) = ws.record_local_delete(&path) {
@@ -164,16 +174,20 @@ fn collect_local(ws: &mut Workspace) -> Vec<Vec<u8>> {
 /// Observe one resource's current bytes; on a real change note the state and
 /// queue its delta (if push-capable) and a reply-expecting advert. True if it
 /// changed.
-fn observe_local(res: &mut Resource, path: &str, out: &mut Vec<Vec<u8>>) -> bool {
+fn observe_local(ws: &mut Workspace, path: &str, out: &mut Vec<Vec<u8>>) -> bool {
+    let Some(res) = ws.get_mut(path) else { return false };
     let bytes = res.backing.load();
     if !res.strategy.observe(&bytes) {
         if res.seen.is_empty() && res.backing.on_disk() && res.backing.exists() {
             // A brand-new EMPTY file: nothing for the strategy to ship (empty is
             // a fresh replica's state). Announce it with EMPTY_CONTENT and note
             // it, so it counts as materialized (a later delete of it syncs).
+            // The peer is told now, so its fresh-looking advert in reply must
+            // not draw a second, catch-up EMPTY_CONTENT this session.
             res.note_state();
             out.push(delta(path, EMPTY_CONTENT.to_vec()));
             out.push(advert(path, res.strategy.state_vector(), true));
+            ws.note_empty_announced(path);
             return true;
         }
         return false;
@@ -221,22 +235,23 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
                     delta_for_tombstone(ws, &path, &bytes, &mut out);
                     return out;
                 }
-                if let Some(res) = ws.get_mut(&path) {
-                    if observe_local(res, &path, &mut out) {
-                        ws.mark_dirty();
-                    }
+                if observe_local(ws, &path, &mut out) {
+                    ws.mark_dirty();
                 }
             }
             if bytes == EMPTY_CONTENT {
                 // The peer holds `path` as an EMPTY file. Create it only if we
                 // never had it on disk; a file we hold (even unscanned) is never
-                // truncated.
+                // truncated. Either way the peer has it: no catch-up
+                // EMPTY_CONTENT back this session (a stale one could reach it
+                // after it deleted the file).
                 let mut stored = false;
                 if let Some(res) = ws.ensure(&path) {
                     if res.backing.on_disk() && res.seen.is_empty() && !res.backing.exists() {
                         res.store(b"");
                         stored = true;
                     }
+                    ws.note_empty_announced(&path);
                 }
                 if stored {
                     ws.mark_dirty();
@@ -300,12 +315,24 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
 /// applies standalone to a fresh strategy (it materializes, or at least moves
 /// the state vector), edit wins → resurrect. If not (an incremental delta),
 /// re-assert the delete — once per heartbeat — so the peer either agrees or
-/// answers with a self-contained delta.
+/// answers with a self-contained delta. `EMPTY_CONTENT` is challenged first
+/// (see there).
 fn delta_for_tombstone(ws: &mut Workspace, path: &str, bytes: &[u8], out: &mut Vec<Vec<u8>>) {
     let Some(mut fresh) = ws.fresh_strategy(path) else { return };
     if bytes == EMPTY_CONTENT {
-        // The peer re-created the file empty, overriding our
-        // deletion — come back empty too.
+        // An empty file's state is a fresh replica's, so EMPTY_CONTENT can't
+        // say whether the peer re-created it after our delete or merely sent a
+        // catch-up for the copy it held before our delete reached it. Answer
+        // the first one this session with the delete: a peer that only held
+        // the old copy applies it; one that re-created the file rejects it and
+        // answers EMPTY_CONTENT again — and that one resurrects it empty.
+        if let Some(t) = ws.tombstone_mut(path) {
+            if !t.empty_challenged {
+                t.empty_challenged = true;
+                out.push(delete_frame(path, t));
+                return;
+            }
+        }
         ws.resurrect(path, fresh, b"");
         return;
     }
@@ -1530,6 +1557,78 @@ mod tests {
         assert!(deliver(&mut b, &frame).is_empty());
         assert_eq!(std::fs::read(rb.join("kept.bin")).unwrap(), b"B data");
 
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// A creates an empty file and B gets it, but A deletes it before B's
+    /// replies arrive. B must not answer A's announcement with a catch-up
+    /// EMPTY_CONTENT (A just told it), and tombstoned A must not resurrect from
+    /// a stale one: the delete sticks on both sides, heartbeat included.
+    #[test]
+    fn delete_right_after_an_empty_file_syncs_sticks() {
+        let ra = dir("eds-a");
+        let rb = dir("eds-b");
+        let mut a = Workspace::new(&ra, Manifest::default(), false).unwrap();
+        let mut b = Workspace::new(&rb, Manifest::default(), false).unwrap();
+        a.begin_session();
+        b.begin_session();
+
+        std::fs::write(ra.join("x.lock"), b"").unwrap();
+        let fa = collect_local(&mut a);
+        let to_a: Vec<Vec<u8>> = fa.iter().flat_map(|f| deliver(&mut b, f)).collect();
+        assert_eq!(std::fs::read(rb.join("x.lock")).unwrap(), b"");
+
+        std::fs::remove_file(ra.join("x.lock")).unwrap(); // before B's replies reach A
+        let fa = collect_local(&mut a);
+        pump(&mut a, &mut b, to_a, fa);
+        let (ha, hb) = (advertise_all(&mut a), advertise_all(&mut b));
+        pump(&mut a, &mut b, hb, ha);
+
+        assert!(!ra.join("x.lock").exists(), "A resurrected its own delete");
+        assert!(!rb.join("x.lock").exists(), "B lost A's delete");
+        assert!(a.is_tombstoned("x.lock") && b.is_tombstoned("x.lock"));
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// Converged peers that both hold an empty file reconnect: each one's
+    /// advert looks like a fresh replica's, so the other answers with a
+    /// catch-up EMPTY_CONTENT. A deletes the file before B's catch-up arrives;
+    /// the stale catch-up is challenged (A re-sends its delete), not obeyed.
+    #[test]
+    fn stale_empty_catch_up_after_reconnect_does_not_undo_a_delete() {
+        let ra = dir("esc-a");
+        let rb = dir("esc-b");
+        std::fs::write(ra.join("x.lock"), b"").unwrap();
+        let mut a = Workspace::new(&ra, Manifest::default(), false).unwrap();
+        let mut b = Workspace::new(&rb, Manifest::default(), false).unwrap();
+        sync_pair(&mut a, &mut b);
+        assert_eq!(std::fs::read(rb.join("x.lock")).unwrap(), b"");
+
+        a.begin_session();
+        b.begin_session();
+        let ha = advertise_all(&mut a);
+        let to_a: Vec<Vec<u8>> = ha.iter().flat_map(|f| deliver(&mut b, f)).collect();
+        assert!(
+            to_a.iter().any(|r| matches!(
+                postcard::from_bytes::<SyncMsg>(r),
+                Ok(SyncMsg::StratDelta { bytes, .. }) if bytes.is_empty()
+            )),
+            "B answers A's fresh-looking advert with a catch-up EMPTY_CONTENT"
+        );
+
+        std::fs::remove_file(ra.join("x.lock")).unwrap(); // before B's catch-up reaches A
+        let fa = collect_local(&mut a);
+        pump(&mut a, &mut b, to_a, fa);
+        let (ha, hb) = (advertise_all(&mut a), advertise_all(&mut b));
+        pump(&mut a, &mut b, hb, ha);
+
+        assert!(!ra.join("x.lock").exists(), "A resurrected from a stale catch-up");
+        assert!(!rb.join("x.lock").exists(), "B lost A's delete");
+        assert!(a.is_tombstoned("x.lock") && b.is_tombstoned("x.lock"));
+
+        std::fs::remove_dir_all(&ra).ok();
         std::fs::remove_dir_all(&rb).ok();
     }
 

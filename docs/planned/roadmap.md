@@ -390,10 +390,15 @@ over riftpipe's wasm file API). What remains:
   creates it empty and never truncates a held file; a fresh joiner or a
   dropped link is caught up by answering a fresh-replica advert with
   `EMPTY_CONTENT` once per session; a text file typed then cleared before its
-  first sync also arrives. Tests: `sync::folder`
+  first sync also arrives. A stale catch-up can't undo a delete: a tombstoned
+  peer answers its first `EMPTY_CONTENT` per session with the delete and
+  resurrects only if the peer answers `EMPTY_CONTENT` again (it re-created
+  the file). Tests: `sync::folder`
   (`brand_new_empty_files_sync`, `fresh_joiner_gets_an_existing_empty_file`,
   `empty_content_never_truncates_a_held_file`,
-  `text_cleared_before_first_sync_reaches_a_fresh_peer`).
+  `text_cleared_before_first_sync_reaches_a_fresh_peer`,
+  `delete_right_after_an_empty_file_syncs_sticks`,
+  `stale_empty_catch_up_after_reconnect_does_not_undo_a_delete`).
 
 - ~~Mesh messages over 4 KiB are silently lost~~ — *fixed, by chunking (no
   reload needed).* Rather than raising iroh-gossip's 4 KiB frame limit (it's
