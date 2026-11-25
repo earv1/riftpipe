@@ -28,7 +28,9 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::epoch::{AccessMode, AuthResend, EpochBook, Ingested, OpenError};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
-use riftpipe_core::sync::{record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer};
+use riftpipe_core::sync::{
+    is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
+};
 
 use crate::net::{anyerr, Result, Sink, Source};
 use crate::sync::auth_store;
@@ -987,7 +989,9 @@ impl TreePeer {
     /// The push decision for one local file, shared by every driver (link +
     /// mesh): skip dot-paths, non-files, and content whose hash we've already
     /// pushed or persisted; otherwise record the hash and produce the outgoing
-    /// message (`.md` → text CRDT, else LWW stamped with wall-clock ms).
+    /// message (`.wal` → its new frames, `.md` → text CRDT, else LWW stamped with
+    /// wall-clock ms). A `.wal` file with raw (unframed) lines is rewritten with
+    /// them framed.
     pub(crate) fn local_change(&mut self, path: &Path, dir: &Path) -> Option<SyncMsg> {
         let rel = rel_of(path, dir)?;
         if !path.is_file() {
@@ -1002,6 +1006,31 @@ impl TreePeer {
         // A local edit of a file whose remote delete is still being retried: the edit wins, so
         // the retry must never remove it.
         self.failed_removes.remove(&rel);
+        if is_wal_path(&rel) {
+            if self.failed_writes.contains_key(&rel) {
+                return self.write_wal_merged(dir, rel);
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                eprintln!("[tree] {rel}: a .wal log must be UTF-8 lines — ignored");
+                self.seen.insert(rel, hash);
+                return None;
+            };
+            let obs = self.syncer.wal_observe(&rel, &text);
+            if obs.rejected > 0 {
+                eprintln!(
+                    "[tree] {rel}: dropped {} line(s) over {} bytes",
+                    obs.rejected,
+                    riftpipe_core::wal::WAL_MAX_PAYLOAD
+                );
+            }
+            if obs.rewrite {
+                self.write_wal_file(dir, &rel, obs.text);
+            } else {
+                self.seen.insert(rel.clone(), hash);
+            }
+            self.save_record(dir, &rel); // durable() is None for .wal: drops any pre-v7 record
+            return obs.msg;
+        }
         let msg = if riftpipe_core::sync::is_text_path(&rel) {
             self.syncer.local_text(&rel, &String::from_utf8_lossy(&bytes))
         } else {
@@ -1046,10 +1075,14 @@ impl TreePeer {
     /// `DELETED:{path}` on a persisted remove. A failed write or remove is retried before every
     /// later apply. Returns the replies to send back out.
     pub(crate) fn apply_and_persist(&mut self, msg: SyncMsg, dir: &Path) -> Vec<SyncMsg> {
-        for (path, bytes) in std::mem::take(&mut self.failed_writes) {
-            self.write_merged(dir, path, bytes);
-        }
         let mut replies = Vec::new();
+        for (path, bytes) in std::mem::take(&mut self.failed_writes) {
+            if is_wal_path(&path) {
+                replies.extend(self.write_wal_merged(dir, path));
+            } else {
+                self.write_merged(dir, path, bytes);
+            }
+        }
         for path in std::mem::take(&mut self.failed_removes) {
             if self.syncer.is_tombstoned(&path) {
                 // The file may have been saved again since (the watcher hasn't reported it yet):
@@ -1078,7 +1111,11 @@ impl TreePeer {
             Some(Change::Write { path, bytes }) if !escapes(&path) && !hidden(&path) => {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
-                self.write_merged(dir, path, bytes); // saves the record only on success
+                if is_wal_path(&path) {
+                    replies.extend(self.write_wal_merged(dir, path));
+                } else {
+                    self.write_merged(dir, path, bytes); // saves the record only on success
+                }
             }
             Some(Change::Remove { path }) if !escapes(&path) && !hidden(&path) => {
                 saved_by_change = Some(path.clone());
@@ -1114,6 +1151,49 @@ impl TreePeer {
                 self.failed_writes.insert(path, bytes);
             }
         }
+    }
+
+    /// Write a `.wal` log's full text: tmp + rename so an appender or reader never sees a
+    /// half-written log; the dot-named tmp never syncs. On failure the text waits in
+    /// `failed_writes` for a retry (`write_wal_merged`).
+    fn write_wal_file(&mut self, dir: &Path, rel: &str, text: String) -> bool {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = full.with_file_name(format!(".{name}.riftpipe-tmp"));
+        match std::fs::write(&tmp, text.as_bytes()).and_then(|_| std::fs::rename(&tmp, &full)) {
+            Ok(()) => {
+                self.seen.insert(rel.to_string(), *blake3::hash(text.as_bytes()).as_bytes());
+                self.failed_writes.remove(rel);
+                true
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("[sync] writing {rel} failed: {e} — retrying on the next message");
+                self.failed_writes.insert(rel.to_string(), text.into_bytes());
+                false
+            }
+        }
+    }
+
+    /// Rewrite `path`'s `.wal` file from the syncer's frames, first observing the file as it
+    /// is now so raw lines appended but not yet reported are framed (and returned to send)
+    /// rather than overwritten. Prints `SYNCED:{path}` on success.
+    fn write_wal_merged(&mut self, dir: &Path, path: String) -> Option<SyncMsg> {
+        let current = std::fs::read(dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
+        let (msg, text) = match current {
+            Some(text) => {
+                let obs = self.syncer.wal_observe(&path, &text);
+                (obs.msg, obs.text)
+            }
+            None => (None, self.syncer.wal_text(&path).unwrap_or_default()),
+        };
+        if self.write_wal_file(dir, &path, text) {
+            println!("SYNCED:{path}");
+        }
+        msg
     }
 
     /// A remote `Remove`: if the file on disk differs from what we last synced, it holds an
@@ -1186,6 +1266,15 @@ impl TreePeer {
         self.missing = now.difference(&confirmed.iter().cloned().collect()).cloned().collect();
         let mut out = Vec::new();
         for rel in confirmed {
+            if is_wal_path(&rel) {
+                self.seen.remove(&rel);
+                if let Some(t) = self.syncer.wal_text(&rel) {
+                    if self.write_wal_file(dir, &rel, t) {
+                        eprintln!("[tree] {rel}: a .wal log is append-only — rewrote it from the synced frames");
+                    }
+                }
+                continue;
+            }
             self.seen.remove(&rel);
             self.failed_writes.remove(&rel);
             if let Some(m) = self.syncer.local_delete(&rel) {
@@ -1212,6 +1301,14 @@ impl TreePeer {
         let now = now_ms();
         for p in files {
             let Some(rel) = rel_of(&p, dir) else { continue };
+            if is_wal_path(&rel) {
+                // `.wal` files carry their own state: drop any pre-v7 record, frame the file.
+                if recs.remove(&rel).is_some() {
+                    let _ = std::fs::remove_file(record_path(&records, &rel));
+                }
+                let _ = self.local_change(&p, dir);
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&p) else { continue };
             let hash = *blake3::hash(&bytes).as_bytes();
             match recs.remove(&rel).map(|r| self.syncer.restore(r, Some(&bytes), now)) {
@@ -1230,6 +1327,10 @@ impl TreePeer {
         let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
         rest.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, rec) in rest {
+            if is_wal_path(&rel) {
+                let _ = std::fs::remove_file(record_path(&records, &rel));
+                continue;
+            }
             if dir.join(&rel).exists() {
                 continue; // on disk but unreadable: not a delete — keep the record
             }
@@ -2388,6 +2489,125 @@ mod tests {
         } // run_a dropped here, releasing the borrow on sink_a
         drop(sink_a); // close B's source → B's run() returns
         b_task.await.unwrap();
+    }
+
+    fn at_lines(text: &str) -> usize {
+        text.lines().filter(|l| l.starts_with('@')).count()
+    }
+
+    #[test]
+    fn wal_raw_lines_are_framed_and_rewritten() {
+        let d = dir("wal-raw");
+        let f = d.join("log.wal");
+        std::fs::write(&f, "a\nb\n").unwrap();
+        let mut p = TreePeer::new();
+        let Some(SyncMsg::WalFrames { frames, .. }) = p.local_change(&f, &d) else {
+            panic!("expected WalFrames")
+        };
+        assert_eq!(frames.len(), 2);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(at_lines(&text), 2, "both raw lines framed: {text:?}");
+        assert!(text.lines().all(|l| l.starts_with('@')), "no raw line left: {text:?}");
+        assert!(p.local_change(&f, &d).is_none(), "the rewrite is not a new local change");
+        assert!(!record_path(&d.join(SYNC_DIR), "log.wal").exists(), "a .wal log keeps no record");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn wal_merge_keeps_unreported_local_appends() {
+        let (da, db) = (dir("wal-merge-a"), dir("wal-merge-b"));
+        std::fs::write(da.join("log.wal"), "x\n").unwrap();
+        let mut a = TreePeer::new();
+        let a_msg = a.local_change(&da.join("log.wal"), &da).expect("A frames x");
+
+        let mut b = TreePeer::new();
+        b.seed(&db);
+        std::fs::write(db.join("log.wal"), "y\n").unwrap(); // appended, not yet reported
+        let replies = b.apply_and_persist(a_msg, &db);
+        let sent_y = replies.iter().any(|m| match m {
+            SyncMsg::WalFrames { frames, .. } => frames.iter().any(|f| f.payload == b"y"),
+            _ => false,
+        });
+        assert!(sent_y, "the unreported append is framed and sent, not overwritten");
+        let text = std::fs::read_to_string(db.join("log.wal")).unwrap();
+        assert_eq!(at_lines(&text), 2, "x and y: {text:?}");
+        assert!(text.lines().any(|l| l.ends_with(" x")) && text.lines().any(|l| l.ends_with(" y")));
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[test]
+    fn wal_file_deleted_is_rewritten_not_tombstoned() {
+        let d = dir("wal-del");
+        let f = d.join("log.wal");
+        std::fs::write(&f, "one\n").unwrap();
+        let mut p = TreePeer::new();
+        p.seed(&d);
+        std::fs::remove_file(&f).unwrap();
+        assert!(p.detect_missing(&d).is_empty());
+        assert!(p.detect_missing(&d).is_empty(), "no Delete for a .wal log");
+        let text = std::fs::read_to_string(&f).expect("rewritten from the synced frames");
+        assert_eq!(at_lines(&text), 1);
+        assert!(!p.syncer.is_tombstoned("log.wal"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn wal_seed_drops_old_records() {
+        let d = dir("wal-rec");
+        let records = d.join(SYNC_DIR);
+        std::fs::create_dir_all(&records).unwrap();
+        let rec = DurablePath { path: "log.wal".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
+        let rp = record_path(&records, "log.wal");
+        std::fs::write(&rp, postcard::to_allocvec(&rec).unwrap()).unwrap();
+        std::fs::write(d.join("log.wal"), "z\n").unwrap();
+        let mut p = TreePeer::new();
+        p.seed(&d);
+        assert!(!rp.exists(), "a pre-v7 record for a .wal path is dropped");
+        assert_eq!(p.syncer.wal_entries("log.wal").len(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn restricted_board_seals_wal_frames() {
+        let (mut founder, df, member, dm, _revokee, dc) = restricted_board("walauth");
+        let mut author = Syncer::new("m");
+        let msg = author.local_wal("log.wal", &["v"]).unwrap();
+        let sealed = member.sign_mesh(msg).expect("a wrapped member seals");
+        assert!(matches!(sealed, MeshMsg::Sealed(_)));
+        founder.authorize_and_apply(sealed, &df);
+        let text = std::fs::read_to_string(df.join("log.wal")).expect("sealed WAL frames persisted");
+        assert!(text.lines().any(|l| l.ends_with(" v")), "{text:?}");
+
+        let other = author.local_wal("other.wal", &["w"]).unwrap();
+        let other_bytes = postcard::to_allocvec(&other).unwrap();
+        let member_key = DeviceKey::from_seed(&[2u8; 32]);
+        founder.authorize_and_apply(MeshMsg::SignedSync(member_key.sign_write(other_bytes)), &df);
+        founder.authorize_and_apply(MeshMsg::Sync(other), &df);
+        assert!(!df.join("other.wal").exists(), "unsealed or unsigned WAL frames dropped on a restricted board");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn two_peers_converge_wal() {
+        let da = dir("conv-wal-a");
+        let db = dir("conv-wal-b");
+        std::fs::write(da.join("log.wal"), "from a\n").unwrap();
+        std::fs::write(db.join("log.wal"), "from b\n").unwrap();
+        let (fa, fb) = (da.join("log.wal"), db.join("log.wal"));
+        let settled = || {
+            let (Ok(a), Ok(b)) = (std::fs::read_to_string(&fa), std::fs::read_to_string(&fb)) else {
+                return false;
+            };
+            a == b && at_lines(&a) == 2 && a.lines().all(|l| l.starts_with('@'))
+        };
+        timeout(Duration::from_secs(15), converge(&da, &db, &["log.wal"], settled))
+            .await
+            .expect("WAL sync timed out");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
     }
 
     #[tokio::test]
