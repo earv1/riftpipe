@@ -59,6 +59,38 @@ one); stamp each edit with the last applied `seq` as `ack`. Without
 `proto: 2` the daemon is spawned with `RIFTPIPE_PIPE_PROTO=1`, so an inherited
 `=2` can't switch a v1 client.
 
+## Rows (DB rows as documents)
+
+A table is a directory and a row is `<table>/<id>/row.toml` — flat
+`key = value` lines that riftpipe merges **per field**: concurrent edits to
+different fields of one row both survive (DESIGN.md §17.8). A text field that
+needs a character-level merge is a sibling `<table>/<id>/<field>.md`.
+
+```ts
+import { Table, type FileApi } from "riftpipe/rows";
+
+// Any file API over the synced tree: the browser's wasm exports, or Node fs.
+const fs: FileApi = { read, write, remove, list, isDeleted };
+const contacts = new Table(fs, {
+  name: "contacts",
+  fields: { name: "string", age: "int", vip: "bool" },
+  text: ["notes"],          // contacts/<id>/notes.md
+  index: ["vip"],           // in-memory equality index for query()
+});
+
+await contacts.put("c1", { name: "Ada", age: 36, vip: true });
+await contacts.patch("c1", { age: 37 });       // one read, one write; other fields kept
+await contacts.writeText("c1", "notes", "Met at the conference.\n");
+const vips = await contacts.query({ where: { vip: true }, sort: "age", desc: true });
+watch((path) => contacts.refresh(path));      // keep the query cache coherent
+await contacts.delete("c1");                  // notes.md first, row.toml last
+```
+
+`riftpipe/rows` has zero imports and no DOM or Node APIs, so browser apps
+import it (or the source file, `src/rows.ts`) — never the root `riftpipe`
+entry, which pulls in Node modules. The same rows read natively with
+`riftpipe query <dir> <table> [--where f=v] [--sort f] [--desc] [--limit n]`.
+
 ## Develop
 
 ```sh

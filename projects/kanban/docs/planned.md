@@ -73,10 +73,13 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
 - **Demos:** two/three-browser e2e flows over iroh + the gossip mesh
   (`e2e/run-iroh*.sh`).
 
-The board is just files: `board.md` + `tickets/<id>/{card.md, meta.toml,
+The board is just files: `board.md` + `tickets/<id>/{card.md, row.toml,
 comments/*.md, attachments/*}` + `events/<device-id>.jsonl`. Prose (`card.md`,
-comments) syncs via **text-crdt**; structural scalars (`meta.toml`) and binaries
-(`attachments/`) via **rsync** (LWW). See [`data-model.md`](data-model.md).
+comments) syncs via **text-crdt**; each ticket's structural scalars are a **row**
+(`row.toml`, merged per field — riftpipe rows, DESIGN.md §17.8; a legacy
+`meta.toml` is still read and migrated on the first patch); binaries
+(`attachments/`) via **rsync** (LWW). `riftpipe query board tickets` lists the
+rows as JSON lines. See [`data-model.md`](data-model.md).
 
 ---
 
@@ -108,7 +111,7 @@ Concretely:
 Roughly priority order. Most of this is *wiring and UI*, not new sync code.
 
 - **Drag-to-reorder within a column** — set the moved card's `position`
-  (fractional index in `meta.toml`); reorder touches only that one card. The
+  (fractional index in `row.toml`); reorder touches only that one card. The
   cross-column drag already exists; this is the within-column case.
 - **Markdown rendering** for descriptions and comments (render the stored
   markdown; editing still happens over the raw file — see the principle, this is
@@ -141,11 +144,10 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
   eraser, session undo, live in-progress strokes, PNG export / save to the card)*.
   Not planned for now: redo, pixel eraser, shapes/text, pan/zoom, more than one
   canvas per card, compaction of old per-writer files.
-- **Per-field `meta.toml` merge** — a future `lww-record` Syncer doing *per-key*
-  LWW (each key carries a lamport+site; merge takes the max per key) so concurrent
-  edits to *different* fields of the *same* card both survive. Whole-file rsync
-  today loses one (rare). Lives in the riftpipe core, not the app. See
-  [`data-model.md`](data-model.md#future-nicety-an-lww-record-syncer).
+- ~~**Per-field `meta.toml` merge**~~ *(done — tickets are rows: `row.toml` merges
+  per field in the riftpipe core, so concurrent edits to *different* fields of the
+  *same* card both survive; see
+  [`data-model.md`](data-model.md#done-per-field-merge-riftpipe-rows))*.
 - **Servers removed — finish the follow-through.** `server/main.ts` (Deno),
   `server-rs/` (Rust), and `run-demo.sh` are gone; the page is the backend.
   ~~(a) restore the change-event log~~ *(done — now a generic riftpipe-web
@@ -192,4 +194,4 @@ These need work in the riftpipe *core*, not just the app:
   sync (text-crdt + rsync via the manifest globs).
 - **Stable ticket ids** (`tickets/<id>/`, e.g. `tk_8f3a`) so a move/edit always
   refers to the same ticket and never collides on merge. Column membership lives
-  on the card (`meta.toml`), not in `board.md`.
+  on the card (`row.toml`), not in `board.md`.

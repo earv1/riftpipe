@@ -11,13 +11,14 @@ riftpipe/
   Cargo.toml            root package (native binary) + workspace [core], exclude [web]
   core/                 riftpipe-core — pure, wasm-safe, the single source of truth
   src/                  the native `riftpipe` binary (lib + main) — generic verbs only:
-                        share · join · connect · serve · signal
+                        share · join · connect · serve · signal · query
     net/                transport: Link + Sink/Source seams, iroh QUIC, WebRTC,
                         negotiate (caps ladder + NegotiatedSession/Link), secure
     crdt/               re-export shim over riftpipe_core::text
     sync/               every sync driver: --pipe, mirror, folder, tree
       strategy.rs       the SyncStrategy trait + Kind (folder mode's Strategy seam)
       algo/             text_crdt, rsync, wal, lww_record, image (real)
+    rows.rs             rows-as-documents read helpers (`riftpipe query`)
     monitor/            metrics + in-memory `process` sidecar
     app/                generic runnables: host (static + SSE), signal relay
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,
@@ -171,7 +172,7 @@ the UI calls the board domain in `projects/kanban/src/board.ts` (TypeScript),
 which reads/writes plain files through `fs.ts` — a thin wrapper over
 riftpipe-web's generic file API (`readFile`/`writeFile`/`listDir`/`deleteFile`,
 over OPFS). Every `writeFile` is pushed through `core::sync::Syncer`
-(`card.md` → text-CRDT event, `meta.toml` → LWW) and broadcast on the
+(`card.md` → text-CRDT event, `row.toml` → per-field record) and broadcast on the
 iroh-gossip topic; receiving peers merge, land files back into OPFS, and fire a
 per-path `riftpipe:file-changed` event that `fs.ts`'s `watch` turns into a
 re-read. A `deleteFile` pushes a `Delete` tombstone the same way; a remote
@@ -235,8 +236,8 @@ Layer-by-layer, the correspondence is exact:
 The dialects sit at slightly different altitudes: an editor's natural unit is
 *document edits*, so the pipe carries ops against one text; the web glue works
 in *whole files*, so the app's TypeScript maps cards and comments onto paths
-(`board.md`, `tickets/<id>/{card.md,meta.toml}`, `comments/*.md`) and the
-engine decomposes each write into per-file CRDT/LWW sync underneath — the same
+(`board.md`, `tickets/<id>/{card.md,row.toml}`, `comments/*.md`) and the
+engine decomposes each write into per-file CRDT/LWW/per-field-record sync underneath — the same
 layout a native `riftpipe connect` working copy shows as real files.
 
 ## Mesh reconnection

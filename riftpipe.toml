@@ -14,7 +14,8 @@
 #   wal-db      append-only log replication for databases — whole frames,
 #               deterministically linearized (multi-writer, no interleaving)
 #   lww-record  per-key LWW for flat `key = value` files (the kanban meta.toml
-#               shape) — concurrent edits to *different* keys both survive;
+#               shape; also `**/row.toml` rows, DESIGN §17.8) — concurrent
+#               edits to *different* keys both survive;
 #               same-key conflicts pick a deterministic winner. On merge the
 #               file is rewritten canonically: sorted `key = value` lines only
 #               (comments/blank/malformed lines are dropped)
@@ -53,6 +54,10 @@ algo = "image"
 [[rule]]
 glob = "**/*.PNG"
 algo = "image"
+# DB rows as documents: <table>/<id>/row.toml merges per field.
+[[rule]]
+glob = "**/row.toml"
+algo = "lww-record"
 
 # Example of keeping db state on a different algorithm than its view —
 # this is the "sync state separately from a view" case. `backing = "memory"`
@@ -61,3 +66,9 @@ algo = "image"
 # glob = "state/**"
 # algo = "wal-db"
 # backing = "memory"
+
+# [[table]]                       # query hints for `riftpipe query` / the TS rows helper
+# name = "contacts"               # rows live in <dir or name>/<id>/row.toml
+# fields = { name = "string", age = "int", vip = "bool" }
+# text = ["notes"]                # <id>/notes.md — a text-CRDT field
+# index = ["vip"]

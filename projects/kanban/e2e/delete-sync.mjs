@@ -2,11 +2,11 @@
 // browser B (joins the ticket) and the CLI C (`riftpipe connect <href> <dir>`).
 //   1. B deletes a comment → it leaves A's board and C's disk.
 //   2. B goes offline (its OPFS keeps a stale copy of the card); A deletes the
-//      card → C's tickets/<id>/card.md + meta.toml go away (three-peer convergence).
+//      card → C's tickets/<id>/card.md + row.toml go away (three-peer convergence).
 //   3. B comes back as a late joiner with that stale copy: the card is removed
 //      there too and never comes back anywhere.
 //   4. The CLI deletes a card directory on disk → both browsers drop the card.
-//   5. Leftovers: a ticket dir whose card.md is DELETED but whose meta.toml survives (as a
+//   5. Leftovers: a ticket dir whose card.md is DELETED but whose row.toml survives (as a
 //      concurrent edit would keep it) is listed, and "Remove leftovers" clears it everywhere; a
 //      dir whose card.md is merely missing (still arriving) is never listed.
 import { chromium } from "playwright";
@@ -145,9 +145,9 @@ try {
   await a.locator(".drawer .card-delete").click();
   await waitGone(a, DOOMED);
   const cardMd = join(NDIR, "tickets", doomedId, "card.md");
-  const metaToml = join(NDIR, "tickets", doomedId, "meta.toml");
-  await waitPath(() => !existsSync(cardMd) && !existsSync(metaToml), "A's card delete never removed card.md + meta.toml on the CLI");
-  console.log("✓ A's card delete removed card.md and meta.toml on the CLI");
+  const rowToml = join(NDIR, "tickets", doomedId, "row.toml");
+  await waitPath(() => !existsSync(cardMd) && !existsSync(rowToml), "A's card delete never removed card.md + row.toml on the CLI");
+  console.log("✓ A's card delete removed card.md and row.toml on the CLI");
 
   // 6. B comes back as a late joiner with the stale copy.
   const b2 = wirePage(await ctxB.newPage(), "B2");
@@ -171,10 +171,10 @@ try {
   //     leftover: nothing offers to remove it.
   const ARRIVING = `tk_arriving${rnd}`;
   mkdirSync(join(NDIR, "tickets", ARRIVING), { recursive: true });
-  writeFileSync(join(NDIR, "tickets", ARRIVING, "meta.toml"), 'column = "Todo"\n');
+  writeFileSync(join(NDIR, "tickets", ARRIVING, "row.toml"), 'column = "Todo"\n');
   const synced = (pg, p) => pg.waitForFunction((p) => globalThis.riftpipe.readFile(p).then((t) => t !== null), p, { timeout: 60000, polling: 300 });
-  await synced(a, `tickets/${ARRIVING}/meta.toml`);
-  await synced(b2, `tickets/${ARRIVING}/meta.toml`);
+  await synced(a, `tickets/${ARRIVING}/row.toml`);
+  await synced(b2, `tickets/${ARRIVING}/row.toml`);
   await sleep(1500);
   for (const [tag, pg] of [["A", a], ["B", b2]]) {
     if (await pg.locator(".leftover", { hasText: ARRIVING }).count()) {
@@ -183,11 +183,11 @@ try {
   }
   console.log("✓ a card whose card.md is merely missing is not listed as leftovers");
 
-  // 8b. A real leftover: card.md DELETED (the CLI removes just it), meta.toml kept.
+  // 8b. A real leftover: card.md DELETED (the CLI removes just it), row.toml kept.
   const ORPHAN = `tk_orphan${rnd}`;
   mkdirSync(join(NDIR, "tickets", ORPHAN), { recursive: true });
   writeFileSync(join(NDIR, "tickets", ORPHAN, "card.md"), `# orphan ${rnd}\n`);
-  writeFileSync(join(NDIR, "tickets", ORPHAN, "meta.toml"), 'column = "Todo"\n');
+  writeFileSync(join(NDIR, "tickets", ORPHAN, "row.toml"), 'column = "Todo"\n');
   await waitCard(a, `orphan ${rnd}`);
   await waitCard(b2, `orphan ${rnd}`);
   rmSync(join(NDIR, "tickets", ORPHAN, "card.md"));
@@ -196,10 +196,10 @@ try {
   await leftover(b2).waitFor({ timeout: 60000 });
   console.log("✓ both browsers list the ticket whose card.md was deleted as leftovers");
   await leftover(a).locator(".leftover-clean").click();
-  await waitPath(() => !existsSync(join(NDIR, "tickets", ORPHAN, "meta.toml")), "Remove leftovers never reached the CLI's disk");
+  await waitPath(() => !existsSync(join(NDIR, "tickets", ORPHAN, "row.toml")), "Remove leftovers never reached the CLI's disk");
   await leftover(b2).waitFor({ state: "detached", timeout: 60000 });
   await leftover(a).waitFor({ state: "detached", timeout: 10000 });
-  if (!existsSync(join(NDIR, "tickets", ARRIVING, "meta.toml"))) throw new Error("the still-arriving card's meta.toml was removed");
+  if (!existsSync(join(NDIR, "tickets", ARRIVING, "row.toml"))) throw new Error("the still-arriving card's row.toml was removed");
   console.log("✓ Remove leftovers cleared it on A, B and the CLI");
 
   console.log("PASS: deletes converge across browser+browser+CLI, incl. an offline-at-delete late joiner");

@@ -29,7 +29,7 @@ use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthRese
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::sync::{
-    is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
+    is_record_path, is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
 };
 
 use crate::net::{anyerr, Result, Sink, Source};
@@ -1334,6 +1334,18 @@ impl TreePeer {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_changes(&full, dir));
+                }
+            }
+        }
+        // Likewise a row (`Record`) arriving for a `row.toml` edited on disk but not reported yet:
+        // record that edit first, so the per-field merge keeps it instead of the merged write
+        // overwriting it (its fields then also reach the sender, as a reply).
+        if let SyncMsg::Record { path, .. } = &msg {
+            let full = dir.join(path);
+            if is_record_path(path) && !escapes(path) && !hidden(path) {
+                let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
+                if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
+                    replies.extend(self.local_change(&full, dir));
                 }
             }
         }
@@ -3165,6 +3177,130 @@ mod tests {
             "unchanged file after seed is in `seen`, not re-pushed"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    const ROW_P: &str = "tickets/r1/row.toml";
+
+    /// The fields of the `SyncMsg::Record` for `path` in `msgs`.
+    fn record_fields(msgs: &[SyncMsg], path: &str) -> Vec<(String, riftpipe_core::record::Field)> {
+        msgs.iter()
+            .find_map(|m| match m {
+                SyncMsg::Record { path: p, fields } if p == path => Some(fields.clone()),
+                _ => None,
+            })
+            .expect("a Record for the path")
+    }
+
+    fn write_row(d: &Path, bytes: &str) {
+        let f = d.join(ROW_P);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, bytes).unwrap();
+    }
+
+    /// Two tree peers editing different fields of one `row.toml` both keep both edits, on disk.
+    #[test]
+    fn rows_merge_per_field_between_tree_peers() {
+        let (da, db) = (dir("row-merge-a"), dir("row-merge-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        write_row(&da, "column = \"Todo\"\ndone = false\n");
+        let m = a.local_change(&da.join(ROW_P), &da).expect("a row write syncs");
+        assert!(matches!(&m, SyncMsg::Record { path, .. } if path == ROW_P));
+        b.apply_and_persist(m, &db);
+        assert_eq!(std::fs::read_to_string(db.join(ROW_P)).unwrap(), "column = \"Todo\"\ndone = false\n");
+
+        write_row(&da, "column = \"Doing\"\ndone = false\n");
+        write_row(&db, "column = \"Todo\"\ndone = true\n");
+        let ma = a.local_change(&da.join(ROW_P), &da).unwrap();
+        let mb = b.local_change(&db.join(ROW_P), &db).unwrap();
+        a.apply_and_persist(mb, &da);
+        b.apply_and_persist(ma, &db);
+        for d in [&da, &db] {
+            assert_eq!(std::fs::read_to_string(d.join(ROW_P)).unwrap(), "column = \"Doing\"\ndone = true\n");
+        }
+        assert!(a.local_change(&da.join(ROW_P), &da).is_none(), "no echo of a merged write");
+        assert!(b.local_change(&db.join(ROW_P), &db).is_none(), "no echo of a merged write");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// A restart keeps every field's stamp; a field edited while down is re-stamped alone.
+    #[test]
+    fn row_restart_keeps_stamps_and_offline_edits_restamp_one_field() {
+        let d = dir("row-restart");
+        write_row(&d, "a = 1\nb = 1\n");
+        let mut p1 = TreePeer::new();
+        p1.seed(&d);
+        let s1 = record_fields(&p1.full_state(), ROW_P);
+
+        let mut p2 = TreePeer::new();
+        p2.seed(&d);
+        assert_eq!(record_fields(&p2.full_state(), ROW_P), s1, "restart keeps every stamp");
+
+        write_row(&d, "a = 2\nb = 1\n");
+        let mut p3 = TreePeer::new();
+        p3.seed(&d);
+        let s3 = record_fields(&p3.full_state(), ROW_P);
+        let version = |fields: &[(String, riftpipe_core::record::Field)], k: &str| {
+            fields.iter().find(|(key, _)| key == k).map(|(_, f)| f.version).unwrap()
+        };
+        assert_eq!(version(&s3, "b"), version(&s1, "b"), "the untouched field keeps its stamp");
+        assert!(version(&s3, "a") > version(&s1, "a"), "the offline edit is re-stamped");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A row arriving for a `row.toml` edited on disk but not yet reported keeps that edit: the
+    /// local edit is recorded first, so the merged file holds both fields (and the sender gets ours).
+    #[test]
+    fn row_merge_keeps_an_unreported_local_field_edit() {
+        let (da, db) = (dir("row-unreported-a"), dir("row-unreported-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        write_row(&da, "column = \"Todo\"\ndone = false\n");
+        b.apply_and_persist(a.local_change(&da.join(ROW_P), &da).unwrap(), &db);
+
+        write_row(&db, "column = \"Todo\"\ndone = true\n"); // the watcher hasn't reported it yet
+        write_row(&da, "column = \"Doing\"\ndone = false\n");
+        let ma = a.local_change(&da.join(ROW_P), &da).unwrap();
+        let replies = b.apply_and_persist(ma, &db);
+        assert_eq!(std::fs::read_to_string(db.join(ROW_P)).unwrap(), "column = \"Doing\"\ndone = true\n");
+        let mine = replies.into_iter().find(|m| matches!(m, SyncMsg::Record { .. })).expect("b's edit goes back out");
+        a.apply_and_persist(mine, &da);
+        assert_eq!(std::fs::read_to_string(da.join(ROW_P)).unwrap(), "column = \"Doing\"\ndone = true\n");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// A row arriving for a `row.toml` created on disk but never reported merges with it too.
+    #[test]
+    fn row_merge_keeps_an_unreported_new_row() {
+        let (da, db) = (dir("row-unreported-new-a"), dir("row-unreported-new-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        write_row(&da, "column = \"Todo\"\n");
+        write_row(&db, "done = true\n");
+        let ma = a.local_change(&da.join(ROW_P), &da).unwrap();
+        b.apply_and_persist(ma, &db);
+        assert_eq!(std::fs::read_to_string(db.join(ROW_P)).unwrap(), "column = \"Todo\"\ndone = true\n");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// Deleting a row's file on one tree peer removes it on the other.
+    #[test]
+    fn row_delete_propagates_between_tree_peers() {
+        let (da, db) = (dir("row-del-a"), dir("row-del-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        write_row(&da, "column = \"Todo\"\n");
+        b.apply_and_persist(a.local_change(&da.join(ROW_P), &da).unwrap(), &db);
+        assert!(db.join(ROW_P).exists());
+
+        std::fs::remove_file(da.join(ROW_P)).unwrap();
+        assert!(a.detect_missing(&da).is_empty(), "one miss is not yet a delete");
+        let del = a.detect_missing(&da);
+        assert!(matches!(del.as_slice(), [SyncMsg::Delete { path, .. }] if path == ROW_P));
+        b.apply_and_persist(del.into_iter().next().unwrap(), &db);
+        assert!(!db.join(ROW_P).exists());
+        assert!(b.syncer.is_tombstoned(ROW_P));
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
     }
 
     /// A file edited while its peer was down becomes a proper local edit on

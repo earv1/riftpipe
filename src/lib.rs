@@ -11,6 +11,8 @@
 //!             (any file tree over the shared core protocol), plus the
 //!             pluggable multi-algorithm seam (strategy/algo/backing —
 //!             DESIGN.md §17: text CRDT + rsync, with file/memory backings)
+//!   rows      rows-as-documents read helpers (`riftpipe query`): scan
+//!             `<table>/<id>/row.toml`, decode with `[[table]]` hints
 //!   monitor/  observability helpers: metrics + the in-memory `process` file
 //!   app/      runnable servers on top of the plumbing: generic HTTP hosting
 //!             (static + SSE change events) and the WebRTC signaling relay
@@ -19,4 +21,5 @@ pub mod app;
 pub mod crdt;
 pub mod monitor;
 pub mod net;
+pub mod rows;
 pub mod sync;

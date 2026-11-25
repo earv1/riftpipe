@@ -899,3 +899,85 @@ converges to the other; memory mode surfaces resources in the `process` file.
 
 **Still to come:** implement `wal-db`; per-resource backing choice in
 the manifest (memory vs file per glob); Phase 2 granular nvim edits (§15/§16).
+
+### 17.8 Rows as documents — the record channel (IMPLEMENTED)
+
+DB rows sync as files, one id-keyed document per row, with **per-field** conflict
+resolution — the kanban file-per-entity pattern generalized (roadmap item 7).
+
+- **Layout.** A table is a directory and a row is a sub-directory named by its id:
+  `<table>/<id>/row.toml` holds the row's scalar fields, one `key = value` line each
+  (flat TOML scalars on single lines; comments, blank and malformed lines are
+  ignored). Ids match `^[A-Za-z0-9_-]{1,64}$`; the helpers write field names matching
+  `^[A-Za-z0-9_-]+$`. A text field that needs a character-level merge is a sibling
+  `<table>/<id>/<field>.md` on the ordinary text-CRDT channel; any other files
+  (attachments, comments) may live under `<id>/` too.
+- **Classification is by path, in core.** `riftpipe_core::sync::is_record_path(p)` is
+  true for `row.toml` and `…/row.toml` (exact case — `Row.TOML` stays whole-file LWW).
+  It is checked *inside* the structural channel — `Syncer::local_lww` dispatches a
+  record path to the record model — so drivers (native `TreePeer`, browser
+  `tree_sync::push`, `opfs::prime_all`) need no branch and every peer agrees by
+  construction, like `is_text_path` / `is_wal_path`.
+- **The model** is `riftpipe_core::record`, shared with folder mode's `lww-record`
+  strategy (one parser, one canonical form): each field is a `(version, value-hash)`
+  register — higher version wins, a tie breaks on the larger blake3-16 value hash; a
+  deleted field is a tombstone field (`value: None`). On merge the file is rewritten
+  canonically (sorted `key = value` lines). The tree channel stamps a changed field
+  `now.max(cur + 1)` ms (the tree LWW clock); folder mode keeps its `cur + 1` counter.
+  Entries that wouldn't materialize and re-parse to themselves (a key with `=`/`#`, a
+  value with a newline or lone `\r`, untrimmed text) are skipped on observe and merge.
+- **Wire.** One APPENDED variant, `SyncMsg::Record { path, fields }` (index 11,
+  folded into `PROTOCOL_VERSION` 7 with the other unshipped v7 additions). It always
+  carries the row's **full** field state (rows are small), so a newer one supersedes
+  a queued older one (outqueue key `rec:<path>`) and every reply is self-contained.
+  The receiver joins it per field; a changed stamp re-saves the durable record even
+  when the bytes are unchanged. A rows peer ignores `Lww` for record paths.
+- **Hello digest.** `Hello` is unchanged in shape: a record path's `lww_versions`
+  entry is `record::digest(fields)` (blake3 over every field's key, version and value
+  hash) instead of a version. A mismatch sets both `we_ahead` and `they_ahead`; both
+  sides ship their full record, and since merge is a join one exchange each way
+  equalizes the digests, so a converged mesh goes silent.
+- **Durable records.** Two APPENDED `DurableKind` variants: `Record { fields }` (5)
+  and `RecordReborn { fields, superseded }` (6). A restart restores every field's
+  stamp; a file whose values match is clean whatever its formatting, and an offline
+  edit re-stamps only the fields that changed. A missing file is an offline delete
+  with the id a live delete would have minted.
+- **Deletes** reuse the tree tombstones: a row's `Delete` has `origin: None`,
+  `vv: []` and `version` = its max field version. A holder deletes only if its max
+  field version ≤ the tombstone's or its canonical fingerprint is in `seen`; otherwise
+  its edit wins and it answers with its full `Record`, which revives the row on the
+  deleter. Re-creating a deleted row stamps every field above the tombstone's version
+  (the re-creation floor), so the old `Delete` is overruled (`Restore` + `Record`).
+  Deleting a whole row (the helpers, kanban): text files first, then other files,
+  `row.toml` last — no peer renders a half-deleted row.
+- **Hints never affect sync.** `[[table]]` entries in `riftpipe.toml` (`name`, `dir`,
+  `fields` types `string|int|float|bool`, `text`, `index`) only type values for the
+  query helpers; a value that misfits its hint is still returned (untyped), and a
+  hint can't break convergence. They parse leniently: a malformed `[[table]]` is
+  dropped and an unknown field type reads as untyped, so a bad hint never stops a
+  sync session from starting.
+- **Query helpers.** TS: `npm/src/rows.ts` (`riftpipe/rows`) — zero imports, runs over
+  any injected file API (browser wasm exports or Node): the value codec, canonical
+  `serializeRow`, a `Table` with `get/put/patch/delete/leftovers/readText/writeText`
+  and `query` (an in-memory cache + equality indexes, kept coherent by `refresh` from
+  the app's change watcher). `patch` encodes only the keys it changes; every other key
+  keeps its raw value text, so core sees no edit there and never re-stamps a field a
+  peer may be changing. Native: `riftpipe query <dir> <table> [--where f=v]...
+  [--sort f] [--desc] [--limit n]` — read-only, JSON lines, the same decode and sort
+  order; it refuses a table or `[[table]] dir` outside `<dir>` (absolute, `..`,
+  dot-leading). A native peer receiving a `Record` for a `row.toml` edited on disk
+  but not yet reported records that edit first, so the merge keeps it. The kanban demo stores tickets as rows (legacy `meta.toml` is still read and
+  migrated on the first patch).
+
+**Known limits.** One local writer, so no locking — but read-modify-write remains:
+a merge landing between an app's read and its write is reverted for that field (the
+TS helper's `patch` keeps the window to one read followed by one write, and touches
+only the fields it changes; kanban's `patchCard` names only the structural fields
+the user changed). Wall-clock
+skew decides a same-field conflict (and a delete against a field edited at an
+earlier timestamp), like tree LWW. Field tombstones are never garbage-collected. A
+peer without the record channel (v6, or a pre-rows v7 dev build) doesn't exchange
+rows — it skips `Record` and reads a row's digest as an LWW version, so anti-entropy
+re-offers to it at a backed-off cadence. Values are single-line scalars only (no
+multi-line or table-valued TOML). Rows are small by design: the full state rides in
+every message.

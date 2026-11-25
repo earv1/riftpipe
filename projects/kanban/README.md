@@ -2,7 +2,7 @@
 
 A super-simple, file-backed kanban board. **SolidJS + Vite** frontend — and
 **there is no server**: the board domain is plain TypeScript (`src/board.ts`:
-parse/serialize `board.md`, `meta.toml`, `card.md`, comments, card positions)
+parse/serialize `board.md`, `row.toml`, `card.md`, comments, card positions)
 on top of riftpipe's generic **file API** (`src/fs.ts` wraps the wasm exports
 `readFile`/`writeFile`/`listDir` + a `watch` fed by `riftpipe:file-changed`).
 The wasm comes from [`wasm/pkg`](wasm/) — `kanban-wasm`, a thin passthrough that
@@ -34,7 +34,7 @@ board/
   tickets/
     <id>/
       card.md                    # "# Title" + markdown description
-      meta.toml                  # column, position, done   (structural fields)
+      row.toml                   # column, position, done — a row, merged per field
       comments/<ts>-<author>.md  # one file per comment
       attachments/*              # uploaded files; a .png tile-merges (64×64 tiles),
                                  # other binaries are last-writer-wins
@@ -57,8 +57,15 @@ It's rendered as the **Activity** panel (topbar button) and each card's
 **History** in the detail drawer (`ActivityPanel.tsx`, `historyStore.ts`,
 pure helpers in `history.ts`); on a claimed board it's sealed like content.
 
-Why split prose (`card.md`) from structure (`meta.toml`): they sync differently
-under riftpipe — prose merges (text CRDT), scalars are last-writer-wins (rsync).
+Why split prose (`card.md`) from structure (`row.toml`): they sync differently
+under riftpipe — prose merges (text CRDT), scalars are a **row** that merges per
+field (concurrent edits to different fields of one card both survive; DESIGN.md
+§17.8). Boards from before rows keep a `meta.toml`; it's still read and migrated
+on the card's first patch. Query the rows natively:
+
+```sh
+riftpipe query board tickets --where column=Todo --sort position   # JSON lines
+```
 See the planning & design docs in [`docs/`](docs/planned.md).
 
 ## Run it
@@ -92,6 +99,7 @@ server anywhere. Scripted versions live in [`e2e/`](e2e/)
 ```sh
 riftpipe connect <connection-id> ./board   # the board materializes as files
 $EDITOR board/tickets/<id>/card.md         # edit; it converges back to the browser
+riftpipe query board tickets --sort position   # the ticket rows as JSON lines
 ```
 `riftpipe share ./board` / `join <ticket> ./board` similarly keep two on-disk
 copies converged (folder mode) — the board is just files either way.

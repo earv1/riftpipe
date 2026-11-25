@@ -243,9 +243,24 @@ sense to do it, not strict priority.
    reconnection; v6 peers don't take part (bounded anti-entropy retries). See
    `wal-db.md`.
 
-7. **DB rows as documents** — each row an id-keyed document with per-row conflict
-   resolution; one local writer so locking is moot (the kanban pattern
-   generalized). See `db-integration.md`.
+7. ~~**DB rows as documents**~~ — *done.* Each row is an id-keyed document,
+   `<table>/<id>/row.toml`, merged **per field** (a `(version, value-hash)` LWW register
+   per key, shared with folder mode's `lww-record` as `riftpipe_core::record`); text
+   fields are sibling `.md` files on the text CRDT; one local writer, so locking is
+   moot. Core routes record paths by name (`is_record_path`, inside the structural
+   channel), ships full rows as `SyncMsg::Record` (APPENDED, wire index 11, folded into
+   `PROTOCOL_VERSION` 7), carries a per-row digest in `Hello`, and reuses tree
+   tombstones for row deletes (`DurableKind::Record`/`RecordReborn`, 5/6). Query
+   helpers: `npm/src/rows.ts` (`riftpipe/rows`, a `Table` over any file API) and
+   `riftpipe query <dir> <table>`; `[[table]]` hints in `riftpipe.toml` never affect
+   sync. The kanban tickets are rows (legacy `meta.toml` read + migrated on patch).
+   *Proofs:* `core::sync::record_sync::*` (e.g. `record_different_fields_both_survive`,
+   `record_edit_beats_concurrent_delete`, `record_durable_round_trip`),
+   `core::record::tests::*`, `anti_entropy_sim::lossy_row_field_edits_converge_and_go_silent`,
+   `tree::tests::{rows_merge_per_field_between_tree_peers, row_restart_keeps_stamps_and_offline_edits_restamp_one_field, row_delete_propagates_between_tree_peers}`,
+   `tests/query_cli.rs`, `npm/test/rows.test.mjs`, and the per-field gap check in
+   `projects/kanban/e2e/run-cli-host-restart.sh`. See DESIGN.md §17.8 (incl. known
+   limits).
 
 ### Done
 
@@ -282,7 +297,7 @@ over riftpipe's wasm file API). What remains:
    (`writeFile` persists *and* pushes, channel picked by `is_text_path`), and
    a remote merge fires a per-path `riftpipe:file-changed` CustomEvent (the
    API's `watch`). The kanban board domain — parsing/serializing `board.md`,
-   `meta.toml`, `card.md`, comments, card positions — is plain TypeScript
+   `row.toml` (legacy `meta.toml`), `card.md`, comments, card positions — is plain TypeScript
    (`projects/kanban/src/board.ts` over the `fs.ts` file wrapper); the old
    kanban-specific Rust (`format.rs` + `handler.rs`, the in-browser JSON
    "server") is **deleted**. `kanban-wasm` (`projects/kanban/wasm/`) is a thin
@@ -428,7 +443,7 @@ over riftpipe's wasm file API). What remains:
     file API gained `deleteFile(path)` (OPFS removal, dir pruning, dot-paths
     refused); a remote delete removes the OPFS file and fires
     `riftpipe:file-changed`. Kanban deletes for real: `tickets/<id>/` with
-    `card.md` first and `meta.toml` last (a card without `card.md` never
+    `card.md` first and `row.toml` (formerly `meta.toml`) last (a card without `card.md` never
     renders; files a concurrent edit kept are listed as leftovers with a
     "Remove leftovers" button — listed only when `card.md` is tombstoned, via
     the file API's new `isDeleted(path)`, so a card still arriving is never
@@ -765,7 +780,7 @@ over riftpipe's wasm file API). What remains:
     `memory_mode_picks_up_new_files_under_a_file_rule`,
     `has_memory_rule_detects_any_memory_backing`).
 19. **`lww-record` strategy (resolve the sqlite orphan)** — *done.* Per-key LWW
-    merge for `key = value` structural files (the kanban `meta.toml` case:
+    merge for `key = value` structural files (the kanban legacy `meta.toml` case, now `row.toml` rows — item 7:
     concurrent edits to *different* fields both survive; whole-file LWW loses
     one). Shipped as `Kind::LwwRecord` / `algo/lww_record.rs`: `(version,
     value-hash)` stamps per key (rsync's LWW convention), tombstoned deletes,
