@@ -150,21 +150,28 @@ export function decodeValue(raw: string, t?: FieldType): Value | null {
   return s;
 }
 
-/** Parse `row.toml` text exactly as riftpipe's core does (split at the first `=`, both sides
- *  trimmed; blank, comment and malformed lines skipped; a later duplicate wins), typing each
- *  value by `spec`'s hints where it fits (hints never lose data: a misfit decodes untyped). */
-export function parseRow(text: string, spec?: TableSpec): Record<string, Value> {
-  // Prototype-less, so a `__proto__` / `constructor` field is just a key.
-  const out: Record<string, Value> = Object.create(null);
+/** `row.toml` text as raw `key → value text`, exactly as riftpipe's core parses it (split at the
+ *  first `=`, both sides trimmed; blank, comment and malformed lines skipped; a later duplicate
+ *  wins). Prototype-less, so a `__proto__` / `constructor` field is just a key. */
+export function parseRawRow(text: string): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
   for (let line of text.split("\n")) {
     if (line.endsWith("\r")) line = line.slice(0, -1);
     const eq = line.indexOf("=");
     if (eq < 0) continue;
     const k = line.slice(0, eq).trim();
     if (!k || k.startsWith("#")) continue;
-    const raw = line.slice(eq + 1);
-    out[k] = decodeValue(raw, spec?.fields?.[k]) ?? (decodeValue(raw) as Value);
+    out[k] = line.slice(eq + 1).trim();
   }
+  return out;
+}
+
+/** Parse `row.toml` text ({@link parseRawRow}), typing each value by `spec`'s hints where it fits
+ *  (hints never lose data: a misfit decodes untyped). */
+export function parseRow(text: string, spec?: TableSpec): Record<string, Value> {
+  const out: Record<string, Value> = Object.create(null);
+  const raw = parseRawRow(text);
+  for (const k of Object.keys(raw)) out[k] = decodeValue(raw[k], spec?.fields?.[k]) ?? (decodeValue(raw[k]) as Value);
   return out;
 }
 
@@ -197,6 +204,7 @@ export class Table {
   readonly dir: string;
   private readonly fs: FileApi;
   private cache: Map<string, Row> | null = null;
+  private loading: Promise<Map<string, Row>> | null = null;
   private indexes: Map<string, Map<string, Set<string>>> = new Map();
 
   constructor(fs: FileApi, spec: TableSpec) {
@@ -218,12 +226,7 @@ export class Table {
 
   /** Ids of the rows present (a valid-id directory holding `row.toml`), sorted. */
   async ids(): Promise<string[]> {
-    const out: string[] = [];
-    for (const name of await this.fs.list(this.dir)) {
-      if (name.startsWith(".") || !isValidId(name)) continue;
-      if ((await this.fs.read(this.rowPath(name))) !== null) out.push(name);
-    }
-    return out.sort();
+    return (await this.rowTexts()).map(([id]) => id);
   }
 
   /** Read a row from the file API (updating the query cache, if loaded); `null` if absent. */
@@ -235,12 +238,11 @@ export class Table {
   }
 
   async all(): Promise<Row[]> {
-    const out: Row[] = [];
-    for (const id of await this.ids()) {
-      const row = await this.get(id);
-      if (row) out.push(row);
-    }
-    return out;
+    return (await this.rowTexts()).map(([id, text]) => {
+      const row = { id, fields: parseRow(text, this.spec) };
+      this.cacheSet(id, row);
+      return row;
+    });
   }
 
   /** Write a whole row (canonical form). */
@@ -252,15 +254,27 @@ export class Table {
     return row;
   }
 
-  /** Change some fields (`null` deletes one), keeping the rest — one read, then one write. */
+  /** Change some fields (`null` deletes one) — one read, then one write. Only the changed keys are
+   *  encoded (and must be valid and fit their hints); every other key keeps its raw value text
+   *  byte-for-byte, so riftpipe sees no edit there and never re-stamps it over a concurrent peer's
+   *  edit of that field. Lines are written in key order. */
   async patch(id: string, changes: Record<string, Value | null>): Promise<Row> {
-    const cur = await this.get(id);
-    const next: Record<string, Value> = Object.assign(Object.create(null), cur?.fields);
-    for (const [k, v] of Object.entries(changes)) {
-      if (v === null) delete next[k];
-      else next[k] = v;
+    const path = this.rowPath(id);
+    const encoded: [string, string | null][] = Object.entries(changes).map(([k, v]) => {
+      if (!isValidKey(k)) throw new Error("invalid field name: " + k);
+      return [k, v === null ? null : encodeValue(v, this.spec.fields?.[k])];
+    });
+    const raw = parseRawRow((await this.fs.read(path)) ?? "");
+    for (const [k, v] of encoded) {
+      if (v === null) delete raw[k];
+      else raw[k] = v;
     }
-    return this.put(id, next);
+    const keys = Object.keys(raw).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const text = keys.map((k) => `${k} = ${raw[k]}\n`).join("");
+    await this.fs.write(path, text);
+    const row = { id, fields: parseRow(text, this.spec) };
+    this.cacheSet(id, row);
+    return row;
   }
 
   /** Delete a row: its text fields first (so no peer renders a half-deleted row), then every
@@ -303,7 +317,7 @@ export class Table {
    *  numerically, else as strings; ties by id; `desc` reverses present values only), then
    *  `limit`. The first call loads every row into the cache. */
   async query(q: Query = {}): Promise<Row[]> {
-    const cache = this.cache ?? (await this.load());
+    const cache = await (this.loading ??= this.load());
     const where = Object.entries(q.where ?? {});
     const indexed = where.find(([k]) => this.indexes.has(k));
     let rows: Row[];
@@ -365,13 +379,26 @@ export class Table {
     return out;
   }
 
+  /** `[id, row.toml text]` of every row present (a valid-id directory holding `row.toml`), sorted
+   *  by id — each row read once. */
+  private async rowTexts(): Promise<[string, string][]> {
+    const out: [string, string][] = [];
+    for (const name of await this.fs.list(this.dir)) {
+      if (name.startsWith(".") || !isValidId(name)) continue;
+      const text = await this.fs.read(this.rowPath(name));
+      if (text !== null) out.push([name, text]);
+    }
+    return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  }
+
+  /** Load every row into the cache — once (`query` memoizes the promise). Rows written or
+   *  refreshed while it runs are already in the cache and keep their fresher state. */
   private async load(): Promise<Map<string, Row>> {
     const cache = new Map<string, Row>();
     this.indexes = new Map((this.spec.index ?? []).map((f) => [f, new Map<string, Set<string>>()]));
     this.cache = cache;
-    for (const id of await this.ids()) {
-      const text = await this.fs.read(this.rowPath(id));
-      if (text !== null) this.cacheSet(id, { id, fields: parseRow(text, this.spec) });
+    for (const [id, text] of await this.rowTexts()) {
+      if (!cache.has(id)) this.cacheSet(id, { id, fields: parseRow(text, this.spec) });
     }
     return cache;
   }

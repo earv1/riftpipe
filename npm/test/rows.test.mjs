@@ -24,12 +24,15 @@ function memFs(init = {}) {
   const removed = new Set();
   const removes = [];
   const writes = [];
+  const reads = new Map();
   return {
     files,
     removed,
     removes,
     writes,
+    reads,
     async read(p) {
+      reads.set(p, (reads.get(p) ?? 0) + 1);
       const f = files.get(p);
       return typeof f === "string" ? f : null;
     },
@@ -151,6 +154,31 @@ test("patch keeps other fields; null deletes", async () => {
   assert.deepEqual(fs.writes, ["t/a/row.toml"], "one write");
 });
 
+test("patch keeps untouched keys' raw text byte-identical", async () => {
+  // Non-canonical, untyped and hint-mismatched values, and a key the helper wouldn't write.
+  const before = 'big = 1e3\ndue.date = 2026-01-01\nn = +3\nposition = "x"\nratio = 1.50\nslug = bare-word\n';
+  const fs = memFs({ "t/a/row.toml": before });
+  const t = new Table(fs, TICKETS);
+  await t.patch("a", { done: true });
+  assert.equal(
+    fs.files.get("t/a/row.toml"),
+    'big = 1e3\ndone = true\ndue.date = 2026-01-01\nn = +3\nposition = "x"\nratio = 1.50\nslug = bare-word\n',
+    "only the changed key is encoded; every other value keeps its exact text",
+  );
+  // Formatting is canonicalized, values are not.
+  fs.files.set("t/a/row.toml", "# a comment\nslug=bare-word   \r\n  ratio  =1.50\n");
+  const row = await t.patch("a", { column: "Doing", ratio: null });
+  assert.equal(fs.files.get("t/a/row.toml"), 'column = "Doing"\nslug = bare-word\n');
+  assert.deepEqual(plain(row.fields), { column: "Doing", slug: "bare-word" });
+  // The changed keys are validated against their hints and the field-name rule.
+  await assert.rejects(t.patch("a", { position: "2" }), TypeError);
+  await assert.rejects(t.patch("a", { "due.date": "x" }), /invalid field name/);
+  assert.equal(fs.files.get("t/a/row.toml"), 'column = "Doing"\nslug = bare-word\n', "a rejected patch writes nothing");
+  // Patching a missing row creates it.
+  await t.patch("new", { done: false });
+  assert.equal(fs.files.get("t/new/row.toml"), "done = false\n");
+});
+
 test("delete order: text first, row.toml last", async () => {
   const fs = memFs({
     "t/a/row.toml": 'column = "Todo"\n',
@@ -236,6 +264,24 @@ test("query where/sort/limit + index", async () => {
   fs.files.delete("t/b/row.toml");
   await t.refresh("t/b/row.toml");
   assert.ok(!(await ids({})).includes("b"), "refresh drops a row whose row.toml is gone");
+});
+
+test("concurrent first queries share one load", async () => {
+  const fs = memFs({ "t/a/row.toml": 'column = "Todo"\n', "t/b/row.toml": 'column = "Done"\n' });
+  const t = new Table(fs, TICKETS);
+  const [q1, q2] = await Promise.all([t.query(), t.query()]);
+  assert.deepEqual(q1.map((r) => r.id), ["a", "b"]);
+  assert.deepEqual(q2.map((r) => r.id), ["a", "b"], "the second query waited for the load");
+});
+
+test("loading reads each row once", async () => {
+  const fs = memFs({ "t/a/row.toml": "x = 1\n", "t/b/row.toml": "x = 2\n" });
+  const t = new Table(fs, TICKETS);
+  await t.query();
+  assert.deepEqual([...fs.reads.values()], [1, 1], "query's load");
+  fs.reads.clear();
+  assert.deepEqual((await t.all()).map((r) => r.fields.x), [1, 2]);
+  assert.deepEqual([...fs.reads.values()], [1, 1], "all()");
 });
 
 test("refresh maps paths to ids", async () => {
