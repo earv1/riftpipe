@@ -748,6 +748,8 @@ pub struct WalObserved {
     pub rewrite: bool,
     /// Raw lines dropped as invalid payloads (over `WAL_MAX_PAYLOAD` bytes).
     pub rejected: usize,
+    /// Malformed `@` lines dropped (e.g. an unescaped `echo '@mention' >> log.wal`).
+    pub junk: usize,
 }
 
 /// Per-file sync state for one peer. Author under a **unique** `agent` (a shared
@@ -1536,7 +1538,7 @@ impl Syncer {
     /// back when `rewrite`. A non-`.wal` or dot path is observed as-is (nothing changes).
     pub fn wal_observe(&mut self, path: &str, text: &str) -> WalObserved {
         if !is_wal_path(path) || !deletable_path(path) {
-            return WalObserved { msg: None, text: text.into(), rewrite: false, rejected: 0 };
+            return WalObserved { msg: None, text: text.into(), rewrite: false, rejected: 0, junk: 0 };
         }
         let writer = self.wal_writer();
         let parsed = crate::wal::parse_lines(text);
@@ -1571,7 +1573,7 @@ impl Syncer {
             self.generation += 1;
         }
         let msg = (!new.is_empty()).then(|| SyncMsg::WalFrames { path: path.to_string(), frames: new });
-        WalObserved { msg, rewrite: out != text, text: out, rejected }
+        WalObserved { msg, rewrite: out != text, text: out, rejected, junk: parsed.junk }
     }
 
     /// The `.wal` file text for `path` — every linearizable frame in agreed order — or `None`
@@ -4246,6 +4248,7 @@ mod wal_sync {
         assert!(obs.text.ends_with("partial"));
         assert_eq!(at_lines(&obs.text), 2);
         assert_eq!(obs.rejected, 0);
+        assert_eq!(obs.junk, 1, "the malformed @ line is reported, not dropped silently");
 
         let again = a.wal_observe("log.wal", &obs.text);
         assert!(again.msg.is_none());
@@ -4387,6 +4390,16 @@ mod wal_sync {
         let r = a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: bad });
         assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
         assert!(a.wal_text("log.wal").is_none());
+    }
+
+    #[test]
+    fn frames_past_the_per_message_cap_are_dropped() {
+        let mut a = Syncer::new("a");
+        let frames: Vec<crate::wal::Frame> = (0..WAL_MAX_FRAMES_PER_MSG as u64 + 10)
+            .map(|seq| crate::wal::Frame { writer: "w".into(), seq, deps: vec![], payload: b"x".to_vec() })
+            .collect();
+        a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames });
+        assert_eq!(a.wal_entries("log.wal").len(), WAL_MAX_FRAMES_PER_MSG);
     }
 
     #[test]

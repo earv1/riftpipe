@@ -1023,6 +1023,12 @@ impl TreePeer {
                     riftpipe_core::wal::WAL_MAX_PAYLOAD
                 );
             }
+            if obs.junk > 0 {
+                eprintln!(
+                    "[tree] {rel}: dropped {} malformed @ line(s) — escape a payload starting with @ as \\@",
+                    obs.junk
+                );
+            }
             if obs.rewrite {
                 self.write_wal_file(dir, &rel, obs.text);
             } else {
