@@ -30,6 +30,48 @@ impl Frame {
     }
 }
 
+/// Largest tree-dialect payload, in bytes (one `.wal` line).
+pub const WAL_MAX_PAYLOAD: usize = 16 * 1024;
+/// Most deps a frame may list (`append` keeps the last `WAL_MAX_DEPS` tips).
+pub const WAL_MAX_DEPS: usize = 64;
+/// Longest writer id, in bytes.
+pub const WAL_MAX_WRITER_LEN: usize = 64;
+/// Highest seq: watermarks ride `Hello` as `usize`, 32-bit on wasm32.
+pub const WAL_MAX_SEQ: u64 = u32::MAX as u64;
+
+/// A tree-dialect writer id: `[A-Za-z0-9_.~-]{1,64}` (it heads a `.wal` line).
+pub fn valid_writer(w: &str) -> bool {
+    !w.is_empty()
+        && w.len() <= WAL_MAX_WRITER_LEN
+        && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~'))
+}
+
+/// A tree-dialect payload: UTF-8, one line (no `\n`/`\r`), at most [`WAL_MAX_PAYLOAD`] bytes.
+pub fn valid_payload(p: &[u8]) -> bool {
+    p.len() <= WAL_MAX_PAYLOAD && std::str::from_utf8(p).is_ok() && !p.contains(&b'\n') && !p.contains(&b'\r')
+}
+
+/// A frame valid under the tree-dialect rules; `Replica` itself accepts any frame
+/// (folder mode carries binary payloads).
+pub fn valid_frame(f: &Frame) -> bool {
+    valid_writer(&f.writer)
+        && f.seq <= WAL_MAX_SEQ
+        && f.deps.len() <= WAL_MAX_DEPS
+        && valid_payload(&f.payload)
+        && f.deps.iter().all(|(w, s)| valid_writer(w) && *s <= WAL_MAX_SEQ && !(*w == f.writer && *s >= f.seq))
+}
+
+/// `f.deps` plus the implicit `(writer, seq - 1)`, sorted and deduped.
+fn effective_deps(f: &Frame) -> Vec<FrameId> {
+    let mut deps = f.deps.clone();
+    if f.seq > 0 {
+        deps.push((f.writer.clone(), f.seq - 1));
+    }
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
 /// The union of frames from every writer — a causal DAG that linearizes
 /// deterministically.
 #[derive(Default)]
@@ -43,17 +85,31 @@ impl Replica {
     }
 
     /// Merge a frame in (idempotent — re-adding is a no-op). Returns `true` iff
-    /// the frame was new, so callers can tell "changed" from "already had it".
+    /// the replica changed, so callers can tell "changed" from "already had it".
+    /// Equivocation: two frames claiming one id — the smaller encoding wins on every
+    /// replica, whatever the arrival order.
     pub fn add(&mut self, frame: Frame) -> bool {
-        let mut inserted = false;
-        self.frames.entry(frame.id()).or_insert_with(|| {
-            inserted = true;
-            frame
-        });
-        inserted
+        match self.frames.get(&frame.id()) {
+            None => {
+                self.frames.insert(frame.id(), frame);
+                true
+            }
+            Some(held) if *held == frame => false,
+            Some(held) => {
+                let held_enc = postcard::to_allocvec(held).unwrap_or_default();
+                let new_enc = postcard::to_allocvec(&frame).unwrap_or_default();
+                if new_enc < held_enc {
+                    self.frames.insert(frame.id(), frame);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
-    /// Append a new local frame for `writer`, depending on the current frontier.
+    /// Append a new local frame for `writer`, depending on the causally complete
+    /// frontier (so one missing frame can't block later local appends).
     pub fn append(&mut self, writer: &str, payload: Vec<u8>) -> Frame {
         let seq = self
             .frames
@@ -62,20 +118,25 @@ impl Replica {
             .map(|(_, s)| s + 1)
             .max()
             .unwrap_or(0);
-        let frame = Frame { writer: writer.to_string(), seq, deps: self.frontier(), payload };
+        let frame = Frame { writer: writer.to_string(), seq, deps: self.ready_frontier(), payload };
         self.add(frame.clone());
         frame
     }
 
-    /// The frontier — frame ids nothing else depends on (the tips).
-    fn frontier(&self) -> Vec<FrameId> {
+    /// The tips of the linearizable frames — ids no ready frame depends on — capped
+    /// at the last [`WAL_MAX_DEPS`].
+    fn ready_frontier(&self) -> Vec<FrameId> {
+        let ready = self.linearize();
         let mut is_dep: BTreeSet<FrameId> = BTreeSet::new();
-        for f in self.frames.values() {
-            for d in &f.deps {
-                is_dep.insert(d.clone());
-            }
+        for f in &ready {
+            is_dep.extend(effective_deps(f));
         }
-        self.frames.keys().filter(|id| !is_dep.contains(id)).cloned().collect()
+        let mut tips: Vec<FrameId> = ready.iter().map(|f| f.id()).filter(|id| !is_dep.contains(id)).collect();
+        tips.sort();
+        if tips.len() > WAL_MAX_DEPS {
+            tips.drain(..tips.len() - WAL_MAX_DEPS);
+        }
+        tips
     }
 
     /// Frame ids this replica is missing relative to `have` (a per-writer high-water
@@ -87,34 +148,58 @@ impl Replica {
             .collect()
     }
 
-    /// Per-writer high-water seq — the compact "what I have" to exchange.
+    /// Per-writer contiguous watermark — the highest seq `s` with every seq `0..=s`
+    /// held (a writer missing seq 0 is absent). The compact "what I have" to
+    /// exchange: a frame lost above a gap is re-sent until the gap fills.
     pub fn watermarks(&self) -> BTreeMap<String, u64> {
-        let mut wm = BTreeMap::new();
+        let mut wm: BTreeMap<String, u64> = BTreeMap::new();
         for (w, s) in self.frames.keys() {
-            let e = wm.entry(w.clone()).or_insert(0);
-            *e = (*e).max(*s);
+            if *s == 0 {
+                wm.insert(w.clone(), 0);
+            } else if wm.get(w) == Some(&(s - 1)) {
+                wm.insert(w.clone(), *s);
+            }
         }
         wm
     }
 
-    /// Deterministic total order: causal, ties broken by `(writer, seq)`. Kahn's
-    /// algorithm with a `(writer, seq)`-ordered ready set → order-independent.
+    /// Number of frames held (linearizable or not).
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Frames held but not yet linearizable (waiting on a missing dep).
+    pub fn pending(&self) -> usize {
+        self.len() - self.linearize().len()
+    }
+
+    /// Every frame held, in id order.
+    pub fn frames(&self) -> Vec<&Frame> {
+        self.frames.values().collect()
+    }
+
+    /// Deterministic total order of only causally complete frames; the rest wait
+    /// (`pending`). Causal, ties broken by `(writer, seq)`: Kahn's algorithm with a
+    /// `(writer, seq)`-ordered ready set → order-independent. A frame is complete
+    /// once every dep, plus the implicit `(writer, seq - 1)`, is held and emitted.
     pub fn linearize(&self) -> Vec<&Frame> {
-        let mut indegree: BTreeMap<FrameId, usize> = self.frames.keys().map(|id| (id.clone(), 0)).collect();
+        let mut indegree: BTreeMap<FrameId, usize> = BTreeMap::new();
         let mut dependents: BTreeMap<FrameId, Vec<FrameId>> = BTreeMap::new();
         for (id, f) in &self.frames {
-            for d in &f.deps {
-                if self.frames.contains_key(d) {
-                    *indegree.get_mut(id).unwrap() += 1;
-                    dependents.entry(d.clone()).or_default().push(id.clone());
-                }
+            let deps = effective_deps(f);
+            indegree.insert(id.clone(), deps.len());
+            for d in deps {
+                dependents.entry(d).or_default().push(id.clone());
             }
         }
         let mut ready: BTreeSet<FrameId> =
             indegree.iter().filter(|(_, d)| **d == 0).map(|(id, _)| id.clone()).collect();
         let mut out = Vec::with_capacity(self.frames.len());
-        while let Some(id) = ready.iter().next().cloned() {
-            ready.remove(&id);
+        while let Some(id) = ready.pop_first() {
             out.push(&self.frames[&id]);
             if let Some(deps) = dependents.get(&id) {
                 for dep in deps {
@@ -128,6 +213,88 @@ impl Replica {
         }
         out
     }
+}
+
+/// One `.wal` line: `@<writer> <seq> <deps> <payload>` — `deps` is `-` or
+/// `w:s` joined by `,`. Always four fields (an empty payload ends with a space).
+pub fn encode_line(f: &Frame) -> String {
+    let deps = if f.deps.is_empty() {
+        "-".to_string()
+    } else {
+        f.deps.iter().map(|(w, s)| format!("{w}:{s}")).collect::<Vec<_>>().join(",")
+    };
+    format!("@{} {} {} {}", f.writer, f.seq, deps, String::from_utf8_lossy(&f.payload))
+}
+
+/// Each frame's [`encode_line`], newline-terminated.
+pub fn encode_lines(frames: &[&Frame]) -> String {
+    let mut out = String::new();
+    for f in frames {
+        out.push_str(&encode_line(f));
+        out.push('\n');
+    }
+    out
+}
+
+/// Parse one `@` line (see [`encode_line`]); `None` if malformed or not a
+/// [`valid_frame`].
+pub fn decode_line(line: &str) -> Option<Frame> {
+    let rest = line.strip_prefix('@')?;
+    let (writer, rest) = rest.split_once(' ')?;
+    let (seq, rest) = rest.split_once(' ')?;
+    let (deps, payload) = rest.split_once(' ')?;
+    let seq: u64 = seq.parse().ok()?;
+    let deps = if deps == "-" {
+        Vec::new()
+    } else {
+        deps.split(',')
+            .map(|d| d.rsplit_once(':').and_then(|(w, s)| Some((w.to_string(), s.parse::<u64>().ok()?))))
+            .collect::<Option<Vec<FrameId>>>()?
+    };
+    let f = Frame { writer: writer.to_string(), seq, deps, payload: payload.as_bytes().to_vec() };
+    valid_frame(&f).then_some(f)
+}
+
+/// A payload as a raw (unframed) `.wal` line: `\`-escaped if it starts with `@` or `\`.
+pub fn raw_line(payload: &str) -> String {
+    if payload.starts_with('@') || payload.starts_with('\\') {
+        format!("\\{payload}")
+    } else {
+        payload.to_string()
+    }
+}
+
+/// A `.wal` file's text, split: framed lines, raw (local-append) payloads with the
+/// escape removed, the unterminated tail kept verbatim, and the count of malformed
+/// `@` lines dropped.
+#[derive(Debug, Default, PartialEq)]
+pub struct ParsedLog {
+    pub frames: Vec<Frame>,
+    pub raw: Vec<String>,
+    pub tail: String,
+    pub junk: usize,
+}
+
+/// Split a `.wal` file's text into [`ParsedLog`].
+pub fn parse_lines(text: &str) -> ParsedLog {
+    let mut out = ParsedLog::default();
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    out.tail = lines.pop().unwrap_or_default().to_string();
+    for line in lines {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('@') {
+            match decode_line(line) {
+                Some(f) => out.frames.push(f),
+                None => out.junk += 1,
+            }
+        } else {
+            out.raw.push(line.strip_prefix('\\').unwrap_or(line).to_string());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -201,5 +368,126 @@ mod tests {
         assert!(missing.contains(&("a".into(), 1)), "missing a2");
         assert!(missing.contains(&("b".into(), 0)), "missing b1");
         assert!(!missing.contains(&("a".into(), 0)), "already has a1");
+    }
+
+    fn frame(writer: &str, seq: u64, deps: &[(&str, u64)], payload: &[u8]) -> Frame {
+        Frame {
+            writer: writer.into(),
+            seq,
+            deps: deps.iter().map(|(w, s)| (w.to_string(), *s)).collect(),
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn watermarks_are_contiguous() {
+        let mut r = Replica::new();
+        for f in [frame("a", 0, &[], b""), frame("a", 1, &[], b""), frame("a", 3, &[], b""), frame("b", 1, &[], b"")] {
+            r.add(f);
+        }
+        let wm = r.watermarks();
+        assert_eq!(wm.get("a"), Some(&1), "a3 sits above the a2 gap");
+        assert!(!wm.contains_key("b"), "b is missing seq 0");
+    }
+
+    #[test]
+    fn gapped_frames_wait_then_linearize() {
+        let mut src = Replica::new();
+        let a0 = src.append("a", b"0".to_vec());
+        let a1 = src.append("a", b"1".to_vec());
+        let a2 = src.append("a", b"2".to_vec());
+        let mut r = Replica::new();
+        r.add(a0.clone());
+        r.add(a2.clone());
+        assert_eq!(order(&r), vec![a0.id()]);
+        assert_eq!(r.pending(), 1);
+        r.add(a1.clone());
+        assert_eq!(order(&r), vec![a0.id(), a1.id(), a2.id()]);
+        assert_eq!(r.pending(), 0);
+    }
+
+    #[test]
+    fn missing_dep_blocks_dependents() {
+        let mut r = Replica::new();
+        r.add(frame("b", 0, &[("x", 0)], b"b0"));
+        r.add(frame("b", 1, &[], b"b1"));
+        assert!(order(&r).is_empty(), "b0 waits on x0, b1 on b0");
+        assert_eq!(r.pending(), 2);
+        r.add(frame("x", 0, &[], b"x0"));
+        assert_eq!(order(&r), vec![("x".into(), 0), ("b".into(), 0), ("b".into(), 1)]);
+    }
+
+    #[test]
+    fn equivocation_resolves_identically() {
+        let p = frame("a", 0, &[], b"p");
+        let q = frame("a", 0, &[], b"q");
+        let mut x = Replica::new();
+        let mut y = Replica::new();
+        assert!(x.add(p.clone()));
+        let x2 = x.add(q.clone());
+        assert!(y.add(q.clone()));
+        let y2 = y.add(p.clone());
+        assert_ne!(x2, y2, "exactly one replica swaps to the winner");
+        assert_eq!(x.frames(), y.frames());
+        assert_eq!(encode_lines(&x.linearize()), encode_lines(&y.linearize()));
+    }
+
+    #[test]
+    fn append_depends_only_on_complete_frames() {
+        let mut r = Replica::new();
+        r.add(frame("b", 1, &[], b"gapped"));
+        let f = r.append("a", b"x".to_vec());
+        assert!(!f.deps.contains(&("b".into(), 1)), "a gapped frame is not a dep");
+        assert!(order(&r).contains(&f.id()), "the new frame linearizes");
+    }
+
+    #[test]
+    fn append_caps_deps() {
+        let mut r = Replica::new();
+        for i in 0..70 {
+            r.add(frame(&format!("w{i}"), 0, &[], b"x"));
+        }
+        let f = r.append("z", b"z".to_vec());
+        assert_eq!(f.deps.len(), WAL_MAX_DEPS);
+        assert!(valid_frame(&f));
+    }
+
+    #[test]
+    fn line_codec_round_trips() {
+        let frames = vec![
+            frame("a", 0, &[], b"{\"card\":\"x\"}"),
+            frame("b", 2, &[("a", 0), ("c.d", 7)], b"two deps"),
+            frame("a", 1, &[("a", 0)], b""),
+            frame("c", 0, &[], b"@starts with at"),
+        ];
+        let refs: Vec<&Frame> = frames.iter().collect();
+        let parsed = parse_lines(&encode_lines(&refs));
+        assert_eq!(parsed.frames, frames);
+        assert!(parsed.raw.is_empty());
+        assert!(parsed.tail.is_empty());
+        assert_eq!(parsed.junk, 0);
+    }
+
+    #[test]
+    fn parse_lines_splits_raw_junk_and_tail() {
+        let p = parse_lines("@bad\nhello\r\n\\@at\n\n@a 0 - x\npartial");
+        assert_eq!(p.frames.len(), 1);
+        assert_eq!(p.raw, vec!["hello".to_string(), "@at".to_string()]);
+        assert_eq!(p.junk, 1);
+        assert_eq!(p.tail, "partial");
+    }
+
+    #[test]
+    fn validation_rules() {
+        assert!(valid_writer("g1a2"));
+        assert!(!valid_writer("a b"));
+        assert!(!valid_writer(""));
+        assert!(!valid_writer(&"a".repeat(65)));
+        assert!(!valid_payload(b"x\ny"));
+        assert!(!valid_payload(&vec![b'x'; WAL_MAX_PAYLOAD + 1]));
+        assert!(valid_payload(&vec![b'x'; WAL_MAX_PAYLOAD]));
+        assert!(!valid_frame(&frame("a", 3, &[("a", 3)], b"x")), "self-dep");
+        assert!(!valid_frame(&frame("a", u32::MAX as u64 + 1, &[], b"x")), "seq over u32");
+        assert!(valid_frame(&frame("a", 3, &[("a", 2)], b"x")));
     }
 }
