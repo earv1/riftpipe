@@ -3,6 +3,7 @@
 // folds all writers' logs in the same Lamport order and draws the result.
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { list, read, watch, write } from "./fs.ts";
+import { addAttachment, isoNow } from "./board.ts";
 import {
   CANVAS_H,
   CANVAS_W,
@@ -259,6 +260,20 @@ export function Sketch(props: { cardId: string }) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  // Save the current sketch to the card: a `.png` attachment, which reaches peers as a
+  // tile-merged image.
+  const [saving, setSaving] = createSignal(false);
+  const onSave = async () => {
+    setSaving(true);
+    try {
+      const blob = await renderSketchPng(visible());
+      if (!blob) return;
+      await addAttachment(props.cardId, `sketch-${isoNow()}.png`, new Uint8Array(await blob.arrayBuffer()));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div class="sketch">
       <div class="sketch-toolbar">
@@ -299,6 +314,9 @@ export function Sketch(props: { cardId: string }) {
         </button>
         <button class="sketch-export" type="button" onClick={() => void onExport()}>
           Export PNG
+        </button>
+        <button class="sketch-save" type="button" disabled={saving()} onClick={() => void onSave()}>
+          Save to card
         </button>
       </div>
       <canvas

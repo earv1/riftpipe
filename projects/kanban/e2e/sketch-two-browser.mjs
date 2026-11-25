@@ -5,6 +5,8 @@
 //   4. Undo: A undoes the erase (both back to 3), then its own last stroke (both 2; the
 //      hidden stroke is A's).
 //   5. Export: A downloads a 1600×1000 PNG.
+//   6. Save: A saves the sketch to the card; B's drawer lists the `sketch-*.png` attachment
+//      (it travels as a tile-merged image).
 // SHOTS=<dir> saves screenshots of each stage there.
 import { chromium } from "playwright";
 import { readFileSync, mkdirSync, copyFileSync } from "fs";
@@ -176,6 +178,17 @@ try {
   if (!/^sketch-tk_[0-9a-f]+\.png$/.test(dl.suggestedFilename())) throw new Error(`unexpected export name ${dl.suggestedFilename()}`);
   if (SHOTS) copyFileSync(file, join(SHOTS, "05-export.png"));
   console.log(`✓ export: ${dl.suggestedFilename()} is a 1600×1000 PNG (${png.length} bytes)`);
+
+  // 6. Save to the card: B's drawer lists the new attachment.
+  await a.click(".sketch-save");
+  await b.waitForFunction(
+    () => Array.from(document.querySelectorAll(".drawer .attachment-name")).some((e) => /^sketch-.*\.png$/.test(e.textContent?.trim() ?? "")),
+    null,
+    { timeout: 30000, polling: 200 },
+  );
+  await b.waitForSelector(".drawer img.attachment-img", { timeout: 30000 });
+  console.log("✓ save: A's sketch reached B as a sketch-*.png card attachment");
+  await shot(b, "06-saved-sketch-attachment-B.png");
 
   console.log("PASS");
   code = 0;
