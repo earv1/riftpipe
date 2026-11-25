@@ -288,6 +288,8 @@ export function Sketch(props: { cardId: string }) {
       const blob = await renderSketchPng(visible());
       if (!blob) return;
       await addAttachment(props.cardId, `sketch-${isoNow()}.png`, new Uint8Array(await blob.arrayBuffer()));
+    } catch (e) {
+      console.warn("saving the sketch failed:", e);
     } finally {
       setSaving(false);
     }

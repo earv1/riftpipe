@@ -13,7 +13,8 @@
 // (This was previously Rust — `kanban-wasm`'s handler.rs/format.rs. It moved here
 // so the wasm bundle stays a generic file-sync library with nothing kanban-
 // specific baked in.)
-import { read, readBytes, write, writeBytes, list, remove, isDeleted, boardId } from "./fs.ts";
+import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId } from "./fs.ts";
+import { attachmentTooLarge } from "./attachments.ts";
 import { logEvent } from "./events.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 
@@ -377,8 +378,9 @@ async function filesUnder(dir: string): Promise<string[]> {
   for (const name of await list(dir)) {
     if (name.startsWith(".")) continue;
     const p = `${dir}/${name}`;
-    // Bytes, not text: a binary attachment reads as `null` text but is still a file.
-    if ((await readBytes(p)) !== null) out.push(p);
+    // A file check, not a read: a binary attachment reads as `null` text but is still a file,
+    // and reading every byte just to tell files from directories is wasteful.
+    if (await isFile(p)) out.push(p);
     else out.push(...(await filesUnder(p)));
   }
   return out;
@@ -424,12 +426,16 @@ export async function listAttachments(id: string): Promise<Attachment[]> {
 }
 
 /** Attach `bytes` to card `id` as `name` (sanitized; an existing attachment of that name is
- *  replaced). Returns the stored name. */
-export async function addAttachment(id: string, name: string, bytes: Uint8Array): Promise<string> {
+ *  replaced). Throws (nothing stored) if it's too large to sync (`attachmentTooLarge`), or if
+ *  storage fails (e.g. quota). `synced: false`: stored here, but it won't sync (a `.png` that
+ *  isn't a decodable PNG). */
+export async function addAttachment(id: string, name: string, bytes: Uint8Array): Promise<{ name: string; synced: boolean }> {
   const clean = sanitizeFileName(name);
-  await writeBytes(`tickets/${id}/attachments/${clean}`, bytes);
+  const tooLarge = attachmentTooLarge(clean, bytes.length);
+  if (tooLarge) throw new Error(tooLarge);
+  const synced = await writeBytes(`tickets/${id}/attachments/${clean}`, bytes);
   await logEvent("attachment.add", { id, name: clean });
-  return clean;
+  return { name: clean, synced };
 }
 
 /** An attachment's bytes, or `null` if it is gone. */

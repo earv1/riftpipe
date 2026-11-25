@@ -467,6 +467,11 @@ body {
   word-break: break-all;
 }
 
+.attach-note {
+  font-size: 0.8rem;
+  color: #b04632;
+}
+
 .attachment-delete {
   margin-left: auto;
   font-size: 11px;

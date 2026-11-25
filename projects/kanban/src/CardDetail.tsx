@@ -8,6 +8,10 @@ import {
   addAttachment,
   deleteAttachment,
   readAttachment,
+  attachmentTooLarge,
+  notSyncedNote,
+  sanitizeFileName,
+  watch,
   cardHistory,
   historyEvents,
   startHistory,
@@ -36,12 +40,12 @@ function mimeOf(name: string): string {
 }
 
 /** One attachment: an image preview (for image types), a download link and a delete button.
- *  The bytes are re-read on every refresh tick, so a peer's merged edit shows up live. */
+ *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
+ *  every board refresh, which would re-read every attachment per keystroke and flicker. */
 function AttachmentView(props: {
   cardId: string;
   path: string;
   name: string;
-  refreshSignal: () => number;
   onDeleted: () => void;
 }) {
   const [url, setUrl] = createSignal<string | null>(null);
@@ -51,15 +55,21 @@ function AttachmentView(props: {
     current = next;
     setUrl(next);
   };
-  createEffect(() => {
-    const path = props.path;
-    props.refreshSignal();
-    void (async () => {
-      const bytes = await readAttachment(path);
-      swap(bytes ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeOf(props.name) })) : null);
-    })();
+  let seq = 0;
+  const reload = async (path: string) => {
+    const n = ++seq;
+    const bytes = await readAttachment(path);
+    if (n !== seq || path !== props.path) return; // a newer read (or path) won
+    swap(bytes ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeOf(props.name) })) : null);
+  };
+  createEffect(() => void reload(props.path));
+  const off = watch((p) => {
+    if (p === props.path) void reload(p);
   });
-  onCleanup(() => swap(null));
+  onCleanup(() => {
+    off();
+    swap(null);
+  });
   return (
     <div class="attachment">
       <Show when={IMAGE_RE.test(props.name) && url()}>
@@ -107,6 +117,8 @@ export function CardDetail(props: {
   let descFocused = false;
 
   const [comment, setComment] = createSignal("");
+  // Upload problems to show under the file picker (too large, not synced, storage errors).
+  const [attachNotes, setAttachNotes] = createSignal<string[]>([]);
   // The History section reads the shared history store; start it on first use.
   onMount(() => startHistory());
 
@@ -267,7 +279,6 @@ export function CardDetail(props: {
                     cardId={props.id}
                     path={path}
                     name={path.slice(path.lastIndexOf("/") + 1)}
-                    refreshSignal={props.refreshSignal}
                     onDeleted={() => void load()}
                   />
                 )}
@@ -280,14 +291,28 @@ export function CardDetail(props: {
                   const input = e.currentTarget;
                   const files = [...(input.files ?? [])];
                   void (async () => {
+                    const notes: string[] = [];
                     for (const f of files) {
-                      await addAttachment(props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                      // Refuse before reading a file that can't sync anyway.
+                      const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
+                      if (tooLarge) {
+                        notes.push(tooLarge);
+                        continue;
+                      }
+                      try {
+                        const r = await addAttachment(props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                        if (!r.synced) notes.push(notSyncedNote(r.name));
+                      } catch (err) {
+                        notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
+                      }
                     }
+                    setAttachNotes(notes);
                     input.value = "";
                     void load();
                   })();
                 }}
               />
+              <For each={attachNotes()}>{(n) => <div class="attach-note">{n}</div>}</For>
             </div>
 
             <h3 class="detail-label">Sketch</h3>
