@@ -108,6 +108,49 @@ fn load_manifest(opts: &Opts, dir: &str) -> riftpipe::net::Result<Manifest> {
     Manifest::load_or_default(&path).map_err(anyerr)
 }
 
+/// `riftpipe query <dir> <table> [--where field=value]... [--sort field] [--desc] [--limit n]`:
+/// print the table's rows (`<dir>/<table dir>/<id>/row.toml`) as JSON lines, typed by the
+/// `[[table]]` hints in `<dir>/riftpipe.toml`. Read-only. Parses `args[2..]` itself (`parse`
+/// would take flag values as positionals).
+fn query_cmd(args: &[String]) {
+    use riftpipe::rows::{run_query, scan, Query};
+    use riftpipe::sync::manifest::TableSpec;
+    fn usage() -> ! {
+        eprintln!("usage: riftpipe query <dir> <table> [--where field=value]... [--sort field] [--desc] [--limit n]");
+        std::process::exit(2);
+    }
+    let mut pos: Vec<&str> = Vec::new();
+    let mut q = Query::default();
+    let mut it = args.iter().skip(2);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--where" => {
+                let Some((k, v)) = it.next().and_then(|kv| kv.split_once('=')) else { usage() };
+                q.filters.push((k.to_string(), v.to_string()));
+            }
+            "--sort" => q.sort = Some(it.next().cloned().unwrap_or_else(|| usage())),
+            "--desc" => q.desc = true,
+            "--limit" => q.limit = Some(it.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage())),
+            s if s.starts_with("--") => usage(),
+            s => pos.push(s),
+        }
+    }
+    let [dir, table] = pos.as_slice() else { usage() };
+    let root = std::path::Path::new(dir);
+    let manifest = Manifest::load_or_default(&root.join("riftpipe.toml")).unwrap_or_else(|e| {
+        eprintln!("[riftpipe] query: {e}");
+        std::process::exit(1);
+    });
+    let spec = manifest.table(table).cloned().unwrap_or_else(|| TableSpec::new(table));
+    let rows = scan(root, &spec).unwrap_or_else(|e| {
+        eprintln!("[riftpipe] query: {e}");
+        std::process::exit(1);
+    });
+    for row in run_query(rows, &q) {
+        println!("{}", serde_json::to_string(&row).expect("a row serializes"));
+    }
+}
+
 /// Find `--flag value` in args, returning the value that follows the flag.
 fn flag_value(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -320,6 +363,7 @@ async fn main() {
                 Err(e) => eprintln!("webrtc-echo: connect failed: {e}"),
             }
         }
+        "query" => query_cmd(&args),
         _ => {
             eprintln!("riftpipe — collaborative pipe");
             eprintln!("usage:");
@@ -351,6 +395,7 @@ async fn main() {
             eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
+            eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
             eprintln!("(text-crdt / rsync-file / wal-db; image planned). See DESIGN.md §17.");
