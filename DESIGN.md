@@ -845,19 +845,27 @@ resolution — the kanban file-per-entity pattern generalized (roadmap item 7).
 - **Hints never affect sync.** `[[table]]` entries in `riftpipe.toml` (`name`, `dir`,
   `fields` types `string|int|float|bool`, `text`, `index`) only type values for the
   query helpers; a value that misfits its hint is still returned (untyped), and a
-  hint can't break convergence.
+  hint can't break convergence. They parse leniently: a malformed `[[table]]` is
+  dropped and an unknown field type reads as untyped, so a bad hint never stops a
+  sync session from starting.
 - **Query helpers.** TS: `npm/src/rows.ts` (`riftpipe/rows`) — zero imports, runs over
   any injected file API (browser wasm exports or Node): the value codec, canonical
   `serializeRow`, a `Table` with `get/put/patch/delete/leftovers/readText/writeText`
   and `query` (an in-memory cache + equality indexes, kept coherent by `refresh` from
-  the app's change watcher). Native: `riftpipe query <dir> <table> [--where f=v]...
+  the app's change watcher). `patch` encodes only the keys it changes; every other key
+  keeps its raw value text, so core sees no edit there and never re-stamps a field a
+  peer may be changing. Native: `riftpipe query <dir> <table> [--where f=v]...
   [--sort f] [--desc] [--limit n]` — read-only, JSON lines, the same decode and sort
-  order. The kanban demo stores tickets as rows (legacy `meta.toml` is still read and
+  order; it refuses a table or `[[table]] dir` outside `<dir>` (absolute, `..`,
+  dot-leading). A native peer receiving a `Record` for a `row.toml` edited on disk
+  but not yet reported records that edit first, so the merge keeps it. The kanban demo stores tickets as rows (legacy `meta.toml` is still read and
   migrated on the first patch).
 
 **Known limits.** One local writer, so no locking — but read-modify-write remains:
 a merge landing between an app's read and its write is reverted for that field (the
-TS helper's `patch` keeps the window to one read followed by one write). Wall-clock
+TS helper's `patch` keeps the window to one read followed by one write, and touches
+only the fields it changes; kanban's `patchCard` names only the structural fields
+the user changed). Wall-clock
 skew decides a same-field conflict (and a delete against a field edited at an
 earlier timestamp), like tree LWW. Field tombstones are never garbage-collected. A
 peer without the record channel (v6, or a pre-rows v7 dev build) doesn't exchange
