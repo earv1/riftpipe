@@ -19,6 +19,7 @@ import {
   type Viewer,
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
+import { Sketch } from "./Sketch.tsx";
 
 const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -288,6 +289,9 @@ export function CardDetail(props: {
                 }}
               />
             </div>
+
+            <h3 class="detail-label">Sketch</h3>
+            <Sketch cardId={props.id} />
 
             <h3 class="detail-label">Comments</h3>
             <div class="comments">

@@ -401,6 +401,38 @@ body {
   border-color: var(--accent);
 }
 
+.sketch {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.sketch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.sketch-toolbar button.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sketch-width {
+  width: 6rem;
+}
+
+.sketch-canvas {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  touch-action: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  cursor: crosshair;
+}
+
 .attachments {
   display: flex;
   flex-direction: column;
