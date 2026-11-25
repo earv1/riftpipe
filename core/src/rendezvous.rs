@@ -43,8 +43,21 @@ pub const RECORD_TTL_S: u32 = 30;
 pub const MAX_ENTRIES: usize = 6;
 /// Entries older than this are dropped on the next `upsert`.
 pub const ENTRY_MAX_AGE_MS: u64 = 1_800_000;
-/// Ciphertext is shrunk (oldest entries dropped) until it fits this budget.
+/// Every sealed record is exactly this long: the plaintext is zero-padded to
+/// [`PADDED_LEN`] (oldest entries dropped until it fits), so the ciphertext's
+/// size never reveals how many members a board has or their address mix.
 pub const MAX_SEALED_LEN: usize = 600;
+/// AEAD framing around the plaintext: 24-byte XChaCha20 nonce + 16-byte tag.
+const SEAL_OVERHEAD: usize = 40;
+/// Fixed plaintext size before sealing (see [`MAX_SEALED_LEN`]).
+pub const PADDED_LEN: usize = MAX_SEALED_LEN - SEAL_OVERHEAD;
+/// Cap on an entry's opaque `addr` bytes; the transport layer drops addresses
+/// (IPs first, then the relay) until its encoding fits, so one entry can never
+/// outgrow the record on its own.
+pub const MAX_ENTRY_ADDR_LEN: usize = 200;
+/// An entry stamped further in the future than this (a skewed clock, or a
+/// hostile link holder) is dropped rather than sorting first for hours.
+pub const ENTRY_MAX_FUTURE_MS: u64 = 60_000;
 /// Payload bytes per TXT chunk (the index digit takes one more).
 pub const TXT_CHUNK: usize = 250;
 
@@ -116,14 +129,28 @@ impl Record {
         }
     }
 
+    /// Keep only entries seen within the last [`ENTRY_MAX_AGE_MS`] and at most
+    /// [`ENTRY_MAX_FUTURE_MS`] ahead of `now_ms`; a slightly-future `seen_ms` is
+    /// clamped to `now_ms`. Applied to every resolved record (a replayed old
+    /// packet then dials no long-gone ids) and before every publish.
+    pub fn retain_fresh(&mut self, now_ms: u64) {
+        self.entries.retain(|e| {
+            e.seen_ms <= now_ms.saturating_add(ENTRY_MAX_FUTURE_MS)
+                && now_ms.saturating_sub(e.seen_ms) <= ENTRY_MAX_AGE_MS
+        });
+        for e in &mut self.entries {
+            e.seen_ms = e.seen_ms.min(now_ms);
+        }
+    }
+
     /// Insert `me` as the publisher: drop any existing entry for `me.id` and
-    /// anything older than [`ENTRY_MAX_AGE_MS`], sort the rest by recency, put
-    /// `me` at index 0, and cap at [`MAX_ENTRIES`].
+    /// anything not fresh ([`Record::retain_fresh`]), sort the rest by recency,
+    /// put `me` at index 0, and cap at [`MAX_ENTRIES`].
     ///
     /// Invariant: after this call, `entries[0]` is the publisher.
     pub fn upsert(&mut self, me: Entry, now_ms: u64) {
-        self.entries
-            .retain(|e| e.id != me.id && now_ms.saturating_sub(e.seen_ms) <= ENTRY_MAX_AGE_MS);
+        self.retain_fresh(now_ms);
+        self.entries.retain(|e| e.id != me.id);
         self.entries.sort_by(|a, b| b.seen_ms.cmp(&a.seen_ms).then(a.id.cmp(&b.id)));
         self.entries.insert(0, me);
         self.entries.truncate(MAX_ENTRIES);
@@ -135,24 +162,35 @@ impl Record {
     }
 }
 
+/// [`seal_txt`] failed: even the publisher's entry alone exceeds [`PADDED_LEN`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordTooLarge;
+
+impl std::fmt::Display for RecordTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("board record entry too large to seal")
+    }
+}
+
 /// Seal `record` under the rendezvous AEAD key and split it into DNS-TXT-safe
-/// chunks, dropping the oldest entries (from the end — `entries[0]`, the
-/// publisher, is never dropped while more than one entry remains) until the
-/// ciphertext fits [`MAX_SEALED_LEN`].
-///
-/// Each returned string is at most one digit (`'0'..`) plus [`TXT_CHUNK`] - 1
-/// base64url characters, so at most 10 chunks are ever produced for any input
-/// that satisfies the size budget above.
-pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Vec<String> {
+/// chunks. The plaintext (`postcard((RECORD_VERSION, record))`) is zero-padded
+/// to [`PADDED_LEN`], dropping the oldest entries (from the end — `entries[0]`,
+/// the publisher, is kept) until it fits, so the sealed record is always
+/// exactly [`MAX_SEALED_LEN`] bytes: 4 chunks of at most [`TXT_CHUNK`] chars.
+pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Result<Vec<String>, RecordTooLarge> {
     let mut rec = record.clone();
-    let sealed = loop {
-        let plain = postcard::to_allocvec(&(RECORD_VERSION, &rec)).expect("encode");
-        let sealed = MeshCipher::from_rendezvous(secret).seal_aad(&plain, AAD);
-        if sealed.len() <= MAX_SEALED_LEN || rec.entries.len() <= 1 {
-            break sealed;
+    let mut plain = loop {
+        let plain = postcard::to_allocvec(&(RECORD_VERSION, &rec)).map_err(|_| RecordTooLarge)?;
+        if plain.len() <= PADDED_LEN {
+            break plain;
+        }
+        if rec.entries.len() <= 1 {
+            return Err(RecordTooLarge);
         }
         rec.entries.pop();
     };
+    plain.resize(PADDED_LEN, 0);
+    let sealed = MeshCipher::from_rendezvous(secret).seal_aad(&plain, AAD);
     let encoded = data_encoding::BASE64URL_NOPAD.encode(&sealed);
     let pieces: Vec<String> = encoded
         .as_bytes()
@@ -165,8 +203,7 @@ pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Vec<String> {
             s
         })
         .collect();
-    debug_assert!(pieces.len() <= 10, "sealed record produced too many TXT chunks");
-    pieces
+    Ok(pieces)
 }
 
 /// Inverse of [`seal_txt`]: chunks may arrive in any order (`Vec<String>` from
@@ -191,8 +228,26 @@ pub fn open_txt(secret: &[u8; 32], txt: &[String]) -> Option<Record> {
     let encoded: String = parts.iter().map(|(_, s)| *s).collect();
     let sealed = data_encoding::BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
     let plain = MeshCipher::from_rendezvous(secret).open_aad(&sealed, AAD)?;
-    let (version, record): (u8, Record) = postcard::from_bytes(&plain).ok()?;
-    (version == RECORD_VERSION).then_some(record)
+    let ((version, record), padding): ((u8, Record), &[u8]) = postcard::take_from_bytes(&plain).ok()?;
+    (version == RECORD_VERSION && padding.iter().all(|&b| b == 0)).then_some(record)
+}
+
+/// The BEP-44 / pkarr signed message for a mutable item with sequence `seq`
+/// and value `v` (no salt): `3:seqi<seq>e1:v<len>:<v>`.
+pub fn bep44_signable(seq: u64, v: &[u8]) -> Vec<u8> {
+    let mut out = format!("3:seqi{seq}e1:v{}:", v.len()).into_bytes();
+    out.extend_from_slice(v);
+    out
+}
+
+/// The sequence number (pkarr timestamp, µs) to sign a publish with: our clock,
+/// or one past the newest packet we just resolved if that is ahead of us — so a
+/// link holder whose clock runs fast can't lock everyone else out of the record
+/// (relays and DHT nodes refuse a lower sequence number). Capped at `i64::MAX`
+/// (BEP-44 sequence numbers are signed).
+pub fn publish_seq_us(now_us: u64, newest_seen_us: Option<u64>) -> u64 {
+    let seq = newest_seen_us.map_or(now_us, |n| now_us.max(n.saturating_add(1)));
+    seq.min(i64::MAX as u64)
 }
 
 /// Which discovery surfaces a peer uses. `N0` is today's behaviour (default,
@@ -398,7 +453,7 @@ mod tests {
     fn seal_then_open_round_trips() {
         let secret = [9u8; 32];
         let record = Record { entries: vec![entry(1, 100), entry(2, 50)] };
-        let chunks = seal_txt(&secret, &record);
+        let chunks = seal_txt(&secret, &record).unwrap();
         let opened = open_txt(&secret, &chunks).expect("opens");
         assert_eq!(opened, record);
     }
@@ -406,7 +461,7 @@ mod tests {
     #[test]
     fn wrong_secret_cannot_open() {
         let record = Record { entries: vec![entry(1, 100)] };
-        let chunks = seal_txt(&[9u8; 32], &record);
+        let chunks = seal_txt(&[9u8; 32], &record).unwrap();
         assert!(open_txt(&[8u8; 32], &chunks).is_none());
     }
 
@@ -414,7 +469,7 @@ mod tests {
     fn open_accepts_shuffled_chunks() {
         let secret = [3u8; 32];
         let record = Record { entries: vec![entry(1, 100), entry(2, 50), entry(3, 999_999)] };
-        let mut chunks = seal_txt(&secret, &record);
+        let mut chunks = seal_txt(&secret, &record).unwrap();
         chunks.reverse();
         assert_eq!(open_txt(&secret, &chunks), Some(record));
     }
@@ -423,11 +478,8 @@ mod tests {
     fn open_rejects_a_missing_chunk() {
         let secret = [4u8; 32];
         let record = Record { entries: vec![entry(1, 100), entry(2, 50), entry(3, 999_999)] };
-        let mut chunks = seal_txt(&secret, &record);
-        if chunks.len() < 2 {
-            // Force at least two chunks so removing one leaves a gap.
-            chunks.push("1x".to_string());
-        }
+        let mut chunks = seal_txt(&secret, &record).unwrap();
+        assert!(chunks.len() >= 2, "padding always yields several chunks");
         chunks.remove(0);
         assert!(open_txt(&secret, &chunks).is_none());
     }
@@ -468,13 +520,83 @@ mod tests {
         let entries: Vec<Entry> =
             (0..6u8).map(|i| Entry { id: [i; 32], addr: vec![0u8; 120], seen_ms: 1_000 - i as u64 }).collect();
         let record = Record { entries };
-        let chunks = seal_txt(&secret, &record);
+        let chunks = seal_txt(&secret, &record).unwrap();
         assert!(chunks.len() <= 4, "expected <= 4 chunks, got {}", chunks.len());
         for c in &chunks {
             assert!(c.len() <= 250, "chunk too long: {}", c.len());
         }
         let opened = open_txt(&secret, &chunks).expect("opens");
         assert_eq!(opened.entries[0].id, [0u8; 32], "the newest (publisher) entry survives");
+    }
+
+    #[test]
+    fn sealed_size_is_fixed_regardless_of_member_count() {
+        let secret = [6u8; 32];
+        let sizes: Vec<usize> = (1..=6u8)
+            .map(|n| {
+                let entries = (0..n).map(|i| entry(i, 1_000 - i as u64)).collect();
+                seal_txt(&secret, &Record { entries }).unwrap().iter().map(|c| c.len()).sum()
+            })
+            .collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "chunk bytes differ by member count: {sizes:?}");
+        assert_eq!(open_txt(&secret, &seal_txt(&secret, &Record::default()).unwrap()), Some(Record::default()));
+    }
+
+    #[test]
+    fn seal_rejects_an_oversized_entry_without_panicking() {
+        let huge = Record { entries: vec![Entry { id: [1; 32], addr: vec![7u8; 2_000], seen_ms: 1 }] };
+        assert_eq!(seal_txt(&[1u8; 32], &huge), Err(RecordTooLarge));
+        // An oversized OLDER entry is just dropped.
+        let mixed = Record { entries: vec![entry(2, 5), Entry { id: [1; 32], addr: vec![7u8; 2_000], seen_ms: 1 }] };
+        let opened = open_txt(&[1u8; 32], &seal_txt(&[1u8; 32], &mixed).unwrap()).unwrap();
+        assert_eq!(opened.entries, vec![entry(2, 5)]);
+    }
+
+    #[test]
+    fn open_rejects_nonzero_padding() {
+        let secret = [2u8; 32];
+        let mut plain = postcard::to_allocvec(&(RECORD_VERSION, &Record { entries: vec![entry(1, 1)] })).unwrap();
+        plain.resize(PADDED_LEN, 0);
+        *plain.last_mut().unwrap() = 1;
+        let sealed = MeshCipher::from_rendezvous(&secret).seal_aad(&plain, AAD);
+        let txt = vec![format!("0{}", data_encoding::BASE64URL_NOPAD.encode(&sealed))];
+        assert!(open_txt(&secret, &txt).is_none());
+    }
+
+    #[test]
+    fn retain_fresh_drops_stale_and_future_entries_and_clamps() {
+        let now = 10_000_000u64;
+        let mut r = Record {
+            entries: vec![
+                entry(1, now - ENTRY_MAX_AGE_MS - 1),
+                entry(2, now + ENTRY_MAX_FUTURE_MS + 1),
+                entry(3, now + 5_000),
+                entry(4, now - 10),
+            ],
+        };
+        r.retain_fresh(now);
+        assert_eq!(r.entries, vec![entry(3, now), entry(4, now - 10)]);
+    }
+
+    #[test]
+    fn upsert_drops_a_far_future_entry() {
+        let now = 10_000_000u64;
+        let mut r = Record { entries: vec![entry(1, now + 3_600_000), entry(2, now - 5)] };
+        r.upsert(entry(9, now), now);
+        assert_eq!(r.entries.iter().map(|e| e.id[0]).collect::<Vec<_>>(), vec![9, 2]);
+    }
+
+    #[test]
+    fn publish_seq_outruns_a_fast_clock() {
+        assert_eq!(publish_seq_us(100, None), 100);
+        assert_eq!(publish_seq_us(100, Some(50)), 100);
+        assert_eq!(publish_seq_us(100, Some(5_000)), 5_001);
+        assert_eq!(publish_seq_us(100, Some(u64::MAX)), i64::MAX as u64);
+    }
+
+    #[test]
+    fn bep44_signable_layout_is_pinned() {
+        assert_eq!(bep44_signable(42, b"abc"), b"3:seqi42e1:v3:abc".to_vec());
     }
 
     #[test]

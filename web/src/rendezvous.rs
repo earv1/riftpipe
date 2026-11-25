@@ -18,14 +18,15 @@ use futures_util::{FutureExt, StreamExt};
 use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
-use iroh_dns::pkarr::SignedPacket;
+use iroh_dns::pkarr::{SignedPacket, Timestamp};
 use iroh_gossip::GossipSender;
 use wasm_bindgen::prelude::*;
 
 pub use riftpipe_core::rendezvous::DiscoveryMode;
 use riftpipe_core::rendezvous::{
-    fingerprint, open_txt, parse_relays, relays_or_default, seal_txt, signing_seed, Entry, PublishSchedule, Record,
-    ResolveGate, BACKEND_TIMEOUT_MS, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
+    bep44_signable, fingerprint, open_txt, parse_relays, publish_seq_us, relays_or_default, seal_txt, signing_seed,
+    Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS,
+    TXT_NAME, VERIFY_DELAY_MS,
 };
 
 /// How this page's endpoint finds its peers (set by [`set_discovery`]).
@@ -79,12 +80,18 @@ pub fn board_key(secret: &[u8; 32]) -> SecretKey {
     SecretKey::from_bytes(&signing_seed(secret))
 }
 
-/// Our record entry: the first relay URL, then up to 3 IP addresses.
+/// Our record entry: the first relay URL, then up to 3 IP addresses, trimmed
+/// from the end until the encoding fits `MAX_ENTRY_ADDR_LEN`.
 pub fn entry_of(addr: &EndpointAddr, now_ms: u64) -> Entry {
     let relay = addr.addrs.iter().filter(|a| a.is_relay()).take(1);
     let ips = addr.addrs.iter().filter(|a| a.is_ip()).take(3);
-    let addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
-    Entry { id: *addr.id.as_bytes(), addr: postcard::to_allocvec(&addrs).unwrap_or_default(), seen_ms: now_ms }
+    let mut addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
+    let mut bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
+    while bytes.len() > MAX_ENTRY_ADDR_LEN {
+        addrs.pop();
+        bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
+    }
+    Entry { id: *addr.id.as_bytes(), addr: bytes, seen_ms: now_ms }
 }
 
 /// The dialable address an entry describes (`None` if malformed).
@@ -119,18 +126,50 @@ pub fn relay_clients(urls: &[String]) -> Vec<PkarrRelayClient> {
     out
 }
 
-/// The union of the records every relay holds (empty if none does).
-pub async fn resolve_once(clients: &[PkarrRelayClient], secret: &[u8; 32]) -> Record {
+/// The union of the fresh entries in every relay's record, plus the newest
+/// packet timestamp (µs) stored under the board key (the next publish beats it).
+async fn resolve_with_seq(clients: &[PkarrRelayClient], secret: &[u8; 32]) -> (Record, Option<u64>) {
     let key = board_key(secret).public();
+    let now = now_ms();
     let mut rec = Record::default();
+    let mut newest: Option<u64> = None;
     for c in clients {
         if let Some(Ok(p)) = timeout(BACKEND_TIMEOUT_MS as u32, c.resolve(key)).await {
-            if let Some(r) = open_packet(secret, &p) {
+            newest = newest.max(Some(p.timestamp().as_micros()));
+            if let Some(mut r) = open_packet(secret, &p) {
+                r.retain_fresh(now);
                 rec.union(r);
             }
         }
     }
-    rec
+    (rec, newest)
+}
+
+/// The union of the fresh entries in every relay's record (empty if none has one).
+pub async fn resolve_once(clients: &[PkarrRelayClient], secret: &[u8; 32]) -> Record {
+    resolve_with_seq(clients, secret).await.0
+}
+
+/// Sign the sealed `txt` under the board key with sequence number
+/// `publish_seq_us(now, newest_seen_us)` — never below a stored packet, even
+/// one from a peer whose clock runs ahead of ours.
+pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket, String> {
+    let key = board_key(secret);
+    let draft = SignedPacket::from_txt_strings(&key, TXT_NAME, txt, RECORD_TTL_S).map_err(|e| e.to_string())?;
+    let now_us = draft.timestamp().as_micros();
+    let seq = publish_seq_us(now_us, newest_seen_us);
+    if seq == now_us {
+        return Ok(draft);
+    }
+    let sig = key.sign(&bep44_signable(seq, draft.encoded_packet()));
+    let p = SignedPacket::from_parts_unchecked(
+        key.public().as_bytes(),
+        &sig.to_bytes(),
+        Timestamp::from_micros(seq),
+        draft.encoded_packet(),
+    )
+    .map_err(|e| e.to_string())?;
+    SignedPacket::from_bytes(p.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Resolve, put `me` first, seal, sign, and PUT to every relay. Returns
@@ -140,12 +179,11 @@ pub async fn publish_once(
     secret: &[u8; 32],
     me: &EndpointAddr,
 ) -> Result<(usize, usize), String> {
-    let mut rec = resolve_once(clients, secret).await;
+    let (mut rec, newest) = resolve_with_seq(clients, secret).await;
     let now = now_ms();
     rec.upsert(entry_of(me, now), now);
-    let txt = seal_txt(secret, &rec);
-    let packet =
-        SignedPacket::from_txt_strings(&board_key(secret), TXT_NAME, &txt, RECORD_TTL_S).map_err(|e| e.to_string())?;
+    let txt = seal_txt(secret, &rec).map_err(|e| e.to_string())?;
+    let packet = sign_record(secret, &txt, newest)?;
     let mut accepted = 0;
     let mut last_err = String::from("no backends");
     for c in clients {
@@ -316,12 +354,25 @@ mod tests {
         let me = EndpointAddr::from_parts(SecretKey::generate().public(), []);
         let mut rec = Record::default();
         rec.upsert(entry_of(&me, 42), 42);
-        let txt = seal_txt(&secret, &rec);
+        let txt = seal_txt(&secret, &rec).expect("seal");
         let p = SignedPacket::from_txt_strings(&board_key(&secret), TXT_NAME, &txt, RECORD_TTL_S).expect("sign");
         let p = SignedPacket::from_bytes(p.as_bytes()).expect("verifies");
         assert_eq!(p.public_key(), board_key(&secret).public());
         assert_eq!(open_packet(&secret, &p), Some(rec.clone()));
         assert_eq!(addr_of(&rec.entries[0]).map(|a| a.id), Some(me.id));
+    }
+
+    /// A stored packet from a peer whose clock runs an hour fast: our next
+    /// packet is still signed newer, and it verifies.
+    #[wasm_bindgen_test]
+    fn sign_record_outruns_a_fast_clock() {
+        let secret = riftpipe_core::crypto::generate_secret();
+        let txt = seal_txt(&secret, &Record::default()).expect("seal");
+        let ahead_us = (now_ms() + 3_600_000) * 1_000;
+        let p = sign_record(&secret, &txt, Some(ahead_us)).expect("sign");
+        assert_eq!(p.timestamp().as_micros(), ahead_us + 1);
+        assert!(SignedPacket::from_bytes(p.as_bytes()).is_ok());
+        assert_eq!(open_packet(&secret, &p), Some(Record::default()));
     }
 
     #[wasm_bindgen_test]

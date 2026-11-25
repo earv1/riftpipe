@@ -22,15 +22,16 @@ use std::time::Duration;
 use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, TransportAddr};
-use iroh_dns::pkarr::SignedPacket;
+use iroh_dns::pkarr::{SignedPacket, Timestamp};
 use iroh_gossip::GossipSender;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::time::{interval, MissedTickBehavior};
 
 pub use riftpipe_core::rendezvous::DiscoveryMode;
 use riftpipe_core::rendezvous::{
-    fingerprint, open_txt, relays_or_default, seal_txt, signing_seed, Entry, PublishSchedule, Record,
-    ResolveGate, BACKEND_TIMEOUT_MS, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
+    bep44_signable, fingerprint, open_txt, publish_seq_us, relays_or_default, seal_txt, signing_seed, Entry,
+    PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME,
+    VERIFY_DELAY_MS,
 };
 
 use super::dht::DirectDht;
@@ -73,12 +74,18 @@ pub fn board_key(secret: &[u8; 32]) -> SecretKey {
 }
 
 /// Our record entry: the first relay URL, then up to 3 IP addresses (custom
-/// transports never enter the record).
+/// transports never enter the record), trimmed from the end (IPs first, then
+/// the relay) until the encoding fits `MAX_ENTRY_ADDR_LEN`.
 pub fn entry_of(addr: &EndpointAddr, now_ms: u64) -> Entry {
     let relay = addr.addrs.iter().filter(|a| a.is_relay()).take(1);
     let ips = addr.addrs.iter().filter(|a| a.is_ip()).take(3);
-    let addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
-    Entry { id: *addr.id.as_bytes(), addr: postcard::to_allocvec(&addrs).unwrap_or_default(), seen_ms: now_ms }
+    let mut addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
+    let mut bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
+    while bytes.len() > MAX_ENTRY_ADDR_LEN {
+        addrs.pop();
+        bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
+    }
+    Entry { id: *addr.id.as_bytes(), addr: bytes, seen_ms: now_ms }
 }
 
 /// The dialable address an entry describes (`None` if malformed).
@@ -151,26 +158,61 @@ pub fn relay_backends(ep: &Endpoint, urls: &[String]) -> Vec<Backend> {
     out
 }
 
-/// The union of the records every backend holds (empty if none does).
-pub async fn resolve_once(backends: &[Backend], secret: &[u8; 32]) -> Record {
+/// The union of the fresh entries ([`Record::retain_fresh`]) in every backend's
+/// record, plus the newest packet timestamp (µs) seen under the board key —
+/// sealed by us or not — which the next publish must beat.
+async fn resolve_with_seq(backends: &[Backend], secret: &[u8; 32]) -> (Record, Option<u64>) {
     let key = board_key(secret).public();
+    let now = now_ms();
     let mut rec = Record::default();
+    let mut newest: Option<u64> = None;
     for b in backends {
-        if let Some(r) = b.get(key).await.and_then(|p| open_packet(secret, &p)) {
+        let Some(p) = b.get(key).await else { continue };
+        newest = newest.max(Some(p.timestamp().as_micros()));
+        if let Some(mut r) = open_packet(secret, &p) {
+            r.retain_fresh(now);
             rec.union(r);
         }
     }
-    rec
+    (rec, newest)
 }
 
-/// Resolve, put `me` first, seal, sign, and PUT to every backend. Returns
-/// `(backends that accepted, peers listed)`; `Err` if none accepted.
+/// The union of the fresh entries in every backend's record (empty if none has one).
+pub async fn resolve_once(backends: &[Backend], secret: &[u8; 32]) -> Record {
+    resolve_with_seq(backends, secret).await.0
+}
+
+/// Sign the sealed `txt` under the board key with sequence number
+/// `publish_seq_us(now, newest_seen_us)`: never below a packet already stored,
+/// even one written by a peer whose clock runs ahead of ours.
+pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket> {
+    let key = board_key(secret);
+    let draft = SignedPacket::from_txt_strings(&key, TXT_NAME, txt, RECORD_TTL_S).map_err(anyerr)?;
+    let now_us = draft.timestamp().as_micros();
+    let seq = publish_seq_us(now_us, newest_seen_us);
+    if seq == now_us {
+        return Ok(draft);
+    }
+    let sig = key.sign(&bep44_signable(seq, draft.encoded_packet()));
+    let p = SignedPacket::from_parts_unchecked(
+        key.public().as_bytes(),
+        &sig.to_bytes(),
+        Timestamp::from_micros(seq),
+        draft.encoded_packet(),
+    )
+    .map_err(anyerr)?;
+    SignedPacket::from_bytes(p.as_bytes()).map_err(anyerr)
+}
+
+/// Resolve, put `me` first, seal, sign (beating the newest stored packet), and
+/// PUT to every backend. Returns `(backends that accepted, peers listed)`;
+/// `Err` if none accepted.
 pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
-    let mut rec = resolve_once(backends, secret).await;
+    let (mut rec, newest) = resolve_with_seq(backends, secret).await;
     let now = now_ms();
     rec.upsert(entry_of(me, now), now);
-    let txt = seal_txt(secret, &rec);
-    let packet = SignedPacket::from_txt_strings(&board_key(secret), TXT_NAME, &txt, RECORD_TTL_S).map_err(anyerr)?;
+    let txt = seal_txt(secret, &rec).map_err(anyerr)?;
+    let packet = sign_record(secret, &txt, newest)?;
     let mut accepted = 0;
     let mut last_err = None;
     for b in backends {
@@ -394,15 +436,95 @@ mod tests {
         // An older publish by someone else, last seen 31 minutes ago.
         let old = local_endpoint().await;
         let stale = Entry { seen_ms: now_ms() - ENTRY_MAX_AGE_MS - 60_000, ..entry_of(&old.addr(), 0) };
-        let txt = seal_txt(&s, &Record { entries: vec![stale] });
+        let txt = seal_txt(&s, &Record { entries: vec![stale] }).unwrap();
         let p = SignedPacket::from_txt_strings(&board_key(&s), TXT_NAME, &txt, RECORD_TTL_S).unwrap();
         backends[0].put(&p).await.unwrap();
-        assert_eq!(resolve_once(&backends, &s).await.entries.len(), 1);
+        let stored = relay.get(&board_key(&s).public()).and_then(|p| open_packet(&s, &p)).unwrap();
+        assert_eq!(stored.entries.len(), 1, "the relay still holds the stale entry");
+        assert!(resolve_once(&backends, &s).await.entries.is_empty(), "resolve drops it");
         tokio::time::sleep(Duration::from_millis(2)).await;
         let (_, listed) = publish_once(&backends, &s, &ep.addr()).await.unwrap();
         assert_eq!(listed, 1);
         let rec = resolve_once(&backends, &s).await;
         assert_eq!(rec.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![*ep.id().as_bytes()]);
+    }
+
+    /// Store `entries` sealed under `s`'s board key, signed with sequence `seq_us`.
+    async fn store(backends: &[Backend], s: &[u8; 32], entries: Vec<Entry>, seq_us: Option<u64>) {
+        let txt = seal_txt(s, &Record { entries }).unwrap();
+        backends[0].put(&sign_record(s, &txt, seq_us).unwrap()).await.unwrap();
+    }
+
+    /// A peer whose clock runs an hour fast stored the newest packet: our
+    /// publish must still be accepted (sequence = its timestamp + 1), not
+    /// refused as older until our clock catches up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_beats_a_packet_from_a_fast_clock() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, fast) = (local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        let hour_ahead_us = (now_ms() + 3_600_000) * 1_000;
+        store(&backends, &s, vec![entry_of(&fast.addr(), now_ms())], Some(hour_ahead_us)).await;
+        publish_once(&backends, &s, &ep.addr()).await.expect("publish despite the fast clock");
+        let p = relay.get(&board_key(&s).public()).unwrap();
+        assert!(p.timestamp().as_micros() > hour_ahead_us);
+        let ids: Vec<_> = open_packet(&s, &p).unwrap().entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![*ep.id().as_bytes(), *fast.id().as_bytes()]);
+    }
+
+    /// A replayed old record, or one stamped far in the future, seeds no peers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_drops_stale_and_future_entries() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, a, b, c) = (local_endpoint().await, local_endpoint().await, local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        let now = now_ms();
+        let entries = vec![
+            entry_of(&a.addr(), now + 3_600_000),
+            entry_of(&b.addr(), now - riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS - 1_000),
+            entry_of(&c.addr(), now - 1_000),
+        ];
+        store(&backends, &s, entries, None).await;
+        let ids: Vec<_> = resolve_once(&backends, &s).await.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![*c.id().as_bytes()]);
+    }
+
+    #[test]
+    fn entry_of_caps_a_huge_relay_url() {
+        let id = SecretKey::generate().public();
+        let relay: iroh::RelayUrl = format!("https://{}.example.com/", "r".repeat(1_000)).parse().unwrap();
+        let ip = TransportAddr::Ip("10.0.0.1:1234".parse().unwrap());
+        let e = entry_of(&EndpointAddr::from_parts(id, [TransportAddr::Relay(relay.clone()), ip.clone()]), 1);
+        assert!(e.addr.len() <= MAX_ENTRY_ADDR_LEN, "{} bytes", e.addr.len());
+        assert!(seal_txt(&[1; 32], &Record { entries: vec![e] }).is_ok());
+        // A normal address is kept whole.
+        let short: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh-canary.iroh.link./".parse().unwrap();
+        let addr = EndpointAddr::from_parts(id, [TransportAddr::Relay(short), ip]);
+        assert_eq!(addr_of(&entry_of(&addr, 1)), Some(addr));
+    }
+
+    /// A full record (6 members, realistic relay + 3 IPv4/IPv6 addresses each)
+    /// still signs into a pkarr packet under the 1000-byte DNS limit.
+    #[test]
+    fn a_full_record_fits_a_signed_packet() {
+        let relay: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh-canary.iroh.link./".parse().unwrap();
+        let entries: Vec<Entry> = (0..6u16)
+            .map(|i| {
+                let addrs = [
+                    TransportAddr::Relay(relay.clone()),
+                    TransportAddr::Ip(format!("192.168.1.{i}:5{i}000").parse().unwrap()),
+                    TransportAddr::Ip(format!("[2001:db8::{i}:1]:5{i}001").parse().unwrap()),
+                    TransportAddr::Ip(format!("[fe80::{i}:2]:5{i}002").parse().unwrap()),
+                ];
+                entry_of(&EndpointAddr::from_parts(SecretKey::generate().public(), addrs), 1_000 + i as u64)
+            })
+            .collect();
+        let s = secret();
+        let p = sign_record(&s, &seal_txt(&s, &Record { entries }).unwrap(), None).expect("fits");
+        assert!(p.encoded_packet().len() <= 1000, "{} bytes", p.encoded_packet().len());
+        assert!(!open_packet(&s, &p).unwrap().entries.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
