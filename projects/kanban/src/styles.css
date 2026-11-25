@@ -703,6 +703,15 @@ body {
 .quarantine-msg { margin: 0.4rem 0 0; }
 
 /* Share dialog: the link + the general-access dial (above the drawer and Activity panel). */
+.topbar .share-btn {
+  padding: 0.3rem 0.7rem;
+  font-size: 0.85rem;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  cursor: pointer;
+}
 .share-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 60; }
 .share-dialog {
   position: fixed;
