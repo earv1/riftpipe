@@ -86,7 +86,8 @@ fn msg_path(m: &SyncMsg) -> Option<&str> {
         | SyncMsg::Lww { path, .. }
         | SyncMsg::Delete { path, .. }
         | SyncMsg::Restore { path, .. }
-        | SyncMsg::WalFrames { path, .. } => Some(path),
+        | SyncMsg::WalFrames { path, .. }
+        | SyncMsg::Record { path, .. } => Some(path),
         _ => None,
     }
 }
@@ -789,6 +790,121 @@ fn lossy_wal_appends_converge_and_go_silent() {
         assert_eq!(late, 0, "peer {i} sent {late} Hellos in the final 300 s after WAL appends");
     }
     assert_eq!(sim.net.sent, sent_before, "messages kept flowing in the final 300 s after WAL appends");
+}
+
+const SHARED: &str = "tickets/tk_shared/row.toml";
+const DOOMED: &str = "tickets/tk_doomed/row.toml";
+
+/// `path`'s live fields at `s`, rebuilt from its durable record (empty if no record).
+fn row_of(s: &Syncer, path: &str) -> BTreeMap<String, String> {
+    match s.durable(path).map(|d| d.kind) {
+        Some(DurableKind::Record { fields } | DurableKind::RecordReborn { fields, .. }) => {
+            fields.into_iter().filter_map(|(k, f)| f.value.map(|v| (k, v))).collect()
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
+/// `k = v` lines in key order.
+fn row_bytes(m: &BTreeMap<String, String>) -> Vec<u8> {
+    m.iter().map(|(k, v)| format!("{k} = {v}\n")).collect::<String>().into_bytes()
+}
+
+/// The row script: peer 0 creates a shared row and a doomed one; peers 1.. then edit their
+/// own field of the shared row in alternating rounds (each from its current view, so a lost
+/// update means a stale read), and peer 0 deletes the doomed row. Returns each peer's last
+/// written value of its field.
+fn row_script(sim: &mut Sim, what: &str) -> BTreeMap<usize, String> {
+    sim.step(|sim| {
+        let now = sim.now();
+        let s = &mut sim.peers[0].syncer;
+        vec![
+            (0, s.local_lww(SHARED, b"title = \"shared\"\n".to_vec(), now)),
+            (0, s.local_lww(DOOMED, b"x = 1\n".to_vec(), now)),
+        ]
+    });
+    sim.settle(480).unwrap_or_else(|| panic!("{what}: the rows didn't converge"));
+    let mut expected = BTreeMap::new();
+    for t in 0..12u64 {
+        for p in 1..sim.peers.len() {
+            if t % 2 == (p % 2) as u64 {
+                expected.insert(p, t.to_string());
+            }
+        }
+        sim.step(|sim| {
+            let mut out = Vec::new();
+            for p in 1..sim.peers.len() {
+                if t % 2 != (p % 2) as u64 {
+                    continue;
+                }
+                let mut row = row_of(&sim.peers[p].syncer, SHARED);
+                row.insert(format!("f{p}"), t.to_string());
+                let now = sim.now() + p as u64;
+                out.push((p, sim.peers[p].syncer.local_lww(SHARED, row_bytes(&row), now)));
+            }
+            out
+        });
+    }
+    sim.step(|sim| vec![(0, sim.peers[0].syncer.local_delete(DOOMED).expect("peer 0 holds the doomed row"))]);
+    expected
+}
+
+fn assert_rows_landed(sim: &Sim, expected: &BTreeMap<usize, String>, what: &str) {
+    for (i, p) in sim.peers.iter().enumerate() {
+        let row = row_of(&p.syncer, SHARED);
+        assert_eq!(row.get("title").map(String::as_str), Some("\"shared\""), "{what}: peer {i} lost the title");
+        for (q, v) in expected {
+            assert_eq!(row.get(&format!("f{q}")), Some(v), "{what}: peer {i} field f{q}");
+        }
+        assert!(p.syncer.is_tombstoned(DOOMED), "{what}: peer {i} still holds the deleted row");
+    }
+    assert_pairwise_consistent(sim);
+}
+
+/// Rows ride the record channel: lossy, concurrent edits to different fields of one row all
+/// survive on every peer (per-field merge, repaired by `Hello` digests), a deleted row stays
+/// deleted, and a converged idle mesh goes silent.
+#[test]
+fn lossy_row_field_edits_converge_and_go_silent() {
+    let mut max_ticks = 0;
+    for seed in 1..=10 {
+        let what = format!("seed {seed}");
+        let mut sim = Sim::new(seed, 0.30, true).with_queues(16 * 1024, 4 * 1024);
+        sim.run_workload(40);
+        sim.settle(480).unwrap_or_else(|| panic!("{what}: the workload didn't converge"));
+        let expected = row_script(&mut sim, &what);
+        let ticks = sim.settle(480).unwrap_or_else(|| panic!("{what}: rows not converged after 480 ticks"));
+        assert_rows_landed(&sim, &expected, &what);
+        max_ticks = max_ticks.max(ticks);
+    }
+    println!(
+        "queued, 30% loss: per-field row edits + a row delete converged within {max_ticks} ticks ({} ms)",
+        max_ticks * AE_TICK_MS
+    );
+
+    // No ping-pong: once converged, rows (and the row tombstone) go silent.
+    let mut sim = Sim::new(1, 0.0, true);
+    sim.run_workload(40);
+    sim.settle(480).expect("lossless mesh converges");
+    let expected = row_script(&mut sim, "lossless");
+    let ticks = sim.settle(480).expect("lossless rows converge");
+    assert_rows_landed(&sim, &expected, "lossless");
+    println!("lossless: rows converged within {ticks} ticks ({} ms)", ticks * AE_TICK_MS);
+    let idle_ticks = 600_000 / AE_TICK_MS;
+    let half = idle_ticks / 2;
+    for _ in 0..half {
+        sim.step(|_| Vec::new());
+    }
+    let (window_start, sent_before) = (sim.now(), sim.net.sent);
+    for _ in half..idle_ticks {
+        sim.step(|_| Vec::new());
+    }
+    assert!(sim.converged());
+    for (i, p) in sim.peers.iter().enumerate() {
+        let late = p.hellos.iter().filter(|&&t| t >= window_start).count();
+        assert_eq!(late, 0, "peer {i} sent {late} Hellos in the final 300 s after row edits");
+    }
+    assert_eq!(sim.net.sent, sent_before, "messages kept flowing in the final 300 s after row edits");
 }
 
 /// A fresh peer far behind on a long log: one Hello's catch-up is larger than the
