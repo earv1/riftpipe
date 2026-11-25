@@ -1465,7 +1465,7 @@ impl GossipTreeSync {
                                     // one names the relayer in `delivered_from`.
                                     let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
                                     if let Some(c) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, c.consistent());
+                                        ae.on_hello(js_sys::Date::now() as u64, from, c);
                                     }
                                     // Every reply goes swarm-wide — a Hello's too (see
                                     // `SyncMsg::Hello`: a neighbors-only reply can miss

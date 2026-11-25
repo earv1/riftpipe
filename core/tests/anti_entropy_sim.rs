@@ -20,9 +20,10 @@ use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::sync::{DurableKind, HelloCmp, MeshAssembler, MeshMsg, SyncMsg, Syncer};
 use riftpipe_core::EgWalkerText;
 
-const PEERS: usize = 5;
-/// Each peer's direct gossip neighbors (symmetric).
-const GRAPH: [&[usize]; PEERS] = [&[1, 4, 2], &[0, 2], &[1, 3, 0], &[2, 4], &[3, 0]];
+/// Each peer's direct gossip neighbors (symmetric): the default five-peer mesh.
+const GRAPH: &[&[usize]] = &[&[1, 4, 2], &[0, 2], &[1, 3, 0], &[2, 4], &[3, 0]];
+/// Two peers, each the other's only neighbor (a host and one joiner).
+const PAIR: &[&[usize]] = &[&[1], &[0]];
 
 fn id(i: usize) -> [u8; 32] {
     [i as u8; 32]
@@ -59,6 +60,8 @@ impl Rng {
 /// are sent sorted by bytes, `Hello`s are canonicalized, and in-flight messages
 /// are delivered sorted.
 struct Net {
+    /// Each peer's direct gossip neighbors (symmetric).
+    graph: &'static [&'static [usize]],
     p_drop: f64,
     /// Directed `(from, to)` graph edges a neighbors-only message never crosses:
     /// `to` is lazy in `from`'s plumtree view (iroh-gossip sends Scope::Neighbors
@@ -117,10 +120,11 @@ impl Net {
 
     fn send(&mut self, from: usize, scope: Scope, bytes: Vec<u8>) {
         self.sent += 1;
-        let eager = |to: usize| GRAPH[from].contains(&to) && !self.lazy.contains(&(from, to));
+        let peers = self.graph.len();
+        let eager = |to: usize| self.graph[from].contains(&to) && !self.lazy.contains(&(from, to));
         let targets: Vec<(usize, bool)> = match scope {
-            Scope::Swarm => (0..PEERS).filter(|&p| p != from).map(|p| (p, eager(p))).collect(),
-            Scope::Neighbors => (0..PEERS).filter(|&p| eager(p)).map(|p| (p, true)).collect(),
+            Scope::Swarm => (0..peers).filter(|&p| p != from).map(|p| (p, eager(p))).collect(),
+            Scope::Neighbors => (0..peers).filter(|&p| eager(p)).map(|p| (p, true)).collect(),
         };
         for (to, direct) in targets {
             if !self.rng.chance(self.p_drop) {
@@ -235,7 +239,17 @@ impl Sim {
     }
 
     fn with_lazy(seed: u64, p_drop: f64, anti_entropy: bool, lazy: &'static [(usize, usize)]) -> Self {
-        let peers = (0..PEERS)
+        Self::with_graph(seed, p_drop, anti_entropy, GRAPH, lazy)
+    }
+
+    fn with_graph(
+        seed: u64,
+        p_drop: f64,
+        anti_entropy: bool,
+        graph: &'static [&'static [usize]],
+        lazy: &'static [(usize, usize)],
+    ) -> Self {
+        let peers = (0..graph.len())
             .map(|i| Peer {
                 syncer: Syncer::new(format!("p{i}")),
                 ae: AntiEntropy::new(0, seed * 31 + i as u64),
@@ -246,6 +260,7 @@ impl Sim {
         Sim {
             peers,
             net: Net {
+                graph,
                 p_drop,
                 lazy,
                 rng: Rng::new(seed),
@@ -290,7 +305,7 @@ impl Sim {
                 .syncer
                 .local_lww("events/p0.jsonl", bytes, t * 250 + 1),
         ));
-        for p in 1..PEERS {
+        for p in 1..self.peers.len() {
             if self.read_only == Some(p) {
                 continue;
             }
@@ -313,9 +328,9 @@ impl Sim {
     /// queue, draining `bytes_per_tick` per peer per tick.
     fn with_queues(mut self, max_bytes: usize, bytes_per_tick: usize) -> Self {
         self.queues = Some(Queues {
-            qs: (0..PEERS).map(|_| OutQueue::with_max_bytes(max_bytes)).collect(),
+            qs: (0..self.peers.len()).map(|_| OutQueue::with_max_bytes(max_bytes)).collect(),
             bytes_per_tick,
-            seen_shed: vec![0; PEERS],
+            seen_shed: vec![0; self.peers.len()],
         });
         self
     }
@@ -341,7 +356,7 @@ impl Sim {
     /// Each queue sends up to its byte budget: whole messages, frames together.
     fn drain(&mut self) {
         let Some(qs) = &mut self.queues else { return };
-        for from in 0..PEERS {
+        for from in 0..self.peers.len() {
             let mut budget = qs.bytes_per_tick as i64;
             while budget > 0 {
                 let Some((scope, frames)) = qs.qs[from].pop() else { break };
@@ -367,7 +382,7 @@ impl Sim {
             let msg: SyncMsg = postcard::from_bytes(&bytes).unwrap();
             let peer = &mut self.peers[to];
             if let Some(c) = peer.syncer.compare_hello(&msg).filter(|_| direct) {
-                peer.ae.on_hello(now, id(from), c.consistent());
+                peer.ae.on_hello(now, id(from), c);
             }
             let a = peer.syncer.receive(msg);
             self.send(to, Scope::Swarm, &a.replies);
@@ -376,8 +391,8 @@ impl Sim {
             self.send(from, Scope::Swarm, &[msg]);
         }
         if self.anti_entropy {
-            for i in 0..PEERS {
-                let nbrs: Vec<[u8; 32]> = GRAPH[i].iter().map(|&n| id(n)).collect();
+            for i in 0..self.peers.len() {
+                let nbrs: Vec<[u8; 32]> = self.net.graph[i].iter().map(|&n| id(n)).collect();
                 let peer = &mut self.peers[i];
                 if let Some(scope) = peer.ae.poll(now, peer.syncer.generation(), &nbrs) {
                     peer.hellos.push(now);
@@ -419,7 +434,7 @@ impl Sim {
 /// The digest's direction flags on a converged mesh are all clear.
 fn assert_pairwise_consistent(sim: &Sim) {
     for (i, p) in sim.peers.iter().enumerate() {
-        for &n in GRAPH[i] {
+        for &n in sim.net.graph[i] {
             let cmp = p.syncer.compare_hello(&sim.peers[n].syncer.hello());
             assert_eq!(
                 cmp,
@@ -524,6 +539,31 @@ const PLUMTREE_LAZY_ASYMMETRIC: &[(usize, usize)] = &[(0, 4), (4, 0), (3, 4)];
 /// connection swap, and it prunes them back on the first duplicates). Swarm
 /// messages still reach 4 and leave it; neighbors-only Hellos never do.
 const LAZY_ISOLATED: &[(usize, usize)] = &[(0, 4), (4, 0), (3, 4), (4, 3)];
+
+/// Two peers; 1 hears 0's neighbors-only messages but 0 never hears 1's (0
+/// holds 1 lazy, as a joiner may hold a reloaded host). 0's Hellos tell 1 it is
+/// behind, yet 1's pull-back Hello never reaches 0, the only peer that could
+/// answer it.
+const PAIR_ONE_WAY: &[(usize, usize)] = &[(1, 0)];
+
+/// Anti-entropy repairs a peer whose own Hellos are lost while its neighbor's
+/// reach it: a neighbor that keeps saying it is ahead counts as unanswered.
+#[test]
+fn one_way_lazy_pair_converges() {
+    let mut max_ticks = 0;
+    for seed in 1..=20 {
+        let mut sim = Sim::with_graph(seed, 0.30, true, PAIR, PAIR_ONE_WAY);
+        sim.run_workload(120);
+        let ticks = sim
+            .settle(1_200)
+            .unwrap_or_else(|| panic!("seed {seed}: not converged after 1200 ticks"));
+        max_ticks = max_ticks.max(ticks);
+    }
+    println!(
+        "one-way lazy pair, 30% loss, W(120): converged within {max_ticks} ticks ({} ms)",
+        max_ticks * AE_TICK_MS
+    );
+}
 
 /// Anti-entropy still repairs a peer that only lazy edges connect: an
 /// unanswered neighbor gets the Hello swarm-wide every few rounds.
