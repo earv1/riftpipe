@@ -38,6 +38,13 @@ struct Opts {
     new_board: bool,
     /// `connect --accept` only: the general-access mode to set at startup (implies auth).
     access: Option<String>,
+    /// `connect` only: `--discovery n0|dht|both` (see `net::rendezvous`).
+    discovery: Option<String>,
+    /// `connect` only: `--pkarr-relay <url>|none`, repeatable (board-record relays).
+    pkarr_relays: Vec<String>,
+    /// `connect` only: `--direct-dht` — also put/get the board record on the
+    /// BitTorrent DHT directly (client-only node; off by default).
+    direct_dht: bool,
 }
 
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
@@ -57,6 +64,9 @@ fn parse(args: &[String]) -> Opts {
         name: None,
         new_board: false,
         access: None,
+        discovery: None,
+        pkarr_relays: Vec::new(),
+        direct_dht: false,
     };
     let mut i = 2;
     while i < args.len() {
@@ -66,6 +76,7 @@ fn parse(args: &[String]) -> Opts {
             "--accept" => o.accept = true,
             "--restricted" => o.restricted = true,
             "--new-board" => o.new_board = true,
+            "--direct-dht" => o.direct_dht = true,
             "--grant" => {
                 if let Some(v) = args.get(i + 1).cloned() {
                     o.grant.push(v);
@@ -96,6 +107,16 @@ fn parse(args: &[String]) -> Opts {
                 o.signal = args.get(i + 1).cloned();
                 i += 1;
             }
+            "--discovery" => {
+                o.discovery = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--pkarr-relay" => {
+                if let Some(v) = args.get(i + 1).cloned() {
+                    o.pkarr_relays.push(v);
+                }
+                i += 1;
+            }
             s if s.starts_with("--") => {}
             s => o.pos.push(s.to_string()),
         }
@@ -113,6 +134,26 @@ fn load_manifest(opts: &Opts, dir: &str) -> riftpipe::net::Result<Manifest> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(dir).join("riftpipe.toml"));
     Manifest::load_or_default(&path).map_err(anyerr)
+}
+
+/// `connect`'s discovery settings from `--discovery` / `--pkarr-relay`.
+fn discovery_config(opts: &Opts) -> Result<riftpipe::net::rendezvous::DiscoveryConfig, String> {
+    use riftpipe_core::rendezvous::{parse_relays, DiscoveryMode};
+    let v = opts.discovery.as_deref().unwrap_or("");
+    let mode = DiscoveryMode::parse(v).ok_or_else(|| format!("unknown --discovery {v} (expected n0|dht|both)"))?;
+    let pkarr_relays = if opts.pkarr_relays.is_empty() {
+        None
+    } else {
+        parse_relays(&opts.pkarr_relays.join(",")).map_err(|p| format!("bad --pkarr-relay {p}"))?
+    };
+    if mode == DiscoveryMode::N0 && pkarr_relays.is_some() {
+        eprintln!("[discovery] --pkarr-relay ignored with --discovery n0");
+    }
+    if !mode.uses_rendezvous() && opts.direct_dht {
+        eprintln!("[discovery] --direct-dht ignored with --discovery n0");
+    }
+    let direct_dht = mode.uses_rendezvous() && opts.direct_dht;
+    Ok(riftpipe::net::rendezvous::DiscoveryConfig { mode, pkarr_relays, direct_dht })
 }
 
 /// Find `--flag value` in args, returning the value that follows the flag.
@@ -308,20 +349,27 @@ async fn main() {
         }
         "connect" => {
             let opts = parse(&args);
+            let discovery = match discovery_config(&opts) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[riftpipe] {e}");
+                    std::process::exit(2);
+                }
+            };
             let res = if opts.accept {
                 match opts.pos.first() {
-                    Some(dir) => connect_accept(dir, &opts).await,
+                    Some(dir) => connect_accept(dir, &opts, discovery).await,
                     None => {
-                        eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>]");
+                        eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
                         return;
                     }
                 }
             } else {
                 match (opts.pos.first(), opts.pos.get(1)) {
-                    (Some(target), Some(dir)) => connect_dial(target, dir, &opts).await,
+                    (Some(target), Some(dir)) => connect_dial(target, dir, &opts, discovery).await,
                     _ => {
-                        eprintln!("usage: riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://…] [--metrics <path>]");
-                        eprintln!("       riftpipe connect --accept <dir> [--new-board] [--metrics <path>]");
+                        eprintln!("usage: riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://…] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
+                        eprintln!("       riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
                         return;
                     }
                 }
@@ -348,6 +396,31 @@ async fn main() {
             let port = flag_value(&args, "--port").and_then(|v| v.parse().ok()).unwrap_or(9000);
             if let Err(e) = riftpipe::app::signal::serve(port).await {
                 eprintln!("[signal] serve failed: {e}");
+            }
+        }
+        "pkarr-relay" => {
+            use riftpipe::net::pkarr_relay::LocalPkarrRelay;
+            let port = flag_value(&args, "--port").and_then(|v| v.parse().ok()).unwrap_or(0u16);
+            let bind = flag_value(&args, "--bind").unwrap_or_else(|| "127.0.0.1".into());
+            let addr = format!("{bind}:{port}");
+            if !riftpipe::net::pkarr_relay::is_loopback_bind(&addr) {
+                eprintln!(
+                    "[pkarr-relay] warning: binding {addr} beyond loopback — this is an in-memory test/self-hosting \
+                     relay (no auth, no persistence; anyone who can reach it can store up to {} records and \
+                     sees the IPs of peers that use it)",
+                    riftpipe::net::pkarr_relay::MAX_ENTRIES
+                );
+            }
+            match LocalPkarrRelay::spawn(&addr) {
+                Ok(r) => {
+                    println!("{}", r.url());
+                    eprintln!("[pkarr-relay] listening on {} (in-memory, no DHT) — ^C to stop", r.url());
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                Err(e) => {
+                    eprintln!("[pkarr-relay] failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         // Cross-stack bridge probe: connect to a browser peer via the signaling
@@ -377,14 +450,14 @@ async fn main() {
             eprintln!("  riftpipe text                # eg-walker convergence demo (offline)");
             eprintln!("  riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
             eprintln!("  riftpipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
-            eprintln!("  riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://127.0.0.1:9000] [--metrics <path>]");
+            eprintln!("  riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://127.0.0.1:9000] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
             eprintln!("                                      # tree-sync a dir with a peer. a mesh ticket (from `connect --accept`, or a");
             eprintln!("                                      # browser share link's hex ticket after '#') joins that folder's iroh-gossip");
             eprintln!("                                      # mesh natively — same protocol browsers speak, no signaling server. anything");
             eprintln!("                                      # else is a signaling connection-id — WebRTC via --signal (byte totals on exit)");
             eprintln!("                                      # --restricted [--name <text>]: joins a restricted board and asks for access");
             eprintln!("                                      # automatically — a signed request carrying <text> + a safety code to compare out-of-band");
-            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]...");
+            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]... [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
             eprintln!("                                      # host a gossip-mesh swarm for <dir>: prints a mesh ticket a browser OR CLI");
             eprintln!("                                      # peer joins with `connect <ticket> <dir>` — one protocol, N peers, no signaling.");
             eprintln!("                                      # <dir> is the same board across restarts (identity persists in <dir>/.riftpipe-host)");
@@ -394,6 +467,11 @@ async fn main() {
             eprintln!("                                      # --access viewer: anyone with the link can VIEW; only granted/approved devices edit (editor: anyone edits; restricted = --restricted)");
             eprintln!("                                      #   --access sets a board with no stored setting; after that `riftpipe access <dir> <mode>` changes it");
             eprintln!("                                      # --grant <id> authorizes a device at startup (get one via `device-id <dir>`)");
+            eprintln!("                                      # --discovery dht: find peers via a sealed board record on pkarr relays / BitTorrent DHT — nothing published to n0 DNS (relays still carry traffic)");
+            eprintln!("                                      #   (default n0; both = n0 DNS + the board record); --pkarr-relay <url> replaces the default relays, `none` = no relays");
+            eprintln!("                                      #   --direct-dht: also use the BitTorrent DHT directly (off by default). It binds a random UDP");
+            eprintln!("                                      #   port, contacts the public bootstrap hosts (router.bittorrent.com, dht.transmissionbt.com,");
+            eprintln!("                                      #   dht.libtorrent.org, relay.pkarr.org) and runs client-only: it answers/stores nothing for others");
             eprintln!("  riftpipe device-id <dir>            # print (creating if absent) this device's id for <dir> — share it to be --grant'ed");
             eprintln!("  riftpipe revoke <dir> <device-id>    # remove a device from a running restricted board (rotates the read key)");
             eprintln!("  riftpipe grant <dir> <device-id>     # authorize a device on a running restricted board");
@@ -404,6 +482,7 @@ async fn main() {
             eprintln!("  riftpipe serve <dir> [--port 8080]  # static-host a folder + SSE change events at /events");
             eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
+            eprintln!("  riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]   # tiny in-memory pkarr relay (tests / self-hosted board discovery)");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
@@ -516,7 +595,12 @@ async fn join(ticket: &str, file: &str, opts: &Opts) -> riftpipe::net::Result<()
 ///    and a browser peer's share link carries → join its iroh-gossip mesh (same
 ///    topic + wire frames browsers and CLI hosts speak; no signaling server);
 /// 3. anything else → a signaling connection-id (WebRTC via `--signal`).
-async fn connect_dial(target: &str, dir: &str, opts: &Opts) -> riftpipe::net::Result<()> {
+async fn connect_dial(
+    target: &str,
+    dir: &str,
+    opts: &Opts,
+    discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+) -> riftpipe::net::Result<()> {
     // A share link carries the ticket in its URL fragment (after the LAST '#').
     let target = target.rsplit('#').next().unwrap_or(target);
     if let Some((secret, addr)) = decode_mesh_ticket(target) {
@@ -530,7 +614,8 @@ async fn connect_dial(target: &str, dir: &str, opts: &Opts) -> riftpipe::net::Re
         let board = riftpipe_core::crypto::topic_from_secret(&secret);
         apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, board)?;
         eprintln!("[riftpipe] joining sealed board (host {}); syncing {}", addr.id, dir.display());
-        return riftpipe::sync::mesh::join_and_run(secret, addr, &dir, &mut peer, &mut rx, watcher.is_none()).await;
+        return riftpipe::sync::mesh::join_and_run_with(secret, addr, discovery, &dir, &mut peer, &mut rx, watcher.is_none())
+            .await;
     }
     // Connection-id path (WebRTC via signaling). There's no iroh Endpoint here,
     // so the tmux metrics side-car (which needs one for `connection_kind`)
@@ -727,7 +812,11 @@ fn decode_mesh_ticket(s: &str) -> Option<([u8; 32], iroh::EndpointAddr)> {
 /// in `<dir>/.riftpipe-host`); `--new-board` mints a new one. A `--restricted`
 /// host also resumes its trust log + epochs from
 /// `<dir>/.riftpipe-sync/<board>/auth.state`.
-async fn connect_accept(dir: &str, opts: &Opts) -> riftpipe::net::Result<()> {
+async fn connect_accept(
+    dir: &str,
+    opts: &Opts,
+    discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+) -> riftpipe::net::Result<()> {
     use riftpipe::sync::{mesh, tree};
     use std::time::Duration;
 
@@ -744,8 +833,14 @@ async fn connect_accept(dir: &str, opts: &Opts) -> riftpipe::net::Result<()> {
 
     // Go online (best-effort relay home) so the ticket dials cross-network.
     let peers = mesh::load_peer_book(&dir, board);
-    let conn =
-        mesh::MeshConn::join_with(mesh::JoinOpts { secret, bootstrap: None, secret_key: Some(sk), peers }).await?;
+    let conn = mesh::MeshConn::join_with(mesh::JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: Some(sk),
+        peers,
+        discovery,
+    })
+    .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
     let addr = local_addr(conn.endpoint()).await;
     let ticket = encode_mesh_ticket(&secret, &addr);

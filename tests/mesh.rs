@@ -11,6 +11,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use riftpipe::net::pkarr_relay::LocalPkarrRelay;
+use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, DiscoveryMode};
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
 use riftpipe::sync::tree::TreePeer;
 
@@ -464,6 +466,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk.clone()),
         peers: load_peer_book(&dh, topic),
+        discovery: Default::default(),
     })
     .await
     .expect("host join");
@@ -523,6 +526,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk2),
         peers: load_peer_book(&dh, topic),
+        discovery: Default::default(),
     })
     .await
     .expect("host restart join");
@@ -640,6 +644,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk),
         peers: load_peer_book(&dh, topic),
+        discovery: Default::default(),
     })
     .await
     .expect("host restart join");
@@ -1291,6 +1296,28 @@ async fn wait_state(dir: &std::path::Path, what: &str, pred: impl Fn(&serde_json
     .unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
+/// A local pkarr relay + a `dht`-mode discovery config that only uses it (no
+/// n0 DNS, no public relays).
+fn dht_discovery(relay: &LocalPkarrRelay) -> DiscoveryConfig {
+    DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![relay.url().into()]), ..Default::default() }
+}
+
+/// Wait until the relay's board record lists `id`.
+async fn wait_listed(relay: &LocalPkarrRelay, secret: &[u8; 32], id: iroh::EndpointId, what: &str) {
+    let key = board_key(secret).public();
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let rec = relay.get(&key).and_then(|p| open_packet(secret, &p));
+            if rec.is_some_and(|r| r.entries.iter().any(|e| e.id == *id.as_bytes())) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {what}"));
+}
+
 /// The general-access dial's **Viewer** mode over the real mesh: a plain link-holder
 /// and an identity that isn't a member both read the founder's board, but only the
 /// member's write lands anywhere; the non-member asks to edit, is approved through the
@@ -1528,4 +1555,205 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
     for d in [&df, &db, &dc] {
         std::fs::remove_dir_all(d).ok();
     }
+}
+
+/// `--discovery dht`: a joiner with NO bootstrap address finds the host purely
+/// through the sealed board record on a pkarr relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
+    let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&relay);
+    let dh = dir("rv-host");
+    let dj = dir("rv-joiner");
+    let secret = riftpipe_core::crypto::generate_secret();
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+
+    let host = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: None,
+        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        discovery: cfg.clone(),
+    })
+    .await
+    .expect("host join");
+    let host_id = host.endpoint().id();
+    let (_tx_h, mut rx_h) = push_file(&dh, "a.md", b"# from host\n");
+    let dh_task = dh.clone();
+    let host_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(host, &dh_task, &mut peer, &mut rx_h, false).await;
+    });
+    wait_listed(&relay, &secret, host_id, "host publishes the board record").await;
+
+    let joiner = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: None,
+        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        discovery: cfg,
+    })
+    .await
+    .expect("joiner join");
+    let (_tx_j, mut rx_j) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let dj_task = dj.clone();
+    let joiner_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(joiner, &dj_task, &mut peer, &mut rx_j, false).await;
+    });
+
+    wait_for(&[dj.join("a.md")], "joiner gets a.md via the board record").await;
+    assert_eq!(std::fs::read(dj.join("a.md")).unwrap(), b"# from host\n");
+
+    host_task.abort();
+    joiner_task.abort();
+    std::fs::remove_dir_all(&dh).ok();
+    std::fs::remove_dir_all(&dj).ok();
+}
+
+/// `--discovery dht`: once the ticket's host is gone, a new joiner holding only
+/// that (dead) ticket still reaches the board — the record lists an earlier
+/// joiner, which is the only peer that can supply `a.md`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
+    let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&relay);
+    let dh = dir("rvg-host");
+    let dj1 = dir("rvg-j1");
+    let dj2 = dir("rvg-j2");
+    let secret = riftpipe_core::crypto::generate_secret();
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+
+    let host = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: None,
+        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        discovery: cfg.clone(),
+    })
+    .await
+    .expect("host join");
+    let addr = dialable_addr(&host).await;
+    let ep_h = host.endpoint().clone();
+    let (_tx_h, mut rx_h) = push_file(&dh, "a.md", b"# from host\n");
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let dh_task = dh.clone();
+    let host_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        tokio::select! {
+            _ = riftpipe::sync::mesh::run(host, &dh_task, &mut peer, &mut rx_h, false) => {}
+            _ = stop_rx => {}
+        }
+    });
+
+    let j1 = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: Some(addr.clone()),
+        secret_key: None,
+        peers: load_peer_book(&dj1, topic),
+        discovery: cfg.clone(),
+    })
+    .await
+    .expect("j1 join");
+    let j1_id = j1.endpoint().id();
+    let (_tx_j1, mut rx_j1) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let dj1_task = dj1.clone();
+    let j1_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(j1, &dj1_task, &mut peer, &mut rx_j1, false).await;
+    });
+    wait_for(&[dj1.join("a.md")], "j1 gets a.md from the host").await;
+    wait_listed(&relay, &secret, j1_id, "j1 publishes itself into the board record").await;
+
+    let _ = stop.send(());
+    ep_h.close().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let (_tx_j2, mut rx_j2) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let dj2_task = dj2.clone();
+    let j2_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr, cfg, &dj2_task, &mut peer, &mut rx_j2, false)
+            .await;
+    });
+    wait_for(&[dj2.join("a.md")], "j2 gets a.md from j1, found via the board record").await;
+    assert_eq!(std::fs::read(dj2.join("a.md")).unwrap(), b"# from host\n");
+
+    host_task.abort();
+    j1_task.abort();
+    j2_task.abort();
+    std::fs::remove_dir_all(&dh).ok();
+    std::fs::remove_dir_all(&dj1).ok();
+    std::fs::remove_dir_all(&dj2).ok();
+}
+
+/// `connect --discovery dht`: after the CLI host exits, a new CLI joiner holding
+/// only its (now dead) ticket finds an earlier joiner through the board record
+/// on a local pkarr relay — and gets the host's file from it.
+#[test]
+fn cli_dht_discovery_finds_a_peer_after_the_host_exits() {
+    let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    // No --direct-dht: the BitTorrent DHT is opt-in, so this stays on the local relay only.
+    let flags: [&std::ffi::OsStr; 4] =
+        ["--discovery".as_ref(), "dht".as_ref(), "--pkarr-relay".as_ref(), relay.url().as_ref()];
+    let dh = dir("cdd-host");
+    let dj1 = dir("cdd-j1");
+    let dj2 = dir("cdd-j2");
+    std::fs::write(dh.join("a.md"), "# from the CLI host\n").unwrap();
+    let ticket_file = PathBuf::from(format!("{}.ticket", dh.display()));
+    let _ = std::fs::remove_file(&ticket_file);
+    let logs = [cli_log("cdd-host"), cli_log("cdd-j1"), cli_log("cdd-j2")];
+
+    let host = spawn_cli(&["connect".as_ref(), "--accept".as_ref(), dh.as_os_str()].iter().chain(&flags).copied().collect::<Vec<_>>(), &logs[0]);
+    wait_until("the host printed its ticket", POLL, || {
+        std::fs::read_to_string(&ticket_file).is_ok_and(|t| !t.trim().is_empty())
+    });
+    let ticket = std::fs::read_to_string(&ticket_file).unwrap();
+
+    let joiner = |dj: &PathBuf, log: &PathBuf| {
+        let args: Vec<&std::ffi::OsStr> =
+            ["connect".as_ref(), ticket.trim().as_ref(), dj.as_os_str()].into_iter().chain(flags).collect();
+        spawn_cli(&args, log)
+    };
+    let _j1 = joiner(&dj1, &logs[1]);
+    wait_until("j1 gets a.md from the host", POLL, || dj1.join("a.md").is_file());
+    wait_until("j1 published itself into the board record", POLL, || {
+        std::fs::read_to_string(&logs[1]).is_ok_and(|l| l.contains("[rendezvous] published board record"))
+    });
+
+    drop(host);
+    std::thread::sleep(Duration::from_secs(1));
+
+    let _j2 = joiner(&dj2, &logs[2]);
+    wait_until("j2 gets a.md from j1 (found via the board record)", POLL, || dj2.join("a.md").is_file());
+    let out2 = std::fs::read_to_string(&logs[2]).unwrap();
+    assert!(out2.contains("[rendezvous] found"), "j2 resolved the board record: {out2}");
+    assert!(
+        out2.contains("board record via 1 pkarr relay(s)\n") && !out2.contains("BitTorrent DHT"),
+        "the direct DHT stays off unless --direct-dht: {out2}"
+    );
+    assert_eq!(std::fs::read(dj2.join("a.md")).unwrap(), b"# from the CLI host\n");
+
+    for d in [&dh, &dj1, &dj2] {
+        std::fs::remove_dir_all(d).ok();
+    }
+    let _ = std::fs::remove_file(&ticket_file);
+    for l in &logs {
+        std::fs::remove_file(l).ok();
+    }
+}
+
+/// A typo'd `--discovery` fails fast (exit 2) before anything binds.
+#[test]
+fn cli_rejects_an_unknown_discovery_mode() {
+    let d = dir("cdd-bogus");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["connect".as_ref(), "--accept".as_ref(), d.as_os_str(), "--discovery".as_ref(), "bogus".as_ref()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "exits non-zero");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown --discovery"), "says why: {err}");
+    assert!(!d.join(".riftpipe-host").exists(), "nothing was hosted");
+    std::fs::remove_dir_all(&d).ok();
 }

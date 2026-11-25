@@ -42,6 +42,7 @@ const NONCE_LEN: usize = 24;
 const TOPIC_CONTEXT: &str = "riftpipe board topic v1";
 const EPOCH_CONTENT_CONTEXT: &str = "riftpipe epoch content v1";
 const AEAD_CONTEXT: &str = "riftpipe mesh aead v1";
+const RENDEZVOUS_AEAD_CONTEXT: &str = "riftpipe board rendezvous aead v1";
 
 /// A fresh random board secret. The caller persists it (a host, so the topic is
 /// stable across restarts) or reads it from a share link (a joiner).
@@ -77,6 +78,15 @@ impl MeshCipher {
     /// never yield the same AEAD key.
     pub fn from_epoch(epoch_key: &[u8; 32]) -> Self {
         let key = blake3::derive_key(EPOCH_CONTENT_CONTEXT, epoch_key);
+        let cipher = XChaCha20Poly1305::new(&Key::from(key));
+        MeshCipher { cipher }
+    }
+
+    /// Content cipher for the board rendezvous record (`core::rendezvous`): a
+    /// domain-separated KDF of the board secret, independent of the topic and
+    /// the mesh-frame AEAD key derived from the same secret.
+    pub fn from_rendezvous(secret: &[u8; SECRET_LEN]) -> Self {
+        let key = blake3::derive_key(RENDEZVOUS_AEAD_CONTEXT, secret);
         let cipher = XChaCha20Poly1305::new(&Key::from(key));
         MeshCipher { cipher }
     }

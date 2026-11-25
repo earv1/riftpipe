@@ -31,6 +31,8 @@ pub mod iroh_link;
 pub mod opfs;
 /// The browser WebAuthn ceremony for passkey device-linking (passkeySupported/claimWithPasskey/linkWithPasskey).
 pub mod passkey;
+/// Board rendezvous record for browser peers (`setDiscovery`) — find peers with no n0 DNS.
+pub mod rendezvous;
 /// Per-file sync of a shared file tree over an established WebRTC link.
 pub mod tree_sync;
 

@@ -3,8 +3,8 @@
 This document describes **who can read and write a shared riftpipe board**, what
 is enforced cryptographically, and what is not yet. It is deliberately honest
 about the boundary: a board is **sealed to link-holders** — outsiders, the relay,
-and a DHT are locked out — but among link-holders there is not yet any authorship
-or read/write distinction.
+and the nodes storing its DHT record are locked out — but among link-holders
+there is not yet any authorship or read/write distinction.
 
 Diagrams here are generated from [`likec4/security.likec4`](likec4/security.likec4)
 via `npm run diagrams` — edit the model, not the images.
@@ -16,8 +16,8 @@ via `npm run diagrams` — edit the model, not the images.
   per-person access.
 - **But only link-holders can find or read a board.** The gossip topic is
   `H(secret)` and every message is AEAD-sealed with a key derived from the same
-  secret — so a stranger who only learns the host's public key (or, later, a DHT)
-  cannot derive the topic, and the relay carries only ciphertext. (Shipped as
+  secret — so a stranger who only learns the host's public key (or a node storing
+  the DHT record) cannot derive the topic, and the relay carries only ciphertext. (Shipped as
   `PROTOCOL_VERSION` 2; the secret rides the link fragment.)
 - **Among holders there is not yet any authenticity.** One shared symmetric key
   means any *holder* can still forge messages attributed to other peers, freeze a
@@ -59,10 +59,11 @@ approval, no viewer/editor distinction — yet.
 A board is an [iroh-gossip](https://github.com/n0-computer/iroh-gossip) topic, and
 the `TopicId` is **`blake3::derive_key("…topic…", secret)`** — a one-way function
 of the secret. A stranger who learns the host's public `EndpointId` (which
-discovery infrastructure sees, and which a DHT would broadcast) *cannot* derive
-the topic, so they can't find the board. This is Hypercore's
-`discoveryKey = hash(publicKey)` idea, applied to our gossip topic — and it means
-the upcoming DHT/pkarr discovery work no longer widens the attack surface.
+n0's discovery infrastructure sees) *cannot* derive the topic, so they can't find
+the board. This is Hypercore's `discoveryKey = hash(publicKey)` idea, applied to
+our gossip topic. The DHT record (`--discovery dht|both`, below) follows the same
+rule: it lives under a key derived from the secret, never under an EndpointId,
+and its content is sealed — so it doesn't widen the attack surface either.
 
 ### Every frame is sealed
 
@@ -112,6 +113,57 @@ relay only ever saw ciphertext in transit; the app-layer sealing additionally
 blinds the relay to the *topic* and makes the content unreadable even to a peer
 that reaches the swarm on a guessed address. The relay still sees **connection
 metadata** (which endpoints talk, when).
+
+### Discovery metadata (`--discovery`)
+
+How peers find each other is a separate metadata question from what they say.
+`connect --discovery n0|dht|both` (browser: `setDiscovery`, kanban `?discovery=`)
+picks it; `n0` is the default.
+
+| Party | `n0` (default) | `dht` | `both` |
+|---|---|---|---|
+| **n0 DNS** (`dns.iroh.link`) | every endpoint's id, relay URL and IP (it publishes), plus every lookup by id | **nothing** | as `n0` |
+| **n0 relays** | which ids connect, and when | same | same |
+| **pkarr relay operator** (default `pkarr.pubky.app`, `relay.pkarr.org`, or `--pkarr-relay`) | nothing | a blinded key, a fixed-size 600-byte ciphertext, when it changes, and the client IPs that read/write it | as `dht` |
+| **BitTorrent-DHT nodes** — only with `--direct-dht` (native, opt-in) | nothing | as the relay operator, plus our UDP address on the DHT | as `dht` |
+| **Link holders** (incl. revoked devices) | — | can read the record and overwrite or blank it | as `dht` |
+
+- **The record key is blinded.** It is `derive_key("riftpipe board rendezvous key
+  v1", secret)`: someone who knows a host's EndpointId can't work out where its
+  board's record lives, and nothing is published under any EndpointId. The
+  content (≤ 6 members' ids, one relay URL and ≤ 3 IP addresses each) is
+  XChaCha20-Poly1305-sealed under a separate key derived from the same secret.
+- **The record's size is constant.** The plaintext is zero-padded before sealing,
+  so every record is exactly 600 bytes of ciphertext whatever the member count or
+  address mix.
+- **IP-level co-membership is visible** to a relay operator or DHT node that sees
+  several clients touch the same key — the key is opaque, but the requests are not.
+- **The direct BitTorrent DHT is opt-in** (`connect --direct-dht`, native only;
+  pkarr relays are the default backend). When on, the CLI binds a random UDP
+  port on all interfaces, resolves and contacts the crate's public bootstrap
+  hosts (`router.bittorrent.com`, `dht.transmissionbt.com`, `dht.libtorrent.org`,
+  `relay.pkarr.org`) and then arbitrary DHT nodes, and runs **client-only**: a
+  deny-all request filter means it never answers, routes or stores anything for
+  other DHT users, even if the library's adaptive mode promotes it to server
+  mode. The nodes it queries see our IP and the blinded key.
+- **The signing key is shared by every link holder**, including a device that was
+  revoked from a restricted board (the record follows the board secret, and
+  revocation doesn't rotate it). Such a holder can read the member list and can
+  overwrite or blank the record. That is a **rendezvous denial of service only**:
+  the ticket's host address and gossip's own address exchange still work, and the
+  record never carries content or keys.
+- **Packet sequence numbers outrun skewed clocks.** A publish is signed with
+  `max(now, newest stored packet + 1)`, so one member whose clock runs fast
+  can't lock the others out of the record; entries stamped more than 60 s in
+  the future or older than 30 min are dropped when resolving.
+- **Discovery settings are per peer, not per link.** A CLI joining a browser's
+  `?discovery=dht` share link ignores those query parameters and uses its own
+  `--discovery` (default `n0`) — pass `--discovery dht` to keep n0 DNS out.
+- **`?pkarr=` on a link can be rewritten** by whoever forwards the link. The record
+  stays sealed (the relay can't read or forge members), but the substituted relay
+  learns the IPs of the members that use it and when they're online — the same
+  metadata a default relay sees. Share links over a channel you trust, or set
+  `VITE_PKARR_RELAYS` at build time.
 
 ## Restricted boards: epoch-sealed content
 
@@ -439,7 +491,8 @@ the shipped sealing model was built from.
 1. **Blind the rendezvous layer** — derive the discovery/topic id from a one-way
    function of a secret the discovery infrastructure never sees (Hypercore's
    `hash(publicKey)`; y-webrtc's password-encrypted signaling; Keyhive's
-   ciphertext-only sync servers). *Shipped* as `topic = H(secret)` + AEAD frames.
+   ciphertext-only sync servers). *Shipped* as `topic = H(secret)` + AEAD frames,
+   and the same for the DHT record's key (see *Discovery metadata* above).
 2. **Split read from write** — the write key is always a *signing* key, which buys
    authenticity for free. *Not yet:* riftpipe currently has one secret = full
    access, like Cabal and passwordless y-webrtc. This is the signing follow-on.

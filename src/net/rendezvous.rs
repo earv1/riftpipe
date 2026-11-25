@@ -1,0 +1,655 @@
+//! Native driver for the board rendezvous record (`riftpipe_core::rendezvous`
+//! holds the record format, crypto and pacing policy; this module does the I/O).
+//!
+//! In `--discovery dht|both`, every mesh peer:
+//!   * resolves the board's sealed record from each backend at session start and
+//!     whenever its mesh has lost all neighbours ([`Rendezvous::want_peers`]),
+//!     seeds the listed addresses into the endpoint's `MemoryLookup` and asks
+//!     gossip to join them;
+//!   * publishes itself into the record (resolve → merge self first → seal →
+//!     PUT everywhere), re-checks ~3 s later that a concurrent publisher didn't
+//!     overwrite it, and repeats every ~5 min or when its address changes.
+//!
+//! The record lives under a key derived from the board secret, never under an
+//! EndpointId, so in `dht` mode nothing about this endpoint reaches n0's DNS.
+//! Backends are pkarr relays (HTTP GET/PUT of a signed packet; the default) and,
+//! opt-in with `--direct-dht`, a client-only BitTorrent-DHT node (`net::dht`),
+//! started on a blocking thread so a slow bootstrap never stalls the mesh.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, TransportAddr};
+use iroh_dns::pkarr::{SignedPacket, Timestamp};
+use iroh_gossip::GossipSender;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::time::{interval, MissedTickBehavior};
+
+pub use riftpipe_core::rendezvous::DiscoveryMode;
+use riftpipe_core::rendezvous::{
+    bep44_signable, fingerprint, open_txt, publish_seq_us, relays_or_default, seal_txt, signing_seed, Entry,
+    PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME,
+    VERIFY_DELAY_MS,
+};
+
+use super::dht::DirectDht;
+use super::{anyerr, Result};
+
+/// A DHT get/put walks the network (tens of hops), so it gets longer than a relay.
+const DHT_TIMEOUT_MS: u64 = 30_000;
+/// Starting the DHT resolves its bootstrap hosts synchronously; give up after this.
+const DHT_START_TIMEOUT_MS: u64 = 20_000;
+
+/// How a mesh endpoint finds its peers (`connect --discovery/--pkarr-relay`).
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryConfig {
+    pub mode: DiscoveryMode,
+    /// `None` = `DEFAULT_PKARR_RELAYS`; `Some(vec![])` = no relays.
+    pub pkarr_relays: Option<Vec<String>>,
+    /// Also put/get the record on the BitTorrent DHT directly (native only,
+    /// opt-in: `--direct-dht`). The node is client-only (see `net::dht`).
+    pub direct_dht: bool,
+}
+
+impl DiscoveryConfig {
+    pub fn relay_urls(&self) -> Vec<String> {
+        relays_or_default(&self.pkarr_relays)
+    }
+}
+
+/// The endpoint builder for `cfg.mode`: `n0`/`both` = `presets::N0` (publish +
+/// resolve via n0 DNS); `dht` = no address lookup service at all, but still the
+/// default (n0) relays for NAT traversal.
+pub fn endpoint_builder(cfg: &DiscoveryConfig) -> iroh::endpoint::Builder {
+    if cfg.mode.uses_n0() {
+        Endpoint::builder(presets::N0)
+    } else {
+        Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
+    }
+}
+
+/// The key the board record is signed and stored under (derived from the board
+/// secret; shared by every link holder).
+pub fn board_key(secret: &[u8; 32]) -> SecretKey {
+    SecretKey::from_bytes(&signing_seed(secret))
+}
+
+/// Our record entry: the first relay URL, then up to 3 IP addresses (custom
+/// transports never enter the record), trimmed from the end (IPs first, then
+/// the relay) until the encoding fits `MAX_ENTRY_ADDR_LEN`.
+pub fn entry_of(addr: &EndpointAddr, now_ms: u64) -> Entry {
+    let relay = addr.addrs.iter().filter(|a| a.is_relay()).take(1);
+    let ips = addr.addrs.iter().filter(|a| a.is_ip()).take(3);
+    let mut addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
+    let mut bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
+    while bytes.len() > MAX_ENTRY_ADDR_LEN {
+        addrs.pop();
+        bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
+    }
+    Entry { id: *addr.id.as_bytes(), addr: bytes, seen_ms: now_ms }
+}
+
+/// The dialable address an entry describes (`None` if malformed).
+pub fn addr_of(e: &Entry) -> Option<EndpointAddr> {
+    let id = EndpointId::from_bytes(&e.id).ok()?;
+    let addrs: Vec<TransportAddr> = postcard::from_bytes(&e.addr).ok()?;
+    Some(EndpointAddr::from_parts(id, addrs))
+}
+
+/// Open the record inside a signed packet (`None` if absent or not sealed with `secret`).
+pub fn open_packet(secret: &[u8; 32], p: &SignedPacket) -> Option<Record> {
+    open_txt(secret, &p.txt_records(TXT_NAME))
+}
+
+/// Where the record is stored.
+#[derive(Clone)]
+pub enum Backend {
+    /// A pkarr relay (HTTP GET/PUT `{url}/{z32 key}`).
+    Relay(PkarrRelayClient),
+    /// A direct BitTorrent-DHT client (BEP-44 mutable item under the board key).
+    Dht(Arc<DirectDht>),
+}
+
+impl Backend {
+    /// The stored packet; `None` on a miss (404), an error, or a timeout.
+    pub async fn get(&self, key: PublicKey) -> Option<SignedPacket> {
+        match self {
+            Backend::Relay(c) => tokio::time::timeout(Duration::from_millis(BACKEND_TIMEOUT_MS), c.resolve(key))
+                .await
+                .ok()?
+                .ok(),
+            Backend::Dht(d) => tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.get(&key)).await.ok()?,
+        }
+    }
+
+    pub async fn put(&self, p: &SignedPacket) -> Result<()> {
+        match self {
+            Backend::Relay(c) => tokio::time::timeout(Duration::from_millis(BACKEND_TIMEOUT_MS), c.publish(p))
+                .await
+                .map_err(|_| anyerr("pkarr relay timed out"))?
+                .map_err(anyerr),
+            Backend::Dht(d) => tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.put(p))
+                .await
+                .map_err(|_| anyerr("BitTorrent DHT timed out"))?,
+        }
+    }
+}
+
+/// One relay backend per parseable URL; bad URLs (or a closed endpoint) are
+/// skipped with a log line.
+pub fn relay_backends(ep: &Endpoint, urls: &[String]) -> Vec<Backend> {
+    let mut out = Vec::new();
+    for u in urls {
+        let url = match url::Url::parse(u) {
+            Ok(url) => url,
+            Err(e) => {
+                eprintln!("[rendezvous] skipping pkarr relay {u}: {e}");
+                continue;
+            }
+        };
+        let dns = match ep.dns_resolver() {
+            Ok(dns) => dns.clone(),
+            Err(e) => {
+                eprintln!("[rendezvous] skipping pkarr relay {u}: {e}");
+                continue;
+            }
+        };
+        out.push(Backend::Relay(PkarrRelayClient::new(url, ep.tls_config().clone(), dns)));
+    }
+    out
+}
+
+/// The union of the fresh entries ([`Record::retain_fresh`]) in every backend's
+/// record, plus the newest packet timestamp (µs) seen under the board key —
+/// sealed by us or not — which the next publish must beat.
+async fn resolve_with_seq(backends: &[Backend], secret: &[u8; 32]) -> (Record, Option<u64>) {
+    let key = board_key(secret).public();
+    let now = now_ms();
+    let mut rec = Record::default();
+    let mut newest: Option<u64> = None;
+    for b in backends {
+        let Some(p) = b.get(key).await else { continue };
+        newest = newest.max(Some(p.timestamp().as_micros()));
+        if let Some(mut r) = open_packet(secret, &p) {
+            r.retain_fresh(now);
+            rec.union(r);
+        }
+    }
+    (rec, newest)
+}
+
+/// The union of the fresh entries in every backend's record (empty if none has one).
+pub async fn resolve_once(backends: &[Backend], secret: &[u8; 32]) -> Record {
+    resolve_with_seq(backends, secret).await.0
+}
+
+/// Sign the sealed `txt` under the board key with sequence number
+/// `publish_seq_us(now, newest_seen_us)`: never below a packet already stored,
+/// even one written by a peer whose clock runs ahead of ours.
+pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket> {
+    let key = board_key(secret);
+    let draft = SignedPacket::from_txt_strings(&key, TXT_NAME, txt, RECORD_TTL_S).map_err(anyerr)?;
+    let now_us = draft.timestamp().as_micros();
+    let seq = publish_seq_us(now_us, newest_seen_us);
+    if seq == now_us {
+        return Ok(draft);
+    }
+    let sig = key.sign(&bep44_signable(seq, draft.encoded_packet()));
+    let p = SignedPacket::from_parts_unchecked(
+        key.public().as_bytes(),
+        &sig.to_bytes(),
+        Timestamp::from_micros(seq),
+        draft.encoded_packet(),
+    )
+    .map_err(anyerr)?;
+    SignedPacket::from_bytes(p.as_bytes()).map_err(anyerr)
+}
+
+/// Resolve, put `me` first, seal, sign (beating the newest stored packet), and
+/// PUT to every backend. Returns `(backends that accepted, peers listed)`;
+/// `Err` if none accepted.
+pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
+    let (mut rec, newest) = resolve_with_seq(backends, secret).await;
+    let now = now_ms();
+    rec.upsert(entry_of(me, now), now);
+    let txt = seal_txt(secret, &rec).map_err(anyerr)?;
+    let packet = sign_record(secret, &txt, newest)?;
+    let mut accepted = 0;
+    let mut last_err = None;
+    for b in backends {
+        match b.put(&packet).await {
+            Ok(()) => accepted += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if accepted == 0 {
+        return Err(last_err.unwrap_or_else(|| anyerr("no backends")));
+    }
+    Ok((accepted, rec.entries.len()))
+}
+
+/// [`publish_once`], then resolve again after `VERIFY_DELAY_MS`: our entry
+/// missing means a concurrent publisher overwrote us (the key is shared), which
+/// counts as a failure so the schedule retries.
+async fn publish_and_verify(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
+    let out = publish_once(backends, secret, me).await?;
+    tokio::time::sleep(Duration::from_millis(VERIFY_DELAY_MS)).await;
+    let rec = resolve_once(backends, secret).await;
+    if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
+        return Err(anyerr("clobbered by a concurrent publish"));
+    }
+    Ok(out)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The running publish/resolve task for one joined board; dropping it stops the task.
+pub struct Rendezvous {
+    want: UnboundedSender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Rendezvous {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Rendezvous {
+    /// Start the board-record task, or `None` when `cfg.mode` doesn't use the
+    /// record or no backend is usable. Resolves once immediately.
+    pub fn spawn(
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
+        sender: GossipSender,
+        secret: [u8; 32],
+        cfg: &DiscoveryConfig,
+    ) -> Option<Rendezvous> {
+        if !cfg.mode.uses_rendezvous() {
+            return None;
+        }
+        let mut backends = relay_backends(&endpoint, &cfg.relay_urls());
+        if backends.is_empty() && !cfg.direct_dht {
+            eprintln!("[rendezvous] no usable backends (no pkarr relays, BitTorrent DHT off) — board record disabled");
+            return None;
+        }
+        eprintln!(
+            "[discovery] mode={} — board record via {} pkarr relay(s){}",
+            cfg.mode.as_str(),
+            backends.len(),
+            if cfg.direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
+        );
+        let (want, mut want_rx) = unbounded_channel::<()>();
+        let _ = want.send(());
+        let rewant = want.clone();
+        // Off the async workers: `Dht::client()` resolves its bootstrap hosts synchronously.
+        let mut dht_start = cfg.direct_dht.then(|| {
+            Box::pin(async {
+                let start = tokio::task::spawn_blocking(DirectDht::start);
+                match tokio::time::timeout(Duration::from_millis(DHT_START_TIMEOUT_MS), start).await {
+                    Ok(Ok(dht)) => dht,
+                    Ok(Err(_)) => None,
+                    Err(_) => {
+                        eprintln!("[rendezvous] BitTorrent DHT start timed out");
+                        None
+                    }
+                }
+            })
+        });
+        let task = tokio::spawn(async move {
+            let me = endpoint.id();
+            let mut sched = PublishSchedule::new(now_ms(), rand::random::<u64>());
+            let mut gate = ResolveGate::new();
+            let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
+            let mut last: Option<(bool, usize)> = None;
+            let mut tick = interval(Duration::from_millis(TICK_MS));
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    // A want (resolve) beats a due publish: the first resolve must not
+                    // wait behind a whole publish-and-verify (a joiner whose ticket
+                    // host is gone has no other way to find peers).
+                    biased;
+                    w = want_rx.recv() => {
+                        if w.is_none() {
+                            break;
+                        }
+                        while want_rx.try_recv().is_ok() {}
+                        // Nothing to ask yet (the DHT is still starting): it re-wants when up.
+                        if backends.is_empty() || !gate.allow(now_ms()) {
+                            continue;
+                        }
+                        let rec = resolve_once(&backends, &secret).await;
+                        let mut ids = Vec::new();
+                        let mut new = 0;
+                        for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
+                            if let Some(addr) = addr_of(e) {
+                                ids.push(addr.id);
+                                lookup.add_endpoint_info(addr);
+                                if known.insert(e.id) {
+                                    new += 1;
+                                }
+                            }
+                        }
+                        gate.on_found(new);
+                        if !ids.is_empty() {
+                            eprintln!("[rendezvous] found {} peer(s) in the board record", ids.len());
+                            if let Err(e) = sender.join_peers(ids).await {
+                                eprintln!("[rendezvous] join_peers failed: {e}");
+                            }
+                        }
+                    }
+                    dht = async { dht_start.as_mut().expect("guarded").await }, if dht_start.is_some() => {
+                        dht_start = None;
+                        match dht {
+                            Some(dht) => {
+                                backends.push(Backend::Dht(dht));
+                                eprintln!("[rendezvous] BitTorrent DHT ready (client-only)");
+                                let _ = rewant.send(());
+                            }
+                            None if backends.is_empty() => {
+                                eprintln!(
+                                    "[rendezvous] no usable backends (no pkarr relays, BitTorrent DHT failed to start) — board record disabled"
+                                );
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if backends.is_empty() {
+                            continue;
+                        }
+                        let addr = endpoint.addr();
+                        let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
+                        if !sched.due(now_ms(), fp) {
+                            continue;
+                        }
+                        let result = publish_and_verify(&backends, &secret, &addr).await;
+                        let now = now_ms();
+                        sched.on_result(now, fp, result.is_ok());
+                        match result {
+                            Ok((accepted, listed)) => {
+                                if last != Some((true, listed)) {
+                                    eprintln!(
+                                        "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{} backend(s)",
+                                        backends.len()
+                                    );
+                                }
+                                last = Some((true, listed));
+                            }
+                            Err(e) => {
+                                if !matches!(last, Some((false, _))) {
+                                    eprintln!(
+                                        "[rendezvous] publish failed: {e} — retrying in {}s",
+                                        sched.retry_in_ms(now) / 1000
+                                    );
+                                }
+                                last = Some((false, 0));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Some(Rendezvous { want, task })
+    }
+
+    /// Ask for a resolve (paced by `ResolveGate`): the mesh lost every neighbour.
+    pub fn want_peers(&self) {
+        let _ = self.want.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::pkarr_relay::LocalPkarrRelay;
+    use riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS;
+
+    async fn local_endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal).bind().await.expect("bind")
+    }
+
+    fn secret() -> [u8; 32] {
+        rand::random()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_then_resolve_round_trips() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        let (accepted, listed) = publish_once(&backends, &s, &ep.addr()).await.unwrap();
+        assert_eq!((accepted, listed), (1, 1));
+        let rec = resolve_once(&backends, &s).await;
+        assert_eq!(rec.entries.len(), 1);
+        assert_eq!(rec.entries[0].id, *ep.id().as_bytes());
+        let addr = addr_of(&rec.entries[0]).expect("decodes");
+        assert_eq!(addr.id, ep.id());
+        assert_eq!(relay.len(), 1);
+        assert!(relay.get(&board_key(&s).public()).and_then(|p| open_packet(&s, &p)).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_publishers_merge() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (a, b) = (local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&a, &[relay.url().to_string()]);
+        let s = secret();
+        publish_once(&backends, &s, &a.addr()).await.unwrap();
+        // pkarr packets are timestamped in µs; a later publish must be strictly newer.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let (_, listed) = publish_once(&backends, &s, &b.addr()).await.unwrap();
+        assert_eq!(listed, 2);
+        let rec = resolve_once(&backends, &s).await;
+        let ids: Vec<_> = rec.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![*b.id().as_bytes(), *a.id().as_bytes()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_secret_resolves_nothing() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        publish_once(&backends, &secret(), &ep.addr()).await.unwrap();
+        assert!(resolve_once(&backends, &secret()).await.entries.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_on_empty_relay_is_empty() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        assert!(resolve_once(&backends, &secret()).await.entries.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_entries_drop_out() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        // An older publish by someone else, last seen 31 minutes ago.
+        let old = local_endpoint().await;
+        let stale = Entry { seen_ms: now_ms() - ENTRY_MAX_AGE_MS - 60_000, ..entry_of(&old.addr(), 0) };
+        let txt = seal_txt(&s, &Record { entries: vec![stale] }).unwrap();
+        let p = SignedPacket::from_txt_strings(&board_key(&s), TXT_NAME, &txt, RECORD_TTL_S).unwrap();
+        backends[0].put(&p).await.unwrap();
+        let stored = relay.get(&board_key(&s).public()).and_then(|p| open_packet(&s, &p)).unwrap();
+        assert_eq!(stored.entries.len(), 1, "the relay still holds the stale entry");
+        assert!(resolve_once(&backends, &s).await.entries.is_empty(), "resolve drops it");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let (_, listed) = publish_once(&backends, &s, &ep.addr()).await.unwrap();
+        assert_eq!(listed, 1);
+        let rec = resolve_once(&backends, &s).await;
+        assert_eq!(rec.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![*ep.id().as_bytes()]);
+    }
+
+    /// Store `entries` sealed under `s`'s board key, signed with sequence `seq_us`.
+    async fn store(backends: &[Backend], s: &[u8; 32], entries: Vec<Entry>, seq_us: Option<u64>) {
+        let txt = seal_txt(s, &Record { entries }).unwrap();
+        backends[0].put(&sign_record(s, &txt, seq_us).unwrap()).await.unwrap();
+    }
+
+    /// A peer whose clock runs an hour fast stored the newest packet: our
+    /// publish must still be accepted (sequence = its timestamp + 1), not
+    /// refused as older until our clock catches up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_beats_a_packet_from_a_fast_clock() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, fast) = (local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        let hour_ahead_us = (now_ms() + 3_600_000) * 1_000;
+        store(&backends, &s, vec![entry_of(&fast.addr(), now_ms())], Some(hour_ahead_us)).await;
+        publish_once(&backends, &s, &ep.addr()).await.expect("publish despite the fast clock");
+        let p = relay.get(&board_key(&s).public()).unwrap();
+        assert!(p.timestamp().as_micros() > hour_ahead_us);
+        let ids: Vec<_> = open_packet(&s, &p).unwrap().entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![*ep.id().as_bytes(), *fast.id().as_bytes()]);
+    }
+
+    /// A replayed old record, or one stamped far in the future, seeds no peers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_drops_stale_and_future_entries() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, a, b, c) = (local_endpoint().await, local_endpoint().await, local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        let now = now_ms();
+        let entries = vec![
+            entry_of(&a.addr(), now + 3_600_000),
+            entry_of(&b.addr(), now - riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS - 1_000),
+            entry_of(&c.addr(), now - 1_000),
+        ];
+        store(&backends, &s, entries, None).await;
+        let ids: Vec<_> = resolve_once(&backends, &s).await.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![*c.id().as_bytes()]);
+    }
+
+    #[test]
+    fn entry_of_caps_a_huge_relay_url() {
+        let id = SecretKey::generate().public();
+        let relay: iroh::RelayUrl = format!("https://{}.example.com/", "r".repeat(1_000)).parse().unwrap();
+        let ip = TransportAddr::Ip("10.0.0.1:1234".parse().unwrap());
+        let e = entry_of(&EndpointAddr::from_parts(id, [TransportAddr::Relay(relay.clone()), ip.clone()]), 1);
+        assert!(e.addr.len() <= MAX_ENTRY_ADDR_LEN, "{} bytes", e.addr.len());
+        assert!(seal_txt(&[1; 32], &Record { entries: vec![e] }).is_ok());
+        // A normal address is kept whole.
+        let short: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh-canary.iroh.link./".parse().unwrap();
+        let addr = EndpointAddr::from_parts(id, [TransportAddr::Relay(short), ip]);
+        assert_eq!(addr_of(&entry_of(&addr, 1)), Some(addr));
+    }
+
+    /// A full record (6 members, realistic relay + 3 IPv4/IPv6 addresses each)
+    /// still signs into a pkarr packet under the 1000-byte DNS limit.
+    #[test]
+    fn a_full_record_fits_a_signed_packet() {
+        let relay: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh-canary.iroh.link./".parse().unwrap();
+        let entries: Vec<Entry> = (0..6u16)
+            .map(|i| {
+                let addrs = [
+                    TransportAddr::Relay(relay.clone()),
+                    TransportAddr::Ip(format!("192.168.1.{i}:5{i}000").parse().unwrap()),
+                    TransportAddr::Ip(format!("[2001:db8::{i}:1]:5{i}001").parse().unwrap()),
+                    TransportAddr::Ip(format!("[fe80::{i}:2]:5{i}002").parse().unwrap()),
+                ];
+                entry_of(&EndpointAddr::from_parts(SecretKey::generate().public(), addrs), 1_000 + i as u64)
+            })
+            .collect();
+        let s = secret();
+        let p = sign_record(&s, &seal_txt(&s, &Record { entries }).unwrap(), None).expect("fits");
+        assert!(p.encoded_packet().len() <= 1000, "{} bytes", p.encoded_packet().len());
+        assert!(!open_packet(&s, &p).unwrap().entries.is_empty());
+    }
+
+    /// At spawn both the initial want and the first publish tick are ready; the
+    /// resolve must run first, so a listed peer is seeded well before a
+    /// publish-and-verify (≥ VERIFY_DELAY_MS) could finish.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_resolve_runs_before_the_first_publish() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, peer) = (local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        store(&backends, &s, vec![entry_of(&peer.addr(), now_ms())], None).await;
+        let gossip = iroh_gossip::Gossip::builder().spawn(ep.clone());
+        let (sender, _receiver) =
+            gossip.subscribe(iroh_gossip::TopicId::from_bytes([8; 32]), vec![]).await.unwrap().split();
+        // Our address is known, so the first tick has a publish due.
+        while ep.addr().addrs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let lookup = MemoryLookup::new();
+        let cfg = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![relay.url().into()]), ..Default::default() };
+        let _r = Rendezvous::spawn(ep.clone(), lookup.clone(), sender, s, &cfg).expect("spawns");
+        let deadline = std::time::Instant::now() + Duration::from_millis(VERIFY_DELAY_MS / 2);
+        while lookup.get_endpoint_info(peer.id()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the first resolve waited behind a publish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `dht` mode's endpoint has exactly one address-lookup service — our
+    /// MemoryLookup — so nothing publishes to or resolves via n0 DNS; `n0`
+    /// mode adds n0's pkarr publisher and DNS resolver on top.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_mode_binds_no_n0_lookup_services() {
+        let services = |mode| async move {
+            let cfg = DiscoveryConfig { mode, ..Default::default() };
+            let ep = endpoint_builder(&cfg)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .address_lookup(MemoryLookup::new())
+                .bind()
+                .await
+                .expect("bind");
+            let n = ep.address_lookup().expect("open").len();
+            ep.close().await;
+            n
+        };
+        assert_eq!(services(DiscoveryMode::Dht).await, 1, "only the MemoryLookup");
+        assert!(services(DiscoveryMode::N0).await > 1, "n0 mode adds n0's lookup services");
+    }
+
+    /// A backend that accepts the connection and never answers costs one
+    /// BACKEND_TIMEOUT_MS, and the other backends' records still come through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unresponsive_backend_times_out() {
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hole = format!("http://{}", blackhole.local_addr().unwrap());
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, peer) = (local_endpoint().await, local_endpoint().await);
+        let s = secret();
+        store(&relay_backends(&ep, &[relay.url().to_string()]), &s, vec![entry_of(&peer.addr(), now_ms())], None).await;
+        let backends = relay_backends(&ep, &[hole, relay.url().to_string()]);
+        let started = std::time::Instant::now();
+        let rec = resolve_once(&backends, &s).await;
+        let took = started.elapsed();
+        assert_eq!(rec.entries.len(), 1, "the working relay's record still resolves");
+        assert!(took >= Duration::from_millis(BACKEND_TIMEOUT_MS), "waited on the black hole: {took:?}");
+        assert!(took < Duration::from_millis(BACKEND_TIMEOUT_MS + 5_000), "bounded by the timeout: {took:?}");
+        drop(blackhole);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawn_is_none_in_n0_mode_or_without_relays() {
+        let ep = local_endpoint().await;
+        let gossip = iroh_gossip::Gossip::builder().spawn(ep.clone());
+        let topic = gossip.subscribe(iroh_gossip::TopicId::from_bytes([7; 32]), vec![]).await.unwrap();
+        let (sender, _receiver) = topic.split();
+        let n0 = DiscoveryConfig::default();
+        assert!(Rendezvous::spawn(ep.clone(), MemoryLookup::new(), sender.clone(), secret(), &n0).is_none());
+        let none = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), ..Default::default() };
+        assert!(Rendezvous::spawn(ep.clone(), MemoryLookup::new(), sender, secret(), &none).is_none());
+    }
+}

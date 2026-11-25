@@ -25,6 +25,12 @@ riftpipe.io/.sh available. "Open a rift, pipe through it.")
   containing the word "main") — the user pushes branches and merges PRs. Claude
   does not commit on `main`; current work is left in the working tree.
 - Local dir renamed to `riftpipe/` (this file moved with it).
+- Branch `discovery`: board-record discovery (`connect --discovery
+  n0|dht|both`, `--pkarr-relay <url>|none`, `--direct-dht` (opt-in, client-only); browser
+  `setDiscovery`, kanban `?discovery=`/`?pkarr=`). `n0` is still the default;
+  no wire/`PROTOCOL_VERSION` change. Real-network checks are ignored tests:
+  `cargo test --test rendezvous_real -- --ignored`, `cargo test --test dht_real
+  -- --ignored`. See roadmap item 3 and SECURITY.md "Discovery metadata".
 
 ## How to build / run
 ```sh
@@ -42,7 +48,9 @@ a keyless joiner auto-asks for access) ·
 `riftpipe requests|approve|members <dir>` (the running restricted peer's
 pending requests / approve by safety code or id / member list) ·
 `riftpipe serve <dir> [--port]` (generic static host + SSE change events) ·
-`riftpipe signal [--port]`. The kanban app has **no server** — its board
+`riftpipe signal [--port]` ·
+`riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]` (in-memory pkarr relay
+for tests / self-hosted board discovery). The kanban app has **no server** — its board
 domain is TypeScript in the page over riftpipe's wasm file API;
 `riftpipe serve` hosts the static bundle.
 
@@ -266,6 +274,10 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
     file-mirror `TextPeer::new(file)` uses the path too, so concurrent edits
     from two peers may silently diverge. Fix like `pipe_agent_name()` (a
     per-replica unique name).
+11. **Discovery default** — flip `--discovery` (and the browser's
+    `setDiscovery`) default from `n0` to `dht` (or `both` first) after a
+    real-network soak of the board record; then the `share`/`join` and legacy
+    browser bind sites, unpublish on clean shutdown (roadmap item 3 *Remaining*).
 Older/parallel: file-mirror reconnection;
 verify connect-anywhere on real networks (§14.1); verify reconnection on real
 networks (see roadmap, "Live reconnection — done"); domain + landing page —

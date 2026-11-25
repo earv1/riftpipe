@@ -30,6 +30,9 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 # authenticatorData ‖ SHA-256(clientDataJSON). Pure-Rust, wasm-clean (no ring/openssl).
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 sha2 = { version = "0.11", default-features = false }
+# Board rendezvous record (`rendezvous` module): base64url-encode the sealed
+# record into DNS TXT-safe chunks.
+data-encoding = "2"
 
 # On wasm32, diamond-types' transitive `getrandom` (0.2) needs a browser entropy
 # source — enable its `js` backend. Native targets are unaffected.

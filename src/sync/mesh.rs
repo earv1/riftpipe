@@ -15,6 +15,8 @@
 //!   misses a peer plumtree holds as lazy — see `tree::Outbound`
 //! - `NeighborDown` → drop the neighbor + re-broadcast `Presence`; total neighbor
 //!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`)
+//! - board record (`--discovery dht|both`, `net::rendezvous`): published every
+//!   ~5 min; resolved at start and on total neighbor loss
 //! - local file change → `.md` as text CRDT, else LWW with a ms timestamp
 //! - local delete (missing on two 1 s checks) → `Delete` tombstone, swarm-wide like any local
 //!   edit; a lost one is repaired by anti-entropy (the holder's `Hello` draws the `Delete`)
@@ -42,7 +44,6 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
@@ -55,6 +56,7 @@ use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin};
 use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
 
+use crate::net::rendezvous::{self, DiscoveryConfig, Rendezvous};
 use crate::net::{anyerr, Result};
 use crate::sync::tree::{scan_files, AuthRestore, TreePeer};
 
@@ -270,6 +272,8 @@ pub struct MeshConn {
     board: [u8; 32],
     /// See [`MeshConn::receive_blackout`].
     blackout: Arc<std::sync::atomic::AtomicBool>,
+    /// The board-record publish/resolve task (`dht`/`both` discovery only).
+    rendezvous: Option<Rendezvous>,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -280,6 +284,8 @@ pub struct JoinOpts {
     pub secret_key: Option<SecretKey>,
     /// Peers seen on earlier sessions of this board: dialed now and on total loss.
     pub peers: PeerBook,
+    /// How to find peers beyond the bootstrap/book: n0 DNS and/or the board record.
+    pub discovery: DiscoveryConfig,
 }
 
 impl MeshConn {
@@ -289,7 +295,7 @@ impl MeshConn {
     /// without waiting on discovery. The `secret` both names the topic and
     /// keys the frame cipher, so only link-holders find and can read the board.
     pub async fn join_with(opts: JoinOpts) -> Result<MeshConn> {
-        let JoinOpts { secret, bootstrap, secret_key, peers } = opts;
+        let JoinOpts { secret, bootstrap, secret_key, peers, discovery } = opts;
         // Seed the bootstrap address so we can dial it without waiting on discovery.
         let lookup = MemoryLookup::new();
         let mut boot = Vec::new();
@@ -298,7 +304,7 @@ impl MeshConn {
             lookup.add_endpoint_info(addr.clone());
         }
         let bootstrap_id = bootstrap.map(|a| a.id);
-        let mut b = Endpoint::builder(presets::N0).address_lookup(lookup);
+        let mut b = rendezvous::endpoint_builder(&discovery).address_lookup(lookup.clone());
         if let Some(sk) = secret_key {
             b = b.secret_key(sk);
         }
@@ -326,6 +332,7 @@ impl MeshConn {
             .await
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
+        let rendezvous = Rendezvous::spawn(endpoint.clone(), lookup, sender.clone(), secret, &discovery);
         let cipher = MeshCipher::from_secret(&secret);
         Ok(MeshConn {
             endpoint,
@@ -339,6 +346,7 @@ impl MeshConn {
             peers,
             board: topic_from_secret(&secret),
             blackout: Arc::default(),
+            rendezvous,
         })
     }
 
@@ -351,6 +359,7 @@ impl MeshConn {
             bootstrap,
             secret_key: None,
             peers: PeerBook::new(topic_from_secret(&secret)),
+            discovery: DiscoveryConfig::default(),
         })
         .await
     }
@@ -381,6 +390,19 @@ pub async fn join_and_run(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
+    join_and_run_with(secret, host_addr, DiscoveryConfig::default(), dir, peer, rx, poll).await
+}
+
+/// [`join_and_run`] with an explicit [`DiscoveryConfig`] (`connect --discovery`).
+pub async fn join_and_run_with(
+    secret: [u8; 32],
+    host_addr: EndpointAddr,
+    discovery: DiscoveryConfig,
+    dir: &Path,
+    peer: &mut TreePeer,
+    rx: &mut UnboundedReceiver<PathBuf>,
+    poll: bool,
+) -> Result<()> {
     let host_id = host_addr.id;
     let topic = topic_from_secret(&secret);
     let conn = MeshConn::join_with(JoinOpts {
@@ -388,6 +410,7 @@ pub async fn join_and_run(
         bootstrap: Some(host_addr),
         secret_key: None,
         peers: load_peer_book(dir, topic),
+        discovery,
     })
     .await?;
     eprintln!("[mesh] joined board (host {}) as {} — sealed", host_id, conn.my_id);
@@ -558,6 +581,7 @@ pub async fn run(
         peers: mut book,
         board,
         blackout,
+        rendezvous,
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
@@ -785,6 +809,9 @@ pub async fn run(
             // native "online" event, so the tick alone drives it).
             _ = rejoin_tick.tick() => {
                 if rejoin.due(now_ms()) {
+                    if let Some(r) = &rendezvous {
+                        r.want_peers();
+                    }
                     let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
                         .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
                     if !targets.is_empty() {

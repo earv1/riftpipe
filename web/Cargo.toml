@@ -14,6 +14,10 @@ riftpipe-core = { path = "../core" }
 # off drops `metrics` so the wasm build succeeds (n0's WASM/browser guidance).
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
+# Board rendezvous record (rendezvous.rs): `SignedPacket` isn't re-exported by
+# `iroh`; url parses the pkarr relay list.
+iroh-dns = { version = "1.5", default-features = false }
+url = "2"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
