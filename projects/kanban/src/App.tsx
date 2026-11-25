@@ -56,12 +56,18 @@ export function App() {
   const askForAccess = () => { auth.requestAccess(); refreshAuth(); };
   const approve = (device: string) => { auth.grantDevice(device); refreshAuth(); };
   const revoke = (device: string) => { auth.revokeDevice(device); refreshAuth(); };
-  // A link-holder on an "Anyone with the link can view" board that isn't a member:
-  // the board and the card drawer are read-only (the lib wouldn't send its edits).
-  const readOnly = () => authState().locked && authState().access === "viewer" && !authState().canWrite;
+  // A non-member of a claimed board (a Viewer-board link-holder, or no access at all on a
+  // Restricted one): the board and the card drawer are read-only (the lib wouldn't send
+  // its edits anyway).
+  const readOnly = () => authState().locked && !authState().canWrite;
+  // A non-member of a Restricted board sees no content at all — not even cards it read
+  // while the board was open (or before it was removed).
+  const noAccess = () => authState().locked && !authState().authorized && authState().access === "restricted";
   // The Share dialog: the link, and (Admins) the general-access dial.
   const [showShare, setShowShare] = createSignal(false);
-  const setAccess = (m: AccessMode) => { auth.setAccess(m); refreshAuth(); };
+  // `false` when the lib refused (not an Admin, already that mode): the caller puts the
+  // dropdown back on the board's real setting.
+  const setAccess = (m: AccessMode): boolean => { const ok = auth.setAccess(m); refreshAuth(); return ok; };
   const accessLabel = (a: AccessMode) =>
     ({
       restricted: "Restricted — only people you approve",
@@ -328,7 +334,10 @@ export function App() {
               <select
                 class="access-select"
                 disabled={!(authState().locked && authState().isAdmin)}
-                onChange={(e) => setAccess(e.currentTarget.value as AccessMode)}
+                onChange={(e) => {
+                  const select = e.currentTarget;
+                  if (!setAccess(select.value as AccessMode)) select.value = authState().access;
+                }}
               >
                 <option value="restricted" selected={authState().access === "restricted"}>Restricted — only people you approve can open</option>
                 <option value="viewer" selected={authState().access === "viewer"}>Anyone with the link — Viewer</option>
@@ -489,6 +498,9 @@ export function App() {
           <Show when={quarantineMsg()}><p class="quarantine-msg">{quarantineMsg()}</p></Show>
         </div>
       </Show>
+      <Show when={noAccess()}>
+        <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
+      </Show>
       <main classList={{ columns: true, "with-activity": showActivity() }}>
         <For each={board.columns}>
           {(col) => (
@@ -515,7 +527,7 @@ export function App() {
             >
               <h2 class="column-title">{col}</h2>
               <div class="cards">
-                <For each={cardsIn(col)}>
+                <For each={noAccess() ? [] : cardsIn(col)}>
                   {(card) => (
                     <article
                       classList={{

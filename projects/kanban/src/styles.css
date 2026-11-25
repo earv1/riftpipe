@@ -735,3 +735,4 @@ body {
 .share-close { align-self: flex-end; }
 .auth-bar .auth-status.view-only,
 .auth-bar .auth-status.link-editor { color: #0b57d0; }
+.no-access-note { margin: 0.75rem 1.25rem 0; color: #8a4d00; }

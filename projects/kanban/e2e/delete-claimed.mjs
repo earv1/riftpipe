@@ -38,6 +38,23 @@ async function deleteCardVia(page, title) {
   await page.locator(".card .title-link", { hasText: title }).click();
   await page.locator(".drawer .card-delete").click();
 }
+// The synced tree (not the UI — a non-member's board hides its cards): is there a card
+// titled `title`? / write a card through the lib (a non-member's UI has no add-card).
+const libCardId = (page, title) =>
+  page.evaluate(async (t) => {
+    for (const id of await window.riftpipe.listDir("tickets")) {
+      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
+      if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
+    }
+    return null;
+  }, title);
+const libHasCard = async (page, title) => (await libCardId(page, title)) !== null;
+const libAddCard = (page, title) =>
+  page.evaluate(async (t) => {
+    const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
+    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+  }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 
 async function waitState(page, pred, ms = 10000) {
@@ -114,8 +131,14 @@ try {
   console.log("✓ C removed");
 
   // 5. C deletes kept through the UI: its own board drops it, nobody else's.
-  await deleteCardVia(c, "kept-claimed");
-  if (!(await waitNoCard(c, "kept-claimed", 10000))) fail("C's own board should drop the card it deleted");
+  // The UI hides a removed device's cards: delete through the lib, as deleteCard does.
+  const keptId = await libCardId(c, "kept-claimed");
+  if (!keptId) fail("C should still hold the card files it read before removal");
+  await c.evaluate(async (id) => {
+    await window.riftpipe.deleteFile(`tickets/${id}/card.md`);
+    await window.riftpipe.deleteFile(`tickets/${id}/meta.toml`);
+  }, keptId);
+  if (await libHasCard(c, "kept-claimed")) fail("C's own tree should drop the card it deleted");
   await wait(5000);
   if (!(await hasCard(a, "kept-claimed"))) fail("a removed device's delete must not reach A");
   if (!(await hasCard(b, "kept-claimed"))) fail("a removed device's delete must not reach B");
