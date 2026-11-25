@@ -270,7 +270,8 @@ impl Rendezvous {
                 Tick,
             }
             loop {
-                let wake = futures_util::select! {
+                // Biased, want before tick: the first resolve never waits behind a publish.
+                let wake = futures_util::select_biased! {
                     _ = stop => Wake::Stop,
                     w = want_rx.next() => if w.is_some() { Wake::Want } else { Wake::Stop },
                     _ = ticks.next() => Wake::Tick,

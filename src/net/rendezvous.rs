@@ -294,6 +294,10 @@ impl Rendezvous {
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    // A want (resolve) beats a due publish: the first resolve must not
+                    // wait behind a whole publish-and-verify (a joiner whose ticket
+                    // host is gone has no other way to find peers).
+                    biased;
                     w = want_rx.recv() => {
                         if w.is_none() {
                             break;
@@ -525,6 +529,33 @@ mod tests {
         let p = sign_record(&s, &seal_txt(&s, &Record { entries }).unwrap(), None).expect("fits");
         assert!(p.encoded_packet().len() <= 1000, "{} bytes", p.encoded_packet().len());
         assert!(!open_packet(&s, &p).unwrap().entries.is_empty());
+    }
+
+    /// At spawn both the initial want and the first publish tick are ready; the
+    /// resolve must run first, so a listed peer is seeded well before a
+    /// publish-and-verify (≥ VERIFY_DELAY_MS) could finish.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_resolve_runs_before_the_first_publish() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, peer) = (local_endpoint().await, local_endpoint().await);
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let s = secret();
+        store(&backends, &s, vec![entry_of(&peer.addr(), now_ms())], None).await;
+        let gossip = iroh_gossip::Gossip::builder().spawn(ep.clone());
+        let (sender, _receiver) =
+            gossip.subscribe(iroh_gossip::TopicId::from_bytes([8; 32]), vec![]).await.unwrap().split();
+        // Our address is known, so the first tick has a publish due.
+        while ep.addr().addrs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let lookup = MemoryLookup::new();
+        let cfg = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![relay.url().into()]), ..Default::default() };
+        let _r = Rendezvous::spawn(ep.clone(), lookup.clone(), sender, s, &cfg).expect("spawns");
+        let deadline = std::time::Instant::now() + Duration::from_millis(VERIFY_DELAY_MS / 2);
+        while lookup.get_endpoint_info(peer.id()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the first resolve waited behind a publish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
