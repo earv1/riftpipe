@@ -693,13 +693,21 @@ concurrent edits to different parts of a picture.
   (persisted in the durable state). `observe` doesn't take a tile equal to one
   as an edit, reports the snapshot `stale`, and the drivers write the merged
   image back over the file (native tree driver, browser; folder mode writes it
-  on the next merge). Trade-off: deliberately reverting a tile to a value a
-  peer overwrote is ignored (reverting your *own* earlier edit still works).
+  on the next merge). Trade-off: deliberately setting a tile back to a value a
+  peer's merge replaced is ignored — until you edit that tile to something else
+  first: an accepted local edit of a tile clears its superseded values (and
+  reverting your *own* earlier edit always works). A stale snapshot at an old
+  size (after a peer's grow) speaks only for the cells it covers: cells still
+  missing while a chunked grow arrives are never stamped as holes, and a
+  write-back happens only once the image is complete.
 - **Hostile input** — each wire tile is checked to be exactly 64×64 from its
   header before any pixel buffer exists (1 MiB decoder cap); versions above
   2^62 are rejected, an entry raises the clock only after it validates, the
   patch's own clock isn't trusted, and the clock saturates — so a junk stamp
-  can't overflow or freeze an image.
+  can't overflow the clock. It can still pin it: a member that writes a valid
+  2^62 stamp makes every later edit of that image stamp 2^62 too, and from then
+  on same-tile conflicts are decided by hash order alone (a later edit can
+  lose to an earlier one). A remote `Delete`'s version is capped the same way.
 - **Limits** — PNG only: JPEG/WebP/GIF stay whole-file (rsync-file in folder
   mode, LWW in boards; re-encoding JPEG would lose quality on every merge);
   APNG is rejected (re-encoding would drop the animation); ancillary chunks
@@ -856,12 +864,16 @@ concurrent edits to different parts of a picture.
   interval (the sender's `generation` bump marks anti-entropy changed).
   Deletes are judged by **fingerprint** (`seen`), not the tile clock. A
   tombstoned peer keeps the deleted image and accumulates incoming patches
-  until they prove stale — dominated by the kept image or, when it never held
-  the image, carrying no version past the delete's — or form a *complete*
-  image with something new, which revives as the union **re-stamped** as a
-  fresh write (so peers judging by version alone accept it). A stale complete
-  copy's fingerprint joins `seen` and the `Delete` is re-asserted, which the
-  holder then accepts (one extra round). A holder answers a re-asserted
+  until they prove stale — no version past the delete's (the delete is later in
+  Lamport order, as for LWW), dominated by the kept image, or a complete
+  picture (alone or merged with the kept image) whose pixels the deleter had
+  seen — or form a *complete* image with something new, which revives as the
+  union **re-stamped** past the tombstone's version as a fresh write (so every
+  peer accepts it). A stale complete copy's fingerprint joins `seen` and the
+  `Delete` is re-asserted, which the holder then accepts (one extra round);
+  pieces that never complete are dropped after 3 Hello rounds. A restart with
+  an incomplete image that was never written (its tiles were still arriving)
+  keeps waiting — it is not an offline delete. A holder answers a re-asserted
   `Delete` (every tombstoned peer sends one) with its state once per round.
   Re-creating a tombstoned image starts a fresh image whose clock is past the
   deleted one's. Durable records gain `DurableKind::Image { state,

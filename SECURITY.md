@@ -283,7 +283,8 @@ rejected; each tile entry is refused from its header unless it is exactly
 64×64 (coordinates below 256), under a 1 MiB decoder limit, so a tile claiming
 a huge size costs no allocation. Versions above 2^62 are rejected and an entry
 raises the image clock only once it validates, so a hostile stamp can't
-overflow or freeze an image. A malformed or oversized file is simply not
+overflow the clock (a member can still pin an image's clock at 2^62, after
+which same-tile conflicts are decided by hash order alone — see DESIGN §17.4). A malformed or oversized file is simply not
 synced (never a panic). An insider can still make peers spend CPU inflating
 and decoding up to one 64×64 tile per entry (a patch is bounded by the
 transport's message limit) — the same exposure as any large write.

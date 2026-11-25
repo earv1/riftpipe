@@ -179,5 +179,3 @@ These need work in the riftpipe *core*, not just the app:
 - **Stable ticket ids** (`tickets/<id>/`, e.g. `tk_8f3a`) so a move/edit always
   refers to the same ticket and never collides on merge. Column membership lives
   on the card (`meta.toml`), not in `board.md`.
-</content>
-</invoke>
