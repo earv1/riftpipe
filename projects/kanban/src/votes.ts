@@ -15,9 +15,10 @@ export function parseVote(payload: string): string | null {
   }
 }
 
-/** Votes per card id over the log's entries (any order gives the same tally). */
+/** Votes per card id over the log's entries (any order gives the same tally). A
+ *  prototype-less object, so a card id like `__proto__` or `constructor` is just a key. */
 export function tallyVotes(entries: { payload: string }[]): Record<string, number> {
-  const out: Record<string, number> = {};
+  const out: Record<string, number> = Object.create(null);
   for (const e of entries) {
     const card = parseVote(e.payload);
     if (card !== null) out[card] = (out[card] ?? 0) + 1;
