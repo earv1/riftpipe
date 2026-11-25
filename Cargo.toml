@@ -12,6 +12,10 @@ bytes = "1.12.0"
 data-encoding = "2.11.0"
 futures-util = "0.3.32"
 iroh = "1.5.0"
+# Board rendezvous record (net::pkarr_relay, net::rendezvous): `SignedPacket`
+# isn't re-exported by `iroh`, so a direct dependency is needed to build and
+# verify pkarr/BitTorrent-DHT mutable items.
+iroh-dns = { version = "1.5", default-features = false }
 # Same major as web/ (wire compat with browser meshes); `net` is the actual
 # gossip-over-iroh transport — the only piece the native mesh driver needs.
 iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
@@ -26,6 +30,8 @@ tiny_http = "0.12.0"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-util", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 toml = "1.2"
+# Parsing --pkarr-relay URLs for net::rendezvous.
+url = "2"
 webrtc = "0.17.3"
 # Real integrations to wire next — kept out of the scaffold so it builds offline.
 # See DESIGN.md §11 (stack):

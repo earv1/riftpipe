@@ -3319,6 +3319,7 @@ dependencies = [
  "data-encoding",
  "futures-util",
  "iroh",
+ "iroh-dns",
  "iroh-gossip",
  "notify",
  "postcard",
@@ -3331,6 +3332,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml",
+ "url",
  "webrtc",
 ]
 

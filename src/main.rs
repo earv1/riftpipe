@@ -299,6 +299,22 @@ async fn main() {
                 eprintln!("[signal] serve failed: {e}");
             }
         }
+        "pkarr-relay" => {
+            use riftpipe::net::pkarr_relay::LocalPkarrRelay;
+            let port = flag_value(&args, "--port").and_then(|v| v.parse().ok()).unwrap_or(0u16);
+            let bind = flag_value(&args, "--bind").unwrap_or_else(|| "127.0.0.1".into());
+            match LocalPkarrRelay::spawn(&format!("{bind}:{port}")) {
+                Ok(r) => {
+                    println!("{}", r.url());
+                    eprintln!("[pkarr-relay] listening on {} (in-memory, no DHT) — ^C to stop", r.url());
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                Err(e) => {
+                    eprintln!("[pkarr-relay] failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         // Cross-stack bridge probe: connect to a browser peer via the signaling
         // server, send a message, print the one received. Used by the e2e test.
         "webrtc-echo" => {
@@ -350,6 +366,7 @@ async fn main() {
             eprintln!("  riftpipe serve <dir> [--port 8080]  # static-host a folder + SSE change events at /events");
             eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
+            eprintln!("  riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]   # tiny in-memory pkarr relay (tests / self-hosted board discovery)");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
