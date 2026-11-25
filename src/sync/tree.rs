@@ -231,6 +231,8 @@ pub struct TreePeer {
     auth_mark: bool,
     /// Admin: when to re-send our auth state to a wrapped member that still asks.
     auth_resend: AuthResend,
+    /// Image paths already reported as undecodable PNGs (warned once each).
+    undecodable_warned: HashSet<String>,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -294,6 +296,7 @@ impl TreePeer {
             auth_save_failing: false,
             auth_mark: false,
             auth_resend: AuthResend::new(),
+            undecodable_warned: HashSet::new(),
         }
     }
 
@@ -987,7 +990,7 @@ impl TreePeer {
     /// The push decision for one local file, shared by every driver (link +
     /// mesh): skip dot-paths, non-files, and content whose hash we've already
     /// pushed or persisted; otherwise record the hash and produce the outgoing
-    /// message (`.md` → text CRDT, else LWW stamped with wall-clock ms).
+    /// message (`.md` → text CRDT, `.png` → tile image, else LWW stamped with wall-clock ms).
     pub(crate) fn local_change(&mut self, path: &Path, dir: &Path) -> Option<SyncMsg> {
         let rel = rel_of(path, dir)?;
         if !path.is_file() {
@@ -1004,6 +1007,12 @@ impl TreePeer {
         self.failed_removes.remove(&rel);
         let msg = if riftpipe_core::sync::is_text_path(&rel) {
             self.syncer.local_text(&rel, &String::from_utf8_lossy(&bytes))
+        } else if riftpipe_core::sync::is_image_path(&rel) {
+            let msg = self.syncer.local_image(&rel, &bytes);
+            if msg.is_none() && self.syncer.durable(&rel).is_none() && self.undecodable_warned.insert(rel.clone()) {
+                eprintln!("[tree] {rel}: not a decodable PNG — not synced");
+            }
+            msg
         } else {
             Some(self.syncer.local_lww(&rel, bytes, now_ms()))
         };
@@ -1060,8 +1069,14 @@ impl TreePeer {
         // A delete of a file we've edited but not pushed yet: record that edit FIRST, so it lands in
         // the same doc (a `local_change` after the delete would start a re-created doc under a new
         // origin, and the origin rule would then drop one side's concurrent edits). The delete
-        // then finds a concurrent edit and loses to it.
-        if let SyncMsg::Delete { path, .. } = &msg {
+        // then finds a concurrent edit and loses to it. Likewise before an image tile merge: its
+        // write-back would otherwise overwrite the unscanned edit.
+        let pre = match &msg {
+            SyncMsg::Delete { path, .. } => Some(path.clone()),
+            SyncMsg::StratDelta { path, .. } if riftpipe_core::sync::is_image_path(path) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = &pre {
             let full = dir.join(path);
             if !escapes(path) && !hidden(path) && self.seen.contains_key(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
@@ -2248,6 +2263,72 @@ mod tests {
         assert!(
             replies.iter().any(|m| matches!(m, SyncMsg::Lww { path, .. } if path == "sub/x.toml")),
             "the re-creation is pushed"
+        );
+        for d in [&da, &db] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// A 128×128 white PNG with `tiles` (tile coords) filled in their colours.
+    fn png_with(tiles: &[((u32, u32), [u8; 4])]) -> Vec<u8> {
+        let mut px = [255u8; 4].repeat(128 * 128);
+        for &((tx, ty), c) in tiles {
+            for y in ty * 64..(ty + 1) * 64 {
+                for x in tx * 64..(tx + 1) * 64 {
+                    let i = ((y * 128 + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&c);
+                }
+            }
+        }
+        riftpipe_core::image::encode_rgba(128, 128, &px)
+    }
+
+    fn pixel_at(path: &Path, x: u32, y: u32) -> [u8; 4] {
+        let img = riftpipe_core::image::decode_rgba(&std::fs::read(path).unwrap()).expect("a decodable PNG");
+        let i = ((y * img.w + x) * 4) as usize;
+        [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+    }
+
+    /// A `.png` change ships as a tile patch on the strategy channel, and the receiver writes the
+    /// merged image as a canonical PNG plus its durable record.
+    #[test]
+    fn image_change_ships_tiles_and_merge_writes_canonical_png() {
+        let (da, db) = (dir("img-ship-a"), dir("img-ship-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        std::fs::write(da.join("pic.png"), png_with(&[((0, 0), [255, 0, 0, 255])])).unwrap();
+        let msg = a.local_change(&da.join("pic.png"), &da).expect("a local image write");
+        assert!(matches!(&msg, SyncMsg::StratDelta { path, .. } if path == "pic.png"));
+        assert!(b.apply_and_persist(msg, &db).is_empty());
+        assert_eq!(pixel_at(&db.join("pic.png"), 10, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&db.join("pic.png"), 70, 70), [255, 255, 255, 255]);
+        assert!(record_path(&b.records_dir(&db), "pic.png").exists(), "the record is saved");
+        assert!(matches!(b.syncer.durable("pic.png").unwrap().kind, DurableKind::Image { .. }));
+        // Undecodable bytes ship nothing.
+        std::fs::write(da.join("junk.png"), b"not a png").unwrap();
+        assert!(a.local_change(&da.join("junk.png"), &da).is_none());
+        for d in [&da, &db] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// An image edit saved on B but not yet scanned survives an arriving tile patch: B observes
+    /// its disk before merging, so both tiles land and B's edit goes back out.
+    #[test]
+    fn unscanned_image_edit_survives_an_arriving_tile_delta() {
+        let (da, db) = (dir("img-unscanned-a"), dir("img-unscanned-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        std::fs::write(da.join("pic.png"), png_with(&[])).unwrap();
+        let base = a.local_change(&da.join("pic.png"), &da).unwrap();
+        b.apply_and_persist(base, &db);
+        std::fs::write(db.join("pic.png"), png_with(&[((1, 1), [0, 0, 255, 255])])).unwrap(); // no scan yet
+        std::fs::write(da.join("pic.png"), png_with(&[((0, 0), [255, 0, 0, 255])])).unwrap();
+        let red = a.local_change(&da.join("pic.png"), &da).unwrap();
+        let replies = b.apply_and_persist(red, &db);
+        assert_eq!(pixel_at(&db.join("pic.png"), 10, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&db.join("pic.png"), 70, 70), [0, 0, 255, 255], "B's unscanned edit survives");
+        assert!(
+            replies.iter().any(|m| matches!(m, SyncMsg::StratDelta { path, .. } if path == "pic.png")),
+            "B's edit is pushed"
         );
         for d in [&da, &db] {
             std::fs::remove_dir_all(d).ok();
