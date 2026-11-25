@@ -103,7 +103,8 @@ pub enum Restored {
 /// those frames and skips them, so it never authorizes a passkey-linked device (and
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7: tree-dialect WAL — APPENDED SyncMsg::WalFrames (10); a `.wal` path's entry in Hello.versions carries its per-writer contiguous watermarks. A v6 peer skips WalFrames (gets no WAL appends) and reads the Hello entry as a text doc it lacks (bounded anti-entropy retries) — the bump surfaces that.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -194,6 +195,11 @@ pub enum SyncMsg {
     /// full state by a peer refusing a stale `Delete`; a peer whose tombstone shares an id drops it.
     /// APPENDED (wire index 9, v6).
     Restore { path: String, ids: Vec<u64> },
+    /// A tree-dialect WAL append (`*.wal`, see [`is_wal_path`]): frames of `path`'s append-only
+    /// log the recipient may lack — a live append, a `Hello` answer (frames past the asker's
+    /// watermarks), or catch-up (`full_state`). Idempotent; receivers drop invalid frames
+    /// (`wal::valid_frame`). APPENDED (wire index 10, v7): a v6 peer fails to decode it and skips it.
+    WalFrames { path: String, frames: Vec<crate::wal::Frame> },
 }
 
 /// How a peer's `Hello` compares to our state (anti-entropy).
@@ -1164,7 +1170,8 @@ impl Syncer {
             | SyncMsg::StratDelete { .. }
             | SyncMsg::Version { .. }
             | SyncMsg::Delete { .. }
-            | SyncMsg::Restore { .. } => {
+            | SyncMsg::Restore { .. }
+            | SyncMsg::WalFrames { .. } => {
                 (None, Vec::new())
             }
         }
@@ -1596,7 +1603,7 @@ mod wire_compat {
     use super::*;
 
     /// Postcard encodes an enum as a varint of its variant index, so the FIRST
-    /// byte of every encoded `SyncMsg` is its wire index (all ten fit in one
+    /// byte of every encoded `SyncMsg` is its wire index (all eleven fit in one
     /// varint byte). Deployed peers already speak indexes 0–3 — this pins the
     /// full table so a reorder/insertion fails loudly, not on live browsers.
     #[test]
@@ -1612,6 +1619,7 @@ mod wire_compat {
             (SyncMsg::StratDelete { path: "p".into(), ids: vec![1], seen: vec![] }, 7),
             (SyncMsg::Delete { path: "p".into(), ids: vec![1], seen: vec![], origin: None, vv: vec![], version: 0 }, 8),
             (SyncMsg::Restore { path: "p".into(), ids: vec![1] }, 9),
+            (SyncMsg::WalFrames { path: "p".into(), frames: vec![] }, 10),
         ];
         for (msg, index) in cases {
             let bytes = postcard::to_allocvec(&msg).unwrap();
@@ -1718,6 +1726,73 @@ mod wire_compat {
         }
         let hello = postcard::to_allocvec(&SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).unwrap();
         assert!(postcard::from_bytes::<LegacyV5SyncMsg>(&hello).is_ok());
+    }
+
+    /// A v6 peer (built before the tree-dialect WAL) decodes `WalFrames` as an ERROR, not as
+    /// garbage, so it skips WAL appends; `Hello` still decodes fine.
+    #[test]
+    fn v6_peers_skip_wal_frames() {
+        /// The wire enum exactly as a v6 peer knows it (indexes 0–9).
+        #[derive(serde::Deserialize)]
+        enum LegacyV6SyncMsg {
+            #[allow(dead_code)]
+            Hello { versions: Vec<(String, Vv)>, lww_versions: Vec<(String, u64)> },
+            #[allow(dead_code)]
+            TextDelta { path: String, ops: Vec<u8>, vv: Vv, origin: Origin },
+            #[allow(dead_code)]
+            Resync { path: String },
+            #[allow(dead_code)]
+            Lww { path: String, version: u64, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            StratAdvert { path: String, sv: Vec<u8>, reply: bool },
+            #[allow(dead_code)]
+            StratDelta { path: String, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            Version { proto: u32 },
+            #[allow(dead_code)]
+            StratDelete { path: String, ids: Vec<u64>, seen: Vec<[u8; 32]> },
+            #[allow(dead_code)]
+            Delete { path: String, ids: Vec<u64>, seen: Vec<[u8; 32]>, origin: Origin, vv: Vv, version: u64 },
+            #[allow(dead_code)]
+            Restore { path: String, ids: Vec<u64> },
+        }
+
+        let frames = SyncMsg::WalFrames {
+            path: "log.wal".into(),
+            frames: vec![crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"x".to_vec() }],
+        };
+        let bytes = postcard::to_allocvec(&frames).unwrap();
+        assert!(
+            postcard::from_bytes::<LegacyV6SyncMsg>(&bytes).is_err(),
+            "a v6 peer must reject (and thus skip) WAL frames",
+        );
+        let hello = postcard::to_allocvec(&SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).unwrap();
+        assert!(postcard::from_bytes::<LegacyV6SyncMsg>(&hello).is_ok());
+    }
+
+    /// `WalFrames` round-trips its path and frames.
+    #[test]
+    fn wal_frames_round_trip() {
+        let frame = crate::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
+        let msg = SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame.clone()] };
+        let bytes = postcard::to_allocvec(&msg).unwrap();
+        match postcard::from_bytes::<SyncMsg>(&bytes).unwrap() {
+            SyncMsg::WalFrames { path, frames } => {
+                assert_eq!(path, "log.wal");
+                assert_eq!(frames, vec![frame]);
+            }
+            _ => panic!("expected WalFrames"),
+        }
+    }
+
+    /// A WAL `Frame`'s postcard layout is wire format: field order and types are pinned.
+    #[test]
+    fn wal_frame_layout_is_pinned() {
+        let frame = crate::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
+        assert_eq!(
+            postcard::to_allocvec(&frame).unwrap(),
+            vec![0x01, 0x77, 0x01, 0x01, 0x01, 0x76, 0x00, 0x01, 0x78],
+        );
     }
 
     /// `Delete` and `Restore` round-trip every field.
