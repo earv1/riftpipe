@@ -67,11 +67,65 @@ export async function renderSketchPng(strokes: Stroke[]): Promise<Blob | null> {
   return await new Promise((resolve) => off.toBlob(resolve, "image/png"));
 }
 
+/** This page's own stroke log for one card, plus its throttled writer. Module-level, so it
+ *  outlives the drawer: reopening a card (or switching back to it) continues the same log
+ *  instead of starting an empty one that would overwrite — and so delete, on every peer —
+ *  the strokes already written. Only this page ever writes `canvasPath(card, PAGE_WRITER)`,
+ *  so this in-memory log is always the file's newest content. */
+type OwnLog = {
+  card: string;
+  w: CanvasWriter;
+  inFlight: boolean;
+  dirty: boolean;
+  lastWrite: number;
+  timer?: ReturnType<typeof setTimeout>;
+};
+const OWN = new Map<string, OwnLog>();
+
+function ownLog(card: string): OwnLog {
+  let log = OWN.get(card);
+  if (!log) {
+    log = { card, w: new CanvasWriter(PAGE_WRITER), inFlight: false, dirty: false, lastWrite: 0 };
+    OWN.set(card, log);
+  }
+  return log;
+}
+
+/** Mark `log` dirty and write it: one write in flight, re-written if dirty, ≥50 ms apart. Keeps
+ *  running after the drawer closes, so the last stroke always lands. */
+function scheduleWrite(log: OwnLog): void {
+  log.dirty = true;
+  void pumpWrites(log);
+}
+
+async function pumpWrites(log: OwnLog): Promise<void> {
+  if (log.inFlight || !log.dirty || log.w.recs.length === 0) return;
+  const wait = log.lastWrite + WRITE_EVERY_MS - Date.now();
+  if (wait > 0) {
+    log.timer ??= setTimeout(() => {
+      log.timer = undefined;
+      void pumpWrites(log);
+    }, wait);
+    return;
+  }
+  log.inFlight = true;
+  log.dirty = false;
+  log.lastWrite = Date.now();
+  try {
+    await write(canvasPath(log.card, PAGE_WRITER), log.w.text());
+  } catch (e) {
+    console.warn("sketch write failed:", e);
+  } finally {
+    log.inFlight = false;
+  }
+  void pumpWrites(log);
+}
+
 export function Sketch(props: { cardId: string }) {
   // Other writers' logs, by writer id. Replaced (never mutated) so the render effect re-runs.
   const [files, setFiles] = createSignal<Map<string, CanvasRec[]>>(new Map());
-  // Our own log is mutated in place; `tick` re-runs the render after each change.
-  let own = new CanvasWriter(PAGE_WRITER);
+  // Our own log (mutated in place); `tick` re-runs the render after each change.
+  let log = ownLog(props.cardId);
   const [tick, setTick] = createSignal(0);
   const bump = () => setTick((n) => n + 1);
   const [undo, setUndo] = createSignal<UndoAction[]>([]);
@@ -85,52 +139,18 @@ export function Sketch(props: { cardId: string }) {
 
   const allRecs = (): CanvasRec[] => {
     tick();
-    return [...files().values()].flat().concat(own.recs);
+    return [...files().values()].flat().concat(log.w.recs);
   };
   const visible = (): Stroke[] => foldCanvas(allRecs());
-
-  // --- Throttled writes of our own log: one in flight, re-written if dirty, ≥50 ms apart.
-  let inFlight = false;
-  let dirty = false;
-  let lastWrite = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const scheduleWrite = () => {
-    dirty = true;
-    void pump();
-  };
-  const pump = async (): Promise<void> => {
-    if (inFlight || !dirty || own.recs.length === 0) return;
-    const wait = lastWrite + WRITE_EVERY_MS - Date.now();
-    if (wait > 0) {
-      timer ??= setTimeout(() => {
-        timer = undefined;
-        void pump();
-      }, wait);
-      return;
-    }
-    inFlight = true;
-    dirty = false;
-    lastWrite = Date.now();
-    const path = canvasPath(props.cardId, own.writer);
-    const text = own.text();
-    try {
-      await write(path, text);
-    } catch (e) {
-      console.warn("sketch write failed:", e);
-    } finally {
-      inFlight = false;
-    }
-    void pump();
-  };
+  const save = () => scheduleWrite(log);
 
   // --- Peers' logs: (re-)read one writer's file; only the newest read of a path lands.
   const readSeq = new Map<string, number>();
-  const reread = async (path: string) => {
+  const reread = async (path: string, card: string) => {
     const n = (readSeq.get(path) ?? 0) + 1;
     readSeq.set(path, n);
-    const cardAtStart = props.cardId;
     const text = await read(path);
-    if (readSeq.get(path) !== n || props.cardId !== cardAtStart) return;
+    if (readSeq.get(path) !== n || props.cardId !== card) return;
     const w = writerOf(path);
     const next = new Map(files());
     if (text === null) next.delete(w);
@@ -138,38 +158,37 @@ export function Sketch(props: { cardId: string }) {
     setFiles(next);
   };
 
-  // Load (and reset) whenever the card changes.
+  // Load (and reset the view) whenever the card changes.
   createEffect(() => {
     const id = props.cardId;
-    own = new CanvasWriter(PAGE_WRITER);
-    dirty = false;
-    if (timer) clearTimeout(timer);
-    timer = undefined;
+    log = ownLog(id);
     drawing = null;
+    erasing = false;
     setUndo([]);
     setPreview(new Set<string>());
     setFiles(new Map());
     readSeq.clear();
     bump();
     void (async () => {
-      for (const name of await list(canvasDir(id))) {
+      const names = await list(canvasDir(id));
+      // A fast card switch: this listing belongs to a card no longer shown.
+      if (props.cardId !== id) return;
+      for (const name of names) {
         if (!name.endsWith(".md") || name.startsWith(".")) continue;
         const path = `${canvasDir(id)}/${name}`;
         if (path === canvasPath(id, PAGE_WRITER)) continue;
-        void reread(path);
+        void reread(path, id);
       }
     })();
   });
 
   // Live: a peer's stroke lands as a merge of its own file.
   const off = watch((p) => {
-    const dir = canvasDir(props.cardId) + "/";
-    if (p.startsWith(dir) && p.endsWith(".md") && p !== canvasPath(props.cardId, PAGE_WRITER)) void reread(p);
+    const card = props.cardId;
+    const dir = canvasDir(card) + "/";
+    if (p.startsWith(dir) && p.endsWith(".md") && p !== canvasPath(card, PAGE_WRITER)) void reread(p, card);
   });
-  onCleanup(() => {
-    off();
-    if (timer) clearTimeout(timer);
-  });
+  onCleanup(off);
 
   // Render on every change.
   createEffect(() => {
@@ -198,9 +217,9 @@ export function Sketch(props: { cardId: string }) {
     canvas.setPointerCapture(e.pointerId);
     const [x, y] = at(e);
     if (tool() === "pen") {
-      drawing = own.begin(color(), width(), x, y, maxClock(allRecs())).id;
+      drawing = log.w.begin(color(), width(), x, y, maxClock(allRecs())).id;
       bump();
-      scheduleWrite();
+      save();
     } else {
       erasing = true;
       eraseAt(x, y);
@@ -209,9 +228,9 @@ export function Sketch(props: { cardId: string }) {
   const onMove = (e: PointerEvent) => {
     const [x, y] = at(e);
     if (drawing) {
-      if (own.extend(drawing, x, y)) {
+      if (log.w.extend(drawing, x, y)) {
         bump();
-        scheduleWrite();
+        save();
       }
     } else if (erasing) {
       eraseAt(x, y);
@@ -221,15 +240,15 @@ export function Sketch(props: { cardId: string }) {
     if (drawing) {
       const id = drawing;
       drawing = null;
-      scheduleWrite();
+      save();
       setUndo([...undo(), { kind: "stroke", id }]);
     } else if (erasing) {
       erasing = false;
       const ids = [...preview()];
       if (ids.length) {
-        own.mark("x", ids, maxClock(allRecs()));
+        log.w.mark("x", ids, maxClock(allRecs()));
         bump();
-        scheduleWrite();
+        save();
         setUndo([...undo(), { kind: "erase", ids }]);
       }
       setPreview(new Set<string>());
@@ -242,9 +261,9 @@ export function Sketch(props: { cardId: string }) {
     if (!a) return;
     setUndo(stack.slice(0, -1));
     const m = undoMark(a);
-    own.mark(m.k, m.of, maxClock(allRecs()));
+    log.w.mark(m.k, m.of, maxClock(allRecs()));
     bump();
-    scheduleWrite();
+    save();
   };
 
   const onExport = async () => {

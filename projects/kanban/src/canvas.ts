@@ -9,6 +9,16 @@
 // Records: a stroke `s`, a hide `x` (erase = tombstone) and a restore `r`. Each
 // carries a Lamport `t`; every peer sorts all writers' records by
 // `(t, writer, seq)` and folds them in that order, so replay is deterministic.
+//
+// Semantics worth knowing:
+// - Anyone may erase anyone's stroke; undo only reverts this page session's own actions.
+// - Undoing an erase writes a restore stamped after everything seen, so it also overrides a
+//   LATER erase of the same stroke by someone else that this page had already seen (the
+//   newest mark wins, as for any two marks).
+// - Lamport stamps are capped at `MAX_T`: a record claiming more is dropped, and a new record
+//   never stamps past the cap — so one peer writing a huge `t` can't push every later stamp
+//   past `Number.MAX_SAFE_INTEGER` and freeze the canvas (at the cap, order falls back to
+//   writer id and sequence).
 // Pure TypeScript: no I/O, no wasm.
 
 export const CANVAS_W = 1600;
@@ -16,6 +26,8 @@ export const CANVAS_H = 1000;
 export const HEADER = "# riftpipe sketch v1";
 export const MAX_POINTS = 4000;
 export const MAX_MARK_IDS = 500;
+/** The largest Lamport stamp a record may carry (2^50). */
+export const MAX_T = 2 ** 50;
 
 /** A stroke: colour `c`, width `w`, flat integer points `p = [x0,y0,x1,y1,…]`. */
 export type StrokeRec = { k: "s"; id: string; t: number; c: string; w: number; p: number[] };
@@ -83,7 +95,7 @@ export function parseCanvas(writer: string, text: string): CanvasRec[] {
     if (!v || typeof v !== "object") continue;
     const { k, id, t } = v;
     if (typeof id !== "string" || !idRe.test(id) || seen.has(id)) continue;
-    if (!isInt(t) || t < 1) continue;
+    if (!isInt(t) || t < 1 || t > MAX_T) continue;
     if (k === "s") {
       const { c, w, p } = v;
       if (typeof c !== "string" || !/^#[0-9a-fA-F]{6}$/.test(c)) continue;
@@ -169,6 +181,11 @@ function simplifyAppend(p: number[], x: number, y: number, minDist: number): boo
   return true;
 }
 
+/** The stamp for a new record after seeing `clock`: one past it, capped at `MAX_T`. */
+function nextStamp(clock: number): number {
+  return Math.min(clock + 1, MAX_T);
+}
+
 /** This page's own log for one card: the only writer of its file. */
 export class CanvasWriter {
   readonly writer: string;
@@ -187,7 +204,7 @@ export class CanvasWriter {
 
   /** Start a stroke at `(x, y)`, stamped past every record seen (`clock`). */
   begin(c: string, w: number, x: number, y: number, clock: number): StrokeRec {
-    const s: StrokeRec = { k: "s", id: this.nextId(), t: clock + 1, c, w, p: [x, y] };
+    const s: StrokeRec = { k: "s", id: this.nextId(), t: nextStamp(clock), c, w, p: [x, y] };
     this.recs.push(s);
     return s;
   }
@@ -200,7 +217,7 @@ export class CanvasWriter {
 
   /** Hide (`x`) or restore (`r`) `ids`, stamped past `clock`. */
   mark(k: "x" | "r", ids: string[], clock: number): MarkRec {
-    const m: MarkRec = { k, id: this.nextId(), t: clock + 1, of: ids.slice(0, MAX_MARK_IDS) };
+    const m: MarkRec = { k, id: this.nextId(), t: nextStamp(clock), of: ids.slice(0, MAX_MARK_IDS) };
     this.recs.push(m);
     return m;
   }

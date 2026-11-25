@@ -9,6 +9,7 @@ import {
   hitStroke,
   isCanvasPath,
   maxClock,
+  MAX_T,
   newWriterId,
   parseCanvas,
   serializeCanvas,
@@ -175,4 +176,16 @@ Deno.test("paths, writer ids and logical coordinates", () => {
   assert.deepEqual(toLogical(400, 250, 800, 500), [800, 500]);
   assert.deepEqual(toLogical(-5, 900, 800, 500), [0, CANVAS_H]);
   assert.deepEqual(toLogical(801, 0, 800, 500), [CANVAS_W, 0]);
+});
+
+Deno.test("a huge Lamport stamp can't freeze the canvas", () => {
+  const evil = `{"k":"s","id":"wbad00000.1","t":${MAX_T + 1},"c":"#000000","w":1,"p":[0,0]}`;
+  assert.deepEqual(parseCanvas("wbad00000", evil), [], "a stamp past the cap is dropped");
+  const capped = parseCanvas("wbad00000", `{"k":"s","id":"wbad00000.1","t":${MAX_T},"c":"#000000","w":1,"p":[0,0]}`);
+  assert.equal(capped.length, 1);
+  const me = new CanvasWriter("w00000001");
+  const s = me.begin("#000000", 1, 5, 5, maxClock(capped));
+  assert.equal(s.t, MAX_T, "never stamps past the cap");
+  assert.equal(parseCanvas(me.writer, me.text()).length, 1, "and still parses");
+  assert.deepEqual(foldCanvas([...capped, ...me.recs]).map((x) => x.id), ["w00000001.1", "wbad00000.1"]);
 });

@@ -5,7 +5,8 @@
 //   4. Undo: A undoes the erase (both back to 3), then its own last stroke (both 2; the
 //      hidden stroke is A's).
 //   5. Export: A downloads a 1600×1000 PNG.
-//   6. Save: A saves the sketch to the card; B's drawer lists the `sketch-*.png` attachment
+//   6. Reopen: A closes and reopens the card and draws again; its earlier strokes survive.
+//   7. Save: A saves the sketch to the card; B's drawer lists the `sketch-*.png` attachment
 //      (it travels as a tile-merged image).
 // SHOTS=<dir> saves screenshots of each stage there.
 import { chromium } from "playwright";
@@ -179,7 +180,25 @@ try {
   if (SHOTS) copyFileSync(file, join(SHOTS, "05-export.png"));
   console.log(`✓ export: ${dl.suggestedFilename()} is a 1600×1000 PNG (${png.length} bytes)`);
 
-  // 6. Save to the card: B's drawer lists the new attachment.
+  // 6. Reopen: closing and reopening the card on A keeps A's earlier strokes for everyone, and
+  //    A's next stroke continues its log (a fresh, empty log would overwrite — delete — them).
+  await a.click(".drawer-close");
+  await a.waitForSelector(".drawer", { state: "detached", timeout: 10000 });
+  await openCard(a, TITLE);
+  await waitStrokes(a, afterUndo.length);
+  await draw(a, [0.5, 0.75], [0.7, 0.9]);
+  const reopened = await waitBoth(a, b, afterUndo.length + 1, "after reopening the card and drawing");
+  if (!afterUndo.every((id) => reopened.includes(id))) {
+    throw new Error(`reopening lost earlier strokes: had ${afterUndo}, now ${reopened}`);
+  }
+  const fresh = reopened.filter((id) => !afterUndo.includes(id));
+  if (fresh.length !== 1 || three.includes(fresh[0]) || !fresh[0].startsWith(aWriter + ".")) {
+    throw new Error(`the stroke after reopening reused an id or isn't A's: ${fresh}`);
+  }
+  console.log(`✓ reopen: A's earlier strokes survive on both; the new stroke ${fresh[0]} continues A's log`);
+  await shot(b, "06-after-reopen-B.png");
+
+  // 7. Save to the card: B's drawer lists the new attachment.
   await a.click(".sketch-save");
   await b.waitForFunction(
     () => Array.from(document.querySelectorAll(".drawer .attachment-name")).some((e) => /^sketch-.*\.png$/.test(e.textContent?.trim() ?? "")),
@@ -188,7 +207,7 @@ try {
   );
   await b.waitForSelector(".drawer img.attachment-img", { timeout: 30000 });
   console.log("✓ save: A's sketch reached B as a sketch-*.png card attachment");
-  await shot(b, "06-saved-sketch-attachment-B.png");
+  await shot(b, "07-saved-sketch-attachment-B.png");
 
   console.log("PASS");
   code = 0;
