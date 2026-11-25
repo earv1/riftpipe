@@ -284,6 +284,10 @@ fn extract_tile(img: &Rgba, tx: u16, ty: u16) -> Vec<u8> {
     let y0 = ty as u32 * TILE;
     let vw = TILE.min(img.w.saturating_sub(x0));
     let vh = TILE.min(img.h.saturating_sub(y0));
+    if vw == 0 || vh == 0 {
+        // Wholly outside `img` (a stale-size snapshot of a grown image): all zero.
+        return out;
+    }
     for row in 0..vh {
         let src_start = (((y0 + row) * img.w + x0) * 4) as usize;
         let src_end = src_start + (vw * 4) as usize;
@@ -473,6 +477,9 @@ impl TileImage {
             for ty in 0..gy {
                 let fresh = extract_tile(&img, tx, ty);
                 match self.tiles.get(&(tx, ty)) {
+                    // A stale-size snapshot doesn't speak for a cell it doesn't cover (a peer's
+                    // grow whose tiles haven't all arrived yet): never stamp a hole there.
+                    None if kept_size => {}
                     None => {
                         self.tiles.insert((tx, ty), Tile::new(v, fresh, Vec::new()));
                         self.dirty.insert((tx, ty));
@@ -486,8 +493,9 @@ impl TileImage {
                             out.stale = true;
                             continue;
                         }
-                        let superseded = t.superseded.clone();
-                        self.tiles.insert((tx, ty), Tile::new(v, px, superseded));
+                        // An accepted local edit moves past every superseded value: from now on,
+                        // going back to one of them is a real edit too.
+                        self.tiles.insert((tx, ty), Tile::new(v, px, Vec::new()));
                         self.dirty.insert((tx, ty));
                         out.changed = true;
                     }
@@ -769,6 +777,49 @@ impl TileImage {
             self.invalidate();
         }
         changed
+    }
+
+    /// Merge another image's state into this one (each dims/tile register adopts the higher
+    /// stamp), without re-encoding or re-decoding any tile. Returns whether anything changed.
+    pub fn merge_image(&mut self, other: &TileImage) -> bool {
+        let mut changed = false;
+        if let Some(od) = &other.dims {
+            if od.stamp() > self.dims.as_ref().map_or(ABSENT, |d| d.stamp()) {
+                let mut superseded = self.dims.as_ref().map(|d| d.superseded.clone()).unwrap_or_default();
+                if let Some(d) = &self.dims {
+                    if (d.w, d.h) != (od.w, od.h) {
+                        push_capped(&mut superseded, (d.w, d.h));
+                    }
+                }
+                superseded.retain(|s| *s != (od.w, od.h));
+                self.dims = Some(Dims { w: od.w, h: od.h, version: od.version, superseded });
+                changed = true;
+            }
+        }
+        for (k, t) in &other.tiles {
+            let current = self.tiles.get(k);
+            if t.stamp() > current.map_or(ABSENT, |c| c.stamp()) {
+                let mut superseded = current.map(|c| c.superseded.clone()).unwrap_or_default();
+                if let Some(c) = current {
+                    if c.hash != t.hash {
+                        push_capped(&mut superseded, c.hash);
+                    }
+                }
+                superseded.retain(|h| *h != t.hash);
+                self.tiles.insert(*k, Tile { superseded, ..t.clone() });
+                changed = true;
+            }
+        }
+        self.clock = self.clock.max(other.clock).max(other.max_version()).min(MAX_VERSION);
+        if changed {
+            self.invalidate();
+        }
+        changed
+    }
+
+    /// Whether `bytes` parse as a patch (no tile is decoded).
+    pub fn is_patch(bytes: &[u8]) -> bool {
+        postcard::from_bytes::<Patch>(bytes).is_ok()
     }
 
     /// Merge a peer's patch (from `take_push`, `full_patch` or
@@ -1491,5 +1542,44 @@ mod tests {
         assert_eq!(TileImage::patch_max_version(&push), before + 1);
         let parsed: Patch = postcard::from_bytes(&push).unwrap();
         assert_eq!(parsed.tiles.len(), 2);
+    }
+
+    /// After a peer grows the image, a snapshot at the old size (the user's file, not yet
+    /// rewritten) neither panics on the cells outside it nor stamps them as holes.
+    #[test]
+    fn stale_size_snapshot_of_a_grown_image_stamps_nothing_outside() {
+        let base = solid(64, 128, WHITE);
+        let base_png = encode_rgba(base.w, base.h, &base.px);
+        let (mut a, mut b) = (TileImage::new(), TileImage::new());
+        a.observe(&base_png);
+        a.take_push();
+        b.merge(&a.full_patch().unwrap());
+        b.observe(&encode_rgba(192, 192, &solid(192, 192, BLUE).px));
+        let grow = b.take_push().unwrap();
+        let mut parsed: Patch = postcard::from_bytes(&grow).unwrap();
+        parsed.tiles.retain(|t| (t.0, t.1) == (0, 0)); // only one tile has arrived
+        assert!(a.merge(&postcard::to_allocvec(&parsed).unwrap()));
+        assert!(!a.is_complete());
+        let obs = a.observe_detailed(&base_png);
+        assert!(!obs.changed, "no hole is stamped");
+        assert!(obs.stale);
+        assert!(a.take_push().is_none());
+    }
+
+    /// Accepting a local edit of a tile clears its superseded values: the tile can then be set
+    /// back to any value, including one a peer's merge once replaced.
+    #[test]
+    fn an_accepted_local_edit_clears_superseded_values() {
+        let base = solid(64, 64, WHITE);
+        let base_png = encode_rgba(base.w, base.h, &base.px);
+        let (mut a, mut b) = (TileImage::new(), TileImage::new());
+        a.observe(&base_png);
+        b.merge(&a.full_patch().unwrap());
+        b.observe(&encode_rgba(64, 64, &solid(64, 64, RED).px));
+        a.merge(&b.take_push().unwrap());
+        assert!(!a.observe(&base_png), "white was merged over: a stale copy");
+        assert!(a.observe(&encode_rgba(64, 64, &solid(64, 64, BLUE).px)), "a real edit");
+        assert!(a.observe(&base_png), "back to white is now a real edit too");
+        assert_eq!(px(&a.pixels().unwrap(), 0, 0), WHITE);
     }
 }

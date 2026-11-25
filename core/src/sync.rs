@@ -629,7 +629,13 @@ struct Tomb {
     /// they form a complete image (a chunked full state arrives as several patches) or prove
     /// stale. Local-only, never persisted.
     pending: Option<TileImage>,
+    /// Hello rounds `pending` has waited without proving stale or completing; dropped past
+    /// [`TOMB_PENDING_ROUNDS`] (an incomplete holder never completes it, and it costs memory).
+    pending_rounds: u8,
 }
+
+/// Hello rounds a tombstone keeps an incomplete set of image patches before dropping it.
+const TOMB_PENDING_ROUNDS: u8 = 3;
 
 /// A file-level effect of [`Syncer::receive`] for the driver to apply on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -953,7 +959,8 @@ impl Syncer {
             let e = self.images.entry(path.to_string()).or_default();
             let obs = e.observe_detailed(bytes);
             out.undecodable = obs.undecodable;
-            if obs.stale {
+            // Written back only as a whole picture (a grow whose tiles are still arriving waits).
+            if obs.stale && e.is_complete() {
                 out.write_back = Some(e.materialize());
             }
             if !obs.changed {
@@ -1184,8 +1191,15 @@ impl Syncer {
         if !superseded.is_empty() {
             self.superseded.insert(path.clone(), superseded);
         }
+        let complete = img.is_complete();
         self.images.insert(path.clone(), img);
         let Some(file) = file else {
+            if !complete {
+                // Never written: its tiles were still arriving (a chunked catch-up). Not an
+                // offline delete — keep waiting for the rest.
+                self.generation += 1;
+                return Restored::Clean;
+            }
             return match self.local_delete(&path) {
                 Some(m) => Restored::Deleted(m),
                 None => Restored::Unusable,
@@ -1404,8 +1418,18 @@ impl Syncer {
                 replies.extend(named.iter().map(|p| self.tomb_msg(p)));
                 // Images aren't in the Hello inventory: answer with a digest per held image, naming
                 // us, so a peer that differs asks us (only us) for the tiles it lacks — and a
-                // dropped tile delta gets repaired. A new Hello round re-arms every answer.
+                // dropped tile delta gets repaired. A new Hello round re-arms every answer, and
+                // ages every tombstone's incomplete pending patches.
                 self.image_answered.clear();
+                for tomb in self.tombs.values_mut() {
+                    if tomb.pending.is_some() {
+                        tomb.pending_rounds += 1;
+                        if tomb.pending_rounds > TOMB_PENDING_ROUNDS {
+                            tomb.pending = None;
+                            tomb.pending_rounds = 0;
+                        }
+                    }
+                }
                 let mut images: Vec<(&String, &TileImage)> =
                     self.images.iter().filter(|(_, img)| !img.is_empty()).collect();
                 images.sort_by(|a, b| a.0.cmp(b.0));
@@ -1515,11 +1539,11 @@ impl Syncer {
     }
 
     fn bury(&mut self, path: &str, t: TreeTombstone, doc: Option<EgWalkerText>) {
-        self.tombs.insert(path.to_string(), Tomb { t, doc, img: None, pending: None });
+        self.tombs.insert(path.to_string(), Tomb { t, doc, img: None, pending: None, pending_rounds: 0 });
     }
 
     fn bury_image(&mut self, path: &str, t: TreeTombstone, img: Option<TileImage>) {
-        self.tombs.insert(path.to_string(), Tomb { t, doc: None, img, pending: None });
+        self.tombs.insert(path.to_string(), Tomb { t, doc: None, img, pending: None, pending_rounds: 0 });
     }
 
     /// `path`'s `Delete`; the caller ensures `path` is tombstoned.
@@ -1625,6 +1649,8 @@ impl Syncer {
         if !deletable_path(&path) || ids.is_empty() {
             return Applied::default();
         }
+        // A hostile huge version can't overflow a re-creation's clock (images cap there too).
+        let version = version.min(crate::image::MAX_VERSION);
         if ids.len() > TREE_DELETION_IDS_CAP {
             ids.drain(..ids.len() - TREE_DELETION_IDS_CAP);
         }
@@ -1895,25 +1921,33 @@ impl Syncer {
     }
 
     /// A tile patch for a tombstoned image path. Patches accumulate (a full state may come in
-    /// several) until they either prove stale — dominated by the deleted image we kept, or,
-    /// when we never held it, carrying no version past the delete's; or a complete copy whose
-    /// pixels the deleter had seen — or add something new to a COMPLETE image. Stale: a
-    /// complete copy's fingerprint joins `seen` and the `Delete` is re-asserted, so its holder
-    /// deletes it next round. New: the path revives as the union, re-stamped as a fresh write
-    /// (so peers judging the tombstone by version alone accept it too).
+    /// several) until they either prove stale or add something new to a COMPLETE image.
+    /// Stale: nothing past the delete's version (the delete is later in Lamport order — the
+    /// same rule as `lww_for_tomb`), or dominated by the deleted image we kept, or a complete
+    /// picture (the patches alone, or merged with the kept image) whose pixels the deleter had
+    /// seen. A stale complete copy's fingerprint joins `seen` and the `Delete` is re-asserted,
+    /// so its holder deletes it next round. New: the path revives as the union, re-stamped past
+    /// the tombstone's version as a fresh write (so every peer accepts it, by any rule).
     fn image_for_tomb(&mut self, path: String, bytes: &[u8]) -> Applied {
-        let mut probe = TileImage::new();
-        if !probe.merge(bytes) {
+        if !TileImage::is_patch(bytes) {
             return self.tomb_merge_failed(&path);
         }
         let tomb = self.tombs.get_mut(&path).expect("caller checked the tombstone");
         let first_piece = tomb.pending.is_none();
+        if first_piece {
+            tomb.pending_rounds = 0;
+        }
         let mut pending = tomb.pending.take().unwrap_or_default();
-        pending.merge(bytes);
-        let stale = match &tomb.img {
-            Some(kept) => pending.dominated_by(kept),
-            None => pending.max_version() <= tomb.t.version,
-        } || (pending.is_complete() && tomb.t.seen.contains(&pending.fingerprint()));
+        if !pending.merge(bytes) && pending.is_blank() {
+            return self.tomb_merge_failed(&path);
+        }
+        let mut union = tomb.img.clone().unwrap_or_default();
+        union.merge_image(&pending);
+        let seen_complete = |img: &TileImage| img.is_complete() && tomb.t.seen.contains(&img.fingerprint());
+        let stale = pending.max_version() <= tomb.t.version
+            || tomb.img.as_ref().is_some_and(|kept| pending.dominated_by(kept))
+            || seen_complete(&pending)
+            || seen_complete(&union);
         if stale {
             if pending.is_complete() {
                 let changed = push_absent(&mut tomb.t.seen, pending.fingerprint(), TREE_SEEN_CAP);
@@ -1927,16 +1961,13 @@ impl Syncer {
             tomb.pending = Some(pending);
             return if first_piece { self.reassert(&path) } else { Applied::default() };
         }
-        let mut union = tomb.img.clone().unwrap_or_default();
-        if let Some(all) = pending.full_patch() {
-            union.merge(&all);
-        }
         if !union.is_complete() {
             // Something new, but not a whole picture yet: wait for the rest.
             tomb.pending = Some(pending);
             return Applied::default();
         }
-        self.untomb(&path);
+        let deleted_at = self.untomb(&path).map_or(0, |t| t.t.version);
+        union.raise_clock(deleted_at);
         union.restamp();
         union.take_pushes(); // the full state below carries every tile
         let replies = union
@@ -4233,6 +4264,111 @@ mod tests {
         let (got_a, got_b) = pump(&mut a, &mut b, r.replies, vec![]);
         assert!(got_a.is_empty() && got_b.is_empty(), "nothing is revived");
         assert!(a.is_tombstoned(IMG) && b.is_tombstoned(IMG), "B deleted after the extra round");
+
+        // Now A's edit push, delayed (a lazy-edge repair, a relay), finally reaches B. B kept
+        // the base; base + that tile is exactly what A deleted: B stays deleted, writes nothing.
+        let r = b.receive(dup(&_missed));
+        assert!(r.change.is_none(), "a late patch the deleter had seen never revives");
+        assert!(b.is_tombstoned(IMG));
+        assert!(r.replies.iter().all(|m| matches!(m, SyncMsg::Delete { .. })));
+    }
+
+    /// The deleter edited again after the push that arrives late: base + that tile isn't what
+    /// it deleted, but nothing in the late patch is past the delete's version — still stale.
+    #[test]
+    fn image_late_patch_older_than_the_delete_never_revives() {
+        let (mut a, mut b) = image_pair();
+        let late = a.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        a.local_image(IMG, &png_with(&[((0, 0), RED), ((1, 0), GREEN)])).unwrap();
+        let del = a.local_delete(IMG).unwrap();
+        let r = b.receive(del);
+        pump(&mut a, &mut b, r.replies, vec![]);
+        assert!(b.is_tombstoned(IMG));
+        let r = b.receive(late);
+        assert!(r.change.is_none() && b.is_tombstoned(IMG));
+    }
+
+    /// A noise image of `w × h` (incompressible, so its tiles span several ~1 MiB patches).
+    fn noise_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+        let mut x = seed;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for b in px.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        crate::image::encode_rgba(w, h, &px)
+    }
+
+    /// A peer grows the image to a size whose push spans several patches; only the first has
+    /// arrived. Re-observing (or restoring from) the old-size file must not stamp the cells
+    /// still missing as fresh transparent tiles — that would erase the grow everywhere. A
+    /// fresh peer holding only that piece (never written to disk) isn't an offline delete.
+    #[test]
+    fn image_incomplete_grow_is_never_overwritten_by_holes() {
+        let (mut a, mut b) = image_pair();
+        let grow = b.local_image_outcome(IMG, &noise_png(1024, 1024, 7)).msgs;
+        assert!(grow.len() >= 3, "{} patches", grow.len());
+        let r = a.receive(dup(&grow[0]));
+        assert!(r.change.is_none(), "an incomplete picture isn't written");
+        let out = a.local_image_outcome(IMG, &png_with(&[]));
+        assert!(out.msgs.is_empty(), "no tiles pushed: {} messages", out.msgs.len());
+        assert!(out.write_back.is_none(), "no picture with holes is written back");
+
+        let rec = a.durable(IMG).unwrap();
+        let mut restarted = Syncer::new("a2");
+        assert!(matches!(restarted.restore(rec, Some(&png_with(&[])), 0), Restored::Clean));
+        assert!(restarted.local_image_outcome(IMG, &png_with(&[])).msgs.is_empty());
+
+        let mut fresh = Syncer::new("c");
+        fresh.receive(dup(&grow[0]));
+        let rec = fresh.durable(IMG).unwrap();
+        let mut back = Syncer::new("c2");
+        assert!(matches!(back.restore(rec, None, 0), Restored::Clean), "not an offline delete");
+        assert!(!back.is_tombstoned(IMG));
+        // The rest arrives: the whole grow lands, once.
+        let mut writes = 0;
+        for m in &grow[1..] {
+            if matches!(a.receive(dup(m)).change, Some(Change::Write { .. })) {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 1);
+        assert_eq!(a.durable(IMG).unwrap().disk, b.durable(IMG).unwrap().disk);
+    }
+
+    /// A hostile `Delete` version is capped, so a later re-creation's clock can't overflow.
+    #[test]
+    fn image_remote_delete_version_is_capped() {
+        let (_, mut b) = image_pair();
+        b.receive(SyncMsg::Delete {
+            path: IMG.into(),
+            ids: vec![1],
+            seen: vec![b.images[IMG].fingerprint()],
+            origin: None,
+            vv: vec![],
+            version: u64::MAX,
+        });
+        assert!(b.is_tombstoned(IMG));
+        assert_eq!(b.tombs[IMG].t.version, crate::image::MAX_VERSION);
+    }
+
+    /// Patches for a tombstone that never complete (an incomplete holder) are dropped after a
+    /// few Hello rounds instead of being kept forever.
+    #[test]
+    fn image_tombstone_drops_pending_pieces_after_a_few_rounds() {
+        let (mut a, mut b) = image_pair();
+        let del = a.local_delete(IMG).unwrap();
+        let mut c = Syncer::new("c");
+        c.receive(del);
+        let piece = b.local_image(IMG, &png_with(&[((1, 1), BLUE)])).unwrap();
+        assert!(c.receive(piece).change.is_none());
+        assert!(c.tombs[IMG].pending.is_some(), "kept while it may complete");
+        for _ in 0..=TOMB_PENDING_ROUNDS {
+            c.receive(Syncer::new("x").hello());
+        }
+        assert!(c.tombs[IMG].pending.is_none(), "dropped after the rounds");
     }
 
     #[test]
