@@ -761,13 +761,15 @@ pub async fn run(
                     out.swarm(&r);
                 }
             }
-            // Live admin commands from `riftpipe revoke|grant|approve <dir> <id>`.
+            // Live admin commands from `riftpipe revoke|grant|approve <dir> <id>` and
+            // `riftpipe access <dir> <mode>`.
             _ = control_tick.tick() => {
                 for cmd in control.poll() {
                     let msgs = match cmd {
                         crate::sync::control::Command::Revoke(id) => peer.revoke_device(id, dir),
                         crate::sync::control::Command::Grant(id) => peer.grant_device(id, dir),
                         crate::sync::control::Command::Approve(id) => peer.approve_request(id, dir),
+                        crate::sync::control::Command::Access(m) => peer.set_access(m, dir),
                     };
                     for m in &msgs {
                         out.swarm(m);

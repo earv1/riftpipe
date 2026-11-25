@@ -36,6 +36,8 @@ struct Opts {
     /// `connect --accept` only: forget `<dir>/.riftpipe-host` and mint a new
     /// identity + board secret (a new link), instead of resuming the old board.
     new_board: bool,
+    /// `connect --accept` only: the general-access mode to set at startup (implies auth).
+    access: Option<String>,
 }
 
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
@@ -54,6 +56,7 @@ fn parse(args: &[String]) -> Opts {
         grant: Vec::new(),
         name: None,
         new_board: false,
+        access: None,
     };
     let mut i = 2;
     while i < args.len() {
@@ -71,6 +74,10 @@ fn parse(args: &[String]) -> Opts {
             }
             "--name" => {
                 o.name = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--access" => {
+                o.access = args.get(i + 1).cloned();
                 i += 1;
             }
             "--metrics" => {
@@ -192,6 +199,46 @@ async fn main() {
             } else {
                 for line in riftpipe::sync::control::format_members(&state) {
                     println!("{line}");
+                }
+            }
+        }
+        // The general-access dial of a running Admin peer: print it, or queue a change
+        // through the same control file `grant`/`revoke` use.
+        "access" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("usage: riftpipe access <dir> [restricted|viewer|editor]");
+                std::process::exit(2);
+            };
+            let path = std::path::Path::new(dir);
+            match args.get(3) {
+                None => match riftpipe::sync::control::read_state(path) {
+                    Some(s) => {
+                        if let Some(w) = riftpipe::sync::control::stale_warning(&s, riftpipe::sync::control::unix_now_secs()) {
+                            eprintln!("{w}");
+                        }
+                        println!("{}", s.get("access").and_then(|v| v.as_str()).unwrap_or("unknown"));
+                    }
+                    None => {
+                        eprintln!("[riftpipe] no auth state in {dir} — run `riftpipe connect … --restricted|--access <mode>` on it first");
+                        std::process::exit(1);
+                    }
+                },
+                Some(m) if riftpipe_core::epoch::AccessMode::parse(m).is_some() => {
+                    let state = riftpipe::sync::control::read_state(path);
+                    if state.as_ref().and_then(|s| s.get("role")).and_then(|r| r.as_str()) != Some("admin") {
+                        eprintln!("[riftpipe] warning: the peer on {dir} isn't a running Admin — it will ignore this");
+                    }
+                    match riftpipe::sync::control::append(path, "access", m) {
+                        Ok(()) => println!("queued `access {m}` for the running peer on {dir}"),
+                        Err(e) => {
+                            eprintln!("[riftpipe] access failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Some(m) => {
+                    eprintln!("[riftpipe] access: expected restricted, viewer or editor (got {m:?})");
+                    std::process::exit(2);
                 }
             }
         }
@@ -333,13 +380,14 @@ async fn main() {
             eprintln!("                                      # else is a signaling connection-id — WebRTC via --signal (byte totals on exit)");
             eprintln!("                                      # --restricted [--name <text>]: joins a restricted board and asks for access");
             eprintln!("                                      # automatically — a signed request carrying <text> + a safety code to compare out-of-band");
-            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted [--grant <device-id>]...]");
+            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]...");
             eprintln!("                                      # host a gossip-mesh swarm for <dir>: prints a mesh ticket a browser OR CLI");
             eprintln!("                                      # peer joins with `connect <ticket> <dir>` — one protocol, N peers, no signaling.");
             eprintln!("                                      # <dir> is the same board across restarts (identity persists in <dir>/.riftpipe-host)");
             eprintln!("                                      # --new-board: forget <dir>/.riftpipe-host and mint a new board/link");
             eprintln!("                                      #   a --restricted host also resumes its trust log + epochs (<dir>/.riftpipe-sync/<board>/auth.state)");
             eprintln!("                                      # --restricted: only devices the founder grants can READ or write — content is sealed under a rotating epoch key");
+            eprintln!("                                      # --access viewer: anyone with the link can VIEW; only granted/approved devices edit (editor: anyone edits; restricted = --restricted)");
             eprintln!("                                      # --grant <id> authorizes a device at startup (get one via `device-id <dir>`)");
             eprintln!("  riftpipe device-id <dir>            # print (creating if absent) this device's id for <dir> — share it to be --grant'ed");
             eprintln!("  riftpipe revoke <dir> <device-id>    # remove a device from a running restricted board (rotates the read key)");
@@ -347,6 +395,7 @@ async fn main() {
             eprintln!("  riftpipe requests <dir> [--json]     # list a running restricted board's pending join requests");
             eprintln!("  riftpipe approve <dir> <device-id|safety-code>  # grant a pending join request, by id or safety code");
             eprintln!("  riftpipe members <dir> [--json]      # list a running restricted board's authorized devices");
+            eprintln!("  riftpipe access <dir> [restricted|viewer|editor]  # show or change a running board's general access (Admin; restricted rotates the read key)");
             eprintln!("  riftpipe serve <dir> [--port 8080]  # static-host a folder + SSE change events at /events");
             eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
@@ -534,11 +583,12 @@ enum AuthRole {
 }
 
 /// Configure device-linking auth on a mesh `TreePeer` bound to `board` when
-/// `--restricted` is set: load/persist this device's identity, turn on signing +
+/// `--restricted` or `--access <mode>` is set: load/persist this device's identity, turn on signing +
 /// enforcement, and restore the board's persisted trust log + epoch announces
 /// (`<dir>/.riftpipe-sync/<board>/auth.state`). A host then checks it may resume
 /// (`mesh::check_restricted_resume`), self-signs the genesis, and grants each
-/// `--grant <hex>` device id as a Member unless the log already knows it. Prints
+/// `--grant <hex>` device id as a Member unless the log already knows it, and moves
+/// the general-access dial to `--access <mode>` if it differs. Prints
 /// this device's id (share it to be granted). No-op otherwise.
 fn apply_auth(
     peer: &mut riftpipe::sync::tree::TreePeer,
@@ -548,7 +598,14 @@ fn apply_auth(
     board: [u8; 32],
 ) -> riftpipe::net::Result<()> {
     use riftpipe::sync::tree::{AuthRestore, StartupGrant};
-    if !opts.restricted {
+    let access = match opts.access.as_deref() {
+        None => None,
+        Some(s) => Some(
+            riftpipe_core::epoch::AccessMode::parse(s)
+                .ok_or_else(|| anyerr(format!("--access must be restricted, viewer or editor (got {s:?})")))?,
+        ),
+    };
+    if !opts.restricted && access.is_none() {
         if opts.name.is_some() {
             eprintln!("[auth] --name only applies with --restricted (ignored)");
         }
@@ -560,6 +617,9 @@ fn apply_auth(
     peer.set_identity(key, true);
     peer.set_board(board);
     let restore = peer.restore_auth(dir);
+    if access.is_some() && matches!(role, AuthRole::Joiner) {
+        eprintln!("[auth] --access only applies to the host (connect --accept); a joiner follows the board's setting — an Admin changes it with `riftpipe access <dir> <mode>`");
+    }
     match (&restore, role) {
         (AuthRestore::Restored { trust, epochs }, _) => {
             eprintln!("[auth] restored {trust} trust entries and {epochs} epoch announces for this board")
@@ -591,6 +651,11 @@ fn apply_auth(
                 StartupGrant::NoIdentity => {}
             }
         }
+        if let Some(mode) = access {
+            if peer.mode() != mode {
+                let _ = peer.set_access(mode, dir); // goes out with the catch-up (trust log + announces)
+            }
+        }
         // Persist the genesis + grants now, not first in the mesh loop: a first run
         // that dies while going online must still be resumable (its .riftpipe-host
         // already exists). Epoch 1 is minted and saved by the loop's startup.
@@ -600,6 +665,7 @@ fn apply_auth(
         peer.set_request_name(n);
     }
     eprintln!("[auth] restricted mode — this device id: {id_hex}");
+    eprintln!("[access] general access: {} ({})", peer.mode().as_str(), peer.mode().describe());
     if matches!(role, AuthRole::Joiner) {
         if let Some(req) = peer.my_request() {
             let name_json = serde_json::to_string(&req.name).unwrap_or_default();
