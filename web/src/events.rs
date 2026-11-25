@@ -181,24 +181,47 @@ fn schedule_flush(now: f64, kind: &str) {
         *f.borrow_mut() = Some(p);
         p
     });
-    let wait = (plan.due_ms - now).max(0.0) as u32;
+    let mut wait = (plan.due_ms - now).max(0.0);
     wasm_bindgen_futures::spawn_local(async move {
-        gloo_timers::future::TimeoutFuture::new(wait).await;
-        let now = js_sys::Date::now();
-        let due = FLUSH.with(|f| {
-            let mut f = f.borrow_mut();
-            match *f {
-                Some(p) if now + 1.0 >= p.due_ms => {
-                    *f = None;
-                    true
+        loop {
+            gloo_timers::future::TimeoutFuture::new(wait.ceil() as u32).await;
+            let wake = FLUSH.with(|f| flush_wake(&mut f.borrow_mut(), plan.due_ms, js_sys::Date::now()));
+            match wake {
+                FlushWake::Push => {
+                    push_pending(false).await;
+                    return;
                 }
-                _ => false,
+                FlushWake::Sleep(ms) => wait = ms,
+                FlushWake::Stop => return,
             }
-        });
-        if due {
-            push_pending(false).await;
         }
     });
+}
+
+/// What a flush timer does on waking: take the plan and push, sleep the rest, or stop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FlushWake {
+    Push,
+    Sleep(f64),
+    Stop,
+}
+
+/// Decide a flush timer armed for the plan due at `armed_due_ms`, woken at `now_ms`. A plan due
+/// by now is taken (`Push`). A timer that wakes before its plan is due sleeps the rest: setTimeout
+/// runs on a monotonic clock but plans use `Date.now()`, which can lag it (the OS slewing the wall
+/// clock woke 15 s merge-push timers ~10 ms early), and dropping the wake-up would leave the push
+/// pending until the next append. It stops once the plan is gone or was re-planned (the append that
+/// re-planned armed its own timer).
+pub(crate) fn flush_wake(plan: &mut Option<FlushPlan>, armed_due_ms: f64, now_ms: f64) -> FlushWake {
+    match *plan {
+        Some(p) if p.due_ms != armed_due_ms => FlushWake::Stop,
+        Some(p) if now_ms >= p.due_ms => {
+            *plan = None;
+            FlushWake::Push
+        }
+        Some(p) => FlushWake::Sleep(p.due_ms - now_ms),
+        None => FlushWake::Stop,
+    }
 }
 
 /// Push what's pending: recent segments due a re-push, then the active log if
@@ -600,6 +623,37 @@ mod tests {
         assert_eq!(plan_flush(Some(m), 1_000.0, d, true, w).due_ms, 1_500.0);
         assert_eq!(plan_flush(Some(m), 9_000.0, d, true, w).due_ms, 2_000.0);
     }
+
+    #[wasm_bindgen_test]
+    fn flush_wake_pushes_when_due_sleeps_when_early_stops_when_replanned() {
+        let plan = FlushPlan { first_ms: 0.0, due_ms: 15_000.0 };
+        let mut cur = Some(plan);
+        assert_eq!(flush_wake(&mut cur, 15_000.0, 14_990.0), FlushWake::Sleep(10.0));
+        assert_eq!(cur, Some(plan), "an early wake leaves the plan pending");
+        assert_eq!(flush_wake(&mut cur, 2_000.0, 14_990.0), FlushWake::Stop, "a timer for an older plan");
+        assert_eq!(flush_wake(&mut cur, 15_000.0, 15_000.0), FlushWake::Push);
+        assert_eq!(cur, None);
+        assert_eq!(flush_wake(&mut cur, 15_000.0, 15_001.0), FlushWake::Stop, "another timer took it");
+    }
+
+    /// The flush timer runs on setTimeout's monotonic clock, plans on `Date.now()`, which can lag it
+    /// (the OS slewing the wall clock made 15 s merge-push timers wake ~10 ms early in
+    /// `host-reload.mjs`). A timer that wakes before its plan is due must still push.
+    #[wasm_bindgen_test]
+    async fn flush_timer_woken_before_due_still_pushes() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        FLUSH.with(|f| *f.borrow_mut() = None);
+        let path = "events/early-wake.jsonl".to_string();
+        ACTIVE.with(|a| *a.borrow_mut() = Some(ActiveLog { board: topic, path, content: "x\n".into(), dirty: true }));
+        // Plan as if the wall clock read 300 ms ahead: the timer wakes after the debounce,
+        // while `Date.now()` is still 300 ms short of the plan's due time.
+        schedule_flush(js_sys::Date::now() + 300.0, "card.create");
+        gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 800).await;
+        assert_eq!(FLUSH.with(|f| *f.borrow()), None, "the plan was taken");
+        assert_eq!(ACTIVE.with(|a| a.borrow().as_ref().map(|l| l.dirty)), Some(false), "the active log was pushed");
+    }
+
 
     #[wasm_bindgen_test]
     fn delete_log_data_batches_a_directory() {
