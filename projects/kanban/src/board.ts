@@ -13,7 +13,8 @@
 // so the wasm bundle stays a generic file-sync library with nothing kanban-
 // specific baked in.)
 import { read, write, list, remove, isDeleted, boardId } from "./fs.ts";
-import { Table, parseRow, type TableSpec } from "../../../npm/src/rows.ts";
+import { Table, parseRow } from "../../../npm/src/rows.ts";
+import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { logEvent } from "./events.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 
@@ -193,13 +194,7 @@ export function parseCommentName(stem: string): [string, string] | null {
 // relevant file(s); `fs.write` persists to OPFS and syncs to peers.
 // ---------------------------------------------------------------------------
 
-/** The tickets table: one row per card (`tickets/<id>/row.toml`), `card.md` its text field. */
-export const TICKETS: TableSpec = {
-  name: "tickets",
-  fields: { column: "string", position: "int", done: "bool" },
-  text: ["card"],
-  index: ["column"],
-};
+export { TICKETS };
 const tickets = new Table({ read, write, remove, list, isDeleted }, TICKETS);
 
 /** A card's structural fields text: its `row.toml`, else a legacy `meta.toml`, else empty. */
@@ -356,9 +351,11 @@ export async function patchCard(
   const touchedText = patch.title !== undefined || patch.description !== undefined;
   if (patch.description !== undefined) description = patch.description;
 
-  // Always persist structural fields (a patch, so extra fields a CLI user added are kept); only
+  // Write only the structural fields this patch names (one read + one write of row.toml; other
+  // fields — a peer's concurrent edit, extra fields a CLI user added — are left untouched); only
   // re-serialize card.md when title or description changed (avoids prose drift).
-  await tickets.patch(id, { column: card.column, position: card.position, done: card.done });
+  const rowChanges = structuralChanges(patch);
+  if (Object.keys(rowChanges).length) await tickets.patch(id, rowChanges);
   if (touchedText) await write(`tickets/${id}/card.md`, cardMd(card.title, description));
 
   // Record semantic history — the same events the old server logged.
