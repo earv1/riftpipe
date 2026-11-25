@@ -97,7 +97,7 @@ fn float_value(s: &str) -> Option<Value> {
 /// string — so untyped never returns `None`.
 pub fn decode_value(raw: &str, ty: Option<FieldType>) -> Option<Value> {
     let s = raw.trim();
-    match ty {
+    match ty.filter(|t| *t != FieldType::Unknown) {
         Some(FieldType::String) => Some(Value::String(if is_quoted(s) { unescape(&s[1..s.len() - 1]) } else { s.to_string() })),
         Some(FieldType::Int) => int_value(s),
         Some(FieldType::Float) => float_value(s),
@@ -106,7 +106,7 @@ pub fn decode_value(raw: &str, ty: Option<FieldType>) -> Option<Value> {
             "false" => Some(Value::Bool(false)),
             _ => None,
         },
-        None => Some(if is_quoted(s) {
+        Some(FieldType::Unknown) | None => Some(if is_quoted(s) {
             Value::String(unescape(&s[1..s.len() - 1]))
         } else if s == "true" || s == "false" {
             Value::Bool(s == "true")
@@ -259,6 +259,7 @@ mod tests {
         assert_eq!(decode_value("1e", None), Some(json!("1e")));
         assert_eq!(decode_value("99999999999999999999", None), Some(json!("99999999999999999999")));
         assert_eq!(decode_value("\"", None), Some(json!("\"")), "a lone quote is not quoted");
+        assert_eq!(decode_value("7", Some(FieldType::Unknown)), Some(json!(7)), "an unknown hint is untyped");
     }
 
     #[test]

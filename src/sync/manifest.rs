@@ -39,11 +39,14 @@ pub struct Manifest {
     pub default: Kind,
     #[serde(default, rename = "rule")]
     pub rules: Vec<Rule>,
-    #[serde(default, rename = "table")]
+    /// Query hints only, parsed leniently ([`lenient_tables`]): a malformed `[[table]]` is dropped,
+    /// never an error — a hint must not stop a sync session from starting.
+    #[serde(default, rename = "table", deserialize_with = "lenient_tables")]
     pub tables: Vec<TableSpec>,
 }
 
-/// A row field's type hint (`[[table]] fields`).
+/// A row field's type hint (`[[table]] fields`). A type this build doesn't know (e.g. one a later
+/// version adds) is `Unknown`, read as untyped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FieldType {
@@ -51,6 +54,16 @@ pub enum FieldType {
     Int,
     Float,
     Bool,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `[[table]]` entries that parse as a [`TableSpec`]; anything else (a missing `name`, a non-string
+/// type, `table` not being an array of tables) is skipped.
+fn lenient_tables<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TableSpec>, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    let toml::Value::Array(entries) = value else { return Ok(Vec::new()) };
+    Ok(entries.into_iter().filter_map(|e| e.try_into::<TableSpec>().ok()).collect())
 }
 
 /// Query hints for a table of rows (`<dir>/<id>/row.toml`) — never affect sync.
@@ -332,5 +345,23 @@ mod tests {
         let m = Manifest::parse(include_str!("../../riftpipe.toml")).unwrap();
         assert_eq!(m.kind_for("contacts/c1/row.toml"), Kind::LwwRecord);
         assert!(m.tables.is_empty(), "the example's [[table]] is commented out");
+    }
+
+    #[test]
+    fn malformed_tables_never_break_the_sync_rules() {
+        let src = "default = \"rsync-file\"\n[[rule]]\nglob = \"**/row.toml\"\nalgo = \"lww-record\"\n\
+                   [[table]]\ndir = \"no-name\"\n\
+                   [[table]]\nname = \"bad-type\"\nfields = { a = 5 }\n\
+                   [[table]]\nname = \"future\"\nfields = { due = \"date\", n = \"int\" }\n";
+        let m = Manifest::parse(src).expect("a bad hint is not a manifest error");
+        assert_eq!(m.kind_for("t/r1/row.toml"), Kind::LwwRecord);
+        assert_eq!(m.tables.len(), 1, "the malformed entries are dropped");
+        let f = m.table("future").expect("an unknown type keeps the table");
+        assert_eq!(f.fields.get("due"), Some(&FieldType::Unknown));
+        assert_eq!(f.fields.get("n"), Some(&FieldType::Int));
+
+        let m = Manifest::parse("table = 5\n[[rule]]\nglob = \"*.md\"\nalgo = \"text-crdt\"\n").unwrap();
+        assert!(m.tables.is_empty());
+        assert_eq!(m.kind_for("a.md"), Kind::TextCrdt);
     }
 }
