@@ -12,7 +12,7 @@
 //! no re-touch needed. No I/O, no clock — callers persist the result, and their
 //! [`DurablePath`] records, and pass a millisecond `now` for LWW versions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,19 @@ use crate::text::EgWalkerText;
 pub fn is_text_path(path: &str) -> bool {
     path.ends_with(".md")
 }
+
+/// The append-only WAL channel (`docs/planned/wal-db.md`, tree dialect): a `*.wal` file is a
+/// log of frames in one agreed order, never a text doc or an LWW file. Checked before
+/// [`is_text_path`].
+pub fn is_wal_path(path: &str) -> bool {
+    path.ends_with(".wal")
+}
+
+/// Frames per outgoing [`SyncMsg::WalFrames`] (catch-up is split into batches of this many).
+pub const WAL_BATCH_FRAMES: usize = 256;
+/// Receive cap: frames past this in one [`SyncMsg::WalFrames`] are dropped (a later
+/// `Hello` round re-asks for them).
+pub const WAL_MAX_FRAMES_PER_MSG: usize = 4096;
 
 /// The file name (no extension) a driver stores `path`'s durable record under:
 /// 32 hex chars of blake3(path) — fixed length, filesystem-safe, no path structure.
@@ -535,6 +548,31 @@ fn deletable_path(p: &str) -> bool {
     !p.is_empty() && p.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 
+/// `frames` of `path` as `WalFrames` batches of at most `WAL_BATCH_FRAMES` (none if empty).
+fn wal_batches(path: &str, frames: Vec<&crate::wal::Frame>) -> Vec<SyncMsg> {
+    frames
+        .chunks(WAL_BATCH_FRAMES)
+        .map(|c| SyncMsg::WalFrames { path: path.to_string(), frames: c.iter().map(|f| (*f).clone()).collect() })
+        .collect()
+}
+
+/// A text/LWW/delete message naming a `.wal` path — ignored (e.g. a v6 peer's LWW copy).
+fn names_wal_path(msg: &SyncMsg) -> bool {
+    match msg {
+        SyncMsg::TextDelta { path, .. }
+        | SyncMsg::Resync { path }
+        | SyncMsg::Lww { path, .. }
+        | SyncMsg::Delete { path, .. }
+        | SyncMsg::Restore { path, .. } => is_wal_path(path),
+        _ => false,
+    }
+}
+
+/// A `.wal` path's `Hello.versions` entry read back as per-writer watermarks.
+fn wal_wm(vv: &Vv) -> BTreeMap<String, u64> {
+    vv.iter().map(|(w, s)| (w.clone(), *s as u64)).collect()
+}
+
 /// Push `item` unless present; drop oldest beyond `cap`. True if it was added.
 fn push_absent<T: PartialEq>(list: &mut Vec<T>, item: T, cap: usize) -> bool {
     if list.contains(&item) {
@@ -622,8 +660,22 @@ pub struct Applied {
     pub save: Option<String>,
 }
 
+/// What [`Syncer::wal_observe`] made of a `.wal` file's text.
+pub struct WalObserved {
+    /// The frames new to us (raw lines just framed, or frames copied in) — send it.
+    pub msg: Option<SyncMsg>,
+    /// The file as it should read: every frame in agreed order, then the unterminated tail.
+    pub text: String,
+    /// `text` differs from what was observed — the driver rewrites the file.
+    pub rewrite: bool,
+    /// Raw lines dropped as invalid payloads (over `WAL_MAX_PAYLOAD` bytes).
+    pub rejected: usize,
+}
+
 /// Per-file sync state for one peer. Author under a **unique** `agent` (a shared
 /// agent id would corrupt the CRDT).
+/// `.wal` paths: drivers route them to `local_wal` / `wal_observe`, never `local_text` /
+/// `local_lww`.
 pub struct Syncer {
     agent: String,
     docs: HashMap<String, EgWalkerText>,
@@ -659,6 +711,8 @@ pub struct Syncer {
     /// is answered with that round's own `Delete`, which the holder can judge. Kept across later
     /// deletes and re-creations.
     past: HashMap<String, Vec<PastTomb>>,
+    /// Per `.wal` path: its frames.
+    wals: HashMap<String, crate::wal::Replica>,
 }
 
 impl Syncer {
@@ -675,6 +729,7 @@ impl Syncer {
             tombs: HashMap::new(),
             rebirths: 0,
             past: HashMap::new(),
+            wals: HashMap::new(),
         }
     }
 
@@ -705,11 +760,17 @@ impl Syncer {
     /// LWW versions so the peer replies with what we're missing. Always send
     /// (even empty) so a fresh peer solicits the other's files.
     pub fn hello(&self) -> SyncMsg {
-        let versions = self
+        let mut versions: Vec<(String, Vv)> = self
             .docs
             .iter()
             .map(|(path, doc)| (path.clone(), doc.version_vector()))
             .collect();
+        for (path, r) in &self.wals {
+            let wm = r.watermarks();
+            if !wm.is_empty() {
+                versions.push((path.clone(), wm.into_iter().map(|(w, s)| (w, s as usize)).collect()));
+            }
+        }
         let lww_versions = self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
         SyncMsg::Hello { versions, lww_versions }
     }
@@ -725,6 +786,9 @@ impl Syncer {
 
         // Text, their side.
         for (path, vv) in &their {
+            if is_wal_path(path) {
+                continue;
+            }
             if self.parked.contains(path) {
                 continue;
             }
@@ -761,6 +825,9 @@ impl Syncer {
         // LWW, their side.
         let their_lww: HashMap<String, u64> = lww_versions.iter().cloned().collect();
         for (path, v) in &their_lww {
+            if is_wal_path(path) {
+                continue;
+            }
             if let Some(tomb) = self.tombs.get(path) {
                 cmp.we_ahead = true;
                 cmp.they_ahead |= *v > tomb.t.version;
@@ -773,6 +840,20 @@ impl Syncer {
         // LWW, our side.
         for (path, (mine, _)) in &self.lww {
             if their_lww.get(path).is_none_or(|t| mine > t) {
+                cmp.we_ahead = true;
+            }
+        }
+        // WAL, both sides: per-writer contiguous watermarks.
+        for (path, vv) in their.iter().filter(|(p, _)| is_wal_path(p)) {
+            let theirs = wal_wm(vv);
+            let ours = self.wals.get(path).map(|r| r.watermarks()).unwrap_or_default();
+            if theirs.iter().any(|(w, s)| ours.get(w).is_none_or(|o| s > o)) {
+                cmp.they_ahead = true;
+            }
+        }
+        for (path, r) in &self.wals {
+            let theirs = their.get(path).map(|vv| wal_wm(vv)).unwrap_or_default();
+            if r.watermarks().iter().any(|(w, s)| theirs.get(w).is_none_or(|t| s > t)) {
                 cmp.we_ahead = true;
             }
         }
@@ -842,6 +923,11 @@ impl Syncer {
             })
             .collect();
         msgs.extend(self.lww_updates_for(&HashMap::new()));
+        let mut wal_paths: Vec<&String> = self.wals.keys().collect();
+        wal_paths.sort();
+        for path in wal_paths {
+            msgs.extend(wal_batches(path, self.wals[path].frames()));
+        }
         let mut deleted: Vec<&String> = self.tombs.keys().collect();
         deleted.sort();
         msgs.extend(deleted.into_iter().map(|path| self.tomb_msg(path)));
@@ -872,6 +958,9 @@ impl Syncer {
     /// The durable record for `path` (None if we hold no state for it). Call after
     /// every local change or persisted merge of `path`.
     pub fn durable(&self, path: &str) -> Option<DurablePath> {
+        if is_wal_path(path) {
+            return None; // the `.wal` file itself is the durable state
+        }
         let superseded = self.superseded.get(path).filter(|s| !s.is_empty()).cloned();
         let past = self.past.get(path).cloned().unwrap_or_default();
         if let Some(doc) = self.docs.get(path) {
@@ -917,6 +1006,9 @@ impl Syncer {
     /// (the id matches what a live `local_delete` would have produced); a `Deleted` record is never
     /// resurrected by a restore — only a file reappearing next to it counts as a re-creation.
     pub fn restore(&mut self, rec: DurablePath, file: Option<&[u8]>, now: u64) -> Restored {
+        if is_wal_path(&rec.path) {
+            return Restored::Unusable; // `.wal` files carry their own state: drop old-era records
+        }
         if !deletable_path(&rec.path)
             || self.docs.contains_key(&rec.path)
             || self.lww.contains_key(&rec.path)
@@ -1044,7 +1136,9 @@ impl Syncer {
             SyncMsg::Hello { versions, lww_versions } => {
                 let their: HashMap<String, Vv> = versions.into_iter().collect();
                 for (path, vv) in &their {
-                    self.advance_peer_vv(path, vv);
+                    if !is_wal_path(path) {
+                        self.advance_peer_vv(path, vv);
+                    }
                 }
                 // Reply with what the peer is missing from each of our docs.
                 let mut replies = Vec::new();
@@ -1064,6 +1158,13 @@ impl Syncer {
                 // and applying an Lww produces no replies.
                 let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
                 replies.extend(self.lww_updates_for(&their_lww));
+                // WAL: every frame past the peer's contiguous watermarks.
+                let mut wal_paths: Vec<&String> = self.wals.keys().collect();
+                wal_paths.sort();
+                for path in wal_paths {
+                    let theirs = their.get(path).map(|vv| wal_wm(vv)).unwrap_or_default();
+                    replies.extend(wal_batches(path, self.wals[path].missing_for(&theirs)));
+                }
                 (None, replies)
             }
             SyncMsg::TextDelta { path, ops, vv, origin } => {
@@ -1208,7 +1309,11 @@ impl Syncer {
     /// copies, `Resync`s and `Hello`s naming it with its `Delete`, and revives on genuinely newer
     /// content. `generation` moves once per tombstone change (`save` set), never on a re-assert.
     pub fn receive(&mut self, msg: SyncMsg) -> Applied {
+        if names_wal_path(&msg) {
+            return Applied::default(); // a `.wal` path is append-only: never a text/LWW doc, never deleted
+        }
         let applied = match msg {
+            SyncMsg::WalFrames { path, frames } => return self.remote_wal(path, frames),
             SyncMsg::Delete { path, ids, seen, origin, vv, version } => {
                 self.remote_delete(path, ids, seen, origin, vv, version)
             }
@@ -1267,6 +1372,9 @@ impl Syncer {
     /// `None` for a dot/escaping path or one we hold nothing for. An already-tombstoned path
     /// returns its current `Delete` (idempotent).
     pub fn local_delete(&mut self, path: &str) -> Option<SyncMsg> {
+        if is_wal_path(path) {
+            return None; // append-only: a log is never tombstoned
+        }
         if !deletable_path(path) {
             return None;
         }
@@ -1288,6 +1396,119 @@ impl Syncer {
         self.bury(path, TreeTombstone { ids, seen: vec![fp], origin, vv, version, prior }, doc);
         self.generation += 1;
         Some(self.tomb_msg(path))
+    }
+
+    /// This syncer's WAL writer id: the agent when it is a valid writer id, else a stable
+    /// `w<hex>` derived from it.
+    fn wal_writer(&self) -> String {
+        if crate::wal::valid_writer(&self.agent) {
+            return self.agent.clone();
+        }
+        let hex: String = blake3::hash(self.agent.as_bytes()).as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("w{}", &hex[..16])
+    }
+
+    /// Record local appends to the `.wal` log `path`, one frame per payload in order; returns
+    /// the `WalFrames` to send. `None` for a non-`.wal` or dot path, no payloads, or any
+    /// payload that isn't a valid tree-dialect payload (`wal::valid_payload`).
+    pub fn local_wal(&mut self, path: &str, payloads: &[&str]) -> Option<SyncMsg> {
+        if !is_wal_path(path)
+            || !deletable_path(path)
+            || payloads.is_empty()
+            || !payloads.iter().all(|p| crate::wal::valid_payload(p.as_bytes()))
+        {
+            return None;
+        }
+        let writer = self.wal_writer();
+        let r = self.wals.entry(path.to_string()).or_default();
+        let frames: Vec<crate::wal::Frame> =
+            payloads.iter().map(|p| r.append(&writer, p.as_bytes().to_vec())).collect();
+        self.generation += 1;
+        Some(SyncMsg::WalFrames { path: path.to_string(), frames })
+    }
+
+    /// Observe a `.wal` file's text (a local write — "snapshot is the interface"): frames we
+    /// lack are taken in, raw lines become local appends, and the file's rebuilt text (all
+    /// frames in agreed order + the unterminated tail) is returned for the driver to write
+    /// back when `rewrite`. A non-`.wal` or dot path is observed as-is (nothing changes).
+    pub fn wal_observe(&mut self, path: &str, text: &str) -> WalObserved {
+        if !is_wal_path(path) || !deletable_path(path) {
+            return WalObserved { msg: None, text: text.into(), rewrite: false, rejected: 0 };
+        }
+        let writer = self.wal_writer();
+        let parsed = crate::wal::parse_lines(text);
+        let r = self.wals.entry(path.to_string()).or_default();
+        let mut new = Vec::new();
+        let mut rejected = 0;
+        for f in parsed.frames {
+            if r.add(f.clone()) {
+                new.push(f);
+            }
+        }
+        for raw in parsed.raw {
+            if crate::wal::valid_payload(raw.as_bytes()) {
+                new.push(r.append(&writer, raw.into_bytes()));
+            } else {
+                rejected += 1;
+            }
+        }
+        let out = crate::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
+        if r.is_empty() {
+            self.wals.remove(path);
+        }
+        if !new.is_empty() {
+            self.generation += 1;
+        }
+        let msg = (!new.is_empty()).then(|| SyncMsg::WalFrames { path: path.to_string(), frames: new });
+        WalObserved { msg, rewrite: out != text, text: out, rejected }
+    }
+
+    /// The `.wal` file text for `path` — every linearizable frame in agreed order — or `None`
+    /// if we hold no frames for it.
+    pub fn wal_text(&self, path: &str) -> Option<String> {
+        self.wals.get(path).map(|r| crate::wal::encode_lines(&r.linearize()))
+    }
+
+    /// `path`'s linearizable frames in agreed order (what an app's view folds); empty if none.
+    pub fn wal_entries(&self, path: &str) -> Vec<crate::wal::Frame> {
+        self.wals.get(path).map(|r| r.linearize().into_iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Every `.wal` path we hold frames for, sorted.
+    pub fn wal_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.wals.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Take in a peer's `WalFrames`: valid frames are merged (at most
+    /// `WAL_MAX_FRAMES_PER_MSG`); the file is rewritten only when the agreed order changed
+    /// (frames still waiting on a dep change nothing visible).
+    fn remote_wal(&mut self, path: String, mut frames: Vec<crate::wal::Frame>) -> Applied {
+        if !is_wal_path(&path) || !deletable_path(&path) {
+            return Applied::default();
+        }
+        frames.truncate(WAL_MAX_FRAMES_PER_MSG);
+        let r = self.wals.entry(path.clone()).or_default();
+        let before = crate::wal::encode_lines(&r.linearize());
+        let mut changed = false;
+        for f in frames {
+            if crate::wal::valid_frame(&f) {
+                changed |= r.add(f);
+            }
+        }
+        if !changed {
+            if r.is_empty() {
+                self.wals.remove(&path);
+            }
+            return Applied::default();
+        }
+        self.generation += 1;
+        let after = crate::wal::encode_lines(&r.linearize());
+        if after == before {
+            return Applied::default();
+        }
+        Applied { change: Some(Change::Write { path, bytes: after.into_bytes() }), replies: vec![], save: None }
     }
 
     pub fn is_tombstoned(&self, path: &str) -> bool {
@@ -3764,5 +3985,246 @@ mod tests {
         let r = b.receive(dup(&e));
         assert!(matches!(r.change, Some(Change::Write { .. })), "a newer edit beats the delete");
         assert_eq!(text_of(&b, "x.md").as_deref(), Some("v1\nv2\nv3\nv4 by c\n"));
+    }
+}
+
+#[cfg(test)]
+mod wal_sync {
+    use super::*;
+
+    fn dup(m: &SyncMsg) -> SyncMsg {
+        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
+    }
+
+    fn wal_msgs(replies: &[SyncMsg]) -> Vec<&SyncMsg> {
+        replies.iter().filter(|m| matches!(m, SyncMsg::WalFrames { .. })).collect()
+    }
+
+    fn frame_count(msgs: &[&SyncMsg]) -> usize {
+        msgs.iter().map(|m| if let SyncMsg::WalFrames { frames, .. } = m { frames.len() } else { 0 }).sum()
+    }
+
+    fn at_lines(text: &str) -> usize {
+        text.lines().filter(|l| l.starts_with('@')).count()
+    }
+
+    #[test]
+    fn local_append_reaches_a_peer_and_materializes() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let m = a.local_wal("log.wal", &["x", "y"]).unwrap();
+        let r = b.receive(m);
+        match r.change {
+            Some(Change::Write { path, bytes }) => {
+                assert_eq!(path, "log.wal");
+                assert_eq!(at_lines(&String::from_utf8(bytes).unwrap()), 2);
+            }
+            other => panic!("expected a Write, got {other:?}"),
+        }
+        assert!(r.save.is_none(), "a .wal file keeps no durable record");
+        assert_eq!(b.wal_text("log.wal"), a.wal_text("log.wal"));
+    }
+
+    #[test]
+    fn hello_pulls_missing_frames_both_ways() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_wal("log.wal", &["a1"]).unwrap();
+        a.local_wal("log.wal", &["a2"]).unwrap();
+        b.local_wal("log.wal", &["b1"]).unwrap();
+
+        let to_b = a.receive(b.hello()).replies;
+        let to_b = wal_msgs(&to_b);
+        assert_eq!(frame_count(&to_b), 2, "A answers with its 2 frames");
+        for m in to_b {
+            b.receive(dup(m));
+        }
+        let to_a = b.receive(a.hello()).replies;
+        let to_a = wal_msgs(&to_a);
+        assert_eq!(frame_count(&to_a), 1, "B answers with the frame A lacks");
+        for m in to_a {
+            a.receive(dup(m));
+        }
+        assert_eq!(a.wal_text("log.wal"), b.wal_text("log.wal"));
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+        assert!(b.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn compare_hello_wal_directions() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_wal("log.wal", &["x"]).unwrap();
+        let c = b.compare_hello(&a.hello()).unwrap();
+        assert!(c.they_ahead && !c.we_ahead);
+        let c = a.compare_hello(&b.hello()).unwrap();
+        assert!(c.we_ahead && !c.they_ahead);
+        b.receive(a.full_state().remove(0));
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+        assert!(b.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn gapped_frames_wait_and_are_repaired_by_hello() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_wal("log.wal", &["1"]).unwrap();
+        a.local_wal("log.wal", &["2"]).unwrap();
+        let third = a.local_wal("log.wal", &["3"]).unwrap();
+        let r = b.receive(third);
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none(), "a gapped frame waits");
+        let SyncMsg::Hello { versions, .. } = b.hello() else { unreachable!() };
+        assert!(versions.iter().all(|(p, _)| p != "log.wal"), "no contiguous prefix to advertise");
+
+        let replies = a.receive(b.hello()).replies;
+        let replies = wal_msgs(&replies);
+        assert_eq!(frame_count(&replies), 3);
+        for m in replies {
+            b.receive(dup(m));
+        }
+        assert_eq!(b.wal_text("log.wal"), a.wal_text("log.wal"));
+        assert_eq!(at_lines(&b.wal_text("log.wal").unwrap()), 3);
+    }
+
+    #[test]
+    fn view_is_deterministic_across_arrival_orders() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let mut c = Syncer::new("c");
+        let mut sent = Vec::new();
+        for i in 0..3 {
+            sent.push(a.local_wal("log.wal", &[&format!("a{i}")]).unwrap());
+            sent.push(b.local_wal("log.wal", &[&format!("b{i}")]).unwrap());
+        }
+        for m in sent.iter().rev() {
+            c.receive(dup(m));
+        }
+        for m in &sent {
+            a.receive(dup(m));
+            b.receive(dup(m));
+        }
+        let ta = a.wal_text("log.wal").unwrap();
+        assert_eq!(at_lines(&ta), 6);
+        assert_eq!(b.wal_text("log.wal").unwrap(), ta);
+        assert_eq!(c.wal_text("log.wal").unwrap(), ta);
+        let last = |s: &Syncer| s.wal_entries("log.wal").last().map(|f| f.payload.clone());
+        assert_eq!(last(&a), last(&b));
+        assert_eq!(last(&a), last(&c));
+    }
+
+    #[test]
+    fn full_state_catches_up_a_fresh_peer() {
+        let mut a = Syncer::new("a");
+        a.local_wal("log.wal", &["x", "y", "z"]).unwrap();
+        a.local_text("n.md", "hi");
+        let mut fresh = Syncer::new("f");
+        for m in a.full_state() {
+            fresh.receive(m);
+        }
+        assert_eq!(fresh.wal_text("log.wal"), a.wal_text("log.wal"));
+    }
+
+    #[test]
+    fn observe_frames_raw_lines_and_keeps_the_tail() {
+        let mut a = Syncer::new("a");
+        let obs = a.wal_observe("log.wal", "@junk\nhello\n\\@at\npartial");
+        let Some(SyncMsg::WalFrames { frames, .. }) = &obs.msg else { panic!("expected WalFrames") };
+        let payloads: Vec<&[u8]> = frames.iter().map(|f| f.payload.as_slice()).collect();
+        assert_eq!(payloads, vec![&b"hello"[..], &b"@at"[..]]);
+        assert!(obs.rewrite);
+        assert!(obs.text.ends_with("partial"));
+        assert_eq!(at_lines(&obs.text), 2);
+        assert_eq!(obs.rejected, 0);
+
+        let again = a.wal_observe("log.wal", &obs.text);
+        assert!(again.msg.is_none());
+        assert!(!again.rewrite);
+    }
+
+    #[test]
+    fn observe_rejects_oversized_raw_lines() {
+        let mut a = Syncer::new("a");
+        let big = "x".repeat(crate::wal::WAL_MAX_PAYLOAD + 1) + "\n";
+        let obs = a.wal_observe("log.wal", &big);
+        assert_eq!(obs.rejected, 1);
+        assert!(obs.msg.is_none());
+        assert!(a.wal_text("log.wal").is_none());
+    }
+
+    #[test]
+    fn local_wal_refuses_bad_input() {
+        let mut a = Syncer::new("a");
+        assert!(a.local_wal("a.md", &["x"]).is_none());
+        assert!(a.local_wal(".x/log.wal", &["x"]).is_none());
+        assert!(a.local_wal("log.wal", &["a\nb"]).is_none());
+        assert!(a.local_wal("log.wal", &[]).is_none());
+
+        let mut spaced = Syncer::new("a b");
+        let Some(SyncMsg::WalFrames { frames, .. }) = spaced.local_wal("log.wal", &["x"]) else {
+            panic!("expected WalFrames")
+        };
+        assert!(crate::wal::valid_writer(&frames[0].writer));
+    }
+
+    #[test]
+    fn wal_paths_never_tombstone() {
+        let mut a = Syncer::new("a");
+        a.local_wal("log.wal", &["x"]).unwrap();
+        let before = a.wal_text("log.wal");
+        assert!(a.local_delete("log.wal").is_none());
+        let del = SyncMsg::Delete {
+            path: "log.wal".into(),
+            ids: vec![1],
+            seen: vec![],
+            origin: None,
+            vv: vec![],
+            version: 0,
+        };
+        let r = a.receive(del);
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        let r = a.receive(SyncMsg::Restore { path: "log.wal".into(), ids: vec![1] });
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert!(!a.is_tombstoned("log.wal"));
+        assert!(a.tombstoned_paths().is_empty());
+        assert_eq!(a.wal_text("log.wal"), before);
+        assert!(a.durable("log.wal").is_none());
+        let rec = DurablePath { path: "log.wal".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
+        assert!(matches!(a.restore(rec, Some(b"x"), 0), Restored::Unusable));
+    }
+
+    #[test]
+    fn v6_lww_copy_of_a_wal_path_is_ignored() {
+        let mut a = Syncer::new("a");
+        let r = a.receive(SyncMsg::Lww { path: "log.wal".into(), version: 5, bytes: b"x".to_vec() });
+        assert!(r.change.is_none());
+        let SyncMsg::Hello { lww_versions, .. } = a.hello() else { unreachable!() };
+        assert!(lww_versions.is_empty());
+        let empty = Syncer::new("e");
+        let cmp = empty.compare_hello(&SyncMsg::Hello { versions: vec![], lww_versions: vec![("log.wal".into(), 5)] });
+        assert!(cmp.unwrap().consistent());
+    }
+
+    #[test]
+    fn invalid_frames_are_dropped() {
+        let mut a = Syncer::new("a");
+        let bad = vec![
+            crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"a\nb".to_vec() },
+            crate::wal::Frame { writer: "a b".into(), seq: 0, deps: vec![], payload: b"x".to_vec() },
+        ];
+        let r = a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: bad });
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert!(a.wal_text("log.wal").is_none());
+    }
+
+    #[test]
+    fn duplicate_frames_move_nothing() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let m = a.local_wal("log.wal", &["x"]).unwrap();
+        assert!(b.receive(dup(&m)).change.is_some());
+        let g = b.generation();
+        let r = b.receive(m);
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert_eq!(b.generation(), g);
     }
 }
