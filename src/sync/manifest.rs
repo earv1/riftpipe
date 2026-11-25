@@ -17,6 +17,17 @@
 //! Globs are matched against the resource's `/`-separated relative path. `*`
 //! matches within a path segment, `**` crosses segments, `?` is one non-`/`
 //! char. First matching rule wins; otherwise `default`.
+//!
+//! `[[table]]` entries are query hints for rows as documents (DESIGN.md §17.8;
+//! `<dir>/<id>/row.toml`) — read by `riftpipe query`, never by sync:
+//!
+//! ```toml
+//! [[table]]
+//! name = "contacts"                 # rows live in <dir or name>/<id>/row.toml
+//! fields = { name = "string", age = "int", vip = "bool" }
+//! text = ["notes"]                  # <id>/notes.md — a text-CRDT field
+//! index = ["vip"]
+//! ```
 
 use serde::Deserialize;
 
@@ -28,6 +39,50 @@ pub struct Manifest {
     pub default: Kind,
     #[serde(default, rename = "rule")]
     pub rules: Vec<Rule>,
+    #[serde(default, rename = "table")]
+    pub tables: Vec<TableSpec>,
+}
+
+/// A row field's type hint (`[[table]] fields`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldType {
+    String,
+    Int,
+    Float,
+    Bool,
+}
+
+/// Query hints for a table of rows (`<dir>/<id>/row.toml`) — never affect sync.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TableSpec {
+    pub name: String,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, FieldType>,
+    #[serde(default)]
+    pub text: Vec<String>,
+    #[serde(default)]
+    pub index: Vec<String>,
+}
+
+impl TableSpec {
+    /// A table with no hints: rows under `<name>/`, every field untyped.
+    pub fn new(name: &str) -> Self {
+        TableSpec {
+            name: name.to_string(),
+            dir: None,
+            fields: Default::default(),
+            text: Vec::new(),
+            index: Vec::new(),
+        }
+    }
+
+    /// The directory holding the rows: `dir`, else the table's name.
+    pub fn dir(&self) -> &str {
+        self.dir.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +115,7 @@ impl Default for Manifest {
         Manifest {
             default: default_kind(),
             rules: Vec::new(),
+            tables: Vec::new(),
         }
     }
 }
@@ -107,6 +163,11 @@ impl Manifest {
     /// Whether any rule pins its resources to disk (`backing = "file"`).
     pub fn has_file_rule(&self) -> bool {
         self.rules.iter().any(|r| r.backing == Some(BackingChoice::File))
+    }
+
+    /// The first `[[table]]` named `name`.
+    pub fn table(&self, name: &str) -> Option<&TableSpec> {
+        self.tables.iter().find(|t| t.name == name)
     }
 }
 
@@ -243,5 +304,33 @@ mod tests {
     fn missing_manifest_defaults_to_rsync() {
         let m = Manifest::load_or_default(std::path::Path::new("/no/such/riftpipe.toml")).unwrap();
         assert_eq!(m.kind_for("anything.xyz"), Kind::RsyncFile);
+    }
+
+    #[test]
+    fn tables_parse_with_defaults() {
+        let m = Manifest::parse(
+            "[[table]]\nname = \"contacts\"\ndir = \"people\"\nfields = { name = \"string\", age = \"int\", score = \"float\", vip = \"bool\" }\ntext = [\"notes\"]\nindex = [\"vip\"]\n\n[[table]]\nname = \"tickets\"\n",
+        )
+        .unwrap();
+        let c = m.table("contacts").expect("contacts parsed");
+        assert_eq!(c.dir(), "people");
+        assert_eq!(c.fields.get("age"), Some(&FieldType::Int));
+        assert_eq!(c.fields.get("score"), Some(&FieldType::Float));
+        assert_eq!(c.fields.get("vip"), Some(&FieldType::Bool));
+        assert_eq!(c.fields.get("name"), Some(&FieldType::String));
+        assert_eq!(c.text, vec!["notes".to_string()]);
+        assert_eq!(c.index, vec!["vip".to_string()]);
+        let t = m.table("tickets").expect("minimal table parsed");
+        assert_eq!(*t, TableSpec::new("tickets"));
+        assert_eq!(t.dir(), "tickets", "dir falls back to the name");
+        assert!(m.table("x").is_none());
+        assert_eq!(m.kind_for("anything"), Kind::RsyncFile, "tables never touch sync rules");
+    }
+
+    #[test]
+    fn example_manifest_routes_rows_to_lww_record() {
+        let m = Manifest::parse(include_str!("../../riftpipe.toml")).unwrap();
+        assert_eq!(m.kind_for("contacts/c1/row.toml"), Kind::LwwRecord);
+        assert!(m.tables.is_empty(), "the example's [[table]] is commented out");
     }
 }
