@@ -1618,34 +1618,46 @@ impl GossipTreeSync {
     }
 
     /// Append `payload` to the `.wal` log `path` as one frame: rewrite the file from the
-    /// frames and broadcast the frame swarm-wide. `false` if it isn't a valid append.
+    /// frames and broadcast the frame swarm-wide. `true` iff it was framed AND sent live;
+    /// `false` if it isn't a valid append, or if we can't sign here yet (a claimed board we
+    /// aren't authorized on: the frame is kept and goes out with a later catch-up).
     pub fn push_wal(&self, path: &str, payload: &str) -> bool {
         let msg = self.syncer.borrow_mut().local_wal(path, &[payload]);
         let Some(msg) = msg else { return false };
         self.queue_wal_file(path);
         let mm = self.auth.borrow().sign(msg);
-        if let Some(mm) = mm {
-            self.out.swarm(&mm);
+        match mm {
+            Some(mm) => {
+                self.out.swarm(&mm);
+                true
+            }
+            None => false,
         }
-        true
     }
 
     /// The app wrote the `.wal` file `path` as `text` (a snapshot): frame its raw lines,
     /// rewrite the file if that changed it, and broadcast any new frames.
     pub fn push_wal_snapshot(&self, path: &str, text: &str) {
-        let obs = self.syncer.borrow_mut().wal_observe(path, text);
-        if obs.rewrite {
+        let (rewrite, out) = self.observe_wal(path, text);
+        if rewrite {
             let p = path.to_string();
-            crate::opfs::queue_merged_file(self.topic, path.into(), obs.text.into_bytes(), move || {
+            crate::opfs::queue_merged_file(self.topic, path.into(), out.into_bytes(), move || {
                 crate::tree_sync::dispatch_file_changed(&p)
             });
         }
+    }
+
+    /// Observe `.wal` file `path`'s current `text`: broadcast any new frames (raw lines just
+    /// framed) and return `(rewrite, the text the file should hold)`.
+    pub fn observe_wal(&self, path: &str, text: &str) -> (bool, String) {
+        let obs = self.syncer.borrow_mut().wal_observe(path, text);
         if let Some(msg) = obs.msg {
             let mm = self.auth.borrow().sign(msg);
             if let Some(mm) = mm {
                 self.out.swarm(&mm);
             }
         }
+        (obs.rewrite, obs.text)
     }
 
     /// Queue `path`'s `.wal` file as the syncer's frames in agreed order.
@@ -1961,6 +1973,12 @@ pub(crate) fn try_push_wal_snapshot(path: &str, text: &str) -> bool {
         }
         None => false,
     })
+}
+
+/// Observe board `topic`'s `.wal` file `path` (current `text`) against the active mesh sync —
+/// see [`GossipTreeSync::observe_wal`]; `None` if no mesh sync is active for that board.
+pub(crate) fn try_observe_wal(topic: [u8; 32], path: &str, text: &str) -> Option<(bool, String)> {
+    GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| bs.topic == topic).map(|bs| bs.observe_wal(path, text)))
 }
 
 /// The active mesh sync's agreed frames of `.wal` log `path` on board `topic`; `None` if no

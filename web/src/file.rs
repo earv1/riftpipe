@@ -30,6 +30,16 @@ pub async fn read_file(path: String) -> Option<String> {
 /// change to peers. Creates parent directories as needed.
 #[wasm_bindgen(js_name = writeFile)]
 pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
+    if riftpipe_core::sync::is_wal_path(&path) {
+        // Under the board's `.wal` lock until the framed rewrite lands, so a merge landing
+        // meanwhile can't read the raw lines and frame them a second time.
+        let topic = crate::opfs::active_board();
+        let _wal = crate::opfs::wal_lock(topic).await;
+        crate::opfs::write_path(&path, content.as_bytes()).await?;
+        crate::tree_sync::push(&path, content.as_bytes());
+        crate::opfs::writes_settled(topic, Some(&path)).await;
+        return Ok(());
+    }
     crate::opfs::write_path(&path, content.as_bytes()).await?;
     crate::tree_sync::push(&path, content.as_bytes());
     Ok(())
@@ -49,8 +59,10 @@ pub async fn delete_file(path: String) -> Result<bool, JsValue> {
 }
 
 /// Append `payload` (one line of UTF-8, at most 16 KiB) to the `.wal` log `path` as one
-/// frame. Resolves `true` when framed and sent live, `false` when offline (written as a raw
-/// line, framed on the next connect). Rejects a non-`.wal` or dot path, or an invalid payload.
+/// frame. Resolves `true` when framed and sent live, `false` when not sent live: offline
+/// (written as a raw line, framed on the next connect) or not yet authorized to write on a
+/// claimed board (framed and kept; it goes out with a later catch-up). Rejects a non-`.wal`
+/// or dot path, or an invalid payload.
 #[wasm_bindgen(js_name = walAppend)]
 pub async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> {
     crate::tree_sync::wal_append(path, payload).await

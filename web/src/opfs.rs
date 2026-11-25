@@ -476,7 +476,7 @@ async fn drain_writes() {
 /// in flight — so a restore (e.g. a fast in-tab switch back to this board) reads
 /// settled file/record pairs, and a local write lands after any older merge.
 /// Bounded: a wedged OPFS write can't hang the caller forever.
-async fn writes_settled(topic: [u8; 32], path: Option<&str>) {
+pub(crate) async fn writes_settled(topic: [u8; 32], path: Option<&str>) {
     let hit = |k: &([u8; 32], String)| k.0 == topic && path.is_none_or(|p| k.1 == p);
     for _ in 0..1_000 {
         let busy = WRITES.with(|q| {
@@ -488,6 +488,44 @@ async fn writes_settled(topic: [u8; 32], path: Option<&str>) {
         }
         gloo_timers::future::TimeoutFuture::new(10).await;
     }
+}
+
+thread_local! {
+    /// Boards whose `.wal` files someone is reading-then-rewriting (see [`wal_lock`]).
+    static WAL_LOCKS: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(Default::default());
+}
+
+/// Held while a task reads a board's `.wal` file(s) and rewrites them (until the write has
+/// landed): an offline `walAppend`, a restore, the re-observe when a sync goes live, a merge
+/// landing, a `writeFile`. Without it a raw line appended between one task's read and its
+/// rewrite is erased, or framed twice. Released on drop. One tab only (not across tabs).
+pub(crate) struct WalLock([u8; 32]);
+
+impl Drop for WalLock {
+    fn drop(&mut self) {
+        WAL_LOCKS.with(|l| l.borrow_mut().remove(&self.0));
+    }
+}
+
+/// Take board `topic`'s `.wal` lock, waiting while another task holds it.
+pub(crate) async fn wal_lock(topic: [u8; 32]) -> WalLock {
+    loop {
+        if WAL_LOCKS.with(|l| l.borrow_mut().insert(topic)) {
+            return WalLock(topic);
+        }
+        gloo_timers::future::TimeoutFuture::new(5).await;
+    }
+}
+
+/// Board `topic`'s `.wal` files as `(path, text)`.
+pub(crate) async fn wal_files(topic: [u8; 32]) -> Vec<(String, String)> {
+    let Ok(root) = board_root(&topic).await else { return Vec::new() };
+    tree_files(root).await.into_iter().filter(|(p, _)| is_wal_path(p)).collect()
+}
+
+/// `path`'s text on board `topic`'s tree (`None` if absent).
+pub(crate) async fn read_path_in(topic: &[u8; 32], path: &str) -> Option<String> {
+    read_path_under(&board_root(topic).await.ok()?, path).await
 }
 
 /// Wait for every queued write to land — tests only (production code never waits
@@ -517,6 +555,9 @@ pub(crate) async fn flush_records() {
 /// Nothing is broadcast — the NeighborUp catch-up ships the whole state.
 pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     let mut syncer = Syncer::new(agent);
+    // Held until the `.wal` rewrites below have landed: an offline append racing them would
+    // otherwise be erased (or framed twice).
+    let _wal = wal_lock(topic).await;
     writes_settled(topic, None).await;
     let Ok(root) = board_root(&topic).await else { return syncer };
     let mut recs: std::collections::HashMap<String, DurablePath> = std::collections::HashMap::new();
@@ -585,6 +626,7 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
             Restored::Unusable => queue_record_removal(topic, path),
         }
     }
+    writes_settled(topic, None).await;
     syncer
 }
 
