@@ -59,6 +59,8 @@ case "${1:-}" in
     # A raw line starting with @ or \ is escaped with one leading \.
     case "$P" in @*|\\*) P="\\$P" ;; esac
     mkdir -p "$(dirname "$DIR/$LOG")"
+    # An unterminated last line (a torn append) is ended first, so this payload stays its own line.
+    if [ -s "$DIR/$LOG" ] && [ -n "$(tail -c1 "$DIR/$LOG")" ]; then printf '\n' >> "$DIR/$LOG"; fi
     printf '%s\n' "$P" >> "$DIR/$LOG"
     ;;
   view)
