@@ -1002,6 +1002,9 @@ impl Drop for WindowListener {
 /// after `on_merged` (which queues the file op), so the record is written after it.
 /// No state left for the path (the syncer holds nothing): its record is removed.
 fn save_record(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, path: &str) {
+    if riftpipe_core::sync::is_wal_path(path) {
+        return; // a `.wal` file is its own durable state
+    }
     let rec = sy.borrow().durable(path);
     match rec {
         Some(rec) => crate::opfs::queue_record(topic, &rec),
@@ -1220,7 +1223,7 @@ fn emit_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, 
 /// session so concurrent edits from the same device (e.g. two tabs) still get
 /// distinct origins. Used both for a fresh `Syncer` and when restoring one.
 pub(crate) fn gossip_agent() -> String {
-    format!("g{:08x}", (js_sys::Math::random() * 4_294_967_296.0) as u32)
+    format!("g{:016x}", crate::tree_sync::random_u64())
 }
 
 impl GossipTreeSync {
@@ -1614,6 +1617,58 @@ impl GossipTreeSync {
         }
     }
 
+    /// Append `payload` to the `.wal` log `path` as one frame: rewrite the file from the
+    /// frames and broadcast the frame swarm-wide. `true` iff it was framed AND sent live;
+    /// `false` if it isn't a valid append, or if we can't sign here yet (a claimed board we
+    /// aren't authorized on: the frame is kept and goes out with a later catch-up).
+    pub fn push_wal(&self, path: &str, payload: &str) -> bool {
+        let msg = self.syncer.borrow_mut().local_wal(path, &[payload]);
+        let Some(msg) = msg else { return false };
+        self.queue_wal_file(path);
+        let mm = self.auth.borrow().sign(msg);
+        match mm {
+            Some(mm) => {
+                self.out.swarm(&mm);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The app wrote the `.wal` file `path` as `text` (a snapshot): frame its raw lines,
+    /// rewrite the file if that changed it, and broadcast any new frames.
+    pub fn push_wal_snapshot(&self, path: &str, text: &str) {
+        let (rewrite, out) = self.observe_wal(path, text);
+        if rewrite {
+            let p = path.to_string();
+            crate::opfs::queue_merged_file(self.topic, path.into(), out.into_bytes(), move || {
+                crate::tree_sync::dispatch_file_changed(&p)
+            });
+        }
+    }
+
+    /// Observe `.wal` file `path`'s current `text`: broadcast any new frames (raw lines just
+    /// framed) and return `(rewrite, the text the file should hold)`.
+    pub fn observe_wal(&self, path: &str, text: &str) -> (bool, String) {
+        let obs = self.syncer.borrow_mut().wal_observe(path, text);
+        if let Some(msg) = obs.msg {
+            let mm = self.auth.borrow().sign(msg);
+            if let Some(mm) = mm {
+                self.out.swarm(&mm);
+            }
+        }
+        (obs.rewrite, obs.text)
+    }
+
+    /// Queue `path`'s `.wal` file as the syncer's frames in agreed order.
+    fn queue_wal_file(&self, path: &str) {
+        let text = self.syncer.borrow().wal_text(path).unwrap_or_default();
+        let p = path.to_string();
+        crate::opfs::queue_merged_file(self.topic, path.into(), text.into_bytes(), move || {
+            crate::tree_sync::dispatch_file_changed(&p)
+        });
+    }
+
     /// Tombstone `path` (the app already removed the file) and broadcast its `Delete`
     /// swarm-wide, like any local edit.
     pub fn push_delete(&self, path: &str) {
@@ -1901,6 +1956,39 @@ pub(crate) fn try_push_delete(path: &str) -> bool {
             true
         }
         None => false,
+    })
+}
+
+/// Route a `.wal` append to the mesh if active: `Some(framed)`, or `None` if no mesh sync.
+pub(crate) fn try_push_wal(path: &str, payload: &str) -> Option<bool> {
+    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.push_wal(path, payload)))
+}
+
+/// Route a `.wal` snapshot (the app wrote the file) to the mesh if active; `true` if handled.
+pub(crate) fn try_push_wal_snapshot(path: &str, text: &str) -> bool {
+    GOSSIP.with(|c| match c.borrow().as_ref() {
+        Some(bs) => {
+            bs.push_wal_snapshot(path, text);
+            true
+        }
+        None => false,
+    })
+}
+
+/// Observe board `topic`'s `.wal` file `path` (current `text`) against the active mesh sync —
+/// see [`GossipTreeSync::observe_wal`]; `None` if no mesh sync is active for that board.
+pub(crate) fn try_observe_wal(topic: [u8; 32], path: &str, text: &str) -> Option<(bool, String)> {
+    GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| bs.topic == topic).map(|bs| bs.observe_wal(path, text)))
+}
+
+/// The active mesh sync's agreed frames of `.wal` log `path` on board `topic`; `None` if no
+/// mesh sync is active for that board.
+pub(crate) fn try_wal_entries(topic: [u8; 32], path: &str) -> Option<Vec<riftpipe_core::wal::Frame>> {
+    GOSSIP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|bs| bs.topic == topic)
+            .map(|bs| bs.syncer.borrow().wal_entries(path))
     })
 }
 

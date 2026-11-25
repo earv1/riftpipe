@@ -163,13 +163,46 @@ sense to do it, not strict priority.
 
 ## Data model / DB
 
-6. **`wal-db` — append-only WAL replication** — *done through folder mode.*
+6. **`wal-db` — append-only WAL replication** — *done through browser peers.*
    Core (`core/src/wal.rs`: frames + deterministic Kahn linearizer) plus the
    real `Kind::WalDb` adapter (`src/sync/algo/wal.rs`): u32-LE postcard-framed
    frames on disk (torn-tail tolerant), push = frames-since-last-push,
    reconcile via watermarks, merge rematerializes the linearized log.
-   *Remaining (design):* the state-vs-view split — sync the WAL, render a
-   projection separately — and a `core::sync` resource kind for browser peers.
+   **Tree dialect (`.wal`)** — the state-vs-view split: a `*.wal` path on the tree
+   sync is an append-only log; its frames are the synced state, the file holds them
+   in agreed order as `@writer seq deps payload` lines (a raw line appended with
+   `>>` is a local append, framed by the driver), and an app's view is folded
+   locally and never synced. `core::wal` gained contiguous watermarks,
+   causal-complete linearization, a deterministic equivocation rule, the line
+   codec and validation; `core::sync::Syncer` the `.wal` resource kind
+   (`local_wal`, `wal_observe`, watermarks in `Hello.versions`, `full_state`
+   catch-up; never tombstoned). Native (`src/sync/tree.rs`: tmp+rename rewrites
+   that keep unreported appends) and browser (`walAppend`/`walEntries`, OPFS
+   restore frames raw lines) both speak it; `examples/db.sh` has `append`/`view`;
+   kanban votes (`votes.wal`, a 👍 per card) is the demo consumer.
+   *Wire:* APPENDED `SyncMsg::WalFrames` (index 10), `PROTOCOL_VERSION` 7.
+   *Proofs:* `core::sync::wal_sync::*` (e.g. `gapped_frames_wait_and_are_repaired_by_hello`,
+   `view_is_deterministic_across_arrival_orders`), `core::wal::tests::*`,
+   `anti_entropy_sim::lossy_wal_appends_converge_and_go_silent`,
+   `tree::tests::{wal_merge_keeps_unreported_local_appends, restricted_board_seals_wal_frames, two_peers_converge_wal}`,
+   `tests/mesh.rs::mesh_wal_appends_converge_and_catch_up_a_restarted_peer`,
+   `opfs::tests::restore_syncer_frames_raw_wal_lines`,
+   `tree_sync::tests::offline_wal_append_writes_raw_lines_and_lists_them`, and the
+   browser↔CLI e2e `projects/kanban/e2e/run-wal-votes.sh`.
+   Review hardening: the Hello digest carries a per-writer prefix hash (anti-entropy
+   repairs equivocations), replies are capped at `WAL_REPLY_MAX_BYTES` lowest seqs
+   first (catch-ups larger than the outbound queue converge), file snapshots never
+   replace a held frame, 64-bit session writer ids, and browser `.wal` merges land
+   read-then-observe under a per-tab lock.
+   *Known limits:* no compaction (logs, per-session writer lists and the Hello entry
+   grow; each order-changing message re-encodes the whole log); a native append landing
+   between the driver's re-read and its rename can be lost, and temp + rename drops
+   permissions/symlinks; a retried failed write can duplicate raw lines; writer ids
+   aren't bound to device ids on claimed boards (a member can forge/equivocate); two
+   browser tabs appending offline at once can race; a re-ordering arrival re-folds the
+   whole view; the legacy WebRTC path frames appends but has no records or
+   reconnection; v6 peers don't take part (bounded anti-entropy retries). See
+   `wal-db.md`.
 
 7. **DB rows as documents** — each row an id-keyed document with per-row conflict
    resolution; one local writer so locking is moot (the kanban pattern

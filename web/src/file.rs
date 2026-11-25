@@ -10,6 +10,12 @@
 //! write and a CLI edit of the same path are carried identically). A remote
 //! merge lands in OPFS and fires a `riftpipe:file-changed` CustomEvent on
 //! `window` (detail: the path), so JS can `watch` the tree per path.
+//!
+//! A `*.wal` path is an append-only log (`docs/planned/wal-db.md`): its STATE is the
+//! frames, synced and kept in the file in one agreed order (`walAppend` adds one,
+//! `walEntries` lists them; a `writeFile` is observed as a snapshot — raw lines are
+//! framed, the log only grows; `deleteFile` refuses). The app's VIEW (what it folds the
+//! entries into) is derived locally and never synced.
 
 use wasm_bindgen::prelude::*;
 
@@ -24,6 +30,16 @@ pub async fn read_file(path: String) -> Option<String> {
 /// change to peers. Creates parent directories as needed.
 #[wasm_bindgen(js_name = writeFile)]
 pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
+    if riftpipe_core::sync::is_wal_path(&path) {
+        // Under the board's `.wal` lock until the framed rewrite lands, so a merge landing
+        // meanwhile can't read the raw lines and frame them a second time.
+        let topic = crate::opfs::active_board();
+        let _wal = crate::opfs::wal_lock(topic).await;
+        crate::opfs::write_path(&path, content.as_bytes()).await?;
+        crate::tree_sync::push(&path, content.as_bytes());
+        crate::opfs::writes_settled(topic, Some(&path)).await;
+        return Ok(());
+    }
     crate::opfs::write_path(&path, content.as_bytes()).await?;
     crate::tree_sync::push(&path, content.as_bytes());
     Ok(())
@@ -34,9 +50,30 @@ pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
 /// are refused. Offline (no session), the delete syncs on the next connect (restore sees it).
 #[wasm_bindgen(js_name = deleteFile)]
 pub async fn delete_file(path: String) -> Result<bool, JsValue> {
+    if riftpipe_core::sync::is_wal_path(&path) {
+        return Err(JsValue::from_str("a .wal log is append-only and can't be deleted"));
+    }
     let removed = crate::opfs::remove_path(&path).await?;
     crate::tree_sync::delete(&path);
     Ok(removed)
+}
+
+/// Append `payload` (one line of UTF-8, at most 16 KiB) to the `.wal` log `path` as one
+/// frame. Resolves `true` when framed and sent live, `false` when not sent live: offline
+/// (written as a raw line, framed on the next connect) or not yet authorized to write on a
+/// claimed board (framed and kept; it goes out with a later catch-up). Rejects a non-`.wal`
+/// or dot path, or an invalid payload.
+#[wasm_bindgen(js_name = walAppend)]
+pub async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> {
+    crate::tree_sync::wal_append(path, payload).await
+}
+
+/// The `.wal` log `path`'s entries in agreed order, as a JSON array of
+/// `{writer, seq, payload}` — offline raw lines (not framed yet) last, as `writer: ""`,
+/// `seq: -1`. `"[]"` if the log doesn't exist.
+#[wasm_bindgen(js_name = walEntries)]
+pub async fn wal_entries(path: String) -> String {
+    crate::tree_sync::wal_entries_json(path).await
 }
 
 /// Whether `path` is known DELETED on the synced tree (a tombstone — this peer or a peer deleted

@@ -1110,6 +1110,115 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
     std::fs::remove_dir_all(&dc).ok();
 }
 
+/// Poll until every `.wal` file in `paths` holds exactly `frames` framed (`@`) lines, no
+/// other non-empty line, and all are byte-equal.
+async fn wait_wal(paths: &[PathBuf], frames: usize, what: &str) {
+    let settled = || {
+        let texts: Vec<String> = paths.iter().map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
+        texts.iter().all(|t| {
+            t.lines().filter(|l| l.starts_with('@')).count() == frames
+                && t.lines().all(|l| l.trim().is_empty() || l.starts_with('@'))
+        }) && texts.windows(2).all(|w| w[0] == w[1])
+    };
+    tokio::time::timeout(BUDGET, async {
+        while !settled() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let texts: Vec<String> = paths.iter().map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
+        panic!("timed out: {what}\n{texts:#?}")
+    });
+}
+
+/// `.wal` appends over the REAL mesh: three CLI peers (host A, joiner B, stoppable
+/// joiner C) converge on one agreed log from pre-existing raw lines; appends made
+/// while C is down reach B live and C once it restarts (its `.wal` file is the
+/// durable state: seed re-reads the frames, the mesh catch-up brings the rest).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_wal_appends_converge_and_catch_up_a_restarted_peer() {
+    use std::io::Write;
+    let da = dir("wal-host");
+    let db = dir("wal-b");
+    let dc = dir("wal-c");
+    std::fs::write(da.join("log.wal"), "h1\n").unwrap();
+    std::fs::write(db.join("log.wal"), "b1\n").unwrap();
+    let logs = |roots: &[&PathBuf]| roots.iter().map(|r| r.join("log.wal")).collect::<Vec<_>>();
+
+    let secret = riftpipe_core::crypto::generate_secret();
+    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host_addr = dialable_addr(&host).await;
+
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    tx_a.send(da.join("log.wal")).unwrap();
+    let da_task = da.clone();
+    let a_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(host, &da_task, &mut peer, &mut rx_a, false).await;
+    });
+
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    tx_b.send(db.join("log.wal")).unwrap();
+    let (db_task, addr_b) = (db.clone(), host_addr.clone());
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+    });
+
+    let (tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (stop_c, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
+    let (dc_task, addr_c) = (dc.clone(), host_addr.clone());
+    let c_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        tokio::select! {
+            _ = riftpipe::sync::mesh::join_and_run(secret, addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = stop_c_rx => {}
+        }
+        drop(tx_c);
+    });
+
+    // Phase 1: both raw lines are framed and every peer holds the same 2-frame log.
+    wait_wal(&logs(&[&da, &db, &dc]), 2, "A, B and C agree on h1 + b1").await;
+
+    let _ = stop_c.send(());
+    let _ = c_task.await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Phase 2: A and B append (raw lines, as `>>` would) while C is down.
+    let append = |p: PathBuf, line: &str| {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+        p
+    };
+    tx_a.send(append(da.join("log.wal"), "h2\n")).unwrap();
+    tx_b.send(append(db.join("log.wal"), "b2\n")).unwrap();
+    wait_wal(&logs(&[&da, &db]), 4, "A and B converge on 4 frames").await;
+    assert_eq!(
+        std::fs::read_to_string(dc.join("log.wal")).unwrap().lines().count(),
+        2,
+        "C (down) still has 2 frames"
+    );
+
+    // Phase 3: restart C on the same dir — it catches up.
+    let (tx_c2, mut rx_c2) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (dc_task2, addr_c2) = (dc.clone(), host_addr.clone());
+    let c_task2 = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_c2, &dc_task2, &mut peer, &mut rx_c2, false).await;
+        drop(tx_c2);
+    });
+    wait_wal(&logs(&[&da, &db, &dc]), 4, "the restarted C catches up on 4 frames").await;
+
+    a_task.abort();
+    b_task.abort();
+    c_task2.abort();
+    drop((tx_a, tx_b));
+    std::fs::remove_dir_all(&da).ok();
+    std::fs::remove_dir_all(&db).ok();
+    std::fs::remove_dir_all(&dc).ok();
+}
+
 /// A delete the host A pushes while the joiner B is in a `receive_blackout` never
 /// reaches it live — B's periodic `Hello` (anti-entropy) is what repairs it once the
 /// blackout ends, with no further write from A. Modeled on

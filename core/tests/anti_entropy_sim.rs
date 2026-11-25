@@ -85,7 +85,8 @@ fn msg_path(m: &SyncMsg) -> Option<&str> {
         | SyncMsg::Resync { path }
         | SyncMsg::Lww { path, .. }
         | SyncMsg::Delete { path, .. }
-        | SyncMsg::Restore { path, .. } => Some(path),
+        | SyncMsg::Restore { path, .. }
+        | SyncMsg::WalFrames { path, .. } => Some(path),
         _ => None,
     }
 }
@@ -212,7 +213,7 @@ fn text_of(s: &Syncer, path: &str) -> String {
 }
 
 /// Every path `s` advertises or holds a tombstone for, with the blake3 of the
-/// bytes it materializes (`[0; 32]` for a tombstone).
+/// bytes it materializes (`[0; 32]` for a tombstone; a `.wal` log's agreed text).
 fn state(s: &Syncer) -> BTreeMap<String, [u8; 32]> {
     let SyncMsg::Hello {
         versions,
@@ -227,7 +228,11 @@ fn state(s: &Syncer) -> BTreeMap<String, [u8; 32]> {
         .chain(lww_versions.into_iter().map(|(p, _)| p))
         .chain(s.tombstoned_paths())
         .map(|p| {
-            let disk = s.durable(&p).unwrap().disk;
+            let disk = if riftpipe_core::sync::is_wal_path(&p) {
+                *blake3::hash(s.wal_text(&p).unwrap_or_default().as_bytes()).as_bytes()
+            } else {
+                s.durable(&p).unwrap().disk
+            };
             (p, disk)
         })
         .collect()
@@ -721,6 +726,125 @@ fn lossy_deletes_converge_and_go_silent() {
         assert_eq!(late, 0, "peer {i} sent {late} Hellos in the final 300 s after deletes");
     }
     assert_eq!(sim.net.sent, sent_before, "messages kept flowing in the final 300 s after deletes");
+}
+
+/// WAL appends ride the same machinery: lossy `WalFrames` broadcasts leave gaps that
+/// the contiguous watermarks in `Hello` repair — every peer ends with all 120 frames in
+/// one agreed order — and a converged idle mesh goes silent.
+#[test]
+fn lossy_wal_appends_converge_and_go_silent() {
+    fn wal_workload(sim: &mut Sim, t: u64) {
+        sim.step(|sim| {
+            let p = (t as usize) % PEERS;
+            sim.peers[p].syncer.local_wal("log.wal", &[&format!("p{p}-{t}")]).map(|m| (p, m)).into_iter().collect()
+        });
+    }
+    fn assert_wal_landed(sim: &Sim, what: &str) {
+        let text = sim.peers[0].syncer.wal_text("log.wal").unwrap_or_default();
+        assert_eq!(text.lines().count(), 120, "{what}: peer 0 holds every frame");
+        for (i, p) in sim.peers.iter().enumerate() {
+            assert_eq!(p.syncer.wal_text("log.wal").unwrap_or_default(), text, "{what}: peer {i} differs");
+            assert_eq!(p.syncer.wal_entries("log.wal").len(), 120, "{what}: peer {i} entries");
+        }
+    }
+
+    let mut max_ticks = 0;
+    for seed in 1..=10 {
+        let mut sim = Sim::new(seed, 0.30, true).with_queues(16 * 1024, 4 * 1024);
+        for t in 0..120 {
+            wal_workload(&mut sim, t);
+        }
+        let ticks = sim
+            .settle(480)
+            .unwrap_or_else(|| panic!("seed {seed}: WAL appends not converged after 480 ticks"));
+        assert_wal_landed(&sim, &format!("seed {seed}"));
+        assert_pairwise_consistent(&sim);
+        max_ticks = max_ticks.max(ticks);
+    }
+    println!(
+        "queued, 30% loss: 120 WAL appends converged within {max_ticks} ticks ({} ms)",
+        max_ticks * AE_TICK_MS
+    );
+
+    // No ping-pong: once converged, the log goes silent.
+    let mut sim = Sim::new(1, 0.0, true);
+    for t in 0..120 {
+        wal_workload(&mut sim, t);
+    }
+    let ticks = sim.settle(480).expect("lossless WAL appends converge");
+    assert_wal_landed(&sim, "lossless");
+    println!("lossless: WAL appends converged within {ticks} ticks ({} ms)", ticks * AE_TICK_MS);
+    let idle_ticks = 600_000 / AE_TICK_MS;
+    let half = idle_ticks / 2;
+    for _ in 0..half {
+        sim.step(|_| Vec::new());
+    }
+    let (window_start, sent_before) = (sim.now(), sim.net.sent);
+    for _ in half..idle_ticks {
+        sim.step(|_| Vec::new());
+    }
+    assert!(sim.converged());
+    for (i, p) in sim.peers.iter().enumerate() {
+        let late = p.hellos.iter().filter(|&&t| t >= window_start).count();
+        assert_eq!(late, 0, "peer {i} sent {late} Hellos in the final 300 s after WAL appends");
+    }
+    assert_eq!(sim.net.sent, sent_before, "messages kept flowing in the final 300 s after WAL appends");
+}
+
+/// A fresh peer far behind on a long log: one Hello's catch-up is larger than the
+/// outbound queue. If a reply carried every missing frame, the queue would shed its oldest
+/// (lowest-seq) batches and keep the highest — frames that wait forever on the shed ones,
+/// so every round would repeat. Capped replies (lowest seqs first) make progress each round.
+#[test]
+fn wal_catch_up_larger_than_the_queue_converges() {
+    let mut sim = Sim::new(1, 0.0, true).with_queues(1024 * 1024, 256 * 1024);
+    let payload = "x".repeat(4000);
+    for _ in 0..600 {
+        // Peer 0's long-lived log; nothing was ever broadcast.
+        sim.peers[0].syncer.local_wal("log.wal", &[&payload]).unwrap();
+    }
+    let ticks = sim.settle(960).expect("a catch-up larger than the queue never converged");
+    for (i, p) in sim.peers.iter().enumerate() {
+        assert_eq!(p.syncer.wal_entries("log.wal").len(), 600, "peer {i}");
+    }
+    assert_pairwise_consistent(&sim);
+    println!("2.4 MB catch-up through 1 MiB queues converged within {ticks} ticks; {} shed", sim.shed_total());
+}
+
+/// Equivocation under loss: two different frames claiming one `(writer, seq)` land on
+/// different peers. Their watermarks agree, so only the digest's per-writer prefix hash
+/// tells them apart — anti-entropy must still bring every peer to the one winner (the
+/// smaller encoding), with the frames built on top in the same order.
+#[test]
+fn lossy_wal_equivocation_converges_on_the_winner() {
+    use riftpipe_core::wal::Frame;
+    let mut max_ticks = 0;
+    for seed in 1..=10 {
+        let mut sim = Sim::new(seed, 0.30, true).with_queues(16 * 1024, 4 * 1024);
+        let small = Frame { writer: "zz".into(), seq: 0, deps: vec![], payload: b"q".to_vec() };
+        let big = Frame { writer: "zz".into(), seq: 0, deps: vec![], payload: b"a longer payload".to_vec() };
+        for (i, p) in sim.peers.iter_mut().enumerate() {
+            let f = if i < 2 { big.clone() } else { small.clone() };
+            p.syncer.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![f] });
+        }
+        for t in 0..20u64 {
+            sim.step(|sim| {
+                let p = (t as usize) % PEERS;
+                sim.peers[p].syncer.local_wal("log.wal", &[&format!("p{p}-{t}")]).map(|m| (p, m)).into_iter().collect()
+            });
+        }
+        let ticks = sim
+            .settle(480)
+            .unwrap_or_else(|| panic!("seed {seed}: equivocating peers never converged"));
+        for (i, p) in sim.peers.iter().enumerate() {
+            let first = p.syncer.wal_entries("log.wal").into_iter().find(|f| f.writer == "zz");
+            assert_eq!(first.map(|f| f.payload), Some(b"q".to_vec()), "seed {seed}: peer {i} kept the loser");
+            assert_eq!(p.syncer.wal_entries("log.wal").len(), 21, "seed {seed}: peer {i}");
+        }
+        assert_pairwise_consistent(&sim);
+        max_ticks = max_ticks.max(ticks);
+    }
+    println!("queued, 30% loss: an equivocation converged on the winner within {max_ticks} ticks");
 }
 
 /// Delete → re-create → delete again in quick succession under loss, so stale copies and

@@ -56,16 +56,30 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
         match change {
             Change::Write { path, bytes } => {
                 let p = path.clone();
-                // Queued (not spawned) so the path's record, queued right after by the
-                // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
-                crate::opfs::queue_merged_file(board, path, bytes, move || {
+                let after = move || {
                     // Record the merge for history/debugging (coalesced) — but events/
                     // paths are skipped inside log_merge, or logging a merged log
                     // would recurse forever.
                     crate::events::log_merge(&p);
                     dispatch_file_changed(&p);
                     let _ = cb.call0(&JsValue::NULL);
-                });
+                };
+                if riftpipe_core::sync::is_wal_path(&path) {
+                    // A `.wal` log keeps no record: read-then-observe (spawned — it awaits the
+                    // file), so a raw line appended meanwhile is framed, never overwritten.
+                    let q = path.clone();
+                    wasm_bindgen_futures::spawn_local(land_wal_merge(
+                        board,
+                        path,
+                        bytes,
+                        move |t| observe_wal_live(board, &q, t).map(|(_, out)| out),
+                        after,
+                    ));
+                    return;
+                }
+                // Queued (not spawned) so the path's record, queued right after by the
+                // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
+                crate::opfs::queue_merged_file(board, path, bytes, after);
             }
             Change::Remove { path } => {
                 let p = path.clone();
@@ -82,7 +96,7 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
 
 /// Fire a `riftpipe:file-changed` CustomEvent on `window` (detail: the path), so
 /// an app can `watch` the synced tree per path — nothing app-specific here.
-fn dispatch_file_changed(path: &str) {
+pub(crate) fn dispatch_file_changed(path: &str) {
     if let Some(w) = web_sys::window() {
         let init = web_sys::CustomEventInit::new();
         init.set_detail(&JsValue::from_str(path));
@@ -176,9 +190,15 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     if crate::opfs::board_claimed(&topic).await {
         auth.set_claimed_hint();
     }
+    // Under the board's `.wal` lock: read the `.wal` files, go live, then re-observe them —
+    // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
+    let wal_lock = crate::opfs::wal_lock(topic).await;
+    let wal_files = crate::opfs::wal_files(topic).await;
     crate::gossip::set_active(GossipTreeSync::new(mesh, syncer, on_merged, auth));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
+    reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
+    drop(wal_lock);
 
     Ok(my_ticket.map(|t| JsValue::from_str(&t)).unwrap_or(JsValue::NULL))
 }
@@ -467,6 +487,10 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 /// `prime_all` use — an app never picks a channel, so it can never diverge
 /// from what a UI-less CLI peer does with the same path.
 pub fn push(path: &str, bytes: &[u8]) {
+    if riftpipe_core::sync::is_wal_path(path) {
+        push_wal_snapshot(path, &String::from_utf8_lossy(bytes));
+        return;
+    }
     if riftpipe_core::sync::is_text_path(path) {
         push_text(path, &String::from_utf8_lossy(bytes));
     } else {
@@ -500,6 +524,130 @@ pub(crate) fn push_lww(path: &str, bytes: &[u8]) {
     });
 }
 
+/// `.wal` snapshot push (mesh if active, else link): the app wrote the log's file —
+/// frame its raw lines and sync the new frames. Crate-internal: callers go through [`push`].
+pub(crate) fn push_wal_snapshot(path: &str, text: &str) {
+    if crate::gossip::try_push_wal_snapshot(path, text) {
+        return;
+    }
+    SYNC.with(|c| {
+        if let Some(s) = c.borrow().as_ref() {
+            s.push_wal_snapshot(path, text);
+        }
+    });
+}
+
+/// Append `payload` to the `.wal` log `path` (see [`crate::file::wal_append`]): framed and
+/// sent live when a session is up (`true`), else written to OPFS as a raw line that the
+/// next connect frames (`false`).
+pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> {
+    if !riftpipe_core::sync::is_wal_path(&path) {
+        return Err(JsValue::from_str("walAppend: not a .wal path"));
+    }
+    if path.split('/').any(|c| c.starts_with('.')) {
+        return Err(JsValue::from_str("walAppend: dot-paths never sync"));
+    }
+    if !riftpipe_core::wal::valid_payload(payload.as_bytes()) {
+        return Err(JsValue::from_str("walAppend: a payload is one line of UTF-8, at most 16 KiB"));
+    }
+    let live = || {
+        crate::gossip::try_push_wal(&path, &payload)
+            .or_else(|| SYNC.with(|c| c.borrow().as_ref().map(|s| s.push_wal(&path, &payload))))
+    };
+    if let Some(ok) = live() {
+        return Ok(ok);
+    }
+    // Offline: a raw line, read-modify-written under the board's `.wal` lock (a restore or a
+    // sync going live may be rewriting this file); re-check liveness once we hold it.
+    let topic = crate::opfs::active_board();
+    let _wal = crate::opfs::wal_lock(topic).await;
+    if let Some(ok) = live() {
+        return Ok(ok);
+    }
+    crate::opfs::writes_settled(topic, Some(&path)).await;
+    let mut next = crate::opfs::read_path(&path).await.unwrap_or_default();
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&riftpipe_core::wal::raw_line(&payload));
+    next.push('\n');
+    crate::opfs::write_path(&path, next.as_bytes()).await?;
+    dispatch_file_changed(&path);
+    Ok(false)
+}
+
+/// Observe board `topic`'s `.wal` file `path` (its current `text`) against the live sync for
+/// that board — the mesh, else the link — sending any new frames: `(rewrite, the text the file
+/// should hold)`, or `None` if no sync is live for the board.
+pub(crate) fn observe_wal_live(topic: [u8; 32], path: &str, text: &str) -> Option<(bool, String)> {
+    crate::gossip::try_observe_wal(topic, path, text).or_else(|| {
+        if topic != page_board_topic() {
+            return None;
+        }
+        SYNC.with(|c| c.borrow().as_ref().map(|s| s.observe_wal(path, text)))
+    })
+}
+
+/// Land a merged `.wal` write for board `topic` the way the native driver does: under the
+/// board's `.wal` lock, read the file as it is NOW and `observe` it (raw lines appended but
+/// not yet framed are framed and sent, not overwritten), then write what that returns —
+/// `merged` if there is no file or no live sync. `after` runs once the file has landed.
+pub(crate) async fn land_wal_merge(
+    topic: [u8; 32],
+    path: String,
+    merged: Vec<u8>,
+    observe: impl FnOnce(&str) -> Option<String>,
+    after: impl FnOnce() + 'static,
+) {
+    let _wal = crate::opfs::wal_lock(topic).await;
+    crate::opfs::writes_settled(topic, Some(&path)).await;
+    let current = crate::opfs::read_path_in(&topic, &path).await;
+    let bytes = current.and_then(|t| observe(&t)).map(String::into_bytes).unwrap_or(merged);
+    crate::opfs::queue_merged_file(topic, path.clone(), bytes, after);
+    crate::opfs::writes_settled(topic, Some(&path)).await;
+}
+
+/// Re-observe board `topic`'s `.wal` `files` (read under the `.wal` lock the caller holds,
+/// before its sync went live) against that now-live sync: raw lines appended offline since
+/// the restore are framed and sent, and rewritten files land before this returns.
+pub(crate) async fn reobserve_wal_files(
+    topic: [u8; 32],
+    files: Vec<(String, String)>,
+    observe: impl Fn(&str, &str) -> Option<(bool, String)>,
+) {
+    for (path, text) in files {
+        if let Some((true, out)) = observe(&path, &text) {
+            let p = path.clone();
+            crate::opfs::queue_merged_file(topic, path, out.into_bytes(), move || dispatch_file_changed(&p));
+        }
+    }
+    crate::opfs::writes_settled(topic, None).await;
+}
+
+/// The `.wal` log `path`'s entries as JSON (see [`crate::file::wal_entries`]): the live mesh
+/// sync's agreed frames when one is up for the active board, else parsed from the OPFS file
+/// (frames, then raw lines as `writer: "", seq: -1`).
+pub(crate) async fn wal_entries_json(path: String) -> String {
+    let entry = |writer: &str, seq: serde_json::Value, payload: &[u8]| {
+        serde_json::json!({ "writer": writer, "seq": seq, "payload": String::from_utf8_lossy(payload) })
+    };
+    let out: Vec<serde_json::Value> =
+        match crate::gossip::try_wal_entries(crate::opfs::active_board(), &path) {
+            Some(frames) => frames.iter().map(|f| entry(&f.writer, f.seq.into(), &f.payload)).collect(),
+            None => {
+                let text = crate::opfs::read_path(&path).await.unwrap_or_default();
+                let parsed = riftpipe_core::wal::parse_lines(&text);
+                parsed
+                    .frames
+                    .iter()
+                    .map(|f| entry(&f.writer, f.seq.into(), &f.payload))
+                    .chain(parsed.raw.iter().map(|r| entry("", (-1).into(), r.as_bytes())))
+                    .collect()
+            }
+        };
+    serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
+}
+
 /// Delete push (mesh if active, else link): tombstone `path` and sync the `Delete`.
 /// The caller ([`crate::file::delete_file`]) has already removed the file.
 pub(crate) fn delete(path: &str) {
@@ -526,9 +674,18 @@ pub(crate) fn is_tombstoned(path: &str) -> Option<bool> {
     SYNC.with(|c| c.borrow().as_ref().map(|s| s.syncer.borrow().is_tombstoned(path)))
 }
 
+/// 64 random bits from two `Math.random` draws (32 bits each). Session agents use it: they
+/// are also WAL writer ids, which stay in a log forever, so two sessions colliding (an
+/// accidental equivocation) must be negligible.
+pub(crate) fn random_u64() -> u64 {
+    let half = || (js_sys::Math::random() * 4_294_967_296.0) as u64;
+    (half() << 32) | half()
+}
+
 /// A unique per-peer agent id (a shared id would corrupt the CRDT).
+/// 64-bit (see [`random_u64`]).
 fn make_agent() -> String {
-    format!("p{:08x}", (js_sys::Math::random() * 4_294_967_296.0) as u32)
+    format!("p{:016x}", random_u64())
 }
 
 /// Syncs a file tree over *either* transport. Local pushes are serialized to
@@ -635,6 +792,43 @@ impl TreeSync {
         }
     }
 
+    /// Append `payload` to the `.wal` log `path` as one frame; send it and rewrite the file
+    /// from the frames. `false` if it isn't a valid append.
+    pub fn push_wal(&self, path: &str, payload: &str) -> bool {
+        let msg = self.syncer.borrow_mut().local_wal(path, &[payload]);
+        let Some(msg) = msg else { return false };
+        self.send(&msg);
+        let text = self.syncer.borrow().wal_text(path).unwrap_or_default();
+        self.queue_wal_file(path, text);
+        true
+    }
+
+    /// The app wrote the `.wal` file `path` as `text`: frame its raw lines, rewrite the file
+    /// if that changed it, and send any new frames.
+    pub fn push_wal_snapshot(&self, path: &str, text: &str) {
+        let (rewrite, out) = self.observe_wal(path, text);
+        if rewrite {
+            self.queue_wal_file(path, out);
+        }
+    }
+
+    /// Observe `.wal` file `path`'s current `text`: send any new frames and return
+    /// `(rewrite, the text the file should hold)`.
+    pub fn observe_wal(&self, path: &str, text: &str) -> (bool, String) {
+        let obs = self.syncer.borrow_mut().wal_observe(path, text);
+        if let Some(msg) = obs.msg {
+            self.send(&msg);
+        }
+        (obs.rewrite, obs.text)
+    }
+
+    fn queue_wal_file(&self, path: &str, text: String) {
+        let p = path.to_string();
+        crate::opfs::queue_merged_file(crate::opfs::active_board(), path.into(), text.into_bytes(), move || {
+            dispatch_file_changed(&p)
+        });
+    }
+
     fn send(&self, msg: &SyncMsg) {
         if let Ok(bytes) = postcard::to_allocvec(msg) {
             let _ = self.outbound.unbounded_send(bytes);
@@ -678,5 +872,86 @@ mod tests {
             Some(p) => store.set_item(LEGACY_ROOT_DECISION_KEY, &p).unwrap(),
             None => store.remove_item(LEGACY_ROOT_DECISION_KEY).unwrap(),
         }
+    }
+
+    /// Session agents (the WAL writer ids, which stay in a log forever) are 64-bit random.
+    #[wasm_bindgen_test]
+    fn session_agents_are_64_bit() {
+        for (a, prefix) in [(make_agent(), 'p'), (crate::gossip::gossip_agent(), 'g')] {
+            assert_eq!(a.len(), 17, "{a}");
+            assert!(a.starts_with(prefix) && a[1..].bytes().all(|b| b.is_ascii_hexdigit()), "{a}");
+        }
+    }
+
+    /// Offline (no mesh, no link) `walAppend` writes an escaped raw line to OPFS and resolves
+    /// `false`; `walEntries` lists it as `writer: "", seq: -1`. Bad input is refused.
+    #[wasm_bindgen_test]
+    async fn offline_wal_append_writes_raw_lines_and_lists_them() {
+        crate::gossip::clear_active();
+        crate::opfs::set_active_board(riftpipe_core::crypto::generate_secret());
+        assert_eq!(wal_append("v.wal".into(), "@a".into()).await.unwrap(), false);
+        assert_eq!(crate::opfs::read_path("v.wal").await.as_deref(), Some("\\@a\n"));
+        let entries: serde_json::Value = serde_json::from_str(&wal_entries_json("v.wal".into()).await).unwrap();
+        assert_eq!(entries, serde_json::json!([{ "writer": "", "seq": -1, "payload": "@a" }]));
+        assert!(wal_append("v.md".into(), "x".into()).await.is_err());
+        assert!(wal_append("v.wal".into(), "a\nb".into()).await.is_err());
+        assert!(wal_append(".x/v.wal".into(), "a".into()).await.is_err());
+    }
+
+    /// A merged `.wal` write lands read-then-observe: a raw line appended offline (and not
+    /// framed yet) survives the merge, is framed, and is sent — not overwritten.
+    #[wasm_bindgen_test]
+    async fn wal_merge_keeps_an_offline_raw_append() {
+        crate::gossip::clear_active();
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        assert_eq!(wal_append("v.wal".into(), "y".into()).await.unwrap(), false);
+
+        let mut remote = Syncer::new("r");
+        let m = remote.local_wal("v.wal", &["x"]).unwrap();
+        let me = RefCell::new(Syncer::new("me"));
+        let Some(Change::Write { bytes, .. }) = me.borrow_mut().receive(m).change else {
+            panic!("a remote frame is a merged write")
+        };
+        let sent = RefCell::new(Vec::new());
+        let observe = |t: &str| {
+            let obs = me.borrow_mut().wal_observe("v.wal", t);
+            sent.borrow_mut().extend(obs.msg);
+            Some(obs.text)
+        };
+        land_wal_merge(topic, "v.wal".into(), bytes, observe, || {}).await;
+
+        let text = crate::opfs::read_path("v.wal").await.unwrap_or_default();
+        assert_eq!(text.lines().filter(|l| l.starts_with('@')).count(), 2, "{text:?}");
+        assert!(text.lines().any(|l| l.ends_with(" x")) && text.lines().any(|l| l.ends_with(" y")), "{text:?}");
+        let sent_y = sent.borrow().iter().any(|m| match m {
+            SyncMsg::WalFrames { frames, .. } => frames.iter().any(|f| f.payload == b"y"),
+            _ => false,
+        });
+        assert!(sent_y, "the offline append is framed and sent");
+    }
+
+    /// Going live re-observes the board's `.wal` files: an append made offline after the
+    /// restore read them is framed (and the file rewritten) instead of hidden from the view.
+    #[wasm_bindgen_test]
+    async fn going_live_frames_an_append_made_after_restore() {
+        crate::gossip::clear_active();
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        let sy = RefCell::new(crate::opfs::restore_syncer(topic, "me".into()).await);
+        assert_eq!(wal_append("v.wal".into(), "late".into()).await.unwrap(), false);
+
+        let lock = crate::opfs::wal_lock(topic).await;
+        let files = crate::opfs::wal_files(topic).await;
+        reobserve_wal_files(topic, files, |p, t| {
+            let obs = sy.borrow_mut().wal_observe(p, t);
+            Some((obs.rewrite, obs.text))
+        })
+        .await;
+        drop(lock);
+
+        assert_eq!(sy.borrow().wal_entries("v.wal").len(), 1);
+        let text = crate::opfs::read_path("v.wal").await.unwrap_or_default();
+        assert!(text.starts_with("@me 0 - late"), "{text:?}");
     }
 }

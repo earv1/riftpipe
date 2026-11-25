@@ -12,7 +12,7 @@
 //! no re-touch needed. No I/O, no clock — callers persist the result, and their
 //! [`DurablePath`] records, and pass a millisecond `now` for LWW versions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,27 @@ use crate::text::EgWalkerText;
 pub fn is_text_path(path: &str) -> bool {
     path.ends_with(".md")
 }
+
+/// The append-only WAL channel (`docs/planned/wal-db.md`, tree dialect): a `*.wal` file is a
+/// log of frames in one agreed order, never a text doc or an LWW file. Checked before
+/// [`is_text_path`].
+pub fn is_wal_path(path: &str) -> bool {
+    path.ends_with(".wal")
+}
+
+/// Frames per outgoing [`SyncMsg::WalFrames`] (catch-up is split into batches of at most this
+/// many frames and about [`WAL_BATCH_BYTES`]).
+pub const WAL_BATCH_FRAMES: usize = 256;
+/// Approximate encoded bytes per outgoing [`SyncMsg::WalFrames`] batch.
+pub const WAL_BATCH_BYTES: usize = 64 * 1024;
+/// Approximate WAL bytes one `Hello` reply (or one `full_state`) carries, lowest seqs first —
+/// well under [`crate::outqueue::OUT_QUEUE_MAX_BYTES`], so a catch-up larger than the
+/// outbound queue isn't shed down to its highest frames (which would wait forever on the shed
+/// ones); each anti-entropy round makes progress instead.
+pub const WAL_REPLY_MAX_BYTES: usize = crate::outqueue::OUT_QUEUE_MAX_BYTES / 16;
+/// Receive cap: frames past this in one [`SyncMsg::WalFrames`] are dropped (a later
+/// `Hello` round re-asks for them).
+pub const WAL_MAX_FRAMES_PER_MSG: usize = 4096;
 
 /// The file name (no extension) a driver stores `path`'s durable record under:
 /// 32 hex chars of blake3(path) — fixed length, filesystem-safe, no path structure.
@@ -103,7 +124,8 @@ pub enum Restored {
 /// those frames and skips them, so it never authorizes a passkey-linked device (and
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7: tree-dialect WAL — APPENDED SyncMsg::WalFrames (10); a `.wal` path's entry in Hello.versions carries its per-writer contiguous watermarks. A v6 peer skips WalFrames (gets no WAL appends) and reads the Hello entry as a text doc it lacks (bounded anti-entropy retries) — the bump surfaces that.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -194,6 +216,11 @@ pub enum SyncMsg {
     /// full state by a peer refusing a stale `Delete`; a peer whose tombstone shares an id drops it.
     /// APPENDED (wire index 9, v6).
     Restore { path: String, ids: Vec<u64> },
+    /// A tree-dialect WAL append (`*.wal`, see [`is_wal_path`]): frames of `path`'s append-only
+    /// log the recipient may lack — a live append, a `Hello` answer (frames past the asker's
+    /// watermarks), or catch-up (`full_state`). Idempotent; receivers drop invalid frames
+    /// (`wal::valid_frame`). APPENDED (wire index 10, v7): a v6 peer fails to decode it and skips it.
+    WalFrames { path: String, frames: Vec<crate::wal::Frame> },
 }
 
 /// How a peer's `Hello` compares to our state (anti-entropy).
@@ -529,6 +556,101 @@ fn deletable_path(p: &str) -> bool {
     !p.is_empty() && p.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 
+/// A frame's approximate encoded size (budgeting only).
+fn wal_frame_bytes(f: &crate::wal::Frame) -> usize {
+    f.writer.len() + f.payload.len() + f.deps.iter().map(|(w, _)| w.len() + 6).sum::<usize>() + 12
+}
+
+/// `frames` of `path` as `WalFrames` batches of at most `WAL_BATCH_FRAMES` frames and about
+/// `WAL_BATCH_BYTES` (none if empty).
+fn wal_batches(path: &str, frames: Vec<&crate::wal::Frame>) -> Vec<SyncMsg> {
+    let mut out = Vec::new();
+    let mut batch: Vec<crate::wal::Frame> = Vec::new();
+    let mut bytes = 0;
+    for f in frames {
+        let n = wal_frame_bytes(f);
+        if !batch.is_empty() && (batch.len() == WAL_BATCH_FRAMES || bytes + n > WAL_BATCH_BYTES) {
+            out.push(SyncMsg::WalFrames { path: path.to_string(), frames: std::mem::take(&mut batch) });
+            bytes = 0;
+        }
+        bytes += n;
+        batch.push(f.clone());
+    }
+    if !batch.is_empty() {
+        out.push(SyncMsg::WalFrames { path: path.to_string(), frames: batch });
+    }
+    out
+}
+
+/// The lowest-seq-first prefix of `frames` that fits `budget` (approximate bytes), which it
+/// spends; always at least one frame while any budget is left.
+fn wal_capped<'a>(mut frames: Vec<&'a crate::wal::Frame>, budget: &mut usize) -> Vec<&'a crate::wal::Frame> {
+    frames.sort_by(|a, b| (a.seq, &a.writer).cmp(&(b.seq, &b.writer)));
+    let mut out = Vec::new();
+    for f in frames {
+        let n = wal_frame_bytes(f);
+        if *budget == 0 || (n > *budget && !out.is_empty()) {
+            break;
+        }
+        *budget = budget.saturating_sub(n);
+        out.push(f);
+    }
+    out
+}
+
+/// What a peer whose `Hello` entry for a log is `vv` lacks: every frame past its contiguous
+/// watermarks, plus our frames of each equivocated writer prefix ([`wal_equivocated`]).
+fn wal_reply<'a>(r: &'a crate::wal::Replica, vv: &Vv) -> Vec<&'a crate::wal::Frame> {
+    let mut out = r.missing_for(&wal_wm(vv));
+    for (w, upto) in wal_equivocated(r, vv) {
+        out.extend((0..=upto).filter_map(|s| r.get(&(w.clone(), s))));
+    }
+    out.sort_by(|a, b| a.id().cmp(&b.id()));
+    out.dedup_by(|a, b| a.id() == b.id());
+    out
+}
+
+/// A text/LWW/delete message naming a `.wal` path — ignored (e.g. a v6 peer's LWW copy).
+fn names_wal_path(msg: &SyncMsg) -> bool {
+    match msg {
+        SyncMsg::TextDelta { path, .. }
+        | SyncMsg::Resync { path }
+        | SyncMsg::Lww { path, .. }
+        | SyncMsg::Delete { path, .. }
+        | SyncMsg::Restore { path, .. } => is_wal_path(path),
+        _ => false,
+    }
+}
+
+/// In a `.wal` path's `Hello.versions` entry, `("#<writer>", h)` carries the writer's
+/// [`crate::wal::Replica::prefix_hash`] up to its watermark — `#` can't start a writer id.
+const WAL_DIGEST_HASH: char = '#';
+
+/// A `.wal` path's `Hello.versions` entry read back as per-writer watermarks.
+fn wal_wm(vv: &Vv) -> BTreeMap<String, u64> {
+    vv.iter().filter(|(w, _)| !w.starts_with(WAL_DIGEST_HASH)).map(|(w, s)| (w.clone(), *s as u64)).collect()
+}
+
+/// A `.wal` path's `Hello.versions` entry read back as per-writer prefix hashes.
+fn wal_hashes(vv: &Vv) -> BTreeMap<String, u32> {
+    vv.iter()
+        .filter_map(|(w, h)| w.strip_prefix(WAL_DIGEST_HASH).map(|w| (w.to_string(), *h as u32)))
+        .collect()
+}
+
+/// The writers whose frames `0..=their watermark` we hold but whose prefix hash differs from
+/// theirs — an equivocation one side must repair (both re-send that prefix; the smaller
+/// encoding wins on receipt).
+fn wal_equivocated(r: &crate::wal::Replica, vv: &Vv) -> Vec<(String, u64)> {
+    let hashes = wal_hashes(vv);
+    wal_wm(vv)
+        .into_iter()
+        .filter(|(w, s)| {
+            hashes.get(w).is_some_and(|h| r.prefix_hash(w, *s).is_some_and(|ours| ours != *h))
+        })
+        .collect()
+}
+
 /// Push `item` unless present; drop oldest beyond `cap`. True if it was added.
 fn push_absent<T: PartialEq>(list: &mut Vec<T>, item: T, cap: usize) -> bool {
     if list.contains(&item) {
@@ -616,8 +738,24 @@ pub struct Applied {
     pub save: Option<String>,
 }
 
+/// What [`Syncer::wal_observe`] made of a `.wal` file's text.
+pub struct WalObserved {
+    /// The frames new to us (raw lines just framed, or frames copied in) — send it.
+    pub msg: Option<SyncMsg>,
+    /// The file as it should read: every frame in agreed order, then the unterminated tail.
+    pub text: String,
+    /// `text` differs from what was observed — the driver rewrites the file.
+    pub rewrite: bool,
+    /// Raw lines dropped as invalid payloads (over `WAL_MAX_PAYLOAD` bytes).
+    pub rejected: usize,
+    /// Malformed `@` lines dropped (e.g. an unescaped `echo '@mention' >> log.wal`).
+    pub junk: usize,
+}
+
 /// Per-file sync state for one peer. Author under a **unique** `agent` (a shared
 /// agent id would corrupt the CRDT).
+/// `.wal` paths: drivers route them to `local_wal` / `wal_observe`, never `local_text` /
+/// `local_lww`.
 pub struct Syncer {
     agent: String,
     docs: HashMap<String, EgWalkerText>,
@@ -653,6 +791,8 @@ pub struct Syncer {
     /// is answered with that round's own `Delete`, which the holder can judge. Kept across later
     /// deletes and re-creations.
     past: HashMap<String, Vec<PastTomb>>,
+    /// Per `.wal` path: its frames.
+    wals: HashMap<String, crate::wal::Replica>,
 }
 
 impl Syncer {
@@ -669,6 +809,7 @@ impl Syncer {
             tombs: HashMap::new(),
             rebirths: 0,
             past: HashMap::new(),
+            wals: HashMap::new(),
         }
     }
 
@@ -699,11 +840,23 @@ impl Syncer {
     /// LWW versions so the peer replies with what we're missing. Always send
     /// (even empty) so a fresh peer solicits the other's files.
     pub fn hello(&self) -> SyncMsg {
-        let versions = self
+        let mut versions: Vec<(String, Vv)> = self
             .docs
             .iter()
             .map(|(path, doc)| (path.clone(), doc.version_vector()))
             .collect();
+        for (path, r) in &self.wals {
+            let wm = r.watermarks();
+            if !wm.is_empty() {
+                let mut entry: Vv = Vec::with_capacity(wm.len() * 2);
+                for (w, s) in wm {
+                    let h = r.prefix_hash(&w, s).unwrap_or_default();
+                    entry.push((format!("{WAL_DIGEST_HASH}{w}"), h as usize));
+                    entry.push((w, s as usize));
+                }
+                versions.push((path.clone(), entry));
+            }
+        }
         let lww_versions = self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
         SyncMsg::Hello { versions, lww_versions }
     }
@@ -719,6 +872,9 @@ impl Syncer {
 
         // Text, their side.
         for (path, vv) in &their {
+            if is_wal_path(path) {
+                continue;
+            }
             if self.parked.contains(path) {
                 continue;
             }
@@ -755,6 +911,9 @@ impl Syncer {
         // LWW, their side.
         let their_lww: HashMap<String, u64> = lww_versions.iter().cloned().collect();
         for (path, v) in &their_lww {
+            if is_wal_path(path) {
+                continue;
+            }
             if let Some(tomb) = self.tombs.get(path) {
                 cmp.we_ahead = true;
                 cmp.they_ahead |= *v > tomb.t.version;
@@ -767,6 +926,25 @@ impl Syncer {
         // LWW, our side.
         for (path, (mine, _)) in &self.lww {
             if their_lww.get(path).is_none_or(|t| mine > t) {
+                cmp.we_ahead = true;
+            }
+        }
+        // WAL, both sides: per-writer contiguous watermarks, plus a prefix hash per writer so
+        // an equivocation (same ids, different frames) is not mistaken for agreement.
+        for (path, vv) in their.iter().filter(|(p, _)| is_wal_path(p)) {
+            let theirs = wal_wm(vv);
+            let ours = self.wals.get(path).map(|r| r.watermarks()).unwrap_or_default();
+            if theirs.iter().any(|(w, s)| ours.get(w).is_none_or(|o| s > o)) {
+                cmp.they_ahead = true;
+            }
+            if self.wals.get(path).is_some_and(|r| !wal_equivocated(r, vv).is_empty()) {
+                cmp.they_ahead = true;
+                cmp.we_ahead = true;
+            }
+        }
+        for (path, r) in &self.wals {
+            let theirs = their.get(path).map(|vv| wal_wm(vv)).unwrap_or_default();
+            if r.watermarks().iter().any(|(w, s)| theirs.get(w).is_none_or(|t| s > t)) {
                 cmp.we_ahead = true;
             }
         }
@@ -821,7 +999,8 @@ impl Syncer {
 
     /// Full self-contained state of every text doc, LWW file and tombstone (a `Delete` per deleted
     /// path, last, sorted) — broadcast to a newly-joined neighbor (gossip has no per-peer delta) so
-    /// it catches up + merges.
+    /// it catches up + merges. `.wal` logs contribute their lowest-seq frames up to
+    /// `WAL_REPLY_MAX_BYTES`; `Hello` rounds bring the rest.
     pub fn full_state(&self) -> Vec<SyncMsg> {
         let mut msgs: Vec<SyncMsg> = self
             .docs
@@ -836,6 +1015,14 @@ impl Syncer {
             })
             .collect();
         msgs.extend(self.lww_updates_for(&HashMap::new()));
+        // WAL logs: capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first — `Hello` rounds send
+        // the rest.
+        let mut wal_paths: Vec<&String> = self.wals.keys().collect();
+        wal_paths.sort();
+        let mut budget = WAL_REPLY_MAX_BYTES;
+        for path in wal_paths {
+            msgs.extend(wal_batches(path, wal_capped(self.wals[path].frames(), &mut budget)));
+        }
         let mut deleted: Vec<&String> = self.tombs.keys().collect();
         deleted.sort();
         msgs.extend(deleted.into_iter().map(|path| self.tomb_msg(path)));
@@ -866,6 +1053,9 @@ impl Syncer {
     /// The durable record for `path` (None if we hold no state for it). Call after
     /// every local change or persisted merge of `path`.
     pub fn durable(&self, path: &str) -> Option<DurablePath> {
+        if is_wal_path(path) {
+            return None; // the `.wal` file itself is the durable state
+        }
         let superseded = self.superseded.get(path).filter(|s| !s.is_empty()).cloned();
         let past = self.past.get(path).cloned().unwrap_or_default();
         if let Some(doc) = self.docs.get(path) {
@@ -911,6 +1101,9 @@ impl Syncer {
     /// (the id matches what a live `local_delete` would have produced); a `Deleted` record is never
     /// resurrected by a restore — only a file reappearing next to it counts as a re-creation.
     pub fn restore(&mut self, rec: DurablePath, file: Option<&[u8]>, now: u64) -> Restored {
+        if is_wal_path(&rec.path) {
+            return Restored::Unusable; // `.wal` files carry their own state: drop old-era records
+        }
         if !deletable_path(&rec.path)
             || self.docs.contains_key(&rec.path)
             || self.lww.contains_key(&rec.path)
@@ -1038,7 +1231,9 @@ impl Syncer {
             SyncMsg::Hello { versions, lww_versions } => {
                 let their: HashMap<String, Vv> = versions.into_iter().collect();
                 for (path, vv) in &their {
-                    self.advance_peer_vv(path, vv);
+                    if !is_wal_path(path) {
+                        self.advance_peer_vv(path, vv);
+                    }
                 }
                 // Reply with what the peer is missing from each of our docs.
                 let mut replies = Vec::new();
@@ -1058,6 +1253,18 @@ impl Syncer {
                 // and applying an Lww produces no replies.
                 let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
                 replies.extend(self.lww_updates_for(&their_lww));
+                // WAL: every frame past the peer's contiguous watermarks, plus our copy of
+                // any writer prefix whose hash differs from theirs (equivocation repair).
+                // Capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first; the next round sends more.
+                let mut wal_paths: Vec<&String> = self.wals.keys().collect();
+                wal_paths.sort();
+                let mut budget = WAL_REPLY_MAX_BYTES;
+                for path in wal_paths {
+                    let empty = Vv::new();
+                    let vv = their.get(path).unwrap_or(&empty);
+                    let frames = wal_capped(wal_reply(&self.wals[path], vv), &mut budget);
+                    replies.extend(wal_batches(path, frames));
+                }
                 (None, replies)
             }
             SyncMsg::TextDelta { path, ops, vv, origin } => {
@@ -1164,7 +1371,8 @@ impl Syncer {
             | SyncMsg::StratDelete { .. }
             | SyncMsg::Version { .. }
             | SyncMsg::Delete { .. }
-            | SyncMsg::Restore { .. } => {
+            | SyncMsg::Restore { .. }
+            | SyncMsg::WalFrames { .. } => {
                 (None, Vec::new())
             }
         }
@@ -1201,7 +1409,11 @@ impl Syncer {
     /// copies, `Resync`s and `Hello`s naming it with its `Delete`, and revives on genuinely newer
     /// content. `generation` moves once per tombstone change (`save` set), never on a re-assert.
     pub fn receive(&mut self, msg: SyncMsg) -> Applied {
+        if names_wal_path(&msg) {
+            return Applied::default(); // a `.wal` path is append-only: never a text/LWW doc, never deleted
+        }
         let applied = match msg {
+            SyncMsg::WalFrames { path, frames } => return self.remote_wal(path, frames),
             SyncMsg::Delete { path, ids, seen, origin, vv, version } => {
                 self.remote_delete(path, ids, seen, origin, vv, version)
             }
@@ -1260,6 +1472,9 @@ impl Syncer {
     /// `None` for a dot/escaping path or one we hold nothing for. An already-tombstoned path
     /// returns its current `Delete` (idempotent).
     pub fn local_delete(&mut self, path: &str) -> Option<SyncMsg> {
+        if is_wal_path(path) {
+            return None; // append-only: a log is never tombstoned
+        }
         if !deletable_path(path) {
             return None;
         }
@@ -1281,6 +1496,132 @@ impl Syncer {
         self.bury(path, TreeTombstone { ids, seen: vec![fp], origin, vv, version, prior }, doc);
         self.generation += 1;
         Some(self.tomb_msg(path))
+    }
+
+    /// This syncer's WAL writer id: the agent when it is a valid writer id, else a stable
+    /// `w<hex>` derived from it.
+    fn wal_writer(&self) -> String {
+        if crate::wal::valid_writer(&self.agent) {
+            return self.agent.clone();
+        }
+        let hex: String = blake3::hash(self.agent.as_bytes()).as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("w{}", &hex[..16])
+    }
+
+    /// Record local appends to the `.wal` log `path`, one frame per payload in order; returns
+    /// the `WalFrames` to send. `None` for a non-`.wal` or dot path, no payloads, any payload
+    /// that isn't a valid tree-dialect payload (`wal::valid_payload`), or appends that would take
+    /// this writer past `wal::WAL_MAX_SEQ`.
+    pub fn local_wal(&mut self, path: &str, payloads: &[&str]) -> Option<SyncMsg> {
+        if !is_wal_path(path)
+            || !deletable_path(path)
+            || payloads.is_empty()
+            || !payloads.iter().all(|p| crate::wal::valid_payload(p.as_bytes()))
+        {
+            return None;
+        }
+        let writer = self.wal_writer();
+        let next = self.wals.get(path).map_or(0, |r| r.next_seq(&writer));
+        if next + payloads.len() as u64 - 1 > crate::wal::WAL_MAX_SEQ {
+            return None; // this writer's log is full: a new session writes under a new id
+        }
+        let r = self.wals.entry(path.to_string()).or_default();
+        let frames = r.append_batch(&writer, payloads.iter().map(|p| p.as_bytes().to_vec()).collect());
+        self.generation += 1;
+        Some(SyncMsg::WalFrames { path: path.to_string(), frames })
+    }
+
+    /// Observe a `.wal` file's text (a local write — "snapshot is the interface"): frames we
+    /// lack are taken in (a held frame is never replaced from the file), raw lines become
+    /// local appends, and the file's rebuilt text (all frames in agreed order + the
+    /// unterminated tail) is returned for the driver to write
+    /// back when `rewrite`. A non-`.wal` or dot path is observed as-is (nothing changes).
+    pub fn wal_observe(&mut self, path: &str, text: &str) -> WalObserved {
+        if !is_wal_path(path) || !deletable_path(path) {
+            return WalObserved { msg: None, text: text.into(), rewrite: false, rejected: 0, junk: 0 };
+        }
+        let writer = self.wal_writer();
+        let parsed = crate::wal::parse_lines(text);
+        let r = self.wals.entry(path.to_string()).or_default();
+        let mut new = Vec::new();
+        let mut rejected = 0;
+        // A frame line we already hold is never replaced from the file: a local snapshot only
+        // ever adds (an edited `@` line can't rewrite history, even with a smaller encoding).
+        for f in parsed.frames {
+            if !r.contains(&f.id()) && r.add(f.clone()) {
+                new.push(f);
+            }
+        }
+        // Raw lines are framed in one batch (the frontier computed once, not per line).
+        let room = (crate::wal::WAL_MAX_SEQ + 1).saturating_sub(r.next_seq(&writer));
+        let mut payloads = Vec::new();
+        for raw in parsed.raw {
+            if crate::wal::valid_payload(raw.as_bytes()) && (payloads.len() as u64) < room {
+                payloads.push(raw.into_bytes());
+            } else {
+                rejected += 1;
+            }
+        }
+        if !payloads.is_empty() {
+            new.extend(r.append_batch(&writer, payloads));
+        }
+        let out = crate::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
+        if r.is_empty() {
+            self.wals.remove(path);
+        }
+        if !new.is_empty() {
+            self.generation += 1;
+        }
+        let msg = (!new.is_empty()).then(|| SyncMsg::WalFrames { path: path.to_string(), frames: new });
+        WalObserved { msg, rewrite: out != text, text: out, rejected, junk: parsed.junk }
+    }
+
+    /// The `.wal` file text for `path` — every linearizable frame in agreed order — or `None`
+    /// if we hold no frames for it.
+    pub fn wal_text(&self, path: &str) -> Option<String> {
+        self.wals.get(path).map(|r| crate::wal::encode_lines(&r.linearize()))
+    }
+
+    /// `path`'s linearizable frames in agreed order (what an app's view folds); empty if none.
+    pub fn wal_entries(&self, path: &str) -> Vec<crate::wal::Frame> {
+        self.wals.get(path).map(|r| r.linearize().into_iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Every `.wal` path we hold frames for, sorted.
+    pub fn wal_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.wals.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Take in a peer's `WalFrames`: valid frames are merged (at most
+    /// `WAL_MAX_FRAMES_PER_MSG`); the file is rewritten only when the agreed order changed
+    /// (frames still waiting on a dep change nothing visible).
+    fn remote_wal(&mut self, path: String, mut frames: Vec<crate::wal::Frame>) -> Applied {
+        if !is_wal_path(&path) || !deletable_path(&path) {
+            return Applied::default();
+        }
+        frames.truncate(WAL_MAX_FRAMES_PER_MSG);
+        let r = self.wals.entry(path.clone()).or_default();
+        let before = crate::wal::encode_lines(&r.linearize());
+        let mut changed = false;
+        for f in frames {
+            if crate::wal::valid_frame(&f) {
+                changed |= r.add(f);
+            }
+        }
+        if !changed {
+            if r.is_empty() {
+                self.wals.remove(&path);
+            }
+            return Applied::default();
+        }
+        self.generation += 1;
+        let after = crate::wal::encode_lines(&r.linearize());
+        if after == before {
+            return Applied::default();
+        }
+        Applied { change: Some(Change::Write { path, bytes: after.into_bytes() }), replies: vec![], save: None }
     }
 
     pub fn is_tombstoned(&self, path: &str) -> bool {
@@ -1623,7 +1964,7 @@ mod wire_compat {
     use super::*;
 
     /// Postcard encodes an enum as a varint of its variant index, so the FIRST
-    /// byte of every encoded `SyncMsg` is its wire index (all ten fit in one
+    /// byte of every encoded `SyncMsg` is its wire index (all eleven fit in one
     /// varint byte). Deployed peers already speak indexes 0–3 — this pins the
     /// full table so a reorder/insertion fails loudly, not on live browsers.
     #[test]
@@ -1639,6 +1980,7 @@ mod wire_compat {
             (SyncMsg::StratDelete { path: "p".into(), ids: vec![1], seen: vec![] }, 7),
             (SyncMsg::Delete { path: "p".into(), ids: vec![1], seen: vec![], origin: None, vv: vec![], version: 0 }, 8),
             (SyncMsg::Restore { path: "p".into(), ids: vec![1] }, 9),
+            (SyncMsg::WalFrames { path: "p".into(), frames: vec![] }, 10),
         ];
         for (msg, index) in cases {
             let bytes = postcard::to_allocvec(&msg).unwrap();
@@ -1745,6 +2087,73 @@ mod wire_compat {
         }
         let hello = postcard::to_allocvec(&SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).unwrap();
         assert!(postcard::from_bytes::<LegacyV5SyncMsg>(&hello).is_ok());
+    }
+
+    /// A v6 peer (built before the tree-dialect WAL) decodes `WalFrames` as an ERROR, not as
+    /// garbage, so it skips WAL appends; `Hello` still decodes fine.
+    #[test]
+    fn v6_peers_skip_wal_frames() {
+        /// The wire enum exactly as a v6 peer knows it (indexes 0–9).
+        #[derive(serde::Deserialize)]
+        enum LegacyV6SyncMsg {
+            #[allow(dead_code)]
+            Hello { versions: Vec<(String, Vv)>, lww_versions: Vec<(String, u64)> },
+            #[allow(dead_code)]
+            TextDelta { path: String, ops: Vec<u8>, vv: Vv, origin: Origin },
+            #[allow(dead_code)]
+            Resync { path: String },
+            #[allow(dead_code)]
+            Lww { path: String, version: u64, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            StratAdvert { path: String, sv: Vec<u8>, reply: bool },
+            #[allow(dead_code)]
+            StratDelta { path: String, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            Version { proto: u32 },
+            #[allow(dead_code)]
+            StratDelete { path: String, ids: Vec<u64>, seen: Vec<[u8; 32]> },
+            #[allow(dead_code)]
+            Delete { path: String, ids: Vec<u64>, seen: Vec<[u8; 32]>, origin: Origin, vv: Vv, version: u64 },
+            #[allow(dead_code)]
+            Restore { path: String, ids: Vec<u64> },
+        }
+
+        let frames = SyncMsg::WalFrames {
+            path: "log.wal".into(),
+            frames: vec![crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"x".to_vec() }],
+        };
+        let bytes = postcard::to_allocvec(&frames).unwrap();
+        assert!(
+            postcard::from_bytes::<LegacyV6SyncMsg>(&bytes).is_err(),
+            "a v6 peer must reject (and thus skip) WAL frames",
+        );
+        let hello = postcard::to_allocvec(&SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).unwrap();
+        assert!(postcard::from_bytes::<LegacyV6SyncMsg>(&hello).is_ok());
+    }
+
+    /// `WalFrames` round-trips its path and frames.
+    #[test]
+    fn wal_frames_round_trip() {
+        let frame = crate::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
+        let msg = SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame.clone()] };
+        let bytes = postcard::to_allocvec(&msg).unwrap();
+        match postcard::from_bytes::<SyncMsg>(&bytes).unwrap() {
+            SyncMsg::WalFrames { path, frames } => {
+                assert_eq!(path, "log.wal");
+                assert_eq!(frames, vec![frame]);
+            }
+            _ => panic!("expected WalFrames"),
+        }
+    }
+
+    /// A WAL `Frame`'s postcard layout is wire format: field order and types are pinned.
+    #[test]
+    fn wal_frame_layout_is_pinned() {
+        let frame = crate::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
+        assert_eq!(
+            postcard::to_allocvec(&frame).unwrap(),
+            vec![0x01, 0x77, 0x01, 0x01, 0x01, 0x76, 0x00, 0x01, 0x78],
+        );
     }
 
     /// `Delete` and `Restore` round-trip every field.
@@ -3818,5 +4227,319 @@ mod tests {
         let r = b.receive(dup(&e));
         assert!(matches!(r.change, Some(Change::Write { .. })), "a newer edit beats the delete");
         assert_eq!(text_of(&b, "x.md").as_deref(), Some("v1\nv2\nv3\nv4 by c\n"));
+    }
+}
+
+#[cfg(test)]
+mod wal_sync {
+    use super::*;
+
+    fn dup(m: &SyncMsg) -> SyncMsg {
+        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
+    }
+
+    fn wal_msgs(replies: &[SyncMsg]) -> Vec<&SyncMsg> {
+        replies.iter().filter(|m| matches!(m, SyncMsg::WalFrames { .. })).collect()
+    }
+
+    fn frame_count(msgs: &[&SyncMsg]) -> usize {
+        msgs.iter().map(|m| if let SyncMsg::WalFrames { frames, .. } = m { frames.len() } else { 0 }).sum()
+    }
+
+    fn at_lines(text: &str) -> usize {
+        text.lines().filter(|l| l.starts_with('@')).count()
+    }
+
+    #[test]
+    fn local_append_reaches_a_peer_and_materializes() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let m = a.local_wal("log.wal", &["x", "y"]).unwrap();
+        let r = b.receive(m);
+        match r.change {
+            Some(Change::Write { path, bytes }) => {
+                assert_eq!(path, "log.wal");
+                assert_eq!(at_lines(&String::from_utf8(bytes).unwrap()), 2);
+            }
+            other => panic!("expected a Write, got {other:?}"),
+        }
+        assert!(r.save.is_none(), "a .wal file keeps no durable record");
+        assert_eq!(b.wal_text("log.wal"), a.wal_text("log.wal"));
+    }
+
+    #[test]
+    fn hello_pulls_missing_frames_both_ways() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_wal("log.wal", &["a1"]).unwrap();
+        a.local_wal("log.wal", &["a2"]).unwrap();
+        b.local_wal("log.wal", &["b1"]).unwrap();
+
+        let to_b = a.receive(b.hello()).replies;
+        let to_b = wal_msgs(&to_b);
+        assert_eq!(frame_count(&to_b), 2, "A answers with its 2 frames");
+        for m in to_b {
+            b.receive(dup(m));
+        }
+        let to_a = b.receive(a.hello()).replies;
+        let to_a = wal_msgs(&to_a);
+        assert_eq!(frame_count(&to_a), 1, "B answers with the frame A lacks");
+        for m in to_a {
+            a.receive(dup(m));
+        }
+        assert_eq!(a.wal_text("log.wal"), b.wal_text("log.wal"));
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+        assert!(b.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn compare_hello_wal_directions() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_wal("log.wal", &["x"]).unwrap();
+        let c = b.compare_hello(&a.hello()).unwrap();
+        assert!(c.they_ahead && !c.we_ahead);
+        let c = a.compare_hello(&b.hello()).unwrap();
+        assert!(c.we_ahead && !c.they_ahead);
+        b.receive(a.full_state().remove(0));
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+        assert!(b.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn gapped_frames_wait_and_are_repaired_by_hello() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_wal("log.wal", &["1"]).unwrap();
+        a.local_wal("log.wal", &["2"]).unwrap();
+        let third = a.local_wal("log.wal", &["3"]).unwrap();
+        let r = b.receive(third);
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none(), "a gapped frame waits");
+        let SyncMsg::Hello { versions, .. } = b.hello() else { unreachable!() };
+        assert!(versions.iter().all(|(p, _)| p != "log.wal"), "no contiguous prefix to advertise");
+
+        let replies = a.receive(b.hello()).replies;
+        let replies = wal_msgs(&replies);
+        assert_eq!(frame_count(&replies), 3);
+        for m in replies {
+            b.receive(dup(m));
+        }
+        assert_eq!(b.wal_text("log.wal"), a.wal_text("log.wal"));
+        assert_eq!(at_lines(&b.wal_text("log.wal").unwrap()), 3);
+    }
+
+    #[test]
+    fn view_is_deterministic_across_arrival_orders() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let mut c = Syncer::new("c");
+        let mut sent = Vec::new();
+        for i in 0..3 {
+            sent.push(a.local_wal("log.wal", &[&format!("a{i}")]).unwrap());
+            sent.push(b.local_wal("log.wal", &[&format!("b{i}")]).unwrap());
+        }
+        for m in sent.iter().rev() {
+            c.receive(dup(m));
+        }
+        for m in &sent {
+            a.receive(dup(m));
+            b.receive(dup(m));
+        }
+        let ta = a.wal_text("log.wal").unwrap();
+        assert_eq!(at_lines(&ta), 6);
+        assert_eq!(b.wal_text("log.wal").unwrap(), ta);
+        assert_eq!(c.wal_text("log.wal").unwrap(), ta);
+        let last = |s: &Syncer| s.wal_entries("log.wal").last().map(|f| f.payload.clone());
+        assert_eq!(last(&a), last(&b));
+        assert_eq!(last(&a), last(&c));
+    }
+
+    #[test]
+    fn full_state_catches_up_a_fresh_peer() {
+        let mut a = Syncer::new("a");
+        a.local_wal("log.wal", &["x", "y", "z"]).unwrap();
+        a.local_text("n.md", "hi");
+        let mut fresh = Syncer::new("f");
+        for m in a.full_state() {
+            fresh.receive(m);
+        }
+        assert_eq!(fresh.wal_text("log.wal"), a.wal_text("log.wal"));
+    }
+
+    #[test]
+    fn observe_frames_raw_lines_and_keeps_the_tail() {
+        let mut a = Syncer::new("a");
+        let obs = a.wal_observe("log.wal", "@junk\nhello\n\\@at\npartial");
+        let Some(SyncMsg::WalFrames { frames, .. }) = &obs.msg else { panic!("expected WalFrames") };
+        let payloads: Vec<&[u8]> = frames.iter().map(|f| f.payload.as_slice()).collect();
+        assert_eq!(payloads, vec![&b"hello"[..], &b"@at"[..]]);
+        assert!(obs.rewrite);
+        assert!(obs.text.ends_with("partial"));
+        assert_eq!(at_lines(&obs.text), 2);
+        assert_eq!(obs.rejected, 0);
+        assert_eq!(obs.junk, 1, "the malformed @ line is reported, not dropped silently");
+
+        let again = a.wal_observe("log.wal", &obs.text);
+        assert!(again.msg.is_none());
+        assert!(!again.rewrite);
+    }
+
+    #[test]
+    fn equivocation_is_detected_and_repaired_by_hello() {
+        let frame = |payload: &[u8]| crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: payload.to_vec() };
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame(b"a longer payload")] });
+        b.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame(b"q")] });
+        let c = a.compare_hello(&b.hello()).unwrap();
+        assert!(c.we_ahead && c.they_ahead, "same watermarks, different frames: both sides re-send");
+        for m in wal_msgs(&b.receive(a.hello()).replies) {
+            a.receive(dup(m));
+        }
+        for m in wal_msgs(&a.receive(b.hello()).replies) {
+            b.receive(dup(m));
+        }
+        assert_eq!(a.wal_text("log.wal"), b.wal_text("log.wal"));
+        assert_eq!(a.wal_entries("log.wal")[0].payload, b"q", "the smaller encoding wins");
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+        assert!(b.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn forged_future_frame_cant_freeze_our_appends() {
+        let mut a = Syncer::new("a");
+        let forged = crate::wal::Frame { writer: "a".into(), seq: 7, deps: vec![], payload: b"forged".to_vec() };
+        a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![forged] });
+        a.local_wal("log.wal", &["mine"]).unwrap();
+        let entries = a.wal_entries("log.wal");
+        assert_eq!(entries.len(), 1, "our append linearizes; the forged one waits on its gap");
+        assert_eq!((entries[0].seq, entries[0].payload.as_slice()), (0, &b"mine"[..]));
+    }
+
+    #[test]
+    fn bulk_raw_appends_are_linear() {
+        // `cat big >> log.wal`: framing k raw lines must not re-linearize the log per line.
+        let mut a = Syncer::new("a");
+        let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let t = std::time::Instant::now();
+        let obs = a.wal_observe("log.wal", &text);
+        let took = t.elapsed();
+        let Some(SyncMsg::WalFrames { frames, .. }) = obs.msg else { panic!("expected frames") };
+        assert_eq!(frames.len(), 20_000);
+        assert_eq!(a.wal_entries("log.wal").len(), 20_000);
+        assert!(frames[1..].iter().all(|f| f.deps == vec![(f.writer.clone(), f.seq - 1)]));
+        assert!(took < std::time::Duration::from_secs(10), "framing 20k raw lines took {took:?}");
+    }
+
+    #[test]
+    fn observe_never_replaces_a_held_frame() {
+        let mut a = Syncer::new("a");
+        a.local_wal("log.wal", &["a long payload"]).unwrap();
+        let held = a.wal_text("log.wal").unwrap();
+        // An edit of the held line to a payload with a SMALLER encoding (equivocation would let
+        // it win): a local snapshot must never rewrite history.
+        let edited = held.replace("a long payload", "x");
+        let obs = a.wal_observe("log.wal", &edited);
+        assert!(obs.msg.is_none(), "nothing new to broadcast");
+        assert!(obs.rewrite, "the file is restored from the held frame");
+        assert_eq!(obs.text, held);
+        assert_eq!(a.wal_text("log.wal").unwrap(), held);
+    }
+
+    #[test]
+    fn observe_rejects_oversized_raw_lines() {
+        let mut a = Syncer::new("a");
+        let big = "x".repeat(crate::wal::WAL_MAX_PAYLOAD + 1) + "\n";
+        let obs = a.wal_observe("log.wal", &big);
+        assert_eq!(obs.rejected, 1);
+        assert!(obs.msg.is_none());
+        assert!(a.wal_text("log.wal").is_none());
+    }
+
+    #[test]
+    fn local_wal_refuses_bad_input() {
+        let mut a = Syncer::new("a");
+        assert!(a.local_wal("a.md", &["x"]).is_none());
+        assert!(a.local_wal(".x/log.wal", &["x"]).is_none());
+        assert!(a.local_wal("log.wal", &["a\nb"]).is_none());
+        assert!(a.local_wal("log.wal", &[]).is_none());
+
+        let mut spaced = Syncer::new("a b");
+        let Some(SyncMsg::WalFrames { frames, .. }) = spaced.local_wal("log.wal", &["x"]) else {
+            panic!("expected WalFrames")
+        };
+        assert!(crate::wal::valid_writer(&frames[0].writer));
+    }
+
+    #[test]
+    fn wal_paths_never_tombstone() {
+        let mut a = Syncer::new("a");
+        a.local_wal("log.wal", &["x"]).unwrap();
+        let before = a.wal_text("log.wal");
+        assert!(a.local_delete("log.wal").is_none());
+        let del = SyncMsg::Delete {
+            path: "log.wal".into(),
+            ids: vec![1],
+            seen: vec![],
+            origin: None,
+            vv: vec![],
+            version: 0,
+        };
+        let r = a.receive(del);
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        let r = a.receive(SyncMsg::Restore { path: "log.wal".into(), ids: vec![1] });
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert!(!a.is_tombstoned("log.wal"));
+        assert!(a.tombstoned_paths().is_empty());
+        assert_eq!(a.wal_text("log.wal"), before);
+        assert!(a.durable("log.wal").is_none());
+        let rec = DurablePath { path: "log.wal".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
+        assert!(matches!(a.restore(rec, Some(b"x"), 0), Restored::Unusable));
+    }
+
+    #[test]
+    fn v6_lww_copy_of_a_wal_path_is_ignored() {
+        let mut a = Syncer::new("a");
+        let r = a.receive(SyncMsg::Lww { path: "log.wal".into(), version: 5, bytes: b"x".to_vec() });
+        assert!(r.change.is_none());
+        let SyncMsg::Hello { lww_versions, .. } = a.hello() else { unreachable!() };
+        assert!(lww_versions.is_empty());
+        let empty = Syncer::new("e");
+        let cmp = empty.compare_hello(&SyncMsg::Hello { versions: vec![], lww_versions: vec![("log.wal".into(), 5)] });
+        assert!(cmp.unwrap().consistent());
+    }
+
+    #[test]
+    fn invalid_frames_are_dropped() {
+        let mut a = Syncer::new("a");
+        let bad = vec![
+            crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"a\nb".to_vec() },
+            crate::wal::Frame { writer: "a b".into(), seq: 0, deps: vec![], payload: b"x".to_vec() },
+        ];
+        let r = a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: bad });
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert!(a.wal_text("log.wal").is_none());
+    }
+
+    #[test]
+    fn frames_past_the_per_message_cap_are_dropped() {
+        let mut a = Syncer::new("a");
+        let frames: Vec<crate::wal::Frame> = (0..WAL_MAX_FRAMES_PER_MSG as u64 + 10)
+            .map(|seq| crate::wal::Frame { writer: "w".into(), seq, deps: vec![], payload: b"x".to_vec() })
+            .collect();
+        a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames });
+        assert_eq!(a.wal_entries("log.wal").len(), WAL_MAX_FRAMES_PER_MSG);
+    }
+
+    #[test]
+    fn duplicate_frames_move_nothing() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let m = a.local_wal("log.wal", &["x"]).unwrap();
+        assert!(b.receive(dup(&m)).change.is_some());
+        let g = b.generation();
+        let r = b.receive(m);
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert_eq!(b.generation(), g);
     }
 }

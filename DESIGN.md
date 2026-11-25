@@ -647,9 +647,12 @@ something else reads it.
 
 ### 17.3 / 17.4 wal-db (IMPLEMENTED — roadmap item 6) & image (PLANNED)
 
-- **wal-db** — append-only log: `state_vector` = per-writer highest-seq offset
-  map; `delta_since` = missing frames; `merge` = append in writer order.
+- **wal-db** — append-only log: `state_vector` = per-writer *contiguous* watermarks
+  (highest seq with every earlier seq held, so a lost frame is re-sent); `delta_since`
+  = missing frames; `merge` = append in writer order.
   Convergence is "union of frames," no rewrite. Compaction layered on top.
+  Tree dialect: a `*.wal` path on the tree/mesh sync is the same log as UTF-8 lines
+  (`SyncMsg::WalFrames`, v7; state synced, views never) — see `docs/planned/wal-db.md`.
 - **image** — codec-aware tile merge: decode to a tile grid, each tile an
   independently-versioned cell; ship/composite changed tiles. Text CRDT ops are
   the wrong granularity for pixels.
