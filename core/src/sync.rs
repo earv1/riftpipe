@@ -1428,8 +1428,9 @@ impl Syncer {
     }
 
     /// Observe a `.wal` file's text (a local write — "snapshot is the interface"): frames we
-    /// lack are taken in, raw lines become local appends, and the file's rebuilt text (all
-    /// frames in agreed order + the unterminated tail) is returned for the driver to write
+    /// lack are taken in (a held frame is never replaced from the file), raw lines become
+    /// local appends, and the file's rebuilt text (all frames in agreed order + the
+    /// unterminated tail) is returned for the driver to write
     /// back when `rewrite`. A non-`.wal` or dot path is observed as-is (nothing changes).
     pub fn wal_observe(&mut self, path: &str, text: &str) -> WalObserved {
         if !is_wal_path(path) || !deletable_path(path) {
@@ -1440,8 +1441,10 @@ impl Syncer {
         let r = self.wals.entry(path.to_string()).or_default();
         let mut new = Vec::new();
         let mut rejected = 0;
+        // A frame line we already hold is never replaced from the file: a local snapshot only
+        // ever adds (an edited `@` line can't rewrite history, even with a smaller encoding).
         for f in parsed.frames {
-            if r.add(f.clone()) {
+            if !r.contains(&f.id()) && r.add(f.clone()) {
                 new.push(f);
             }
         }
@@ -4139,6 +4142,21 @@ mod wal_sync {
         let again = a.wal_observe("log.wal", &obs.text);
         assert!(again.msg.is_none());
         assert!(!again.rewrite);
+    }
+
+    #[test]
+    fn observe_never_replaces_a_held_frame() {
+        let mut a = Syncer::new("a");
+        a.local_wal("log.wal", &["a long payload"]).unwrap();
+        let held = a.wal_text("log.wal").unwrap();
+        // An edit of the held line to a payload with a SMALLER encoding (equivocation would let
+        // it win): a local snapshot must never rewrite history.
+        let edited = held.replace("a long payload", "x");
+        let obs = a.wal_observe("log.wal", &edited);
+        assert!(obs.msg.is_none(), "nothing new to broadcast");
+        assert!(obs.rewrite, "the file is restored from the held frame");
+        assert_eq!(obs.text, held);
+        assert_eq!(a.wal_text("log.wal").unwrap(), held);
     }
 
     #[test]

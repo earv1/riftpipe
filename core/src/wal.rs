@@ -163,6 +163,11 @@ impl Replica {
         wm
     }
 
+    /// Whether a frame with id `id` is held (whatever its content).
+    pub fn contains(&self, id: &FrameId) -> bool {
+        self.frames.contains_key(id)
+    }
+
     /// Number of frames held (linearizable or not).
     pub fn len(&self) -> usize {
         self.frames.len()
