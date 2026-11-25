@@ -3340,6 +3340,7 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.11.0",
+ "data-encoding",
  "diamond-types",
  "ed25519-dalek",
  "getrandom 0.2.17",
