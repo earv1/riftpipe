@@ -12,9 +12,11 @@
 //!
 //! The record lives under a key derived from the board secret, never under an
 //! EndpointId, so in `dht` mode nothing about this endpoint reaches n0's DNS.
-//! Backends are pkarr relays (HTTP GET/PUT of a signed packet).
+//! Backends are pkarr relays (HTTP GET/PUT of a signed packet) and, unless
+//! `--no-direct-dht`, a direct BitTorrent-DHT client (`net::dht`).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
@@ -31,7 +33,11 @@ use riftpipe_core::rendezvous::{
     ResolveGate, BACKEND_TIMEOUT_MS, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
 };
 
+use super::dht::DirectDht;
 use super::{anyerr, Result};
+
+/// A DHT get/put walks the network (tens of hops), so it gets longer than a relay.
+const DHT_TIMEOUT_MS: u64 = 30_000;
 
 /// How a mesh endpoint finds its peers (`connect --discovery/--pkarr-relay`).
 #[derive(Clone, Debug, Default)]
@@ -39,6 +45,8 @@ pub struct DiscoveryConfig {
     pub mode: DiscoveryMode,
     /// `None` = `DEFAULT_PKARR_RELAYS`; `Some(vec![])` = no relays.
     pub pkarr_relays: Option<Vec<String>>,
+    /// Also put/get the record on the BitTorrent DHT directly (native only).
+    pub direct_dht: bool,
 }
 
 impl DiscoveryConfig {
@@ -90,24 +98,31 @@ pub fn open_packet(secret: &[u8; 32], p: &SignedPacket) -> Option<Record> {
 pub enum Backend {
     /// A pkarr relay (HTTP GET/PUT `{url}/{z32 key}`).
     Relay(PkarrRelayClient),
+    /// A direct BitTorrent-DHT client (BEP-44 mutable item under the board key).
+    Dht(Arc<DirectDht>),
 }
 
 impl Backend {
     /// The stored packet; `None` on a miss (404), an error, or a timeout.
     pub async fn get(&self, key: PublicKey) -> Option<SignedPacket> {
-        let limit = Duration::from_millis(BACKEND_TIMEOUT_MS);
         match self {
-            Backend::Relay(c) => tokio::time::timeout(limit, c.resolve(key)).await.ok()?.ok(),
+            Backend::Relay(c) => tokio::time::timeout(Duration::from_millis(BACKEND_TIMEOUT_MS), c.resolve(key))
+                .await
+                .ok()?
+                .ok(),
+            Backend::Dht(d) => tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.get(&key)).await.ok()?,
         }
     }
 
     pub async fn put(&self, p: &SignedPacket) -> Result<()> {
-        let limit = Duration::from_millis(BACKEND_TIMEOUT_MS);
         match self {
-            Backend::Relay(c) => tokio::time::timeout(limit, c.publish(p))
+            Backend::Relay(c) => tokio::time::timeout(Duration::from_millis(BACKEND_TIMEOUT_MS), c.publish(p))
                 .await
                 .map_err(|_| anyerr("pkarr relay timed out"))?
                 .map_err(anyerr),
+            Backend::Dht(d) => tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.put(p))
+                .await
+                .map_err(|_| anyerr("BitTorrent DHT timed out"))?,
         }
     }
 }
@@ -215,7 +230,10 @@ impl Rendezvous {
         if !cfg.mode.uses_rendezvous() {
             return None;
         }
-        let backends = relay_backends(&endpoint, &cfg.relay_urls());
+        let mut backends = relay_backends(&endpoint, &cfg.relay_urls());
+        if cfg.direct_dht {
+            backends.extend(DirectDht::start().map(Backend::Dht));
+        }
         if backends.is_empty() {
             eprintln!("[rendezvous] no pkarr relays configured — board record disabled");
             return None;
@@ -395,7 +413,7 @@ mod tests {
         let (sender, _receiver) = topic.split();
         let n0 = DiscoveryConfig::default();
         assert!(Rendezvous::spawn(ep.clone(), MemoryLookup::new(), sender.clone(), secret(), &n0).is_none());
-        let none = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]) };
+        let none = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), ..Default::default() };
         assert!(Rendezvous::spawn(ep.clone(), MemoryLookup::new(), sender, secret(), &none).is_none());
     }
 }
