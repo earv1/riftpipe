@@ -1298,18 +1298,27 @@ impl Syncer {
     /// re-creates the path.
     fn untomb(&mut self, path: &str) -> Option<Tomb> {
         let tomb = self.tombs.remove(path)?;
-        let sup = self.superseded.entry(path.to_string()).or_default();
-        for id in tomb.t.prior.iter().chain(&tomb.t.ids) {
-            push_absent(sup, *id, TREE_SUPERSEDED_CAP);
-        }
-        if tomb.t.origin.is_some() {
-            let ops = tomb.doc.as_ref().map(|d| d.encode_full()).unwrap_or_default();
-            let past = PastTomb { tomb: tomb.t.clone(), ops };
-            push_absent(self.past.entry(path.to_string()).or_default(), past, TREE_PAST_CAP);
-        }
+        let ops = tomb.doc.as_ref().map(|d| d.encode_full()).unwrap_or_default();
+        self.overrule(path, &tomb.t, ops);
         self.resync.remove(path);
         self.parked.remove(path);
         Some(tomb)
+    }
+
+    /// Record that `path`'s copy overrules tombstone `t` (`ops`: the deleted doc's oplog, empty if
+    /// never held): its id chain joins `superseded`, and a text tombstone joins `past`. True if
+    /// anything was new.
+    fn overrule(&mut self, path: &str, t: &TreeTombstone, ops: Vec<u8>) -> bool {
+        let sup = self.superseded.entry(path.to_string()).or_default();
+        let mut changed = false;
+        for id in t.prior.iter().chain(&t.ids) {
+            changed |= push_absent(sup, *id, TREE_SUPERSEDED_CAP);
+        }
+        if t.origin.is_some() {
+            let past = PastTomb { tomb: t.clone(), ops };
+            changed |= push_absent(self.past.entry(path.to_string()).or_default(), past, TREE_PAST_CAP);
+        }
+        changed
     }
 
     /// Forget `path`'s live state; returns the dropped text doc and LWW entry.
@@ -1452,16 +1461,19 @@ impl Syncer {
 
         // We re-created the path after ALL of these deletions: they're overruled. (Any overlap is
         // not enough — a tombstone merged with an older, already-overruled deletion still carries
-        // a newer one.)
+        // a newer one.) Only a copy we still hold overrules anything: after a `Restore` dropped our
+        // tombstone and its content never took, we hold nothing, and a content-less `Restore`
+        // would cancel this delete everywhere, leaving no copy and no tombstone.
+        let live = self.docs.contains_key(&path) || self.lww.contains_key(&path);
         let sup = self.superseded.get(&path).cloned().unwrap_or_default();
-        if ids.iter().all(|id| sup.contains(id)) {
+        if live && ids.iter().all(|id| sup.contains(id)) {
             let mut replies = vec![SyncMsg::Restore { path: path.clone(), ids: sup }];
             replies.extend(self.full_msg(&path));
             return Applied { replies, ..Default::default() };
         }
 
-        // Never held: remember the tombstone, leave the disk alone.
-        if !self.docs.contains_key(&path) && !self.lww.contains_key(&path) {
+        // Never held (or no longer): remember the tombstone, leave the disk alone.
+        if !live {
             let prior = self.superseded.remove(&path).unwrap_or_default();
             self.bury(&path, TreeTombstone { ids, seen, origin, vv, version, prior }, None);
             return Applied { save: Some(path), ..Default::default() };
@@ -1481,8 +1493,23 @@ impl Syncer {
             }
         };
         if !stale {
-            // Our concurrent edit wins: answer with it.
-            return Applied { replies: self.full_msg(&path).into_iter().collect(), ..Default::default() };
+            // Our concurrent edit wins: answer with it. A DIFFERENT doc than the one deleted (same
+            // path, other origin) overrules that deletion as a re-creation does — the deleter
+            // concludes the same when our state reaches it (`text_for_tomb` → `untomb`). Remember
+            // it: once our doc is deleted in turn, a returning copy of the doc deleted here must
+            // meet this round's `Delete` (`past`), not pass as new content against the later
+            // tombstone, which knows only our doc.
+            let other_doc = origin.is_some()
+                && self.docs.get(&path).is_some_and(|d| d.origin().is_some() && d.origin() != origin);
+            let recorded = other_doc && {
+                let t = TreeTombstone { ids, seen, origin, vv, version, prior: Vec::new() };
+                self.overrule(&path, &t, Vec::new())
+            };
+            return Applied {
+                replies: self.full_msg(&path).into_iter().collect(),
+                save: recorded.then_some(path),
+                ..Default::default()
+            };
         }
         let prior = self.superseded.remove(&path).unwrap_or_default();
         let mut t = TreeTombstone { ids, seen, origin, vv, version, prior };
@@ -3645,6 +3672,108 @@ mod tests {
         for (i, s) in p.iter().enumerate() {
             assert_eq!(text_of(s, "x.md").as_deref(), Some("new\n"), "peer {i}");
             assert!(!s.is_tombstoned("x.md"));
+        }
+    }
+
+    /// A peer that took a re-creation through the origin rule (never seeing the first delete)
+    /// refuses that delete, since its doc is a different one, then accepts the delete of the
+    /// re-creation. A returning copy of the FIRST doc must meet the first round's `Delete` there,
+    /// not revive as new content against the second tombstone (which knows only the re-creation):
+    /// such a revival's `Restore` dropped other peers' tombstones while the round-1 `past` they
+    /// remember kept refusing its content, a stuck state with no record at all. Everyone ends
+    /// deleted.
+    #[test]
+    fn refused_delete_of_another_doc_still_judges_its_returning_copy() {
+        // "a" (the original author) is outranked by "r~1" (the re-creation) in the origin rule.
+        let mut p: Vec<Syncer> = ["a", "b", "c", "r"].into_iter().map(Syncer::new).collect();
+        let all = [0, 1, 2, 3];
+        let t = p[0].local_text("x.md", "v1\n").unwrap();
+        flood_among(&mut p, &all, 0, vec![t]);
+        // a deletes (round 1); only r hears it, re-creates, and only b hears the re-creation.
+        let d1 = p[0].local_delete("x.md").unwrap();
+        flood_among(&mut p, &[0, 3], 0, vec![dup(&d1)]);
+        let rec = p[3].local_text("x.md", "v2\n").unwrap();
+        flood_among(&mut p, &[1, 3], 3, vec![rec]);
+        assert_eq!(text_of(&p[1], "x.md").as_deref(), Some("v2\n"), "b took the re-creation");
+
+        // The round-1 delete reaches b late: b's doc is another doc, which b keeps.
+        let r = p[1].receive(dup(&d1));
+        assert!(r.change.is_none() && !p[1].is_tombstoned("x.md"));
+        assert!(matches!(r.replies.as_slice(), [SyncMsg::TextDelta { .. }]), "answers with its doc");
+        // r deletes the re-creation (round 2); b accepts.
+        let d2 = p[3].local_delete("x.md").unwrap();
+        p[1].receive(dup(&d2));
+        assert!(p[1].is_tombstoned("x.md"));
+
+        // c, away since before round 1, comes back holding the round-1 doc.
+        let old_copy = p[2].full_state();
+        let r = p[1].receive(dup(&old_copy[0]));
+        assert!(r.change.is_none(), "the round-1 doc never revives at b");
+        assert!(p[1].is_tombstoned("x.md"));
+        assert!(
+            r.replies.iter().any(|m| matches!(m, SyncMsg::Delete { ids, .. } if *ids == delete_ids(&d1))),
+            "b answers with the round-1 Delete"
+        );
+
+        flood_among(&mut p, &all, 2, old_copy);
+        for i in all {
+            let s = p[i].full_state();
+            flood_among(&mut p, &all, i, s);
+        }
+        for (i, s) in p.iter().enumerate() {
+            assert!(s.is_tombstoned("x.md"), "peer {i} brought x.md back");
+            assert!(text_of(s, "x.md").is_none());
+        }
+    }
+
+    /// A peer that joined after round 1 knows only the re-creation and its delete (round 2), so it
+    /// takes a returning copy of the round-1 doc as new content and revives it. Peers that
+    /// remember round 1 drop their tombstone on its `Restore`, then refuse its content with the
+    /// round-1 `Delete`, which the reviver accepts. They hold nothing by then: one that answered
+    /// that `Delete` with a `Restore` (its ids are ones it overruled) would cancel it everywhere,
+    /// leaving no copy and no tombstone anywhere. Holding nothing, they keep it: everyone ends
+    /// deleted.
+    #[test]
+    fn peer_holding_nothing_keeps_a_delete_it_once_overruled() {
+        let mut p: Vec<Syncer> = ["a", "r", "c", "n"].into_iter().map(Syncer::new).collect();
+        let all = [0, 1, 2, 3];
+        let t = p[0].local_text("x.md", "v1\n").unwrap();
+        flood_among(&mut p, &[0, 1, 2], 0, vec![t]);
+        // c goes away holding v1; a deletes (round 1); r re-creates; n joins and catches up.
+        let d1 = p[0].local_delete("x.md").unwrap();
+        flood_among(&mut p, &[0, 1], 0, vec![dup(&d1)]);
+        let rec = p[1].local_text("x.md", "v2\n").unwrap();
+        flood_among(&mut p, &[0, 1], 1, vec![rec]);
+        let s = p[1].full_state();
+        flood_among(&mut p, &[0, 1, 3], 1, s);
+        assert_eq!(text_of(&p[3], "x.md").as_deref(), Some("v2\n"));
+        // r deletes the re-creation (round 2).
+        let d2 = p[1].local_delete("x.md").unwrap();
+        flood_among(&mut p, &[0, 1, 3], 1, vec![d2]);
+        assert!([0, 1, 3].iter().all(|&i| p[i].is_tombstoned("x.md")));
+
+        // c's round-1 copy reaches n first: n can't tell it from new content.
+        let old_copy = p[2].full_state();
+        let r = p[3].receive(dup(&old_copy[0]));
+        assert!(matches!(r.change, Some(Change::Write { .. })), "n revives it");
+
+        // A peer the revival's Restore left holding nothing keeps the round-1 Delete.
+        let restore = SyncMsg::Restore { path: "x.md".into(), ids: p[3].superseded["x.md"].clone() };
+        assert!(p[0].receive(dup(&restore)).save.is_some());
+        assert!(p[0].durable("x.md").is_none(), "a holds nothing");
+        let r = p[0].receive(dup(&d1));
+        assert!(r.replies.is_empty(), "no content-less Restore");
+        assert!(p[0].is_tombstoned("x.md"));
+
+        flood_among(&mut p, &all, 3, vec![restore]);
+        flood_among(&mut p, &all, 2, old_copy);
+        for i in all {
+            let s = p[i].full_state();
+            flood_among(&mut p, &all, i, s);
+        }
+        for (i, s) in p.iter().enumerate() {
+            assert!(s.is_tombstoned("x.md"), "peer {i} holds no tombstone for x.md");
+            assert!(text_of(s, "x.md").is_none(), "peer {i} brought x.md back");
         }
     }
 
