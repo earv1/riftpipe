@@ -10,6 +10,9 @@ join a folder an app hosts (e.g. a browser board) as a live file tree.
 | [`folder.sh`](folder.sh) | folder | works | a directory tree — `*.md` merges as a CRDT, the rest last-writer-wins |
 | [`db.sh`](db.sh) | db | works | `*.wal` append-only logs (frames linearized into one agreed order); `append`/`view` helpers |
 
+Rows in a synced folder (`<table>/<id>/row.toml`, merged per field) read natively with
+`riftpipe query <dir> <table> [--where f=v] [--sort f] [--desc] [--limit n]` (JSON lines).
+
 Both use the same generic verbs:
 
 ```sh

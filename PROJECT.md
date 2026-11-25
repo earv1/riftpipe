@@ -42,6 +42,8 @@ a keyless joiner auto-asks for access) ·
 `riftpipe requests|approve|members <dir>` (the running restricted peer's
 pending requests / approve by safety code or id / member list) ·
 `riftpipe serve <dir> [--port]` (generic static host + SSE change events) ·
+`riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]`
+(rows — `<table>/<id>/row.toml` — as JSON lines, typed by `[[table]]` hints) ·
 `riftpipe signal [--port]`. The kanban app has **no server** — its board
 domain is TypeScript in the page over riftpipe's wasm file API;
 `riftpipe serve` hosts the static bundle.
@@ -58,7 +60,8 @@ RIFTPIPE_BIN=./target/debug/riftpipe RIFTPIPE_ARGS="share /path/file --pipe" \
 
 ## Module map
 Crates: `core/` (riftpipe-core: pure, wasm-safe — text CRDT, tree sync
-protocol, wal frames, epoch keys, anti-entropy, outbound queue, reconnect
+protocol, `record` (the per-field LWW row model shared by folder-mode
+`lww-record` and the tree record channel), wal frames, epoch keys, anti-entropy, outbound queue, reconnect
 backoff, crypto/identity/keywrap/onboard/passkey), `src/`
 (native binary), `web/` (riftpipe-web: app-generic wasm/browser — WebRTC/iroh
 links, gossip mesh, `opfs`, `tree_sync`, the `file` API, the `events` log;
@@ -83,13 +86,26 @@ src/:
     primitive is `riftpipe_core::wal`), lww_record (per-key LWW), image (stub)
   - `backing` — where bytes live: FileBacking vs MemoryBacking + MemoryRegistry (§17.5)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
+- `rows`   — rows-as-documents read helpers behind `riftpipe query` (scan
+  `<table>/<id>/row.toml`, decode with `[[table]]` hints, filter/sort/limit)
 - `monitor/` — metrics (one-line status to a file for tmux; connection-kind detection), process (the in-memory `process` sidecar: size+hash for all RAM resources, §17.6)
 - `app/`   — generic runnables: host (static dir hosting + SSE change events —
   `riftpipe serve`, also consumable as a library) and signal (WebSocket
   signaling relay). No app servers anywhere: the kanban app's backend is its
   TypeScript domain over the wasm file API, in the page.
 
+`npm/` (the `riftpipe` npm package): typed glue over the CLI, plus
+`riftpipe/rows` (`src/rows.ts`) — a platform-neutral rows helper (`Table` over
+any file API: row.toml codec, query + equality index, ordered deletes) that the
+kanban board uses in the browser.
+
 ## What's done
+- **DB rows as documents (roadmap item 7):** `<table>/<id>/row.toml` merges per
+  field over the core record channel (`is_record_path`, `SyncMsg::Record` = index
+  11, folded into protocol v7; `DurableKind::Record`/`RecordReborn` = 5/6; row
+  deletes reuse tree tombstones). Query helpers: `npm/src/rows.ts` and
+  `riftpipe query`; kanban tickets are rows (legacy `meta.toml` read + migrated).
+  *Resume:* DESIGN.md §17.8 (design + known limits).
 - **wal-db over the tree/mesh — browser peers speak WAL (roadmap item 6):** a
   `*.wal` path is an append-only log (protocol v7, `SyncMsg::WalFrames` = index 10):
   frames are the synced state, the file holds them in agreed order as

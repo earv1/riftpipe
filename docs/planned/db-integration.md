@@ -7,6 +7,9 @@ deliberately does not repeat — [`db-sync.md`](db-sync.md), which evaluated
 cr-sqlite + SQLite session changesets and **set them aside** in favor of the
 files-as-database kanban. Read that first; this widens the lens past SQLite.
 
+Direction 1 (rows-as-documents, per-field LWW) is built — DESIGN §17.8; directions
+2–3 remain brainstorm.
+
 The user's framing: *"we already have a custom sync system, so if there's a DB
 with good Rust support that already implements this pattern, that might be the
 way."* The honest finding below is that **almost nothing implements our exact

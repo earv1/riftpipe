@@ -16,7 +16,7 @@ code. (For why not SQLite/cr-sqlite, see
   tickets/
     <ticket-id>/                 # one folder per ticket (card)
       card.md                    # title + markdown description (prose)
-      meta.toml                  # structural fields: column, position, done, …
+      row.toml                   # the ticket's row: column, position, done, … (per-field merge)
       comments/
         <ts>-<author>.md         # one file per comment
       attachments/
@@ -47,7 +47,7 @@ They want **opposite** merge behavior, and we already have both algorithms:
 |---|---|---|---|
 | `card.md` | title + description (prose) | **text-crdt** | concurrent edits *merge* char-level |
 | `comments/*.md` | one comment each | **text-crdt** | + each is its own file → **conflict-free** |
-| `meta.toml` | scalars: `column`, `position`, `done`, `labels` | **rsync** (LWW) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins |
+| `row.toml` | scalars: `column`, `position`, `done`, `labels` | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
 | `attachments/**` | binaries/opaque | **rsync** | efficient block transfer |
 | `board.md` | column defs + order | **text-crdt** | rarely concurrent; lists merge |
 
@@ -64,12 +64,32 @@ algo = "text-crdt"
 glob = "**/comments/*.md"
 algo = "text-crdt"
 [[rule]]
-glob = "**/meta.toml"
+glob = "**/meta.toml"     # legacy (pre-rows boards)
 algo = "rsync-file"
+[[rule]]
+glob = "**/row.toml"
+algo = "lww-record"
 # attachments fall to the default (rsync-file)
+[[table]]                 # query hints only (`riftpipe query board tickets`)
+name = "tickets"
+fields = { column = "string", position = "int", done = "bool" }
+text = ["card"]
+index = ["column"]
 ```
 
-## meta.toml
+On the tree/mesh sync (`connect`, the browser) the channel is picked by path in
+riftpipe core, not by the manifest: every `row.toml` merges per field
+(DESIGN.md §17.8).
+
+## row.toml
+
+Each ticket is a **row** (DESIGN.md §17.8): `tickets/<id>/row.toml` holds its
+structural fields, and riftpipe merges it **per field** — concurrent edits to
+*different* fields of one card both survive; the same field resolves
+last-writer-wins. The app reads and writes it through the rows helper
+(`npm/src/rows.ts`'s `Table`), which writes the canonical form (sorted
+`key = value` lines). A legacy `meta.toml` (boards from before rows) is still
+read, and is migrated to `row.toml` the first time the card is patched.
 
 ```toml
 column   = "doing"     # which column this card is in (a "move" edits this)
@@ -80,10 +100,11 @@ assignee = "ann"
 created  = "2026-06-27T10:00:00Z"
 ```
 
-- **Move a card** → edit `column` (+ `position`) in *its* `meta.toml`. Different
+- **Move a card** → edit `column` (+ `position`) in *its* `row.toml`. Different
   cards are different files → never conflict. The *same* card moved twice
-  concurrently → rsync LWW picks one winner deterministically (no duplication —
-  the failure mode a single board-text-file can't avoid).
+  concurrently → per-field LWW picks one winner deterministically (no duplication —
+  the failure mode a single board-text-file can't avoid); a concurrent edit of
+  another field (e.g. `done`) survives.
 - **Ordering** → `position` is a **fractional index**: a string that sorts
   lexicographically; insert between two cards = pick a key strictly between
   theirs (`"a"`,`"b"` → `"an"`); reorder touches only the moved card; ties break
@@ -92,7 +113,7 @@ created  = "2026-06-27T10:00:00Z"
 ## Card membership lives on the card, not the board
 
 `board.md` only defines the **columns** (names + order); it does *not* list which
-cards are in each column. A column's cards = "every ticket whose `meta.toml`
+cards are in each column. A column's cards = "every ticket whose `row.toml`
 `column ==` this one, ordered by `position`." This keeps moves isolated to one
 small file and keeps `board.md` quiet (low-conflict).
 
@@ -101,13 +122,13 @@ small file and keeps `board.md` quiet (low-conflict).
 "Delete card" is a real delete of `tickets/<id>/` through the file API's
 `deleteFile`, which syncs a tombstone to every peer (riftpipe tree/mesh deletes,
 protocol v6). Order matters: `card.md` goes **first**, then every other file
-(comments and anything else under the ticket), `meta.toml` **last**. A ticket without `card.md` never
+(comments, a legacy `meta.toml` and anything else under the ticket), `row.toml` **last**. A ticket without `card.md` never
 renders, so no peer ever shows a half-deleted card while the rest of the delete
 is in flight. A single comment can be deleted the same way
 (`comments/<ts>__<author>.md`). A concurrent edit beats a delete: a peer that
 changed a file of the card without having seen that content keeps its copy
 and sends it back, so the edited file survives on every peer rather than the
-edit being lost. If only `meta.toml` or a comment was edited, the card still
+edit being lost. If only `row.toml` or a comment was edited, the card still
 doesn't render (it has no `card.md`). When that `card.md` is **tombstoned**
 (the file API's `isDeleted`), the board lists the ticket as **leftovers**
 ("Deleted card … left files behind") with a **Remove leftovers** button, which
@@ -123,9 +144,10 @@ There is no archive lane or undo.
 
 - **Description / comments:** concurrent edits merge (text-crdt); nothing lost.
 - **Different cards:** fully independent (different files) — no conflicts ever.
-- **Same card, structural field:** last-writer-wins (rsync). Worst case, two
-  people moving the *same* card at the *same* moment → one move wins; never a
-  duplicate or corrupt value.
+- **Same card, structural field:** last-writer-wins *per field* (riftpipe rows).
+  Worst case, two people moving the *same* card at the *same* moment → one move
+  wins; never a duplicate or corrupt value. Different fields of one card (one moves
+  it, another ticks `done`) both survive.
 - **Comments:** never conflict (one file each).
 
 ## Change-event log (history) — IMPLEMENTED in the app
@@ -149,10 +171,11 @@ and `auth.*` lines. `events/*.jsonl` syncs as LWW (one writer per file, so
 whole-file newest-wins converges); "history" = `readEvents()`, every
 `events/*.jsonl` merged and sorted by `ts`. No UI renders it yet.
 
-## Future nicety: an `lww-record` Syncer
+## Done: per-field merge (riftpipe rows)
 
-`meta.toml` under whole-file rsync loses the *other* edit if two people change
-*different* fields of the *same* card simultaneously (rare). A small future
-`lww-record` Syncer would do **per-field** LWW (each key carries a lamport+site;
-merge takes the max per key), so independent field edits both survive. Not needed
-for v1 — noted so the upgrade path is clear.
+The legacy `meta.toml` under whole-file LWW lost the *other* edit when two people
+changed *different* fields of the *same* card simultaneously. Tickets are now rows:
+`row.toml` merges per field (each key a `(version, value-hash)` register, the
+`riftpipe_core::record` model shared with folder mode's `lww-record`), so
+independent field edits both survive — proven browser↔CLI by the per-field gap
+check in `e2e/run-cli-host-restart.sh`. See DESIGN.md §17.8.
