@@ -684,8 +684,14 @@ async fn connect_accept(dir: &str, opts: &Opts) -> riftpipe::net::Result<()> {
 
     // Go online (best-effort relay home) so the ticket dials cross-network.
     let peers = mesh::load_peer_book(&dir, board);
-    let conn =
-        mesh::MeshConn::join_with(mesh::JoinOpts { secret, bootstrap: None, secret_key: Some(sk), peers }).await?;
+    let conn = mesh::MeshConn::join_with(mesh::JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: Some(sk),
+        peers,
+        discovery: Default::default(),
+    })
+    .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
     let addr = local_addr(conn.endpoint()).await;
     let ticket = encode_mesh_ticket(&secret, &addr);

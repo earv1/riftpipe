@@ -11,6 +11,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use riftpipe::net::pkarr_relay::LocalPkarrRelay;
+use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, DiscoveryMode};
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
 use riftpipe::sync::tree::TreePeer;
 
@@ -464,6 +466,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk.clone()),
         peers: load_peer_book(&dh, topic),
+        discovery: Default::default(),
     })
     .await
     .expect("host join");
@@ -523,6 +526,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk2),
         peers: load_peer_book(&dh, topic),
+        discovery: Default::default(),
     })
     .await
     .expect("host restart join");
@@ -640,6 +644,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk),
         peers: load_peer_book(&dh, topic),
+        discovery: Default::default(),
     })
     .await
     .expect("host restart join");
@@ -1166,4 +1171,156 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
     b_task.abort();
     std::fs::remove_dir_all(&da).ok();
     std::fs::remove_dir_all(&db).ok();
+}
+
+/// A local pkarr relay + a `dht`-mode discovery config that only uses it (no
+/// n0 DNS, no public relays).
+fn dht_discovery(relay: &LocalPkarrRelay) -> DiscoveryConfig {
+    DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![relay.url().into()]), ..Default::default() }
+}
+
+/// Wait until the relay's board record lists `id`.
+async fn wait_listed(relay: &LocalPkarrRelay, secret: &[u8; 32], id: iroh::EndpointId, what: &str) {
+    let key = board_key(secret).public();
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let rec = relay.get(&key).and_then(|p| open_packet(secret, &p));
+            if rec.is_some_and(|r| r.entries.iter().any(|e| e.id == *id.as_bytes())) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {what}"));
+}
+
+/// `--discovery dht`: a joiner with NO bootstrap address finds the host purely
+/// through the sealed board record on a pkarr relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
+    let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&relay);
+    let dh = dir("rv-host");
+    let dj = dir("rv-joiner");
+    let secret = riftpipe_core::crypto::generate_secret();
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+
+    let host = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: None,
+        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        discovery: cfg.clone(),
+    })
+    .await
+    .expect("host join");
+    let host_id = host.endpoint().id();
+    let (_tx_h, mut rx_h) = push_file(&dh, "a.md", b"# from host\n");
+    let dh_task = dh.clone();
+    let host_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(host, &dh_task, &mut peer, &mut rx_h, false).await;
+    });
+    wait_listed(&relay, &secret, host_id, "host publishes the board record").await;
+
+    let joiner = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: None,
+        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        discovery: cfg,
+    })
+    .await
+    .expect("joiner join");
+    let (_tx_j, mut rx_j) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let dj_task = dj.clone();
+    let joiner_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(joiner, &dj_task, &mut peer, &mut rx_j, false).await;
+    });
+
+    wait_for(&[dj.join("a.md")], "joiner gets a.md via the board record").await;
+    assert_eq!(std::fs::read(dj.join("a.md")).unwrap(), b"# from host\n");
+
+    host_task.abort();
+    joiner_task.abort();
+    std::fs::remove_dir_all(&dh).ok();
+    std::fs::remove_dir_all(&dj).ok();
+}
+
+/// `--discovery dht`: once the ticket's host is gone, a new joiner holding only
+/// that (dead) ticket still reaches the board — the record lists an earlier
+/// joiner, which is the only peer that can supply `a.md`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
+    let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&relay);
+    let dh = dir("rvg-host");
+    let dj1 = dir("rvg-j1");
+    let dj2 = dir("rvg-j2");
+    let secret = riftpipe_core::crypto::generate_secret();
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+
+    let host = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: None,
+        secret_key: None,
+        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        discovery: cfg.clone(),
+    })
+    .await
+    .expect("host join");
+    let addr = dialable_addr(&host).await;
+    let ep_h = host.endpoint().clone();
+    let (_tx_h, mut rx_h) = push_file(&dh, "a.md", b"# from host\n");
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let dh_task = dh.clone();
+    let host_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        tokio::select! {
+            _ = riftpipe::sync::mesh::run(host, &dh_task, &mut peer, &mut rx_h, false) => {}
+            _ = stop_rx => {}
+        }
+    });
+
+    let j1 = MeshConn::join_with(JoinOpts {
+        secret,
+        bootstrap: Some(addr.clone()),
+        secret_key: None,
+        peers: load_peer_book(&dj1, topic),
+        discovery: cfg.clone(),
+    })
+    .await
+    .expect("j1 join");
+    let j1_id = j1.endpoint().id();
+    let (_tx_j1, mut rx_j1) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let dj1_task = dj1.clone();
+    let j1_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(j1, &dj1_task, &mut peer, &mut rx_j1, false).await;
+    });
+    wait_for(&[dj1.join("a.md")], "j1 gets a.md from the host").await;
+    wait_listed(&relay, &secret, j1_id, "j1 publishes itself into the board record").await;
+
+    let _ = stop.send(());
+    ep_h.close().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let (_tx_j2, mut rx_j2) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let dj2_task = dj2.clone();
+    let j2_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr, cfg, &dj2_task, &mut peer, &mut rx_j2, false)
+            .await;
+    });
+    wait_for(&[dj2.join("a.md")], "j2 gets a.md from j1, found via the board record").await;
+    assert_eq!(std::fs::read(dj2.join("a.md")).unwrap(), b"# from host\n");
+
+    host_task.abort();
+    j1_task.abort();
+    j2_task.abort();
+    std::fs::remove_dir_all(&dh).ok();
+    std::fs::remove_dir_all(&dj1).ok();
+    std::fs::remove_dir_all(&dj2).ok();
 }
