@@ -476,7 +476,7 @@ async fn drain_writes() {
 /// in flight — so a restore (e.g. a fast in-tab switch back to this board) reads
 /// settled file/record pairs, and a local write lands after any older merge.
 /// Bounded: a wedged OPFS write can't hang the caller forever.
-async fn writes_settled(topic: [u8; 32], path: Option<&str>) {
+pub(crate) async fn writes_settled(topic: [u8; 32], path: Option<&str>) {
     let hit = |k: &([u8; 32], String)| k.0 == topic && path.is_none_or(|p| k.1 == p);
     for _ in 0..1_000 {
         let busy = WRITES.with(|q| {

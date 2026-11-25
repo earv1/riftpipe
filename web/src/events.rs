@@ -383,10 +383,17 @@ pub fn log_delete(path: &str) {
     }
 }
 
-/// One queued append; `done` fires once its line is written (or dropped).
+/// What a writer job does.
+enum JobOp {
+    /// Append one event line.
+    Append { kind: String, data: serde_json::Value },
+    /// Push this device's event files on a board that its live Syncer lacks ([`push_unsynced_files`]).
+    PushUnsynced([u8; 32]),
+}
+
+/// One queued writer job; `done` fires once it has run (an append's line written, or dropped).
 struct Job {
-    kind: String,
-    data: serde_json::Value,
+    op: JobOp,
     done: Option<futures_channel::oneshot::Sender<()>>,
 }
 
@@ -403,7 +410,10 @@ fn enqueue(job: Job) {
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<Job>();
             wasm_bindgen_futures::spawn_local(async move {
                 while let Some(j) = rx.next().await {
-                    write_one(&j.kind, j.data).await;
+                    match j.op {
+                        JobOp::Append { kind, data } => write_one(&kind, data).await,
+                        JobOp::PushUnsynced(topic) => push_unsynced_files(topic).await,
+                    }
                     if let Some(d) = j.done {
                         let _ = d.send(());
                     }
@@ -450,17 +460,49 @@ async fn write_one(kind: &str, data: serde_json::Value) {
     }
 }
 
+/// Push this device's event files on board `topic` whose OPFS content the live mesh Syncer doesn't
+/// hold. A batched push that fires while no session for the board is up goes nowhere: e.g. a line
+/// appended while connecting, after [`crate::opfs::restore_syncer`] read the tree. Runs on the
+/// writer queue, so no append is mid-write and each file read is its newest content.
+async fn push_unsynced_files(topic: [u8; 32]) {
+    let prefix = format!("{}.", device_hex());
+    let Ok(root) = crate::opfs::board_root(&topic).await else { return };
+    let Ok(dir) = crate::opfs::subdir(&root, "events", false).await else { return };
+    for name in crate::opfs::list(&dir).await {
+        if !(name.starts_with(&prefix) && name.ends_with(".jsonl")) {
+            continue;
+        }
+        let path = format!("events/{name}");
+        crate::opfs::writes_settled(topic, Some(&path)).await;
+        let Some(text) = crate::opfs::read_text(&dir, &name).await else { continue };
+        let disk = *blake3::hash(text.as_bytes()).as_bytes();
+        match crate::gossip::try_held_disk(topic, &path) {
+            None => return, // the session ended, or the page switched boards
+            Some(held) if held == Some(disk) => {}
+            Some(_) => crate::tree_sync::push(&path, text.as_bytes()),
+        }
+    }
+}
+
+/// Run [`push_unsynced_files`] for board `topic` on this tab's writer queue (after any queued
+/// appends); resolves once it has run. Called when a mesh session for the board starts.
+pub(crate) async fn push_unsynced(topic: [u8; 32]) {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    enqueue(Job { op: JobOp::PushUnsynced(topic), done: Some(tx) });
+    let _ = rx.await;
+}
+
 /// Append one event to this device's log via the tab's writer queue; resolves
 /// once it has been written.
 pub async fn append(kind: &str, data: serde_json::Value) {
     let (tx, rx) = futures_channel::oneshot::channel();
-    enqueue(Job { kind: kind.into(), data, done: Some(tx) });
+    enqueue(Job { op: JobOp::Append { kind: kind.into(), data }, done: Some(tx) });
     let _ = rx.await;
 }
 
 /// Fire-and-forget append usable from sync contexts (queues the write).
 pub fn log(kind: &str, data: serde_json::Value) {
-    enqueue(Job { kind: kind.into(), data, done: None });
+    enqueue(Job { op: JobOp::Append { kind: kind.into(), data }, done: None });
 }
 
 /// Fire a `riftpipe:event` CustomEvent (detail: the JSON line) so a debug view
@@ -622,6 +664,31 @@ mod tests {
         // An app event after a merge pushes promptly, capped by the merge's age.
         assert_eq!(plan_flush(Some(m), 1_000.0, d, true, w).due_ms, 1_500.0);
         assert_eq!(plan_flush(Some(m), 9_000.0, d, true, w).due_ms, 2_000.0);
+    }
+
+    /// A line whose batched push fired with no session up (appended while connecting, after the
+    /// restore read the tree) reaches the Syncer once a session for its board starts.
+    #[wasm_bindgen_test]
+    async fn push_unsynced_pushes_event_lines_the_session_lacks() {
+        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
+        let secret = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        clear_active();
+        crate::opfs::set_active_board(topic);
+        append("card.create", serde_json::json!({ "id": "tk_unsynced" })).await;
+        // Its push fires with no session up and goes nowhere.
+        gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 300).await;
+        let path = log_path(&device_hex());
+        let text = crate::opfs::read_path(&path).await.expect("the line is on disk");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
+        let device = crate::tree_sync::load_or_create_device();
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, topic)));
+        assert_eq!(try_held_disk(topic, &path), Some(None), "the new session's Syncer lacks the log");
+        push_unsynced(topic).await;
+        let held = try_held_disk(topic, &path);
+        clear_active();
+        assert_eq!(held, Some(Some(*blake3::hash(text.as_bytes()).as_bytes())), "the session holds the log");
     }
 
     #[wasm_bindgen_test]

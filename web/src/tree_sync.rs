@@ -177,6 +177,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         auth.set_claimed_hint();
     }
     crate::gossip::set_active(GossipTreeSync::new(mesh, syncer, on_merged, auth));
+    // Event lines whose batched push found no session (appended after the restore read the tree).
+    wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
 
     Ok(my_ticket.map(|t| JsValue::from_str(&t)).unwrap_or(JsValue::NULL))
 }
