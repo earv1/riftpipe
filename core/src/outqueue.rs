@@ -17,7 +17,10 @@ pub enum Scope {
 }
 
 /// The coalescing key for a not-yet-wrapped sync message: `Some("lww:<path>")` for `Lww` (a newer
-/// version supersedes it for every receiver); `Some("del:<path>:<first id>")` for a `Delete` (a
+/// version supersedes it for every receiver); `Some("rec:<path>")` for a `Record` (it always carries
+/// the row's FULL field state, which only grows by join, so a full record supersedes a queued older
+/// one; the newer one goes to the back, so it never jumps ahead of a later `Delete`);
+/// `Some("del:<path>:<first id>")` for a `Delete` (a
 /// later re-assert of the same tombstone — same first id; `tomb_msg` only ever grows ids, `seen`,
 /// `vv` and `version` — supersedes a queued older one); `None` for everything else, including
 /// `Restore` (never moved or dropped by coalescing, so it can't be reordered after a `Delete` it
@@ -25,6 +28,7 @@ pub enum Scope {
 pub fn coalesce_key(msg: &SyncMsg) -> Option<String> {
     match msg {
         SyncMsg::Lww { path, .. } => Some(format!("lww:{path}")),
+        SyncMsg::Record { path, .. } => Some(format!("rec:{path}")),
         SyncMsg::Delete { path, ids, .. } => ids.first().map(|id| format!("del:{path}:{id:016x}")),
         _ => None,
     }
@@ -261,6 +265,26 @@ mod tests {
                 encode_mesh_frames(&MeshMsg::Sync(delete("a", &[7, 9]))),
             ],
             "the re-assert replaced the older Delete; the Lww and TextDelta stay, in order"
+        );
+        assert_eq!(q.coalesced(), 1);
+    }
+
+    #[test]
+    fn newer_record_replaces_queued_one() {
+        let rec = |v: u64| SyncMsg::Record {
+            path: "p".into(),
+            fields: vec![("k".into(), crate::record::Field { value: Some("v".into()), version: v })],
+        };
+        assert_eq!(coalesce_key(&rec(1)).as_deref(), Some("rec:p"));
+        let mut q = OutQueue::new();
+        push_keyed(&mut q, rec(1));
+        push_keyed(&mut q, delete("p", &[7]));
+        push_keyed(&mut q, rec(2));
+        let popped: Vec<_> = std::iter::from_fn(|| q.pop().map(|(_, f)| f)).collect();
+        assert_eq!(
+            popped,
+            vec![encode_mesh_frames(&MeshMsg::Sync(delete("p", &[7]))), encode_mesh_frames(&MeshMsg::Sync(rec(2)))],
+            "the newer full record replaced the older one at the back, after the Delete"
         );
         assert_eq!(q.coalesced(), 1);
     }

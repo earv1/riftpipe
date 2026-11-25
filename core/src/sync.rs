@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::record::{self, Field, Fields};
 use crate::text::EgWalkerText;
 
 /// THE text-vs-LWW classification: `.md` files merge as text CRDTs, everything
@@ -33,6 +34,13 @@ pub fn is_text_path(path: &str) -> bool {
 /// [`is_text_path`].
 pub fn is_wal_path(path: &str) -> bool {
     path.ends_with(".wal")
+}
+
+/// THE record classification: a row's fields file (`row.toml`, exact case) merges per field over
+/// [`SyncMsg::Record`]; checked inside the structural channel (`local_lww` dispatches), so it is
+/// disjoint from [`is_wal_path`] / [`is_text_path`] by suffix.
+pub fn is_record_path(path: &str) -> bool {
+    path == "row.toml" || path.ends_with("/row.toml")
 }
 
 /// Frames per outgoing [`SyncMsg::WalFrames`] (catch-up is split into batches of at most this
@@ -125,6 +133,7 @@ pub enum Restored {
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
 /// v7: tree-dialect WAL — APPENDED SyncMsg::WalFrames (10); a `.wal` path's entry in Hello.versions carries its per-writer contiguous watermarks. A v6 peer skips WalFrames (gets no WAL appends) and reads the Hello entry as a text doc it lacks (bounded anti-entropy retries) — the bump surfaces that.
+/// v7 also: rows as documents — APPENDED SyncMsg::Record (11) + per-field merge for record paths (row.toml); a peer without it skips Record and treats row.toml as whole-file LWW (its Hello entry for a row is read as an LWW version), so such boards don't exchange rows.
 pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
@@ -164,7 +173,9 @@ pub enum SyncMsg {
     /// neighbors-only message to plumtree-EAGER peers only, and the other side may
     /// already be lazy (pruned right after NeighborUp, or a stale entry after a
     /// same-key restart — both ends of an edge can be), so a neighbors-only message
-    /// can miss it.
+    /// can miss it. For a record path ([`is_record_path`]) the `lww_versions` u64 is
+    /// [`record::digest`] of its fields, not a version: a mismatch means "send me your full
+    /// record" (merge is a join, so one exchange each way equalizes the digests).
     Hello { versions: Vec<(String, Vv)>, lww_versions: Vec<(String, u64)> },
     /// A text delta: the ops the recipient lacks for `path`, the sender's version
     /// vector (so the recipient learns what the sender has), and the doc's origin
@@ -221,6 +232,11 @@ pub enum SyncMsg {
     /// watermarks), or catch-up (`full_state`). Idempotent; receivers drop invalid frames
     /// (`wal::valid_frame`). APPENDED (wire index 10, v7): a v6 peer fails to decode it and skips it.
     WalFrames { path: String, frames: Vec<crate::wal::Frame> },
+    /// A row's FULL per-field state (`record::Field` stamps, tombstoned fields included) for a
+    /// record path ([`is_record_path`]); the receiver joins it per field. Always full, so a newer
+    /// one supersedes a queued older one. APPENDED (wire index 11, v7): a peer without the record
+    /// channel fails to decode it and skips it.
+    Record { path: String, fields: Vec<(String, Field)> },
 }
 
 /// How a peer's `Hello` compares to our state (anti-entropy).
@@ -793,6 +809,8 @@ pub struct Syncer {
     past: HashMap<String, Vec<PastTomb>>,
     /// Per `.wal` path: its frames.
     wals: HashMap<String, crate::wal::Replica>,
+    /// Per record path ([`is_record_path`]): its per-field LWW state.
+    records: HashMap<String, Fields>,
 }
 
 impl Syncer {
@@ -810,6 +828,7 @@ impl Syncer {
             rebirths: 0,
             past: HashMap::new(),
             wals: HashMap::new(),
+            records: HashMap::new(),
         }
     }
 
@@ -857,7 +876,9 @@ impl Syncer {
                 versions.push((path.clone(), entry));
             }
         }
-        let lww_versions = self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
+        let mut lww_versions: Vec<(String, u64)> =
+            self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
+        lww_versions.extend(self.records.iter().map(|(p, r)| (p.clone(), record::digest(r))));
         SyncMsg::Hello { versions, lww_versions }
     }
 
@@ -914,6 +935,24 @@ impl Syncer {
             if is_wal_path(path) {
                 continue;
             }
+            // A record path's entry is a digest: any mismatch means both sides exchange full
+            // records (a join, so one round each way equalizes them).
+            if is_record_path(path) {
+                if self.tombs.contains_key(path) {
+                    cmp.we_ahead = true;
+                    cmp.they_ahead = true;
+                    continue;
+                }
+                match self.records.get(path) {
+                    None => cmp.they_ahead = true,
+                    Some(r) if record::digest(r) != *v => {
+                        cmp.we_ahead = true;
+                        cmp.they_ahead = true;
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
             if let Some(tomb) = self.tombs.get(path) {
                 cmp.we_ahead = true;
                 cmp.they_ahead |= *v > tomb.t.version;
@@ -926,6 +965,12 @@ impl Syncer {
         // LWW, our side.
         for (path, (mine, _)) in &self.lww {
             if their_lww.get(path).is_none_or(|t| mine > t) {
+                cmp.we_ahead = true;
+            }
+        }
+        // Records, our side.
+        for (path, r) in &self.records {
+            if their_lww.get(path) != Some(&record::digest(r)) {
                 cmp.we_ahead = true;
             }
         }
@@ -955,6 +1000,8 @@ impl Syncer {
     /// needs: every entry it lacks or holds an older version of. LWW-safe by
     /// construction — the receiver's `apply(Lww)` still drops anything that
     /// doesn't beat its local version, so a newer local file is never regressed.
+    /// Then every record whose digest differs from theirs (or that they lack), as a full
+    /// `Record` — the receiver joins it, so it never regresses a field either.
     fn lww_updates_for(&self, their: &HashMap<String, u64>) -> Vec<SyncMsg> {
         self.lww
             .iter()
@@ -964,6 +1011,12 @@ impl Syncer {
                 version: *version,
                 bytes: bytes.clone(),
             })
+            .chain(
+                self.records
+                    .iter()
+                    .filter(|(p, r)| their.get(*p) != Some(&record::digest(r)))
+                    .map(|(p, r)| SyncMsg::Record { path: p.clone(), fields: record::to_vec(r) }),
+            )
             .collect()
     }
 
@@ -997,7 +1050,7 @@ impl Syncer {
         Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
     }
 
-    /// Full self-contained state of every text doc, LWW file and tombstone (a `Delete` per deleted
+    /// Full self-contained state of every text doc, LWW file, record and tombstone (a `Delete` per deleted
     /// path, last, sorted) — broadcast to a newly-joined neighbor (gossip has no per-peer delta) so
     /// it catches up + merges. `.wal` logs contribute their lowest-seq frames up to
     /// `WAL_REPLY_MAX_BYTES`; `Hello` rounds bring the rest.
@@ -1039,15 +1092,37 @@ impl Syncer {
         v
     }
 
-    /// Record a local structural write; `now` is a millisecond clock.
-    /// Re-creating a tombstoned path stamps a version past the deleted one.
+    /// Record a local structural write — whole-file LWW, or per field for record paths
+    /// ([`is_record_path`]); `now` is a millisecond clock. Re-creating a tombstoned path stamps a
+    /// version past the deleted one.
     pub fn local_lww(&mut self, path: &str, bytes: Vec<u8>, now: u64) -> SyncMsg {
+        if is_record_path(path) {
+            return self.local_record(path, &bytes, now);
+        }
         let floor = self.untomb(path).map(|t| t.t.version.saturating_add(1)).unwrap_or(0);
         let entry = self.lww.entry(path.to_string()).or_insert((0, Vec::new()));
         entry.0 = now.max(entry.0 + 1).max(floor);
         entry.1 = bytes.clone();
         self.generation += 1;
         SyncMsg::Lww { path: path.to_string(), version: entry.0, bytes }
+    }
+
+    /// A local write of a record path: each changed field is stamped `now.max(cur + 1)` ms (and,
+    /// re-creating a deleted row, above the tombstone's version); returns the row's full state.
+    fn local_record(&mut self, path: &str, bytes: &[u8], now: u64) -> SyncMsg {
+        let floor = self.untomb(path).map(|t| t.t.version.saturating_add(1));
+        let reborn = floor.is_some();
+        if reborn {
+            self.records.insert(path.to_string(), Fields::new());
+        }
+        let floor = floor.unwrap_or(0);
+        let new = !self.records.contains_key(path);
+        let rec = self.records.entry(path.to_string()).or_default();
+        let changed = !record::observe(rec, bytes, |cur| now.max(cur + 1).max(floor)).is_empty();
+        if changed || new || reborn {
+            self.generation += 1;
+        }
+        SyncMsg::Record { path: path.to_string(), fields: record::to_vec(rec) }
     }
 
     /// The durable record for `path` (None if we hold no state for it). Call after
@@ -1352,6 +1427,11 @@ impl Syncer {
                 None => (None, Vec::new()),
             },
             SyncMsg::Lww { path, version, bytes } => {
+                if is_record_path(&path) {
+                    // A peer without the record channel ships a row as whole-file LWW: ignored
+                    // (rows merge per field, over `Record` only).
+                    return (None, Vec::new());
+                }
                 let entry = self.lww.entry(path.clone()).or_insert((0, Vec::new()));
                 if version > entry.0 {
                     entry.0 = version;
@@ -1361,6 +1441,21 @@ impl Syncer {
                 } else {
                     (None, Vec::new())
                 }
+            }
+            SyncMsg::Record { path, fields } => {
+                if !is_record_path(&path) {
+                    return (None, Vec::new());
+                }
+                let new = !self.records.contains_key(&path);
+                let rec = self.records.entry(path.clone()).or_default();
+                if !record::merge(rec, fields) && !new {
+                    return (None, Vec::new());
+                }
+                // The stamps changed, so the durable record must be re-saved even when the
+                // materialized bytes are identical.
+                self.generation += 1;
+                let bytes = record::materialize(rec);
+                (Some((path, bytes)), Vec::new())
             }
             // The strategy channel belongs to the workspace/strategy layer
             // (folder mode), and version announcements to the driver; a
@@ -1964,7 +2059,7 @@ mod wire_compat {
     use super::*;
 
     /// Postcard encodes an enum as a varint of its variant index, so the FIRST
-    /// byte of every encoded `SyncMsg` is its wire index (all eleven fit in one
+    /// byte of every encoded `SyncMsg` is its wire index (all twelve fit in one
     /// varint byte). Deployed peers already speak indexes 0–3 — this pins the
     /// full table so a reorder/insertion fails loudly, not on live browsers.
     #[test]
@@ -1981,6 +2076,7 @@ mod wire_compat {
             (SyncMsg::Delete { path: "p".into(), ids: vec![1], seen: vec![], origin: None, vv: vec![], version: 0 }, 8),
             (SyncMsg::Restore { path: "p".into(), ids: vec![1] }, 9),
             (SyncMsg::WalFrames { path: "p".into(), frames: vec![] }, 10),
+            (SyncMsg::Record { path: "p".into(), fields: vec![] }, 11),
         ];
         for (msg, index) in cases {
             let bytes = postcard::to_allocvec(&msg).unwrap();
@@ -2129,6 +2225,50 @@ mod wire_compat {
         );
         let hello = postcard::to_allocvec(&SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).unwrap();
         assert!(postcard::from_bytes::<LegacyV6SyncMsg>(&hello).is_ok());
+    }
+
+    /// A v7 peer built before rows as documents decodes `Record` as an ERROR, not as garbage, so
+    /// it skips row merges; `Hello` still decodes fine.
+    #[test]
+    fn v7_peers_skip_records() {
+        /// The wire enum exactly as a pre-rows v7 peer knows it (indexes 0–10).
+        #[derive(serde::Deserialize)]
+        enum LegacyV7SyncMsg {
+            #[allow(dead_code)]
+            Hello { versions: Vec<(String, Vv)>, lww_versions: Vec<(String, u64)> },
+            #[allow(dead_code)]
+            TextDelta { path: String, ops: Vec<u8>, vv: Vv, origin: Origin },
+            #[allow(dead_code)]
+            Resync { path: String },
+            #[allow(dead_code)]
+            Lww { path: String, version: u64, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            StratAdvert { path: String, sv: Vec<u8>, reply: bool },
+            #[allow(dead_code)]
+            StratDelta { path: String, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            Version { proto: u32 },
+            #[allow(dead_code)]
+            StratDelete { path: String, ids: Vec<u64>, seen: Vec<[u8; 32]> },
+            #[allow(dead_code)]
+            Delete { path: String, ids: Vec<u64>, seen: Vec<[u8; 32]>, origin: Origin, vv: Vv, version: u64 },
+            #[allow(dead_code)]
+            Restore { path: String, ids: Vec<u64> },
+            #[allow(dead_code)]
+            WalFrames { path: String, frames: Vec<crate::wal::Frame> },
+        }
+
+        let rec = SyncMsg::Record {
+            path: "t/r1/row.toml".into(),
+            fields: vec![("k".into(), Field { value: Some("v".into()), version: 3 })],
+        };
+        let bytes = postcard::to_allocvec(&rec).unwrap();
+        assert!(
+            postcard::from_bytes::<LegacyV7SyncMsg>(&bytes).is_err(),
+            "a pre-rows peer must reject (and thus skip) records",
+        );
+        let hello = postcard::to_allocvec(&SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).unwrap();
+        assert!(postcard::from_bytes::<LegacyV7SyncMsg>(&hello).is_ok());
     }
 
     /// `WalFrames` round-trips its path and frames.
@@ -4541,5 +4681,131 @@ mod wal_sync {
         let r = b.receive(m);
         assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
         assert_eq!(b.generation(), g);
+    }
+}
+
+/// Rows as documents: the record channel (`is_record_path`, `SyncMsg::Record`).
+#[cfg(test)]
+mod record_sync {
+    use super::*;
+
+    const ROW: &str = "t/r1/row.toml";
+
+    fn row_bytes(s: &Syncer) -> Vec<u8> {
+        record::materialize(&s.records[ROW])
+    }
+
+    #[test]
+    fn record_path_classification() {
+        assert!(is_record_path("row.toml"));
+        assert!(is_record_path("t/r1/row.toml"));
+        assert!(!is_record_path("t/r1/row.toml.bak"));
+        assert!(!is_record_path("t/xrow.toml"));
+        assert!(!is_record_path("t/r1/row.md"));
+        assert!(!is_record_path("t/r1/Row.TOML"), "exact case only");
+        assert!(!is_record_path("t/r1/row.wal"));
+        assert!(!is_record_path("t/r1/row.png"));
+    }
+
+    #[test]
+    fn record_different_fields_both_survive() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        b.apply(a.local_lww(ROW, b"a = 1\nb = 1\n".to_vec(), 100));
+        let ma = a.local_lww(ROW, b"a = 2\nb = 1\n".to_vec(), 200);
+        let mb = b.local_lww(ROW, b"a = 1\nb = 2\n".to_vec(), 200);
+        assert!(matches!(&ma, SyncMsg::Record { .. }));
+        assert_eq!(a.apply(mb).0.unwrap().1, b"a = 2\nb = 2\n");
+        assert_eq!(b.apply(ma).0.unwrap().1, b"a = 2\nb = 2\n");
+        assert_eq!(row_bytes(&a), row_bytes(&b));
+        assert_eq!(a.compare_hello(&b.hello()), Some(HelloCmp::default()));
+        assert_eq!(b.compare_hello(&a.hello()), Some(HelloCmp::default()));
+    }
+
+    #[test]
+    fn record_same_field_later_wins_and_ties_converge() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let ma = a.local_lww(ROW, b"k = x\n".to_vec(), 200);
+        let mb = b.local_lww(ROW, b"k = y\n".to_vec(), 300);
+        a.apply(mb);
+        b.apply(ma);
+        assert_eq!(row_bytes(&a), b"k = y\n");
+        assert_eq!(row_bytes(&b), b"k = y\n");
+
+        // Equal versions: the value hash breaks the tie, the same way on both sides.
+        let ma = a.local_lww(ROW, b"k = p\n".to_vec(), 1000);
+        let mb = b.local_lww(ROW, b"k = q\n".to_vec(), 1000);
+        a.apply(mb);
+        b.apply(ma);
+        assert_eq!(row_bytes(&a), row_bytes(&b));
+        assert_eq!(a.compare_hello(&b.hello()), Some(HelloCmp::default()));
+    }
+
+    #[test]
+    fn record_unchanged_write_is_not_a_change() {
+        let mut a = Syncer::new("a");
+        a.local_lww(ROW, b"k = 1\n".to_vec(), 100);
+        let g = a.generation();
+        a.local_lww(ROW, b"k = 1\n".to_vec(), 200);
+        a.local_lww(ROW, b"k=1\n# a comment\n".to_vec(), 300);
+        assert_eq!(a.generation(), g, "same values (any formatting) change nothing");
+    }
+
+    #[test]
+    fn record_hello_ships_missing_and_differing_rows() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_lww(ROW, b"k = 1\n".to_vec(), 100);
+
+        let (_, replies) = a.apply(SyncMsg::Hello { versions: vec![], lww_versions: vec![] });
+        assert!(replies.iter().any(|m| matches!(m, SyncMsg::Record { path, .. } if path == ROW)));
+        for m in replies {
+            b.apply(m);
+        }
+        assert_eq!(row_bytes(&b), b"k = 1\n");
+
+        let (_, replies) = a.apply(b.hello());
+        assert!(replies.is_empty(), "an equal digest gets no reply");
+
+        b.local_lww(ROW, b"k = 1\nm = 2\n".to_vec(), 200);
+        assert_eq!(a.compare_hello(&b.hello()), Some(HelloCmp { we_ahead: true, they_ahead: true }));
+        let (_, replies) = a.apply(b.hello());
+        assert!(matches!(replies.as_slice(), [SyncMsg::Record { path, .. }] if path == ROW));
+    }
+
+    #[test]
+    fn record_ignores_lww_for_record_paths() {
+        let mut a = Syncer::new("a");
+        let (w, replies) = a.apply(SyncMsg::Lww { path: ROW.into(), version: 5, bytes: b"k = 1\n".to_vec() });
+        assert!(w.is_none() && replies.is_empty());
+        assert!(!a.records.contains_key(ROW));
+        assert!(!a.lww.contains_key(ROW));
+    }
+
+    #[test]
+    fn record_merge_rejects_injected_lines() {
+        let mut a = Syncer::new("a");
+        a.apply(SyncMsg::Record {
+            path: ROW.into(),
+            fields: vec![
+                ("a".into(), Field { value: Some("1\nb = 2".into()), version: 5 }),
+                ("c".into(), Field { value: Some("3".into()), version: 5 }),
+            ],
+        });
+        assert!(!a.records[ROW].contains_key("a"));
+        assert!(!a.records[ROW].contains_key("b"));
+        assert_eq!(row_bytes(&a), b"c = 3\n");
+    }
+
+    #[test]
+    fn record_for_a_non_record_path_is_ignored() {
+        let mut a = Syncer::new("a");
+        let (w, _) = a.apply(SyncMsg::Record {
+            path: "t/r1/meta.toml".into(),
+            fields: vec![("c".into(), Field { value: Some("3".into()), version: 5 })],
+        });
+        assert!(w.is_none());
+        assert!(a.records.is_empty());
     }
 }
