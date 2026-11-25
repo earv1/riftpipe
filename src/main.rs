@@ -136,6 +136,10 @@ fn query_cmd(args: &[String]) {
         }
     }
     let [dir, table] = pos.as_slice() else { usage() };
+    if !riftpipe::rows::is_confined_dir(table) {
+        eprintln!("[riftpipe] query: table {table:?} must be a relative name inside <dir> (not absolute, no '..' or leading '.')");
+        std::process::exit(2);
+    }
     let root = std::path::Path::new(dir);
     let manifest = Manifest::load_or_default(&root.join("riftpipe.toml")).unwrap_or_else(|e| {
         eprintln!("[riftpipe] query: {e}");

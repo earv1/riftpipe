@@ -54,6 +54,22 @@ fn query_prints_filtered_sorted_rows_as_json_lines() {
 }
 
 #[test]
+fn query_stays_inside_the_board() {
+    let d = dir("confine");
+    put(&d, "outside/x/row.toml", "secret = 1\n");
+    put(&d, "board/riftpipe.toml", "[[table]]\nname = \"escape\"\ndir = \"../outside\"\n");
+    let root = d.join("board");
+    let root = root.to_str().unwrap();
+    for table in ["..", "../outside", "/tmp", ".riftpipe-sync"] {
+        let (out, code) = query(&[root, table]);
+        assert_eq!((out.as_str(), code), ("", Some(2)), "table {table:?} is refused");
+    }
+    let (out, code) = query(&[root, "escape"]);
+    assert_eq!((out.as_str(), code), ("", Some(1)), "a manifest dir outside the board is refused");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn query_reports_a_broken_manifest() {
     let d = dir("broken");
     put(&d, "riftpipe.toml", "[[table]\n");

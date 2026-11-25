@@ -138,9 +138,22 @@ pub struct Row {
     pub fields: BTreeMap<String, Value>,
 }
 
+/// A table directory that stays inside the board: relative, `/`-separated, every component
+/// non-empty and not dot-leading (so no `..`, no hidden or sync-state dirs), no backslash.
+pub fn is_confined_dir(rel: &str) -> bool {
+    !rel.is_empty() && rel.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.contains('\\'))
+}
+
 /// Every row of `spec` under `root`, sorted by id: each `<root>/<dir>/<id>/row.toml` whose `<id>`
-/// is valid and not dot-named. A missing table directory is an empty table.
+/// is valid and not dot-named. A missing table directory is an empty table; a `dir` that isn't
+/// [`is_confined_dir`] (absolute, `..`, dot-leading — e.g. from a synced manifest) is an error.
 pub fn scan(root: &Path, spec: &TableSpec) -> std::io::Result<Vec<Row>> {
+    if !is_confined_dir(spec.dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("table dir {:?} must be a relative path inside the board", spec.dir()),
+        ));
+    }
     let dir = root.join(spec.dir());
     if !dir.exists() {
         return Ok(Vec::new());
@@ -285,6 +298,21 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(rows[0].fields["x"], json!(1));
         assert!(scan(&root, &TableSpec::new("missing")).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scan_refuses_dirs_outside_the_board() {
+        let root = tmp("confine");
+        put(&root, "inner/t/a/row.toml", "x = 1\n");
+        for bad in ["/", "/etc", "..", "../t", "inner/../..", ".hidden", "inner/.t", "a//b", "", "a\\b"] {
+            let mut spec = TableSpec::new("t");
+            spec.dir = Some(bad.into());
+            assert!(scan(&root.join("inner"), &spec).is_err(), "{bad:?} must be refused");
+        }
+        let mut spec = TableSpec::new("t");
+        spec.dir = Some("inner/t".into());
+        assert_eq!(scan(&root, &spec).unwrap().len(), 1, "a nested relative dir is fine");
         std::fs::remove_dir_all(&root).ok();
     }
 
