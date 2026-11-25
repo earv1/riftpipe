@@ -106,7 +106,8 @@ dialog): the trust log, members and epochs stay, but the link carries write too.
 `core::epoch::board_mode(trust, claimed_hint)` is the one switch both drivers
 (native `TreePeer`, browser `Auth`) compute their `mode()` from: `LinkEditor`
 until the board has a founder (unless the caller already knows it's claimed),
-then the winning Admin-signed `Access` entry — largest `(clock, by, nonce)` —
+then the winning Admin-signed `Access` entry — largest `(clock, by, nonce)` among
+entries whose signer is an Admin right now —
 defaulting to `Restricted`. Every content message then goes through one write
 gate, `AccessMode::admit(msg, writer) -> Apply | ReadOnly | Drop`: Editor
 applies anything authentic; a member's signed write applies in every mode; on
@@ -116,7 +117,8 @@ everything else it sends is dropped. Viewer content travels as `SignedSync`
 under the link-derived outer seal (no second key, no content-wire change);
 Restricted seals it under the epoch key. Entering Restricted from a link mode
 rotates the epoch, and housekeeping (rotate on revoke, wrap on grant) runs in
-every claimed mode.
+every claimed mode. A member that missed a switch and still writes in the old
+format is sent the winning entry again (`AccessResend`).
 
 ## Granting & revoking access
 

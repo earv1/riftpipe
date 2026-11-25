@@ -205,10 +205,13 @@ before v7 keeps exactly its old behaviour.
 | **Anyone with the link — Editor** | yes | yes | read + write |
 
 - **One winner everywhere.** An `Access` entry applies only while its signer is
-  an Admin (one from a not-yet-known signer waits in the buffer, like a grant);
-  among applied entries the largest `(clock, by, nonce)` wins, so two Admins
-  moving the dial at once converge on the same setting. A new entry's clock is
-  one past the winner's.
+  an Admin (one from a not-yet-known signer waits in the buffer, like a grant —
+  capped, and neither persisted nor re-sent until it applies). The winner is the
+  largest `(clock, by, nonce)` among entries whose signer is an Admin *right
+  now*, so two Admins moving the dial at once converge on the same setting, and
+  revoking an Admin drops its settings whatever order the revoke and its entries
+  arrive in. A new entry's clock is one past the winner's; `u64::MAX` is
+  rejected, so no entry can be out of reach.
 - **Viewer = unsealed content + signed writes.** Content travels as plain
   `SignedSync` inside the outer frame seal — whose key comes from the link
   secret, so every link-holder can read it; no extra key, no content-wire
@@ -222,12 +225,24 @@ before v7 keeps exactly its old behaviour.
   read requests. Its CLI edits stay on its machine (with a one-time `[access] …
   view-only for this device` warning); the browser board and card drawer are
   read-only, with an "Ask to edit" button. It always gives way on a text-doc
-  origin conflict, so a doc it seeded locally can't win. Once approved, its
-  held edits go out like a keyless Restricted joiner's.
+  origin conflict, so a doc it seeded locally can't win. **Approving it — or
+  switching the board to Editor — publishes whatever it held**, under its own
+  signature, like a keyless Restricted joiner's held edits (the CLI's approve
+  hint says so).
 - **A mode change re-sends.** Every peer that isn't view-only logs `[access]
   board access is now …` and broadcasts its whole state in the new mode's
-  format, so newly admitted readers catch up at once and peers that missed the
-  switch are repaired.
+  format, so newly admitted readers catch up at once.
+- **A member that missed the switch is repaired.** The `Access` entry goes out
+  once; a member that loses that frame would keep writing in the old format —
+  unsealed after a switch to Restricted, i.e. readable by link-holders. A peer
+  that sees an authorized member's content in the other format (unsealed while
+  it is Restricted — it drops it — or sealed while it isn't) re-sends its
+  winning `Access` entry swarm-wide, at most once per member per 30 s
+  (`AccessResend`), so the leak lasts one write, not until the next reconnect.
+- **`--access` sets only a fresh setting.** `connect --accept --access <mode>`
+  moves the dial only on a board with no stored setting; after a live change
+  (`riftpipe access <dir> <mode>`) a restart keeps the stored one and warns, so
+  a restart can't reopen a board that was cut off.
 - **Entering Restricted rotates.** The Admin that switches a board from Viewer
   or Editor to Restricted also rotates the epoch key, so content sealed after
   the switch uses a key minted after it — link-holders never held an epoch key,
@@ -325,9 +340,15 @@ Known limits:
   can send `Hello`s claiming any state; they never change what we believe it
   holds, but each draws replies and can trigger extra anti-entropy rounds.
   Insiders could already do this.
-- **An `Access` entry from a later-revoked Admin stays in force**, matching how
-  the log treats grants by a later-revoked Admin; another Admin moves the dial
-  to override it.
+- **A current Admin can exhaust the dial's clock.** An Admin that signs an entry
+  at `u64::MAX - 1` leaves no higher clock for anyone; only revoking it frees the
+  dial (its entries stop counting). Admins are trusted with the dial anyway.
+- **Before the trust log arrives, a fresh link-holder applies anything.** Until
+  it learns the board is claimed, a new device treats it as open (Editor): a
+  write another link-holder forges in that window lands on its screen, and a
+  forged LWW file with a huge version stays there. If that device is approved
+  later, its held state republishes the forgery under its own signature.
+  Members never accept it (they gate on the trust log they already hold).
 - **The npm wrapper has no `--access`.** Use the `riftpipe` binary directly.
 - **A self-removal with no admin online holds every member's writes.** A
   device may revoke itself, but only an Admin rotates the epoch. Until an
