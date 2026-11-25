@@ -11,6 +11,7 @@ import {
   connectionId,
   configureIce,
   irohConnect,
+  setDiscovery,
   connectedPeers,
   routingMap,
   deviceId,
@@ -140,6 +141,11 @@ export const auth = {
 //   VITE_SIGNAL_URL  — public signaling server, e.g. wss://signal.example.com
 //   VITE_STUN        — STUN url (defaults to a public one so hole-punch works)
 //   VITE_TURN/_USER/_PASS — optional relay for hostile NATs
+//   VITE_DISCOVERY   — how iroh peers find each other: n0 (default) | dht | both
+//                      (`?discovery=` overrides); dht = a sealed board record on
+//                      pkarr relays, nothing published to n0 DNS
+//   VITE_PKARR_RELAYS — comma-separated pkarr relay URLs for dht/both, or `none`
+//                      (`?pkarr=` overrides; empty = the built-in defaults)
 const env: Record<string, string | undefined> = (import.meta as any).env || {};
 
 /**
@@ -193,6 +199,13 @@ export async function connectPeer(): Promise<boolean> {
 
   if (transport === "iroh") {
     const ticket = location.hash.slice(1);
+    // Discovery must be set before the page's endpoint binds (in irohConnect).
+    const q = new URLSearchParams(location.search);
+    try {
+      setDiscovery(q.get("discovery") ?? env.VITE_DISCOVERY ?? "", q.get("pkarr") ?? env.VITE_PKARR_RELAYS ?? "");
+    } catch (e) {
+      console.warn("bad discovery config; using n0:", e);
+    }
     try {
       const result = await irohConnect(ticket, noop);
       // Host (empty ticket in): publish the returned ticket to the URL to share.
