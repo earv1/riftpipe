@@ -13,9 +13,9 @@ flagged per flow.
 
 ## Create a board
 
-*(Shipped: genesis + secret + first epoch key. Planned: a switchable
-general-access setting — today's mode is fixed at creation, Restricted or
-open Editor.)*
+*(Shipped: genesis + secret + first epoch key, and a switchable general-access
+mode — kanban Share → General access, `connect --accept --access <mode>`, or
+`riftpipe access <dir> <mode>` on a running board.)*
 
 The founder's first device bootstraps everything: it generates its keypair,
 self-signs the **genesis** (making itself the founding Admin), mints the board
@@ -26,17 +26,32 @@ and gets a share link.
 
 ## Anyone-with-link opens the board
 
-*(Shipped for Editor mode — this is today's behaviour. Viewer mode planned.)*
+*(Shipped for Editor and Viewer — `e2e/access-dial.mjs`,
+`e2e/run-access-dial-native.sh`.)*
 
 In the open access modes, the link is the read capability: opening it derives the
-topic (joining the sealed mesh) and the read key (decrypting content). In
-**Viewer** mode the newcomer can read; in **Editor** mode they can read and write
-— sealing under the epoch key is the gate.
+topic (joining the sealed mesh) and the read key (the link-derived frame seal —
+content isn't epoch-sealed in these modes). In **Viewer** mode the newcomer reads
+but its writes are never sent and never accepted (only trust-log members write;
+the browser shows the board read-only with "Ask to edit"); in **Editor** mode they
+read and write.
 
 ![Open the link](../diagrams/flow_open_link.png)
 
 This is the "set permission for anyone with a link" path: an Admin has set the
 board to Anyone-with-link (Viewer or Editor), so no approval step is needed.
+
+## Change general access
+
+*(Shipped, protocol v7 — `e2e/access-dial.mjs`, `e2e/run-access-dial-native.sh`.)*
+
+An Admin picks a mode (Share → General access in the kanban, or `riftpipe access
+<dir> restricted|viewer|editor`). That signs one `Access` trust-log entry; every
+peer that receives it switches mode (the highest `(clock, signer, nonce)` entry
+wins, so concurrent changes converge) and re-sends its state in the new mode's
+format, so newly admitted readers catch up at once. Switching to **Restricted**
+from Viewer or Editor also rotates the epoch key: link-holders that could read a
+moment ago see nothing written after the switch.
 
 ## Request to join (Restricted mode)
 
@@ -119,6 +134,7 @@ content the revoked party already decrypted can't be clawed back.
 |---|---|---|---|
 | Start a board | Create | — | — |
 | Let everyone in | Open link (Viewer/Editor) | link possession | async |
+| Open up / lock down | Change general access | admin-signed | async |
 | Add a specific person | Request access | self-asserted → verified | async |
 | Add your own device | Link a device | passkey (shipped) / co-present QR (planned) | async once an Admin is online / sync |
 | Remove someone | Revoke (+ rotate) | admin-signed | async |

@@ -27,9 +27,14 @@ via `npm run diagrams` — edit the model, not the images.
   approved device gets the key wrapped to its own encryption key; removing a
   device rotates to a new epoch wrapped only to those remaining, so the removed
   device decrypts nothing from then on (`PROTOCOL_VERSION` 4). **Open boards are
-  unchanged:** the link is still full read + write access, and removing one
-  person there still means minting a new board (new secret ⇒ new link) and
-  re-sharing with everyone else.
+  unchanged:** an unclaimed board is still Editor-by-link — the link is full
+  read + write access, and removing one person there still means minting a new
+  board (new secret ⇒ new link) and re-sharing with everyone else.
+- **A claimed board has a general-access dial** (`PROTOCOL_VERSION` 7):
+  Restricted (the default), Anyone-with-link **Viewer** (link-holders read, only
+  members write) or Anyone-with-link **Editor**. It is one Admin-signed
+  `TrustEntry::Access`, set from the kanban's Share → General access, with
+  `connect --accept --access <mode>`, or live with `riftpipe access <dir> <mode>`.
 
 If a board is sensitive, treat the URL like a password: possession is full access,
 and anyone you share it with is fully trusted until signing lands.
@@ -184,6 +189,68 @@ rotates.
   removal stays local to that device (`e2e/delete-claimed.mjs`,
   `run-restricted-mesh.sh`).
 
+## General access (protocol v7)
+
+A claimed board's **general-access dial** decides what the link alone grants. It
+is one Admin-signed trust-log entry, `TrustEntry::Access { mode, clock, by,
+nonce, sig }`, and both drivers derive their mode from it through one function,
+`core::epoch::board_mode`: an unclaimed board is **Editor**; a claimed one follows
+the winning `Access` entry, defaulting to **Restricted** — so a board claimed
+before v7 keeps exactly its old behaviour.
+
+| Mode | Link-holder reads | Link-holder writes | Members |
+|---|---|---|---|
+| **Restricted** (default) | no — content sealed under the epoch key | no | read + write |
+| **Anyone with the link — Viewer** | yes | no | read + write |
+| **Anyone with the link — Editor** | yes | yes | read + write |
+
+- **One winner everywhere.** An `Access` entry applies only while its signer is
+  an Admin (one from a not-yet-known signer waits in the buffer, like a grant);
+  among applied entries the largest `(clock, by, nonce)` wins, so two Admins
+  moving the dial at once converge on the same setting. A new entry's clock is
+  one past the winner's.
+- **Viewer = unsealed content + signed writes.** Content travels as plain
+  `SignedSync` inside the outer frame seal — whose key comes from the link
+  secret, so every link-holder can read it; no extra key, no content-wire
+  change. Writes apply only if signed by a trust-log member
+  (`AccessMode::admit`, one write-gate table for both drivers).
+- **Readers' requests are answered untrusted.** A non-member's `Hello`/`Resync`
+  is answered through `Syncer::receive_untrusted_read`: what it claims to hold
+  never advances our view of it and nothing it sends is applied — without this
+  a link-holder could never catch up.
+- **View-only devices send nothing.** A non-member on a Viewer board sends only
+  read requests. Its CLI edits stay on its machine (with a one-time `[access] …
+  view-only for this device` warning); the browser board and card drawer are
+  read-only, with an "Ask to edit" button. It always gives way on a text-doc
+  origin conflict, so a doc it seeded locally can't win. Once approved, its
+  held edits go out like a keyless Restricted joiner's.
+- **A mode change re-sends.** Every peer that isn't view-only logs `[access]
+  board access is now …` and broadcasts its whole state in the new mode's
+  format, so newly admitted readers catch up at once and peers that missed the
+  switch are repaired.
+- **Entering Restricted rotates.** The Admin that switches a board from Viewer
+  or Editor to Restricted also rotates the epoch key, so content sealed after
+  the switch uses a key minted after it — link-holders never held an epoch key,
+  and the rotation gives a clean break.
+- **Housekeeping runs in every claimed mode.** Epoch rotation on revoke,
+  wrapping newly granted devices, and members asking to be wrapped run on any
+  claimed board, so a device revoked while the board is Viewer is rotated out
+  at once and a later switch back to Restricted is instant. Sealed content
+  still opens in every mode (for any epoch we hold), so writes sealed before a
+  switch still land.
+- **A revoked member on a Viewer board becomes a link-holder.** Its writes are
+  dropped, but it still reads (it holds the link) until the board goes
+  Restricted, whose rotation blinds it.
+- **v6 peers stay Restricted.** A v6 peer can't decode `Trust(Access)` and skips
+  it, so it keeps treating a claimed board as Restricted: it seals its writes
+  and drops unsealed ones. Sync with it degrades, confidentiality doesn't; the
+  version-mismatch banner surfaces it.
+
+Tests: `core::epoch` (`admit_truth_table`, `board_mode_follows_genesis_and_setting`),
+`core::identity` (`access_*`), `tests/mesh.rs` (`viewer_mesh_*`,
+`access_dial_transitions_gain_then_lose_link_read`), `e2e/run-access-dial-native.sh`,
+`e2e/access-dial.mjs`.
+
 ## Passkey device linking (protocol v5)
 
 On a claimed browser board the owner can register a **passkey** ("🔑 Claim with
@@ -248,16 +315,20 @@ Known limits:
 
 - **Signing (insider authenticity) + read/write split** — described above; the
   next security step.
-- **Anyone-with-link Viewer mode.** `core::epoch::AccessMode::LinkViewer`
-  exists and both drivers route reads/writes through the one `mode()` switch,
-  but it isn't reachable yet — it needs an Admin-signed access setting to pick
-  it, with no content-wire change once that lands.
 - **Passkey revocation** (an Admin-signed entry retiring a registered passkey),
   the QR / short-code device-link variant, and a CLI passkey ceremony (native
   peers verify passkey entries but can't create or assert passkeys).
 
 ### Known limits
 
+- **A viewer's lying `Hello` costs replies.** A link-holder on a Viewer board
+  can send `Hello`s claiming any state; they never change what we believe it
+  holds, but each draws replies and can trigger extra anti-entropy rounds.
+  Insiders could already do this.
+- **An `Access` entry from a later-revoked Admin stays in force**, matching how
+  the log treats grants by a later-revoked Admin; another Admin moves the dial
+  to override it.
+- **The npm wrapper has no `--access`.** Use the `riftpipe` binary directly.
 - **A self-removal with no admin online holds every member's writes.** A
   device may revoke itself, but only an Admin rotates the epoch. Until an
   Admin comes online and rotates, the latest epoch still wraps a revoked

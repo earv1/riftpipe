@@ -537,7 +537,9 @@ over riftpipe's wasm file API). What remains:
   the converged trust log persist in localStorage.
   **Claim + request-to-join — done (2026-07-20).** A board is open until its
   first opener **claims** it (`lockBoard()` → becomes the immutable author,
-  trust-log genesis broadcast live); everyone else is view-only. A viewer
+  trust-log genesis broadcast live); everyone else can't edit (on a claimed
+  board that now means no access in Restricted mode, or read-only in
+  Anyone-with-link Viewer mode — see "General-access dial" below). A non-member
   **asks for access** (`requestAccess()` broadcasts a signed `JoinRequest` as
   the APPENDED `MeshMsg::Request` variant, re-announced to new neighbors so a
   late-joining owner still sees it); the author's inbox (`pendingRequests()`:
@@ -603,6 +605,25 @@ over riftpipe's wasm file API). What remains:
   in `run-browser-auth.sh`). Not built: passkey revocation, attestation, the
   QR link variant, a CLI ceremony — see `SECURITY.md` §"Passkey device
   linking".
+- **General-access dial — done (`PROTOCOL_VERSION` 7).** A claimed board's
+  mode is one Admin-signed `TrustEntry::Access` (appended, wire index 5; the
+  highest `(clock, by, nonce)` wins), and both drivers compute `mode()` from
+  `core::epoch::board_mode`: Restricted (default — every pre-v7 claimed board),
+  Anyone-with-link **Viewer** (content unsealed inside the link-derived frame
+  seal, only members' signed writes apply, a link-holder's `Hello`/`Resync`
+  answered via `Syncer::receive_untrusted_read`, view-only devices send nothing
+  but read requests) or **Editor**. One write gate, `AccessMode::admit`. A mode
+  change re-sends every non-view-only peer's state; entering Restricted rotates
+  the epoch; rotate-on-revoke/wrap-on-grant run in every claimed mode. Set from
+  the kanban **Share** dialog (General access dropdown; non-members on a Viewer
+  board get a read-only board + "Ask to edit"), `connect --accept --access
+  <restricted|viewer|editor>`, or live with `riftpipe access <dir> [mode]`
+  (control-file verb); wasm `setBoardAccess(mode)`, `authState().access/canWrite`.
+  **Proven:** `core` unit tests, `tests/mesh.rs` (`viewer_mesh_*`,
+  `access_dial_transitions_gain_then_lose_link_read`),
+  `run-access-dial-native.sh` (CLI↔CLI) and `run-access-dial.sh` /
+  `access-dial.mjs` (browsers + CLI both ways). Not built: `--access` in the npm
+  wrapper; auto-claim when picking a mode on an unclaimed board.
 - **Auth & identity** — designed in [`docs/planned/auth.md`](auth.md). Built so
   far (above): device keys + signed trust log, write signing, onboarding, the
   claim/request-to-join flow, the `core::passkey` verifier and passkey

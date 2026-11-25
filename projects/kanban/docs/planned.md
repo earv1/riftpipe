@@ -53,6 +53,14 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   owner without one, and **🔑 Link with my passkey** on a claimed board whose
   passkey is usable here — the owner's other devices join as admins with no
   approve click (`e2e/passkey-link.mjs`).
+- **Share dialog + general access:** the topbar's **Share** button opens the
+  link (with Copy link) and a **General access** dropdown — Restricted /
+  Anyone with the link — Viewer / Anyone with the link — Editor — that an owner
+  (Admin) changes live (`setBoardAccess`; protocol v7). On a Viewer board a
+  non-member gets a read-only board and card drawer ("👁 View only", no add-card,
+  drag, checkbox, delete or comment controls) with **Ask to edit**; once
+  approved it edits. Switching to Restricted rotates the read key
+  (`e2e/access-dial.mjs`).
 - **Recovered files:** files a pre-board-scoping version left in the never-synced
   `.legacy-root/` quarantine are listed under the topbar's "Recovered files (N)";
   "Restore here" / "Restore all" move them into the current board (out of the
@@ -120,6 +128,9 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
   channel; cursors/avatars are decorations, never part of the text/file model).
 - ~~**History view** over `readEvents()`~~ *(done — board-wide Activity panel
   + per-card History; see Status)*.
+- **Auto-claim from the dial** — picking Restricted or Viewer in the Share
+  dialog on an unclaimed board should claim it first (today the dropdown is
+  disabled there, with a Claim button beside it).
 - **Attachments UI** — drop/upload into `attachments/`; rsync carries the bytes.
 - **Per-field `meta.toml` merge** — a future `lww-record` Syncer doing *per-key*
   LWW (each key carries a lamport+site; merge takes the max per key) so concurrent

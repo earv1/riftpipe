@@ -332,6 +332,8 @@ machinery beyond the verification seam.
   trade.
 - Where the capability + membership log live in the tree, and their sync/verify
   rules (a new `Kind` in the strategy layer, or a `core::sync` resource kind?).
-- ~~Whether to gate *reads* at all in v1~~ — **answered**: yes, on Restricted
-  boards (content sealed under epoch keys); open boards still don't gate
-  reads (the link remains the read capability).
+- ~~Whether to gate *reads* at all in v1~~ — **answered**: only in Restricted
+  mode (content sealed under epoch keys). The general-access dial (protocol v7)
+  makes the mode an Admin-signed choice: Anyone-with-link **Viewer** gates
+  writes only (the link remains the read capability, only trust-log members
+  write), and Editor gates neither — as does an unclaimed board.

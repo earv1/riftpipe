@@ -14,10 +14,10 @@ via `npm run diagrams` — edit the model, not the images.
 > `PROTOCOL_VERSION` 2), `core::identity` (device keys + signed trust log),
 > per-client encryption keys (`core::keywrap`), epoch-key wrapping
 > (`core::epoch::EpochBook`), request-to-join, read-revocation by epoch
-> rotation (`PROTOCOL_VERSION` 4), and passkey device-linking
-> (`PROTOCOL_VERSION` 5). *Planned:* the Anyone-with-link **Viewer**
-> access mode. This doc describes the whole model; each section flags what is
-> built vs planned.
+> rotation (`PROTOCOL_VERSION` 4), passkey device-linking
+> (`PROTOCOL_VERSION` 5), and the general-access dial — Restricted /
+> Anyone-with-link **Viewer** / Editor on a claimed board (`PROTOCOL_VERSION` 7).
+> This doc describes the whole model; each section flags what is built vs planned.
 
 ![Security architecture](../diagrams/security_architecture.png)
 
@@ -88,31 +88,43 @@ epoch key. Synced P2P over iroh — no server in the data path; the n0 relay
 only ever sees connection
 metadata and ciphertext.
 
-## General access — the Google-Docs-style dial (Restricted + Editor shipped; Viewer deferred)
+## General access — the Google-Docs-style dial (shipped, protocol v7)
 
-An **Admin-signed** board setting (just another signed trust-log-style entry)
-would pick how open the board is. It's the familiar Google Docs "General
-access" control, expressed through the read/write split:
+An **Admin-signed** board setting (`TrustEntry::Access`, one more signed
+trust-log entry) picks how open a claimed board is. It's the familiar Google
+Docs "General access" control, expressed through the read/write split:
 
 | Mode | Read (epoch key) | Write | Status |
 |---|---|---|---|
 | **Restricted** | only clients wrapped in (request-to-join) | trust-log members only | shipped (`--restricted` / claimed) |
-| **Anyone-with-link — Viewer** | anyone with the link | trust-log members only | deferred |
-| **Anyone-with-link — Editor** | anyone with the link | anyone with the link | shipped — today's open-board default |
+| **Anyone-with-link — Viewer** | anyone with the link | trust-log members only | shipped (`--access viewer` / Share dialog) |
+| **Anyone-with-link — Editor** | anyone with the link | anyone with the link | shipped — the unclaimed-board default |
 
-`core::epoch::AccessMode` is the one switch every driver already consults
-(`LinkEditor` / `LinkViewer` / `Restricted`), so turning on Viewer needs only
-an Admin-signed access setting to pick it (an appended `TrustEntry` or
-`MeshMsg` variant) — no content-wire change.
+Editor can now also be chosen on a claimed board (`--access editor` / Share
+dialog): the trust log, members and epochs stay, but the link carries write too.
 
-So "set permission for anyone with a link" would be a first-class mode: the
-link grants **read** to all holders, and the access setting decides whether
-**write** also rides the link (Editor) or is restricted to granted members
-(Viewer). Restricted mode drops the link as a read grant entirely and
-requires an explicit wrap.
+`core::epoch::board_mode(trust, claimed_hint)` is the one switch both drivers
+(native `TreePeer`, browser `Auth`) compute their `mode()` from: `LinkEditor`
+until the board has a founder (unless the caller already knows it's claimed),
+then the winning Admin-signed `Access` entry — largest `(clock, by, nonce)` —
+defaulting to `Restricted`. Every content message then goes through one write
+gate, `AccessMode::admit(msg, writer) -> Apply | ReadOnly | Drop`: Editor
+applies anything authentic; a member's signed write applies in every mode; on
+Viewer a non-member's `Hello`/`Resync` is `ReadOnly` — answered via
+`Syncer::receive_untrusted_read` without trusting its claimed state — and
+everything else it sends is dropped. Viewer content travels as `SignedSync`
+under the link-derived outer seal (no second key, no content-wire change);
+Restricted seals it under the epoch key. Entering Restricted from a link mode
+rotates the epoch, and housekeeping (rotate on revoke, wrap on grant) runs in
+every claimed mode.
 
 ## Granting & revoking access
 
+- **Change general access** (shipped): an Admin moves the dial (kanban Share →
+  General access, `connect --accept --access <mode>`, or `riftpipe access <dir>
+  <mode>` on a running peer) → a signed `Access` entry → every peer switches
+  mode and re-sends its state in the new format; switching to Restricted from
+  Viewer/Editor also rotates the epoch key.
 - **Add your own device by passkey** (shipped): the owner registers a passkey
   at claim; another device asserts it and every peer verifies offline — no
   approve click (`core::identity` `Passkey`/`PasskeyLink`; `SECURITY.md` →
