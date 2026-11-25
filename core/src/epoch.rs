@@ -9,9 +9,10 @@
 //! own signed `JoinRequest`). Rotation happens when the latest epoch a
 //! device holds still wraps a now-revoked device; older epochs stay openable
 //! for the rest of the session so in-flight content never breaks. The whole
-//! scheme is gated by one switch, [`AccessMode`], so a future general-access
-//! "Viewer" mode is just another variant. [`EpochBook`] is the per-device state
-//! machine both drivers (native `TreePeer`, browser `Auth`) run.
+//! scheme is gated by one switch, [`AccessMode`], whose current setting ([`board_mode`])
+//! picks Restricted, Viewer or Editor from the board's Admin-signed `Access` entry.
+//! [`EpochBook`] is the per-device state machine both drivers (native `TreePeer`, browser
+//! `Auth`) run.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
@@ -21,20 +22,23 @@ use crate::crypto::MeshCipher;
 use crate::identity::{verify, DeviceId, DeviceKey, Role, TrustLog};
 use crate::keywrap::{generate_epoch, open_epoch, wrap_epoch, ClientEncKey, EncPublic, EpochKey, WrappedEpoch};
 use crate::onboard::JoinRequest;
-use crate::sync::MeshMsg;
+use crate::sync::{MeshMsg, SyncMsg};
 
 /// 8-byte public fingerprint of an epoch key (identifies it without revealing it).
 pub type EpochId = [u8; 8];
 const EPOCH_ID_CONTEXT: &str = "riftpipe epoch id v1";
 
 /// How a board gates reads/writes — the ONE switch drivers consult (the
-/// general-access dial). Only `LinkEditor` and `Restricted` are reachable today.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// general-access dial). All three are reachable through the Admin-signed
+/// `TrustEntry::Access` setting (see [`board_mode`]).
+/// WIRE: carried in TrustEntry::Access — variant order is pinned (LinkEditor=0, LinkViewer=1,
+/// Restricted=2); never reorder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum AccessMode {
     /// Anyone with the link reads and writes (open board; the default).
     LinkEditor,
-    /// Anyone with the link reads; only trust-log members write. Reserved: needs an
-    /// admin-signed access setting before it is reachable.
+    /// Anyone with the link reads (content travels unsealed inside the link-derived frame seal);
+    /// only trust-log members write.
     LinkViewer,
     /// Only devices wrapped into the current epoch read; only members write.
     Restricted,
@@ -46,6 +50,66 @@ impl AccessMode {
     pub fn requires_signed_writes(self) -> bool {
         self != AccessMode::LinkEditor
     }
+    /// `"editor"` / `"viewer"` / `"restricted"` — the CLI, control file, and authState spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessMode::LinkEditor => "editor",
+            AccessMode::LinkViewer => "viewer",
+            AccessMode::Restricted => "restricted",
+        }
+    }
+    /// Inverse of [`as_str`](Self::as_str).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "editor" => Some(AccessMode::LinkEditor),
+            "viewer" => Some(AccessMode::LinkViewer),
+            "restricted" => Some(AccessMode::Restricted),
+            _ => None,
+        }
+    }
+    /// Human description for logs.
+    pub fn describe(self) -> &'static str {
+        match self {
+            AccessMode::LinkEditor => "anyone with the link can edit",
+            AccessMode::LinkViewer => "anyone with the link can view; only members edit",
+            AccessMode::Restricted => "restricted: only approved devices can view or edit",
+        }
+    }
+    /// The write gate (see [`Admit`]).
+    pub fn admit(self, msg: &SyncMsg, writer: Writer) -> Admit {
+        match (self, writer) {
+            (AccessMode::LinkEditor, _) => Admit::Apply,
+            (_, Writer::Signed { authorized: true }) => Admit::Apply,
+            (AccessMode::LinkViewer, _) if msg.is_read_request() => Admit::ReadOnly,
+            _ => Admit::Drop,
+        }
+    }
+}
+/// Who wrote a content message, as the receiver's write gate sees it. A `SignedSync`
+/// whose signature doesn't verify is dropped before it gets here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Writer {
+    Unsigned,
+    Signed { authorized: bool },
+}
+/// What a driver does with one content message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Admit {
+    /// `Syncer::receive` it.
+    Apply,
+    /// `Syncer::receive_untrusted_read` it: a reader's request, answered but not trusted.
+    ReadOnly,
+    Drop,
+}
+/// The general-access dial's current position for a board: open (`LinkEditor`) until
+/// it has a founder — unless the caller already knows it's claimed (`claimed`: CLI
+/// `--restricted`/`--access`, the browser's OPFS claimed-marker) — then the winning
+/// Admin-signed `TrustEntry::Access`, defaulting to `Restricted`.
+pub fn board_mode(trust: &TrustLog, claimed: bool) -> AccessMode {
+    if trust.founder().is_none() && !claimed {
+        return AccessMode::LinkEditor;
+    }
+    trust.access().unwrap_or(AccessMode::Restricted)
 }
 
 pub fn epoch_id(key: &EpochKey) -> EpochId {
@@ -491,6 +555,62 @@ mod tests {
 
         assert!(AccessMode::Restricted.seals_content());
         assert!(AccessMode::Restricted.requires_signed_writes());
+    }
+
+    #[test]
+    fn access_mode_strings_round_trip() {
+        for m in [AccessMode::LinkEditor, AccessMode::LinkViewer, AccessMode::Restricted] {
+            assert_eq!(AccessMode::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(AccessMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn admit_truth_table() {
+        use crate::sync::SyncMsg;
+        let hello = SyncMsg::Hello { versions: vec![], lww_versions: vec![] };
+        let resync = SyncMsg::Resync { path: "x".into() };
+        let lww = SyncMsg::Lww { path: "x".into(), version: 1, bytes: vec![] };
+        let delete = SyncMsg::Delete {
+            path: "x".into(),
+            ids: vec![],
+            seen: vec![],
+            origin: None,
+            vv: vec![],
+            version: 1,
+        };
+
+        assert_eq!(AccessMode::LinkEditor.admit(&hello, Writer::Unsigned), Admit::Apply);
+        assert_eq!(AccessMode::LinkEditor.admit(&lww, Writer::Signed { authorized: false }), Admit::Apply);
+
+        assert_eq!(AccessMode::LinkViewer.admit(&hello, Writer::Unsigned), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&resync, Writer::Signed { authorized: false }), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Unsigned), Admit::Drop);
+        assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Signed { authorized: false }), Admit::Drop);
+        assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Signed { authorized: true }), Admit::Apply);
+
+        assert_eq!(AccessMode::Restricted.admit(&hello, Writer::Signed { authorized: false }), Admit::Drop);
+        assert_eq!(AccessMode::Restricted.admit(&delete, Writer::Signed { authorized: true }), Admit::Apply);
+    }
+
+    #[test]
+    fn board_mode_follows_genesis_and_setting() {
+        use crate::identity::TrustLog;
+        let founder = DeviceKey::from_seed(&[1; 32]);
+
+        let empty = TrustLog::new();
+        assert_eq!(board_mode(&empty, false), AccessMode::LinkEditor);
+        assert_eq!(board_mode(&empty, true), AccessMode::Restricted);
+
+        let mut t = TrustLog::new();
+        assert!(t.apply(founder.genesis()));
+        assert_eq!(board_mode(&t, false), AccessMode::Restricted);
+
+        assert!(t.apply(founder.set_access(AccessMode::LinkViewer, 1, [9; 16])));
+        assert_eq!(board_mode(&t, false), AccessMode::LinkViewer);
+
+        assert!(t.apply(founder.set_access(AccessMode::LinkEditor, 2, [10; 16])));
+        assert_eq!(board_mode(&t, false), AccessMode::LinkEditor);
     }
 
     // ---- EpochBook ----

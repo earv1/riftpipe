@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use crate::epoch::AccessMode;
 use crate::passkey::{PasskeyAssertion, PasskeyCredential};
 
 /// A device's public key — its stable identity on a board.
@@ -100,6 +101,14 @@ impl DeviceKey {
         let by = self.id();
         let sig = self.sign(&passkey_msg(&cred, role, &by, &nonce)).to_vec();
         TrustEntry::Passkey { cred, role, by, nonce, sig }
+    }
+
+    /// Move the board's general-access dial to `mode` (an Admin action — validated on apply).
+    /// `clock`: [`TrustLog::next_access_clock`]; `nonce`: fresh random.
+    pub fn set_access(&self, mode: AccessMode, clock: u64, nonce: [u8; 16]) -> TrustEntry {
+        let by = self.id();
+        let sig = self.sign(&access_msg(mode, clock, &by, &nonce)).to_vec();
+        TrustEntry::Access { mode, clock, by, nonce, sig }
     }
 }
 
@@ -178,6 +187,13 @@ pub enum TrustEntry {
     /// offline against the registered public key; the passkey is the authority (no
     /// device signature). APPENDED (protocol v5).
     PasskeyLink { device: DeviceId, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+    /// `by` (must be an Admin) moves the board's general-access dial to `mode`. Among applied
+    /// entries, the one with the largest `(clock, by, nonce)` wins, so two Admins changing it
+    /// at the same moment converge on the same setting everywhere; `clock` is the highest
+    /// clock already seen + 1 ([`TrustLog::next_access_clock`]). A board with a founder but no
+    /// applied `Access` entry is Restricted (today's claimed-board behaviour, unchanged).
+    /// APPENDED (protocol v7).
+    Access { mode: AccessMode, clock: u64, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
 }
 
 // Domain-separated to-be-signed payloads (postcard, so field order is fixed).
@@ -193,6 +209,9 @@ fn revoke_msg(device: &DeviceId, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
 
 fn passkey_msg(cred: &PasskeyCredential, role: Role, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-passkey-v1", cred, role, by, nonce)).expect("encode")
+}
+fn access_msg(mode: AccessMode, clock: u64, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
+    postcard::to_allocvec(&("riftpipe-access-v1", mode, clock, by, nonce)).expect("encode")
 }
 /// The WebAuthn challenge a passkey signs to link `device` into `board` (its gossip
 /// topic, see [`TrustLog::set_board`]) founded by `founder`. The board scopes it to
@@ -214,7 +233,8 @@ fn entry_id(e: &TrustEntry) -> [u8; 32] {
         TrustEntry::Genesis { sig, .. }
         | TrustEntry::Grant { sig, .. }
         | TrustEntry::Revoke { sig, .. }
-        | TrustEntry::Passkey { sig, .. } => *blake3::hash(sig).as_bytes(),
+        | TrustEntry::Passkey { sig, .. }
+        | TrustEntry::Access { sig, .. } => *blake3::hash(sig).as_bytes(),
         TrustEntry::PasskeyLink { device, cred_id, nonce, .. } => {
             let msg = postcard::to_allocvec(&("riftpipe-passkey-link-id", device, cred_id, nonce)).expect("encode");
             *blake3::hash(&msg).as_bytes()
@@ -262,6 +282,8 @@ pub struct TrustLog {
     revoked: HashSet<DeviceId>,
     /// Passkeys registered on this board, keyed by credential id.
     passkeys: HashMap<Vec<u8>, RegisteredPasskey>,
+    /// The winning access setting: (clock, by, nonce, mode).
+    access: Option<(u64, DeviceId, [u8; 16], AccessMode)>,
 }
 
 impl TrustLog {
@@ -304,6 +326,16 @@ impl TrustLog {
     /// "not authorized": a device whose grant simply hasn't arrived yet is NOT revoked.
     pub fn is_revoked(&self, id: &DeviceId) -> bool {
         self.revoked.contains(id)
+    }
+
+    /// The board's current general-access setting, if any `Access` entry has applied.
+    pub fn access(&self) -> Option<AccessMode> {
+        self.access.map(|a| a.3)
+    }
+
+    /// The clock for a new `Access` entry: one past the winning one (1 if none).
+    pub fn next_access_clock(&self) -> u64 {
+        self.access.map_or(1, |a| a.0 + 1)
     }
 
     /// Passkeys registered on this board with the role each confers, sorted by credential id.
@@ -474,6 +506,21 @@ impl TrustLog {
                 self.roles.insert(*device, role);
                 self.revoked.remove(device);
                 Outcome::Applied
+            }
+            TrustEntry::Access { mode, clock, by, nonce, sig } => {
+                if !verify(by, &access_msg(*mode, *clock, by, nonce), sig) {
+                    return Outcome::Rejected;
+                }
+                match self.role(by) {
+                    Some(Role::Admin) => {
+                        let key = (*clock, *by, *nonce);
+                        if self.access.is_none_or(|(c, b, n, _)| key > (c, b, n)) {
+                            self.access = Some((*clock, *by, *nonce, *mode));
+                        }
+                        Outcome::Applied
+                    }
+                    _ => Outcome::Deferred,
+                }
             }
         }
     }
@@ -1075,5 +1122,100 @@ mod tests {
 
         assert!(!log.apply(link(&sk, &cred, &founder.id(), phone.id(), nonce(4))));
         assert!(!log.is_authorized(&phone.id()));
+    }
+
+    #[test]
+    fn access_needs_an_admin_and_a_valid_signature() {
+        let founder = DeviceKey::generate();
+        let member = DeviceKey::generate();
+        let mut log = TrustLog::new();
+        log.apply(founder.genesis());
+        log.apply(founder.grant(member.id(), Role::Member, nonce(1)));
+
+        assert!(!log.apply(member.set_access(AccessMode::LinkViewer, 1, nonce(2))), "a Member can't");
+        assert_eq!(log.access(), None);
+
+        let mut tampered = founder.set_access(AccessMode::LinkViewer, 1, nonce(3));
+        if let TrustEntry::Access { sig, .. } = &mut tampered {
+            sig[0] ^= 0x01;
+        }
+        assert!(!log.apply(tampered), "tampered signature");
+        assert_eq!(log.access(), None);
+
+        assert!(log.apply(founder.set_access(AccessMode::LinkViewer, 1, nonce(4))));
+        assert_eq!(log.access(), Some(AccessMode::LinkViewer));
+    }
+
+    #[test]
+    fn access_highest_clock_wins_in_any_order() {
+        let a = DeviceKey::from_seed(&[1; 32]);
+        let b = DeviceKey::from_seed(&[2; 32]);
+        let e1 = a.set_access(AccessMode::LinkViewer, 1, nonce(2));
+        let e2 = b.set_access(AccessMode::Restricted, 2, nonce(3));
+
+        let mut forward = TrustLog::new();
+        forward.apply(a.genesis());
+        forward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
+        assert!(forward.apply(e1.clone()));
+        assert!(forward.apply(e2.clone()));
+        assert_eq!(forward.access(), Some(AccessMode::Restricted));
+
+        let mut backward = TrustLog::new();
+        backward.apply(a.genesis());
+        backward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
+        assert!(backward.apply(e2));
+        assert!(backward.apply(e1));
+        assert_eq!(backward.access(), Some(AccessMode::Restricted));
+    }
+
+    #[test]
+    fn access_clock_tie_breaks_by_signer_then_nonce() {
+        let a = DeviceKey::from_seed(&[1; 32]);
+        let b = DeviceKey::from_seed(&[2; 32]);
+        let (lo, hi) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+
+        let e_lo = lo.set_access(AccessMode::LinkViewer, 1, nonce(2));
+        let e_hi = hi.set_access(AccessMode::Restricted, 1, nonce(3));
+
+        let mut forward = TrustLog::new();
+        forward.apply(a.genesis());
+        forward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
+        assert!(forward.apply(e_lo.clone()));
+        assert!(forward.apply(e_hi.clone()));
+        assert_eq!(forward.access(), Some(AccessMode::Restricted), "greater DeviceId wins the tie");
+
+        let mut backward = TrustLog::new();
+        backward.apply(a.genesis());
+        backward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
+        assert!(backward.apply(e_hi));
+        assert!(backward.apply(e_lo));
+        assert_eq!(backward.access(), Some(AccessMode::Restricted));
+    }
+
+    #[test]
+    fn access_waits_for_its_signers_grant() {
+        let founder = DeviceKey::generate();
+        let admin2 = DeviceKey::generate();
+        let mut log = TrustLog::new();
+        log.apply(founder.genesis());
+
+        let e = admin2.set_access(AccessMode::LinkViewer, 1, nonce(1));
+        assert!(!log.apply(e.clone()), "admin2 isn't known as an Admin yet");
+        assert_eq!(log.access(), None);
+
+        assert!(log.apply(founder.grant(admin2.id(), Role::Admin, nonce(2))));
+        assert!(log.holds(&e), "the deferred entry applies once its signer is granted");
+        assert_eq!(log.access(), Some(AccessMode::LinkViewer));
+    }
+
+    #[test]
+    fn next_access_clock_moves_past_the_winner() {
+        let founder = DeviceKey::generate();
+        let mut log = TrustLog::new();
+        log.apply(founder.genesis());
+        assert_eq!(log.next_access_clock(), 1);
+
+        log.apply(founder.set_access(AccessMode::LinkViewer, 5, nonce(1)));
+        assert_eq!(log.next_access_clock(), 6);
     }
 }

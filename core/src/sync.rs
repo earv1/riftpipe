@@ -103,7 +103,8 @@ pub enum Restored {
 /// those frames and skips them, so it never authorizes a passkey-linked device (and
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7: the general-access dial — one APPENDED TrustEntry variant (Access, index 5) carried in MeshMsg::Trust. A v6 peer fails to decode it and skips it, so it keeps treating a claimed board as Restricted (seals its writes, drops unsealed ones) — the bump surfaces that.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -1940,6 +1941,49 @@ mod wire_compat {
         // Sanity check: the legacy enum matches on an entry it does know.
         let bytes = postcard::to_allocvec(&MeshMsg::Trust(k.genesis())).unwrap();
         assert!(postcard::from_bytes::<LegacyV4MeshMsg>(&bytes).is_ok());
+    }
+
+    /// Protocol v7: one APPENDED `TrustEntry` variant (`Access`), carried in
+    /// `MeshMsg::Trust`. Pin its postcard discriminant and `AccessMode`'s, and prove a v6
+    /// peer — which doesn't know about `Access` — fails to decode (and thus skips) a
+    /// `Trust` frame carrying one.
+    #[test]
+    fn access_entry_and_mode_indexes_pinned_and_v6_peers_skip_them() {
+        use crate::epoch::AccessMode;
+        use crate::identity::{DeviceKey, Role};
+        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+
+        assert_eq!(postcard::to_allocvec(&AccessMode::LinkEditor).unwrap(), vec![0]);
+        assert_eq!(postcard::to_allocvec(&AccessMode::LinkViewer).unwrap(), vec![1]);
+        assert_eq!(postcard::to_allocvec(&AccessMode::Restricted).unwrap(), vec![2]);
+
+        let k = DeviceKey::from_seed(&[7u8; 32]);
+        let access = k.set_access(AccessMode::LinkViewer, 1, [0; 16]);
+        let bytes = postcard::to_allocvec(&access).unwrap();
+        assert_eq!(bytes[0], 5, "TrustEntry::Access variant index moved");
+        let mesh_bytes = postcard::to_allocvec(&MeshMsg::Trust(access)).unwrap();
+        assert_eq!(&mesh_bytes[..2], [4, 5], "MeshMsg::Trust(Access) wire prefix moved");
+
+        /// The `TrustEntry` enum exactly as v6 peers know it (no Access).
+        #[derive(serde::Deserialize)]
+        enum LegacyV6TrustEntry {
+            #[allow(dead_code)]
+            Genesis { founder: [u8; 32], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Grant { device: [u8; 32], role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Revoke { device: [u8; 32], by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Passkey { cred: PasskeyCredential, role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            PasskeyLink { device: [u8; 32], cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+        }
+
+        assert!(postcard::from_bytes::<LegacyV6TrustEntry>(&bytes).is_err(), "v6 peers must skip Access entries");
+
+        // Sanity check: the legacy enum matches on an entry it does know.
+        let genesis_bytes = postcard::to_allocvec(&k.genesis()).unwrap();
+        assert!(postcard::from_bytes::<LegacyV6TrustEntry>(&genesis_bytes).is_ok());
     }
 
     /// The mismatch detector: an announced different version flags once;
