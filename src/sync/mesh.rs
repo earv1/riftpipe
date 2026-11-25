@@ -881,7 +881,7 @@ pub async fn run(
                                 // neighbor compares to us: a relayed (swarm) one names
                                 // the relayer in `delivered_from`.
                                 if let (Some(c), true) = (ob.hello, m.scope.is_direct()) {
-                                    ae.on_hello(ae_now(), from, c.consistent());
+                                    ae.on_hello(ae_now(), from, c);
                                 }
                                 for (key, r) in ob.keyed_swarm() {
                                     out.push(Scope::Swarm, key, &r);

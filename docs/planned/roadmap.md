@@ -101,7 +101,12 @@ sense to do it, not strict priority.
     announces) on a restricted board. Anti-entropy rounds stay neighbors-only
     but escalate: after `AE_ESCALATE_AFTER` (2) rounds an unconfirmed neighbor
     left unanswered, the next round goes swarm-wide (sim:
-    `lazy_isolated_peer_converges`). The NeighborUp `full_state` stays
+    `lazy_isolated_peer_converges`). A Hello showing the neighbor AHEAD of us
+    is no answer, and until our state next changes every round goes
+    swarm-wide at a backoff capped at `AE_AHEAD_MAX_MS` (8 s): that neighbor
+    may hold us lazy, so only a swarm Hello reaches it (sim:
+    `one_way_lazy_pair_converges`, a pair where only one direction carries
+    neighbors-only frames). The NeighborUp `full_state` stays
     neighbors-only; the `Hello` repairs it. Kept as an internal note, not
     planned to file upstream (the project is local-only):
     `docs/planned/iroh-gossip-upstream.md`.
@@ -363,14 +368,22 @@ over riftpipe's wasm file API). What remains:
     every id is superseded, a `Restore` drops a tombstone only if it covers
     all its ids, and re-created paths remember up to 4 earlier text
     tombstones (persisted) so a copy from before an earlier round is answered
-    with that round's `Delete` (DESIGN §17.7). A remote delete burst is one
-    `mesh.delete` history event per peer.
+    with that round's `Delete` (DESIGN §17.7). A peer that refuses a `Delete`
+    because it holds a different doc (another origin) records that deletion
+    as overruled (`superseded` + `past`), as the deleter does once the doc
+    reaches it, so a returning copy of the deleted doc meets that round's
+    `Delete` after the peer's doc is deleted in turn. Only a peer holding a
+    live copy answers an overruled `Delete` with `Restore`; one a `Restore`
+    left holding nothing keeps the tombstone instead (a content-less
+    `Restore` cancelled it everywhere, leaving no copy and no tombstone). A
+    remote delete burst is one `mesh.delete` history event per peer.
   - *Proofs:* `core` sync tests;
     `core/tests/anti_entropy_sim.rs::lossy_deletes_converge_and_go_silent`
     (30 % loss through shedding queues: two deletes plus a delete racing an
     edit, which wins; then a lossless run goes fully silent — no Hellos, no
     messages — for the last 300 s) and `::lossy_delete_recreate_delete_ends_deleted`
-    (24 seeds, a delete/re-create/delete burst under loss ends deleted);
+    (24 seeds, a delete/re-create/delete burst under loss ends deleted; 200/200
+    with the AE they-ahead rule);
     `tests/mesh.rs::mesh_deletes_reach_live_and_restarted_peers` and
     `::mesh_lost_delete_is_repaired_by_anti_entropy`;
     `e2e/run-delete-sync.sh` (browser + browser + CLI, an offline-at-delete
@@ -734,6 +747,13 @@ over riftpipe's wasm file API). What remains:
       `tree::run` and WebRTC `TreeSync` (reliable streams) are untouched; no
       byte cap or expiry on `MeshAssembler`; a peer whose neighbors never
       confirm it (lazy edges, v5 peers) still sends one Hello per 64–128 s.
+    - *Known limit (one-way lazy edge):* a peer that never hears its
+      neighbor's neighbors-only Hellos can't see that neighbor ahead, so when
+      IT is the one behind only its own backed-off rounds (up to 128 s,
+      escalating every third) pull the data. In
+      `one_way_lazy_pair_converges` at 30 % loss that tail decides the worst
+      case: 1191 ticks (~298 s, bound 1200) over seeds 1..=200 (seed 42); the
+      opposite direction, before the ahead cap, took 1357 ticks (seed 155).
 22. **nvim bridge Phase 2** — *done.* Opt-in pipe protocol v2
     (`RIFTPIPE_PIPE_PROTO=2`: `hello`, atomic `seq`/`lseq` batches, `ack`-anchored
     frontend edits applied at the version the frontend saw) fixes the DESIGN §16
