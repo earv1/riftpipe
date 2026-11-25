@@ -1,6 +1,6 @@
 import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
 import { restoreMessage } from "./quarantine.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
@@ -15,6 +15,8 @@ export function App() {
   }>({ title: "", columns: [], cards: [], leftovers: [], loaded: false });
 
   const [openId, setOpenId] = createSignal<string | null>(null);
+  // Per-card 👍 tally — a local view folded from the synced `votes.wal` log.
+  const [votes, setVotes] = createSignal<Record<string, number>>({});
   const [detailTick, setDetailTick] = createSignal(0);
   // OPFS failed at runtime (e.g. WebKit without working storage) — the board
   // is view-only and nothing persists; say so instead of spinning forever.
@@ -114,6 +116,7 @@ export function App() {
       setBoard("columns", reconcile(b.columns));
       setBoard("cards", reconcile(b.cards, { key: "id" }));
       setBoard("leftovers", reconcile(b.leftovers));
+      setVotes(await readVotes());
       setBoard("loaded", true);
       if (openId()) setDetailTick((n) => n + 1);
     } catch (_e) {
@@ -464,6 +467,17 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <button
+                        class="vote-btn"
+                        type="button"
+                        title="Vote — synced as an append-only log"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void vote(card.id);
+                        }}
+                      >
+                        👍 <span class="vote-count">{votes()[card.id] ?? 0}</span>
+                      </button>
                     </article>
                   )}
                 </For>

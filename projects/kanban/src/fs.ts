@@ -1,11 +1,12 @@
 // The **file API** — a thin TS wrapper over riftpipe's generic wasm file exports
-// (`readFile`/`writeFile`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`). This is the whole surface the
+// (`readFile`/`writeFile`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`/`walAppend`/`walEntries`). This is the whole surface the
 // app uses to talk to the synced tree: read a path, write a path (which persists
 // to OPFS *and* pushes to peers), delete a path (removed from OPFS, the delete
-// synced to peers), list a directory, and watch for changes. Nothing here
+// synced to peers), list a directory, append to / list an append-only `*.wal`
+// log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries } from "../wasm/pkg/kanban_wasm.js";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init.
@@ -51,6 +52,23 @@ export async function remove(path: string): Promise<boolean> {
 export async function isDeleted(path: string): Promise<boolean> {
   await ready();
   return await wasmIsDeleted(path);
+}
+
+/** One entry of an append-only `*.wal` log: who appended it, their seq (`-1` for an
+ *  offline append not framed yet), and the payload line. */
+export type WalEntry = { writer: string; seq: number; payload: string };
+
+/** Append one `payload` line to the `*.wal` log `path`. `true` = framed and sent live;
+ *  `false` = offline (framed on the next connect). The lib fires `riftpipe:file-changed`. */
+export async function walAppend(path: string, payload: string): Promise<boolean> {
+  await ready();
+  return await wasmWalAppend(path, payload);
+}
+
+/** The `*.wal` log `path`'s entries in the agreed order (`[]` if it doesn't exist). */
+export async function walEntries(path: string): Promise<WalEntry[]> {
+  await ready();
+  return JSON.parse(await wasmWalEntries(path));
 }
 
 /** Entry names directly under directory `path` (`""` = tree root); `[]` if absent. */

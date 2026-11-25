@@ -27,7 +27,8 @@ import {
   meshStatus as wasmMeshStatus,
   meshStats as wasmMeshStats,
 } from "../wasm/pkg/kanban_wasm.js";
-import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, watch, write } from "./fs.ts";
+import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, watch, write } from "./fs.ts";
+import { VOTES_PATH, tallyVotes, votePayload } from "./votes.ts";
 import { logEvent, readEvents } from "./events.ts";
 
 // Domain model + types (Board, Card, Comment, CardDetail, getBoard, addCard,
@@ -36,6 +37,16 @@ export * from "./board.ts";
 // The file-tree change subscription: fires on local writes, remote merges, and
 // sibling-tab edits. The app calls `watch(() => refresh())` once.
 export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId } from "./fs.ts";
+// Votes: state in the append-only `votes.wal`, the per-card tally a local view.
+export { VOTES_PATH, tallyVotes, parseVote } from "./votes.ts";
+/** The per-card vote tally, folded from `votes.wal`'s entries. */
+export async function readVotes(): Promise<Record<string, number>> {
+  return tallyVotes(await walEntries(VOTES_PATH));
+}
+/** Vote for `cardId`: one appended frame in `votes.wal`. */
+export async function vote(cardId: string): Promise<void> {
+  await walAppend(VOTES_PATH, votePayload(cardId));
+}
 // The synced, cross-peer event log (history + debugging).
 export { logEvent, readEvents, onEvent, type RiftEvent } from "./events.ts";
 // Live peer-to-peer connection status, for a status pill or similar UI.
@@ -80,6 +91,8 @@ export * from "./history.ts";
 //   riftpipe.isDeleted(path)           → is the path tombstoned (deleted), not merely absent?
 //   riftpipe.listQuarantine()          → files kept aside in .legacy-root/ (never synced)
 //   riftpipe.restoreQuarantine(paths)  → move them into this board (skips existing paths)
+//   riftpipe.walAppend(path, line)     → append one line to a *.wal log (true = sent live)
+//   riftpipe.walEntries(path)          → a *.wal log's entries [{writer,seq,payload}] in agreed order
 export type AuthState = {
   locked: boolean;
   device: string;
@@ -134,6 +147,8 @@ export const auth = {
   isDeleted: (p: string) => isDeleted(p),
   listQuarantine: () => listQuarantine(),
   restoreQuarantine: (paths: string[]) => restoreQuarantine(paths),
+  walAppend: (p: string, s: string) => walAppend(p, s),
+  walEntries: (p: string) => walEntries(p),
 };
 
 // Build-time config (Vite env). Set these for a deployed/cross-network build:
