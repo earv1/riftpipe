@@ -73,7 +73,8 @@ function AttachmentView(props: {
   return (
     <div class="attachment">
       <Show when={IMAGE_RE.test(props.name) && url()}>
-        <img class="attachment-img" src={url()!} alt={props.name} />
+        {/* An undecodable image (kept locally, not synced) shows as just its name. */}
+        <img class="attachment-img" src={url()!} alt={props.name} onError={(e) => (e.currentTarget.style.display = "none")} />
       </Show>
       <div class="attachment-row">
         <a class="attachment-name" download={props.name} href={url() ?? undefined}>

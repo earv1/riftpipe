@@ -5,6 +5,8 @@
 //   3. The CLI is SIGSTOPped (< 1 s, under the QUIC idle timeout). Meanwhile its copy gets
 //      tile (0,0) red on disk, and A re-uploads pic.png with tile (1,1) blue.
 //   4. After SIGCONT both the CLI's file and A's rendered attachment show red AND blue.
+//   5. A re-uploads its old copy (no red): the merged red tile is kept on both.
+//   6. An undecodable .png upload is flagged "not synced" in A's drawer and never syncs.
 // SHOTS=<dir> saves a screenshot of A's drawer with the merged image.
 import { chromium } from "playwright";
 import { spawn } from "child_process";
@@ -192,6 +194,24 @@ try {
     writeFileSync(join(SHOTS, "image-merge-cli-pic.png"), readFileSync(cliPic));
     console.log(`  screenshots in ${SHOTS}`);
   }
+
+  // 5. A stale re-upload (A's old copy: no red) must not revert the merged red tile.
+  await a.setInputFiles(".attach-input", { name: "pic.png", mimeType: "image/png", buffer: picture([[[1, 1], BLUE]]) });
+  await sleep(3000);
+  pc = await probeBytes(a, readFileSync(cliPic));
+  pa = await probeImg(a);
+  if (!merged(pc) || !merged(pa)) {
+    throw new Error(`a stale re-upload reverted the merge: cli=${JSON.stringify(pc)} A=${JSON.stringify(pa)}`);
+  }
+  console.log("✓ a stale re-upload keeps the merged tile on both");
+
+  // 6. An undecodable .png is kept on A, flagged as not synced, and never reaches the CLI.
+  await a.setInputFiles(".attach-input", { name: "junk.png", mimeType: "image/png", buffer: Buffer.from("not a png") });
+  await a.waitForSelector(".drawer .attach-note >> text=/not synced/", { timeout: 10000 });
+  await sleep(3000);
+  if (existsSync(join(NDIR, "tickets", id, "attachments", "junk.png"))) throw new Error("an undecodable .png synced");
+  console.log("✓ an undecodable .png is flagged 'not synced' and stays local");
+  if (SHOTS) await a.locator(".drawer .attachments").screenshot({ path: join(SHOTS, "image-merge-attachments-A.png") });
 
   console.log("PASS: concurrent browser + CLI edits to a PNG attachment keep both tiles");
   code = 0;
