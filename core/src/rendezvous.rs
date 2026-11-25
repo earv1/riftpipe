@@ -296,7 +296,7 @@ impl PublishSchedule {
             return true;
         }
         self.last_fp.is_some_and(|l| l != fp)
-            && self.last_ok_at.map_or(true, |t| now >= t + PUBLISH_MIN_GAP_MS)
+            && self.last_ok_at.is_none_or(|t| now >= t + PUBLISH_MIN_GAP_MS)
     }
 
     /// Record the outcome of a publish attempt. Always remembers `fp`; on

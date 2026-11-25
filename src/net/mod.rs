@@ -1,12 +1,14 @@
 //! Networking: transport-agnostic Link + mock (link), the real iroh transport
 //! (transport), WebRTC data-plane + upgrade (webrtc), secure pairing — ticket +
-//! auth (secure), connect-time transport negotiation (negotiate), and the
-//! board rendezvous record's in-memory pkarr relay (pkarr_relay). The sync
+//! auth (secure), connect-time transport negotiation (negotiate), and board
+//! rendezvous discovery — the record's publish/resolve driver (rendezvous) and
+//! an in-memory pkarr relay for tests/self-hosting (pkarr_relay). The sync
 //! drivers that run over a Link live in `sync/`, not here.
 
 pub mod link;
 pub mod negotiate;
 pub mod pkarr_relay;
+pub mod rendezvous;
 pub mod secure;
 pub mod transport;
 pub mod webrtc;

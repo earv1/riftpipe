@@ -58,6 +58,10 @@ impl LocalPkarrRelay {
         self.store.lock().expect("lock").len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Re-parse the stored payload for `key`, verifying it against the key.
     pub fn get(&self, key: &PublicKey) -> Option<SignedPacket> {
         let payload = self.store.lock().expect("lock").get(&key.to_z32())?.clone();
@@ -91,7 +95,7 @@ fn respond_with_cors<R: Read>(request: Request, response: Response<R>) {
 /// The last non-empty path segment (query string stripped), so both
 /// `/<z32>` and `/pkarr/<z32>` work.
 fn key_from_path(url: &str) -> Option<&str> {
-    url.split('?').next().unwrap_or("").split('/').filter(|s| !s.is_empty()).next_back()
+    url.split('?').next().unwrap_or("").split('/').rfind(|s| !s.is_empty())
 }
 
 fn handle(store: &Arc<Mutex<HashMap<String, Vec<u8>>>>, mut request: Request) {
