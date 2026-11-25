@@ -248,10 +248,10 @@ impl Rendezvous {
         }
         let clients = relay_clients(&cfg.relay_urls());
         if clients.is_empty() {
-            warn("[rendezvous] no pkarr relays configured — board record disabled");
+            warn("[rendezvous] no usable backends (no pkarr relays; browsers have no direct DHT) — board record disabled");
             return None;
         }
-        info(&format!("[discovery] mode={} — board record via {} backend(s)", cfg.mode.as_str(), clients.len()));
+        info(&format!("[discovery] mode={} — board record via {} pkarr relay(s)", cfg.mode.as_str(), clients.len()));
         let (want, mut want_rx) = futures_channel::mpsc::unbounded::<()>();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         let _ = want.unbounded_send(());
