@@ -735,7 +735,7 @@ fn lossy_deletes_converge_and_go_silent() {
 fn lossy_wal_appends_converge_and_go_silent() {
     fn wal_workload(sim: &mut Sim, t: u64) {
         sim.step(|sim| {
-            let p = (t as usize) % PEERS;
+            let p = (t as usize) % sim.peers.len();
             sim.peers[p].syncer.local_wal("log.wal", &[&format!("p{p}-{t}")]).map(|m| (p, m)).into_iter().collect()
         });
     }
@@ -829,7 +829,7 @@ fn lossy_wal_equivocation_converges_on_the_winner() {
         }
         for t in 0..20u64 {
             sim.step(|sim| {
-                let p = (t as usize) % PEERS;
+                let p = (t as usize) % sim.peers.len();
                 sim.peers[p].syncer.local_wal("log.wal", &[&format!("p{p}-{t}")]).map(|m| (p, m)).into_iter().collect()
             });
         }
