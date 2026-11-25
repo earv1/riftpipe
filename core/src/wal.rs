@@ -117,6 +117,24 @@ impl Replica {
         frame
     }
 
+    /// Append several local frames for `writer` in order, computing the frontier once: the
+    /// first depends on the causally complete frontier, each later one on the frame before it
+    /// (exactly what repeated [`append`](Self::append)s produce, without re-linearizing the
+    /// log per frame).
+    pub fn append_batch(&mut self, writer: &str, payloads: Vec<Vec<u8>>) -> Vec<Frame> {
+        let mut deps = self.ready_frontier();
+        let mut seq = self.next_seq(writer);
+        let mut out = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let frame = Frame { writer: writer.to_string(), seq, deps, payload };
+            self.add(frame.clone());
+            deps = vec![frame.id()];
+            seq += 1;
+            out.push(frame);
+        }
+        out
+    }
+
     /// The seq `writer`'s next append takes: one past its contiguous prefix (0 if it has none).
     /// Frames held above a gap don't count, so a forged far-future frame can't push the
     /// writer's own appends behind a gap nobody fills. (Tree-dialect callers refuse to go past
@@ -483,6 +501,18 @@ mod tests {
         assert_eq!(f.seq, 0);
         assert!(order(&r).contains(&f.id()), "the new frame linearizes");
         assert_eq!(r.next_seq("a"), 1);
+    }
+
+    #[test]
+    fn append_batch_matches_repeated_appends() {
+        let mut one = Replica::new();
+        let mut batch = Replica::new();
+        for r in [&mut one, &mut batch] {
+            r.add(frame("b", 0, &[], b"b0"));
+        }
+        let singles: Vec<Frame> = ["x", "y", "z"].iter().map(|p| one.append("a", p.as_bytes().to_vec())).collect();
+        let batched = batch.append_batch("a", vec![b"x".to_vec(), b"y".to_vec(), b"z".to_vec()]);
+        assert_eq!(singles, batched);
     }
 
     #[test]

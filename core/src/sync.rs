@@ -1524,8 +1524,7 @@ impl Syncer {
             return None; // this writer's log is full: a new session writes under a new id
         }
         let r = self.wals.entry(path.to_string()).or_default();
-        let frames: Vec<crate::wal::Frame> =
-            payloads.iter().map(|p| r.append(&writer, p.as_bytes().to_vec())).collect();
+        let frames = r.append_batch(&writer, payloads.iter().map(|p| p.as_bytes().to_vec()).collect());
         self.generation += 1;
         Some(SyncMsg::WalFrames { path: path.to_string(), frames })
     }
@@ -1551,12 +1550,18 @@ impl Syncer {
                 new.push(f);
             }
         }
+        // Raw lines are framed in one batch (the frontier computed once, not per line).
+        let room = (crate::wal::WAL_MAX_SEQ + 1).saturating_sub(r.next_seq(&writer));
+        let mut payloads = Vec::new();
         for raw in parsed.raw {
-            if crate::wal::valid_payload(raw.as_bytes()) && r.next_seq(&writer) <= crate::wal::WAL_MAX_SEQ {
-                new.push(r.append(&writer, raw.into_bytes()));
+            if crate::wal::valid_payload(raw.as_bytes()) && (payloads.len() as u64) < room {
+                payloads.push(raw.into_bytes());
             } else {
                 rejected += 1;
             }
+        }
+        if !payloads.is_empty() {
+            new.extend(r.append_batch(&writer, payloads));
         }
         let out = crate::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
         if r.is_empty() {
@@ -4277,6 +4282,21 @@ mod wal_sync {
         let entries = a.wal_entries("log.wal");
         assert_eq!(entries.len(), 1, "our append linearizes; the forged one waits on its gap");
         assert_eq!((entries[0].seq, entries[0].payload.as_slice()), (0, &b"mine"[..]));
+    }
+
+    #[test]
+    fn bulk_raw_appends_are_linear() {
+        // `cat big >> log.wal`: framing k raw lines must not re-linearize the log per line.
+        let mut a = Syncer::new("a");
+        let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let t = std::time::Instant::now();
+        let obs = a.wal_observe("log.wal", &text);
+        let took = t.elapsed();
+        let Some(SyncMsg::WalFrames { frames, .. }) = obs.msg else { panic!("expected frames") };
+        assert_eq!(frames.len(), 20_000);
+        assert_eq!(a.wal_entries("log.wal").len(), 20_000);
+        assert!(frames[1..].iter().all(|f| f.deps == vec![(f.writer.clone(), f.seq - 1)]));
+        assert!(took < std::time::Duration::from_secs(10), "framing 20k raw lines took {took:?}");
     }
 
     #[test]
