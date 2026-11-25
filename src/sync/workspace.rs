@@ -705,9 +705,11 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// A manifest `image` glob gets a real adapter; an undecodable file is held (and skipped by
+    /// the strategy's `observe`), never a panic.
     #[test]
-    fn unimplemented_kind_is_skipped_not_panicked() {
-        let root = unique_dir("stub");
+    fn image_resources_are_created_not_skipped() {
+        let root = unique_dir("image");
         std::fs::write(root.join("photo.png"), b"x").unwrap();
         let manifest = Manifest::parse(
             r#"
@@ -718,8 +720,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = Workspace::new(&root, manifest, false).unwrap();
-        assert!(!ws.paths().contains(&"photo.png".to_string())); // skipped
+        let mut ws = Workspace::new(&root, manifest, false).unwrap();
+        let res = ws.get_mut("photo.png").expect("image resource created");
+        assert_eq!(res.kind, Kind::Image);
+        assert!(!res.strategy.observe(b"x"), "an undecodable file changes nothing");
         std::fs::remove_dir_all(&root).ok();
     }
 
