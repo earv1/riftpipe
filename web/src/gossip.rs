@@ -1223,7 +1223,7 @@ fn emit_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, 
 /// session so concurrent edits from the same device (e.g. two tabs) still get
 /// distinct origins. Used both for a fresh `Syncer` and when restoring one.
 pub(crate) fn gossip_agent() -> String {
-    format!("g{:08x}", (js_sys::Math::random() * 4_294_967_296.0) as u32)
+    format!("g{:016x}", crate::tree_sync::random_u64())
 }
 
 impl GossipTreeSync {

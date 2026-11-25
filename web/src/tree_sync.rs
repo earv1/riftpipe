@@ -596,9 +596,18 @@ pub(crate) fn is_tombstoned(path: &str) -> Option<bool> {
     SYNC.with(|c| c.borrow().as_ref().map(|s| s.syncer.borrow().is_tombstoned(path)))
 }
 
+/// 64 random bits from two `Math.random` draws (32 bits each). Session agents use it: they
+/// are also WAL writer ids, which stay in a log forever, so two sessions colliding (an
+/// accidental equivocation) must be negligible.
+pub(crate) fn random_u64() -> u64 {
+    let half = || (js_sys::Math::random() * 4_294_967_296.0) as u64;
+    (half() << 32) | half()
+}
+
 /// A unique per-peer agent id (a shared id would corrupt the CRDT).
+/// 64-bit (see [`random_u64`]).
 fn make_agent() -> String {
-    format!("p{:08x}", (js_sys::Math::random() * 4_294_967_296.0) as u32)
+    format!("p{:016x}", random_u64())
 }
 
 /// Syncs a file tree over *either* transport. Local pushes are serialized to
@@ -777,6 +786,15 @@ mod tests {
         match prior {
             Some(p) => store.set_item(LEGACY_ROOT_DECISION_KEY, &p).unwrap(),
             None => store.remove_item(LEGACY_ROOT_DECISION_KEY).unwrap(),
+        }
+    }
+
+    /// Session agents (the WAL writer ids, which stay in a log forever) are 64-bit random.
+    #[wasm_bindgen_test]
+    fn session_agents_are_64_bit() {
+        for (a, prefix) in [(make_agent(), 'p'), (crate::gossip::gossip_agent(), 'g')] {
+            assert_eq!(a.len(), 17, "{a}");
+            assert!(a.starts_with(prefix) && a[1..].bytes().all(|b| b.is_ascii_hexdigit()), "{a}");
         }
     }
 

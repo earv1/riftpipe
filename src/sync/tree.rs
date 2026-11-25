@@ -270,7 +270,7 @@ impl Outbound {
 impl TreePeer {
     pub fn new() -> Self {
         TreePeer {
-            syncer: Syncer::new(format!("n{:08x}", rand::random::<u32>())),
+            syncer: Syncer::new(format!("n{:016x}", rand::random::<u64>())),
             seen: HashMap::new(),
             parked_reported: HashSet::new(),
             failed_writes: HashMap::new(),
@@ -2499,6 +2499,19 @@ mod tests {
 
     fn at_lines(text: &str) -> usize {
         text.lines().filter(|l| l.starts_with('@')).count()
+    }
+
+    /// Session agents (also the WAL writer ids, which stay in a log forever) are 64-bit random:
+    /// a collision between two sessions' ids would be an accidental equivocation.
+    #[test]
+    fn session_writer_ids_are_64_bit() {
+        let mut p = TreePeer::new();
+        let Some(SyncMsg::WalFrames { frames, .. }) = p.syncer.local_wal("x.wal", &["a"]) else {
+            panic!("expected WalFrames")
+        };
+        let w = &frames[0].writer;
+        assert_eq!(w.len(), 17, "n + 16 hex digits: {w}");
+        assert!(w.starts_with('n') && w[1..].bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
