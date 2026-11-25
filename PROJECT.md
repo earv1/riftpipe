@@ -90,6 +90,15 @@ src/:
   TypeScript domain over the wasm file API, in the page.
 
 ## What's done
+- **wal-db over the tree/mesh — browser peers speak WAL (roadmap item 6):** a
+  `*.wal` path is an append-only log (protocol v7, `SyncMsg::WalFrames` = index 10):
+  frames are the synced state, the file holds them in agreed order as
+  `@writer seq deps payload` lines, a raw `>>` line is a local append, views are
+  folded locally and never synced; logs are never tombstoned. Native
+  (`src/sync/tree.rs`), browser (`walAppend`/`walEntries`), `examples/db.sh`
+  (`append`/`view`), and kanban votes (`votes.wal`, a 👍 per card) — proved by
+  `run-wal-votes.sh` (browser↔CLI) and `tests/mesh.rs::mesh_wal_appends_*`.
+  *Resume:* design + known limits in `docs/planned/wal-db.md`.
 - **Folder sync — CLI-wired (DESIGN §17):** `share <dir>` /
   `join <ticket> <dir>` sync a whole tree; each file gets the algorithm
   `riftpipe.toml` assigns (glob → `Kind`). Multiplexed reconnecting session
@@ -211,6 +220,8 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
 1. ~~Finish `wal-db`~~ — *done:* core primitive + the real `Kind::WalDb`
    folder-mode adapter (postcard-framed frames, push + reconcile, linearized
    materialization). Remaining design nuance lives in the roadmap.
+   Browser peers speak it too (tree dialect `.wal`, v7). Next: WAL compaction
+   (logs + per-session writer lists grow) and the DB binding (item 7) on top.
 2. **Implement `image`** (tile merge) — eg-walker is the wrong granularity for
    pixels.
 3. ~~**Per-resource backing in the manifest**~~ — *done* (roadmap item 18).

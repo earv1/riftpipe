@@ -30,6 +30,9 @@ Companion design docs (co-located here):
 A working vertical slice over a board *directory* (no SQLite, no new sync engine):
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
+- **Votes:** a 👍 button per card; state is the append-only `votes.wal` log (a
+  riftpipe `.wal` WAL — one frame per vote, synced browser ↔ CLI in one agreed
+  order), the count a local view (`src/votes.ts`; `e2e/run-wal-votes.sh`).
 - **Ticket detail drawer:** live (debounce-free) title + description editing with
   clobber-safety; comments (one file each under `comments/`, conflict-free), shown
   with relative times (local date-time on hover).

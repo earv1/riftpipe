@@ -12,6 +12,7 @@ code. (For why not SQLite/cr-sqlite, see
 <board>/
   riftpipe.toml                  # the manifest (globs -> algorithm)
   board.md                       # columns: names + order, board title
+  votes.wal                      # 👍 votes: an append-only WAL log (one frame per vote)
   tickets/
     <ticket-id>/                 # one folder per ticket (card)
       card.md                    # title + markdown description (prose)
@@ -26,6 +27,17 @@ code. (For why not SQLite/cr-sqlite, see
 
 `<ticket-id>` is a client-generated stable id (e.g. `tk_8f3a`), so it never
 collides on merge and a move/edit always refers to the same ticket.
+
+## Votes
+
+`votes.wal` is a riftpipe **`.wal` log** (`docs/planned/wal-db.md`): each 👍 click
+appends one frame with payload `{"card":"<ticket-id>"}` (`walAppend`). The log is
+the synced **state** — append-only, never deleted, every peer holding the frames in
+one agreed order. The per-card count is a **view**: `votes.ts`'s `tallyVotes` folds
+`walEntries("votes.wal")` on every refresh; it is never written to a synced file.
+From a CLI peer, `echo '{"card":"tk_8f3a"}' >> votes.wal` is a vote too. Votes for a
+deleted card are ignored by the view (un-voting would be a frame the reducer
+understands — not built).
 
 ## Why prose and structure are separate files
 

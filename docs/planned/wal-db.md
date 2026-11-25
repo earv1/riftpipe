@@ -23,6 +23,8 @@ linearization of logs, not text merge.
 - **Linearize** — fold the DAG into one **total order**, deterministically:
   1. respect causality (a frame comes after all its `deps`);
   2. break concurrency ties by `(writer, seq)` — a fixed total order over writers.
+  Only causally complete frames are emitted — every dep, and the writer's previous
+  seq, held — so a frame that arrives ahead of a lost predecessor waits (`pending`).
   This is order-independent + idempotent: two replicas with the same frame *set*
   produce the identical sequence, regardless of arrival order. Convergence for N
   writers, same as the CRDT (a total order on writers → one linearization).
@@ -30,16 +32,87 @@ linearization of logs, not text merge.
   (rows → a table, ops → a document). Riftpipe ships the ordering; the reducer is
   the app's (the DB-rows-as-documents pattern generalized).
 
+## State vs view
+
+- **State (synced)** — the frames. The `Syncer` holds them per `.wal` path and peers
+  exchange them as `SyncMsg::WalFrames`.
+- **The file** — a `.wal` file (on disk, or in the browser's OPFS) holds the frames in
+  their agreed (linearized) order as UTF-8 lines. It is always rebuilt from the frames.
+- **View (never synced)** — an app's reducer folds the frames in that order (kanban:
+  the 👍 count per card). Views live in memory, in a dot-path, or on stdout — never in
+  a synced file. Same frame set → same order → same view.
+
+## Tree dialect (`.wal`)
+
+A path ending in `.wal` is a WAL resource on the tree dialect
+(`core::sync::is_wal_path`, checked before `is_text_path`). The line format (core
+owns it — `core::wal::{encode_line, parse_lines}`) keeps the log readable and
+`jq`/`grep`-able:
+
+- A **frame line** is `@<writer> <seq> <deps> <payload>`. `deps` is `-` or a
+  comma-joined list of `writer:seq`; the payload is the rest of the line, verbatim.
+- A **raw line** is any non-empty, newline-terminated line not starting with `@` — a
+  *local append*. The driver frames it under this peer's writer id and rewrites the
+  file, so "snapshot is the interface" holds: `echo '{"card":"x"}' >> votes.wal`.
+- A leading `\` escapes a raw payload that itself starts with `@` or `\`.
+- An **unterminated last line** (a torn or in-progress append) is kept as-is at the end.
+- A malformed `@` line is dropped.
+- Payloads are UTF-8, one line (no `\n`/`\r`), at most 16 KiB; writer ids match
+  `[A-Za-z0-9_.~-]{1,64}`; seq ≤ `u32::MAX`; at most 64 deps. The writer id is the
+  session's sync agent (random per session, so seqs are never reused).
+
+`examples/db.sh` shows it from a shell (`append` / `view`); the browser has
+`walAppend(path, payload)` / `walEntries(path)` (`writeFile` on a `.wal` path is
+observed as a snapshot — the log only grows).
+
 ## Transport
 
-Today frames ride folder mode's strategy channel (`StratAdvert`/`StratDelta`)
-between native peers. Planned: broadcast new frames over the mesh too, catching
-a new neighbor up by `(writer, seq)` gaps.
+- **Folder mode** — frames ride the strategy channel (`StratAdvert`/`StratDelta`)
+  between native folder peers (`Kind::WalDb`, binary payloads).
+- **Tree/mesh** (native and browser) — a local append is broadcast as
+  `SyncMsg::WalFrames { path, frames }` (wire index 10, protocol v7).
+- **Anti-entropy** — a `.wal` path's entry in `Hello.versions` carries its per-writer
+  **contiguous** watermarks (the highest seq with every earlier seq held). A peer
+  answers with every frame past them, so a frame lost on the mesh is re-sent until the
+  gap fills. Frames above a gap are held but not linearized (they wait on their
+  causal predecessors).
+- **Catch-up** — `full_state` carries every frame of every log (batches of 256), so a
+  new neighbor or a restarted peer catches up.
+- **Equivocation** — two different frames claiming one `(writer, seq)`: the smaller
+  postcard encoding wins on every replica.
+
+## Claimed boards
+
+`WalFrames` is a plain `SyncMsg`, so on a claimed (restricted) board it is signed and
+sealed like all content, and unsigned or unauthorized copies are dropped
+(`tree::tests::restricted_board_seals_wal_frames`).
+
+## Deletes
+
+`.wal` logs are **append-only and never tombstoned**: `local_delete` refuses, an
+incoming `Delete`/`Restore`/`TextDelta`/`Resync`/`Lww` naming a `.wal` path is
+ignored, a deleted file is rewritten from the frames (native) and `deleteFile` is an
+error (browser). To delete state, append a frame your reducer understands.
+
+## Known limits
+
+- No compaction: logs and per-session writer lists grow, and so does the `Hello` entry.
+- Native rewrite race: an append landing between the driver's re-read and its rename
+  can be lost (a microsecond window, the same class as text merges).
+- A failed `.wal` write that is retried can duplicate raw lines appended since (fails
+  toward duplication, never loss).
+- Writer ids are not bound to device ids on claimed boards (any member can write as any
+  writer id).
+- A re-ordering arrival forces a full re-fold of the view.
+- The legacy WebRTC path frames appends but has no records or reconnection.
+- v6 peers don't take part in WAL sync (they skip `WalFrames`; their anti-entropy
+  retries on the `.wal` Hello entry are bounded by the 128 s backoff).
 
 ## Status
 
 - [x] `core::wal` — `Frame`, `Wal`, `Replica`, `linearize()` (`core/src/wal.rs`).
 - [x] Missing-frame catch-up — in folder mode, per-writer watermarks (`src/sync/algo/wal.rs`).
 - [x] A folder-mode resource kind (`Kind::WalDb`, `algo = "wal-db"` in `riftpipe.toml`).
-- [ ] A `core::sync` resource kind, so browser (tree/mesh) peers speak WAL.
+- [x] A `core::sync` resource kind, so browser (tree/mesh) peers speak WAL — the tree
+  dialect `.wal` (`SyncMsg::WalFrames`, `Syncer::{local_wal, wal_observe}`).
 - [ ] The DB binding (rows-as-documents) on top.
