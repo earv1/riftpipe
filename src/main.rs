@@ -351,7 +351,16 @@ async fn main() {
             use riftpipe::net::pkarr_relay::LocalPkarrRelay;
             let port = flag_value(&args, "--port").and_then(|v| v.parse().ok()).unwrap_or(0u16);
             let bind = flag_value(&args, "--bind").unwrap_or_else(|| "127.0.0.1".into());
-            match LocalPkarrRelay::spawn(&format!("{bind}:{port}")) {
+            let addr = format!("{bind}:{port}");
+            if !riftpipe::net::pkarr_relay::is_loopback_bind(&addr) {
+                eprintln!(
+                    "[pkarr-relay] warning: binding {addr} beyond loopback — this is an in-memory test/self-hosting \
+                     relay (no auth, no persistence; anyone who can reach it can store up to {} records and \
+                     sees the IPs of peers that use it)",
+                    riftpipe::net::pkarr_relay::MAX_ENTRIES
+                );
+            }
+            match LocalPkarrRelay::spawn(&addr) {
                 Ok(r) => {
                     println!("{}", r.url());
                     eprintln!("[pkarr-relay] listening on {} (in-memory, no DHT) — ^C to stop", r.url());
