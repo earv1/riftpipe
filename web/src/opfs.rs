@@ -555,6 +555,8 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
             Some(Restored::Unusable) | None => {
                 if is_text_path(&path) {
                     let _ = syncer.local_text(&path, &String::from_utf8_lossy(&bytes));
+                } else if riftpipe_core::sync::is_image_path(&path) {
+                    let _ = syncer.local_image(&path, &bytes);
                 } else {
                     let _ = syncer.local_lww(&path, bytes, now);
                 }

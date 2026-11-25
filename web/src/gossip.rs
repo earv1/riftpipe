@@ -1602,6 +1602,18 @@ impl GossipTreeSync {
         }
     }
 
+    /// A local `.png` write: its changed tiles, swarm-wide (an undecodable file ships nothing).
+    pub fn push_image(&self, path: &str, bytes: &[u8]) {
+        let msg = self.syncer.borrow_mut().local_image(path, bytes);
+        if let Some(msg) = msg {
+            save_local_record(self.topic, &self.syncer, path, bytes);
+            let mm = self.auth.borrow().sign(msg);
+            if let Some(mm) = mm {
+                self.out.swarm(&mm);
+            }
+        }
+    }
+
     pub fn push_lww(&self, path: &str, bytes: &[u8]) {
         let now = js_sys::Date::now() as u64;
         let msg = self.syncer.borrow_mut().local_lww(path, bytes.to_vec(), now);
@@ -1876,6 +1888,17 @@ pub(crate) fn try_push_text(path: &str, content: &str) -> bool {
     GOSSIP.with(|c| match c.borrow().as_ref() {
         Some(bs) => {
             bs.push_text(path, content);
+            true
+        }
+        None => false,
+    })
+}
+
+/// Route an image push to the mesh if active; `true` if it was handled.
+pub(crate) fn try_push_image(path: &str, bytes: &[u8]) -> bool {
+    GOSSIP.with(|c| match c.borrow().as_ref() {
+        Some(bs) => {
+            bs.push_image(path, bytes);
             true
         }
         None => false,

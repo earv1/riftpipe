@@ -460,16 +460,31 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 
 /// Push one file's new content to peers — mesh if active, else the
 /// point-to-point link (no-op if neither is connected). THE app-facing entry:
-/// the text-vs-LWW channel is chosen by the library's single classification
-/// rule (`core::sync::is_text_path`), the same one the native CLI and
+/// the text / image / LWW channel is chosen by the library's single classification
+/// rule (`core::sync::is_text_path` / `is_image_path`), the same one the native CLI and
 /// `prime_all` use — an app never picks a channel, so it can never diverge
 /// from what a UI-less CLI peer does with the same path.
 pub fn push(path: &str, bytes: &[u8]) {
     if riftpipe_core::sync::is_text_path(path) {
         push_text(path, &String::from_utf8_lossy(bytes));
+    } else if riftpipe_core::sync::is_image_path(path) {
+        push_image(path, bytes);
     } else {
         push_lww(path, bytes);
     }
+}
+
+/// Image-channel push (mesh if active, else link): the changed tiles of a `.png`.
+/// Crate-internal: callers go through [`push`] so classification stays single-sourced.
+pub(crate) fn push_image(path: &str, bytes: &[u8]) {
+    if crate::gossip::try_push_image(path, bytes) {
+        return;
+    }
+    SYNC.with(|c| {
+        if let Some(s) = c.borrow().as_ref() {
+            s.push_image(path, bytes);
+        }
+    });
 }
 
 /// Text-channel push (mesh if active, else link). Crate-internal: callers go
@@ -624,6 +639,13 @@ impl TreeSync {
         let now = js_sys::Date::now() as u64;
         let msg = self.syncer.borrow_mut().local_lww(path, bytes.to_vec(), now);
         self.send(&msg);
+    }
+
+    pub fn push_image(&self, path: &str, bytes: &[u8]) {
+        let msg = self.syncer.borrow_mut().local_image(path, bytes);
+        if let Some(msg) = msg {
+            self.send(&msg);
+        }
     }
 
     pub fn push_delete(&self, path: &str) {
