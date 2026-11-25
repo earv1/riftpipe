@@ -1603,7 +1603,7 @@ impl GossipTreeSync {
                                 for msg in acc.read_only {
                                     let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct).and_then(|c| c.from_reader(view_only));
                                     if let Some(c) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, c.consistent());
+                                        ae.on_hello(js_sys::Date::now() as u64, from, c);
                                     }
                                     let replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
                                     for r in replies {
