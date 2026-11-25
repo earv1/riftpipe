@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::image::{ImageSv, TileImage};
 use crate::text::EgWalkerText;
 
 /// THE text-vs-LWW classification: `.md` files merge as text CRDTs, everything
@@ -26,6 +27,14 @@ use crate::text::EgWalkerText;
 /// apps never pick a channel themselves.
 pub fn is_text_path(path: &str) -> bool {
     path.ends_with(".md")
+}
+
+/// THE image classification, the third part of the single rule (text `.md`, image `.png`,
+/// everything else LWW): `.png` files (any case) merge as tile images
+/// ([`TileImage`]) on the strategy channel (`StratAdvert`/`StratDelta`), never as
+/// whole-file `Lww`. Every peer must agree, so drivers and the browser call this.
+pub fn is_image_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".png")
 }
 
 /// The file name (no extension) a driver stores `path`'s durable record under:
@@ -62,6 +71,9 @@ pub enum DurableKind {
     TextReborn { ops: Vec<u8>, superseded: Vec<u64>, past: Vec<PastTomb> },
     /// APPENDED: an LWW file re-created after deletion(s) `superseded`.
     LwwReborn { version: u64, superseded: Vec<u64> },
+    /// APPENDED (v7): an image path's tile state (`TileImage::encode_state`) plus the deletion
+    /// ids it overrules (empty unless re-created). `disk` = blake3 of its canonical PNG.
+    Image { state: Vec<u8>, superseded: Vec<u64> },
 }
 
 /// What [`Syncer::restore`] found.
@@ -103,7 +115,8 @@ pub enum Restored {
 /// those frames and skips them, so it never authorizes a passkey-linked device (and
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7: `.png` files (`is_image_path`) sync as tile images on the existing strategy-channel variants (`StratAdvert` = an `image::ImageSv`, `StratDelta` = a tile patch), which the tree/mesh dialect now speaks for image paths, instead of whole-file `Lww`. No new variants. A v6 peer ignores the strategy messages and still sends `Lww` for its `.png` writes, which v7 ignores, so images don't sync across v6/v7 — the bump surfaces that.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -159,10 +172,13 @@ pub enum SyncMsg {
     /// a version vector, block checksums, a WAL watermark). `reply: true` asks
     /// the peer to advertise back (sent on connect, local change, heartbeat);
     /// `reply: false` is that answer, so the exchange can't ping-pong forever.
-    /// [`Syncer`] ignores these — the workspace/strategy layer drives them.
+    /// [`Syncer`] ignores these except for image paths ([`is_image_path`]): the tree `Syncer`
+    /// handles them for image paths only (`sv` = an `image::ImageSv`); otherwise the
+    /// workspace/strategy layer drives them.
     StratAdvert { path: String, sv: Vec<u8>, reply: bool },
     /// A strategy-channel delta for `path`, opaque to the wire: whatever the
-    /// resource's algorithm `merge`s (rsync token stream, WAL frames, …).
+    /// resource's algorithm `merge`s (rsync token stream, WAL frames, …). The tree
+    /// `Syncer` handles them for image paths only (`bytes` = a `TileImage` patch).
     StratDelta { path: String, bytes: Vec<u8> },
     /// "I speak protocol `proto`" — sent alongside the connect handshake so
     /// the driver can warn when the peer's version differs. [`Syncer`]
@@ -594,10 +610,12 @@ pub struct PastTomb {
 }
 
 /// A deleted path's state: its tombstone plus, for text, the deleted doc (so a stale copy of the
-/// same doc is recognized as already-seen, and genuinely new ops revive it with full history).
+/// same doc is recognized as already-seen, and genuinely new ops revive it with full history) and,
+/// for an image, the deleted tile image (so a stale copy dominated by it only re-asserts).
 struct Tomb {
     t: TreeTombstone,
     doc: Option<EgWalkerText>,
+    img: Option<TileImage>,
 }
 
 /// A file-level effect of [`Syncer::receive`] for the driver to apply on disk.
@@ -653,6 +671,8 @@ pub struct Syncer {
     /// is answered with that round's own `Delete`, which the holder can judge. Kept across later
     /// deletes and re-creations.
     past: HashMap<String, Vec<PastTomb>>,
+    /// Per image path ([`is_image_path`]): its tile image, synced on the strategy channel.
+    images: HashMap<String, TileImage>,
 }
 
 impl Syncer {
@@ -669,6 +689,7 @@ impl Syncer {
             tombs: HashMap::new(),
             rebirths: 0,
             past: HashMap::new(),
+            images: HashMap::new(),
         }
     }
 
@@ -755,6 +776,10 @@ impl Syncer {
         // LWW, their side.
         let their_lww: HashMap<String, u64> = lww_versions.iter().cloned().collect();
         for (path, v) in &their_lww {
+            // A v6 peer's `.png` rides `Lww`, which v7 ignores: never "they_ahead".
+            if is_image_path(path) {
+                continue;
+            }
             if let Some(tomb) = self.tombs.get(path) {
                 cmp.we_ahead = true;
                 cmp.they_ahead |= *v > tomb.t.version;
@@ -819,7 +844,7 @@ impl Syncer {
         Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
     }
 
-    /// Full self-contained state of every text doc, LWW file and tombstone (a `Delete` per deleted
+    /// Full self-contained state of every text doc, LWW file, image and tombstone (a `Delete` per deleted
     /// path, last, sorted) — broadcast to a newly-joined neighbor (gossip has no per-peer delta) so
     /// it catches up + merges.
     pub fn full_state(&self) -> Vec<SyncMsg> {
@@ -836,6 +861,9 @@ impl Syncer {
             })
             .collect();
         msgs.extend(self.lww_updates_for(&HashMap::new()));
+        let mut images: Vec<&String> = self.images.keys().collect();
+        images.sort();
+        msgs.extend(images.into_iter().filter_map(|path| self.full_msg(path)));
         let mut deleted: Vec<&String> = self.tombs.keys().collect();
         deleted.sort();
         msgs.extend(deleted.into_iter().map(|path| self.tomb_msg(path)));
@@ -861,6 +889,37 @@ impl Syncer {
         entry.1 = bytes.clone();
         self.generation += 1;
         SyncMsg::Lww { path: path.to_string(), version: entry.0, bytes }
+    }
+
+    /// Record a local image write ([`is_image_path`]): observe the file's pixels and return the
+    /// changed tiles as a `StratDelta` patch. `None` for a dot/escaping path, undecodable bytes
+    /// (not a PNG within the size caps — no state is created) or unchanged pixels. Re-creating a
+    /// tombstoned path starts a fresh image whose clock is past the deleted one's, so its tiles
+    /// beat every tile the deleted image held.
+    pub fn local_image(&mut self, path: &str, bytes: &[u8]) -> Option<SyncMsg> {
+        if !deletable_path(path) {
+            return None;
+        }
+        if let Some(tomb) = self.tombs.get(path) {
+            let mut fresh = TileImage::new();
+            fresh.raise_clock(tomb.t.version);
+            if !fresh.observe(bytes) {
+                return None;
+            }
+            self.untomb(path);
+            self.images.insert(path.to_string(), fresh);
+        } else {
+            let e = self.images.entry(path.to_string()).or_default();
+            if !e.observe(bytes) {
+                if e.is_empty() && e.full_patch().is_none() {
+                    self.images.remove(path);
+                }
+                return None;
+            }
+        }
+        self.generation += 1;
+        let bytes = self.images.get_mut(path)?.take_push()?;
+        Some(SyncMsg::StratDelta { path: path.to_string(), bytes })
     }
 
     /// The durable record for `path` (None if we hold no state for it). Call after
@@ -893,8 +952,19 @@ impl Syncer {
                 disk: *blake3::hash(bytes).as_bytes(),
             });
         }
+        if let Some(img) = self.images.get(path) {
+            return Some(DurablePath {
+                path: path.to_string(),
+                kind: DurableKind::Image { state: img.encode_state(), superseded: superseded.unwrap_or_default() },
+                disk: *blake3::hash(&img.materialize()).as_bytes(),
+            });
+        }
         if let Some(tomb) = self.tombs.get(path) {
-            let ops = tomb.doc.as_ref().map(|d| d.encode_full()).unwrap_or_default();
+            let ops = match (&tomb.img, &tomb.doc) {
+                (Some(img), _) => img.encode_state(),
+                (None, Some(d)) => d.encode_full(),
+                (None, None) => Vec::new(),
+            };
             return Some(DurablePath {
                 path: path.to_string(),
                 kind: DurableKind::Deleted { tomb: tomb.t.clone(), ops, past },
@@ -914,6 +984,7 @@ impl Syncer {
         if !deletable_path(&rec.path)
             || self.docs.contains_key(&rec.path)
             || self.lww.contains_key(&rec.path)
+            || self.images.contains_key(&rec.path)
             || self.tombs.contains_key(&rec.path)
         {
             return Restored::Unusable;
@@ -927,23 +998,31 @@ impl Syncer {
             DurableKind::LwwReborn { version, superseded } => {
                 self.restore_lww(rec.path, version, superseded, rec.disk, file, now)
             }
+            DurableKind::Image { state, superseded } => self.restore_image(rec.path, state, superseded, rec.disk, file),
             DurableKind::Deleted { tomb, ops, past } => {
                 if !past.is_empty() {
                     self.past.insert(rec.path.clone(), past);
                 }
-                let doc = if ops.is_empty() {
-                    None
+                if is_image_path(&rec.path) {
+                    let img = if ops.is_empty() { None } else { TileImage::decode_state(&ops) };
+                    self.bury_image(&rec.path, tomb, img);
                 } else {
-                    let mut d = EgWalkerText::new(&self.agent);
-                    (d.merge(&ops) && d.origin().is_some()).then_some(d)
-                };
-                self.bury(&rec.path, tomb, doc);
+                    let doc = if ops.is_empty() {
+                        None
+                    } else {
+                        let mut d = EgWalkerText::new(&self.agent);
+                        (d.merge(&ops) && d.origin().is_some()).then_some(d)
+                    };
+                    self.bury(&rec.path, tomb, doc);
+                }
                 let Some(file) = file else {
                     self.generation += 1;
                     return Restored::Clean;
                 };
                 let msg = if is_text_path(&rec.path) {
                     self.local_text(&rec.path, &String::from_utf8_lossy(file))
+                } else if is_image_path(&rec.path) {
+                    self.local_image(&rec.path, file)
                 } else {
                     Some(self.local_lww(&rec.path, file.to_vec(), now))
                 };
@@ -1009,7 +1088,8 @@ impl Syncer {
         file: Option<&[u8]>,
         now: u64,
     ) -> Restored {
-        if is_text_path(&path) {
+        // An image path's v6 `Lww` record is dropped: the file is treated as new.
+        if is_text_path(&path) || is_image_path(&path) {
             return Restored::Unusable;
         }
         let Some(file) = file else {
@@ -1029,6 +1109,47 @@ impl Syncer {
         }
         self.lww.insert(path.clone(), (version, Vec::new()));
         Restored::Changed(self.local_lww(&path, file.to_vec(), now))
+    }
+
+    /// A restored `Image` record: rebuild the tile image from `state`, then reconcile it with
+    /// `file`. No file means the path was deleted while we were down (tombstoned as a live
+    /// `local_delete` would). A file whose pixels match (even if its bytes don't — the record's
+    /// `disk` is the canonical re-encode) is `Clean`.
+    fn restore_image(
+        &mut self,
+        path: String,
+        state: Vec<u8>,
+        superseded: Vec<u64>,
+        disk: [u8; 32],
+        file: Option<&[u8]>,
+    ) -> Restored {
+        if !is_image_path(&path) {
+            return Restored::Unusable;
+        }
+        let Some(img) = TileImage::decode_state(&state) else {
+            return Restored::Unusable;
+        };
+        if !superseded.is_empty() {
+            self.superseded.insert(path.clone(), superseded);
+        }
+        self.images.insert(path.clone(), img);
+        let Some(file) = file else {
+            return match self.local_delete(&path) {
+                Some(m) => Restored::Deleted(m),
+                None => Restored::Unusable,
+            };
+        };
+        if *blake3::hash(file).as_bytes() == disk {
+            self.generation += 1;
+            return Restored::Clean;
+        }
+        match self.local_image(&path, file) {
+            Some(m) => Restored::Changed(m),
+            None => {
+                self.generation += 1;
+                Restored::Clean
+            }
+        }
     }
 
     /// The live-state merge (no tombstones involved): returns `(bytes to persist, messages to send
@@ -1202,6 +1323,10 @@ impl Syncer {
     /// content. `generation` moves once per tombstone change (`save` set), never on a re-assert.
     pub fn receive(&mut self, msg: SyncMsg) -> Applied {
         let applied = match msg {
+            // Image paths ride the strategy channel; a v6 sender's whole-file `Lww` is ignored.
+            SyncMsg::StratDelta { path, bytes } if is_image_path(&path) => self.image_delta(path, &bytes),
+            SyncMsg::StratAdvert { path, sv, reply } if is_image_path(&path) => self.image_advert(path, &sv, reply),
+            SyncMsg::Lww { path, .. } if is_image_path(&path) => return Applied::default(),
             SyncMsg::Delete { path, ids, seen, origin, vv, version } => {
                 self.remote_delete(path, ids, seen, origin, vv, version)
             }
@@ -1225,6 +1350,16 @@ impl Syncer {
                 named.dedup();
                 let (_, mut replies) = self.apply_live(SyncMsg::Hello { versions, lww_versions });
                 replies.extend(named.iter().map(|p| self.tomb_msg(p)));
+                // Images aren't in the Hello inventory: answer with a digest per held image, so a
+                // peer that differs asks for our grid (and a dropped tile delta gets repaired).
+                let mut images: Vec<(&String, &TileImage)> =
+                    self.images.iter().filter(|(_, img)| !img.is_empty()).collect();
+                images.sort_by(|a, b| a.0.cmp(b.0));
+                replies.extend(images.into_iter().map(|(p, img)| SyncMsg::StratAdvert {
+                    path: p.clone(),
+                    sv: img.sv_digest(),
+                    reply: true,
+                }));
                 return Applied { replies, ..Default::default() };
             }
             other => {
@@ -1266,19 +1401,24 @@ impl Syncer {
         if self.tombs.contains_key(path) {
             return Some(self.tomb_msg(path));
         }
-        if !self.docs.contains_key(path) && !self.lww.contains_key(path) {
+        if !self.docs.contains_key(path) && !self.lww.contains_key(path) && !self.images.contains_key(path) {
             return None;
         }
         let prior = self.superseded.remove(path).unwrap_or_default();
-        let (fp, origin, vv, version, doc) = match self.drop_live(path) {
-            (Some(d), _) => {
-                (fingerprint(d.content().as_bytes()), d.origin(), d.version_vector(), 0, Some(d))
+        let (fp, origin, vv, version, doc, img) = match self.drop_live(path) {
+            (Some(d), _, _) => {
+                (fingerprint(d.content().as_bytes()), d.origin(), d.version_vector(), 0, Some(d), None)
             }
-            (None, Some((version, bytes))) => (fingerprint(&bytes), None, Vec::new(), version, None),
-            (None, None) => unreachable!("held state checked above"),
+            (None, Some((version, bytes)), _) => (fingerprint(&bytes), None, Vec::new(), version, None, None),
+            (None, None, Some(img)) => (img.fingerprint(), None, Vec::new(), img.clock(), None, Some(img)),
+            (None, None, None) => unreachable!("held state checked above"),
         };
         let ids = vec![tree_deletion_id(path, &fp, &prior)];
-        self.bury(path, TreeTombstone { ids, seen: vec![fp], origin, vv, version, prior }, doc);
+        let t = TreeTombstone { ids, seen: vec![fp], origin, vv, version, prior };
+        match img {
+            Some(img) => self.bury_image(path, t, Some(img)),
+            None => self.bury(path, t, doc),
+        }
         self.generation += 1;
         Some(self.tomb_msg(path))
     }
@@ -1312,16 +1452,20 @@ impl Syncer {
         Some(tomb)
     }
 
-    /// Forget `path`'s live state; returns the dropped text doc and LWW entry.
-    fn drop_live(&mut self, path: &str) -> (Option<EgWalkerText>, Option<(u64, Vec<u8>)>) {
+    /// Forget `path`'s live state; returns the dropped text doc, LWW entry and tile image.
+    fn drop_live(&mut self, path: &str) -> (Option<EgWalkerText>, Option<(u64, Vec<u8>)>, Option<TileImage>) {
         self.peer_vv.remove(path);
         self.resync.remove(path);
         self.parked.remove(path);
-        (self.docs.remove(path), self.lww.remove(path))
+        (self.docs.remove(path), self.lww.remove(path), self.images.remove(path))
     }
 
     fn bury(&mut self, path: &str, t: TreeTombstone, doc: Option<EgWalkerText>) {
-        self.tombs.insert(path.to_string(), Tomb { t, doc });
+        self.tombs.insert(path.to_string(), Tomb { t, doc, img: None });
+    }
+
+    fn bury_image(&mut self, path: &str, t: TreeTombstone, img: Option<TileImage>) {
+        self.tombs.insert(path.to_string(), Tomb { t, doc: None, img });
     }
 
     /// `path`'s `Delete`; the caller ensures `path` is tombstoned.
@@ -1368,6 +1512,9 @@ impl Syncer {
                 vv: doc.version_vector(),
                 origin: doc.origin(),
             });
+        }
+        if let Some(img) = self.images.get(path) {
+            return img.full_patch().map(|bytes| SyncMsg::StratDelta { path: path.to_string(), bytes });
         }
         let (version, bytes) = self.lww.get(path)?;
         Some(SyncMsg::Lww { path: path.to_string(), version: *version, bytes: bytes.clone() })
@@ -1461,7 +1608,7 @@ impl Syncer {
         }
 
         // Never held: remember the tombstone, leave the disk alone.
-        if !self.docs.contains_key(&path) && !self.lww.contains_key(&path) {
+        if !self.docs.contains_key(&path) && !self.lww.contains_key(&path) && !self.images.contains_key(&path) {
             let prior = self.superseded.remove(&path).unwrap_or_default();
             self.bury(&path, TreeTombstone { ids, seen, origin, vv, version, prior }, None);
             return Applied { save: Some(path), ..Default::default() };
@@ -1469,16 +1616,17 @@ impl Syncer {
 
         // Live: delete only if we provably hold nothing the deleter hadn't seen. An empty doc
         // (no ops, no origin) holds nothing at all.
-        let stale = match self.docs.get(&path) {
-            Some(d) => {
-                d.origin().is_none()
-                    || (d.origin() == origin && seen_by(d, &vv))
-                    || seen.contains(&fingerprint(d.content().as_bytes()))
-            }
-            None => {
-                let (mine, bytes) = &self.lww[&path];
-                *mine <= version || seen.contains(&fingerprint(bytes))
-            }
+        let stale = if let Some(d) = self.docs.get(&path) {
+            d.origin().is_none()
+                || (d.origin() == origin && seen_by(d, &vv))
+                || seen.contains(&fingerprint(d.content().as_bytes()))
+        } else if let Some((mine, bytes)) = self.lww.get(&path) {
+            *mine <= version || seen.contains(&fingerprint(bytes))
+        } else {
+            // An image is judged by its pixels only: its tile clock says nothing about what the
+            // deleter saw (a stale holder answers with its state and the deleter re-asserts).
+            let img = &self.images[&path];
+            img.is_empty() || seen.contains(&img.fingerprint())
         };
         if !stale {
             // Our concurrent edit wins: answer with it.
@@ -1487,7 +1635,17 @@ impl Syncer {
         let prior = self.superseded.remove(&path).unwrap_or_default();
         let mut t = TreeTombstone { ids, seen, origin, vv, version, prior };
         let kept = match self.drop_live(&path) {
-            (Some(d), _) => {
+            (None, None, Some(img)) => {
+                push_absent(&mut t.seen, img.fingerprint(), TREE_SEEN_CAP);
+                t.version = t.version.max(img.clock());
+                self.bury_image(&path, t, Some(img));
+                return Applied {
+                    change: Some(Change::Remove { path: path.clone() }),
+                    replies: Vec::new(),
+                    save: Some(path),
+                };
+            }
+            (Some(d), _, _) => {
                 push_absent(&mut t.seen, fingerprint(d.content().as_bytes()), TREE_SEEN_CAP);
                 if d.origin().is_some() && d.origin() == t.origin {
                     union_tips(&mut t.vv, &d.version_vector());
@@ -1496,12 +1654,12 @@ impl Syncer {
                     None
                 }
             }
-            (None, Some((mine, bytes))) => {
+            (None, Some((mine, bytes)), _) => {
                 push_absent(&mut t.seen, fingerprint(&bytes), TREE_SEEN_CAP);
                 t.version = t.version.max(mine);
                 None
             }
-            (None, None) => None,
+            (None, None, None) => None,
         };
         self.bury(&path, t, kept);
         Applied { change: Some(Change::Remove { path: path.clone() }), replies: Vec::new(), save: Some(path) }
@@ -1577,6 +1735,92 @@ impl Syncer {
         }
         self.untomb(&path);
         self.revive_text(path, fresh, &vv)
+    }
+
+    /// A tile patch for an image path: merge it; write the file only when the pixels changed.
+    fn image_delta(&mut self, path: String, bytes: &[u8]) -> Applied {
+        if !deletable_path(&path) {
+            return Applied::default();
+        }
+        if self.tombs.contains_key(&path) {
+            return self.image_for_tomb(path, bytes);
+        }
+        let img = self.images.entry(path.clone()).or_default();
+        let before = img.fingerprint();
+        if !img.merge(bytes) {
+            if img.is_empty() && img.full_patch().is_none() {
+                self.images.remove(&path);
+            }
+            return Applied::default();
+        }
+        let change = (img.fingerprint() != before && !img.is_empty())
+            .then(|| Change::Write { path: path.clone(), bytes: img.materialize() });
+        Applied { change, replies: Vec::new(), save: Some(path) }
+    }
+
+    /// An image state advertisement. A `Digest` that differs from ours (or names a path we don't
+    /// hold) is answered with our `Grid`; a `Grid` with the tiles it lacks (plus our own `Grid`
+    /// when it asks for a reply). Never creates state.
+    fn image_advert(&mut self, path: String, sv: &[u8], reply: bool) -> Applied {
+        if !deletable_path(&path) {
+            return Applied::default();
+        }
+        if self.tombs.contains_key(&path) {
+            return self.reassert(&path);
+        }
+        let Some(theirs) = TileImage::parse_sv(sv) else {
+            return Applied::default();
+        };
+        let own = self.images.get(&path);
+        let own_grid = || own.map_or_else(|| TileImage::new().sv(), |img| img.sv());
+        let mut replies = Vec::new();
+        match theirs {
+            ImageSv::Digest(d) => {
+                let same = own.is_some_and(|img| TileImage::parse_sv(&img.sv_digest()) == Some(ImageSv::Digest(d)));
+                if !same {
+                    replies.push(SyncMsg::StratAdvert { path: path.clone(), sv: own_grid(), reply: true });
+                }
+            }
+            ImageSv::Grid(_) => {
+                if let Some(bytes) = own.and_then(|img| img.delta_since(sv)) {
+                    replies.push(SyncMsg::StratDelta { path: path.clone(), bytes });
+                }
+                if reply {
+                    replies.push(SyncMsg::StratAdvert { path: path.clone(), sv: own_grid(), reply: false });
+                }
+            }
+        }
+        Applied { replies, ..Default::default() }
+    }
+
+    /// A tile patch for a tombstoned image path: re-assert unless it adds something the deleted
+    /// image didn't hold and the deleter hasn't seen its pixels; else revive the union. A stale
+    /// copy's fingerprint joins `seen`, so the re-asserted `Delete` lets its holder delete it.
+    fn image_for_tomb(&mut self, path: String, bytes: &[u8]) -> Applied {
+        let mut fresh = TileImage::new();
+        if !fresh.merge(bytes) {
+            return self.tomb_merge_failed(&path);
+        }
+        let tomb = self.tombs.get_mut(&path).expect("caller checked the tombstone");
+        let mut union = tomb.img.clone().unwrap_or_default();
+        let grew = union.merge(bytes);
+        if !grew || tomb.t.seen.contains(&fresh.fingerprint()) || union.is_empty() {
+            let changed = !fresh.is_empty() && push_absent(&mut tomb.t.seen, fresh.fingerprint(), TREE_SEEN_CAP);
+            self.resync.remove(&path);
+            self.parked.remove(&path);
+            let mut a = self.reassert(&path);
+            a.save = changed.then_some(path);
+            return a;
+        }
+        self.untomb(&path);
+        let replies = union
+            .full_patch()
+            .map(|bytes| SyncMsg::StratDelta { path: path.clone(), bytes })
+            .into_iter()
+            .collect();
+        let bytes = union.materialize();
+        self.images.insert(path.clone(), union);
+        Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies, save: Some(path) }
     }
 
     /// LWW content for a tombstoned path: re-assert unless it's newer than the delete and unseen.
@@ -2778,6 +3022,18 @@ mod tests {
         let bytes = postcard::to_allocvec(&lww_reborn).unwrap();
         assert_eq!(&bytes[..3], [1, 97, 4]);
         assert_eq!(postcard::from_bytes::<DurablePath>(&bytes).unwrap(), lww_reborn);
+
+        let image = DurablePath {
+            path: "a".into(),
+            kind: DurableKind::Image { state: vec![7], superseded: vec![1] },
+            disk: [0; 32],
+        };
+        let bytes = postcard::to_allocvec(&image).unwrap();
+        // path, variant 5, state [7], superseded [1], disk.
+        let mut expected = vec![1u8, 97, 5, 1, 7, 1, 1];
+        expected.extend_from_slice(&[0u8; 32]);
+        assert_eq!(bytes, expected);
+        assert_eq!(postcard::from_bytes::<DurablePath>(&bytes).unwrap(), image);
     }
 
     #[test]
@@ -3689,5 +3945,235 @@ mod tests {
         let r = b.receive(dup(&e));
         assert!(matches!(r.change, Some(Change::Write { .. })), "a newer edit beats the delete");
         assert_eq!(text_of(&b, "x.md").as_deref(), Some("v1\nv2\nv3\nv4 by c\n"));
+    }
+
+    // -- Images (v7): `.png` paths as tile images on the strategy channel -------------------------
+
+    const IMG: &str = "att/pic.png";
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    /// A 128×128 white PNG, with `tiles` (tile coords) filled in their colours.
+    fn png_with(tiles: &[((u32, u32), [u8; 4])]) -> Vec<u8> {
+        let (w, h) = (128u32, 128u32);
+        let mut px = WHITE.repeat((w * h) as usize);
+        for &((tx, ty), c) in tiles {
+            for y in ty * 64..(ty + 1) * 64 {
+                for x in tx * 64..(tx + 1) * 64 {
+                    let i = ((y * w + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&c);
+                }
+            }
+        }
+        crate::image::encode_rgba(w, h, &px)
+    }
+
+    fn pixel(png: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let img = crate::image::decode_rgba(png).expect("a decodable PNG");
+        let i = ((y * img.w + x) * 4) as usize;
+        [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+    }
+
+    /// Deliver `to_a` / `to_b` via `receive`, forwarding replies until quiet. Returns the last
+    /// `Change::Write` per path on each side.
+    fn pump(
+        a: &mut Syncer,
+        b: &mut Syncer,
+        mut to_a: Vec<SyncMsg>,
+        mut to_b: Vec<SyncMsg>,
+    ) -> (HashMap<String, Vec<u8>>, HashMap<String, Vec<u8>>) {
+        let (mut got_a, mut got_b) = (HashMap::new(), HashMap::new());
+        for round in 0.. {
+            if to_a.is_empty() && to_b.is_empty() {
+                break;
+            }
+            assert!(round < 32, "pump did not settle");
+            let (mut next_a, mut next_b) = (Vec::new(), Vec::new());
+            for m in to_a.drain(..) {
+                let r = a.receive(m);
+                if let Some(Change::Write { path, bytes }) = r.change {
+                    got_a.insert(path, bytes);
+                }
+                next_b.extend(r.replies);
+            }
+            for m in to_b.drain(..) {
+                let r = b.receive(m);
+                if let Some(Change::Write { path, bytes }) = r.change {
+                    got_b.insert(path, bytes);
+                }
+                next_a.extend(r.replies);
+            }
+            to_a = next_a;
+            to_b = next_b;
+        }
+        (got_a, got_b)
+    }
+
+    /// Two peers holding the same base image.
+    fn image_pair() -> (Syncer, Syncer) {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        let m = a.local_image(IMG, &png_with(&[])).expect("a new image ships");
+        let (_, got_b) = pump(&mut a, &mut b, vec![], vec![m]);
+        assert_eq!(pixel(&got_b[IMG], 10, 10), WHITE);
+        (a, b)
+    }
+
+    #[test]
+    fn image_edits_to_different_tiles_both_survive() {
+        let (mut a, mut b) = image_pair();
+        let ma = a.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        let mb = b.local_image(IMG, &png_with(&[((1, 1), BLUE)])).unwrap();
+        let (got_a, got_b) = pump(&mut a, &mut b, vec![mb], vec![ma]);
+        for got in [&got_a[IMG], &got_b[IMG]] {
+            assert_eq!(pixel(got, 10, 10), RED);
+            assert_eq!(pixel(got, 70, 70), BLUE);
+        }
+        assert_eq!(a.durable(IMG).unwrap().disk, b.durable(IMG).unwrap().disk);
+        assert!(matches!(a.durable(IMG).unwrap().kind, DurableKind::Image { .. }));
+    }
+
+    #[test]
+    fn image_same_tile_conflict_is_lww() {
+        let (mut a, mut b) = image_pair();
+        let ma = a.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        let mb = b.local_image(IMG, &png_with(&[((0, 0), BLUE)])).unwrap();
+        pump(&mut a, &mut b, vec![mb], vec![ma]);
+        let (da, db) = (a.durable(IMG).unwrap().disk, b.durable(IMG).unwrap().disk);
+        assert_eq!(da, db, "same-tile conflict converges");
+        // B edits again: its version is past both, so it wins everywhere.
+        let mb = b.local_image(IMG, &png_with(&[((0, 0), GREEN)])).unwrap();
+        let (got_a, _) = pump(&mut a, &mut b, vec![mb], vec![]);
+        assert_eq!(pixel(&got_a[IMG], 10, 10), GREEN);
+    }
+
+    #[test]
+    fn image_hello_digest_repairs_a_dropped_delta() {
+        let (mut a, mut b) = image_pair();
+        let _dropped = a.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        let replies = a.receive(b.hello()).replies;
+        assert!(
+            replies.iter().any(|m| matches!(m, SyncMsg::StratAdvert { path, reply: true, .. } if path == IMG)),
+            "a Hello is answered with a digest per held image"
+        );
+        let (_, got_b) = pump(&mut a, &mut b, vec![], replies);
+        assert_eq!(pixel(&got_b[IMG], 10, 10), RED);
+        assert_eq!(a.durable(IMG).unwrap().disk, b.durable(IMG).unwrap().disk);
+    }
+
+    #[test]
+    fn image_full_state_catches_up_a_fresh_peer() {
+        let mut a = Syncer::new("a");
+        a.local_text("card.md", "hi\n");
+        a.local_image(IMG, &png_with(&[((1, 0), BLUE)])).unwrap();
+        let mut c = Syncer::new("c");
+        let full = a.full_state();
+        let (_, got_c) = pump(&mut a, &mut c, vec![], full);
+        assert_eq!(pixel(&got_c[IMG], 70, 10), BLUE);
+        assert_eq!(a.durable(IMG).unwrap().disk, c.durable(IMG).unwrap().disk);
+    }
+
+    #[test]
+    fn image_delete_reaches_a_holder_and_concurrent_edit_wins() {
+        // A plain delete removes B's identical copy.
+        let (mut a, mut b) = image_pair();
+        let del = a.local_delete(IMG).expect("a held image deletes");
+        let r = b.receive(del);
+        assert_eq!(r.change, Some(Change::Remove { path: IMG.into() }));
+        assert!(b.is_tombstoned(IMG) && b.durable(IMG).is_some());
+
+        // A delete racing B's edit: B's edit wins, and A revives it.
+        let (mut a, mut b) = image_pair();
+        let del = a.local_delete(IMG).unwrap();
+        let mb = b.local_image(IMG, &png_with(&[((1, 1), BLUE)])).unwrap();
+        let (got_a, _) = pump(&mut a, &mut b, vec![mb], vec![del]);
+        assert!(!a.is_tombstoned(IMG) && !b.is_tombstoned(IMG));
+        assert_eq!(pixel(&got_a[IMG], 70, 70), BLUE);
+        assert_eq!(a.durable(IMG).unwrap().disk, b.durable(IMG).unwrap().disk);
+    }
+
+    #[test]
+    fn image_stale_holder_is_deleted_after_one_extra_round() {
+        let (mut a, mut b) = image_pair();
+        let _missed = a.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        let del = a.local_delete(IMG).unwrap();
+        // B holds the base A had moved past: it can't prove it's stale, so it answers with its
+        // state; A finds it dominated by the deleted image, learns its fingerprint, re-asserts.
+        let r = b.receive(del);
+        assert!(r.change.is_none());
+        let (got_a, got_b) = pump(&mut a, &mut b, r.replies, vec![]);
+        assert!(got_a.is_empty() && got_b.is_empty(), "nothing is revived");
+        assert!(a.is_tombstoned(IMG) && b.is_tombstoned(IMG), "B deleted after the extra round");
+    }
+
+    #[test]
+    fn image_record_restores_clean_changed_and_deleted() {
+        let mut a = Syncer::new("a");
+        let base = png_with(&[((0, 0), RED)]);
+        a.local_image(IMG, &base).unwrap();
+        let rec = a.durable(IMG).unwrap();
+
+        let mut clean = Syncer::new("r1");
+        assert!(matches!(clean.restore(rec.clone(), Some(&base), 0), Restored::Clean));
+        assert_eq!(clean.durable(IMG).unwrap().disk, rec.disk);
+
+        let mut changed = Syncer::new("r2");
+        let edited = png_with(&[((0, 0), RED), ((1, 1), BLUE)]);
+        let Restored::Changed(SyncMsg::StratDelta { path, .. }) = changed.restore(rec.clone(), Some(&edited), 0) else {
+            panic!("an offline edit is a local change")
+        };
+        assert_eq!(path, IMG);
+
+        let mut deleted = Syncer::new("r3");
+        assert!(matches!(deleted.restore(rec, None, 0), Restored::Deleted(SyncMsg::Delete { .. })));
+        let tomb_rec = deleted.durable(IMG).unwrap();
+        let DurableKind::Deleted { ops, .. } = &tomb_rec.kind else { panic!("a Deleted record") };
+        assert!(!ops.is_empty(), "the deleted image is kept");
+        let mut again = Syncer::new("r4");
+        assert!(matches!(again.restore(tomb_rec, None, 0), Restored::Clean));
+        assert!(again.is_tombstoned(IMG));
+    }
+
+    #[test]
+    fn image_recreation_overrules_the_old_delete() {
+        let (mut a, mut b) = image_pair();
+        let del = a.local_delete(IMG).unwrap();
+        let old = dup(&del);
+        b.receive(del);
+        assert!(b.is_tombstoned(IMG));
+        let m = a.local_image(IMG, &png_with(&[((1, 0), GREEN)])).expect("re-creation ships");
+        assert!(!a.is_tombstoned(IMG));
+        // B replays the old Delete: A answers Restore plus its full state.
+        let r = a.receive(old);
+        assert!(r.change.is_none());
+        assert!(matches!(&r.replies[0], SyncMsg::Restore { path, .. } if path == IMG));
+        assert!(matches!(&r.replies[1], SyncMsg::StratDelta { path, .. } if path == IMG));
+        let (_, got_b) = pump(&mut a, &mut b, vec![], vec![m]);
+        assert!(!b.is_tombstoned(IMG));
+        assert_eq!(pixel(&got_b[IMG], 70, 10), GREEN);
+    }
+
+    #[test]
+    fn image_paths_ignore_v6_lww_and_hello_inventory() {
+        let mut s = Syncer::new("a");
+        let r = s.receive(SyncMsg::Lww { path: "x.png".into(), version: 99, bytes: png_with(&[]) });
+        assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
+        assert!(s.durable("x.png").is_none());
+        let hello = SyncMsg::Hello { versions: vec![], lww_versions: vec![("x.png".into(), 99)] };
+        assert!(s.compare_hello(&hello).unwrap().consistent());
+        assert!(is_image_path("A/B.PNG") && !is_image_path("a.png.md") && !is_image_path("a.jpg"));
+    }
+
+    #[test]
+    fn local_image_ignores_undecodable_bytes() {
+        let mut s = Syncer::new("a");
+        let g = s.generation();
+        assert!(s.local_image(IMG, b"not a png").is_none());
+        assert!(s.local_image(IMG, b"").is_none());
+        assert!(s.durable(IMG).is_none());
+        assert_eq!(s.generation(), g);
+        assert!(s.local_image(".hidden/x.png", &png_with(&[])).is_none());
     }
 }
