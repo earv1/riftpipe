@@ -498,19 +498,44 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 
 /// Push one file's new content to peers — mesh if active, else the
 /// point-to-point link (no-op if neither is connected). THE app-facing entry:
-/// the text-vs-LWW channel is chosen by the library's single classification
-/// rule (`core::sync::is_text_path`), the same one the native CLI and
+/// the text / image / LWW channel is chosen by the library's single classification
+/// rule (`core::sync::is_text_path` / `is_image_path`), the same one the native CLI and
 /// `prime_all` use — an app never picks a channel, so it can never diverge
-/// from what a UI-less CLI peer does with the same path.
-pub fn push(path: &str, bytes: &[u8]) {
+/// from what a UI-less CLI peer does with the same path. `false` when the content won't sync:
+/// a `.png` that isn't a decodable PNG within the image caps (kept locally, never sent).
+pub fn push(path: &str, bytes: &[u8]) -> bool {
     if riftpipe_core::sync::is_wal_path(path) {
         push_wal_snapshot(path, &String::from_utf8_lossy(bytes));
-        return;
+        return true;
     }
     if riftpipe_core::sync::is_text_path(path) {
         push_text(path, &String::from_utf8_lossy(bytes));
+        true
+    } else if riftpipe_core::sync::is_image_path(path) {
+        push_image(path, bytes)
     } else {
         push_lww(path, bytes);
+        true
+    }
+}
+
+/// Image-channel push (mesh if active, else link): the changed tiles of a `.png`. `false` if
+/// the bytes aren't a decodable PNG: nothing syncs, a warning goes to the console, and merges
+/// from peers won't overwrite that file until a decodable version is written again.
+/// Crate-internal: callers go through [`push`] so classification stays single-sourced.
+pub(crate) fn push_image(path: &str, bytes: &[u8]) -> bool {
+    // Each push notes decodability BEFORE landing any write-back (a decodable save after an
+    // undecodable one must re-arm writes first).
+    match crate::gossip::try_push_image(path, bytes) {
+        Some(d) => d,
+        None => SYNC.with(|c| match c.borrow().as_ref() {
+            Some(s) => s.push_image(path, bytes),
+            None => {
+                let d = riftpipe_core::image::decode_rgba(bytes).is_some();
+                crate::opfs::note_image_decodable(crate::opfs::active_board(), path, d);
+                d
+            }
+        }),
     }
 }
 
@@ -711,12 +736,15 @@ fn make_agent() -> String {
 pub struct TreeSync {
     outbound: UnboundedSender<Vec<u8>>,
     syncer: Rc<RefCell<Syncer>>,
+    /// Lands a local stale image re-save's merged bytes (as a merge would).
+    on_merged: OnChange,
 }
 
 impl TreeSync {
     /// Over a WebRTC link.
     pub fn new(link: WebrtcLink, on_merged: OnChange) -> TreeSync {
         let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
+        let keep = on_merged.clone();
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let sender = link.sender();
         wasm_bindgen_futures::spawn_local(async move {
@@ -733,7 +761,7 @@ impl TreeSync {
             }
         });
         Self::greet(&syncer, &outbound);
-        TreeSync { outbound, syncer }
+        TreeSync { outbound, syncer, on_merged: keep }
     }
 
     /// Over a relay-brokered iroh link (no signaling server, no host).
@@ -742,6 +770,7 @@ impl TreeSync {
         on_merged: OnChange,
     ) -> TreeSync {
         let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
+        let keep = on_merged.clone();
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let (mut sink, mut source) = link.into_halves();
         wasm_bindgen_futures::spawn_local(async move {
@@ -757,7 +786,7 @@ impl TreeSync {
             }
         });
         Self::greet(&syncer, &outbound);
-        TreeSync { outbound, syncer }
+        TreeSync { outbound, syncer, on_merged: keep }
     }
 
     /// Send the connect handshake — advertises our version vectors so the peer
@@ -799,6 +828,20 @@ impl TreeSync {
         let now = js_sys::Date::now() as u64;
         let msg = self.syncer.borrow_mut().local_lww(path, bytes.to_vec(), now);
         self.send(&msg);
+    }
+
+    /// A local `.png` write: send its changed tiles (and write the merge back over a stale
+    /// copy). `false` if the bytes aren't a decodable PNG.
+    pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
+        let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
+        crate::opfs::note_image_decodable(crate::opfs::active_board(), path, !out.undecodable);
+        for msg in &out.msgs {
+            self.send(msg);
+        }
+        if let Some(merged) = out.write_back {
+            (self.on_merged)(Change::Write { path: path.to_string(), bytes: merged });
+        }
+        !out.undecodable
     }
 
     pub fn push_delete(&self, path: &str) {

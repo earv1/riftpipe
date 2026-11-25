@@ -18,7 +18,7 @@
 #               same-key conflicts pick a deterministic winner. On merge the
 #               file is rewritten canonically: sorted `key = value` lines only
 #               (comments/blank/malformed lines are dropped)
-#   image       codec-aware tile merge for images           (PLANNED — stub)
+#   image       per-tile LWW merge for PNGs (64×64 tiles; JPEG/WebP stay on rsync-file)
 #
 # Per-rule byte store: a rule may set `backing = "memory" | "file"` to pin
 # where matching resources live — RAM (reported in the --process sidecar) or a
@@ -44,6 +44,15 @@ algo = "text-crdt"
 [[rule]]
 glob = "**/meta.toml"
 algo = "lww-record"
+
+# PNGs merge per-tile (64×64), last-writer-wins within a tile (globs are
+# case-sensitive; boards treat any-case `.png` as an image, so list both):
+[[rule]]
+glob = "**/*.png"
+algo = "image"
+[[rule]]
+glob = "**/*.PNG"
+algo = "image"
 
 # Example of keeping db state on a different algorithm than its view —
 # this is the "sync state separately from a view" case. `backing = "memory"`

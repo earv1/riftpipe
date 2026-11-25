@@ -38,7 +38,8 @@ import { logEvent, readEvents } from "./events.ts";
 export * from "./board.ts";
 // The file-tree change subscription: fires on local writes, remote merges, and
 // sibling-tab edits. The app calls `watch(() => refresh())` once.
-export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId } from "./fs.ts";
+export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile } from "./fs.ts";
+export * from "./attachments.ts";
 // Votes: state in the append-only `votes.wal`, the per-card tally a local view.
 export { VOTES_PATH, tallyVotes, parseVote } from "./votes.ts";
 /** The per-card vote tally, folded from `votes.wal`'s entries. */

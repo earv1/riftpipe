@@ -2,6 +2,7 @@ import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, type AccessMode, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
 import { restoreMessage } from "./quarantine.ts";
+import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
 
@@ -159,7 +160,8 @@ export function App() {
     // peer's merged edit, or another tab in this profile. All funnel through the
     // file API's `watch`; each re-reads the board. The event log lives under
     // events/ and doesn't affect the board view, so skip those. No SSE, no server.
-    watch((path) => { if (!path.startsWith("events/")) void refresh(); });
+    // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
+    watch((path) => { if (path.startsWith("events/") || isCanvasPath(path)) return; void refresh(); });
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);

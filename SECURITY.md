@@ -416,6 +416,23 @@ Known limits:
   safely is kept in `.legacy-root/` (never synced). See
   `docs/security/architecture.md`.
 
+## Untrusted image input
+
+A peer's `.png` (a board attachment, a folder file under `algo = "image"`) and
+every tile in an image patch are decoded on receipt by the pure-Rust `png`
+crate (no C decoder, no `unsafe` codec code of ours). Decoding is bounded: a
+whole image at most 16384 px a side and 16,777,216 px in total (a patch's size
+register outside that is dropped) under a 96 MiB decoder memory limit, APNG
+rejected; each tile entry is refused from its header unless it is exactly
+64×64 (coordinates below 256), under a 1 MiB decoder limit, so a tile claiming
+a huge size costs no allocation. Versions above 2^62 are rejected and an entry
+raises the image clock only once it validates, so a hostile stamp can't
+overflow the clock (a member can still pin an image's clock at 2^62, after
+which same-tile conflicts are decided by hash order alone — see DESIGN §17.4). A malformed or oversized file is simply not
+synced (never a panic). An insider can still make peers spend CPU inflating
+and decoding up to one 64×64 tile per entry (a patch is bounded by the
+transport's message limit) — the same exposure as any large write.
+
 ## Local state
 
 Live reconnection keeps a little state next to a board so a restart resumes the

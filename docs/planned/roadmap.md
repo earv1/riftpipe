@@ -864,6 +864,26 @@ over riftpipe's wasm file API). What remains:
       content (a seeding handshake would fix it); an npm client-side v2 state
       machine; `run-local.sh`'s stale "Save (:w)" comment; multiple buffers per
       nvim.
+23. **Images + sketch** — *done* (`PROTOCOL_VERSION` 7). `core::image::TileImage`:
+    PNG decoded to RGBA8 and merged as 64×64 per-tile LWW registers (Lamport
+    stamps, a size register, canonical re-encode, pixel fingerprint; DESIGN
+    §17.4). Folder mode: `algo = "image"` (`Kind::Image`, e.g. `**/*.png`).
+    Boards: every `.png` rides the existing strategy-channel variants in the
+    tree/mesh dialect (`StratDelta` = tile patch, `StratAdvert` = `ImageSv`
+    digest/grid; Hello-drawn digest repair; fingerprint-judged deletes;
+    `DurableKind::Image` = 5), native tree + mesh drivers and the browser
+    (`readFileBytes`/`writeFileBytes`, binary-safe OPFS). Kanban: card
+    attachments (upload / preview / download / delete) and a collaborative
+    **sketch** per card — per-writer stroke logs `tickets/<id>/canvas/<writer>.md`
+    (text CRDT, Lamport-ordered fold, erase/restore tombstones, session undo,
+    live in-progress strokes, PNG export, save to the card as a tile-merged
+    attachment). Tests: `core::image`, `core::sync` image tests, `algo::image`,
+    folder/tree image tests, `tests/folder_image.rs`, `canvas.test.ts`, the
+    browser link test; e2e `run-sketch.sh`, `run-image-merge.sh`. Limits: PNG
+    only (JPEG/WebP stay whole-file), no APNG, ancillary chunks dropped, size
+    caps, same-tile edits pick a winner, no v6/v7 image interop, images not in
+    `compare_hello` (repair within an anti-entropy interval); sketch: no redo,
+    whole-stroke eraser, one canvas per card, undo only within a page session.
 
 ## Deliberately NOT doing
 

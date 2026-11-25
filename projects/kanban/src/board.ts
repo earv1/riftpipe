@@ -7,11 +7,14 @@
 //   tickets/<id>/card.md      "# Card Title\n\n<markdown description>"
 //   tickets/<id>/meta.toml    column (str), position (int), done (bool)
 //   tickets/<id>/comments/<ts>__<author>.md
+//   tickets/<id>/attachments/<name>    binary uploads (a `.png` tile-merges)
+//   tickets/<id>/canvas/<writer>.md    per-writer sketch stroke logs (`canvas.ts`)
 //
 // (This was previously Rust — `kanban-wasm`'s handler.rs/format.rs. It moved here
 // so the wasm bundle stays a generic file-sync library with nothing kanban-
 // specific baked in.)
-import { read, write, list, remove, isDeleted, boardId } from "./fs.ts";
+import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId } from "./fs.ts";
+import { attachmentTooLarge } from "./attachments.ts";
 import { logEvent } from "./events.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 
@@ -38,9 +41,14 @@ export interface Board {
    *  missing (not tombstoned) is a card still arriving and is not listed. */
   leftovers: string[];
 }
+export interface Attachment {
+  name: string;
+  path: string;
+}
 export interface CardDetail extends Card {
   description: string;
   comments: Comment[];
+  attachments: Attachment[];
 }
 
 const DEFAULT_COLUMNS = ["Todo", "Doing", "Done"];
@@ -202,7 +210,7 @@ function newId(): string {
 }
 
 /** ISO timestamp with `:` → `-` so it's a safe filename (matches the CLI). */
-function isoNow(): string {
+export function isoNow(): string {
   return new Date().toISOString().replace(/:/g, "-");
 }
 
@@ -265,7 +273,8 @@ export async function getCardDetail(id: string): Promise<CardDetail | null> {
   if (!card) return null;
   const { description } = splitCardMd((await read(`tickets/${id}/card.md`)) ?? "");
   const comments = await readComments(id);
-  return { ...card, description, comments };
+  const attachments = await listAttachments(id);
+  return { ...card, description, comments, attachments };
 }
 
 async function readComments(id: string): Promise<Comment[]> {
@@ -369,7 +378,9 @@ async function filesUnder(dir: string): Promise<string[]> {
   for (const name of await list(dir)) {
     if (name.startsWith(".")) continue;
     const p = `${dir}/${name}`;
-    if ((await read(p)) !== null) out.push(p);
+    // A file check, not a read: a binary attachment reads as `null` text but is still a file,
+    // and reading every byte just to tell files from directories is wasteful.
+    if (await isFile(p)) out.push(p);
     else out.push(...(await filesUnder(p)));
   }
   return out;
@@ -395,6 +406,47 @@ export async function cleanLeftovers(id: string): Promise<void> {
   if ((await read(`${dir}/card.md`)) !== null || !(await isDeleted(`${dir}/card.md`))) return;
   for (const p of (await filesUnder(dir)).filter((p) => p !== `${dir}/meta.toml`).sort()) await remove(p);
   await remove(`${dir}/meta.toml`);
+}
+
+/** A user-supplied file name made safe as one path segment: characters outside
+ *  `[A-Za-z0-9._-]` become `_`, leading dots are stripped (no hidden/sync-state names),
+ *  at most 100 characters, `"file"` if nothing is left. */
+export function sanitizeFileName(n: string): string {
+  const s = n.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 100);
+  return s.length ? s : "file";
+}
+
+/** Card `id`'s attachments, sorted by name. */
+export async function listAttachments(id: string): Promise<Attachment[]> {
+  const dir = `tickets/${id}/attachments`;
+  return (await list(dir))
+    .filter((name) => !name.startsWith("."))
+    .sort()
+    .map((name) => ({ name, path: `${dir}/${name}` }));
+}
+
+/** Attach `bytes` to card `id` as `name` (sanitized; an existing attachment of that name is
+ *  replaced). Throws (nothing stored) if it's too large to sync (`attachmentTooLarge`), or if
+ *  storage fails (e.g. quota). `synced: false`: stored here, but it won't sync (a `.png` that
+ *  isn't a decodable PNG). */
+export async function addAttachment(id: string, name: string, bytes: Uint8Array): Promise<{ name: string; synced: boolean }> {
+  const clean = sanitizeFileName(name);
+  const tooLarge = attachmentTooLarge(clean, bytes.length);
+  if (tooLarge) throw new Error(tooLarge);
+  const synced = await writeBytes(`tickets/${id}/attachments/${clean}`, bytes);
+  await logEvent("attachment.add", { id, name: clean });
+  return { name: clean, synced };
+}
+
+/** An attachment's bytes, or `null` if it is gone. */
+export async function readAttachment(path: string): Promise<Uint8Array | null> {
+  return await readBytes(path);
+}
+
+/** Delete attachment `name` of card `id`. */
+export async function deleteAttachment(id: string, name: string): Promise<void> {
+  await remove(`tickets/${id}/attachments/${name}`);
+  await logEvent("attachment.delete", { id, name });
 }
 
 /** Delete one comment of card `id`. */

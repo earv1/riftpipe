@@ -33,6 +33,8 @@ sha2 = { version = "0.11", default-features = false }
 # Board rendezvous record (`rendezvous` module): base64url-encode the sealed
 # record into DNS TXT-safe chunks.
 data-encoding = "2"
+# Image tile merge (`image`): pure-Rust PNG codec, wasm-clean.
+png = "0.18"
 
 # On wasm32, diamond-types' transitive `getrandom` (0.2) needs a browser entropy
 # source — enable its `js` backend. Native targets are unaffected.

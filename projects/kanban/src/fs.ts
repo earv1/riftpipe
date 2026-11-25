@@ -1,12 +1,13 @@
 // The **file API** — a thin TS wrapper over riftpipe's generic wasm file exports
-// (`readFile`/`writeFile`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`/`walAppend`/`walEntries`). This is the whole surface the
-// app uses to talk to the synced tree: read a path, write a path (which persists
+// (`readFile`/`writeFile`/`readFileBytes`/`writeFileBytes`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`/`walAppend`/`walEntries`).
+// This is the whole surface the app uses to talk to the synced tree: read a path (as text or
+// bytes), write a path (which persists
 // to OPFS *and* pushes to peers), delete a path (removed from OPFS, the delete
 // synced to peers), list a directory, append to / list an append-only `*.wal`
 // log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries } from "../wasm/pkg/kanban_wasm.js";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init.
@@ -21,10 +22,35 @@ export function ready(): Promise<unknown> {
 const bc: BroadcastChannel | null =
   typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("riftpipe:fs") : null;
 
+// Relay every local/remote change to sibling tabs exactly once — here, not per `watch`
+// subscriber (several watchers would each re-post it).
+if (typeof window !== "undefined" && bc) {
+  window.addEventListener("riftpipe:file-changed", (e) => {
+    try { bc.postMessage((e as CustomEvent).detail as string); } catch { /* channel closed */ }
+  });
+}
+
 /** Read a file as text, or `null` if it doesn't exist. */
 export async function read(path: string): Promise<string | null> {
   await ready();
   return (await readFile(path)) ?? null;
+}
+
+/** Read a file as raw bytes (binary-safe), or `null` if it doesn't exist. */
+export async function readBytes(path: string): Promise<Uint8Array | null> {
+  await ready();
+  const b = await readFileBytes(path);
+  return b ?? null;
+}
+
+/** Write raw bytes to `path` on the synced tree (persisted + pushed; a `.png` merges as a tile
+ *  image, other binaries last-writer-wins), then fire a local change event. Resolves to
+ *  `false` when the file is kept here but won't sync (a `.png` that isn't a decodable PNG). */
+export async function writeBytes(path: string, data: Uint8Array): Promise<boolean> {
+  await ready();
+  const synced = await wasmWriteFileBytes(path, data);
+  fireChanged(path);
+  return synced;
 }
 
 /**
@@ -69,6 +95,12 @@ export async function walAppend(path: string, payload: string): Promise<boolean>
 export async function walEntries(path: string): Promise<WalEntry[]> {
   await ready();
   return JSON.parse(await wasmWalEntries(path));
+}
+
+/** Whether a file (not a directory) exists at `path` — without reading it. */
+export async function isFile(path: string): Promise<boolean> {
+  await ready();
+  return await wasmIsFile(path);
 }
 
 /** Entry names directly under directory `path` (`""` = tree root); `[]` if absent. */
@@ -118,16 +150,17 @@ export function watchSiblings(cb: (path: string) => void): void {
 /**
  * Watch the tree: `cb(path)` fires on every change — a local `write`, a remote
  * merge (the lib's `riftpipe:file-changed` event), or a sibling tab's write
- * (BroadcastChannel). Local/remote changes are relayed to siblings here; a
- * sibling-originated change is not re-broadcast, so there are no loops.
+ * (BroadcastChannel). Local/remote changes are relayed to siblings once, by this
+ * module; a sibling-originated change is not re-broadcast, so there are no loops.
+ * Returns an unsubscribe that removes both listeners.
  */
-export function watch(cb: (path: string) => void): void {
-  if (typeof window !== "undefined") {
-    window.addEventListener("riftpipe:file-changed", (e) => {
-      const path = (e as CustomEvent).detail as string;
-      cb(path);
-      try { bc?.postMessage(path); } catch { /* channel closed */ }
-    });
-  }
-  bc?.addEventListener("message", (e) => cb(e.data as string));
+export function watch(cb: (path: string) => void): () => void {
+  const onLocal = (e: Event) => cb((e as CustomEvent).detail as string);
+  const onSibling = (e: MessageEvent) => cb(e.data as string);
+  if (typeof window !== "undefined") window.addEventListener("riftpipe:file-changed", onLocal);
+  bc?.addEventListener("message", onSibling);
+  return () => {
+    if (typeof window !== "undefined") window.removeEventListener("riftpipe:file-changed", onLocal);
+    bc?.removeEventListener("message", onSibling);
+  };
 }

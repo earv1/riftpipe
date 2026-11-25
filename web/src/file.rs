@@ -1,6 +1,6 @@
-//! The generic, app-agnostic **file API** riftpipe exposes to JS: read, write,
-//! delete (`deleteFile`), list, and quarantine (`listQuarantine`/`restoreQuarantine`) files on
-//! the synced OPFS tree. This is the library's honest surface
+//! The generic, app-agnostic **file API** riftpipe exposes to JS: read, write (text, or raw
+//! bytes via `readFileBytes`/`writeFileBytes` for binaries like images), delete (`deleteFile`),
+//! list, and quarantine (`listQuarantine`/`restoreQuarantine`) files on the synced OPFS tree. This is the library's honest surface
 //! — a shared file tree that syncs — the same shape the native CLI presents as
 //! real files. An app builds its domain model (a board, a wiki, …) on top in
 //! plain JS; the library never knows the layout.
@@ -45,6 +45,23 @@ pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Read a file at `path` as raw bytes (a `Uint8Array`) — `null`/undefined if it doesn't exist.
+/// Binary-safe, unlike `readFile` (which yields nothing for non-UTF-8 content).
+#[wasm_bindgen(js_name = readFileBytes)]
+pub async fn read_file_bytes(path: String) -> Option<Vec<u8>> {
+    crate::opfs::read_path_bytes(&path).await
+}
+
+/// Write raw `bytes` to `path` on the synced tree: persist to OPFS **and** push the change to
+/// peers (`.png` as a tile image, other binaries as LWW — the same classification rule as
+/// `writeFile`). Creates parent directories as needed. Resolves to `false` when the content is
+/// kept here but won't sync: a `.png` that isn't a decodable PNG within the image caps.
+#[wasm_bindgen(js_name = writeFileBytes)]
+pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<bool, JsValue> {
+    crate::opfs::write_path(&path, &bytes).await?;
+    Ok(crate::tree_sync::push(&path, &bytes))
+}
+
 /// Delete the file at `path` from the synced tree: remove it from OPFS (pruning directories left
 /// empty) and sync the delete to peers. Resolves to whether a file was removed here. Dot-paths
 /// are refused. Offline (no session), the delete syncs on the next connect (restore sees it).
@@ -85,6 +102,12 @@ pub async fn is_deleted(path: String) -> bool {
         Some(t) => t,
         None => crate::opfs::record_is_deleted(&path).await,
     }
+}
+
+/// Whether a FILE (not a directory) exists at `path` on the synced tree — without reading it.
+#[wasm_bindgen(js_name = isFile)]
+pub async fn is_file(path: String) -> bool {
+    crate::opfs::path_is_file(&path).await
 }
 
 /// Entry names directly under directory `path` (`""` = the tree root), as a JS

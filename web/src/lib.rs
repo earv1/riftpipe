@@ -767,5 +767,44 @@ mod tests {
             matches!(&a_doc, Some(x) if x.contains("- A") && x.contains("- Bee")),
             "both concurrent edits survive: {a_doc:?}",
         );
+
+        // A `.png` is a tile image: concurrent edits to different 64×64 tiles both survive.
+        let png_with = |tiles: &[((u32, u32), [u8; 4])]| {
+            let mut px = [255u8; 4].repeat(128 * 128);
+            for &((tx, ty), c) in tiles {
+                for y in ty * 64..(ty + 1) * 64 {
+                    for x in tx * 64..(tx + 1) * 64 {
+                        let i = ((y * 128 + x) * 4) as usize;
+                        px[i..i + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+            riftpipe_core::image::encode_rgba(128, 128, &px)
+        };
+        let pixel = |png: &[u8], x: u32, y: u32| -> Option<[u8; 4]> {
+            let img = riftpipe_core::image::decode_rgba(png)?;
+            let i = ((y * img.w + x) * 4) as usize;
+            Some([img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]])
+        };
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let pic = "att/pic.png".to_string();
+        sync_a.push_image(&pic, &png_with(&[]));
+        for _ in 0..100 {
+            if got_b.borrow().contains_key(&pic) { break; }
+            sleep(20).await;
+        }
+        assert!(got_b.borrow().contains_key(&pic), "B received A's image");
+        sync_a.push_image(&pic, &png_with(&[((0, 0), RED)]));
+        sync_b.push_image(&pic, &png_with(&[((1, 1), BLUE)]));
+        let both = |got: &Rc<RefCell<HashMap<String, Vec<u8>>>>| {
+            got.borrow().get(&pic).is_some_and(|b| pixel(b, 10, 10) == Some(RED) && pixel(b, 70, 70) == Some(BLUE))
+        };
+        for _ in 0..200 {
+            if both(&got_a) && both(&got_b) { break; }
+            sleep(20).await;
+        }
+        assert!(both(&got_a) && both(&got_b), "concurrent tile edits to the image both survive on both peers");
+        assert_eq!(got_a.borrow().get(&pic), got_b.borrow().get(&pic), "and converge byte-for-byte");
     }
 }

@@ -249,6 +249,10 @@ pub struct TreePeer {
     auth_resend: AuthResend,
     /// When to re-send the winning `Access` entry to a member writing in another mode's format.
     access_resend: AccessResend,
+    /// Image paths whose file on disk is currently not a decodable PNG (an APNG, an oversize
+    /// image, a renamed JPEG, …): not synced, and merged images are NOT written over them
+    /// until a decodable version is saved again. Warned once per transition.
+    undecodable: HashSet<String>,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -315,6 +319,7 @@ impl TreePeer {
             auth_mark: false,
             auth_resend: AuthResend::new(),
             access_resend: AccessResend::new(),
+            undecodable: HashSet::new(),
         }
     }
 
@@ -1174,31 +1179,37 @@ impl TreePeer {
     /// The push decision for one local file, shared by every driver (link +
     /// mesh): skip dot-paths, non-files, and content whose hash we've already
     /// pushed or persisted; otherwise record the hash and produce the outgoing
-    /// message (`.wal` → its new frames, `.md` → text CRDT, else LWW stamped with
-    /// wall-clock ms). A `.wal` file with raw (unframed) lines is rewritten with
-    /// them framed.
+    /// message (`.wal` → its new frames, `.md` → text CRDT, `.png` → tile image, else LWW
+    /// stamped with wall-clock ms). A `.wal` file with raw (unframed) lines is rewritten
+    /// with them framed.
     pub(crate) fn local_change(&mut self, path: &Path, dir: &Path) -> Option<SyncMsg> {
-        let rel = rel_of(path, dir)?;
+        self.local_changes(path, dir).into_iter().next()
+    }
+
+    /// [`local_change`](Self::local_change) with every message it produces — a big image push
+    /// is several patches. Drivers send all of them.
+    pub(crate) fn local_changes(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
+        let Some(rel) = rel_of(path, dir) else { return Vec::new() };
         if !path.is_file() {
-            return None;
+            return Vec::new();
         }
-        let bytes = std::fs::read(path).ok()?;
+        let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
         let hash = *blake3::hash(&bytes).as_bytes();
         // Same content we last pushed or persisted (remote-write echo / no-op event).
         if self.seen.get(&rel) == Some(&hash) {
-            return None;
+            return Vec::new();
         }
         // A local edit of a file whose remote delete is still being retried: the edit wins, so
         // the retry must never remove it.
         self.failed_removes.remove(&rel);
         if is_wal_path(&rel) {
             if self.failed_writes.contains_key(&rel) {
-                return self.write_wal_merged(dir, rel);
+                return self.write_wal_merged(dir, rel).into_iter().collect();
             }
             let Ok(text) = String::from_utf8(bytes) else {
                 eprintln!("[tree] {rel}: a .wal log must be UTF-8 lines — ignored");
                 self.seen.insert(rel, hash);
-                return None;
+                return Vec::new();
             };
             let obs = self.syncer.wal_observe(&rel, &text);
             if obs.rejected > 0 {
@@ -1220,16 +1231,42 @@ impl TreePeer {
                 self.seen.insert(rel.clone(), hash);
             }
             self.save_record(dir, &rel); // durable() is None for .wal: drops any pre-v7 record
-            return obs.msg;
+            return obs.msg.into_iter().collect();
         }
-        let msg = if riftpipe_core::sync::is_text_path(&rel) {
-            self.syncer.local_text(&rel, &String::from_utf8_lossy(&bytes))
+        let mut write_back = None;
+        let msgs = if riftpipe_core::sync::is_text_path(&rel) {
+            self.syncer.local_text(&rel, &String::from_utf8_lossy(&bytes)).into_iter().collect()
+        } else if riftpipe_core::sync::is_image_path(&rel) {
+            let out = self.syncer.local_image_outcome(&rel, &bytes);
+            self.note_decodable(&rel, !(out.undecodable && !bytes.is_empty()));
+            write_back = out.write_back;
+            out.msgs
         } else {
-            Some(self.syncer.local_lww(&rel, bytes, now_ms()))
+            vec![self.syncer.local_lww(&rel, bytes, now_ms())]
         };
         self.seen.insert(rel.clone(), hash);
         self.save_record(dir, &rel);
-        msg
+        if let Some(merged) = write_back {
+            // A stale copy (it predates tiles a peer's merge replaced): those tiles weren't taken
+            // as edits — put the merged image back on disk.
+            eprintln!("[tree] {rel}: kept tiles merged from peers over an older copy");
+            self.write_merged(dir, rel, merged);
+        }
+        msgs
+    }
+
+    /// Track whether `rel`'s file is a decodable PNG, warning on each change.
+    fn note_decodable(&mut self, rel: &str, decodable: bool) {
+        if decodable {
+            if self.undecodable.remove(rel) {
+                eprintln!("[tree] {rel}: a decodable PNG again — syncing");
+            }
+        } else if self.undecodable.insert(rel.to_string()) {
+            eprintln!(
+                "[tree] {rel}: not a decodable PNG (≤16384 px a side, ≤16.7 MP, not animated) — not synced; \
+                 peers' edits won't overwrite it until it decodes again"
+            );
+        }
     }
 
     /// Where this tree's durable records live under `dir`.
@@ -1284,13 +1321,19 @@ impl TreePeer {
         // A delete of a file we've edited but not pushed yet: record that edit FIRST, so it lands in
         // the same doc (a `local_change` after the delete would start a re-created doc under a new
         // origin, and the origin rule would then drop one side's concurrent edits). The delete
-        // then finds a concurrent edit and loses to it.
-        if let SyncMsg::Delete { path, .. } = &msg {
+        // then finds a concurrent edit and loses to it. Likewise before an image tile merge: its
+        // write-back would otherwise overwrite the unscanned edit.
+        let pre = match &msg {
+            SyncMsg::Delete { path, .. } => Some(path.clone()),
+            SyncMsg::StratDelta { path, .. } if riftpipe_core::sync::is_image_path(path) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = &pre {
             let full = dir.join(path);
             if !escapes(path) && !hidden(path) && self.seen.contains_key(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
-                    replies.extend(self.local_change(&full, dir));
+                    replies.extend(self.local_changes(&full, dir));
                 }
             }
         }
@@ -1299,6 +1342,11 @@ impl TreePeer {
         self.report_parked();
         let mut saved_by_change = None;
         match change {
+            Some(Change::Write { path, .. }) if self.undecodable.contains(&path) => {
+                // The user's file there isn't a decodable PNG: keep it; the merged image lands
+                // once a decodable version is saved (its observe merges with this state).
+                eprintln!("[tree] {path}: not overwriting the undecodable file with a peer's merge");
+            }
             Some(Change::Write { path, bytes }) if !escapes(&path) && !hidden(&path) => {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
@@ -1397,7 +1445,7 @@ impl TreePeer {
         if on_disk.is_some() && on_disk.as_ref() != self.seen.get(&path) {
             // Edited locally but not pushed yet: that edit beats the delete — re-create it.
             self.seen.remove(&path);
-            return Some(self.local_change(&full, dir).into_iter().collect());
+            return Some(self.local_changes(&full, dir));
         }
         self.remove_merged(dir, path);
         None
@@ -1596,7 +1644,7 @@ async fn push_local(
     dir: &Path,
     sink: &mut dyn Sink,
 ) -> Result<()> {
-    if let Some(msg) = peer.local_change(path, dir) {
+    for msg in peer.local_changes(path, dir) {
         if let Ok(b) = postcard::to_allocvec(&msg) {
             sink.send(b).await?;
         }
@@ -2546,6 +2594,100 @@ mod tests {
             replies.iter().any(|m| matches!(m, SyncMsg::Lww { path, .. } if path == "sub/x.toml")),
             "the re-creation is pushed"
         );
+        for d in [&da, &db] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// A 128×128 white PNG with `tiles` (tile coords) filled in their colours.
+    fn png_with(tiles: &[((u32, u32), [u8; 4])]) -> Vec<u8> {
+        let mut px = [255u8; 4].repeat(128 * 128);
+        for &((tx, ty), c) in tiles {
+            for y in ty * 64..(ty + 1) * 64 {
+                for x in tx * 64..(tx + 1) * 64 {
+                    let i = ((y * 128 + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&c);
+                }
+            }
+        }
+        riftpipe_core::image::encode_rgba(128, 128, &px)
+    }
+
+    fn pixel_at(path: &Path, x: u32, y: u32) -> [u8; 4] {
+        let img = riftpipe_core::image::decode_rgba(&std::fs::read(path).unwrap()).expect("a decodable PNG");
+        let i = ((y * img.w + x) * 4) as usize;
+        [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+    }
+
+    /// A `.png` change ships as a tile patch on the strategy channel, and the receiver writes the
+    /// merged image as a canonical PNG plus its durable record.
+    #[test]
+    fn image_change_ships_tiles_and_merge_writes_canonical_png() {
+        let (da, db) = (dir("img-ship-a"), dir("img-ship-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        std::fs::write(da.join("pic.png"), png_with(&[((0, 0), [255, 0, 0, 255])])).unwrap();
+        let msg = a.local_change(&da.join("pic.png"), &da).expect("a local image write");
+        assert!(matches!(&msg, SyncMsg::StratDelta { path, .. } if path == "pic.png"));
+        assert!(b.apply_and_persist(msg, &db).is_empty());
+        assert_eq!(pixel_at(&db.join("pic.png"), 10, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&db.join("pic.png"), 70, 70), [255, 255, 255, 255]);
+        assert!(record_path(&b.records_dir(&db), "pic.png").exists(), "the record is saved");
+        assert!(matches!(b.syncer.durable("pic.png").unwrap().kind, DurableKind::Image { .. }));
+        // Undecodable bytes ship nothing.
+        std::fs::write(da.join("junk.png"), b"not a png").unwrap();
+        assert!(a.local_change(&da.join("junk.png"), &da).is_none());
+        for d in [&da, &db] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// An image edit saved on B but not yet scanned survives an arriving tile patch: B observes
+    /// its disk before merging, so both tiles land and B's edit goes back out.
+    #[test]
+    fn unscanned_image_edit_survives_an_arriving_tile_delta() {
+        let (da, db) = (dir("img-unscanned-a"), dir("img-unscanned-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        std::fs::write(da.join("pic.png"), png_with(&[])).unwrap();
+        let base = a.local_change(&da.join("pic.png"), &da).unwrap();
+        b.apply_and_persist(base, &db);
+        std::fs::write(db.join("pic.png"), png_with(&[((1, 1), [0, 0, 255, 255])])).unwrap(); // no scan yet
+        std::fs::write(da.join("pic.png"), png_with(&[((0, 0), [255, 0, 0, 255])])).unwrap();
+        let red = a.local_change(&da.join("pic.png"), &da).unwrap();
+        let replies = b.apply_and_persist(red, &db);
+        assert_eq!(pixel_at(&db.join("pic.png"), 10, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&db.join("pic.png"), 70, 70), [0, 0, 255, 255], "B's unscanned edit survives");
+        assert!(
+            replies.iter().any(|m| matches!(m, SyncMsg::StratDelta { path, .. } if path == "pic.png")),
+            "B's edit is pushed"
+        );
+        for d in [&da, &db] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// An undecodable file saved over a synced PNG is kept: a peer's merge doesn't overwrite
+    /// it. Once a decodable (but older-based) copy is saved again, the peer's merged tile is
+    /// kept rather than reverted, and the merged image is written back to disk.
+    #[test]
+    fn undecodable_overwrite_is_kept_then_a_stale_save_keeps_merged_tiles() {
+        let (da, db) = (dir("img-undecodable-a"), dir("img-undecodable-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        std::fs::write(da.join("pic.png"), png_with(&[])).unwrap();
+        let base = a.local_change(&da.join("pic.png"), &da).unwrap();
+        b.apply_and_persist(base, &db);
+        std::fs::write(db.join("pic.png"), b"GIF89a not a png").unwrap(); // unscanned
+        std::fs::write(da.join("pic.png"), png_with(&[((0, 0), [255, 0, 0, 255])])).unwrap();
+        let red = a.local_change(&da.join("pic.png"), &da).unwrap();
+        b.apply_and_persist(red, &db);
+        assert_eq!(std::fs::read(db.join("pic.png")).unwrap(), b"GIF89a not a png", "the user's file is kept");
+        // B saves its old (pre-red) copy plus its own blue tile.
+        std::fs::write(db.join("pic.png"), png_with(&[((1, 1), [0, 0, 255, 255])])).unwrap();
+        let pushed = b.local_changes(&db.join("pic.png"), &db);
+        assert_eq!(pushed.len(), 1, "B's blue tile ships");
+        assert_eq!(pixel_at(&db.join("pic.png"), 10, 10), [255, 0, 0, 255], "the merged red tile is written back");
+        assert_eq!(pixel_at(&db.join("pic.png"), 70, 70), [0, 0, 255, 255]);
+        a.apply_and_persist(pushed.into_iter().next().unwrap(), &da);
+        assert_eq!(std::fs::read(da.join("pic.png")).unwrap(), std::fs::read(db.join("pic.png")).unwrap());
         for d in [&da, &db] {
             std::fs::remove_dir_all(d).ok();
         }

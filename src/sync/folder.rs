@@ -99,6 +99,7 @@ use crate::net::negotiate::negotiate_session_halves;
 use crate::net::transport::{accept_link, connect_link};
 use crate::net::{Counters, Result, Sink, Source};
 use crate::sync::pipe::{Role, SessionOutcome};
+use crate::sync::strategy::Kind;
 use crate::sync::workspace::{Hash, Tombstone, Workspace, DELETION_IDS_CAP, SEEN_CAP};
 
 /// Re-advertise cadence — and the liveness beat: every heartbeat starts with a
@@ -258,6 +259,12 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
                 }
                 return out;
             }
+            // A live resource the user may have edited since the last scan (the biased select puts
+            // inbound frames first): observe the disk BEFORE merging, so the merge's write-back
+            // can't overwrite that edit — it becomes a local change and merges like any other.
+            if ws.get_mut(&path).is_some() && observe_local(ws, &path, &mut out) {
+                ws.mark_dirty();
+            }
             let mut stored = false;
             if let Some(res) = ws.ensure(&path) {
                 // Never on disk here: remember the state vector, so a delta that
@@ -268,7 +275,9 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
                 if let Some(nb) = res.strategy.merge(&bytes) {
                     res.store(&nb);
                     stored = true;
-                } else if before.is_some_and(|b| b != res.strategy.state_vector()) {
+                } else if res.kind != Kind::Image && before.is_some_and(|b| b != res.strategy.state_vector()) {
+                    // (Not for an image: a partial patch moves the state vector without
+                    // making a picture; the file appears once the image is complete.)
                     res.store(b"");
                     stored = true;
                 }
@@ -316,7 +325,9 @@ fn apply_inbound(ws: &mut Workspace, msg: SyncMsg) -> Vec<Vec<u8>> {
 /// the state vector), edit wins → resurrect. If not (an incremental delta),
 /// re-assert the delete — once per heartbeat — so the peer either agrees or
 /// answers with a self-contained delta. `EMPTY_CONTENT` is challenged first
-/// (see there).
+/// (see there). An image resurrects only as a complete picture: a partial patch
+/// (a live push carries just the changed tiles) moves the state vector but
+/// re-asserts, and the peer's self-contained answer brings the whole image.
 fn delta_for_tombstone(ws: &mut Workspace, path: &str, bytes: &[u8], out: &mut Vec<Vec<u8>>) {
     let Some(mut fresh) = ws.fresh_strategy(path) else { return };
     if bytes == EMPTY_CONTENT {
@@ -341,7 +352,7 @@ fn delta_for_tombstone(ws: &mut Workspace, path: &str, bytes: &[u8], out: &mut V
         ws.resurrect(path, fresh, &nb);
         return;
     }
-    if fresh.state_vector() != empty_sv {
+    if fresh.kind() != Kind::Image && fresh.state_vector() != empty_sv {
         // The delta applied standalone but materializes EMPTY content (text
         // typed then cleared, every lww record deleted): it was self-contained,
         // so resurrect empty — with that history — rather than mistake it for
@@ -653,6 +664,37 @@ mod tests {
             "default = \"rsync-file\"\n[[rule]]\nglob = \"**/*.md\"\nalgo = \"text-crdt\"\n[[rule]]\nglob = \"**/meta.toml\"\nalgo = \"lww-record\"\n",
         )
         .unwrap()
+    }
+
+    fn image_manifest() -> Manifest {
+        Manifest::parse(
+            "default = \"rsync-file\"\n[[rule]]\nglob = \"**/*.png\"\nalgo = \"image\"\n[[rule]]\nglob = \"**/meta.toml\"\nalgo = \"lww-record\"\n",
+        )
+        .unwrap()
+    }
+
+    /// A solid-color `w × h` PNG.
+    fn solid_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+        let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for _ in 0..(w as usize * h as usize) {
+            px.extend_from_slice(&c);
+        }
+        riftpipe_core::image::encode_rgba(w, h, &px)
+    }
+
+    /// A solid-color `w × h` PNG with the rectangle `[x0,x1) × [y0,y1)` filled `c`.
+    fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) -> Vec<u8> {
+        let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for _ in 0..(w as usize * h as usize) {
+            px.extend_from_slice(&base);
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = (((y * w) + x) * 4) as usize;
+                px[idx..idx + 4].copy_from_slice(&c);
+            }
+        }
+        riftpipe_core::image::encode_rgba(w, h, &px)
     }
 
     #[test]
@@ -1752,6 +1794,145 @@ mod tests {
 
         assert!(ra.join(INDEX_FILE).is_file());
 
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// B edits `meta.toml` on disk without scanning first. A's own concurrent
+    /// edit arrives as a `StratDelta` before B's next scan sees its own
+    /// change. Without the pre-observe-before-merge fix, merging A's delta
+    /// writes the lww-record merge straight over B's unscanned edit and B's
+    /// `b = 2` is lost.
+    #[test]
+    fn unscanned_live_edit_survives_an_arriving_delta() {
+        let ra = dir("unscanned-a");
+        let rb = dir("unscanned-b");
+        std::fs::write(ra.join("meta.toml"), "a = 1\nb = 1\n").unwrap();
+        std::fs::write(rb.join("meta.toml"), "a = 1\nb = 1\n").unwrap();
+
+        let mut a = Workspace::new(&ra, text_manifest(), false).unwrap();
+        let mut b = Workspace::new(&rb, text_manifest(), false).unwrap();
+        sync_pair(&mut a, &mut b);
+
+        std::fs::write(rb.join("meta.toml"), "a = 1\nb = 2\n").unwrap(); // not scanned
+
+        std::fs::write(ra.join("meta.toml"), "a = 2\nb = 1\n").unwrap();
+        let fa = collect_local(&mut a);
+        let replies = deliver_all(&mut b, &fa);
+        pump(&mut a, &mut b, replies, vec![]);
+
+        assert_eq!(std::fs::read_to_string(ra.join("meta.toml")).unwrap(), "a = 2\nb = 2\n");
+        assert_eq!(std::fs::read_to_string(rb.join("meta.toml")).unwrap(), "a = 2\nb = 2\n");
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// Deliver each of `frames` to `ws`, collecting all replies.
+    fn deliver_all(ws: &mut Workspace, frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        frames.iter().flat_map(|f| deliver(ws, f)).collect()
+    }
+
+    /// Concurrent edits to different tiles of a shared PNG both survive a
+    /// folder-mode sync.
+    #[test]
+    fn concurrent_png_edits_to_different_tiles_merge() {
+        let ra = dir("png-tiles-a");
+        let rb = dir("png-tiles-b");
+        let white = [255u8, 255, 255, 255];
+        std::fs::write(ra.join("pic.png"), solid_png(128, 128, white)).unwrap();
+
+        let mut a = Workspace::new(&ra, image_manifest(), false).unwrap();
+        let mut b = Workspace::new(&rb, image_manifest(), false).unwrap();
+        sync_pair(&mut a, &mut b);
+        assert!(rb.join("pic.png").exists());
+
+        std::fs::write(ra.join("pic.png"), solid_png_with_tile(128, 128, white, 0, 0, 64, 64, [255, 0, 0, 255]))
+            .unwrap();
+        std::fs::write(rb.join("pic.png"), solid_png_with_tile(128, 128, white, 64, 64, 128, 128, [0, 0, 255, 255]))
+            .unwrap();
+        sync_pair(&mut a, &mut b);
+
+        for root in [&ra, &rb] {
+            let bytes = std::fs::read(root.join("pic.png")).unwrap();
+            let img = riftpipe_core::image::decode_rgba(&bytes).expect("valid PNG");
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let idx = (((y * img.w) + x) * 4) as usize;
+                [img.px[idx], img.px[idx + 1], img.px[idx + 2], img.px[idx + 3]]
+            };
+            assert_eq!(px(10, 10), [255, 0, 0, 255], "red tile missing in {root:?}");
+            assert_eq!(px(70, 70), [0, 0, 255, 255], "blue tile missing in {root:?}");
+        }
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// A PNG deleted on one side stays deleted on both (same shape as
+    /// `delete_propagates_and_stays_deleted`, for the image strategy).
+    #[test]
+    fn png_delete_propagates() {
+        let ra = dir("png-del-a");
+        let rb = dir("png-del-b");
+        std::fs::write(ra.join("pic.png"), solid_png(64, 64, [255, 255, 255, 255])).unwrap();
+
+        let mut a = Workspace::new(&ra, image_manifest(), false).unwrap();
+        let mut b = Workspace::new(&rb, image_manifest(), false).unwrap();
+        sync_pair(&mut a, &mut b);
+        assert!(rb.join("pic.png").exists());
+
+        std::fs::remove_file(ra.join("pic.png")).unwrap();
+        let fa = collect_local(&mut a);
+        assert_eq!(fa.len(), 1);
+        assert!(matches!(postcard::from_bytes::<SyncMsg>(&fa[0]).unwrap(), SyncMsg::StratDelete { .. }));
+
+        pump(&mut a, &mut b, vec![], fa);
+
+        assert!(!rb.join("pic.png").exists());
+        assert_eq!(b.tombstone_paths(), vec!["pic.png".to_string()]);
+        assert!(!ra.join("pic.png").exists());
+
+        let (ha, hb) = (advertise_all(&mut a), advertise_all(&mut b));
+        pump(&mut a, &mut b, hb, ha);
+        assert!(!ra.join("pic.png").exists());
+        assert!(!rb.join("pic.png").exists());
+
+        std::fs::remove_dir_all(&ra).ok();
+        std::fs::remove_dir_all(&rb).ok();
+    }
+
+    /// A delete racing a one-tile edit: the edit's live push (just the changed tile, no size)
+    /// reaching the deleter must not resurrect a zero-byte or partial picture; the deleter
+    /// re-asserts, the editor answers with its whole image, and the edit wins on both sides.
+    #[test]
+    fn png_delete_vs_concurrent_tile_edit_resurrects_only_a_whole_picture() {
+        let ra = dir("png-del-edit-a");
+        let rb = dir("png-del-edit-b");
+        let white = [255u8, 255, 255, 255];
+        std::fs::write(ra.join("pic.png"), solid_png(128, 128, white)).unwrap();
+        let mut a = Workspace::new(&ra, image_manifest(), false).unwrap();
+        let mut b = Workspace::new(&rb, image_manifest(), false).unwrap();
+        sync_pair(&mut a, &mut b);
+
+        std::fs::remove_file(ra.join("pic.png")).unwrap();
+        let fa = collect_local(&mut a);
+        std::fs::write(rb.join("pic.png"), solid_png_with_tile(128, 128, white, 64, 64, 128, 128, [0, 0, 255, 255]))
+            .unwrap();
+        let fb = collect_local(&mut b);
+        let replies = deliver_all(&mut a, &fb);
+        if let Ok(bytes) = std::fs::read(ra.join("pic.png")) {
+            assert!(riftpipe_core::image::decode_rgba(&bytes).is_some(), "a {}-byte, undecodable resurrection", bytes.len());
+        }
+        pump(&mut a, &mut b, replies, fa);
+        for root in [&ra, &rb] {
+            let bytes = std::fs::read(root.join("pic.png")).expect("the edit wins");
+            let img = riftpipe_core::image::decode_rgba(&bytes).expect("a whole PNG");
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let i = (((y * img.w) + x) * 4) as usize;
+                [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+            };
+            assert_eq!((px(10, 10), px(70, 70)), (white, [0, 0, 255, 255]), "in {root:?}");
+        }
         std::fs::remove_dir_all(&ra).ok();
         std::fs::remove_dir_all(&rb).ok();
     }

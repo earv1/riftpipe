@@ -9,7 +9,8 @@
 //!   lww_record  per-key LWW for `key = value` files         — IMPLEMENTED
 //!               (absorbs the model of the former `sqlite.rs` per-cell LWW
 //!               engine; that orphaned module was deleted — see lww_record docs)
-//!   image       codec-aware image merge                     — PLANNED (stub)
+//!   image       per-tile LWW PNG tile merge                   — IMPLEMENTED
+//!               (adapter over the riftpipe_core::image primitive)
 
 pub mod image;
 pub mod lww_record;

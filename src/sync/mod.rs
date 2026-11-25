@@ -1,7 +1,7 @@
 //! Sync: the algorithm-agnostic seam plus the concrete paths.
 //!
 //!   strategy  the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, §17)
-//!   algo      concrete algorithms behind it (text CRDT, rsync, wal*, image*)
+//!   algo      concrete algorithms behind it (text CRDT, rsync, wal, lww-record, image)
 //!   auth_store persisted trust log + epoch announces of a restricted board (.riftpipe-sync/<board>/auth.state)
 //!   backing   where a resource's bytes live: file vs. in-memory (§17.5)
 //!   control   live admin commands (revoke/grant) for a running mesh peer, via <dir>/.riftpipe-control
@@ -15,12 +15,13 @@
 //!   pipe      the editor edit-stream protocol over --pipe (text, live)
 //!   mirror    the file-mirror loop (text, single-shot)
 //!
-//! (* planned stubs.) `pipe`/`mirror` are the original text-only paths;
+//! `pipe`/`mirror` are the original text-only paths;
 //! `strategy`/`algo`/`backing`/`manifest`/`workspace`/`folder` are folder-wide,
 //! per-resource, multi-algorithm sync (DESIGN.md §17). `folder`, `tree`, and
 //! `mesh` all speak ONE wire protocol — postcard-encoded `core::sync::SyncMsg`
-//! (browser-compatible): tree/mesh use the text/LWW dialect, folder the
-//! strategy-channel dialect (`StratAdvert`/`StratDelta`).
+//! (browser-compatible): tree/mesh use the text/LWW dialect (plus the strategy-channel
+//! variants for `.png` tile images, v7), folder the strategy-channel dialect
+//! (`StratAdvert`/`StratDelta`).
 
 pub mod algo;
 pub mod auth_store;

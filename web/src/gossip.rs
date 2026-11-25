@@ -1763,6 +1763,25 @@ impl GossipTreeSync {
         }
     }
 
+    /// A local `.png` write: its changed tiles, swarm-wide, one message per ~1 MiB patch. A
+    /// stale copy (it predates tiles a peer's merge replaced) keeps those tiles, and the merged
+    /// image is written back over it. `false` (nothing ships) if the bytes aren't a decodable
+    /// PNG.
+    pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
+        let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
+        crate::opfs::land_local_image(self.topic, path, !out.undecodable, out.write_back.clone());
+        if !out.msgs.is_empty() || out.write_back.is_some() {
+            save_local_record(self.topic, &self.syncer, path, out.write_back.as_deref().unwrap_or(bytes));
+        }
+        for msg in out.msgs {
+            let mm = self.auth.borrow().sign(msg);
+            if let Some(mm) = mm {
+                self.out.swarm(&mm);
+            }
+        }
+        !out.undecodable
+    }
+
     pub fn push_lww(&self, path: &str, bytes: &[u8]) {
         let now = js_sys::Date::now() as u64;
         let msg = self.syncer.borrow_mut().local_lww(path, bytes.to_vec(), now);
@@ -2111,6 +2130,11 @@ pub(crate) fn try_push_text(path: &str, content: &str) -> bool {
         }
         None => false,
     })
+}
+
+/// Route an image push to the mesh if active: `Some(decodable)` if it was handled.
+pub(crate) fn try_push_image(path: &str, bytes: &[u8]) -> Option<bool> {
+    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.push_image(path, bytes)))
 }
 
 /// Route a structural push to the mesh if active; `true` if it was handled.

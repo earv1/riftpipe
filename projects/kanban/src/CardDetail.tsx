@@ -1,10 +1,17 @@
-import { createSignal, createEffect, For, onMount, Show } from "solid-js";
+import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import {
   getCardDetail,
   patchCard,
   addComment,
   deleteCard,
   deleteComment,
+  addAttachment,
+  deleteAttachment,
+  readAttachment,
+  attachmentTooLarge,
+  notSyncedNote,
+  sanitizeFileName,
+  watch,
   cardHistory,
   historyEvents,
   startHistory,
@@ -16,6 +23,79 @@ import {
   type Viewer,
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
+import { Sketch } from "./Sketch.tsx";
+
+const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+function mimeOf(name: string): string {
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  const types: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+  };
+  return types[ext] ?? "application/octet-stream";
+}
+
+/** One attachment: an image preview (for image types), a download link and a delete button.
+ *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
+ *  every board refresh, which would re-read every attachment per keystroke and flicker. */
+function AttachmentView(props: {
+  cardId: string;
+  path: string;
+  name: string;
+  onDeleted: () => void;
+}) {
+  const [url, setUrl] = createSignal<string | null>(null);
+  let current: string | null = null;
+  const swap = (next: string | null) => {
+    if (current) URL.revokeObjectURL(current);
+    current = next;
+    setUrl(next);
+  };
+  let seq = 0;
+  const reload = async (path: string) => {
+    const n = ++seq;
+    const bytes = await readAttachment(path);
+    if (n !== seq || path !== props.path) return; // a newer read (or path) won
+    swap(bytes ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeOf(props.name) })) : null);
+  };
+  createEffect(() => void reload(props.path));
+  const off = watch((p) => {
+    if (p === props.path) void reload(p);
+  });
+  onCleanup(() => {
+    off();
+    swap(null);
+  });
+  return (
+    <div class="attachment">
+      <Show when={IMAGE_RE.test(props.name) && url()}>
+        {/* An undecodable image (kept locally, not synced) shows as just its name. */}
+        <img class="attachment-img" src={url()!} alt={props.name} onError={(e) => (e.currentTarget.style.display = "none")} onLoad={(e) => (e.currentTarget.style.display = "")} />
+      </Show>
+      <div class="attachment-row">
+        <a class="attachment-name" download={props.name} href={url() ?? undefined}>
+          {props.name}
+        </a>
+        <button
+          class="attachment-delete"
+          type="button"
+          title="Delete attachment"
+          onClick={() => void (async () => {
+            if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
+            await deleteAttachment(props.cardId, props.name);
+            props.onDeleted();
+          })()}
+        >
+          Delete
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function CardDetail(props: {
   id: string;
@@ -41,6 +121,8 @@ export function CardDetail(props: {
   let descFocused = false;
 
   const [comment, setComment] = createSignal("");
+  // Upload problems to show under the file picker (too large, not synced, storage errors).
+  const [attachNotes, setAttachNotes] = createSignal<string[]>([]);
   // The History section reads the shared history store; start it on first use.
   onMount(() => startHistory());
 
@@ -115,7 +197,7 @@ export function CardDetail(props: {
 
   const onDeleteCard = async () => {
     if (ro()) return;
-    if (!confirm("Delete this card and its comments? This syncs to everyone.")) return;
+    if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
     await deleteCard(props.id);
     props.onClose();
   };
@@ -197,6 +279,57 @@ export function CardDetail(props: {
               }}
               onInput={(e) => onDescInput(e.currentTarget.value)}
             />
+
+            <h3 class="detail-label">Attachments</h3>
+            <div class="attachments">
+              {/* Keyed by path (a string), so a refresh re-reads bytes without remounting. */}
+              <For
+                each={(detail()?.attachments ?? []).map((a) => a.path)}
+                fallback={<div class="attachments-empty">No attachments.</div>}
+              >
+                {(path) => (
+                  <AttachmentView
+                    cardId={props.id}
+                    path={path}
+                    name={path.slice(path.lastIndexOf("/") + 1)}
+                    onDeleted={() => void load()}
+                  />
+                )}
+              </For>
+              <input
+                class="attach-input"
+                type="file"
+                multiple
+                onChange={(e) => {
+                  const input = e.currentTarget;
+                  const files = [...(input.files ?? [])];
+                  void (async () => {
+                    const notes: string[] = [];
+                    for (const f of files) {
+                      // Refuse before reading a file that can't sync anyway.
+                      const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
+                      if (tooLarge) {
+                        notes.push(tooLarge);
+                        continue;
+                      }
+                      try {
+                        const r = await addAttachment(props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                        if (!r.synced) notes.push(notSyncedNote(r.name));
+                      } catch (err) {
+                        notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
+                      }
+                    }
+                    setAttachNotes(notes);
+                    input.value = "";
+                    void load();
+                  })();
+                }}
+              />
+              <For each={attachNotes()}>{(n) => <div class="attach-note">{n}</div>}</For>
+            </div>
+
+            <h3 class="detail-label">Sketch</h3>
+            <Sketch cardId={props.id} />
 
             <h3 class="detail-label">Comments</h3>
             <div class="comments">

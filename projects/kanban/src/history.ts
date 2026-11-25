@@ -11,7 +11,7 @@ export type Viewer = { me: string; owner: string };
 
 /** Event kinds that belong to a single card (have a card `id` field). */
 export const CARD_KINDS = ["card.create", "card.move", "card.check", "card.edit", "comment.add",
-  "card.delete", "comment.delete"];
+  "card.delete", "comment.delete", "attachment.add", "attachment.delete"];
 
 export const ADJECTIVES = [
   "amber", "brisk", "calm", "dusky", "eager", "fern", "gilded", "hazy",
@@ -209,6 +209,14 @@ export function describe(
     }
     case "comment.delete":
       return inCard ? "deleted a comment" : `deleted a comment on ${T}`;
+    case "attachment.add": {
+      const name = q(str(e.name));
+      return inCard ? `attached ${name}` : `attached ${name} to ${T}`;
+    }
+    case "attachment.delete": {
+      const name = q(str(e.name));
+      return inCard ? `deleted attachment ${name}` : `deleted attachment ${name} from ${T}`;
+    }
     case "auth.claim":
       return "claimed the board";
     case "auth.request":

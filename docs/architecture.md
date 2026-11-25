@@ -17,7 +17,7 @@ riftpipe/
     crdt/               re-export shim over riftpipe_core::text
     sync/               every sync driver: --pipe, mirror, folder, tree
       strategy.rs       the SyncStrategy trait + Kind (folder mode's Strategy seam)
-      algo/             text_crdt, rsync, wal, lww_record (real); image (stub)
+      algo/             text_crdt, rsync, wal, lww_record, image (real)
     monitor/            metrics + in-memory `process` sidecar
     app/                generic runnables: host (static + SSE), signal relay
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,

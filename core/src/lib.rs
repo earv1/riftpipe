@@ -8,6 +8,7 @@ pub mod antientropy;
 pub mod crypto;
 pub mod epoch;
 pub mod identity;
+pub mod image;
 pub mod keywrap;
 pub mod onboard;
 pub mod outqueue;

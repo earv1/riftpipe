@@ -233,7 +233,8 @@ native `card.md` in any editor updates the browser (`riftpipe connect`,
 shared `riftpipe_core::sync`; verified end-to-end with Playwright). The **cross-NAT
 relay fallback** is verified too — forcing relay-only ICE through a local TURN
 server, two native peers *and* a browser↔native pair connect entirely through the
-relay (the worst-case hostile-NAT path). `wal-db`/`image` are stubs. The one thing
+relay (the worst-case hostile-NAT path). `wal-db` and `image` (PNG tile merge) are
+implemented too. The one thing
 **not** yet proven is direct NAT *traversal* between two distinct public IPs, which
 needs two machines on different networks (the relay fallback there is already
 proven) — a hardware requirement, not a code gap.
