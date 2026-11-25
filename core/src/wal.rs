@@ -111,16 +111,25 @@ impl Replica {
     /// Append a new local frame for `writer`, depending on the causally complete
     /// frontier (so one missing frame can't block later local appends).
     pub fn append(&mut self, writer: &str, payload: Vec<u8>) -> Frame {
-        let seq = self
-            .frames
-            .keys()
-            .filter(|(w, _)| w == writer)
-            .map(|(_, s)| s + 1)
-            .max()
-            .unwrap_or(0);
+        let seq = self.next_seq(writer);
         let frame = Frame { writer: writer.to_string(), seq, deps: self.ready_frontier(), payload };
         self.add(frame.clone());
         frame
+    }
+
+    /// The seq `writer`'s next append takes: one past its contiguous prefix (0 if it has none).
+    /// Frames held above a gap don't count, so a forged far-future frame can't push the
+    /// writer's own appends behind a gap nobody fills. (Tree-dialect callers refuse to go past
+    /// [`WAL_MAX_SEQ`].)
+    pub fn next_seq(&self, writer: &str) -> u64 {
+        let mut next = 0;
+        for ((_, s), _) in self.frames.range((writer.to_string(), 0)..=(writer.to_string(), u64::MAX)) {
+            if *s != next {
+                break;
+            }
+            next += 1;
+        }
+        next
     }
 
     /// The tips of the linearizable frames — ids no ready frame depends on — capped
@@ -462,6 +471,18 @@ mod tests {
         let f = r.append("a", b"x".to_vec());
         assert!(!f.deps.contains(&("b".into(), 1)), "a gapped frame is not a dep");
         assert!(order(&r).contains(&f.id()), "the new frame linearizes");
+    }
+
+    #[test]
+    fn append_ignores_frames_above_its_own_gap() {
+        // A forged frame far above a writer's contiguous prefix must not push that writer's next
+        // append behind a gap nobody can fill.
+        let mut r = Replica::new();
+        r.add(frame("a", 5, &[], b"forged"));
+        let f = r.append("a", b"mine".to_vec());
+        assert_eq!(f.seq, 0);
+        assert!(order(&r).contains(&f.id()), "the new frame linearizes");
+        assert_eq!(r.next_seq("a"), 1);
     }
 
     #[test]

@@ -1507,8 +1507,9 @@ impl Syncer {
     }
 
     /// Record local appends to the `.wal` log `path`, one frame per payload in order; returns
-    /// the `WalFrames` to send. `None` for a non-`.wal` or dot path, no payloads, or any
-    /// payload that isn't a valid tree-dialect payload (`wal::valid_payload`).
+    /// the `WalFrames` to send. `None` for a non-`.wal` or dot path, no payloads, any payload
+    /// that isn't a valid tree-dialect payload (`wal::valid_payload`), or appends that would take
+    /// this writer past `wal::WAL_MAX_SEQ`.
     pub fn local_wal(&mut self, path: &str, payloads: &[&str]) -> Option<SyncMsg> {
         if !is_wal_path(path)
             || !deletable_path(path)
@@ -1518,6 +1519,10 @@ impl Syncer {
             return None;
         }
         let writer = self.wal_writer();
+        let next = self.wals.get(path).map_or(0, |r| r.next_seq(&writer));
+        if next + payloads.len() as u64 - 1 > crate::wal::WAL_MAX_SEQ {
+            return None; // this writer's log is full: a new session writes under a new id
+        }
         let r = self.wals.entry(path.to_string()).or_default();
         let frames: Vec<crate::wal::Frame> =
             payloads.iter().map(|p| r.append(&writer, p.as_bytes().to_vec())).collect();
@@ -1547,7 +1552,7 @@ impl Syncer {
             }
         }
         for raw in parsed.raw {
-            if crate::wal::valid_payload(raw.as_bytes()) {
+            if crate::wal::valid_payload(raw.as_bytes()) && r.next_seq(&writer) <= crate::wal::WAL_MAX_SEQ {
                 new.push(r.append(&writer, raw.into_bytes()));
             } else {
                 rejected += 1;
@@ -4261,6 +4266,17 @@ mod wal_sync {
         assert_eq!(a.wal_entries("log.wal")[0].payload, b"q", "the smaller encoding wins");
         assert!(a.compare_hello(&b.hello()).unwrap().consistent());
         assert!(b.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn forged_future_frame_cant_freeze_our_appends() {
+        let mut a = Syncer::new("a");
+        let forged = crate::wal::Frame { writer: "a".into(), seq: 7, deps: vec![], payload: b"forged".to_vec() };
+        a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![forged] });
+        a.local_wal("log.wal", &["mine"]).unwrap();
+        let entries = a.wal_entries("log.wal");
+        assert_eq!(entries.len(), 1, "our append linearizes; the forged one waits on its gap");
+        assert_eq!((entries[0].seq, entries[0].payload.as_slice()), (0, &b"mine"[..]));
     }
 
     #[test]
