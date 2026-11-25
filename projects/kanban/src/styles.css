@@ -701,3 +701,28 @@ body {
 .quarantine-restore { margin-left: auto; font-size: 0.8rem; cursor: pointer; }
 .quarantine-restore-all { font-size: 0.8rem; cursor: pointer; }
 .quarantine-msg { margin: 0.4rem 0 0; }
+
+/* Share dialog: the link + the general-access dial (above the drawer and Activity panel). */
+.share-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 60; }
+.share-dialog {
+  position: fixed;
+  top: 15%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 61;
+  width: min(520px, 92vw);
+  padding: 16px;
+  border-radius: 8px;
+  background: var(--card, #fff);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.share-dialog h3 { margin: 0; }
+.share-link { display: flex; gap: 6px; }
+.share-link-input { flex: 1; }
+.share-access { display: flex; flex-direction: column; gap: 4px; }
+.share-close { align-self: flex-end; }
+.auth-bar .auth-status.view-only,
+.auth-bar .auth-status.link-editor { color: #0b57d0; }

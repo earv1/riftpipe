@@ -23,7 +23,10 @@ export function CardDetail(props: {
   refreshSignal: () => number;
   viewer: () => Viewer;
   titleOf: (id: string) => string;
+  /** View-only (a link-holder on a Viewer board): nothing here may write. */
+  readOnly?: () => boolean;
 }) {
+  const ro = () => props.readOnly?.() ?? false;
   const [detail, setDetail] = createSignal<CardDetailT | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [notFound, setNotFound] = createSignal(false);
@@ -71,6 +74,7 @@ export function CardDetail(props: {
     let inFlight = false;
     let dirty = false;
     const run = async () => {
+      if (ro()) return;
       if (inFlight) {
         dirty = true; // the in-flight loop will pick up the newer value
         return;
@@ -105,10 +109,12 @@ export function CardDetail(props: {
   };
 
   const toggleDone = async (done: boolean) => {
+    if (ro()) return;
     await patchCard(props.id, { done });
   };
 
   const onDeleteCard = async () => {
+    if (ro()) return;
     if (!confirm("Delete this card and its comments? This syncs to everyone.")) return;
     await deleteCard(props.id);
     props.onClose();
@@ -116,6 +122,7 @@ export function CardDetail(props: {
 
   const submitComment = async (e: Event) => {
     e.preventDefault();
+    if (ro()) return;
     const text = comment().trim();
     if (!text) return;
     setComment("");
@@ -151,6 +158,7 @@ export function CardDetail(props: {
               class="detail-title"
               type="text"
               value={title()}
+              readOnly={ro()}
               onFocus={() => (titleFocused = true)}
               onBlur={() => {
                 titleFocused = false;
@@ -164,20 +172,24 @@ export function CardDetail(props: {
                 <input
                   type="checkbox"
                   checked={detail()?.done ?? false}
+                  disabled={ro()}
                   onChange={(e) => void toggleDone(e.currentTarget.checked)}
                 />
                 Done
               </label>
               <span class="detail-column">{detail()?.column}</span>
-              <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
-                Delete card
-              </button>
+              <Show when={!ro()}>
+                <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
+                  Delete card
+                </button>
+              </Show>
             </div>
 
             <label class="detail-label">Description</label>
             <textarea
               class="detail-description"
               value={description()}
+              readOnly={ro()}
               onFocus={() => (descFocused = true)}
               onBlur={() => {
                 descFocused = false;
@@ -199,18 +211,20 @@ export function CardDetail(props: {
                       <time class="comment-ts" datetime={isoFromFileStamp(c.ts)} title={absoluteTime(isoFromFileStamp(c.ts))}>
                         {relativeTime(isoFromFileStamp(c.ts), historyNow())}
                       </time>
-                      <button
-                        class="comment-delete"
-                        type="button"
-                        title="Delete comment"
-                        onClick={() => void (async () => {
-                          if (!confirm("Delete this comment? This syncs to everyone.")) return;
-                          await deleteComment(props.id, c.id);
-                          void load();
-                        })()}
-                      >
-                        Delete
-                      </button>
+                      <Show when={!ro()}>
+                        <button
+                          class="comment-delete"
+                          type="button"
+                          title="Delete comment"
+                          onClick={() => void (async () => {
+                            if (!confirm("Delete this comment? This syncs to everyone.")) return;
+                            await deleteComment(props.id, c.id);
+                            void load();
+                          })()}
+                        >
+                          Delete
+                        </button>
+                      </Show>
                     </div>
                     <div class="comment-text">{c.text}</div>
                   </div>
@@ -218,14 +232,16 @@ export function CardDetail(props: {
               </For>
             </div>
 
-            <form class="add-comment" onSubmit={submitComment}>
-              <textarea
-                placeholder="Add a comment…"
-                value={comment()}
-                onInput={(e) => setComment(e.currentTarget.value)}
-              />
-              <button type="submit">Comment</button>
-            </form>
+            <Show when={!ro()}>
+              <form class="add-comment" onSubmit={submitComment}>
+                <textarea
+                  placeholder="Add a comment…"
+                  value={comment()}
+                  onInput={(e) => setComment(e.currentTarget.value)}
+                />
+                <button type="submit">Comment</button>
+              </form>
+            </Show>
 
             {/* Reads only the history store: live, independent of refreshSignal. */}
             <h3 class="detail-label">History</h3>
