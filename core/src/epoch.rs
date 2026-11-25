@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::MeshCipher;
-use crate::identity::{verify, DeviceId, DeviceKey, Role, TrustLog};
+use crate::identity::{verify, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
 use crate::keywrap::{generate_epoch, open_epoch, wrap_epoch, ClientEncKey, EncPublic, EpochKey, WrappedEpoch};
 use crate::onboard::JoinRequest;
 use crate::sync::{MeshMsg, SyncMsg};
@@ -509,9 +509,56 @@ impl AuthResend {
     }
 }
 
+/// Repair for a member that missed an `Access` entry: it still writes in the old
+/// mode's format — unsealed on a board that is now Restricted (a plaintext leak to
+/// link-holders while it lasts), or sealed on one that opened up. A peer that sees an
+/// authorized signer's content in the other format re-sends its winning `Access`
+/// entry, swarm-wide, at most once per signer per [`AUTH_RESEND_MIN_MS`]. Pure:
+/// callers pass ms `now`.
+#[derive(Debug, Default)]
+pub struct AccessResend {
+    last: BTreeMap<DeviceId, u64>,
+}
+impl AccessResend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// The winning `Access` entry to re-send because `signer` (whose signature checked
+    /// out) just sent content in another mode's format — `None` unless it is an
+    /// authorized device other than us (`me`), we hold a winning entry, and its window
+    /// is open.
+    pub fn due(&mut self, signer: &DeviceId, me: Option<DeviceId>, trust: &TrustLog, now: u64) -> Option<TrustEntry> {
+        self.last.retain(|_, t| now < *t + AUTH_RESEND_MIN_MS);
+        if Some(*signer) == me || !trust.is_authorized(signer) || self.last.contains_key(signer) {
+            return None;
+        }
+        let entry = trust.winning_access()?.clone();
+        self.last.insert(*signer, now);
+        Some(entry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_resend_only_for_authorized_signers_with_a_winner_and_rate_limited() {
+        let f = DeviceKey::from_seed(&[1; 32]);
+        let m = DeviceKey::from_seed(&[2; 32]);
+        let stranger = DeviceKey::from_seed(&[3; 32]);
+        let mut trust = TrustLog::new();
+        trust.apply(f.genesis());
+        trust.apply(f.grant(m.id(), Role::Member, [1; 16]));
+        let mut r = AccessResend::new();
+        assert!(r.due(&m.id(), Some(f.id()), &trust, 0).is_none(), "no Access entry to re-send");
+        trust.apply(f.set_access(AccessMode::Restricted, 1, [2; 16]));
+        assert!(r.due(&stranger.id(), Some(f.id()), &trust, 0).is_none(), "not for a non-member");
+        assert!(r.due(&f.id(), Some(f.id()), &trust, 0).is_none(), "not for ourselves");
+        assert!(matches!(r.due(&m.id(), Some(f.id()), &trust, 0), Some(TrustEntry::Access { .. })));
+        assert!(r.due(&m.id(), Some(f.id()), &trust, AUTH_RESEND_MIN_MS - 1).is_none(), "rate-limited");
+        assert!(r.due(&m.id(), Some(f.id()), &trust, AUTH_RESEND_MIN_MS).is_some(), "the window reopens");
+    }
 
     #[test]
     fn epoch_id_is_deterministic_and_not_a_key_prefix() {

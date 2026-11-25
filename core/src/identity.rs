@@ -188,11 +188,12 @@ pub enum TrustEntry {
     /// device signature). APPENDED (protocol v5).
     PasskeyLink { device: DeviceId, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
     /// `by` (must be an Admin) moves the board's general-access dial to `mode`. Among applied
-    /// entries, the one with the largest `(clock, by, nonce)` wins, so two Admins changing it
-    /// at the same moment converge on the same setting everywhere; `clock` is the highest
-    /// clock already seen + 1 ([`TrustLog::next_access_clock`]). A board with a founder but no
-    /// applied `Access` entry is Restricted (today's claimed-board behaviour, unchanged).
-    /// APPENDED (protocol v7).
+    /// entries whose signer is an Admin *right now*, the one with the largest
+    /// `(clock, by, nonce)` wins, so two Admins changing it at the same moment converge on the
+    /// same setting everywhere, and revoking a signer drops its settings whatever the arrival
+    /// order; `clock` is the winner's + 1 ([`TrustLog::next_access_clock`]; `u64::MAX` is
+    /// rejected). A board with a founder but no winning `Access` entry is Restricted (today's
+    /// claimed-board behaviour, unchanged). APPENDED (protocol v7).
     Access { mode: AccessMode, clock: u64, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
 }
 
@@ -265,6 +266,20 @@ struct RegisteredPasskey {
 /// forge (one naming an unknown credential defers unchecked), so the buffer is
 /// capped; a genuine link dropped here comes back in a neighbor's catch-up.
 const MAX_PENDING_PASSKEY_LINKS: usize = 64;
+/// How many not-yet-applicable `Access` entries a [`TrustLog`] buffers: any identity
+/// (a link-holder's too) can sign them, and one whose signer isn't an Admin defers.
+const MAX_PENDING_ACCESS: usize = 64;
+
+/// One applied `TrustEntry::Access`: it counts toward [`TrustLog::access`] only while
+/// its signer is an Admin.
+#[derive(Clone, Debug)]
+struct AccessSetting {
+    clock: u64,
+    by: DeviceId,
+    nonce: [u8; 16],
+    mode: AccessMode,
+    entry: TrustEntry,
+}
 
 /// The authorized device set for one board, built from [`TrustEntry`]s.
 #[derive(Default)]
@@ -276,14 +291,17 @@ pub struct TrustLog {
     roles: HashMap<DeviceId, Role>,
     /// Entries whose signature checked out but that couldn't apply yet.
     pending: Vec<TrustEntry>,
+    /// Entries out of `pending` that applied since the last [`TrustLog::take_newly_applied`].
+    drained: Vec<TrustEntry>,
     /// Dedup — entry ids already applied (idempotent replay).
     applied: HashSet<[u8; 32]>,
     /// Devices removed by an applied Revoke (cleared by a later re-grant).
     revoked: HashSet<DeviceId>,
     /// Passkeys registered on this board, keyed by credential id.
     passkeys: HashMap<Vec<u8>, RegisteredPasskey>,
-    /// The winning access setting: (clock, by, nonce, mode).
-    access: Option<(u64, DeviceId, [u8; 16], AccessMode)>,
+    /// Every applied `Access` entry; the winner is recomputed against the current roles
+    /// ([`TrustLog::access`]), so revoking a signer drops its settings in any arrival order.
+    access: Vec<AccessSetting>,
 }
 
 impl TrustLog {
@@ -328,14 +346,40 @@ impl TrustLog {
         self.revoked.contains(id)
     }
 
-    /// The board's current general-access setting, if any `Access` entry has applied.
-    pub fn access(&self) -> Option<AccessMode> {
-        self.access.map(|a| a.3)
+    /// The winning `Access` entry: the largest `(clock, by, nonce)` among applied ones
+    /// whose signer is an Admin right now.
+    fn access_winner(&self) -> Option<&AccessSetting> {
+        self.access
+            .iter()
+            .filter(|a| self.role(&a.by) == Some(Role::Admin))
+            .max_by_key(|a| (a.clock, a.by, a.nonce))
     }
 
-    /// The clock for a new `Access` entry: one past the winning one (1 if none).
-    pub fn next_access_clock(&self) -> u64 {
-        self.access.map_or(1, |a| a.0 + 1)
+    /// The board's current general-access setting: the winning `Access` entry signed by
+    /// a current Admin, if any.
+    pub fn access(&self) -> Option<AccessMode> {
+        self.access_winner().map(|a| a.mode)
+    }
+
+    /// The winning `Access` entry itself (what a peer re-sends to repair one that missed it).
+    pub fn winning_access(&self) -> Option<&TrustEntry> {
+        self.access_winner().map(|a| &a.entry)
+    }
+
+    /// The clock for a new `Access` entry: one past the winning one (1 if none). `None`
+    /// once the winner's clock is exhausted (`u64::MAX - 1`): only revoking the Admin
+    /// that signed it frees the dial.
+    pub fn next_access_clock(&self) -> Option<u64> {
+        match self.access_winner() {
+            None => Some(1),
+            Some(a) => Some(a.clock.saturating_add(1)).filter(|c| *c < u64::MAX),
+        }
+    }
+
+    /// Entries that applied out of the buffer (their signer became known) since the
+    /// last call — callers that store and re-send only applied entries add these.
+    pub fn take_newly_applied(&mut self) -> Vec<TrustEntry> {
+        std::mem::take(&mut self.drained)
     }
 
     /// Passkeys registered on this board with the role each confers, sorted by credential id.
@@ -384,6 +428,10 @@ impl TrustLog {
                 if is_link(&entry) && self.pending.iter().filter(|e| is_link(e)).count() >= MAX_PENDING_PASSKEY_LINKS {
                     return false;
                 }
+                let is_access = |e: &TrustEntry| matches!(e, TrustEntry::Access { .. });
+                if is_access(&entry) && self.pending.iter().filter(|e| is_access(e)).count() >= MAX_PENDING_ACCESS {
+                    return false;
+                }
                 self.pending.push(entry);
                 false
             }
@@ -404,6 +452,7 @@ impl TrustLog {
                 match self.try_apply(&e) {
                     Outcome::Applied => {
                         self.applied.insert(id);
+                        self.drained.push(e);
                         progressed = true;
                     }
                     Outcome::Deferred => self.pending.push(e),
@@ -508,15 +557,19 @@ impl TrustLog {
                 Outcome::Applied
             }
             TrustEntry::Access { mode, clock, by, nonce, sig } => {
-                if !verify(by, &access_msg(*mode, *clock, by, nonce), sig) {
+                // `u64::MAX` leaves no clock to out-bid it with: never accepted.
+                if *clock == u64::MAX || !verify(by, &access_msg(*mode, *clock, by, nonce), sig) {
                     return Outcome::Rejected;
                 }
                 match self.role(by) {
                     Some(Role::Admin) => {
-                        let key = (*clock, *by, *nonce);
-                        if self.access.is_none_or(|(c, b, n, _)| key > (c, b, n)) {
-                            self.access = Some((*clock, *by, *nonce, *mode));
-                        }
+                        self.access.push(AccessSetting {
+                            clock: *clock,
+                            by: *by,
+                            nonce: *nonce,
+                            mode: *mode,
+                            entry: entry.clone(),
+                        });
                         Outcome::Applied
                     }
                     _ => Outcome::Deferred,
@@ -1213,9 +1266,90 @@ mod tests {
         let founder = DeviceKey::generate();
         let mut log = TrustLog::new();
         log.apply(founder.genesis());
-        assert_eq!(log.next_access_clock(), 1);
+        assert_eq!(log.next_access_clock(), Some(1));
 
         log.apply(founder.set_access(AccessMode::LinkViewer, 5, nonce(1)));
-        assert_eq!(log.next_access_clock(), 6);
+        assert_eq!(log.next_access_clock(), Some(6));
+    }
+
+    /// Founder F and Admin B: B opens the board with a high clock, then B is revoked.
+    fn revoked_admin_setup() -> (DeviceKey, DeviceKey, TrustEntry, TrustEntry, TrustEntry, TrustEntry) {
+        let f = DeviceKey::from_seed(&[1; 32]);
+        let b = DeviceKey::from_seed(&[2; 32]);
+        let grant = f.grant(b.id(), Role::Admin, nonce(1));
+        let f_restricted = f.set_access(AccessMode::Restricted, 1, nonce(2));
+        let b_viewer = b.set_access(AccessMode::LinkViewer, 1000, nonce(3));
+        let revoke = f.revoke(b.id(), nonce(4));
+        (f, b, grant, f_restricted, b_viewer, revoke)
+    }
+
+    #[test]
+    fn a_revoked_admins_access_stops_winning_in_either_order() {
+        let (f, _b, grant, f_restricted, b_viewer, revoke) = revoked_admin_setup();
+        // Access applied while B was an Admin, then the revoke.
+        let mut before = TrustLog::new();
+        before.apply(f.genesis());
+        before.apply(grant.clone());
+        before.apply(f_restricted.clone());
+        assert!(before.apply(b_viewer.clone()));
+        assert_eq!(before.access(), Some(AccessMode::LinkViewer), "B's higher clock wins while B is an Admin");
+        before.apply(revoke.clone());
+        assert_eq!(before.access(), Some(AccessMode::Restricted), "the revoke drops B's setting");
+        assert_eq!(before.next_access_clock(), Some(2), "the next clock follows the remaining winner");
+
+        // The revoke first, then B's Access (e.g. relayed by B to a fresh joiner).
+        let mut after = TrustLog::new();
+        after.apply(f.genesis());
+        after.apply(grant);
+        after.apply(f_restricted);
+        after.apply(revoke);
+        assert!(!after.apply(b_viewer), "a revoked signer's setting never applies");
+        assert_eq!(after.access(), Some(AccessMode::Restricted));
+    }
+
+    #[test]
+    fn a_max_clock_access_entry_is_rejected_and_the_dial_keeps_moving() {
+        let f = DeviceKey::from_seed(&[1; 32]);
+        let mut log = TrustLog::new();
+        log.apply(f.genesis());
+        assert!(!log.apply(f.set_access(AccessMode::LinkViewer, u64::MAX, nonce(1))), "u64::MAX is rejected");
+        assert_eq!(log.access(), None);
+        assert_eq!(log.next_access_clock(), Some(1));
+
+        assert!(log.apply(f.set_access(AccessMode::LinkViewer, u64::MAX - 1, nonce(2))));
+        assert_eq!(log.next_access_clock(), None, "no clock left past MAX - 1 (no overflow)");
+        let b = DeviceKey::from_seed(&[2; 32]);
+        log.apply(f.grant(b.id(), Role::Admin, nonce(3)));
+        log.apply(b.set_access(AccessMode::LinkEditor, 7, nonce(4)));
+        assert_eq!(log.access(), Some(AccessMode::LinkViewer), "F's entry still wins");
+    }
+
+    #[test]
+    fn waiting_access_entries_are_capped() {
+        let f = DeviceKey::from_seed(&[1; 32]);
+        let stranger = DeviceKey::from_seed(&[9; 32]);
+        let mut log = TrustLog::new();
+        log.apply(f.genesis());
+        for i in 0..(MAX_PENDING_ACCESS as u64 + 10) {
+            log.apply(stranger.set_access(AccessMode::LinkEditor, i + 1, nonce(1)));
+        }
+        assert_eq!(log.pending.len(), MAX_PENDING_ACCESS);
+        assert_eq!(log.access(), None);
+    }
+
+    #[test]
+    fn take_newly_applied_returns_entries_released_from_the_buffer() {
+        let f = DeviceKey::from_seed(&[1; 32]);
+        let b = DeviceKey::from_seed(&[2; 32]);
+        let mut log = TrustLog::new();
+        log.apply(f.genesis());
+        let e = b.set_access(AccessMode::LinkViewer, 1, nonce(1));
+        assert!(!log.apply(e.clone()));
+        assert!(log.take_newly_applied().is_empty());
+        log.apply(f.grant(b.id(), Role::Admin, nonce(2)));
+        let released = log.take_newly_applied();
+        assert_eq!(released.len(), 1);
+        assert_eq!(entry_id(&released[0]), entry_id(&e));
+        assert!(log.take_newly_applied().is_empty());
     }
 }
