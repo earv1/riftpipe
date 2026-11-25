@@ -516,6 +516,15 @@ pub const TREE_VV_CAP: usize = 256;
 /// Most earlier-round text tombstones a path remembers (`Syncer::past`; oldest dropped).
 pub const TREE_PAST_CAP: usize = 4;
 
+/// A 16-byte key for a list of deletion ids (dedupes answers to re-asserted `Delete`s).
+fn hash16_of(ids: &[u64]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    for id in ids {
+        h.update(&id.to_le_bytes());
+    }
+    h.finalize().as_bytes()[..16].try_into().expect("16 bytes")
+}
+
 /// blake3 of a file's bytes — what `Delete::seen` / `DurablePath::disk` hold.
 pub fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
@@ -616,6 +625,10 @@ struct Tomb {
     t: TreeTombstone,
     doc: Option<EgWalkerText>,
     img: Option<TileImage>,
+    /// Image patches received for the tombstoned path that may revive it, accumulated until
+    /// they form a complete image (a chunked full state arrives as several patches) or prove
+    /// stale. Local-only, never persisted.
+    pending: Option<TileImage>,
 }
 
 /// A file-level effect of [`Syncer::receive`] for the driver to apply on disk.
@@ -673,6 +686,23 @@ pub struct Syncer {
     past: HashMap<String, Vec<PastTomb>>,
     /// Per image path ([`is_image_path`]): its tile image, synced on the strategy channel.
     images: HashMap<String, TileImage>,
+    /// Image adverts already answered — `(path, digest of what was advertised)` — so the many
+    /// identical answers a swarm-wide `Hello` draws (one per holder) cost one reply here, not
+    /// one each. Cleared on every received `Hello` and on every image change.
+    image_answered: HashSet<(String, [u8; 16])>,
+}
+
+/// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
+#[derive(Default)]
+pub struct LocalImage {
+    /// The changed tiles to send, in patches of about [`crate::image::PATCH_BUDGET`] each.
+    pub msgs: Vec<SyncMsg>,
+    /// The bytes aren't a decodable PNG within the caps: nothing was synced.
+    pub undecodable: bool,
+    /// The snapshot still carried tiles a peer's merge had already replaced (a stale copy):
+    /// those weren't taken as edits, and the driver should write these merged bytes back over
+    /// the file.
+    pub write_back: Option<Vec<u8>>,
 }
 
 impl Syncer {
@@ -690,6 +720,7 @@ impl Syncer {
             rebirths: 0,
             past: HashMap::new(),
             images: HashMap::new(),
+            image_answered: HashSet::new(),
         }
     }
 
@@ -863,7 +894,7 @@ impl Syncer {
         msgs.extend(self.lww_updates_for(&HashMap::new()));
         let mut images: Vec<&String> = self.images.keys().collect();
         images.sort();
-        msgs.extend(images.into_iter().filter_map(|path| self.full_msg(path)));
+        msgs.extend(images.into_iter().flat_map(|path| self.full_msgs(path)));
         let mut deleted: Vec<&String> = self.tombs.keys().collect();
         deleted.sort();
         msgs.extend(deleted.into_iter().map(|path| self.tomb_msg(path)));
@@ -891,35 +922,56 @@ impl Syncer {
         SyncMsg::Lww { path: path.to_string(), version: entry.0, bytes }
     }
 
-    /// Record a local image write ([`is_image_path`]): observe the file's pixels and return the
-    /// changed tiles as a `StratDelta` patch. `None` for a dot/escaping path, undecodable bytes
-    /// (not a PNG within the size caps — no state is created) or unchanged pixels. Re-creating a
-    /// tombstoned path starts a fresh image whose clock is past the deleted one's, so its tiles
-    /// beat every tile the deleted image held.
+    /// Record a local image write ([`is_image_path`]) and return its first patch (see
+    /// [`local_image_outcome`](Self::local_image_outcome), which drivers use: it also returns
+    /// the rest of a big push, undecodable input and the stale-copy write-back).
     pub fn local_image(&mut self, path: &str, bytes: &[u8]) -> Option<SyncMsg> {
+        self.local_image_outcome(path, bytes).msgs.into_iter().next()
+    }
+
+    /// Record a local image write: observe the file's pixels and return the changed tiles as
+    /// `StratDelta` patches. Nothing is sent for a dot/escaping path, undecodable bytes (not a
+    /// PNG within the size caps — no state is created) or unchanged pixels. Re-creating a
+    /// tombstoned path starts a fresh image whose clock is past the deleted one's, so its
+    /// tiles beat every tile the deleted image held.
+    pub fn local_image_outcome(&mut self, path: &str, bytes: &[u8]) -> LocalImage {
+        let mut out = LocalImage::default();
         if !deletable_path(path) {
-            return None;
+            return out;
         }
         if let Some(tomb) = self.tombs.get(path) {
             let mut fresh = TileImage::new();
             fresh.raise_clock(tomb.t.version);
-            if !fresh.observe(bytes) {
-                return None;
+            let obs = fresh.observe_detailed(bytes);
+            out.undecodable = obs.undecodable;
+            if !obs.changed {
+                return out;
             }
             self.untomb(path);
             self.images.insert(path.to_string(), fresh);
         } else {
             let e = self.images.entry(path.to_string()).or_default();
-            if !e.observe(bytes) {
-                if e.is_empty() && e.full_patch().is_none() {
+            let obs = e.observe_detailed(bytes);
+            out.undecodable = obs.undecodable;
+            if obs.stale {
+                out.write_back = Some(e.materialize());
+            }
+            if !obs.changed {
+                if e.is_blank() {
                     self.images.remove(path);
                 }
-                return None;
+                return out;
             }
         }
         self.generation += 1;
-        let bytes = self.images.get_mut(path)?.take_push()?;
-        Some(SyncMsg::StratDelta { path: path.to_string(), bytes })
+        self.image_answered.clear();
+        let img = self.images.get_mut(path).expect("just inserted or observed");
+        out.msgs = img
+            .take_pushes()
+            .into_iter()
+            .map(|bytes| SyncMsg::StratDelta { path: path.to_string(), bytes })
+            .collect();
+        out
     }
 
     /// The durable record for `path` (None if we hold no state for it). Call after
@@ -1350,14 +1402,16 @@ impl Syncer {
                 named.dedup();
                 let (_, mut replies) = self.apply_live(SyncMsg::Hello { versions, lww_versions });
                 replies.extend(named.iter().map(|p| self.tomb_msg(p)));
-                // Images aren't in the Hello inventory: answer with a digest per held image, so a
-                // peer that differs asks for our grid (and a dropped tile delta gets repaired).
+                // Images aren't in the Hello inventory: answer with a digest per held image, naming
+                // us, so a peer that differs asks us (only us) for the tiles it lacks — and a
+                // dropped tile delta gets repaired. A new Hello round re-arms every answer.
+                self.image_answered.clear();
                 let mut images: Vec<(&String, &TileImage)> =
                     self.images.iter().filter(|(_, img)| !img.is_empty()).collect();
                 images.sort_by(|a, b| a.0.cmp(b.0));
                 replies.extend(images.into_iter().map(|(p, img)| SyncMsg::StratAdvert {
                     path: p.clone(),
-                    sv: img.sv_digest(),
+                    sv: img.sv_digest_from(&self.agent),
                     reply: true,
                 }));
                 return Applied { replies, ..Default::default() };
@@ -1461,11 +1515,11 @@ impl Syncer {
     }
 
     fn bury(&mut self, path: &str, t: TreeTombstone, doc: Option<EgWalkerText>) {
-        self.tombs.insert(path.to_string(), Tomb { t, doc, img: None });
+        self.tombs.insert(path.to_string(), Tomb { t, doc, img: None, pending: None });
     }
 
     fn bury_image(&mut self, path: &str, t: TreeTombstone, img: Option<TileImage>) {
-        self.tombs.insert(path.to_string(), Tomb { t, doc: None, img });
+        self.tombs.insert(path.to_string(), Tomb { t, doc: None, img, pending: None });
     }
 
     /// `path`'s `Delete`; the caller ensures `path` is tombstoned.
@@ -1503,7 +1557,20 @@ impl Syncer {
         Applied { replies: vec![self.tomb_msg(path)], ..Default::default() }
     }
 
-    /// `path`'s full self-contained live state, if we hold it.
+    /// `path`'s full self-contained live state (empty if we hold none). An image is one
+    /// patch per ~1 MiB of tiles, each carrying its size.
+    fn full_msgs(&self, path: &str) -> Vec<SyncMsg> {
+        if let Some(img) = self.images.get(path) {
+            return img
+                .full_patches()
+                .into_iter()
+                .map(|bytes| SyncMsg::StratDelta { path: path.to_string(), bytes })
+                .collect();
+        }
+        self.full_msg(path).into_iter().collect()
+    }
+
+    /// `path`'s full self-contained text/LWW state, if we hold it.
     fn full_msg(&self, path: &str) -> Option<SyncMsg> {
         if let Some(doc) = self.docs.get(path) {
             return Some(SyncMsg::TextDelta {
@@ -1512,9 +1579,6 @@ impl Syncer {
                 vv: doc.version_vector(),
                 origin: doc.origin(),
             });
-        }
-        if let Some(img) = self.images.get(path) {
-            return img.full_patch().map(|bytes| SyncMsg::StratDelta { path: path.to_string(), bytes });
         }
         let (version, bytes) = self.lww.get(path)?;
         Some(SyncMsg::Lww { path: path.to_string(), version: *version, bytes: bytes.clone() })
@@ -1603,7 +1667,7 @@ impl Syncer {
         let sup = self.superseded.get(&path).cloned().unwrap_or_default();
         if ids.iter().all(|id| sup.contains(id)) {
             let mut replies = vec![SyncMsg::Restore { path: path.clone(), ids: sup }];
-            replies.extend(self.full_msg(&path));
+            replies.extend(self.full_msgs(&path));
             return Applied { replies, ..Default::default() };
         }
 
@@ -1630,7 +1694,15 @@ impl Syncer {
         };
         if !stale {
             // Our concurrent edit wins: answer with it.
-            return Applied { replies: self.full_msg(&path).into_iter().collect(), ..Default::default() };
+            // An image holder hears the same `Delete` re-asserted by every tombstoned peer: answer
+            // each deletion once per Hello round (its state can be megabytes).
+            if self.images.contains_key(&path) {
+                let key = (path.clone(), hash16_of(&ids));
+                if !self.image_answered.insert(key) {
+                    return Applied::default();
+                }
+            }
+            return Applied { replies: self.full_msgs(&path), ..Default::default() };
         }
         let prior = self.superseded.remove(&path).unwrap_or_default();
         let mut t = TreeTombstone { ids, seen, origin, vv, version, prior };
@@ -1737,7 +1809,9 @@ impl Syncer {
         self.revive_text(path, fresh, &vv)
     }
 
-    /// A tile patch for an image path: merge it; write the file only when the pixels changed.
+    /// A tile patch for an image path: merge it; write the file only when the pixels changed
+    /// and the image is complete (a chunked full state writes once its last patch lands, never
+    /// a picture with holes).
     fn image_delta(&mut self, path: String, bytes: &[u8]) -> Applied {
         if !deletable_path(&path) {
             return Applied::default();
@@ -1748,78 +1822,131 @@ impl Syncer {
         let img = self.images.entry(path.clone()).or_default();
         let before = img.fingerprint();
         if !img.merge(bytes) {
-            if img.is_empty() && img.full_patch().is_none() {
+            if img.is_blank() {
                 self.images.remove(&path);
             }
             return Applied::default();
         }
-        let change = (img.fingerprint() != before && !img.is_empty())
+        let change = (img.fingerprint() != before && img.is_complete())
             .then(|| Change::Write { path: path.clone(), bytes: img.materialize() });
+        self.image_answered.clear();
         Applied { change, replies: Vec::new(), save: Some(path) }
     }
 
-    /// An image state advertisement. A `Digest` that differs from ours (or names a path we don't
-    /// hold) is answered with our `Grid`; a `Grid` with the tiles it lacks (plus our own `Grid`
-    /// when it asks for a reply). Never creates state.
+    /// An image state advertisement. A digest that differs from ours (or names a path we don't
+    /// hold) is answered with our grid — addressed to the digest's sender, once per digest per
+    /// Hello round (every holder answers a swarm-wide Hello with the same digest). A grid is
+    /// answered with the tiles it lacks (plus our own grid when it asks for a reply), unless
+    /// it is addressed to someone else. Never creates state.
     fn image_advert(&mut self, path: String, sv: &[u8], reply: bool) -> Applied {
         if !deletable_path(&path) {
             return Applied::default();
         }
-        if self.tombs.contains_key(&path) {
-            return self.reassert(&path);
-        }
         let Some(theirs) = TileImage::parse_sv(sv) else {
             return Applied::default();
         };
+        if self.tombs.contains_key(&path) {
+            // Re-assert the delete — once per advertised state per round.
+            let key = (path.clone(), crate::image::sv_key(sv));
+            return if self.image_answered.insert(key) { self.reassert(&path) } else { Applied::default() };
+        }
         let own = self.images.get(&path);
-        let own_grid = || own.map_or_else(|| TileImage::new().sv(), |img| img.sv());
         let mut replies = Vec::new();
         match theirs {
-            ImageSv::Digest(d) => {
-                let same = own.is_some_and(|img| TileImage::parse_sv(&img.sv_digest()) == Some(ImageSv::Digest(d)));
-                if !same {
-                    replies.push(SyncMsg::StratAdvert { path: path.clone(), sv: own_grid(), reply: true });
+            ImageSv::Digest(d) | ImageSv::DigestFrom { digest: d, .. } => {
+                if own.is_some_and(|img| img.digest() == d) || !self.image_answered.insert((path.clone(), d)) {
+                    return Applied::default();
                 }
+                let blank = TileImage::new();
+                let mine = own.unwrap_or(&blank);
+                let sv = match TileImage::parse_sv(sv) {
+                    Some(ImageSv::DigestFrom { from, .. }) => mine.sv_grid_to(&from, &self.agent),
+                    _ => mine.sv(),
+                };
+                replies.push(SyncMsg::StratAdvert { path, sv, reply: true });
             }
-            ImageSv::Grid(_) => {
-                if let Some(bytes) = own.and_then(|img| img.delta_since(sv)) {
-                    replies.push(SyncMsg::StratDelta { path: path.clone(), bytes });
+            ImageSv::Grid(_) | ImageSv::GridTo { .. } => {
+                let back_to = match TileImage::parse_sv(sv) {
+                    Some(ImageSv::GridTo { to, from, .. }) => {
+                        if to != self.agent {
+                            return Applied::default();
+                        }
+                        Some(from)
+                    }
+                    _ => None,
+                };
+                if let Some(img) = own {
+                    replies.extend(
+                        img.deltas_since(sv).into_iter().map(|bytes| SyncMsg::StratDelta { path: path.clone(), bytes }),
+                    );
                 }
                 if reply {
-                    replies.push(SyncMsg::StratAdvert { path: path.clone(), sv: own_grid(), reply: false });
+                    let blank = TileImage::new();
+                    let mine = own.unwrap_or(&blank);
+                    let sv = match &back_to {
+                        Some(from) => mine.sv_grid_to(from, &self.agent),
+                        None => mine.sv(),
+                    };
+                    replies.push(SyncMsg::StratAdvert { path, sv, reply: false });
                 }
             }
         }
         Applied { replies, ..Default::default() }
     }
 
-    /// A tile patch for a tombstoned image path: re-assert unless it adds something the deleted
-    /// image didn't hold and the deleter hasn't seen its pixels; else revive the union. A stale
-    /// copy's fingerprint joins `seen`, so the re-asserted `Delete` lets its holder delete it.
+    /// A tile patch for a tombstoned image path. Patches accumulate (a full state may come in
+    /// several) until they either prove stale — dominated by the deleted image we kept, or,
+    /// when we never held it, carrying no version past the delete's; or a complete copy whose
+    /// pixels the deleter had seen — or add something new to a COMPLETE image. Stale: a
+    /// complete copy's fingerprint joins `seen` and the `Delete` is re-asserted, so its holder
+    /// deletes it next round. New: the path revives as the union, re-stamped as a fresh write
+    /// (so peers judging the tombstone by version alone accept it too).
     fn image_for_tomb(&mut self, path: String, bytes: &[u8]) -> Applied {
-        let mut fresh = TileImage::new();
-        if !fresh.merge(bytes) {
+        let mut probe = TileImage::new();
+        if !probe.merge(bytes) {
             return self.tomb_merge_failed(&path);
         }
         let tomb = self.tombs.get_mut(&path).expect("caller checked the tombstone");
+        let first_piece = tomb.pending.is_none();
+        let mut pending = tomb.pending.take().unwrap_or_default();
+        pending.merge(bytes);
+        let stale = match &tomb.img {
+            Some(kept) => pending.dominated_by(kept),
+            None => pending.max_version() <= tomb.t.version,
+        } || (pending.is_complete() && tomb.t.seen.contains(&pending.fingerprint()));
+        if stale {
+            if pending.is_complete() {
+                let changed = push_absent(&mut tomb.t.seen, pending.fingerprint(), TREE_SEEN_CAP);
+                self.resync.remove(&path);
+                self.parked.remove(&path);
+                let mut a = self.reassert(&path);
+                a.save = changed.then_some(path);
+                return a;
+            }
+            // A piece of a stale copy: ask its holder for the whole (once), then wait.
+            tomb.pending = Some(pending);
+            return if first_piece { self.reassert(&path) } else { Applied::default() };
+        }
         let mut union = tomb.img.clone().unwrap_or_default();
-        let grew = union.merge(bytes);
-        if !grew || tomb.t.seen.contains(&fresh.fingerprint()) || union.is_empty() {
-            let changed = !fresh.is_empty() && push_absent(&mut tomb.t.seen, fresh.fingerprint(), TREE_SEEN_CAP);
-            self.resync.remove(&path);
-            self.parked.remove(&path);
-            let mut a = self.reassert(&path);
-            a.save = changed.then_some(path);
-            return a;
+        if let Some(all) = pending.full_patch() {
+            union.merge(&all);
+        }
+        if !union.is_complete() {
+            // Something new, but not a whole picture yet: wait for the rest.
+            tomb.pending = Some(pending);
+            return Applied::default();
         }
         self.untomb(&path);
+        union.restamp();
+        union.take_pushes(); // the full state below carries every tile
         let replies = union
-            .full_patch()
-            .map(|bytes| SyncMsg::StratDelta { path: path.clone(), bytes })
+            .full_patches()
             .into_iter()
+            .map(|bytes| SyncMsg::StratDelta { path: path.clone(), bytes })
             .collect();
         let bytes = union.materialize();
         self.images.insert(path.clone(), union);
+        self.image_answered.clear();
         Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies, save: Some(path) }
     }
 
@@ -4175,5 +4302,135 @@ mod tests {
         assert!(s.durable(IMG).is_none());
         assert_eq!(s.generation(), g);
         assert!(s.local_image(".hidden/x.png", &png_with(&[])).is_none());
+    }
+
+    /// A peer that tombstoned an image it never held judges a late copy by version: the
+    /// create patch arriving after the delete (versions ≤ the deleter's clock) stays deleted.
+    #[test]
+    fn image_never_held_tombstone_rejects_a_late_old_copy() {
+        let mut a = Syncer::new("a");
+        let create = a.local_image(IMG, &png_with(&[])).unwrap();
+        a.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        let del = a.local_delete(IMG).unwrap();
+        let mut c = Syncer::new("c");
+        assert!(c.receive(del).change.is_none());
+        assert!(c.is_tombstoned(IMG));
+        let r = c.receive(create);
+        assert!(r.change.is_none(), "the old copy is not revived");
+        assert!(c.is_tombstoned(IMG));
+        assert!(matches!(&r.replies[..], [SyncMsg::Delete { .. }]), "its holder is told again");
+    }
+
+    /// A tombstone never revives into a picture with holes: a new but partial patch waits
+    /// for the rest; a revival from the deleter (re-stamped past the delete) is accepted by a
+    /// peer that never held the image.
+    #[test]
+    fn image_tombstone_revives_only_a_complete_image() {
+        // A and B hold the base; A deletes while B edits one tile (a one-tile push).
+        let (mut a, mut b) = image_pair();
+        let del = a.local_delete(IMG).unwrap();
+        let mut c = Syncer::new("c");
+        c.receive(dup(&del));
+        let push = b.local_image(IMG, &png_with(&[((1, 1), BLUE)])).unwrap();
+        // C never held the image: one tile can't make a picture.
+        let r = c.receive(dup(&push));
+        assert!(r.change.is_none() && c.is_tombstoned(IMG));
+        // A kept the deleted image: base + B's tile is complete — B's concurrent edit wins.
+        let r = a.receive(push);
+        assert!(matches!(r.change, Some(Change::Write { .. })));
+        assert!(!a.is_tombstoned(IMG));
+        // A's revival is a fresh write: C (judging by version alone) takes it.
+        let (_, got_c) = pump(&mut a, &mut c, vec![], r.replies);
+        assert!(!c.is_tombstoned(IMG));
+        assert_eq!(pixel(&got_c[IMG], 70, 70), BLUE);
+        assert_eq!(a.durable(IMG).unwrap().disk, c.durable(IMG).unwrap().disk);
+        let _ = b.receive(del);
+    }
+
+    /// A big image's catch-up is several ~1 MiB patches (under the mesh's per-message
+    /// limit), and a fresh peer writes the file once, when the picture is complete.
+    #[test]
+    fn image_full_state_is_chunked_and_written_once_complete() {
+        let mut x: u32 = 0x1234_5678;
+        let mut px = vec![0u8; 1024 * 1024 * 4];
+        for b in px.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let big = crate::image::encode_rgba(1024, 1024, &px);
+        let mut a = Syncer::new("a");
+        let out = a.local_image_outcome(IMG, &big);
+        assert!(out.msgs.len() >= 4, "the first push is chunked too: {}", out.msgs.len());
+        let full: Vec<SyncMsg> = a.full_state().into_iter().filter(|m| matches!(m, SyncMsg::StratDelta { .. })).collect();
+        assert!(full.len() >= 4);
+        let mut c = Syncer::new("c");
+        let mut writes = 0;
+        for m in full {
+            assert!(postcard::to_allocvec(&m).unwrap().len() < 2 << 20);
+            if matches!(c.receive(m).change, Some(Change::Write { .. })) {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 1, "one write, once complete");
+        assert_eq!(a.durable(IMG).unwrap().disk, c.durable(IMG).unwrap().disk);
+    }
+
+    /// Re-saving a stale copy (taken before a peer's merged edit) doesn't revert the merged
+    /// tile: nothing is sent for it, and the driver gets the merged bytes to write back.
+    #[test]
+    fn image_stale_resave_keeps_the_merged_tile_and_writes_it_back() {
+        let (mut a, mut b) = image_pair();
+        let red = b.local_image(IMG, &png_with(&[((0, 0), RED)])).unwrap();
+        a.receive(red);
+        let out = a.local_image_outcome(IMG, &png_with(&[]));
+        assert!(out.msgs.is_empty(), "nothing to send");
+        let back = out.write_back.expect("the merged image goes back to disk");
+        assert_eq!(pixel(&back, 10, 10), RED);
+        let out = a.local_image_outcome(IMG, b"junk");
+        assert!(out.undecodable && out.msgs.is_empty() && out.write_back.is_none());
+    }
+
+    /// A swarm-wide Hello draws one digest per holder; a peer that differs answers ONE of
+    /// them, with a grid addressed to that holder, and only that holder sends the tiles.
+    #[test]
+    fn image_digest_answers_are_addressed_and_deduped() {
+        let (mut a, mut b) = image_pair();
+        let mut c = Syncer::new("c");
+        let full = a.full_state();
+        pump(&mut a, &mut c, vec![], full);
+        let mut x = Syncer::new("x"); // holds nothing
+        let hello = x.hello();
+        let from_a = a.receive(dup(&hello)).replies;
+        let from_b = b.receive(dup(&hello)).replies;
+        x.receive(dup(&hello)); // a new round
+        let mut asks = Vec::new();
+        for m in from_a.iter().chain(&from_b) {
+            asks.extend(x.receive(dup(m)).replies);
+        }
+        assert_eq!(asks.len(), 1, "one answer for two identical digests: {}", asks.len());
+        let SyncMsg::StratAdvert { sv, .. } = &asks[0] else { panic!("a grid") };
+        let Some(ImageSv::GridTo { to, from, .. }) = TileImage::parse_sv(sv) else { panic!("addressed") };
+        assert_eq!((to.as_str(), from.as_str()), ("a", "x"));
+        // Only the addressee answers.
+        assert!(b.receive(dup(&asks[0])).replies.is_empty());
+        assert!(c.receive(dup(&asks[0])).replies.is_empty());
+        let (got_x, _) = pump(&mut x, &mut a, vec![], vec![dup(&asks[0])]);
+        let _ = got_x;
+        assert_eq!(a.durable(IMG).unwrap().disk, x.durable(IMG).unwrap().disk);
+    }
+
+    /// An image holder answers a re-asserted `Delete` (sent by every tombstoned peer) with its
+    /// state once per round, not once per sender.
+    #[test]
+    fn image_holder_answers_a_repeated_delete_once_per_round() {
+        let (mut a, mut b) = image_pair();
+        let del = a.local_delete(IMG).unwrap();
+        b.local_image(IMG, &png_with(&[((1, 1), BLUE)])).unwrap();
+        assert!(!b.receive(dup(&del)).replies.is_empty(), "the concurrent edit answers");
+        assert!(b.receive(dup(&del)).replies.is_empty(), "the same delete again: no second answer");
+        b.receive(a.hello());
+        assert!(!b.receive(del).replies.is_empty(), "a new round re-arms it");
     }
 }

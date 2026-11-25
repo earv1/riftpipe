@@ -1,5 +1,6 @@
 //! PNG codec + tile CRDT for image merge (DESIGN.md §17.4).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
@@ -16,6 +17,17 @@ pub const MAX_PIXELS: u64 = 16_777_216;
 /// Cap on the decoder's own allocations, independent of the dimension checks
 /// above (guards against e.g. a crafted IDAT stream).
 const DECODE_LIMIT_BYTES: usize = 96 << 20;
+/// The decoder memory cap for one 64×64 wire tile.
+const TILE_DECODE_LIMIT_BYTES: usize = 1 << 20;
+/// Highest tile/size version accepted from a patch (and the clock's ceiling): far beyond any
+/// real edit count, far below `u64::MAX`, so a hostile stamp can't overflow the clock.
+pub const MAX_VERSION: u64 = 1 << 62;
+/// Rough cap on the tile bytes in one chunked patch (`full_patches` / `deltas_since` /
+/// `take_pushes`), so a big image travels as several messages under the mesh's per-message
+/// reassembly limit (~15 MiB) instead of one that is dropped.
+pub const PATCH_BUDGET: usize = 1 << 20;
+/// Most superseded tile hashes (or sizes) remembered per tile (oldest dropped).
+const SUPERSEDED_CAP: usize = 8;
 
 /// A decoded image: `w × h` RGBA8 pixels, `px.len() == w * h * 4`.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,9 +44,21 @@ pub struct Rgba {
 /// decoder's transformations; any other reported color type (there shouldn't
 /// be one left) is also rejected.
 pub fn decode_rgba(bytes: &[u8]) -> Option<Rgba> {
-    let limits = png::Limits { bytes: DECODE_LIMIT_BYTES };
-    let decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
-    let mut decoder = decoder;
+    decode_with(bytes, DECODE_LIMIT_BYTES, |w, h| {
+        w <= MAX_SIDE && h <= MAX_SIDE && w as u64 * h as u64 <= MAX_PIXELS
+    })
+}
+
+/// Decode one wire tile: exactly `TILE × TILE`, checked from the header before any pixel
+/// buffer is allocated (so a tile entry claiming a huge size costs nothing), under a small
+/// decoder memory cap. Returns the RGBA8 pixels.
+fn decode_tile(bytes: &[u8]) -> Option<Vec<u8>> {
+    decode_with(bytes, TILE_DECODE_LIMIT_BYTES, |w, h| w == TILE && h == TILE).map(|r| r.px)
+}
+
+/// The shared decoder: `accept(w, h)` vets the header's size before the frame buffer exists.
+fn decode_with(bytes: &[u8], limit: usize, accept: impl Fn(u32, u32) -> bool) -> Option<Rgba> {
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: limit });
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
     );
@@ -45,10 +69,7 @@ pub fn decode_rgba(bytes: &[u8]) -> Option<Rgba> {
         return None;
     }
     let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
-        return None;
-    }
-    if w as u64 * h as u64 > MAX_PIXELS {
+    if w == 0 || h == 0 || !accept(w, h) {
         return None;
     }
 
@@ -117,27 +138,39 @@ const TILE_BYTES: usize = (TILE * TILE * 4) as usize;
 /// coordinates at or beyond this are rejected on merge.
 const MAX_TILE_COORD: u16 = (MAX_SIDE / TILE) as u16;
 
-/// One stored 64×64 tile: always `TILE_BYTES` long, zero outside the image
-/// it was last extracted from.
+/// One stored 64×64 tile: `px` is always `TILE_BYTES` long, zero outside the image it was
+/// last extracted from; `png` is its canonical wire encoding (encoded once, when stored).
+/// `superseded`: hashes of values this tile held before a peer's higher-stamped merge
+/// replaced them — a local snapshot still carrying one of them is stale, not an edit.
 #[derive(Clone, Debug, PartialEq)]
 struct Tile {
     version: u64,
     hash: [u8; 16],
     px: Vec<u8>,
+    png: Vec<u8>,
+    superseded: Vec<[u8; 16]>,
 }
 
 impl Tile {
+    fn new(version: u64, px: Vec<u8>, superseded: Vec<[u8; 16]>) -> Tile {
+        let hash = hash16(&px);
+        let png = encode_rgba(TILE, TILE, &px);
+        Tile { version, hash, px, png, superseded }
+    }
+
     fn stamp(&self) -> Stamp {
         (self.version, self.hash)
     }
 }
 
-/// The image size LWW register. Its stamp is `(version, dims_hash(w, h))`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The image size LWW register. Its stamp is `(version, dims_hash(w, h))`. `superseded`:
+/// sizes a peer's higher-stamped merge replaced (as for [`Tile::superseded`]).
+#[derive(Clone, Debug, PartialEq)]
 struct Dims {
     w: u32,
     h: u32,
     version: u64,
+    superseded: Vec<(u32, u32)>,
 }
 
 impl Dims {
@@ -165,6 +198,12 @@ pub enum ImageSv {
     Digest([u8; 16]),
     /// Every tile's stamp — lets the peer compute an exact diff.
     Grid(Advert),
+    /// `Digest`, naming the sender (its sync agent id), so a peer that differs can address
+    /// its `Grid` to it ([`ImageSv::GridTo`]) instead of every holder answering.
+    DigestFrom { digest: [u8; 16], from: String },
+    /// `Grid` addressed to one peer (agent id): only that peer answers with a delta, so a
+    /// swarm-wide advert doesn't draw one multi-megabyte answer per holder.
+    GridTo { advert: Advert, to: String, from: String },
 }
 
 /// A patch on the wire (`take_push` / `full_patch` / `delta_since` /
@@ -177,10 +216,33 @@ struct Patch {
     tiles: Vec<(u16, u16, u64, Vec<u8>)>,
 }
 
+/// The durable form (`encode_state` / `decode_state`): a full patch plus the per-tile and
+/// size `superseded` lists (local judgement state, never sent).
+#[derive(Serialize, Deserialize)]
+struct State {
+    patch: Patch,
+    superseded: Vec<(u16, u16, Vec<[u8; 16]>)>,
+    dims_superseded: Vec<(u32, u32)>,
+}
+
+/// What [`TileImage::observe_detailed`] found in a snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// The bytes are not a decodable PNG within the caps (or empty): nothing was observed.
+    pub undecodable: bool,
+    /// Some tile or the size got a new local version.
+    pub changed: bool,
+    /// Some tile (or the size) still held a value a peer's merge had already replaced, so it
+    /// was NOT taken as an edit: the image now differs from the snapshot, and the caller
+    /// should write `materialize()` back over it.
+    pub stale: bool,
+}
+
 /// A PNG image merged as a grid of independently last-writer-wins 64×64
 /// tiles (DESIGN.md §17.4). `observe` feeds it the current file bytes after
 /// a local edit; `merge` applies a peer's patch; `materialize` renders the
-/// current state back to PNG bytes.
+/// current state back to PNG bytes. The fingerprint and canonical bytes are
+/// cached until the next change.
 #[derive(Clone, Debug, Default)]
 pub struct TileImage {
     dims: Option<Dims>,
@@ -188,6 +250,8 @@ pub struct TileImage {
     clock: u64,
     dirty: BTreeSet<(u16, u16)>,
     dims_dirty: bool,
+    fp_cache: OnceCell<[u8; 32]>,
+    png_cache: OnceCell<Vec<u8>>,
 }
 
 /// blake3, truncated to 16 bytes — the stamp/hash size used throughout this
@@ -208,12 +272,7 @@ fn dims_hash(w: u32, h: u32) -> [u8; 16] {
 
 /// The tile grid an image of size `w × h` occupies: `(ceil(w/TILE), ceil(h/TILE))`.
 fn grid(w: u32, h: u32) -> (u16, u16) {
-    (((w + TILE - 1) / TILE) as u16, ((h + TILE - 1) / TILE) as u16)
-}
-
-/// An all-zero tile, used as the "stored tile" when none exists yet.
-fn zero_tile() -> Vec<u8> {
-    vec![0u8; TILE_BYTES]
+    (w.div_ceil(TILE) as u16, h.div_ceil(TILE) as u16)
 }
 
 /// Copy tile `(tx, ty)` out of `img`: zero-filled `TILE_BYTES`, then the rows
@@ -254,6 +313,59 @@ fn visible_eq(a: &[u8], b: &[u8], tx: u16, ty: u16, w: u32, h: u32) -> bool {
     true
 }
 
+/// `base` with the region of tile `(tx, ty)` visible at `w × h` replaced by `over`'s.
+fn overlay(base: &[u8], over: &[u8], tx: u16, ty: u16, w: u32, h: u32) -> Vec<u8> {
+    let mut out = base.to_vec();
+    let vw = TILE.min(w.saturating_sub(tx as u32 * TILE));
+    let vh = TILE.min(h.saturating_sub(ty as u32 * TILE));
+    for row in 0..vh {
+        let start = (row * TILE * 4) as usize;
+        let end = start + (vw * 4) as usize;
+        out[start..end].copy_from_slice(&over[start..end]);
+    }
+    out
+}
+
+fn push_capped<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+        if list.len() > SUPERSEDED_CAP {
+            list.remove(0);
+        }
+    }
+}
+
+/// A 16-byte key for an encoded state advertisement (dedupes answers to repeated adverts).
+pub fn sv_key(sv: &[u8]) -> [u8; 16] {
+    hash16(sv)
+}
+
+/// Postcard-encode patches of `tiles` (each `(tx, ty, version, png)`), splitting so each
+/// carries at most about [`PATCH_BUDGET`] tile bytes; every patch carries `dims` (so each is
+/// self-describing). One dims-only patch if there are no tiles but `dims`; none if neither.
+fn encode_patches<'a>(
+    clock: u64,
+    dims: Option<(u32, u32, u64)>,
+    tiles: impl Iterator<Item = (u16, u16, u64, &'a [u8])>,
+    budget: usize,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut batch: Vec<(u16, u16, u64, Vec<u8>)> = Vec::new();
+    let mut size = 0usize;
+    for (tx, ty, v, png) in tiles {
+        if !batch.is_empty() && size + png.len() > budget {
+            out.push(postcard::to_allocvec(&Patch { clock, dims, tiles: std::mem::take(&mut batch) }).unwrap_or_default());
+            size = 0;
+        }
+        size += png.len();
+        batch.push((tx, ty, v, png.to_vec()));
+    }
+    if !batch.is_empty() || (out.is_empty() && dims.is_some()) {
+        out.push(postcard::to_allocvec(&Patch { clock, dims, tiles: batch }).unwrap_or_default());
+    }
+    out
+}
+
 impl TileImage {
     /// An empty image: no size, no tiles.
     pub fn new() -> Self {
@@ -266,110 +378,237 @@ impl TileImage {
         self.dims.is_none()
     }
 
+    /// True if this image has a size and a tile for every cell of its grid — a state that
+    /// renders without holes. A local observe always yields a complete image; a merged
+    /// partial patch (a push carrying only changed tiles) may not.
+    pub fn is_complete(&self) -> bool {
+        let Some(d) = &self.dims else { return false };
+        let (gx, gy) = grid(d.w, d.h);
+        (0..gx).all(|tx| (0..gy).all(|ty| self.tiles.contains_key(&(tx, ty))))
+    }
+
+    /// True if this image holds no state at all (no size, no tiles).
+    pub fn is_blank(&self) -> bool {
+        self.dims.is_none() && self.tiles.is_empty()
+    }
+
     /// The Lamport clock: the highest version this replica has assigned or
     /// adopted.
     pub fn clock(&self) -> u64 {
         self.clock
     }
 
-    /// Raise the clock to at least `floor`, without creating a version (used
-    /// when resurrecting a path that was tombstoned at a higher version).
-    pub fn raise_clock(&mut self, floor: u64) {
-        self.clock = self.clock.max(floor);
+    /// The highest version any of this image's dims/tiles carries (0 when blank).
+    pub fn max_version(&self) -> u64 {
+        let d = self.dims.as_ref().map_or(0, |d| d.version);
+        self.tiles.values().map(|t| t.version).fold(d, u64::max)
     }
 
-    /// Feed the current file bytes in after a local edit. Decodes `bytes`,
-    /// diffs every tile (and the size) against what's stored, and bumps the
-    /// changed ones to a fresh local version. Returns whether anything
-    /// changed — `false` for empty/undecodable bytes or a canonical re-observe.
+    /// Raise the clock to at least `floor` (capped at [`MAX_VERSION`]), without creating a
+    /// version (used when resurrecting a path that was tombstoned at a higher version).
+    pub fn raise_clock(&mut self, floor: u64) {
+        self.clock = self.clock.max(floor.min(MAX_VERSION));
+    }
+
+    fn next_version(&self) -> u64 {
+        self.clock.saturating_add(1).min(MAX_VERSION)
+    }
+
+    fn invalidate(&mut self) {
+        self.fp_cache = OnceCell::new();
+        self.png_cache = OnceCell::new();
+    }
+
+    /// Feed the current file bytes in after a local edit (see [`observe_detailed`]). Returns
+    /// whether anything changed.
+    ///
+    /// [`observe_detailed`]: Self::observe_detailed
     pub fn observe(&mut self, bytes: &[u8]) -> bool {
+        self.observe_detailed(bytes).changed
+    }
+
+    /// Feed the current file bytes in after a local edit. Decodes `bytes`, diffs every tile
+    /// (and the size) against what's stored, and bumps the changed ones to a fresh local
+    /// version; a grid cell with no stored tile is always stamped, so an observed image is
+    /// [complete](Self::is_complete). A tile (or size) equal to a value a peer's merge already
+    /// replaced is a stale copy, not an edit: it is skipped and reported as `stale`.
+    pub fn observe_detailed(&mut self, bytes: &[u8]) -> Observed {
+        let mut out = Observed::default();
         if bytes.is_empty() {
-            return false;
+            out.undecodable = true;
+            return out;
         }
         let Some(img) = decode_rgba(bytes) else {
-            return false;
+            out.undecodable = true;
+            return out;
         };
-        let v = self.clock + 1;
-        let mut changed = false;
+        let v = self.next_version();
 
-        let same_size = self.dims.is_some_and(|d| d.w == img.w && d.h == img.h);
-        if !same_size {
-            self.dims = Some(Dims { w: img.w, h: img.h, version: v });
-            self.dims_dirty = true;
-            changed = true;
+        // The size: a new one is an edit unless a merge already replaced exactly it.
+        let mut size = (img.w, img.h);
+        match &mut self.dims {
+            Some(d) if d.w == img.w && d.h == img.h => {}
+            Some(d) if d.superseded.contains(&(img.w, img.h)) => {
+                out.stale = true;
+                size = (d.w, d.h);
+            }
+            Some(d) => {
+                d.superseded.retain(|s| *s != (img.w, img.h));
+                *d = Dims { w: img.w, h: img.h, version: v, superseded: std::mem::take(&mut d.superseded) };
+                self.dims_dirty = true;
+                out.changed = true;
+            }
+            None => {
+                self.dims = Some(Dims { w: img.w, h: img.h, version: v, superseded: Vec::new() });
+                self.dims_dirty = true;
+                out.changed = true;
+            }
         }
+        // Compare over the region both the kept size and the snapshot cover.
+        let (cw, ch) = (size.0.min(img.w), size.1.min(img.h));
+        let kept_size = size != (img.w, img.h);
 
-        let (gx, gy) = grid(img.w, img.h);
-        let zero = zero_tile();
+        let (gx, gy) = grid(size.0, size.1);
         for tx in 0..gx {
             for ty in 0..gy {
                 let fresh = extract_tile(&img, tx, ty);
-                let stored = self.tiles.get(&(tx, ty)).map_or(zero.as_slice(), |t| t.px.as_slice());
-                if !visible_eq(&fresh, stored, tx, ty, img.w, img.h) {
-                    let hash = hash16(&fresh);
-                    self.tiles.insert((tx, ty), Tile { version: v, hash, px: fresh });
-                    self.dirty.insert((tx, ty));
-                    changed = true;
+                match self.tiles.get(&(tx, ty)) {
+                    None => {
+                        self.tiles.insert((tx, ty), Tile::new(v, fresh, Vec::new()));
+                        self.dirty.insert((tx, ty));
+                        out.changed = true;
+                    }
+                    Some(t) if visible_eq(&fresh, &t.px, tx, ty, cw, ch) => {}
+                    Some(t) => {
+                        // A stale-size snapshot only speaks for the region it covers.
+                        let px = if kept_size { overlay(&t.px, &fresh, tx, ty, cw, ch) } else { fresh };
+                        if t.superseded.contains(&hash16(&px)) {
+                            out.stale = true;
+                            continue;
+                        }
+                        let superseded = t.superseded.clone();
+                        self.tiles.insert((tx, ty), Tile::new(v, px, superseded));
+                        self.dirty.insert((tx, ty));
+                        out.changed = true;
+                    }
                 }
             }
         }
 
-        if changed {
+        if out.changed {
             self.clock = v;
+            self.invalidate();
         }
-        changed
+        out
+    }
+
+    /// Stamp every visible tile and the size with a fresh version (same pixels), marking them
+    /// all dirty — a revival re-asserts the image as a new write, so peers that judge a
+    /// tombstone by version alone accept it.
+    pub fn restamp(&mut self) {
+        let Some(d) = self.dims.as_mut() else { return };
+        let v = self.clock.saturating_add(1).min(MAX_VERSION);
+        d.version = v;
+        let (gx, gy) = grid(d.w, d.h);
+        self.dims_dirty = true;
+        for tx in 0..gx {
+            for ty in 0..gy {
+                if let Some(t) = self.tiles.get_mut(&(tx, ty)) {
+                    t.version = v;
+                    self.dirty.insert((tx, ty));
+                }
+            }
+        }
+        self.clock = v;
+    }
+
+    fn dims_entry(&self) -> Option<(u32, u32, u64)> {
+        self.dims.as_ref().map(|d| (d.w, d.h, d.version))
     }
 
     /// Everything changed since the last `take_push` (the eager push
     /// watermark): a postcard `Patch` with the dirty dims (if any) and the
     /// dirty tiles. `None`, and the dirty flags untouched, if nothing changed.
     pub fn take_push(&mut self) -> Option<Vec<u8>> {
+        let mut v = self.take_pushes_within(usize::MAX);
+        v.pop()
+    }
+
+    /// [`take_push`](Self::take_push), split into patches of about [`PATCH_BUDGET`] tile
+    /// bytes each (every one carrying the dirty dims). Empty if nothing changed.
+    pub fn take_pushes(&mut self) -> Vec<Vec<u8>> {
+        self.take_pushes_within(PATCH_BUDGET)
+    }
+
+    fn take_pushes_within(&mut self, budget: usize) -> Vec<Vec<u8>> {
         if !self.dims_dirty && self.dirty.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let dims = if self.dims_dirty { self.dims.map(|d| (d.w, d.h, d.version)) } else { None };
+        let dims = if self.dims_dirty { self.dims_entry() } else { None };
         let tiles = self
             .dirty
             .iter()
-            .filter_map(|&(tx, ty)| {
-                self.tiles.get(&(tx, ty)).map(|t| (tx, ty, t.version, encode_rgba(TILE, TILE, &t.px)))
-            })
-            .collect();
+            .filter_map(|k| self.tiles.get(k).map(|t| (k.0, k.1, t.version, t.png.as_slice())));
+        let out = encode_patches(self.clock, dims, tiles, budget);
         self.dirty.clear();
         self.dims_dirty = false;
-        Some(postcard::to_allocvec(&Patch { clock: self.clock, dims, tiles }).unwrap_or_default())
+        out
     }
 
-    /// Every tile plus the current dims, as a postcard `Patch` — a full
+    /// Every tile plus the current dims, as one postcard `Patch` — a full
     /// catch-up for a fresh joiner. `None` if there's no state at all.
     pub fn full_patch(&self) -> Option<Vec<u8>> {
-        if self.dims.is_none() && self.tiles.is_empty() {
-            return None;
-        }
-        let dims = self.dims.map(|d| (d.w, d.h, d.version));
-        let tiles = self
-            .tiles
-            .iter()
-            .map(|(&(tx, ty), t)| (tx, ty, t.version, encode_rgba(TILE, TILE, &t.px)))
-            .collect();
-        Some(postcard::to_allocvec(&Patch { clock: self.clock, dims, tiles }).unwrap_or_default())
+        let mut v = self.full_patches_within(usize::MAX);
+        v.pop()
     }
 
-    /// The durable record payload: `full_patch`, or an empty patch (just the
-    /// clock) when there's no state yet.
+    /// [`full_patch`](Self::full_patch), split into patches of about [`PATCH_BUDGET`] tile
+    /// bytes each, every one carrying the dims. Empty if there's no state at all.
+    pub fn full_patches(&self) -> Vec<Vec<u8>> {
+        self.full_patches_within(PATCH_BUDGET)
+    }
+
+    fn full_patches_within(&self, budget: usize) -> Vec<Vec<u8>> {
+        if self.is_blank() {
+            return Vec::new();
+        }
+        let tiles = self.tiles.iter().map(|(&(tx, ty), t)| (tx, ty, t.version, t.png.as_slice()));
+        encode_patches(self.clock, self.dims_entry(), tiles, budget)
+    }
+
+    /// The durable record payload: the full state (an empty image keeps just its clock),
+    /// plus the local `superseded` lists.
     pub fn encode_state(&self) -> Vec<u8> {
-        self.full_patch().unwrap_or_else(|| {
-            postcard::to_allocvec(&Patch { clock: self.clock, dims: None, tiles: Vec::new() })
-                .unwrap_or_default()
-        })
+        let tiles =
+            self.tiles.iter().map(|(&(tx, ty), t)| (tx, ty, t.version, t.png.clone())).collect();
+        let superseded = self
+            .tiles
+            .iter()
+            .filter(|(_, t)| !t.superseded.is_empty())
+            .map(|(&(tx, ty), t)| (tx, ty, t.superseded.clone()))
+            .collect();
+        let state = State {
+            patch: Patch { clock: self.clock, dims: self.dims_entry(), tiles },
+            superseded,
+            dims_superseded: self.dims.as_ref().map(|d| d.superseded.clone()).unwrap_or_default(),
+        };
+        postcard::to_allocvec(&state).unwrap_or_default()
     }
 
     /// Rebuild a `TileImage` from `encode_state`'s bytes. `None` only if
-    /// postcard parsing fails — an empty-but-valid patch gives an empty image.
+    /// postcard parsing fails — an empty-but-valid state gives an empty image.
     pub fn decode_state(bytes: &[u8]) -> Option<TileImage> {
-        let patch: Patch = postcard::from_bytes(bytes).ok()?;
+        let state: State = postcard::from_bytes(bytes).ok()?;
         let mut img = TileImage::new();
-        img.apply_patch(patch);
+        img.apply_patch(state.patch, true);
+        for (tx, ty, sup) in state.superseded {
+            if let Some(t) = img.tiles.get_mut(&(tx, ty)) {
+                t.superseded = sup.into_iter().take(SUPERSEDED_CAP).collect();
+            }
+        }
+        if let Some(d) = img.dims.as_mut() {
+            d.superseded = state.dims_superseded.into_iter().take(SUPERSEDED_CAP).collect();
+        }
         Some(img)
     }
 
@@ -379,10 +618,23 @@ impl TileImage {
         postcard::to_allocvec(&ImageSv::Grid(self.advert())).unwrap_or_default()
     }
 
+    /// [`sv`](Self::sv) addressed to the peer whose agent id is `to`, from agent `from`
+    /// ([`ImageSv::GridTo`]).
+    pub fn sv_grid_to(&self, to: &str, from: &str) -> Vec<u8> {
+        postcard::to_allocvec(&ImageSv::GridTo { advert: self.advert(), to: to.to_string(), from: from.to_string() })
+            .unwrap_or_default()
+    }
+
     /// This replica's cheap state-vector reply (`Digest`): one hash over the
     /// whole advert.
     pub fn sv_digest(&self) -> Vec<u8> {
         postcard::to_allocvec(&ImageSv::Digest(self.digest())).unwrap_or_default()
+    }
+
+    /// [`sv_digest`](Self::sv_digest) naming its sender `from` ([`ImageSv::DigestFrom`]).
+    pub fn sv_digest_from(&self, from: &str) -> Vec<u8> {
+        postcard::to_allocvec(&ImageSv::DigestFrom { digest: self.digest(), from: from.to_string() })
+            .unwrap_or_default()
     }
 
     /// Parse a state-vector reply off the wire. `None` on malformed bytes.
@@ -393,86 +645,129 @@ impl TileImage {
     /// The `Advert` this replica holds: a `BTreeMap`-ordered list of every
     /// dims/tile stamp.
     fn advert(&self) -> Advert {
-        let dims = self.dims.map(|d| (d.version, dims_hash(d.w, d.h)));
+        let dims = self.dims.as_ref().map(|d| (d.version, dims_hash(d.w, d.h)));
         let tiles = self.tiles.iter().map(|(&(tx, ty), t)| (tx, ty, t.version, t.hash)).collect();
         Advert { dims, tiles }
     }
 
     /// `hash16` over the postcard-encoded advert — the `Digest` payload.
-    fn digest(&self) -> [u8; 16] {
+    pub fn digest(&self) -> [u8; 16] {
         hash16(&postcard::to_allocvec(&self.advert()).unwrap_or_default())
     }
 
-    /// What this replica has that `sv` (a peer's state-vector reply) lacks or
-    /// is stale on. `Grid`: dims/tiles whose stamp here beats theirs (or
-    /// `ABSENT`, if they don't hold the path at all). `Digest`, or malformed
-    /// bytes: `None` — a digest mismatch alone can't say what to send.
-    pub fn delta_since(&self, sv: &[u8]) -> Option<Vec<u8>> {
-        let ImageSv::Grid(theirs) = Self::parse_sv(sv)? else {
-            return None;
-        };
+    /// What this replica has that `theirs` lacks or is stale on: dims/tiles whose stamp here
+    /// beats theirs (or `ABSENT`).
+    fn ahead_of(&self, theirs: Advert) -> (Option<(u32, u32, u64)>, Vec<(u16, u16, u64, &[u8])>) {
         let their_dims = theirs.dims.unwrap_or(ABSENT);
-        let dims = match self.dims {
+        let dims = match &self.dims {
             Some(d) if d.stamp() > their_dims => Some((d.w, d.h, d.version)),
             _ => None,
         };
         let their_tiles: BTreeMap<(u16, u16), Stamp> =
             theirs.tiles.into_iter().map(|(tx, ty, v, h)| ((tx, ty), (v, h))).collect();
-        let tiles: Vec<(u16, u16, u64, Vec<u8>)> = self
+        let tiles = self
             .tiles
             .iter()
             .filter(|(k, t)| t.stamp() > *their_tiles.get(k).unwrap_or(&ABSENT))
-            .map(|(&(tx, ty), t)| (tx, ty, t.version, encode_rgba(TILE, TILE, &t.px)))
+            .map(|(&(tx, ty), t)| (tx, ty, t.version, t.png.as_slice()))
             .collect();
-        if dims.is_none() && tiles.is_empty() {
-            return None;
-        }
-        Some(postcard::to_allocvec(&Patch { clock: self.clock, dims, tiles }).unwrap_or_default())
+        (dims, tiles)
     }
 
-    /// Apply an incoming patch's winning dims/tiles, raise the clock, but
-    /// never touch `dirty`. Shared by `merge` (parses `bytes` first) and
-    /// `decode_state` (restoring an already-parsed patch).
-    fn apply_patch(&mut self, patch: Patch) -> bool {
+    fn grid_of(sv: &[u8]) -> Option<Advert> {
+        match Self::parse_sv(sv)? {
+            ImageSv::Grid(a) | ImageSv::GridTo { advert: a, .. } => Some(a),
+            ImageSv::Digest(_) | ImageSv::DigestFrom { .. } => None,
+        }
+    }
+
+    /// What this replica has that `sv` (a peer's state-vector reply) lacks or
+    /// is stale on, as one patch. `Grid`/`GridTo`: dims/tiles whose stamp here beats theirs
+    /// (or `ABSENT`, if they don't hold the path at all). A digest, or malformed bytes:
+    /// `None` — a digest mismatch alone can't say what to send. The dims ride along whenever
+    /// any tile does, so every delta is self-describing.
+    pub fn delta_since(&self, sv: &[u8]) -> Option<Vec<u8>> {
+        self.deltas_since_within(sv, usize::MAX).pop()
+    }
+
+    /// [`delta_since`](Self::delta_since), split into patches of about [`PATCH_BUDGET`] tile
+    /// bytes each. Empty when nothing is ahead.
+    pub fn deltas_since(&self, sv: &[u8]) -> Vec<Vec<u8>> {
+        self.deltas_since_within(sv, PATCH_BUDGET)
+    }
+
+    fn deltas_since_within(&self, sv: &[u8], budget: usize) -> Vec<Vec<u8>> {
+        let Some(theirs) = Self::grid_of(sv) else { return Vec::new() };
+        let (dims, tiles) = self.ahead_of(theirs);
+        if dims.is_none() && tiles.is_empty() {
+            return Vec::new();
+        }
+        let dims = dims.or_else(|| self.dims_entry());
+        encode_patches(self.clock, dims, tiles.into_iter(), budget)
+    }
+
+    /// Apply an incoming patch's winning dims/tiles and raise the clock, but never touch
+    /// `dirty`. Every entry is validated (range, `1 ..= MAX_VERSION`, a tile decoding to
+    /// exactly 64×64) BEFORE its version may raise the clock, so a junk entry can't poison
+    /// it. `trust_clock` (a durable state we wrote ourselves) also adopts the patch's clock.
+    fn apply_patch(&mut self, patch: Patch, trust_clock: bool) -> bool {
         let mut changed = false;
-        let mut new_clock = self.clock.max(patch.clock);
+        let mut new_clock = self.clock;
+        if trust_clock {
+            new_clock = new_clock.max(patch.clock.min(MAX_VERSION));
+        }
+        let valid_version = |v: u64| (1..=MAX_VERSION).contains(&v);
 
         if let Some((w, h, version)) = patch.dims {
-            new_clock = new_clock.max(version);
             let in_range = (1..=MAX_SIDE).contains(&w)
                 && (1..=MAX_SIDE).contains(&h)
-                && w as u64 * h as u64 <= MAX_PIXELS;
+                && w as u64 * h as u64 <= MAX_PIXELS
+                && valid_version(version);
             if in_range {
+                new_clock = new_clock.max(version);
                 let incoming = (version, dims_hash(w, h));
-                let current = self.dims.map_or(ABSENT, |d| d.stamp());
+                let current = self.dims.as_ref().map_or(ABSENT, |d| d.stamp());
                 if incoming > current {
-                    self.dims = Some(Dims { w, h, version });
+                    let mut superseded = self.dims.as_ref().map(|d| d.superseded.clone()).unwrap_or_default();
+                    if let Some(d) = &self.dims {
+                        if (d.w, d.h) != (w, h) {
+                            push_capped(&mut superseded, (d.w, d.h));
+                        }
+                    }
+                    superseded.retain(|s| *s != (w, h));
+                    self.dims = Some(Dims { w, h, version, superseded });
                     changed = true;
                 }
             }
         }
 
         for (tx, ty, version, bytes) in patch.tiles {
-            new_clock = new_clock.max(version);
-            if tx >= MAX_TILE_COORD || ty >= MAX_TILE_COORD || version < 1 {
+            if tx >= MAX_TILE_COORD || ty >= MAX_TILE_COORD || !valid_version(version) {
                 continue;
             }
-            let Some(decoded) = decode_rgba(&bytes) else {
+            let Some(px) = decode_tile(&bytes) else {
                 continue;
             };
-            if decoded.w != TILE || decoded.h != TILE {
-                continue;
-            }
-            let hash = hash16(&decoded.px);
-            let incoming = (version, hash);
-            let current = self.tiles.get(&(tx, ty)).map_or(ABSENT, |t| t.stamp());
-            if incoming > current {
-                self.tiles.insert((tx, ty), Tile { version, hash, px: decoded.px });
+            new_clock = new_clock.max(version);
+            let hash = hash16(&px);
+            let current = self.tiles.get(&(tx, ty));
+            if (version, hash) > current.map_or(ABSENT, |t| t.stamp()) {
+                let mut superseded = current.map(|t| t.superseded.clone()).unwrap_or_default();
+                if let Some(t) = current {
+                    if t.hash != hash {
+                        push_capped(&mut superseded, t.hash);
+                    }
+                }
+                superseded.retain(|h| *h != hash);
+                self.tiles.insert((tx, ty), Tile::new(version, px, superseded));
                 changed = true;
             }
         }
 
         self.clock = new_clock;
+        if changed {
+            self.invalidate();
+        }
         changed
     }
 
@@ -483,17 +778,24 @@ impl TileImage {
     /// `false` on malformed bytes.
     pub fn merge(&mut self, patch: &[u8]) -> bool {
         match postcard::from_bytes::<Patch>(patch) {
-            Ok(p) => self.apply_patch(p),
+            Ok(p) => self.apply_patch(p, false),
             Err(_) => false,
         }
+    }
+
+    /// The highest dims/tile version a patch carries (0 if none, or malformed).
+    pub fn patch_max_version(patch: &[u8]) -> u64 {
+        let Ok(p) = postcard::from_bytes::<Patch>(patch) else { return 0 };
+        let d = p.dims.map_or(0, |d| d.2);
+        p.tiles.iter().map(|t| t.2).fold(d, u64::max)
     }
 
     /// True if every dims/tile stamp `self` holds is ≤ `other`'s matching
     /// stamp (`ABSENT` counts as smallest) — i.e. `other` has fully caught up
     /// with (or passed) everything `self` knows.
     pub fn dominated_by(&self, other: &TileImage) -> bool {
-        let self_dims = self.dims.map_or(ABSENT, |d| d.stamp());
-        let other_dims = other.dims.map_or(ABSENT, |d| d.stamp());
+        let self_dims = self.dims.as_ref().map_or(ABSENT, |d| d.stamp());
+        let other_dims = other.dims.as_ref().map_or(ABSENT, |d| d.stamp());
         if self_dims > other_dims {
             return false;
         }
@@ -510,7 +812,7 @@ impl TileImage {
     /// each tile's visible region (a missing tile renders as zero/transparent).
     /// `None` if there's no size register yet.
     pub fn pixels(&self) -> Option<Rgba> {
-        let d = self.dims?;
+        let d = self.dims.as_ref()?;
         let mut px = vec![0u8; (d.w as u64 * d.h as u64 * 4) as usize];
         let (gx, gy) = grid(d.w, d.h);
         for tx in 0..gx {
@@ -535,15 +837,21 @@ impl TileImage {
     }
 
     /// The current state as canonical PNG bytes (`encode_rgba` of `pixels`),
-    /// or an empty `Vec` if there's no size register yet.
+    /// or an empty `Vec` if there's no size register yet. Cached until the next change.
     pub fn materialize(&self) -> Vec<u8> {
-        self.pixels().map(|r| encode_rgba(r.w, r.h, &r.px)).unwrap_or_default()
+        self.materialized().to_vec()
+    }
+
+    /// [`materialize`](Self::materialize), borrowed from the cache.
+    pub fn materialized(&self) -> &[u8] {
+        self.png_cache.get_or_init(|| self.pixels().map(|r| encode_rgba(r.w, r.h, &r.px)).unwrap_or_default())
     }
 
     /// A pixel-content hash independent of the PNG encoder: `blake3(b"")`
-    /// when empty, else `blake3("riftpipe/image/v1\0" ‖ w.le ‖ h.le ‖ RGBA)`.
+    /// when empty, else `blake3("riftpipe/image/v1\0" ‖ w.le ‖ h.le ‖ RGBA)`. Cached until
+    /// the next change.
     pub fn fingerprint(&self) -> [u8; 32] {
-        match self.pixels() {
+        *self.fp_cache.get_or_init(|| match self.pixels() {
             None => *blake3::hash(b"").as_bytes(),
             Some(r) => {
                 let mut h = blake3::Hasher::new();
@@ -553,7 +861,7 @@ impl TileImage {
                 h.update(&r.px);
                 *h.finalize().as_bytes()
             }
-        }
+        })
     }
 }
 
@@ -1007,7 +1315,7 @@ mod tests {
         assert!(!img.merge(b"x"));
         assert!(img.delta_since(b"x").is_none());
 
-        let tile_bytes = encode_rgba(TILE, TILE, &zero_tile());
+        let tile_bytes = encode_rgba(TILE, TILE, &vec![0u8; TILE_BYTES]);
         let bad_coord = Patch { clock: 1, dims: None, tiles: vec![(300, 0, 1, tile_bytes)] };
         assert!(!img.merge(&postcard::to_allocvec(&bad_coord).unwrap()));
         assert!(img.tiles.is_empty());
@@ -1019,12 +1327,169 @@ mod tests {
         assert!(img.dims.is_none());
     }
 
-    /// The `ImageSv` wire tag is pinned: `Digest` = 0, `Grid` = 1.
+    /// The `ImageSv` wire tag is pinned: `Digest` = 0, `Grid` = 1, `DigestFrom` = 2,
+    /// `GridTo` = 3.
     #[test]
     fn sv_variants_are_pinned() {
         let digest = postcard::to_allocvec(&ImageSv::Digest([0; 16])).unwrap();
         assert_eq!(digest[0], 0);
         let grid = postcard::to_allocvec(&ImageSv::Grid(Advert::default())).unwrap();
         assert_eq!(grid[0], 1);
+        let from = postcard::to_allocvec(&ImageSv::DigestFrom { digest: [0; 16], from: "a".into() }).unwrap();
+        assert_eq!(from[0], 2);
+        let to = ImageSv::GridTo { advert: Advert::default(), to: "b".into(), from: "a".into() };
+        assert_eq!(postcard::to_allocvec(&to).unwrap()[0], 3);
+    }
+
+    /// The canonical encoder's exact output is pinned: native and wasm builds (separate
+    /// lockfiles) must keep writing identical merged files.
+    #[test]
+    fn canonical_encoding_golden_bytes() {
+        let px: Vec<u8> = (0..4 * 2 * 4).map(|i| (i * 37 % 256) as u8).collect();
+        let bytes = encode_rgba(4, 2, &px);
+        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), "c4baf0debaaaa688addc2da0cc5916d3146f4d1762bf985851fa93823ddde9f8");
+    }
+
+    /// A tile entry whose header claims a huge size is refused from the header alone (no
+    /// pixel buffer), and — like every invalid entry — never raises the clock.
+    #[test]
+    fn tile_entry_with_a_huge_header_is_rejected_without_touching_the_clock() {
+        let big = {
+            let mut out = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut out, 16_384, 1024);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&vec![0u8; 16_384 * 1024]).unwrap();
+                w.finish().unwrap();
+            }
+            out
+        };
+        assert!(decode_tile(&big).is_none());
+        let mut img = TileImage::new();
+        let p = Patch { clock: 0, dims: None, tiles: vec![(0, 0, 5, big)] };
+        assert!(!img.merge(&postcard::to_allocvec(&p).unwrap()));
+        assert_eq!(img.clock(), 0, "an invalid entry can't raise the clock");
+    }
+
+    /// Versions near `u64::MAX` are rejected, a patch's own clock is not trusted, and the
+    /// clock never overflows: the image keeps accepting edits.
+    #[test]
+    fn hostile_versions_cannot_poison_the_clock() {
+        let tile = encode_rgba(TILE, TILE, &vec![9u8; TILE_BYTES]);
+        let mut img = TileImage::new();
+        let p = Patch { clock: u64::MAX, dims: Some((64, 64, u64::MAX)), tiles: vec![(0, 0, u64::MAX, tile.clone())] };
+        assert!(!img.merge(&postcard::to_allocvec(&p).unwrap()));
+        assert_eq!(img.clock(), 0);
+        img.raise_clock(u64::MAX);
+        assert_eq!(img.clock(), MAX_VERSION, "raise_clock is capped");
+        let base = solid(64, 64, WHITE);
+        assert!(img.observe(&encode_rgba(64, 64, &base.px)), "observe at the cap doesn't overflow");
+        assert_eq!(img.clock(), MAX_VERSION);
+    }
+
+    /// Every grid cell gets a tile on observe — even a fully transparent one — so an observed
+    /// image is complete, and a partial patch is not.
+    #[test]
+    fn observed_images_are_complete_and_partial_patches_are_not() {
+        let mut img = TileImage::new();
+        let clear = Rgba { w: 128, h: 64, px: vec![0u8; 128 * 64 * 4] };
+        assert!(img.observe(&encode_rgba(clear.w, clear.h, &clear.px)));
+        assert!(img.is_complete());
+        img.take_push();
+        let mut edited = clear.clone();
+        fill(&mut edited, 0, 0, 1, 1, RED);
+        img.observe(&encode_rgba(edited.w, edited.h, &edited.px));
+        let push = img.take_push().unwrap();
+        let mut other = TileImage::new();
+        other.merge(&push);
+        assert!(!other.is_complete(), "one tile and no size");
+        assert!(other.merge(&img.full_patch().unwrap()));
+        assert!(other.is_complete());
+    }
+
+    /// A stale snapshot — an older copy re-uploaded after a peer's edit merged — keeps the
+    /// merged tiles (reported `stale`, so the caller writes the merge back) while a genuine
+    /// edit in the same snapshot still lands.
+    #[test]
+    fn stale_snapshot_keeps_merged_tiles() {
+        let base = solid(128, 128, WHITE);
+        let base_png = encode_rgba(base.w, base.h, &base.px);
+        let (mut a, mut b) = (TileImage::new(), TileImage::new());
+        a.observe(&base_png);
+        b.merge(&a.full_patch().unwrap());
+        let mut red = base.clone();
+        fill(&mut red, 0, 0, 64, 64, RED);
+        b.observe(&encode_rgba(red.w, red.h, &red.px));
+        assert!(a.merge(&b.take_push().unwrap()));
+
+        // A re-uploads its old copy with one new edit (tile (1,1) blue).
+        let mut stale = base.clone();
+        fill(&mut stale, 64, 64, 128, 128, BLUE);
+        let obs = a.observe_detailed(&encode_rgba(stale.w, stale.h, &stale.px));
+        assert!(obs.changed && obs.stale);
+        let p = a.pixels().unwrap();
+        assert_eq!(px(&p, 10, 10), RED, "the merged tile survives the stale copy");
+        assert_eq!(px(&p, 70, 70), BLUE, "the genuine edit lands");
+        // Re-uploading that same stale copy changes nothing more.
+        let stale_png = encode_rgba(stale.w, stale.h, &stale.px);
+        let obs = a.observe_detailed(&stale_png);
+        assert!(!obs.changed && obs.stale);
+        // The judgement survives a restart.
+        let mut back = TileImage::decode_state(&a.encode_state()).unwrap();
+        assert!(!back.observe(&stale_png));
+        // Reverting one's OWN edit is an edit (only merged-over values count as stale).
+        assert!(a.observe(&base_png));
+        assert_eq!(px(&a.pixels().unwrap(), 70, 70), WHITE);
+        assert_eq!(px(&a.pixels().unwrap(), 10, 10), RED);
+    }
+
+    /// A big image's catch-up splits into patches under the budget, each carrying the size,
+    /// and they reassemble to the same image in any order.
+    #[test]
+    fn full_patches_split_under_the_budget() {
+        let mut x: u32 = 0x9e37_79b9;
+        let mut noise = Rgba { w: 1024, h: 1024, px: vec![0u8; 1024 * 1024 * 4] };
+        for b in noise.px.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let mut a = TileImage::new();
+        a.observe(&encode_rgba(noise.w, noise.h, &noise.px));
+        let patches = a.full_patches();
+        assert!(patches.len() >= 4, "{} patches", patches.len());
+        for p in &patches {
+            assert!(p.len() <= PATCH_BUDGET + 64 * 1024, "patch of {} bytes", p.len());
+            let parsed: Patch = postcard::from_bytes(p).unwrap();
+            assert_eq!(parsed.dims.map(|d| (d.0, d.1)), Some((1024, 1024)));
+        }
+        let mut b = TileImage::new();
+        for p in patches.iter().rev() {
+            b.merge(p);
+        }
+        assert!(b.is_complete());
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        // A Grid pull from scratch splits the same way.
+        assert_eq!(a.deltas_since(&TileImage::new().sv()).len(), patches.len());
+    }
+
+    /// Re-stamping keeps the pixels and lifts every visible tile above the old clock.
+    #[test]
+    fn restamp_reasserts_every_tile_as_a_new_write() {
+        let mut a = TileImage::new();
+        let base = solid(128, 64, WHITE);
+        a.observe(&encode_rgba(base.w, base.h, &base.px));
+        let fp = a.fingerprint();
+        let before = a.clock();
+        a.restamp();
+        assert_eq!(a.fingerprint(), fp);
+        assert_eq!(a.max_version(), before + 1);
+        let push = a.take_push().unwrap();
+        assert_eq!(TileImage::patch_max_version(&push), before + 1);
+        let parsed: Patch = postcard::from_bytes(&push).unwrap();
+        assert_eq!(parsed.tiles.len(), 2);
     }
 }
