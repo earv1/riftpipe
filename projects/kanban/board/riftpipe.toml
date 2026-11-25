@@ -1,5 +1,6 @@
 # How riftpipe should sync this board (DESIGN §17). Prose merges (text-crdt);
-# structural scalars and binaries are last-writer-wins (rsync).
+# structural scalars and binaries are last-writer-wins (rsync); `attachments/*.png`
+# tile-merges instead (DESIGN.md §17.4).
 default = "rsync-file"
 
 [[rule]]
@@ -17,6 +18,16 @@ algo = "text-crdt"
 [[rule]]
 glob = "**/meta.toml"
 algo = "rsync-file"
+
+[[rule]]
+glob = "**/attachments/*.png"
+algo = "image"
+
+# Per-writer sketch stroke logs (tickets/<id>/canvas/<writer>.md): only one
+# writer ever touches each file, so they merge as append-only text CRDTs.
+[[rule]]
+glob = "**/canvas/*.md"
+algo = "text-crdt"
 
 # Per-peer append-only change log (events/<site>.jsonl). One writer per file, so
 # it's conflict-free; text-crdt merges appends cleanly across reconnects.

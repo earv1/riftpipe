@@ -83,7 +83,7 @@ pub enum Kind {
     /// append-only write-ahead-log replication for databases; deterministic
     /// frame linearization via `riftpipe_core::wal`. Implemented.
     WalDb,
-    /// codec-aware image merge (tiles / layers). Planned.
+    /// codec-aware PNG tile merge (64×64 LWW tiles, DESIGN.md §17.4). Implemented.
     Image,
     /// per-key LWW merge for flat `key = value` structural files (TOML
     /// `meta.toml` shape) — concurrent edits to different keys both survive.
@@ -109,7 +109,7 @@ impl Kind {
     pub fn is_implemented(self) -> bool {
         matches!(
             self,
-            Kind::TextCrdt | Kind::RsyncFile | Kind::WalDb | Kind::LwwRecord
+            Kind::TextCrdt | Kind::RsyncFile | Kind::WalDb | Kind::LwwRecord | Kind::Image
         )
     }
 }
@@ -140,12 +140,11 @@ mod tests {
         assert!(Kind::RsyncFile.is_implemented());
         assert!(Kind::WalDb.is_implemented());
         assert!(Kind::LwwRecord.is_implemented());
-        assert!(!Kind::Image.is_implemented());
+        assert!(Kind::Image.is_implemented());
     }
 
     #[test]
     fn factory_builds_the_requested_kind() {
-        // Only build/inspect kind() — stub algorithms panic on real sync calls.
         assert_eq!(Kind::TextCrdt.build("x").kind(), Kind::TextCrdt);
         assert_eq!(Kind::RsyncFile.build("x").kind(), Kind::RsyncFile);
         assert_eq!(Kind::WalDb.build("x").kind(), Kind::WalDb);
