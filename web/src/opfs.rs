@@ -129,7 +129,7 @@ async fn write_path_under(root: &FileSystemDirectoryHandle, path: &str, bytes: &
     for d in dirs {
         dir = subdir(&dir, d, true).await?;
     }
-    write_text(&dir, file, &String::from_utf8_lossy(bytes)).await
+    write_bytes(&dir, file, bytes).await
 }
 
 /// Delete the file at `path` under `root`, then remove the directories it leaves
@@ -224,13 +224,19 @@ async fn file_exists_in(root: &FileSystemDirectoryHandle, path: &str) -> bool {
 /// Read an OPFS file at a nested `path` like `tickets/<id>/card.md` under `root`
 /// as text, or `None` if it doesn't exist (or isn't UTF-8).
 async fn read_path_under(root: &FileSystemDirectoryHandle, path: &str) -> Option<String> {
+    String::from_utf8(read_path_bytes_under(root, path).await?).ok()
+}
+
+/// Read an OPFS file at a nested `path` under `root` as raw bytes, or `None` if it
+/// doesn't exist.
+async fn read_path_bytes_under(root: &FileSystemDirectoryHandle, path: &str) -> Option<Vec<u8>> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let (file, dirs) = parts.split_last()?;
     let mut dir = root.clone();
     for d in dirs {
         dir = subdir(&dir, d, false).await.ok()?;
     }
-    read_text(&dir, file).await
+    read_bytes(&dir, file).await
 }
 
 /// Read an OPFS file at a nested `path` like `tickets/<id>/card.md` as text, or
@@ -238,6 +244,12 @@ async fn read_path_under(root: &FileSystemDirectoryHandle, path: &str) -> Option
 /// generic file API (`readFile`) exposes to JS.
 pub async fn read_path(path: &str) -> Option<String> {
     read_path_under(&board_root(&active_board()).await.ok()?, path).await
+}
+
+/// Read an OPFS file at a nested `path` on the active board as raw bytes, or `None`
+/// if it doesn't exist — the binary-safe read behind `readFileBytes`.
+pub async fn read_path_bytes(path: &str) -> Option<Vec<u8>> {
+    read_path_bytes_under(&board_root(&active_board()).await.ok()?, path).await
 }
 
 /// Entry names directly under a nested directory `path` (`""` = root). Empty if
@@ -299,10 +311,10 @@ pub async fn board_claimed(topic: &[u8; 32]) -> bool {
 /// [`restore_syncer`] instead, which resumes durable history/LWW versions.
 pub async fn prime_all(topic: [u8; 32]) {
     let Ok(root) = board_root(&topic).await else { return };
-    for (path, text) in tree_files(root).await {
+    for (path, bytes) in tree_files(root).await {
         // The text-vs-LWW channel comes from the library's single
         // classification rule, inside `push`.
-        crate::tree_sync::push(&path, text.as_bytes());
+        crate::tree_sync::push(&path, &bytes);
     }
 }
 
@@ -532,8 +544,8 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
         }
     }
     let now = js_sys::Date::now() as u64;
-    for (path, text) in tree_files(root.clone()).await {
-        match recs.remove(&path).map(|rec| syncer.restore(rec, Some(text.as_bytes()), now)) {
+    for (path, bytes) in tree_files(root.clone()).await {
+        match recs.remove(&path).map(|rec| syncer.restore(rec, Some(&bytes), now)) {
             Some(Restored::Clean) => {}
             Some(Restored::Changed(_)) | Some(Restored::Deleted(_)) => {
                 if let Some(r) = syncer.durable(&path) {
@@ -542,9 +554,9 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
             }
             Some(Restored::Unusable) | None => {
                 if is_text_path(&path) {
-                    let _ = syncer.local_text(&path, &text);
+                    let _ = syncer.local_text(&path, &String::from_utf8_lossy(&bytes));
                 } else {
-                    let _ = syncer.local_lww(&path, text.into_bytes(), now);
+                    let _ = syncer.local_lww(&path, bytes, now);
                 }
                 if let Some(r) = syncer.durable(&path) {
                     queue_record(topic, &r);
@@ -558,7 +570,7 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     rest.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, rec) in rest {
         if file_exists_in(&root, &path).await {
-            continue; // on disk but not readable as text: not a delete — keep the record
+            continue; // on disk but unreadable: not a delete — keep the record
         }
         match syncer.restore(rec, None, now) {
             Restored::Deleted(_) | Restored::Changed(_) => {
@@ -573,11 +585,11 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     syncer
 }
 
-/// Every syncable file under `root` as `(path, text)`. Iterative DFS (a name is
+/// Every syncable file under `root` as `(path, bytes)`. Iterative DFS (a name is
 /// a file if it reads as one, else a subdirectory to descend into).
 /// Dot-prefixed entries are machine-local (`.site`, editor droppings) and must
 /// never cross the wire — the native tree driver's `hidden()` rule.
-pub async fn tree_files(root: FileSystemDirectoryHandle) -> Vec<(String, String)> {
+pub async fn tree_files(root: FileSystemDirectoryHandle) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut stack = vec![(root, String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -586,8 +598,8 @@ pub async fn tree_files(root: FileSystemDirectoryHandle) -> Vec<(String, String)
                 continue;
             }
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-            if let Some(text) = read_text(&dir, &name).await {
-                out.push((path, text));
+            if let Some(bytes) = read_bytes(&dir, &name).await {
+                out.push((path, bytes));
             } else if let Ok(sub) = subdir(&dir, &name, false).await {
                 stack.push((sub, path));
             }
@@ -770,6 +782,20 @@ mod tests {
         let mut on_a: Vec<String> = tree_files(board_root(&a).await.unwrap()).await.into_iter().map(|(p, _)| p).collect();
         on_a.sort();
         assert_eq!(on_a, vec!["late.md".to_string(), "tickets/x/card.md".to_string()]);
+    }
+
+    /// Binary content round-trips byte-exactly through OPFS writes, path reads and the
+    /// syncable-tree walk (no lossy UTF-8 conversion anywhere).
+    #[wasm_bindgen_test]
+    async fn binary_file_round_trips_through_opfs() {
+        let board = riftpipe_core::crypto::generate_secret();
+        set_active_board(board);
+        let bytes = vec![0x89, b'P', 0xff, 0x00, 0xfe];
+        write_path_in(&board, "att/blob.png", &bytes).await.unwrap();
+        assert_eq!(read_path_bytes("att/blob.png").await, Some(bytes.clone()));
+        assert!(read_path("att/blob.png").await.is_none(), "not UTF-8: the text read yields nothing");
+        let files = tree_files(board_root(&board).await.unwrap()).await;
+        assert_eq!(files, vec![("att/blob.png".to_string(), bytes)]);
     }
 
     /// The claimed marker is per board and never part of the synced tree.

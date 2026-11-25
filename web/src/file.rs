@@ -1,6 +1,6 @@
-//! The generic, app-agnostic **file API** riftpipe exposes to JS: read, write,
-//! delete (`deleteFile`), list, and quarantine (`listQuarantine`/`restoreQuarantine`) files on
-//! the synced OPFS tree. This is the library's honest surface
+//! The generic, app-agnostic **file API** riftpipe exposes to JS: read, write (text, or raw
+//! bytes via `readFileBytes`/`writeFileBytes` for binaries like images), delete (`deleteFile`),
+//! list, and quarantine (`listQuarantine`/`restoreQuarantine`) files on the synced OPFS tree. This is the library's honest surface
 //! — a shared file tree that syncs — the same shape the native CLI presents as
 //! real files. An app builds its domain model (a board, a wiki, …) on top in
 //! plain JS; the library never knows the layout.
@@ -26,6 +26,23 @@ pub async fn read_file(path: String) -> Option<String> {
 pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     crate::opfs::write_path(&path, content.as_bytes()).await?;
     crate::tree_sync::push(&path, content.as_bytes());
+    Ok(())
+}
+
+/// Read a file at `path` as raw bytes (a `Uint8Array`) — `null`/undefined if it doesn't exist.
+/// Binary-safe, unlike `readFile` (which yields nothing for non-UTF-8 content).
+#[wasm_bindgen(js_name = readFileBytes)]
+pub async fn read_file_bytes(path: String) -> Option<Vec<u8>> {
+    crate::opfs::read_path_bytes(&path).await
+}
+
+/// Write raw `bytes` to `path` on the synced tree: persist to OPFS **and** push the change to
+/// peers (`.png` as a tile image, other binaries as LWW — the same classification rule as
+/// `writeFile`). Creates parent directories as needed.
+#[wasm_bindgen(js_name = writeFileBytes)]
+pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<(), JsValue> {
+    crate::opfs::write_path(&path, &bytes).await?;
+    crate::tree_sync::push(&path, &bytes);
     Ok(())
 }
 
