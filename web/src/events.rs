@@ -22,7 +22,9 @@
 //! own; they ride along with the next one, or go out after
 //! [`MERGE_PUSH_DELAY_MS`]. Without this every remote merge made every peer
 //! re-broadcast its log — N² multi-chunk traffic per board write, crowding out
-//! the board files themselves on best-effort gossip.
+//! the board files themselves on best-effort gossip. A push that finds no session
+//! for its board goes nowhere; a starting session takes what its Syncer lacks
+//! ([`push_unsynced`]).
 //!
 //! Appends within a tab go through one writer queue, so concurrent `log` /
 //! `logEvent` calls never lose lines to each other's read-modify-write. Sibling
