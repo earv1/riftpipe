@@ -216,6 +216,19 @@ impl HelloCmp {
     pub fn consistent(&self) -> bool {
         !self.we_ahead && !self.they_ahead
     }
+    /// What a non-member's read request (`Admit::ReadOnly`) tells anti-entropy; `None` =
+    /// don't count it as an answer. A reader can't give us anything, so it is never
+    /// "ahead" of a member (a link-holder's held edits would keep the edge from ever
+    /// settling). But a view-only peer whose neighbor reader is ahead of it must not count
+    /// that as answered: its round then escalates swarm-wide and members fill in what it
+    /// missed (LWW files, deletes).
+    pub fn from_reader(mut self, view_only: bool) -> Option<Self> {
+        if view_only && self.they_ahead {
+            return None;
+        }
+        self.they_ahead = false;
+        Some(self)
+    }
 }
 
 /// What travels over a gossip-mesh topic: tree [`SyncMsg`]s plus periodic
@@ -3771,6 +3784,16 @@ mod tests {
 #[cfg(test)]
 mod read_requests {
     use super::*;
+
+    #[test]
+    fn a_readers_hello_is_never_ahead_of_a_member_but_escalates_a_view_only_peer() {
+        let ahead = HelloCmp { we_ahead: false, they_ahead: true };
+        assert!(ahead.from_reader(false).unwrap().consistent(), "a member settles with a reader");
+        assert!(ahead.from_reader(true).is_none(), "a view-only peer doesn't count an ahead reader");
+        let behind = HelloCmp { we_ahead: true, they_ahead: false };
+        let c = behind.from_reader(true).unwrap();
+        assert!(c.we_ahead && !c.they_ahead);
+    }
 
     #[test]
     fn only_hello_and_resync_are_read_requests() {

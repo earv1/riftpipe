@@ -70,20 +70,6 @@ pub enum StartupAccess {
     Kept(AccessMode),
 }
 
-/// What a read request from a non-member tells anti-entropy (`c`, edited in place;
-/// `false` = don't count it as an answer). A reader can't give us anything, so it is
-/// never "ahead" for a member (a link-holder's held edits would keep the edge from
-/// ever settling). But a view-only peer whose neighbor reader is ahead of it must not
-/// count that as answered: the round then escalates swarm-wide and members fill in
-/// what it missed (LWW files, deletes).
-fn read_only_hello(c: &mut HelloCmp, view_only: bool) -> bool {
-    if view_only && c.they_ahead {
-        return false;
-    }
-    c.they_ahead = false;
-    true
-}
-
 /// Outcome of [`TreePeer::grant_at_startup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupGrant {
@@ -722,7 +708,7 @@ impl TreePeer {
             Admit::Drop => Outbound::default(),
             Admit::ReadOnly => {
                 let view_only = self.view_only();
-                let hello = self.syncer.compare_hello(&inner).and_then(|mut c| read_only_hello(&mut c, view_only).then_some(c));
+                let hello = self.syncer.compare_hello(&inner).and_then(|c| c.from_reader(view_only));
                 let replies = self.syncer.receive_untrusted_read(inner).replies;
                 let (swarm_keys, swarm) = replies
                     .into_iter()

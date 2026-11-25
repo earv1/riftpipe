@@ -218,7 +218,7 @@ impl Mesh {
 /// core so native and browser peers speak the same layout.
 use riftpipe_core::sync::MeshMsg;
 
-use riftpipe_core::epoch::{board_mode, AccessMode, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested, Writer};
+use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested, Writer};
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::JoinRequest;
@@ -297,6 +297,8 @@ pub struct Auth {
     claim_marked: bool,
     /// Admin: when to re-send our auth state to a wrapped member that still asks.
     auth_resend: AuthResend,
+    /// When to re-send the winning `Access` entry to a member writing in another mode's format.
+    access_resend: AccessResend,
     /// The mode last acted on (see note_mode_change).
     last_mode: AccessMode,
 }
@@ -321,6 +323,7 @@ impl Auth {
             claimed_hint: false,
             claim_marked: false,
             auth_resend: AuthResend::new(),
+            access_resend: AccessResend::new(),
             last_mode: AccessMode::LinkEditor,
         };
         for e in load_trust_entries(&topic, &a.identity.id()) {
@@ -343,11 +346,15 @@ impl Auth {
         if self.trust.holds(&e) {
             return;
         }
-        let fresh = self.seen.insert(trust_entry_id(&e));
-        if fresh {
-            self.entries.push(e.clone());
+        // Only applied entries are stored, persisted and re-sent: one still waiting for
+        // its signer stays in the (capped) trust-log buffer until it applies.
+        let mut fresh = false;
+        if self.trust.apply(e.clone()) {
+            fresh |= self.store_entry(e);
         }
-        self.trust.apply(e);
+        for d in self.trust.take_newly_applied() {
+            fresh |= self.store_entry(d);
+        }
         if fresh {
             persist_trust_entries(&self.topic, &self.entries);
         }
@@ -357,6 +364,27 @@ impl Auth {
         self.requests.retain(|r| !trust.is_authorized(&r.device_id));
         if self.trust.is_authorized(&self.my_id()) {
             self.my_request = None;
+        }
+    }
+
+    /// Remember an applied trust entry for catch-up (deduped); `true` if new.
+    fn store_entry(&mut self, e: TrustEntry) -> bool {
+        let fresh = self.seen.insert(trust_entry_id(&e));
+        if fresh {
+            self.entries.push(e);
+        }
+        fresh
+    }
+
+    /// Repair for a member that missed an `Access` entry (see `AccessResend`): `gm` is
+    /// content an authorized peer sent in another mode's format than ours. Re-sends our
+    /// winning entry.
+    fn access_repair(&mut self, gm: &MeshMsg, acc: &mut Accepted) {
+        let MeshMsg::SignedSync(sw) = gm else { return };
+        let Some(author) = sw.author_verified() else { return };
+        let me = Some(self.my_id());
+        if let Some(entry) = self.access_resend.due(&author, me, &self.trust, js_sys::Date::now() as u64) {
+            acc.send.push(MeshMsg::Trust(entry));
         }
     }
 
@@ -487,7 +515,8 @@ impl Auth {
             return None;
         }
         let old = self.mode();
-        let e = self.identity.set_access(mode, self.trust.next_access_clock(), Self::fresh_nonce());
+        let clock = self.trust.next_access_clock()?;
+        let e = self.identity.set_access(mode, clock, Self::fresh_nonce());
         self.add_trust(e.clone());
         let mut acc = Accepted { send: vec![MeshMsg::Trust(e)], ..Default::default() };
         if old != AccessMode::Restricted && mode == AccessMode::Restricted {
@@ -792,15 +821,23 @@ impl Auth {
                 let mut acc = Accepted::default();
                 if self.locked() {
                     if let Ok(inner) = self.epochs.open(s) {
+                        // Sealed on a board we think is open: its author missed the switch.
+                        if !self.mode().seals_content() {
+                            self.access_repair(&inner, &mut acc);
+                        }
                         self.admit_into(inner, &mut acc);
                     }
                 }
                 acc
             }
-            // Restricted: content travels sealed only — an unsealed write is dropped.
+            // Restricted: content travels sealed only — an unsealed write is dropped. If an
+            // authorized member sent it, it missed the switch to Restricted and is leaking
+            // unsealed content to link-holders: re-send it the board's access setting.
             gm @ (MeshMsg::Sync(_) | MeshMsg::SignedSync(_)) => {
                 let mut acc = Accepted::default();
-                if !self.mode().seals_content() {
+                if self.mode().seals_content() {
+                    self.access_repair(&gm, &mut acc);
+                } else {
                     self.admit_into(gm, &mut acc);
                 }
                 acc
@@ -1559,8 +1596,9 @@ impl GossipTreeSync {
                                 // A link-holder's read request on a Viewer board: answered
                                 // without trusting what it claims to hold. It still feeds
                                 // anti-entropy, so a reader neighbor counts as answered.
+                                let view_only = au.borrow().view_only();
                                 for msg in acc.read_only {
-                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
+                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct).and_then(|c| c.from_reader(view_only));
                                     if let Some(c) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c.consistent());
                                     }
@@ -2490,6 +2528,45 @@ mod tests {
         assert!(matches!(sealed, MeshMsg::Sealed(_)));
         a.set_access(AccessMode::LinkViewer).unwrap();
         assert_eq!(a.accept(sealed).apply.len(), 1);
+    }
+
+    /// A member that missed the switch to Restricted (it got the rotation, not the
+    /// `Access` entry) still writes unsealed: the owner drops it and re-sends the
+    /// setting, once per signer per window; the member then seals.
+    #[wasm_bindgen_test]
+    fn a_member_that_missed_the_switch_to_restricted_is_sent_the_access_entry() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[102; 32]), topic());
+        let mut m = Auth::load(DeviceKey::from_seed(&[103; 32]), topic());
+        claim_and_grant(&mut a, &mut m, &mut []);
+        deliver(&a.set_access(AccessMode::LinkViewer).unwrap(), &mut m);
+        let r = a.set_access(AccessMode::Restricted).unwrap();
+        for msg in r.send.iter().filter(|x| matches!(x, MeshMsg::Epoch(_))) {
+            m.accept(dup(msg)); // the Trust(Access) frame is lost
+        }
+        assert_eq!(m.mode(), AccessMode::LinkViewer);
+        let leak = m.sign(lww("leak")).unwrap();
+        assert!(matches!(leak, MeshMsg::SignedSync(_)), "it still writes unsealed");
+        let got = a.accept(dup(&leak));
+        assert!(got.apply.is_empty(), "the owner drops the unsealed write");
+        assert!(got.send.iter().any(|x| matches!(x, MeshMsg::Trust(TrustEntry::Access { mode: AccessMode::Restricted, .. }))));
+        assert!(a.accept(leak).send.is_empty(), "rate-limited per signer");
+        deliver(&got, &mut m);
+        assert_eq!(m.mode(), AccessMode::Restricted);
+        assert!(matches!(m.sign(lww("ok")), Some(MeshMsg::Sealed(_))));
+    }
+
+    /// An `Access` entry whose signer isn't an Admin waits in the log's buffer: it is
+    /// neither re-sent in the catch-up nor persisted.
+    #[wasm_bindgen_test]
+    fn waiting_access_entries_are_not_resent() {
+        let mut a = Auth::load(DeviceKey::from_seed(&[104; 32]), riftpipe_core::crypto::generate_secret());
+        a.lock_as_author().unwrap();
+        a.add_trust(DeviceKey::from_seed(&[105; 32]).set_access(AccessMode::LinkEditor, 1, [1; 16]));
+        assert_eq!(a.mode(), AccessMode::Restricted);
+        assert!(!a.catchup().iter().any(|x| matches!(x, MeshMsg::Trust(TrustEntry::Access { .. }))));
+        let reloaded = Auth::load(DeviceKey::from_seed(&[104; 32]), a.topic);
+        assert!(!reloaded.entries.iter().any(|x| matches!(x, TrustEntry::Access { .. })), "not persisted");
     }
 
     /// A sibling tab's dial change arrives through its `storage` event: this tab
