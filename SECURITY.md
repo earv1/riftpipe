@@ -276,13 +276,17 @@ Known limits:
 
 A peer's `.png` (a board attachment, a folder file under `algo = "image"`) and
 every tile in an image patch are decoded on receipt by the pure-Rust `png`
-crate (no C decoder, no `unsafe` codec code of ours). Decoding is bounded: at
-most 16384 px a side and 16,777,216 px in total (a patch's size register
-outside that is dropped), a 96 MiB decoder memory limit, APNG rejected, and a
-tile must decode to exactly 64×64 at coordinates below 256 or it is skipped.
-A malformed or oversized file is simply not synced (never a panic). An
-insider can still make peers spend CPU decoding up to that cap per patch —
-the same exposure as any large write.
+crate (no C decoder, no `unsafe` codec code of ours). Decoding is bounded: a
+whole image at most 16384 px a side and 16,777,216 px in total (a patch's size
+register outside that is dropped) under a 96 MiB decoder memory limit, APNG
+rejected; each tile entry is refused from its header unless it is exactly
+64×64 (coordinates below 256), under a 1 MiB decoder limit, so a tile claiming
+a huge size costs no allocation. Versions above 2^62 are rejected and an entry
+raises the image clock only once it validates, so a hostile stamp can't
+overflow or freeze an image. A malformed or oversized file is simply not
+synced (never a panic). An insider can still make peers spend CPU inflating
+and decoding up to one 64×64 tile per entry (a patch is bounded by the
+transport's message limit) — the same exposure as any large write.
 
 ## Local state
 

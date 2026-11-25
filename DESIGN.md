@@ -678,14 +678,41 @@ concurrent edits to different parts of a picture.
   tile's stamp — the peer diffs it and sends exactly the tiles it is ahead on).
 - **Fingerprint** — `blake3("riftpipe/image/v1\0" ‖ w ‖ h ‖ RGBA)`: a hash of
   the pixels, independent of the encoder (what delete judgement compares).
+- **Complete grid** — `observe` stamps every cell of the grid (even a fully
+  transparent one), so an observed image is *complete*; a merged partial patch
+  (a live push carries only the changed tiles) may not be. Files are written
+  only from a complete image, so a picture with holes never lands on disk.
+- **Chunking** — catch-ups (`full_patches`), pulls (`deltas_since`) and big
+  local pushes (`take_pushes`) split into patches of about 1 MiB of tile bytes,
+  each carrying the size, so a 16 MP photo travels as many messages under the
+  mesh's ~15 MiB per-message reassembly cap rather than one that is dropped.
+- **Stale re-saves** — a re-upload (the browser's only way to edit) or re-save
+  of a copy taken before a peer's edit merged would otherwise re-stamp every
+  tile it differs in and revert that edit. Each tile (and the size) remembers
+  up to 8 **superseded** values — ones a peer's higher-stamped merge replaced
+  (persisted in the durable state). `observe` doesn't take a tile equal to one
+  as an edit, reports the snapshot `stale`, and the drivers write the merged
+  image back over the file (native tree driver, browser; folder mode writes it
+  on the next merge). Trade-off: deliberately reverting a tile to a value a
+  peer overwrote is ignored (reverting your *own* earlier edit still works).
+- **Hostile input** — each wire tile is checked to be exactly 64×64 from its
+  header before any pixel buffer exists (1 MiB decoder cap); versions above
+  2^62 are rejected, an entry raises the clock only after it validates, the
+  patch's own clock isn't trusted, and the clock saturates — so a junk stamp
+  can't overflow or freeze an image.
 - **Limits** — PNG only: JPEG/WebP/GIF stay whole-file (rsync-file in folder
   mode, LWW in boards; re-encoding JPEG would lose quality on every merge);
   APNG is rejected (re-encoding would drop the animation); ancillary chunks
   (tEXt, iCCP, gAMA, pHYs) are dropped when a merge rewrites the file; size
   caps ≤ 16384 px a side, ≤ 16,777,216 px, decoder memory ≤ 96 MiB; an
-  undecodable file is not synced (folder mode warns once, the tree driver
-  prints `not a decodable PNG — not synced`); per-tile LWW means two
-  concurrent edits inside **one** tile pick a winner (no per-pixel merge);
+  undecodable file is not synced, and while one sits where a synced PNG was,
+  merges are **not written over it** (a warning on every transition; the
+  browser's `writeFileBytes` resolves `false` and the kanban UI says so); per-tile
+  LWW means two concurrent edits inside **one** tile pick a winner (no
+  per-pixel merge), and a resize concurrent with an edit of a boundary tile can
+  leave a transparent strip there (the edit's tile was cut at the old size);
+  folder globs are case-sensitive (`**/*.png` and `**/*.PNG` are listed; a
+  mixed-case `.Png` falls to the default) while boards classify any case;
   folder mode doesn't persist strategy state across restarts (shared with
   rsync: a restarted peer's stamps start over).
 
@@ -817,17 +844,25 @@ concurrent edits to different parts of a picture.
   `StratDelta` = a tile patch, `StratAdvert` = an `ImageSv` — which the tree
   `Syncer` now handles for image paths only (no new wire variants; folder and
   tree sessions never share a link). A local write ships its changed tiles; a
-  merge writes the canonical PNG back only when the pixels changed. Catch-up
-  is `full_state()` (a full patch per image). Images are not part of
-  `compare_hello`: repair is **Hello-drawn** — every Hello is answered with a
-  `Digest` per held image; a peer that differs replies with its `Grid`, which
-  draws the tiles it lacks (and its own missing ones back), so a dropped tile
-  delta heals within one anti-entropy interval (the sender's `generation`
-  bump marks anti-entropy changed). Deletes are judged by **fingerprint**
-  (`seen`), not the tile clock; a tombstoned peer keeps the deleted image, and
-  a stale copy answered back to it that its kept image **dominates** only adds
-  its fingerprint to `seen` and re-asserts the `Delete`, which the holder then
-  accepts (one extra round); a patch carrying something new revives the union.
+  merge writes the canonical PNG back only when the pixels changed and the
+  image is complete. Catch-up is `full_state()` (~1 MiB patches per image).
+  Images are not part of `compare_hello`: repair is **Hello-drawn** — every
+  Hello is answered with a `DigestFrom` per held image (naming the sender's
+  agent); a peer that differs answers ONE such digest per Hello round with a
+  `GridTo` addressed to that holder, and only the addressee replies with the
+  tiles it is ahead on (plus its own `GridTo` back for what it lacks) — so a
+  swarm-wide Hello costs one tiny digest per holder, not one multi-megabyte
+  answer per holder. A dropped tile delta heals within one anti-entropy
+  interval (the sender's `generation` bump marks anti-entropy changed).
+  Deletes are judged by **fingerprint** (`seen`), not the tile clock. A
+  tombstoned peer keeps the deleted image and accumulates incoming patches
+  until they prove stale — dominated by the kept image or, when it never held
+  the image, carrying no version past the delete's — or form a *complete*
+  image with something new, which revives as the union **re-stamped** as a
+  fresh write (so peers judging by version alone accept it). A stale complete
+  copy's fingerprint joins `seen` and the `Delete` is re-asserted, which the
+  holder then accepts (one extra round). A holder answers a re-asserted
+  `Delete` (every tombstoned peer sends one) with its state once per round.
   Re-creating a tombstoned image starts a fresh image whose clock is past the
   deleted one's. Durable records gain `DurableKind::Image { state,
   superseded }` (APPENDED, index 5); a v6 `Lww` record for a `.png` is
