@@ -27,62 +27,16 @@
 //! (each cell an independent `(lamport, site)` LWW register); that module and
 //! its rusqlite dependency were **deleted** — its SQLite-bound machinery
 //! (connections, `_rp_*` tables) didn't fit the byte-snapshot `SyncStrategy`
-//! seam, so the idea was reimplemented here over parsed records.
-
-use std::collections::BTreeMap;
+//! seam, so the idea was reimplemented here over parsed records. The model
+//! itself now lives in `riftpipe_core::record`, shared with the tree record
+//! channel (`is_record_path` / `SyncMsg::Record`); this module is a thin
+//! `SyncStrategy` adapter over it.
 
 use serde::{Deserialize, Serialize};
 
+use riftpipe_core::record::{self, Field, Fields};
+
 use crate::sync::strategy::{Kind, SyncStrategy};
-
-/// One key's LWW register. `value: None` is a tombstone (the key was deleted
-/// locally at `version`); tombstones sync like values but never materialize.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-struct Rec {
-    value: Option<String>,
-    version: u64,
-}
-
-impl Rec {
-    /// The deterministic LWW stamp: higher version wins, ties break on the
-    /// larger value hash (same convention as rsync.rs's `wins`).
-    fn stamp(&self) -> (u64, [u8; 16]) {
-        (self.version, value_hash(&self.value))
-    }
-}
-
-/// blake3-16 over a tag byte + the value bytes, so a tombstone never collides
-/// with a real value.
-fn value_hash(value: &Option<String>) -> [u8; 16] {
-    let mut h = blake3::Hasher::new();
-    match value {
-        None => {
-            h.update(&[0]);
-        }
-        Some(v) => {
-            h.update(&[1]);
-            h.update(v.as_bytes());
-        }
-    }
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
-    out
-}
-
-/// Parse the well-formed `key = value` lines (see module docs). Malformed
-/// lines are skipped; duplicate keys keep the last occurrence.
-fn parse_records(bytes: &[u8]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for line in String::from_utf8_lossy(bytes).lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            if !key.is_empty() && !key.starts_with('#') {
-                out.insert(key.to_string(), v.trim().to_string());
-            }
-        }
-    }
-    out
-}
 
 /// Advertisement on the wire (`state_vector`): every key's LWW stamp.
 #[derive(Serialize, Deserialize, Default)]
@@ -91,14 +45,15 @@ struct Advert {
 }
 
 /// A patch on the wire (`delta_since` / `push_delta` / `merge`): the winning
-/// records (values or tombstones) the peer is missing.
+/// records (values or tombstones) the peer is missing. `Field` has the same
+/// fields in the same order as the old `Rec`, so the serde layout is unchanged.
 #[derive(Serialize, Deserialize)]
 struct Patch {
-    recs: Vec<(String, Rec)>,
+    recs: Vec<(String, Field)>,
 }
 
 pub struct LwwRecordSyncer {
-    records: BTreeMap<String, Rec>,
+    records: Fields,
     /// Keys changed locally since the last `push_delta` (the push watermark,
     /// like text_crdt/wal keep).
     dirty: Vec<String>,
@@ -107,23 +62,14 @@ pub struct LwwRecordSyncer {
 impl LwwRecordSyncer {
     pub fn new(_name: &str) -> Self {
         Self {
-            records: BTreeMap::new(),
+            records: Fields::new(),
             dirty: Vec::new(),
         }
     }
 
     /// The canonical file bytes: live records only, keys sorted, `key = value`.
     fn materialize(&self) -> Vec<u8> {
-        let mut out = String::new();
-        for (k, r) in &self.records {
-            if let Some(v) = &r.value {
-                out.push_str(k);
-                out.push_str(" = ");
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
-        out.into_bytes()
+        record::materialize(&self.records)
     }
 }
 
@@ -133,36 +79,9 @@ impl SyncStrategy for LwwRecordSyncer {
     }
 
     fn observe(&mut self, current: &[u8]) -> bool {
-        let parsed = parse_records(current);
-        let mut changed = false;
-        // New or edited keys: bump their version so the local write wins LWW.
-        for (k, v) in &parsed {
-            let stale = match self.records.get(k) {
-                Some(r) => r.value.as_deref() != Some(v.as_str()),
-                None => true,
-            };
-            if stale {
-                let version = self.records.get(k).map_or(0, |r| r.version) + 1;
-                self.records
-                    .insert(k.clone(), Rec { value: Some(v.clone()), version });
-                self.dirty.push(k.clone());
-                changed = true;
-            }
-        }
-        // Keys that vanished locally become tombstones (deletes propagate).
-        let gone: Vec<String> = self
-            .records
-            .iter()
-            .filter(|(k, r)| r.value.is_some() && !parsed.contains_key(*k))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in gone {
-            let version = self.records[&k].version + 1;
-            self.records.insert(k.clone(), Rec { value: None, version });
-            self.dirty.push(k);
-            changed = true;
-        }
-        changed
+        let changed = record::observe(&mut self.records, current, |v| v + 1);
+        self.dirty.extend(changed.iter().cloned());
+        !changed.is_empty()
     }
 
     fn push_delta(&mut self) -> Option<Vec<u8>> {
@@ -193,12 +112,12 @@ impl SyncStrategy for LwwRecordSyncer {
 
     fn delta_since(&self, theirs: &[u8]) -> Option<Vec<u8>> {
         let theirs: Advert = postcard::from_bytes(theirs).ok()?;
-        let their_stamps: BTreeMap<&str, (u64, [u8; 16])> = theirs
+        let their_stamps: std::collections::BTreeMap<&str, (u64, [u8; 16])> = theirs
             .stamps
             .iter()
             .map(|(k, v, h)| (k.as_str(), (*v, *h)))
             .collect();
-        let recs: Vec<(String, Rec)> = self
+        let recs: Vec<(String, Field)> = self
             .records
             .iter()
             .filter(|(k, r)| match their_stamps.get(k.as_str()) {
@@ -216,15 +135,7 @@ impl SyncStrategy for LwwRecordSyncer {
     fn merge(&mut self, delta: &[u8]) -> Option<Vec<u8>> {
         let patch: Patch = postcard::from_bytes(delta).ok()?;
         let before = self.materialize();
-        for (k, incoming) in patch.recs {
-            let wins = match self.records.get(&k) {
-                Some(cur) => incoming.stamp() > cur.stamp(),
-                None => true,
-            };
-            if wins {
-                self.records.insert(k, incoming);
-            }
-        }
+        record::merge(&mut self.records, patch.recs);
         let after = self.materialize();
         (after != before).then_some(after)
     }
@@ -281,7 +192,7 @@ mod tests {
         reconcile(&mut a, &mut b);
         assert_eq!(a.materialize(), b.materialize(), "diverged");
 
-        let winner = if value_hash(&Some("Alpha".into())) > value_hash(&Some("Beta".into())) {
+        let winner = if record::value_hash(&Some("Alpha".into())) > record::value_hash(&Some("Beta".into())) {
             "title = Alpha\n"
         } else {
             "title = Beta\n"

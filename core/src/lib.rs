@@ -13,6 +13,7 @@ pub mod onboard;
 pub mod outqueue;
 pub mod passkey;
 pub mod reconnect;
+pub mod record;
 pub mod sync;
 pub mod text;
 pub mod wal;
