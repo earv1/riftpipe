@@ -1912,6 +1912,14 @@ pub(crate) fn try_is_tombstoned(topic: [u8; 32], path: &str) -> Option<bool> {
     })
 }
 
+/// The blake3 of the bytes the active mesh sync holds for `path` on board `topic` (`Some(None)`:
+/// it holds nothing for the path); `None` if no mesh sync is active for that board.
+pub(crate) fn try_held_disk(topic: [u8; 32], path: &str) -> Option<Option<[u8; 32]>> {
+    GOSSIP.with(|c| {
+        c.borrow().as_ref().filter(|bs| bs.topic == topic).map(|bs| bs.syncer.borrow().durable(path).map(|d| d.disk))
+    })
+}
+
 /// Lock the active board (become its author) — the login/auth surface.
 pub(crate) fn active_lock() -> bool {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.lock()).unwrap_or(false))

@@ -22,7 +22,9 @@
 //! own; they ride along with the next one, or go out after
 //! [`MERGE_PUSH_DELAY_MS`]. Without this every remote merge made every peer
 //! re-broadcast its log — N² multi-chunk traffic per board write, crowding out
-//! the board files themselves on best-effort gossip.
+//! the board files themselves on best-effort gossip. A push that finds no session
+//! for its board goes nowhere; a starting session takes what its Syncer lacks
+//! ([`push_unsynced`]).
 //!
 //! Appends within a tab go through one writer queue, so concurrent `log` /
 //! `logEvent` calls never lose lines to each other's read-modify-write. Sibling
@@ -181,24 +183,47 @@ fn schedule_flush(now: f64, kind: &str) {
         *f.borrow_mut() = Some(p);
         p
     });
-    let wait = (plan.due_ms - now).max(0.0) as u32;
+    let mut wait = (plan.due_ms - now).max(0.0);
     wasm_bindgen_futures::spawn_local(async move {
-        gloo_timers::future::TimeoutFuture::new(wait).await;
-        let now = js_sys::Date::now();
-        let due = FLUSH.with(|f| {
-            let mut f = f.borrow_mut();
-            match *f {
-                Some(p) if now + 1.0 >= p.due_ms => {
-                    *f = None;
-                    true
+        loop {
+            gloo_timers::future::TimeoutFuture::new(wait.ceil() as u32).await;
+            let wake = FLUSH.with(|f| flush_wake(&mut f.borrow_mut(), plan.due_ms, js_sys::Date::now()));
+            match wake {
+                FlushWake::Push => {
+                    push_pending(false).await;
+                    return;
                 }
-                _ => false,
+                FlushWake::Sleep(ms) => wait = ms,
+                FlushWake::Stop => return,
             }
-        });
-        if due {
-            push_pending(false).await;
         }
     });
+}
+
+/// What a flush timer does on waking: take the plan and push, sleep the rest, or stop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FlushWake {
+    Push,
+    Sleep(f64),
+    Stop,
+}
+
+/// Decide a flush timer armed for the plan due at `armed_due_ms`, woken at `now_ms`. A plan due
+/// by now is taken (`Push`). A timer that wakes before its plan is due sleeps the rest: setTimeout
+/// runs on a monotonic clock but plans use `Date.now()`, which can lag it (the OS slewing the wall
+/// clock woke 15 s merge-push timers ~10 ms early), and dropping the wake-up would leave the push
+/// pending until the next append. It stops once the plan is gone or was re-planned (the append that
+/// re-planned armed its own timer).
+pub(crate) fn flush_wake(plan: &mut Option<FlushPlan>, armed_due_ms: f64, now_ms: f64) -> FlushWake {
+    match *plan {
+        Some(p) if p.due_ms != armed_due_ms => FlushWake::Stop,
+        Some(p) if now_ms >= p.due_ms => {
+            *plan = None;
+            FlushWake::Push
+        }
+        Some(p) => FlushWake::Sleep(p.due_ms - now_ms),
+        None => FlushWake::Stop,
+    }
 }
 
 /// Push what's pending: recent segments due a re-push, then the active log if
@@ -360,10 +385,17 @@ pub fn log_delete(path: &str) {
     }
 }
 
-/// One queued append; `done` fires once its line is written (or dropped).
+/// What a writer job does.
+enum JobOp {
+    /// Append one event line.
+    Append { kind: String, data: serde_json::Value },
+    /// Push this device's event files on a board that its live Syncer lacks ([`push_unsynced_files`]).
+    PushUnsynced([u8; 32]),
+}
+
+/// One queued writer job; `done` fires once it has run (an append's line written, or dropped).
 struct Job {
-    kind: String,
-    data: serde_json::Value,
+    op: JobOp,
     done: Option<futures_channel::oneshot::Sender<()>>,
 }
 
@@ -380,7 +412,10 @@ fn enqueue(job: Job) {
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<Job>();
             wasm_bindgen_futures::spawn_local(async move {
                 while let Some(j) = rx.next().await {
-                    write_one(&j.kind, j.data).await;
+                    match j.op {
+                        JobOp::Append { kind, data } => write_one(&kind, data).await,
+                        JobOp::PushUnsynced(topic) => push_unsynced_files(topic).await,
+                    }
                     if let Some(d) = j.done {
                         let _ = d.send(());
                     }
@@ -427,17 +462,49 @@ async fn write_one(kind: &str, data: serde_json::Value) {
     }
 }
 
+/// Push this device's event files on board `topic` whose OPFS content the live mesh Syncer doesn't
+/// hold. A batched push that fires while no session for the board is up goes nowhere: e.g. a line
+/// appended while connecting, after [`crate::opfs::restore_syncer`] read the tree. Runs on the
+/// writer queue, so no append is mid-write and each file read is its newest content.
+async fn push_unsynced_files(topic: [u8; 32]) {
+    let prefix = format!("{}.", device_hex());
+    let Ok(root) = crate::opfs::board_root(&topic).await else { return };
+    let Ok(dir) = crate::opfs::subdir(&root, "events", false).await else { return };
+    for name in crate::opfs::list(&dir).await {
+        if !(name.starts_with(&prefix) && name.ends_with(".jsonl")) {
+            continue;
+        }
+        let path = format!("events/{name}");
+        crate::opfs::writes_settled(topic, Some(&path)).await;
+        let Some(text) = crate::opfs::read_text(&dir, &name).await else { continue };
+        let disk = *blake3::hash(text.as_bytes()).as_bytes();
+        match crate::gossip::try_held_disk(topic, &path) {
+            None => return, // the session ended, or the page switched boards
+            Some(held) if held == Some(disk) => {}
+            Some(_) => crate::tree_sync::push(&path, text.as_bytes()),
+        }
+    }
+}
+
+/// Run [`push_unsynced_files`] for board `topic` on this tab's writer queue (after any queued
+/// appends); resolves once it has run. Called when a mesh session for the board starts.
+pub(crate) async fn push_unsynced(topic: [u8; 32]) {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    enqueue(Job { op: JobOp::PushUnsynced(topic), done: Some(tx) });
+    let _ = rx.await;
+}
+
 /// Append one event to this device's log via the tab's writer queue; resolves
 /// once it has been written.
 pub async fn append(kind: &str, data: serde_json::Value) {
     let (tx, rx) = futures_channel::oneshot::channel();
-    enqueue(Job { kind: kind.into(), data, done: Some(tx) });
+    enqueue(Job { op: JobOp::Append { kind: kind.into(), data }, done: Some(tx) });
     let _ = rx.await;
 }
 
 /// Fire-and-forget append usable from sync contexts (queues the write).
 pub fn log(kind: &str, data: serde_json::Value) {
-    enqueue(Job { kind: kind.into(), data, done: None });
+    enqueue(Job { op: JobOp::Append { kind: kind.into(), data }, done: None });
 }
 
 /// Fire a `riftpipe:event` CustomEvent (detail: the JSON line) so a debug view
@@ -600,6 +667,62 @@ mod tests {
         assert_eq!(plan_flush(Some(m), 1_000.0, d, true, w).due_ms, 1_500.0);
         assert_eq!(plan_flush(Some(m), 9_000.0, d, true, w).due_ms, 2_000.0);
     }
+
+    /// A line whose batched push fired with no session up (appended while connecting, after the
+    /// restore read the tree) reaches the Syncer once a session for its board starts.
+    #[wasm_bindgen_test]
+    async fn push_unsynced_pushes_event_lines_the_session_lacks() {
+        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
+        let secret = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        clear_active();
+        crate::opfs::set_active_board(topic);
+        append("card.create", serde_json::json!({ "id": "tk_unsynced" })).await;
+        // Its push fires with no session up and goes nowhere.
+        gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 300).await;
+        let path = log_path(&device_hex());
+        let text = crate::opfs::read_path(&path).await.expect("the line is on disk");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
+        let device = crate::tree_sync::load_or_create_device();
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, topic)));
+        assert_eq!(try_held_disk(topic, &path), Some(None), "the new session's Syncer lacks the log");
+        push_unsynced(topic).await;
+        let held = try_held_disk(topic, &path);
+        clear_active();
+        assert_eq!(held, Some(Some(*blake3::hash(text.as_bytes()).as_bytes())), "the session holds the log");
+    }
+
+    #[wasm_bindgen_test]
+    fn flush_wake_pushes_when_due_sleeps_when_early_stops_when_replanned() {
+        let plan = FlushPlan { first_ms: 0.0, due_ms: 15_000.0 };
+        let mut cur = Some(plan);
+        assert_eq!(flush_wake(&mut cur, 15_000.0, 14_990.0), FlushWake::Sleep(10.0));
+        assert_eq!(cur, Some(plan), "an early wake leaves the plan pending");
+        assert_eq!(flush_wake(&mut cur, 2_000.0, 14_990.0), FlushWake::Stop, "a timer for an older plan");
+        assert_eq!(flush_wake(&mut cur, 15_000.0, 15_000.0), FlushWake::Push);
+        assert_eq!(cur, None);
+        assert_eq!(flush_wake(&mut cur, 15_000.0, 15_001.0), FlushWake::Stop, "another timer took it");
+    }
+
+    /// The flush timer runs on setTimeout's monotonic clock, plans on `Date.now()`, which can lag it
+    /// (the OS slewing the wall clock made 15 s merge-push timers wake ~10 ms early in
+    /// `host-reload.mjs`). A timer that wakes before its plan is due must still push.
+    #[wasm_bindgen_test]
+    async fn flush_timer_woken_before_due_still_pushes() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        FLUSH.with(|f| *f.borrow_mut() = None);
+        let path = "events/early-wake.jsonl".to_string();
+        ACTIVE.with(|a| *a.borrow_mut() = Some(ActiveLog { board: topic, path, content: "x\n".into(), dirty: true }));
+        // Plan as if the wall clock read 300 ms ahead: the timer wakes after the debounce,
+        // while `Date.now()` is still 300 ms short of the plan's due time.
+        schedule_flush(js_sys::Date::now() + 300.0, "card.create");
+        gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 800).await;
+        assert_eq!(FLUSH.with(|f| *f.borrow()), None, "the plan was taken");
+        assert_eq!(ACTIVE.with(|a| a.borrow().as_ref().map(|l| l.dirty)), Some(false), "the active log was pushed");
+    }
+
 
     #[wasm_bindgen_test]
     fn delete_log_data_batches_a_directory() {
