@@ -1608,12 +1608,7 @@ impl GossipTreeSync {
     /// PNG.
     pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
         let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
-        if let Some(merged) = &out.write_back {
-            let p = path.to_string();
-            crate::opfs::queue_merged_file(self.topic, p.clone(), merged.clone(), move || {
-                crate::tree_sync::dispatch_file_changed(&p);
-            });
-        }
+        crate::opfs::land_local_image(self.topic, path, !out.undecodable, out.write_back.clone());
         if !out.msgs.is_empty() || out.write_back.is_some() {
             save_local_record(self.topic, &self.syncer, path, out.write_back.as_deref().unwrap_or(bytes));
         }

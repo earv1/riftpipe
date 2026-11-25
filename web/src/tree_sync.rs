@@ -482,15 +482,19 @@ pub fn push(path: &str, bytes: &[u8]) -> bool {
 /// from peers won't overwrite that file until a decodable version is written again.
 /// Crate-internal: callers go through [`push`] so classification stays single-sourced.
 pub(crate) fn push_image(path: &str, bytes: &[u8]) -> bool {
-    let decodable = match crate::gossip::try_push_image(path, bytes) {
+    // Each push notes decodability BEFORE landing any write-back (a decodable save after an
+    // undecodable one must re-arm writes first).
+    match crate::gossip::try_push_image(path, bytes) {
         Some(d) => d,
         None => SYNC.with(|c| match c.borrow().as_ref() {
             Some(s) => s.push_image(path, bytes),
-            None => riftpipe_core::image::decode_rgba(bytes).is_some(),
+            None => {
+                let d = riftpipe_core::image::decode_rgba(bytes).is_some();
+                crate::opfs::note_image_decodable(crate::opfs::active_board(), path, d);
+                d
+            }
         }),
-    };
-    crate::opfs::note_image_decodable(crate::opfs::active_board(), path, decodable);
-    decodable
+    }
 }
 
 /// Text-channel push (mesh if active, else link). Crate-internal: callers go
@@ -655,6 +659,7 @@ impl TreeSync {
     /// copy). `false` if the bytes aren't a decodable PNG.
     pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
         let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
+        crate::opfs::note_image_decodable(crate::opfs::active_board(), path, !out.undecodable);
         for msg in &out.msgs {
             self.send(msg);
         }

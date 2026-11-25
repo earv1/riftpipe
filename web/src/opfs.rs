@@ -419,6 +419,17 @@ pub(crate) fn note_image_decodable(topic: [u8; 32], path: &str, decodable: bool)
     });
 }
 
+/// After a local `.png` write on board `topic`: note whether it decoded, THEN land the merged
+/// bytes a stale re-save is answered with (`write_back`) — in that order, so a decodable save
+/// following an undecodable one isn't skipped as "over an undecodable file".
+pub(crate) fn land_local_image(topic: [u8; 32], path: &str, decodable: bool, write_back: Option<Vec<u8>>) {
+    note_image_decodable(topic, path, decodable);
+    if let Some(merged) = write_back {
+        let p = path.to_string();
+        queue_merged_file(topic, p.clone(), merged, move || crate::tree_sync::dispatch_file_changed(&p));
+    }
+}
+
 /// Queue `rec` for board `topic`: the record of a merged file queued just before
 /// it, or of a file restore found on disk.
 pub(crate) fn queue_record(topic: [u8; 32], rec: &DurablePath) {
@@ -840,6 +851,19 @@ mod tests {
         writes_settled(board, Some("att/pic.png")).await;
         assert_eq!(read_path_bytes("att/pic.png").await.as_deref(), Some(&b"merged"[..]));
         assert!(path_is_file("att/pic.png").await && !path_is_file("att").await);
+    }
+
+    /// A stale-but-decodable re-save right after an undecodable write still gets its merged
+    /// bytes written back (decodability is noted first).
+    #[wasm_bindgen_test]
+    async fn write_back_after_an_undecodable_write_lands() {
+        let board = riftpipe_core::crypto::generate_secret();
+        set_active_board(board);
+        write_path_in(&board, "att/pic.png", b"GIF89a").await.unwrap();
+        note_image_decodable(board, "att/pic.png", false);
+        land_local_image(board, "att/pic.png", true, Some(b"merged".to_vec()));
+        writes_settled(board, Some("att/pic.png")).await;
+        assert_eq!(read_path_bytes("att/pic.png").await.as_deref(), Some(&b"merged"[..]));
     }
 
     /// Binary content round-trips byte-exactly through OPFS writes, path reads and the
