@@ -2589,7 +2589,7 @@ mod tests {
 
     #[test]
     fn restricted_board_seals_wal_frames() {
-        let (mut founder, df, member, dm, _revokee, dc) = restricted_board("walauth");
+        let (mut founder, df, member, dm, revokee, dc) = restricted_board("walauth");
         let mut author = Syncer::new("m");
         let msg = author.local_wal("log.wal", &["v"]).unwrap();
         let sealed = member.sign_mesh(msg).expect("a wrapped member seals");
@@ -2604,6 +2604,13 @@ mod tests {
         founder.authorize_and_apply(MeshMsg::SignedSync(member_key.sign_write(other_bytes)), &df);
         founder.authorize_and_apply(MeshMsg::Sync(other), &df);
         assert!(!df.join("other.wal").exists(), "unsealed or unsigned WAL frames dropped on a restricted board");
+
+        let out = founder.revoke_device(DeviceKey::from_seed(&[3u8; 32]).id(), &df);
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "revoke rotates the epoch");
+        let evil = author.local_wal("evil.wal", &["z"]).unwrap();
+        let evil = revokee.sign_mesh(evil).expect("still holds epoch 1");
+        founder.authorize_and_apply(evil, &df);
+        assert!(!df.join("evil.wal").exists(), "a revoked member's sealed WAL frames are rejected");
         for d in [&df, &dm, &dc] {
             std::fs::remove_dir_all(d).ok();
         }
