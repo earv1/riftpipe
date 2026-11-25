@@ -51,8 +51,8 @@ try {
   const href = await a.evaluate(() => location.href);
   console.log("share link:", href.slice(0, 90) + "...");
 
-  console.log(`spawning: ${BIN} connect <href> ${NDIR} --discovery dht --pkarr-relay ${RELAY} --no-direct-dht`);
-  cli = spawn(BIN, ["connect", href, NDIR, "--discovery", "dht", "--pkarr-relay", RELAY, "--no-direct-dht"], {
+  console.log(`spawning: ${BIN} connect <href> ${NDIR} --discovery dht --pkarr-relay ${RELAY}`);
+  cli = spawn(BIN, ["connect", href, NDIR, "--discovery", "dht", "--pkarr-relay", RELAY], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   cli.stdout.on("data", (d) => process.stdout.write("[cli] " + d));

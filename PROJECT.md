@@ -26,7 +26,7 @@ riftpipe.io/.sh available. "Open a rift, pipe through it.")
   does not commit on `main`; current work is left in the working tree.
 - Local dir renamed to `riftpipe/` (this file moved with it).
 - Branch `discovery`: board-record discovery (`connect --discovery
-  n0|dht|both`, `--pkarr-relay <url>|none`, `--no-direct-dht`; browser
+  n0|dht|both`, `--pkarr-relay <url>|none`, `--direct-dht` (opt-in, client-only); browser
   `setDiscovery`, kanban `?discovery=`/`?pkarr=`). `n0` is still the default;
   no wire/`PROTOCOL_VERSION` change. Real-network checks are ignored tests:
   `cargo test --test rendezvous_real -- --ignored`, `cargo test --test dht_real

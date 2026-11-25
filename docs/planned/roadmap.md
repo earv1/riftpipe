@@ -56,8 +56,9 @@ sense to do it, not strict priority.
      and `join_peers` — which also makes PeerBook ids dialable in `dht` mode.
    - **Backends:** pkarr relays over HTTP on both platforms (defaults
      `pkarr.pubky.app`, `relay.pkarr.org` — DHT-backed, not n0; `--pkarr-relay
-     <url>|none`), plus a direct BitTorrent-DHT client natively (on by default in
-     `dht`/`both`, `--no-direct-dht` to skip). `riftpipe pkarr-relay` is a tiny
+     <url>|none`), plus — opt-in, native only — a client-only BitTorrent-DHT
+     node (`--direct-dht`: random UDP port, public bootstrap hosts, deny-all
+     request filter, started off the async workers). `riftpipe pkarr-relay` is a tiny
      in-memory relay for tests and self-hosting. No wire, ticket or
      `PROTOCOL_VERSION` change: the record is out-of-band (`RECORD_VERSION` 1,
      layout pinned by a test).

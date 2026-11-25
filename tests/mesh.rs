@@ -1331,8 +1331,9 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
 #[test]
 fn cli_dht_discovery_finds_a_peer_after_the_host_exits() {
     let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
-    let flags: [&std::ffi::OsStr; 5] =
-        ["--discovery".as_ref(), "dht".as_ref(), "--pkarr-relay".as_ref(), relay.url().as_ref(), "--no-direct-dht".as_ref()];
+    // No --direct-dht: the BitTorrent DHT is opt-in, so this stays on the local relay only.
+    let flags: [&std::ffi::OsStr; 4] =
+        ["--discovery".as_ref(), "dht".as_ref(), "--pkarr-relay".as_ref(), relay.url().as_ref()];
     let dh = dir("cdd-host");
     let dj1 = dir("cdd-j1");
     let dj2 = dir("cdd-j2");
@@ -1365,6 +1366,10 @@ fn cli_dht_discovery_finds_a_peer_after_the_host_exits() {
     wait_until("j2 gets a.md from j1 (found via the board record)", POLL, || dj2.join("a.md").is_file());
     let out2 = std::fs::read_to_string(&logs[2]).unwrap();
     assert!(out2.contains("[rendezvous] found"), "j2 resolved the board record: {out2}");
+    assert!(
+        out2.contains("board record via 1 pkarr relay(s)\n") && !out2.contains("BitTorrent DHT"),
+        "the direct DHT stays off unless --direct-dht: {out2}"
+    );
     assert_eq!(std::fs::read(dj2.join("a.md")).unwrap(), b"# from the CLI host\n");
 
     for d in [&dh, &dj1, &dj2] {

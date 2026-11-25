@@ -12,8 +12,9 @@
 //!
 //! The record lives under a key derived from the board secret, never under an
 //! EndpointId, so in `dht` mode nothing about this endpoint reaches n0's DNS.
-//! Backends are pkarr relays (HTTP GET/PUT of a signed packet) and, unless
-//! `--no-direct-dht`, a direct BitTorrent-DHT client (`net::dht`).
+//! Backends are pkarr relays (HTTP GET/PUT of a signed packet; the default) and,
+//! opt-in with `--direct-dht`, a client-only BitTorrent-DHT node (`net::dht`),
+//! started on a blocking thread so a slow bootstrap never stalls the mesh.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -39,6 +40,8 @@ use super::{anyerr, Result};
 
 /// A DHT get/put walks the network (tens of hops), so it gets longer than a relay.
 const DHT_TIMEOUT_MS: u64 = 30_000;
+/// Starting the DHT resolves its bootstrap hosts synchronously; give up after this.
+const DHT_START_TIMEOUT_MS: u64 = 20_000;
 
 /// How a mesh endpoint finds its peers (`connect --discovery/--pkarr-relay`).
 #[derive(Clone, Debug, Default)]
@@ -46,7 +49,8 @@ pub struct DiscoveryConfig {
     pub mode: DiscoveryMode,
     /// `None` = `DEFAULT_PKARR_RELAYS`; `Some(vec![])` = no relays.
     pub pkarr_relays: Option<Vec<String>>,
-    /// Also put/get the record on the BitTorrent DHT directly (native only).
+    /// Also put/get the record on the BitTorrent DHT directly (native only,
+    /// opt-in: `--direct-dht`). The node is client-only (see `net::dht`).
     pub direct_dht: bool,
 }
 
@@ -273,19 +277,35 @@ impl Rendezvous {
             return None;
         }
         let mut backends = relay_backends(&endpoint, &cfg.relay_urls());
-        if cfg.direct_dht {
-            backends.extend(DirectDht::start().map(Backend::Dht));
-        }
-        if backends.is_empty() {
-            eprintln!("[rendezvous] no pkarr relays configured — board record disabled");
+        if backends.is_empty() && !cfg.direct_dht {
+            eprintln!("[rendezvous] no usable backends (no pkarr relays, BitTorrent DHT off) — board record disabled");
             return None;
         }
-        eprintln!("[discovery] mode={} — board record via {} backend(s)", cfg.mode.as_str(), backends.len());
+        eprintln!(
+            "[discovery] mode={} — board record via {} pkarr relay(s){}",
+            cfg.mode.as_str(),
+            backends.len(),
+            if cfg.direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
+        );
         let (want, mut want_rx) = unbounded_channel::<()>();
         let _ = want.send(());
+        let rewant = want.clone();
+        // Off the async workers: `Dht::client()` resolves its bootstrap hosts synchronously.
+        let mut dht_start = cfg.direct_dht.then(|| {
+            Box::pin(async {
+                let start = tokio::task::spawn_blocking(DirectDht::start);
+                match tokio::time::timeout(Duration::from_millis(DHT_START_TIMEOUT_MS), start).await {
+                    Ok(Ok(dht)) => dht,
+                    Ok(Err(_)) => None,
+                    Err(_) => {
+                        eprintln!("[rendezvous] BitTorrent DHT start timed out");
+                        None
+                    }
+                }
+            })
+        });
         let task = tokio::spawn(async move {
             let me = endpoint.id();
-            let total = backends.len();
             let mut sched = PublishSchedule::new(now_ms(), rand::random::<u64>());
             let mut gate = ResolveGate::new();
             let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -303,7 +323,8 @@ impl Rendezvous {
                             break;
                         }
                         while want_rx.try_recv().is_ok() {}
-                        if !gate.allow(now_ms()) {
+                        // Nothing to ask yet (the DHT is still starting): it re-wants when up.
+                        if backends.is_empty() || !gate.allow(now_ms()) {
                             continue;
                         }
                         let rec = resolve_once(&backends, &secret).await;
@@ -326,7 +347,27 @@ impl Rendezvous {
                             }
                         }
                     }
+                    dht = async { dht_start.as_mut().expect("guarded").await }, if dht_start.is_some() => {
+                        dht_start = None;
+                        match dht {
+                            Some(dht) => {
+                                backends.push(Backend::Dht(dht));
+                                eprintln!("[rendezvous] BitTorrent DHT ready (client-only)");
+                                let _ = rewant.send(());
+                            }
+                            None if backends.is_empty() => {
+                                eprintln!(
+                                    "[rendezvous] no usable backends (no pkarr relays, BitTorrent DHT failed to start) — board record disabled"
+                                );
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
                     _ = tick.tick() => {
+                        if backends.is_empty() {
+                            continue;
+                        }
                         let addr = endpoint.addr();
                         let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
                         if !sched.due(now_ms(), fp) {
@@ -339,7 +380,8 @@ impl Rendezvous {
                             Ok((accepted, listed)) => {
                                 if last != Some((true, listed)) {
                                     eprintln!(
-                                        "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{total} backend(s)"
+                                        "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{} backend(s)",
+                                        backends.len()
                                     );
                                 }
                                 last = Some((true, listed));

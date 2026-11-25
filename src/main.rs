@@ -40,8 +40,9 @@ struct Opts {
     discovery: Option<String>,
     /// `connect` only: `--pkarr-relay <url>|none`, repeatable (board-record relays).
     pkarr_relays: Vec<String>,
-    /// `connect` only: `--no-direct-dht` — board record via pkarr relays only.
-    no_direct_dht: bool,
+    /// `connect` only: `--direct-dht` — also put/get the board record on the
+    /// BitTorrent DHT directly (client-only node; off by default).
+    direct_dht: bool,
 }
 
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
@@ -62,7 +63,7 @@ fn parse(args: &[String]) -> Opts {
         new_board: false,
         discovery: None,
         pkarr_relays: Vec::new(),
-        no_direct_dht: false,
+        direct_dht: false,
     };
     let mut i = 2;
     while i < args.len() {
@@ -72,7 +73,7 @@ fn parse(args: &[String]) -> Opts {
             "--accept" => o.accept = true,
             "--restricted" => o.restricted = true,
             "--new-board" => o.new_board = true,
-            "--no-direct-dht" => o.no_direct_dht = true,
+            "--direct-dht" => o.direct_dht = true,
             "--grant" => {
                 if let Some(v) = args.get(i + 1).cloned() {
                     o.grant.push(v);
@@ -141,7 +142,10 @@ fn discovery_config(opts: &Opts) -> Result<riftpipe::net::rendezvous::DiscoveryC
     if mode == DiscoveryMode::N0 && pkarr_relays.is_some() {
         eprintln!("[discovery] --pkarr-relay ignored with --discovery n0");
     }
-    let direct_dht = mode.uses_rendezvous() && !opts.no_direct_dht;
+    if !mode.uses_rendezvous() && opts.direct_dht {
+        eprintln!("[discovery] --direct-dht ignored with --discovery n0");
+    }
+    let direct_dht = mode.uses_rendezvous() && opts.direct_dht;
     Ok(riftpipe::net::rendezvous::DiscoveryConfig { mode, pkarr_relays, direct_dht })
 }
 
@@ -403,7 +407,9 @@ async fn main() {
             eprintln!("                                      # --grant <id> authorizes a device at startup (get one via `device-id <dir>`)");
             eprintln!("                                      # --discovery dht: find peers via a sealed board record on pkarr relays / BitTorrent DHT — nothing published to n0 DNS (relays still carry traffic)");
             eprintln!("                                      #   (default n0; both = n0 DNS + the board record); --pkarr-relay <url> replaces the default relays, `none` = no relays");
-            eprintln!("                                      #   --no-direct-dht: skip the native BitTorrent DHT (pkarr relays only)");
+            eprintln!("                                      #   --direct-dht: also use the BitTorrent DHT directly (off by default). It binds a random UDP");
+            eprintln!("                                      #   port, contacts the public bootstrap hosts (router.bittorrent.com, dht.transmissionbt.com,");
+            eprintln!("                                      #   dht.libtorrent.org, relay.pkarr.org) and runs client-only: it answers/stores nothing for others");
             eprintln!("  riftpipe device-id <dir>            # print (creating if absent) this device's id for <dir> — share it to be --grant'ed");
             eprintln!("  riftpipe revoke <dir> <device-id>    # remove a device from a running restricted board (rotates the read key)");
             eprintln!("  riftpipe grant <dir> <device-id>     # authorize a device on a running restricted board");

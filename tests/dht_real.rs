@@ -16,8 +16,10 @@ use riftpipe::net::rendezvous::{publish_once, resolve_once, Backend};
 async fn direct_dht_round_trips_a_board_record() {
     let ep = Endpoint::builder(presets::Minimal).bind().await.expect("bind");
     let secret = riftpipe_core::crypto::generate_secret();
-    let publisher = [Backend::Dht(DirectDht::start().expect("publisher DHT"))];
-    let reader = [Backend::Dht(DirectDht::start().expect("reader DHT"))];
+    // `start` blocks on bootstrap DNS lookups: keep it off the async workers.
+    let start = || async { tokio::task::spawn_blocking(DirectDht::start).await.unwrap().expect("DHT starts") };
+    let publisher = [Backend::Dht(start().await)];
+    let reader = [Backend::Dht(start().await)];
 
     let t = Instant::now();
     let (accepted, listed) = publish_once(&publisher, &secret, &ep.addr()).await.expect("publish to the DHT");

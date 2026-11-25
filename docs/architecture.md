@@ -299,7 +299,7 @@ BitTorrent-DHT backend in `src/net/dht.rs`) and `web/src/rendezvous.rs`.
 | Mode | Endpoint | n0 DNS | Board record |
 |---|---|---|---|
 | `n0` (default) | `presets::N0` | publishes our id → relay/IP; resolves ids | — |
-| `dht` | `presets::Minimal` + default relays + `MemoryLookup` | nothing | pkarr relays (+ direct BitTorrent DHT natively) |
+| `dht` | `presets::Minimal` + default relays + `MemoryLookup` | nothing | pkarr relays (+ opt-in client-only BitTorrent DHT natively, `--direct-dht`) |
 | `both` | `presets::N0` | as `n0` | as `dht` |
 
 The record is one per board, keyed by `derive_key(…, board secret)` and sealed

@@ -119,7 +119,8 @@ picks it; `n0` is the default.
 |---|---|---|---|
 | **n0 DNS** (`dns.iroh.link`) | every endpoint's id, relay URL and IP (it publishes), plus every lookup by id | **nothing** | as `n0` |
 | **n0 relays** | which ids connect, and when | same | same |
-| **pkarr relay operator / BitTorrent-DHT nodes** | nothing | a blinded key, ≤ ~1 KB of ciphertext, when it changes, and the client IPs that read/write it | as `dht` |
+| **pkarr relay operator** (default `pkarr.pubky.app`, `relay.pkarr.org`, or `--pkarr-relay`) | nothing | a blinded key, a fixed-size 600-byte ciphertext, when it changes, and the client IPs that read/write it | as `dht` |
+| **BitTorrent-DHT nodes** — only with `--direct-dht` (native, opt-in) | nothing | as the relay operator, plus our UDP address on the DHT | as `dht` |
 | **Link holders** (incl. revoked devices) | — | can read the record and overwrite or blank it | as `dht` |
 
 - **The record key is blinded.** It is `derive_key("riftpipe board rendezvous key
@@ -127,8 +128,19 @@ picks it; `n0` is the default.
   board's record lives, and nothing is published under any EndpointId. The
   content (≤ 6 members' ids, one relay URL and ≤ 3 IP addresses each) is
   XChaCha20-Poly1305-sealed under a separate key derived from the same secret.
+- **The record's size is constant.** The plaintext is zero-padded before sealing,
+  so every record is exactly 600 bytes of ciphertext whatever the member count or
+  address mix.
 - **IP-level co-membership is visible** to a relay operator or DHT node that sees
   several clients touch the same key — the key is opaque, but the requests are not.
+- **The direct BitTorrent DHT is opt-in** (`connect --direct-dht`, native only;
+  pkarr relays are the default backend). When on, the CLI binds a random UDP
+  port on all interfaces, resolves and contacts the crate's public bootstrap
+  hosts (`router.bittorrent.com`, `dht.transmissionbt.com`, `dht.libtorrent.org`,
+  `relay.pkarr.org`) and then arbitrary DHT nodes, and runs **client-only**: a
+  deny-all request filter means it never answers, routes or stores anything for
+  other DHT users, even if the library's adaptive mode promotes it to server
+  mode. The nodes it queries see our IP and the blinded key.
 - **The signing key is shared by every link holder**, including a device that was
   revoked from a restricted board (the record follows the board secret, and
   revocation doesn't rotate it). Such a holder can read the member list and can
