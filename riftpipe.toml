@@ -45,9 +45,13 @@ algo = "text-crdt"
 glob = "**/meta.toml"
 algo = "lww-record"
 
-# PNGs merge per-tile (64×64), last-writer-wins within a tile:
+# PNGs merge per-tile (64×64), last-writer-wins within a tile (globs are
+# case-sensitive; boards treat any-case `.png` as an image, so list both):
 [[rule]]
 glob = "**/*.png"
+algo = "image"
+[[rule]]
+glob = "**/*.PNG"
 algo = "image"
 
 # Example of keeping db state on a different algorithm than its view —

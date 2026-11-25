@@ -714,7 +714,7 @@ pub async fn run(
                     batch.insert(p);
                 }
                 for p in batch {
-                    if let Some(msg) = peer.local_change(&p, dir) {
+                    for msg in peer.local_changes(&p, dir) {
                         // A queued, unsent LWW update for this path is
                         // superseded by this one (`coalesce_key`).
                         let key = coalesce_key(&msg);
@@ -731,7 +731,7 @@ pub async fn run(
                 let mut files = Vec::new();
                 scan_files(dir, &mut files);
                 for p in files {
-                    if let Some(msg) = peer.local_change(&p, dir) {
+                    for msg in peer.local_changes(&p, dir) {
                         let key = coalesce_key(&msg);
                         if let Some(mm) = peer.sign_local(msg) {
                             out.push(Scope::Swarm, key, &mm);

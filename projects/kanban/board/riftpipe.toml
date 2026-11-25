@@ -22,6 +22,9 @@ algo = "rsync-file"
 [[rule]]
 glob = "**/attachments/*.png"
 algo = "image"
+[[rule]]
+glob = "**/attachments/*.PNG"
+algo = "image"
 
 # Per-writer sketch stroke logs (tickets/<id>/canvas/<writer>.md): only one
 # writer ever touches each file, so they merge as append-only text CRDTs.

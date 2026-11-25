@@ -15,14 +15,14 @@ use crate::sync::strategy::{Kind, SyncStrategy};
 pub struct ImageSyncer {
     name: String,
     img: TileImage,
-    /// Printed at most once per syncer: an undecodable PNG is skipped, not an
-    /// error on every scan.
-    warned: bool,
+    /// The file on disk is currently not a decodable PNG: it isn't synced, and merges don't
+    /// overwrite it until a decodable version is observed again. Warned once per transition.
+    undecodable: bool,
 }
 
 impl ImageSyncer {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), img: TileImage::new(), warned: false }
+        Self { name: name.to_string(), img: TileImage::new(), undecodable: false }
     }
 }
 
@@ -32,15 +32,19 @@ impl SyncStrategy for ImageSyncer {
     }
 
     fn observe(&mut self, current: &[u8]) -> bool {
-        let changed = self.img.observe(current);
-        if !changed && !current.is_empty() && riftpipe_core::image::decode_rgba(current).is_none() && !self.warned {
+        let obs = self.img.observe_detailed(current);
+        let undecodable = obs.undecodable && !current.is_empty();
+        if undecodable && !self.undecodable {
             eprintln!(
-                "[riftpipe] {}: not a decodable PNG (≤16384 px a side, ≤16.7 MP, not animated) — the image strategy skips it",
+                "[riftpipe] {}: not a decodable PNG (≤16384 px a side, ≤16.7 MP, not animated) — not synced; \
+                 peers' edits won't overwrite it until it decodes again",
                 self.name
             );
-            self.warned = true;
+        } else if !undecodable && self.undecodable {
+            eprintln!("[riftpipe] {}: a decodable PNG again — syncing", self.name);
         }
-        changed
+        self.undecodable = undecodable;
+        obs.changed
     }
 
     fn push_delta(&mut self) -> Option<Vec<u8>> {
@@ -55,13 +59,14 @@ impl SyncStrategy for ImageSyncer {
         self.img.delta_since(theirs)
     }
 
+    /// Merged bytes to write only when the pixels changed, the image is complete (a partial
+    /// patch never writes a picture with holes) and the file on disk isn't an undecodable one
+    /// the user saved (kept until they save a decodable PNG again).
     fn merge(&mut self, delta: &[u8]) -> Option<Vec<u8>> {
         let before = self.img.fingerprint();
-        if self.img.merge(delta) && self.img.fingerprint() != before && !self.img.is_empty() {
-            Some(self.img.materialize())
-        } else {
-            None
-        }
+        let merged = self.img.merge(delta);
+        (merged && self.img.fingerprint() != before && self.img.is_complete() && !self.undecodable)
+            .then(|| self.img.materialize())
     }
 
     fn fingerprint(&self) -> [u8; 32] {
@@ -147,6 +152,24 @@ mod tests {
         let mut a = ImageSyncer::new("pic.png");
         assert!(!a.observe(b"not a png"));
         assert!(TileImage::parse_sv(&a.state_vector()).is_some());
+    }
+
+    /// While the file on disk is undecodable, merges update the state but write nothing over
+    /// it; a decodable save resumes writing.
+    #[test]
+    fn merges_never_overwrite_an_undecodable_file() {
+        let mut a = ImageSyncer::new("pic.png");
+        let mut b = ImageSyncer::new("pic.png");
+        let base = solid(64, 64, [255, 255, 255, 255]);
+        a.observe(&base);
+        b.merge(&a.push_delta().unwrap());
+        assert!(!b.observe(b"GIF89a"));
+        a.observe(&solid(64, 64, [255, 0, 0, 255]));
+        assert!(b.merge(&a.push_delta().unwrap()).is_none(), "the undecodable file is kept");
+        assert_eq!(b.fingerprint(), a.fingerprint(), "the state still merged");
+        b.observe(&base); // a decodable (stale) copy again
+        a.observe(&solid(64, 64, [0, 0, 255, 255]));
+        assert!(b.merge(&a.push_delta().unwrap()).is_some(), "writes resume");
     }
 
     /// `kind()` and `fingerprint()` match `core::image::TileImage` directly,
