@@ -219,7 +219,11 @@ async fn main() {
                         println!("{}", s.get("access").and_then(|v| v.as_str()).unwrap_or("unknown"));
                     }
                     None => {
-                        eprintln!("[riftpipe] no auth state in {dir} — run `riftpipe connect … --restricted|--access <mode>` on it first");
+                        eprintln!(
+                            "[riftpipe] no auth state in {dir} — no peer with a device identity is running on it. A plain link-holder \
+                             (`connect <link> <dir>` without --restricted) follows the board's setting and logs `[access] board access is now …`; \
+                             the host runs `riftpipe connect --accept … --restricted|--access <mode>`"
+                        );
                         std::process::exit(1);
                     }
                 },
@@ -388,6 +392,7 @@ async fn main() {
             eprintln!("                                      #   a --restricted host also resumes its trust log + epochs (<dir>/.riftpipe-sync/<board>/auth.state)");
             eprintln!("                                      # --restricted: only devices the founder grants can READ or write — content is sealed under a rotating epoch key");
             eprintln!("                                      # --access viewer: anyone with the link can VIEW; only granted/approved devices edit (editor: anyone edits; restricted = --restricted)");
+            eprintln!("                                      #   --access sets a board with no stored setting; after that `riftpipe access <dir> <mode>` changes it");
             eprintln!("                                      # --grant <id> authorizes a device at startup (get one via `device-id <dir>`)");
             eprintln!("  riftpipe device-id <dir>            # print (creating if absent) this device's id for <dir> — share it to be --grant'ed");
             eprintln!("  riftpipe revoke <dir> <device-id>    # remove a device from a running restricted board (rotates the read key)");
@@ -652,8 +657,14 @@ fn apply_auth(
             }
         }
         if let Some(mode) = access {
-            if peer.mode() != mode {
-                let _ = peer.set_access(mode, dir); // goes out with the catch-up (trust log + announces)
+            if let riftpipe::sync::tree::StartupAccess::Kept(stored) = peer.access_at_startup(mode, dir) {
+                eprintln!(
+                    "[access] --access {} ignored: this board's stored setting is {} (it was changed on the running board) — change it with: riftpipe access {} {}",
+                    mode.as_str(),
+                    stored.as_str(),
+                    dir.display(),
+                    mode.as_str()
+                );
             }
         }
         // Persist the genesis + grants now, not first in the mesh loop: a first run
