@@ -34,11 +34,48 @@ sense to do it, not strict priority.
 
 ## Networking
 
-3. **iroh DHT / pkarr discovery** — today the browser rides *n0's relays* even for
-   the rendezvous, so n0 sees connection metadata. Pursue iroh's DHT/pkarr
-   discovery so two browsers find each other with **no** hosted infra (the
-   Holepunch HyperDHT lesson, applied within iroh). Closes the last "someone sees
-   metadata" gap.
+3. **iroh DHT / pkarr discovery** — *done (first cut).* `connect --discovery
+   n0|dht|both` (CLI) and `setDiscovery(mode, relaysCsv)` (browser; kanban reads
+   `?discovery=` / `?pkarr=` or `VITE_DISCOVERY` / `VITE_PKARR_RELAYS`). `n0`
+   stays the default and is byte-for-byte today's behaviour.
+   - **One record per board, never per endpoint:** the record key is
+     `derive_key("riftpipe board rendezvous key v1", board secret)`, so only link
+     holders can find it, and nothing is published under any EndpointId (in `dht`
+     mode nothing at all goes to n0 DNS — `presets::Minimal` + the default relays
+     + a `MemoryLookup`). Content: ≤ 6 peers `{id, ≤1 relay, ≤3 IPs, seen_ms}`,
+     postcard, sealed with XChaCha20-Poly1305 under a separate
+     `derive_key("riftpipe board rendezvous aead v1", secret)`, base64url in
+     index-prefixed `_rp` TXT strings of a pkarr `SignedPacket` (also a valid
+     BEP-44 mutable item).
+   - **Any link holder signs** (shared key): resolve → merge self first → prune
+     > 30 min → keep 6 → PUT everywhere, re-resolve after 3 s and retry with
+     backoff if a concurrent publish clobbered us; republish every 5 min ±20% or
+     on an address change (≥ 30 s apart). **Resolve** at session start and on
+     the mesh's total-neighbour-loss `Rejoin` (≥ 30 s apart, backing off to
+     5 min while nothing new turns up); found peers go into the `MemoryLookup`
+     and `join_peers` — which also makes PeerBook ids dialable in `dht` mode.
+   - **Backends:** pkarr relays over HTTP on both platforms (defaults
+     `pkarr.pubky.app`, `relay.pkarr.org` — DHT-backed, not n0; `--pkarr-relay
+     <url>|none`), plus a direct BitTorrent-DHT client natively (on by default in
+     `dht`/`both`, `--no-direct-dht` to skip). `riftpipe pkarr-relay` is a tiny
+     in-memory relay for tests and self-hosting. No wire, ticket or
+     `PROTOCOL_VERSION` change: the record is out-of-band (`RECORD_VERSION` 1,
+     layout pinned by a test).
+   - **Tests:** `core::rendezvous` (record, crypto, schedules), `net::rendezvous`
+     + `net::pkarr_relay` + `net::dht` (local in-process DHT testnet) unit tests,
+     `tests/mesh.rs` `mesh_rendezvous_*` (joiner with no bootstrap; dead ticket
+     host) and `cli_dht_*` / `cli_rejects_an_unknown_discovery_mode`, web
+     `rendezvous::tests` + `node_binds_in_dht_mode_without_relays`, and
+     `projects/kanban/e2e/run-dht-discovery.sh` (browser A + CLI B → A leaves →
+     browser C finds B with no request to `dns.iroh.link`). All of these use a
+     local relay on a free port. **Real network, ignored by default:**
+     `tests/rendezvous_real.rs` (both default relays round-trip; both pass CORS)
+     and `tests/dht_real.rs` (public BitTorrent DHT round-trip).
+   - *Remaining:* flip the default to `dht` (or `both` first) after a
+     real-network soak; `share`/`join` point-to-point and the legacy browser paths
+     (`iroh_link.rs`, `irohNodeId`) still bind `presets::N0`; custom/self-hosted
+     iroh relays (n0 relays still see who connects when); removing our entry on
+     clean shutdown; npm wrapper (`TreeSession`) discovery options.
 
 4. **Persisted host identity** — *done.* The iroh secret key is persisted in
    localStorage, so a host keeps the same EndpointId — and the same shareable
@@ -150,7 +187,8 @@ sense to do it, not strict priority.
     through one serialized, latest-wins-per-path queue in `web/src/opfs.rs`.)
   - *Needs real-network verification:* the host re-dialling remembered peers by id
     only (n0 pkarr publish/resolve across real NATs; else recovery waits for the
-    joiner's rejoin after QUIC idle), detection latency on real relays, relay-home
+    joiner's rejoin after QUIC idle — in `--discovery dht` a PeerBook id is
+    dialable only if it is in the board record), detection latency on real relays, relay-home
     stability across a CLI restart (a stale `MemoryLookup` entry leaves dialling
     to pkarr), real offline (Wi-Fi off, sleep/wake, throttled background tabs —
     Playwright's `setOffline` may not cut an established relay WebSocket), and
@@ -483,8 +521,8 @@ over riftpipe's wasm file API). What remains:
   (2026-07-19, `PROTOCOL_VERSION` 2).* The share ticket now carries a 32-byte
   random **secret** (`hex(postcard((secret, addr)))`, native + browser
   identical). `core::crypto`: `topic = blake3::derive_key(…, secret)` (blinds
-  the rendezvous — a stranger with the host's public key, or a future DHT,
-  can't derive the topic) and every gossip frame is AEAD-sealed with a
+  the rendezvous — a stranger with the host's public key, or the DHT record's
+  storage nodes, can't derive the topic) and every gossip frame is AEAD-sealed with a
   domain-separated `KDF(secret)` (XChaCha20-Poly1305, random 192-bit nonce, no
   cross-peer coordination). Both mesh drivers seal on send / open on receive,
   after chunking so it composes with the 4 KiB framing. The web host persists

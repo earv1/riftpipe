@@ -288,6 +288,45 @@ sequenceDiagram
     Note over J,H: converged · status connected on both sides
 ```
 
+## Discovery
+
+How a peer finds the board's other peers, beyond the ticket's host address and
+gossip's own address exchange inside a swarm: `connect --discovery n0|dht|both`
+(browser `setDiscovery`). Record format, crypto and pacing live in
+`core::rendezvous`; the drivers are `src/net/rendezvous.rs` (native, + the
+BitTorrent-DHT backend in `src/net/dht.rs`) and `web/src/rendezvous.rs`.
+
+| Mode | Endpoint | n0 DNS | Board record |
+|---|---|---|---|
+| `n0` (default) | `presets::N0` | publishes our id → relay/IP; resolves ids | — |
+| `dht` | `presets::Minimal` + default relays + `MemoryLookup` | nothing | pkarr relays (+ direct BitTorrent DHT natively) |
+| `both` | `presets::N0` | as `n0` | as `dht` |
+
+The record is one per board, keyed by `derive_key(…, board secret)` and sealed
+under another derived key, so only link holders can find or read it. Every
+member signs with the shared key.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as peer P (dht mode)
+    participant R as pkarr relay / BitTorrent DHT
+    participant L as P's MemoryLookup
+    participant G as P's gossip topic
+    participant Q as peer Q
+
+    Note over P: join the board — Rendezvous::spawn
+    P->>R: GET board key (resolve)
+    R-->>P: sealed record — Q's id, relay, IPs
+    P->>L: add_endpoint_info(Q's address)
+    P->>G: join_peers([Q])
+    G->>Q: dial Q via the seeded address
+    Note over P: first tick, then every ~5 min or on an address change
+    P->>R: GET, merge self first, prune > 30 min, keep 6, seal, PUT
+    P->>R: GET again after 3 s — our entry gone means clobbered, so retry with backoff
+    Note over P,G: total neighbor loss (Rejoin due) ⇒ want_peers ⇒ resolve again (≥ 30 s apart)
+```
+
 ## Known seams & wrinkles
 
 Fixed in the July 2026 restructure + review series:
