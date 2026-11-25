@@ -1,10 +1,13 @@
-import { createSignal, createEffect, For, onMount, Show } from "solid-js";
+import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import {
   getCardDetail,
   patchCard,
   addComment,
   deleteCard,
   deleteComment,
+  addAttachment,
+  deleteAttachment,
+  readAttachment,
   cardHistory,
   historyEvents,
   startHistory,
@@ -16,6 +19,71 @@ import {
   type Viewer,
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
+
+const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+function mimeOf(name: string): string {
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  const types: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+  };
+  return types[ext] ?? "application/octet-stream";
+}
+
+/** One attachment: an image preview (for image types), a download link and a delete button.
+ *  The bytes are re-read on every refresh tick, so a peer's merged edit shows up live. */
+function AttachmentView(props: {
+  cardId: string;
+  path: string;
+  name: string;
+  refreshSignal: () => number;
+  onDeleted: () => void;
+}) {
+  const [url, setUrl] = createSignal<string | null>(null);
+  let current: string | null = null;
+  const swap = (next: string | null) => {
+    if (current) URL.revokeObjectURL(current);
+    current = next;
+    setUrl(next);
+  };
+  createEffect(() => {
+    const path = props.path;
+    props.refreshSignal();
+    void (async () => {
+      const bytes = await readAttachment(path);
+      swap(bytes ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeOf(props.name) })) : null);
+    })();
+  });
+  onCleanup(() => swap(null));
+  return (
+    <div class="attachment">
+      <Show when={IMAGE_RE.test(props.name) && url()}>
+        <img class="attachment-img" src={url()!} alt={props.name} />
+      </Show>
+      <div class="attachment-row">
+        <a class="attachment-name" download={props.name} href={url() ?? undefined}>
+          {props.name}
+        </a>
+        <button
+          class="attachment-delete"
+          type="button"
+          title="Delete attachment"
+          onClick={() => void (async () => {
+            if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
+            await deleteAttachment(props.cardId, props.name);
+            props.onDeleted();
+          })()}
+        >
+          Delete
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function CardDetail(props: {
   id: string;
@@ -109,7 +177,7 @@ export function CardDetail(props: {
   };
 
   const onDeleteCard = async () => {
-    if (!confirm("Delete this card and its comments? This syncs to everyone.")) return;
+    if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
     await deleteCard(props.id);
     props.onClose();
   };
@@ -185,6 +253,41 @@ export function CardDetail(props: {
               }}
               onInput={(e) => onDescInput(e.currentTarget.value)}
             />
+
+            <h3 class="detail-label">Attachments</h3>
+            <div class="attachments">
+              {/* Keyed by path (a string), so a refresh re-reads bytes without remounting. */}
+              <For
+                each={(detail()?.attachments ?? []).map((a) => a.path)}
+                fallback={<div class="attachments-empty">No attachments.</div>}
+              >
+                {(path) => (
+                  <AttachmentView
+                    cardId={props.id}
+                    path={path}
+                    name={path.slice(path.lastIndexOf("/") + 1)}
+                    refreshSignal={props.refreshSignal}
+                    onDeleted={() => void load()}
+                  />
+                )}
+              </For>
+              <input
+                class="attach-input"
+                type="file"
+                multiple
+                onChange={(e) => {
+                  const input = e.currentTarget;
+                  const files = [...(input.files ?? [])];
+                  void (async () => {
+                    for (const f of files) {
+                      await addAttachment(props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                    }
+                    input.value = "";
+                    void load();
+                  })();
+                }}
+              />
+            </div>
 
             <h3 class="detail-label">Comments</h3>
             <div class="comments">

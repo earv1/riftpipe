@@ -9,6 +9,7 @@ import {
   deviceHandle,
   deviceLabel,
   type HistoryEvent,
+  isCardEvent,
   isoFromFileStamp,
   isWellFormedEvent,
   keepIdentity,
@@ -156,6 +157,19 @@ Deno.test("describe — in card (inCard=true)", () => {
     "deleted the card",
   );
   assert.equal(describeEvent(e("comment.delete", { id: "tk_1" }), titleOf, v, true), "deleted a comment");
+});
+
+Deno.test("describe — attachments, in and out of the card", () => {
+  const v: Viewer = { me: "me", owner: "me" };
+  const e = (kind: string, rest: Record<string, unknown> = {}): HistoryEvent =>
+    ({ ts: "t", device: "me", kind, ...rest } as HistoryEvent);
+  const add = e("attachment.add", { id: "tk_1", name: "pic.png" });
+  const del = e("attachment.delete", { id: "tk_1", name: "pic.png" });
+  assert.equal(describeEvent(add, titleOf, v, false), "attached “pic.png” to “alpha”");
+  assert.equal(describeEvent(add, titleOf, v, true), "attached “pic.png”");
+  assert.equal(describeEvent(del, titleOf, v, false), "deleted attachment “pic.png” from “alpha”");
+  assert.equal(describeEvent(del, titleOf, v, true), "deleted attachment “pic.png”");
+  assert.ok(isCardEvent(add) && isCardEvent(del), "attachment events show in the card's History");
 });
 
 Deno.test("cardHistory — filters, drops non-card events, newest first, no mutation", () => {

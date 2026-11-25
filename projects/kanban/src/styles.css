@@ -401,6 +401,49 @@ body {
   border-color: var(--accent);
 }
 
+.attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.attachments-empty {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.attachment {
+  background: var(--bg);
+  border-radius: 6px;
+  padding: 0.5rem 0.6rem;
+}
+
+.attachment-img {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  margin-bottom: 0.3rem;
+}
+
+.attachment-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.attachment-name {
+  word-break: break-all;
+}
+
+.attachment-delete {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
 .comments {
   display: flex;
   flex-direction: column;

@@ -1,11 +1,12 @@
 // The **file API** — a thin TS wrapper over riftpipe's generic wasm file exports
-// (`readFile`/`writeFile`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`). This is the whole surface the
-// app uses to talk to the synced tree: read a path, write a path (which persists
+// (`readFile`/`writeFile`/`readFileBytes`/`writeFileBytes`/`deleteFile`/`listDir`/`listQuarantine`/`restoreQuarantine`).
+// This is the whole surface the app uses to talk to the synced tree: read a path (as text or
+// bytes), write a path (which persists
 // to OPFS *and* pushes to peers), delete a path (removed from OPFS, the delete
 // synced to peers), list a directory, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard } from "../wasm/pkg/kanban_wasm.js";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init.
@@ -24,6 +25,21 @@ const bc: BroadcastChannel | null =
 export async function read(path: string): Promise<string | null> {
   await ready();
   return (await readFile(path)) ?? null;
+}
+
+/** Read a file as raw bytes (binary-safe), or `null` if it doesn't exist. */
+export async function readBytes(path: string): Promise<Uint8Array | null> {
+  await ready();
+  const b = await readFileBytes(path);
+  return b ?? null;
+}
+
+/** Write raw bytes to `path` on the synced tree (persisted + pushed; a `.png` merges as a tile
+ *  image, other binaries last-writer-wins), then fire a local change event. */
+export async function writeBytes(path: string, data: Uint8Array): Promise<void> {
+  await ready();
+  await wasmWriteFileBytes(path, data);
+  fireChanged(path);
 }
 
 /**
@@ -101,15 +117,20 @@ export function watchSiblings(cb: (path: string) => void): void {
  * Watch the tree: `cb(path)` fires on every change — a local `write`, a remote
  * merge (the lib's `riftpipe:file-changed` event), or a sibling tab's write
  * (BroadcastChannel). Local/remote changes are relayed to siblings here; a
- * sibling-originated change is not re-broadcast, so there are no loops.
+ * sibling-originated change is not re-broadcast, so there are no loops. Returns an
+ * unsubscribe that removes both listeners.
  */
-export function watch(cb: (path: string) => void): void {
-  if (typeof window !== "undefined") {
-    window.addEventListener("riftpipe:file-changed", (e) => {
-      const path = (e as CustomEvent).detail as string;
-      cb(path);
-      try { bc?.postMessage(path); } catch { /* channel closed */ }
-    });
-  }
-  bc?.addEventListener("message", (e) => cb(e.data as string));
+export function watch(cb: (path: string) => void): () => void {
+  const onLocal = (e: Event) => {
+    const path = (e as CustomEvent).detail as string;
+    cb(path);
+    try { bc?.postMessage(path); } catch { /* channel closed */ }
+  };
+  const onSibling = (e: MessageEvent) => cb(e.data as string);
+  if (typeof window !== "undefined") window.addEventListener("riftpipe:file-changed", onLocal);
+  bc?.addEventListener("message", onSibling);
+  return () => {
+    if (typeof window !== "undefined") window.removeEventListener("riftpipe:file-changed", onLocal);
+    bc?.removeEventListener("message", onSibling);
+  };
 }
