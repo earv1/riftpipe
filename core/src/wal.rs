@@ -163,9 +163,27 @@ impl Replica {
         wm
     }
 
+    /// The frame held under `id`, if any.
+    pub fn get(&self, id: &FrameId) -> Option<&Frame> {
+        self.frames.get(id)
+    }
+
     /// Whether a frame with id `id` is held (whatever its content).
     pub fn contains(&self, id: &FrameId) -> bool {
         self.frames.contains_key(id)
+    }
+
+    /// A 32-bit fingerprint of `writer`'s frames `0..=upto` (their postcard encodings, in
+    /// seq order); `None` unless every one is held. Two replicas with equal watermarks but
+    /// different frames for one id (equivocation) disagree here.
+    pub fn prefix_hash(&self, writer: &str, upto: u64) -> Option<u32> {
+        let mut h = blake3::Hasher::new();
+        h.update(writer.as_bytes());
+        for seq in 0..=upto {
+            let f = self.frames.get(&(writer.to_string(), seq))?;
+            h.update(&postcard::to_allocvec(f).unwrap_or_default());
+        }
+        Some(u32::from_le_bytes(h.finalize().as_bytes()[..4].try_into().expect("4 bytes")))
     }
 
     /// Number of frames held (linearizable or not).

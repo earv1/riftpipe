@@ -751,6 +751,42 @@ fn lossy_wal_appends_converge_and_go_silent() {
     assert_eq!(sim.net.sent, sent_before, "messages kept flowing in the final 300 s after WAL appends");
 }
 
+/// Equivocation under loss: two different frames claiming one `(writer, seq)` land on
+/// different peers. Their watermarks agree, so only the digest's per-writer prefix hash
+/// tells them apart — anti-entropy must still bring every peer to the one winner (the
+/// smaller encoding), with the frames built on top in the same order.
+#[test]
+fn lossy_wal_equivocation_converges_on_the_winner() {
+    use riftpipe_core::wal::Frame;
+    let mut max_ticks = 0;
+    for seed in 1..=10 {
+        let mut sim = Sim::new(seed, 0.30, true).with_queues(16 * 1024, 4 * 1024);
+        let small = Frame { writer: "zz".into(), seq: 0, deps: vec![], payload: b"q".to_vec() };
+        let big = Frame { writer: "zz".into(), seq: 0, deps: vec![], payload: b"a longer payload".to_vec() };
+        for (i, p) in sim.peers.iter_mut().enumerate() {
+            let f = if i < 2 { big.clone() } else { small.clone() };
+            p.syncer.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![f] });
+        }
+        for t in 0..20u64 {
+            sim.step(|sim| {
+                let p = (t as usize) % PEERS;
+                sim.peers[p].syncer.local_wal("log.wal", &[&format!("p{p}-{t}")]).map(|m| (p, m)).into_iter().collect()
+            });
+        }
+        let ticks = sim
+            .settle(480)
+            .unwrap_or_else(|| panic!("seed {seed}: equivocating peers never converged"));
+        for (i, p) in sim.peers.iter().enumerate() {
+            let first = p.syncer.wal_entries("log.wal").into_iter().find(|f| f.writer == "zz");
+            assert_eq!(first.map(|f| f.payload), Some(b"q".to_vec()), "seed {seed}: peer {i} kept the loser");
+            assert_eq!(p.syncer.wal_entries("log.wal").len(), 21, "seed {seed}: peer {i}");
+        }
+        assert_pairwise_consistent(&sim);
+        max_ticks = max_ticks.max(ticks);
+    }
+    println!("queued, 30% loss: an equivocation converged on the winner within {max_ticks} ticks");
+}
+
 /// Delete → re-create → delete again in quick succession under loss, so stale copies and
 /// tombstones from different rounds are in flight together: every peer must end deleted
 /// (an older, overruled deletion id must never let a `Restore` cancel the latest delete).

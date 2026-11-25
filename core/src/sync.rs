@@ -556,6 +556,18 @@ fn wal_batches(path: &str, frames: Vec<&crate::wal::Frame>) -> Vec<SyncMsg> {
         .collect()
 }
 
+/// What a peer whose `Hello` entry for a log is `vv` lacks: every frame past its contiguous
+/// watermarks, plus our frames of each equivocated writer prefix ([`wal_equivocated`]).
+fn wal_reply<'a>(r: &'a crate::wal::Replica, vv: &Vv) -> Vec<&'a crate::wal::Frame> {
+    let mut out = r.missing_for(&wal_wm(vv));
+    for (w, upto) in wal_equivocated(r, vv) {
+        out.extend((0..=upto).filter_map(|s| r.get(&(w.clone(), s))));
+    }
+    out.sort_by(|a, b| a.id().cmp(&b.id()));
+    out.dedup_by(|a, b| a.id() == b.id());
+    out
+}
+
 /// A text/LWW/delete message naming a `.wal` path — ignored (e.g. a v6 peer's LWW copy).
 fn names_wal_path(msg: &SyncMsg) -> bool {
     match msg {
@@ -568,9 +580,33 @@ fn names_wal_path(msg: &SyncMsg) -> bool {
     }
 }
 
+/// In a `.wal` path's `Hello.versions` entry, `("#<writer>", h)` carries the writer's
+/// [`crate::wal::Replica::prefix_hash`] up to its watermark — `#` can't start a writer id.
+const WAL_DIGEST_HASH: char = '#';
+
 /// A `.wal` path's `Hello.versions` entry read back as per-writer watermarks.
 fn wal_wm(vv: &Vv) -> BTreeMap<String, u64> {
-    vv.iter().map(|(w, s)| (w.clone(), *s as u64)).collect()
+    vv.iter().filter(|(w, _)| !w.starts_with(WAL_DIGEST_HASH)).map(|(w, s)| (w.clone(), *s as u64)).collect()
+}
+
+/// A `.wal` path's `Hello.versions` entry read back as per-writer prefix hashes.
+fn wal_hashes(vv: &Vv) -> BTreeMap<String, u32> {
+    vv.iter()
+        .filter_map(|(w, h)| w.strip_prefix(WAL_DIGEST_HASH).map(|w| (w.to_string(), *h as u32)))
+        .collect()
+}
+
+/// The writers whose frames `0..=their watermark` we hold but whose prefix hash differs from
+/// theirs — an equivocation one side must repair (both re-send that prefix; the smaller
+/// encoding wins on receipt).
+fn wal_equivocated(r: &crate::wal::Replica, vv: &Vv) -> Vec<(String, u64)> {
+    let hashes = wal_hashes(vv);
+    wal_wm(vv)
+        .into_iter()
+        .filter(|(w, s)| {
+            hashes.get(w).is_some_and(|h| r.prefix_hash(w, *s).is_some_and(|ours| ours != *h))
+        })
+        .collect()
 }
 
 /// Push `item` unless present; drop oldest beyond `cap`. True if it was added.
@@ -768,7 +804,13 @@ impl Syncer {
         for (path, r) in &self.wals {
             let wm = r.watermarks();
             if !wm.is_empty() {
-                versions.push((path.clone(), wm.into_iter().map(|(w, s)| (w, s as usize)).collect()));
+                let mut entry: Vv = Vec::with_capacity(wm.len() * 2);
+                for (w, s) in wm {
+                    let h = r.prefix_hash(&w, s).unwrap_or_default();
+                    entry.push((format!("{WAL_DIGEST_HASH}{w}"), h as usize));
+                    entry.push((w, s as usize));
+                }
+                versions.push((path.clone(), entry));
             }
         }
         let lww_versions = self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
@@ -843,12 +885,17 @@ impl Syncer {
                 cmp.we_ahead = true;
             }
         }
-        // WAL, both sides: per-writer contiguous watermarks.
+        // WAL, both sides: per-writer contiguous watermarks, plus a prefix hash per writer so
+        // an equivocation (same ids, different frames) is not mistaken for agreement.
         for (path, vv) in their.iter().filter(|(p, _)| is_wal_path(p)) {
             let theirs = wal_wm(vv);
             let ours = self.wals.get(path).map(|r| r.watermarks()).unwrap_or_default();
             if theirs.iter().any(|(w, s)| ours.get(w).is_none_or(|o| s > o)) {
                 cmp.they_ahead = true;
+            }
+            if self.wals.get(path).is_some_and(|r| !wal_equivocated(r, vv).is_empty()) {
+                cmp.they_ahead = true;
+                cmp.we_ahead = true;
             }
         }
         for (path, r) in &self.wals {
@@ -1158,12 +1205,14 @@ impl Syncer {
                 // and applying an Lww produces no replies.
                 let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
                 replies.extend(self.lww_updates_for(&their_lww));
-                // WAL: every frame past the peer's contiguous watermarks.
+                // WAL: every frame past the peer's contiguous watermarks, plus our copy of
+                // any writer prefix whose hash differs from theirs (equivocation repair).
                 let mut wal_paths: Vec<&String> = self.wals.keys().collect();
                 wal_paths.sort();
                 for path in wal_paths {
-                    let theirs = their.get(path).map(|vv| wal_wm(vv)).unwrap_or_default();
-                    replies.extend(wal_batches(path, self.wals[path].missing_for(&theirs)));
+                    let empty = Vv::new();
+                    let vv = their.get(path).unwrap_or(&empty);
+                    replies.extend(wal_batches(path, wal_reply(&self.wals[path], vv)));
                 }
                 (None, replies)
             }
@@ -4142,6 +4191,27 @@ mod wal_sync {
         let again = a.wal_observe("log.wal", &obs.text);
         assert!(again.msg.is_none());
         assert!(!again.rewrite);
+    }
+
+    #[test]
+    fn equivocation_is_detected_and_repaired_by_hello() {
+        let frame = |payload: &[u8]| crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: payload.to_vec() };
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame(b"a longer payload")] });
+        b.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame(b"q")] });
+        let c = a.compare_hello(&b.hello()).unwrap();
+        assert!(c.we_ahead && c.they_ahead, "same watermarks, different frames: both sides re-send");
+        for m in wal_msgs(&b.receive(a.hello()).replies) {
+            a.receive(dup(m));
+        }
+        for m in wal_msgs(&a.receive(b.hello()).replies) {
+            b.receive(dup(m));
+        }
+        assert_eq!(a.wal_text("log.wal"), b.wal_text("log.wal"));
+        assert_eq!(a.wal_entries("log.wal")[0].payload, b"q", "the smaller encoding wins");
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+        assert!(b.compare_hello(&a.hello()).unwrap().consistent());
     }
 
     #[test]
