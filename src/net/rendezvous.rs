@@ -600,6 +600,47 @@ mod tests {
         }
     }
 
+    /// `dht` mode's endpoint has exactly one address-lookup service — our
+    /// MemoryLookup — so nothing publishes to or resolves via n0 DNS; `n0`
+    /// mode adds n0's pkarr publisher and DNS resolver on top.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_mode_binds_no_n0_lookup_services() {
+        let services = |mode| async move {
+            let cfg = DiscoveryConfig { mode, ..Default::default() };
+            let ep = endpoint_builder(&cfg)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .address_lookup(MemoryLookup::new())
+                .bind()
+                .await
+                .expect("bind");
+            let n = ep.address_lookup().expect("open").len();
+            ep.close().await;
+            n
+        };
+        assert_eq!(services(DiscoveryMode::Dht).await, 1, "only the MemoryLookup");
+        assert!(services(DiscoveryMode::N0).await > 1, "n0 mode adds n0's lookup services");
+    }
+
+    /// A backend that accepts the connection and never answers costs one
+    /// BACKEND_TIMEOUT_MS, and the other backends' records still come through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unresponsive_backend_times_out() {
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hole = format!("http://{}", blackhole.local_addr().unwrap());
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let (ep, peer) = (local_endpoint().await, local_endpoint().await);
+        let s = secret();
+        store(&relay_backends(&ep, &[relay.url().to_string()]), &s, vec![entry_of(&peer.addr(), now_ms())], None).await;
+        let backends = relay_backends(&ep, &[hole, relay.url().to_string()]);
+        let started = std::time::Instant::now();
+        let rec = resolve_once(&backends, &s).await;
+        let took = started.elapsed();
+        assert_eq!(rec.entries.len(), 1, "the working relay's record still resolves");
+        assert!(took >= Duration::from_millis(BACKEND_TIMEOUT_MS), "waited on the black hole: {took:?}");
+        assert!(took < Duration::from_millis(BACKEND_TIMEOUT_MS + 5_000), "bounded by the timeout: {took:?}");
+        drop(blackhole);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn spawn_is_none_in_n0_mode_or_without_relays() {
         let ep = local_endpoint().await;

@@ -147,6 +147,18 @@ picks it; `n0` is the default.
   overwrite or blank the record. That is a **rendezvous denial of service only**:
   the ticket's host address and gossip's own address exchange still work, and the
   record never carries content or keys.
+- **Packet sequence numbers outrun skewed clocks.** A publish is signed with
+  `max(now, newest stored packet + 1)`, so one member whose clock runs fast
+  can't lock the others out of the record; entries stamped more than 60 s in
+  the future or older than 30 min are dropped when resolving.
+- **Discovery settings are per peer, not per link.** A CLI joining a browser's
+  `?discovery=dht` share link ignores those query parameters and uses its own
+  `--discovery` (default `n0`) — pass `--discovery dht` to keep n0 DNS out.
+- **`?pkarr=` on a link can be rewritten** by whoever forwards the link. The record
+  stays sealed (the relay can't read or forge members), but the substituted relay
+  learns the IPs of the members that use it and when they're online — the same
+  metadata a default relay sees. Share links over a channel you trust, or set
+  `VITE_PKARR_RELAYS` at build time.
 
 ## Restricted boards: epoch-sealed content
 
