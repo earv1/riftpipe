@@ -82,7 +82,7 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
 
 /// Fire a `riftpipe:file-changed` CustomEvent on `window` (detail: the path), so
 /// an app can `watch` the synced tree per path — nothing app-specific here.
-fn dispatch_file_changed(path: &str) {
+pub(crate) fn dispatch_file_changed(path: &str) {
     if let Some(w) = web_sys::window() {
         let init = web_sys::CustomEventInit::new();
         init.set_detail(&JsValue::from_str(path));
@@ -465,6 +465,10 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 /// `prime_all` use — an app never picks a channel, so it can never diverge
 /// from what a UI-less CLI peer does with the same path.
 pub fn push(path: &str, bytes: &[u8]) {
+    if riftpipe_core::sync::is_wal_path(path) {
+        push_wal_snapshot(path, &String::from_utf8_lossy(bytes));
+        return;
+    }
     if riftpipe_core::sync::is_text_path(path) {
         push_text(path, &String::from_utf8_lossy(bytes));
     } else {
@@ -496,6 +500,74 @@ pub(crate) fn push_lww(path: &str, bytes: &[u8]) {
             s.push_lww(path, bytes);
         }
     });
+}
+
+/// `.wal` snapshot push (mesh if active, else link): the app wrote the log's file —
+/// frame its raw lines and sync the new frames. Crate-internal: callers go through [`push`].
+pub(crate) fn push_wal_snapshot(path: &str, text: &str) {
+    if crate::gossip::try_push_wal_snapshot(path, text) {
+        return;
+    }
+    SYNC.with(|c| {
+        if let Some(s) = c.borrow().as_ref() {
+            s.push_wal_snapshot(path, text);
+        }
+    });
+}
+
+/// Append `payload` to the `.wal` log `path` (see [`crate::file::wal_append`]): framed and
+/// sent live when a session is up (`true`), else written to OPFS as a raw line that the
+/// next connect frames (`false`).
+pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> {
+    if !riftpipe_core::sync::is_wal_path(&path) {
+        return Err(JsValue::from_str("walAppend: not a .wal path"));
+    }
+    if path.split('/').any(|c| c.starts_with('.')) {
+        return Err(JsValue::from_str("walAppend: dot-paths never sync"));
+    }
+    if !riftpipe_core::wal::valid_payload(payload.as_bytes()) {
+        return Err(JsValue::from_str("walAppend: a payload is one line of UTF-8, at most 16 KiB"));
+    }
+    if let Some(ok) = crate::gossip::try_push_wal(&path, &payload) {
+        return Ok(ok);
+    }
+    let live = SYNC.with(|c| c.borrow().as_ref().map(|s| s.push_wal(&path, &payload)));
+    if live.is_some() {
+        return Ok(true);
+    }
+    let mut next = crate::opfs::read_path(&path).await.unwrap_or_default();
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&riftpipe_core::wal::raw_line(&payload));
+    next.push('\n');
+    crate::opfs::write_path(&path, next.as_bytes()).await?;
+    dispatch_file_changed(&path);
+    Ok(false)
+}
+
+/// The `.wal` log `path`'s entries as JSON (see [`crate::file::wal_entries`]): the live mesh
+/// sync's agreed frames when one is up for the active board, else parsed from the OPFS file
+/// (frames, then raw lines as `writer: "", seq: -1`).
+pub(crate) async fn wal_entries_json(path: String) -> String {
+    let entry = |writer: &str, seq: serde_json::Value, payload: &[u8]| {
+        serde_json::json!({ "writer": writer, "seq": seq, "payload": String::from_utf8_lossy(payload) })
+    };
+    let out: Vec<serde_json::Value> =
+        match crate::gossip::try_wal_entries(crate::opfs::active_board(), &path) {
+            Some(frames) => frames.iter().map(|f| entry(&f.writer, f.seq.into(), &f.payload)).collect(),
+            None => {
+                let text = crate::opfs::read_path(&path).await.unwrap_or_default();
+                let parsed = riftpipe_core::wal::parse_lines(&text);
+                parsed
+                    .frames
+                    .iter()
+                    .map(|f| entry(&f.writer, f.seq.into(), &f.payload))
+                    .chain(parsed.raw.iter().map(|r| entry("", (-1).into(), r.as_bytes())))
+                    .collect()
+            }
+        };
+    serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
 }
 
 /// Delete push (mesh if active, else link): tombstone `path` and sync the `Delete`.
@@ -633,6 +705,36 @@ impl TreeSync {
         }
     }
 
+    /// Append `payload` to the `.wal` log `path` as one frame; send it and rewrite the file
+    /// from the frames. `false` if it isn't a valid append.
+    pub fn push_wal(&self, path: &str, payload: &str) -> bool {
+        let msg = self.syncer.borrow_mut().local_wal(path, &[payload]);
+        let Some(msg) = msg else { return false };
+        self.send(&msg);
+        let text = self.syncer.borrow().wal_text(path).unwrap_or_default();
+        self.queue_wal_file(path, text);
+        true
+    }
+
+    /// The app wrote the `.wal` file `path` as `text`: frame its raw lines, rewrite the file
+    /// if that changed it, and send any new frames.
+    pub fn push_wal_snapshot(&self, path: &str, text: &str) {
+        let obs = self.syncer.borrow_mut().wal_observe(path, text);
+        if obs.rewrite {
+            self.queue_wal_file(path, obs.text);
+        }
+        if let Some(msg) = obs.msg {
+            self.send(&msg);
+        }
+    }
+
+    fn queue_wal_file(&self, path: &str, text: String) {
+        let p = path.to_string();
+        crate::opfs::queue_merged_file(crate::opfs::active_board(), path.into(), text.into_bytes(), move || {
+            dispatch_file_changed(&p)
+        });
+    }
+
     fn send(&self, msg: &SyncMsg) {
         if let Ok(bytes) = postcard::to_allocvec(msg) {
             let _ = self.outbound.unbounded_send(bytes);
@@ -676,5 +778,20 @@ mod tests {
             Some(p) => store.set_item(LEGACY_ROOT_DECISION_KEY, &p).unwrap(),
             None => store.remove_item(LEGACY_ROOT_DECISION_KEY).unwrap(),
         }
+    }
+
+    /// Offline (no mesh, no link) `walAppend` writes an escaped raw line to OPFS and resolves
+    /// `false`; `walEntries` lists it as `writer: "", seq: -1`. Bad input is refused.
+    #[wasm_bindgen_test]
+    async fn offline_wal_append_writes_raw_lines_and_lists_them() {
+        crate::gossip::clear_active();
+        crate::opfs::set_active_board(riftpipe_core::crypto::generate_secret());
+        assert_eq!(wal_append("v.wal".into(), "@a".into()).await.unwrap(), false);
+        assert_eq!(crate::opfs::read_path("v.wal").await.as_deref(), Some("\\@a\n"));
+        let entries: serde_json::Value = serde_json::from_str(&wal_entries_json("v.wal".into()).await).unwrap();
+        assert_eq!(entries, serde_json::json!([{ "writer": "", "seq": -1, "payload": "@a" }]));
+        assert!(wal_append("v.md".into(), "x".into()).await.is_err());
+        assert!(wal_append("v.wal".into(), "a\nb".into()).await.is_err());
+        assert!(wal_append(".x/v.wal".into(), "a".into()).await.is_err());
     }
 }

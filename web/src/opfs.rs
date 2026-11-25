@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 
-use riftpipe_core::sync::{is_text_path, DurablePath, Restored, Syncer};
+use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -512,8 +512,9 @@ pub(crate) async fn flush_records() {
 /// usable record are primed as new (the old `prime_all` behaviour); files deleted
 /// while closed become tombstones (the NeighborUp catch-up ships their `Delete`);
 /// tombstone records stay deleted, and one whose file is back is a re-creation;
-/// unusable records are dropped. Nothing is broadcast
-/// — the NeighborUp catch-up ships the whole state.
+/// unusable records are dropped. `.wal` files carry their own state (no record): their
+/// frames are re-read and raw lines are framed (the file rewritten when that changes it).
+/// Nothing is broadcast — the NeighborUp catch-up ships the whole state.
 pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     let mut syncer = Syncer::new(agent);
     writes_settled(topic, None).await;
@@ -533,6 +534,16 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     }
     let now = js_sys::Date::now() as u64;
     for (path, text) in tree_files(root.clone()).await {
+        if is_wal_path(&path) {
+            if recs.remove(&path).is_some() {
+                queue_record_removal(topic, path.clone());
+            }
+            let obs = syncer.wal_observe(&path, &text);
+            if obs.rewrite {
+                queue_merged_file(topic, path, obs.text.into_bytes(), || {});
+            }
+            continue;
+        }
         match recs.remove(&path).map(|rec| syncer.restore(rec, Some(text.as_bytes()), now)) {
             Some(Restored::Clean) => {}
             Some(Restored::Changed(_)) | Some(Restored::Deleted(_)) => {
@@ -557,6 +568,10 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
     rest.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, rec) in rest {
+        if is_wal_path(&path) {
+            queue_record_removal(topic, path);
+            continue;
+        }
         if file_exists_in(&root, &path).await {
             continue; // on disk but not readable as text: not a delete — keep the record
         }
@@ -1019,6 +1034,22 @@ mod tests {
         let dir = subdir(&board_root(topic).await.ok()?, SYNC_DIR, false).await.ok()?;
         let bytes = read_bytes(&dir, &format!("{}.rec", riftpipe_core::sync::record_name(path))).await?;
         postcard::from_bytes(&bytes).ok()
+    }
+
+    /// A `.wal` file's raw lines are framed at restore (and the file rewritten); a later
+    /// restore re-reads that frame instead of framing it again.
+    #[wasm_bindgen_test]
+    async fn restore_syncer_frames_raw_wal_lines() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        write_path_in(&topic, "v.wal", b"x\n").await.unwrap();
+        let s = restore_syncer(topic, "w1".into()).await;
+        assert_eq!(s.wal_entries("v.wal").len(), 1);
+        flush_records().await;
+        let text = read_in(&topic, "v.wal").await.unwrap_or_default();
+        assert!(text.starts_with("@w1 0 - x"), "the raw line was framed: {text:?}");
+        let s2 = restore_syncer(topic, "w2".into()).await;
+        assert_eq!(s2.wal_entries("v.wal").len(), 1, "the frame is re-read, not re-framed");
+        assert_eq!(s2.wal_entries("v.wal")[0].writer, "w1");
     }
 
     /// A merged file and its record: whenever the record is on disk, the file it
