@@ -1,5 +1,7 @@
 # How riftpipe should sync this board (DESIGN §17). Prose merges (text-crdt);
-# structural scalars and binaries are last-writer-wins (rsync).
+# ticket rows (tickets/<id>/row.toml) merge per field (lww-record, DESIGN §17.8);
+# other binaries are last-writer-wins (rsync). The [[table]] block at the end is
+# only a query hint (`riftpipe query board tickets`) — it never affects sync.
 default = "rsync-file"
 
 [[rule]]
@@ -14,12 +16,23 @@ algo = "text-crdt"
 glob = "**/comments/*.md"
 algo = "text-crdt"
 
+# Legacy ticket metadata (pre-rows boards); the app migrates it to row.toml.
 [[rule]]
 glob = "**/meta.toml"
 algo = "rsync-file"
+
+[[rule]]
+glob = "**/row.toml"
+algo = "lww-record"
 
 # Per-peer append-only change log (events/<site>.jsonl). One writer per file, so
 # it's conflict-free; text-crdt merges appends cleanly across reconnects.
 [[rule]]
 glob = "events/*.jsonl"
 algo = "text-crdt"
+
+[[table]]
+name = "tickets"
+fields = { column = "string", position = "int", done = "bool" }
+text = ["card"]
+index = ["column"]

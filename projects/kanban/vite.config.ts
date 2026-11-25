@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, searchForWorkspaceRoot } from "vite";
 import solid from "vite-plugin-solid";
 
 export default defineConfig({
@@ -8,6 +8,8 @@ export default defineConfig({
   plugins: [solid()],
   server: {
     port: 5173,
+    // board.ts imports the platform-neutral rows helper straight from ../../npm/src.
+    fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../../npm/src"] },
   },
   build: {
     outDir: "dist",

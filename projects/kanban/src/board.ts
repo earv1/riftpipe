@@ -5,13 +5,15 @@
 //
 //   board.md                 "# Title", then "- Column" per column (ordered)
 //   tickets/<id>/card.md      "# Card Title\n\n<markdown description>"
-//   tickets/<id>/meta.toml    column (str), position (int), done (bool)
+//   tickets/<id>/row.toml     column (str), position (int), done (bool) — per-field merge
+//                             (riftpipe rows); legacy meta.toml still read
 //   tickets/<id>/comments/<ts>__<author>.md
 //
 // (This was previously Rust — `kanban-wasm`'s handler.rs/format.rs. It moved here
 // so the wasm bundle stays a generic file-sync library with nothing kanban-
 // specific baked in.)
 import { read, write, list, remove, isDeleted, boardId } from "./fs.ts";
+import { Table, parseRow, type TableSpec } from "../../../npm/src/rows.ts";
 import { logEvent } from "./events.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 
@@ -109,7 +111,7 @@ export function cardMd(title: string, description: string): string {
   return `# ${title}\n\n${description.replace(/\s+$/, "")}\n`;
 }
 
-/** Parse `meta.toml` (a tiny `key = value` reader — three scalar fields). */
+/** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, three scalar fields. */
 export function parseMeta(text: string): { column: string | null; position: number; done: boolean } {
   let column: string | null = null;
   let position = 0;
@@ -148,12 +150,6 @@ function unquote(v: string): string {
     }
   }
   return out;
-}
-
-/** Serialize structural fields → `meta.toml` text (valid TOML, escaping the column). */
-export function metaToml(column: string, position: number, done: boolean): string {
-  const esc = column.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  return `column = "${esc}"\nposition = ${position}\ndone = ${done}\n`;
 }
 
 /** A card from its files' text (defaults for any missing/blank piece). */
@@ -197,6 +193,29 @@ export function parseCommentName(stem: string): [string, string] | null {
 // relevant file(s); `fs.write` persists to OPFS and syncs to peers.
 // ---------------------------------------------------------------------------
 
+/** The tickets table: one row per card (`tickets/<id>/row.toml`), `card.md` its text field. */
+export const TICKETS: TableSpec = {
+  name: "tickets",
+  fields: { column: "string", position: "int", done: "bool" },
+  text: ["card"],
+  index: ["column"],
+};
+const tickets = new Table({ read, write, remove, list, isDeleted }, TICKETS);
+
+/** A card's structural fields text: its `row.toml`, else a legacy `meta.toml`, else empty. */
+async function metaText(id: string): Promise<string> {
+  return (await read(tickets.rowPath(id))) ?? (await read(`tickets/${id}/meta.toml`)) ?? "";
+}
+
+/** Move a legacy `meta.toml` to `row.toml` (unless a row already exists — it wins), then drop it. */
+async function migrateLegacyMeta(id: string): Promise<void> {
+  const legacy = `tickets/${id}/meta.toml`;
+  const old = await read(legacy);
+  if (old === null) return;
+  if ((await read(tickets.rowPath(id))) === null) await tickets.put(id, parseRow(old, TICKETS));
+  await remove(legacy);
+}
+
 function newId(): string {
   return "tk_" + Math.floor(Math.random() * 4_294_967_296).toString(16).padStart(8, "0");
 }
@@ -219,8 +238,7 @@ async function ensureSeed(): Promise<string> {
 
 async function readCard(id: string, defaultCol: string): Promise<Card> {
   const cardMdText = (await read(`tickets/${id}/card.md`)) ?? "";
-  const metaText = (await read(`tickets/${id}/meta.toml`)) ?? "";
-  return cardFromFiles(id, cardMdText, metaText, defaultCol);
+  return cardFromFiles(id, cardMdText, await metaText(id), defaultCol);
 }
 
 /** `readCard`, or `null` when `card.md` is absent — being deleted (card.md goes first) — or
@@ -228,8 +246,7 @@ async function readCard(id: string, defaultCol: string): Promise<Card> {
 async function readCardIfPresent(id: string, defaultCol: string): Promise<Card | null> {
   const cardMdText = await read(`tickets/${id}/card.md`);
   if (cardMdText === null) return null;
-  const metaText = (await read(`tickets/${id}/meta.toml`)) ?? "";
-  return cardFromFiles(id, cardMdText, metaText, defaultCol);
+  return cardFromFiles(id, cardMdText, await metaText(id), defaultCol);
 }
 
 async function allCards(columns: string[]): Promise<{ cards: Card[]; leftovers: string[] }> {
@@ -293,7 +310,7 @@ export async function addCard(column: string, title: string): Promise<Card> {
     .reduce((m, c) => Math.max(m, c.position), -1);
   const finalTitle = title && title.length ? title : id;
   await write(`tickets/${id}/card.md`, cardMd(finalTitle, ""));
-  await write(`tickets/${id}/meta.toml`, metaToml(col, maxPos + 1, false));
+  await tickets.put(id, { column: col, position: maxPos + 1, done: false });
   await logEvent("card.create", { id, column: col, title: finalTitle });
   return { id, title: finalTitle, column: col, position: maxPos + 1, done: false };
 }
@@ -324,6 +341,7 @@ export async function patchCard(
   id: string,
   patch: Partial<Card> & { description?: string },
 ): Promise<Card> {
+  await migrateLegacyMeta(id);
   const { columns } = parseBoardMd(await ensureSeed());
   const card = await readCard(id, columns[0] ?? "Todo");
   const before = { ...card };
@@ -338,9 +356,9 @@ export async function patchCard(
   const touchedText = patch.title !== undefined || patch.description !== undefined;
   if (patch.description !== undefined) description = patch.description;
 
-  // Always persist structural fields; only re-serialize card.md when title or
-  // description changed (avoids prose drift).
-  await write(`tickets/${id}/meta.toml`, metaToml(card.column, card.position, card.done));
+  // Always persist structural fields (a patch, so extra fields a CLI user added are kept); only
+  // re-serialize card.md when title or description changed (avoids prose drift).
+  await tickets.patch(id, { column: card.column, position: card.position, done: card.done });
   if (touchedText) await write(`tickets/${id}/card.md`, cardMd(card.title, description));
 
   // Record semantic history — the same events the old server logged.
@@ -376,25 +394,21 @@ async function filesUnder(dir: string): Promise<string[]> {
 }
 
 /** Delete a card: card.md FIRST (so no peer renders a half-deleted card), then every other file
- *  under tickets/<id>/, meta.toml last. */
+ *  under tickets/<id>/ (a legacy meta.toml included), row.toml last. */
 export async function deleteCard(id: string): Promise<void> {
   const { columns } = parseBoardMd(await ensureSeed());
   const title = (await readCardIfPresent(id, columns[0] ?? "Todo"))?.title ?? id;
-  const dir = `tickets/${id}`;
-  await remove(`${dir}/card.md`);
-  for (const p of (await filesUnder(dir)).filter((p) => p !== `${dir}/meta.toml`).sort()) await remove(p);
-  await remove(`${dir}/meta.toml`);
+  await tickets.delete(id);
   await logEvent("card.delete", { id, title });
 }
 
 /** Remove the leftover files of a deleted card (`Board.leftovers`): everything under
- *  tickets/<id>/, meta.toml last. A no-op unless its card.md is (still) deleted — a card that came
+ *  tickets/<id>/, row.toml last. A no-op unless its card.md is (still) deleted — a card that came
  *  back, or one still arriving, is never touched. */
 export async function cleanLeftovers(id: string): Promise<void> {
   const dir = `tickets/${id}`;
   if ((await read(`${dir}/card.md`)) !== null || !(await isDeleted(`${dir}/card.md`))) return;
-  for (const p of (await filesUnder(dir)).filter((p) => p !== `${dir}/meta.toml`).sort()) await remove(p);
-  await remove(`${dir}/meta.toml`);
+  await tickets.delete(id);
 }
 
 /** Delete one comment of card `id`. */

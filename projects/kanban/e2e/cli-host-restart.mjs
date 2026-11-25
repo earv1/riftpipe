@@ -3,6 +3,8 @@
 // edit of the seed card), and the CLI restarts on the same dir. It must come
 // back as the SAME board (same EndpointId, same secret), pull the browser's gap
 // edits onto disk, and live sync must resume (a CLI-side edit reaches the UI).
+// During the gap the browser and the CLI's disk also edit DIFFERENT fields of
+// the seed card's row.toml; both edits must survive (per-field merge).
 import { chromium } from "playwright";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync, realpathSync, rmSync } from "fs";
@@ -79,7 +81,7 @@ try {
   mkdirSync(join(NDIR, "tickets", "tk_seed0001"), { recursive: true });
   writeFileSync(join(NDIR, "board.md"), "# CLI Board\n\n- Todo\n- Doing\n- Done\n");
   writeFileSync(seedCard, "# seed-card\n");
-  writeFileSync(join(NDIR, "tickets", "tk_seed0001", "meta.toml"), 'column = "Todo"\nposition = 1\ndone = false\n');
+  writeFileSync(join(NDIR, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = false\nposition = 1\n');
 
   // Run 1: the CLI hosts; the browser joins its ticket.
   const run1 = await startCli("1");
@@ -100,6 +102,9 @@ try {
   const gap = "gap-card-" + r;
   await addCard(page, gap);
   await writeFileOn(page, "tickets/tk_seed0001/card.md", "# seed-edited-in-gap\n");
+  // Different fields of one row: the browser moves the card, the CLI's disk checks it.
+  await writeFileOn(page, "tickets/tk_seed0001/row.toml", 'column = "Doing"\ndone = false\nposition = 1\n');
+  writeFileSync(join(NDIR, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = true\nposition = 1\n');
   console.log("CLI stopped; browser made gap edits");
 
   // Run 2: same dir ⇒ same identity + board secret.
@@ -117,6 +122,21 @@ try {
     throw new Error(`restarted CLI never pulled the browser's gap edits (seed card: ${JSON.stringify(readFileSync(seedCard, "utf8"))}, gap card on disk: ${gapCardOnDisk(gap)})`);
   }
   console.log("browser gap edits landed on the restarted CLI's disk");
+
+  const merged = 'column = "Doing"\ndone = true\nposition = 1\n';
+  const seedRow = join(NDIR, "tickets", "tk_seed0001", "row.toml");
+  let rowOnDisk = "";
+  let rowInBrowser = "";
+  for (let i = 0; i < 450; i++) { // 90s
+    rowOnDisk = existsSync(seedRow) ? readFileSync(seedRow, "utf8") : "";
+    rowInBrowser = await page.evaluate(() => globalThis.riftpipe.readFile("tickets/tk_seed0001/row.toml"));
+    if (rowOnDisk === merged && rowInBrowser === merged) break;
+    await sleep(200);
+  }
+  if (rowOnDisk !== merged || rowInBrowser !== merged) {
+    throw new Error(`the row's gap edits didn't both survive (CLI disk: ${JSON.stringify(rowOnDisk)}, browser: ${JSON.stringify(rowInBrowser)})`);
+  }
+  console.log("✓ concurrent edits to different fields of one row both survived the gap");
 
   writeFileSync(seedCard, "# edited-by-cli-after-restart\n");
   await page.waitForSelector("text=edited-by-cli-after-restart", { timeout: 60000 });

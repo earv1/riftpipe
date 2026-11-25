@@ -24,7 +24,7 @@ try {
   await p.waitForSelector(".card .title", { timeout: 8000 });
   const titles = await p.$$eval(".card .title", (els) => els.map((e) => e.textContent?.trim()));
   if (!titles.includes("smoke card")) fail(`card not added, got ${JSON.stringify(titles)}`);
-  console.log("✓ addCard wrote card.md + meta.toml (card visible)");
+  console.log("✓ addCard wrote card.md + row.toml (card visible)");
 
   // Toggle done via the checkbox (patchCard done=true).
   await p.locator(".card", { hasText: "smoke card" }).locator('input[type="checkbox"]').check();
