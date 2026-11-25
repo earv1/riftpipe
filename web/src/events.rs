@@ -481,7 +481,9 @@ async fn push_unsynced_files(topic: [u8; 32]) {
         match crate::gossip::try_held_disk(topic, &path) {
             None => return, // the session ended, or the page switched boards
             Some(held) if held == Some(disk) => {}
-            Some(_) => crate::tree_sync::push(&path, text.as_bytes()),
+            Some(_) => {
+                crate::tree_sync::push(&path, text.as_bytes());
+            }
         }
     }
 }
