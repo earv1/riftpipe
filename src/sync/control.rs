@@ -1,10 +1,13 @@
 //! Live admin commands for a running `connect … --restricted` peer. The filesystem is
-//! the interface: `riftpipe revoke|grant <dir> <id>` appends a line to the dotfile
-//! `<dir>/.riftpipe-control` (machine-local — dot-paths never sync) and the running
-//! mesh loop polls it. The running peer also writes [`STATE_FILE`] (its pending
-//! requests and members), which the `requests`/`members`/`approve` verbs read.
+//! the interface: `riftpipe revoke|grant <dir> <id>` and `riftpipe access <dir> <mode>`
+//! append a line to the dotfile `<dir>/.riftpipe-control` (machine-local — dot-paths never
+//! sync) and the running mesh loop polls it. The running peer also writes [`STATE_FILE`]
+//! (its pending requests, members and access mode), which the `requests`/`members`/
+//! `approve`/`access` verbs read.
 
 use std::io::Write;
+
+use riftpipe_core::epoch::AccessMode;
 use std::path::{Path, PathBuf};
 
 pub const CONTROL_FILE: &str = ".riftpipe-control";
@@ -32,6 +35,8 @@ pub enum Command {
     Grant([u8; 32]),
     Revoke([u8; 32]),
     Approve([u8; 32]),
+    /// Move the general-access dial (`access <restricted|viewer|editor>`).
+    Access(AccessMode),
 }
 
 /// Parse 64 hex chars into a 32-byte array.
@@ -46,16 +51,20 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// `revoke <64 hex>` | `grant <64 hex>` | `approve <64 hex>` (surrounding whitespace ok).
+/// `revoke <64 hex>` | `grant <64 hex>` | `approve <64 hex>` |
+/// `access <restricted|viewer|editor>` (surrounding whitespace ok).
 pub fn parse_line(line: &str) -> Option<Command> {
     let line = line.trim();
     let mut parts = line.split_whitespace();
     let verb = parts.next()?;
-    let id = parts.next()?;
+    let arg = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
-    let id = hex32(id)?;
+    if verb == "access" {
+        return AccessMode::parse(arg).map(Command::Access);
+    }
+    let id = hex32(arg)?;
     match verb {
         "revoke" => Some(Command::Revoke(id)),
         "grant" => Some(Command::Grant(id)),
@@ -353,6 +362,16 @@ mod tests {
         assert_eq!(parse_line(&format!("frobnicate {id}")), None);
         assert_eq!(parse_line(&format!("revoke {id} extra")), None);
         assert_eq!(parse_line(""), None);
+    }
+
+    #[test]
+    fn parse_line_accepts_access_modes() {
+        assert_eq!(parse_line("access viewer"), Some(Command::Access(AccessMode::LinkViewer)));
+        assert_eq!(parse_line("  access restricted "), Some(Command::Access(AccessMode::Restricted)));
+        assert_eq!(parse_line("access editor"), Some(Command::Access(AccessMode::LinkEditor)));
+        assert_eq!(parse_line("access bogus"), None);
+        assert_eq!(parse_line("access"), None);
+        assert_eq!(parse_line("access viewer x"), None);
     }
 
     #[test]

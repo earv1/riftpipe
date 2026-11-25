@@ -124,7 +124,7 @@ pub enum Restored {
 /// those frames and skips them, so it never authorizes a passkey-linked device (and
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
-/// v7: tree-dialect WAL — APPENDED SyncMsg::WalFrames (10); a `.wal` path's entry in Hello.versions carries its per-writer contiguous watermarks. A v6 peer skips WalFrames (gets no WAL appends) and reads the Hello entry as a text doc it lacks (bounded anti-entropy retries) — the bump surfaces that.
+/// v7 (one bump, two additions): (a) tree-dialect WAL — APPENDED SyncMsg::WalFrames (10); a `.wal` path's entry in Hello.versions carries its per-writer contiguous watermarks. A v6 peer skips WalFrames (gets no WAL appends) and reads the Hello entry as a text doc it lacks (bounded anti-entropy retries). (b) the general-access dial — one APPENDED TrustEntry variant (Access, index 5) carried in MeshMsg::Trust. A v6 peer fails to decode it and skips it, so it keeps treating a claimed board as Restricted (seals its writes, drops unsealed ones). The bump surfaces both.
 pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
@@ -223,6 +223,15 @@ pub enum SyncMsg {
     WalFrames { path: String, frames: Vec<crate::wal::Frame> },
 }
 
+impl SyncMsg {
+    /// A **read request**: asks for state and changes nothing (`Hello`, `Resync`). On an
+    /// Anyone-with-link Viewer board a non-member may send these — answered via
+    /// [`Syncer::receive_untrusted_read`] — but nothing else it sends is applied.
+    pub fn is_read_request(&self) -> bool {
+        matches!(self, SyncMsg::Hello { .. } | SyncMsg::Resync { .. })
+    }
+}
+
 /// How a peer's `Hello` compares to our state (anti-entropy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HelloCmp {
@@ -232,6 +241,19 @@ pub struct HelloCmp {
 impl HelloCmp {
     pub fn consistent(&self) -> bool {
         !self.we_ahead && !self.they_ahead
+    }
+    /// What a non-member's read request (`Admit::ReadOnly`) tells anti-entropy; `None` =
+    /// don't count it as an answer. A reader can't give us anything, so it is never
+    /// "ahead" of a member (a link-holder's held edits would keep the edge from ever
+    /// settling). But a view-only peer whose neighbor reader is ahead of it must not count
+    /// that as answered: its round then escalates swarm-wide and members fill in what it
+    /// missed (LWW files, deletes).
+    pub fn from_reader(mut self, view_only: bool) -> Option<Self> {
+        if view_only && self.they_ahead {
+            return None;
+        }
+        self.they_ahead = false;
+        Some(self)
     }
 }
 
@@ -793,6 +815,9 @@ pub struct Syncer {
     past: HashMap<String, Vec<PastTomb>>,
     /// Per `.wal` path: its frames.
     wals: HashMap<String, crate::wal::Replica>,
+    /// A view-only peer (it can't send its own docs) always adopts the remote doc on an
+    /// origin conflict, so a doc it seeded locally can't win here and never reach anyone.
+    defer_conflicts: bool,
 }
 
 impl Syncer {
@@ -810,6 +835,7 @@ impl Syncer {
             rebirths: 0,
             past: HashMap::new(),
             wals: HashMap::new(),
+            defer_conflicts: false,
         }
     }
 
@@ -859,6 +885,11 @@ impl Syncer {
         }
         let lww_versions = self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
         SyncMsg::Hello { versions, lww_versions }
+    }
+
+    /// Turn origin-conflict deferral on/off (drivers set it to "this device is view-only").
+    pub fn set_defer_conflicts(&mut self, on: bool) {
+        self.defer_conflicts = on;
     }
 
     /// How `msg` (expected to be a `Hello`) compares to our own state —
@@ -1294,7 +1325,7 @@ impl Syncer {
                             .docs
                             .get(&path)
                             .is_some_and(|d| self.past_delete_covering(&path, d).is_some());
-                        if ours_deleted || mine.0.as_str() < theirs.0.as_str() {
+                        if self.defer_conflicts || ours_deleted || mine.0.as_str() < theirs.0.as_str() {
                             // We lose — adopt their version (their ops are a
                             // self-contained full on a fresh conflict).
                             let mut fresh = EgWalkerText::new(&self.agent);
@@ -1455,6 +1486,20 @@ impl Syncer {
             self.generation += 1;
         }
         applied
+    }
+
+    /// Answer a read request ([`SyncMsg::is_read_request`]) from a peer that may read but not
+    /// write: exactly like [`receive`](Self::receive), except that what it claims to hold never
+    /// advances `peer_vv` (a lying reader can't make our later deltas skip ops). Anything that
+    /// isn't a read request is ignored.
+    pub fn receive_untrusted_read(&mut self, msg: SyncMsg) -> Applied {
+        if !msg.is_read_request() {
+            return Applied::default();
+        }
+        let saved = self.peer_vv.clone();
+        let out = self.receive(msg);
+        self.peer_vv = saved;
+        out
     }
 
     /// Shorthand for [`receive`](Self::receive) that DROPS removals and `save` — tests only; drivers
@@ -2344,6 +2389,49 @@ mod wire_compat {
         // Sanity check: the legacy enum matches on an entry it does know.
         let bytes = postcard::to_allocvec(&MeshMsg::Trust(k.genesis())).unwrap();
         assert!(postcard::from_bytes::<LegacyV4MeshMsg>(&bytes).is_ok());
+    }
+
+    /// Protocol v7: one APPENDED `TrustEntry` variant (`Access`), carried in
+    /// `MeshMsg::Trust`. Pin its postcard discriminant and `AccessMode`'s, and prove a v6
+    /// peer — which doesn't know about `Access` — fails to decode (and thus skips) a
+    /// `Trust` frame carrying one.
+    #[test]
+    fn access_entry_and_mode_indexes_pinned_and_v6_peers_skip_them() {
+        use crate::epoch::AccessMode;
+        use crate::identity::{DeviceKey, Role};
+        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+
+        assert_eq!(postcard::to_allocvec(&AccessMode::LinkEditor).unwrap(), vec![0]);
+        assert_eq!(postcard::to_allocvec(&AccessMode::LinkViewer).unwrap(), vec![1]);
+        assert_eq!(postcard::to_allocvec(&AccessMode::Restricted).unwrap(), vec![2]);
+
+        let k = DeviceKey::from_seed(&[7u8; 32]);
+        let access = k.set_access(AccessMode::LinkViewer, 1, [0; 16]);
+        let bytes = postcard::to_allocvec(&access).unwrap();
+        assert_eq!(bytes[0], 5, "TrustEntry::Access variant index moved");
+        let mesh_bytes = postcard::to_allocvec(&MeshMsg::Trust(access)).unwrap();
+        assert_eq!(&mesh_bytes[..2], [4, 5], "MeshMsg::Trust(Access) wire prefix moved");
+
+        /// The `TrustEntry` enum exactly as v6 peers know it (no Access).
+        #[derive(serde::Deserialize)]
+        enum LegacyV6TrustEntry {
+            #[allow(dead_code)]
+            Genesis { founder: [u8; 32], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Grant { device: [u8; 32], role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Revoke { device: [u8; 32], by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Passkey { cred: PasskeyCredential, role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            PasskeyLink { device: [u8; 32], cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+        }
+
+        assert!(postcard::from_bytes::<LegacyV6TrustEntry>(&bytes).is_err(), "v6 peers must skip Access entries");
+
+        // Sanity check: the legacy enum matches on an entry it does know.
+        let genesis_bytes = postcard::to_allocvec(&k.genesis()).unwrap();
+        assert!(postcard::from_bytes::<LegacyV6TrustEntry>(&genesis_bytes).is_ok());
     }
 
     /// The mismatch detector: an announced different version flags once;
@@ -4541,5 +4629,113 @@ mod wal_sync {
         let r = b.receive(m);
         assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
         assert_eq!(b.generation(), g);
+    }
+}
+
+#[cfg(test)]
+mod read_requests {
+    use super::*;
+
+    #[test]
+    fn a_readers_hello_is_never_ahead_of_a_member_but_escalates_a_view_only_peer() {
+        let ahead = HelloCmp { we_ahead: false, they_ahead: true };
+        assert!(ahead.from_reader(false).unwrap().consistent(), "a member settles with a reader");
+        assert!(ahead.from_reader(true).is_none(), "a view-only peer doesn't count an ahead reader");
+        let behind = HelloCmp { we_ahead: true, they_ahead: false };
+        let c = behind.from_reader(true).unwrap();
+        assert!(c.we_ahead && !c.they_ahead);
+    }
+
+    #[test]
+    fn only_hello_and_resync_are_read_requests() {
+        assert!(SyncMsg::Hello { versions: vec![], lww_versions: vec![] }.is_read_request());
+        assert!(SyncMsg::Resync { path: "x.md".into() }.is_read_request());
+        assert!(!SyncMsg::Lww { path: "s.bin".into(), version: 1, bytes: vec![] }.is_read_request());
+        assert!(!SyncMsg::TextDelta {
+            path: "x.md".into(),
+            ops: vec![],
+            vv: vec![],
+            origin: Default::default(),
+        }
+        .is_read_request());
+        assert!(!SyncMsg::Delete {
+            path: "x.md".into(),
+            ids: vec![],
+            seen: vec![],
+            origin: Default::default(),
+            vv: vec![],
+            version: 0,
+        }
+        .is_read_request());
+        assert!(!SyncMsg::Restore { path: "x.md".into(), ids: vec![] }.is_read_request());
+        assert!(!SyncMsg::StratAdvert { path: "x.md".into(), sv: vec![], reply: true }.is_read_request());
+    }
+
+    #[test]
+    fn untrusted_hello_is_answered_without_advancing_peer_vv() {
+        let mut a = Syncer::new("a");
+        a.local_text("x.md", "hello");
+
+        let lie = || SyncMsg::Hello { versions: vec![("x.md".into(), vec![("liar".into(), 50)])], lww_versions: vec![] };
+
+        let out = a.receive_untrusted_read(lie());
+        assert!(out.change.is_none());
+        assert!(out.save.is_none());
+        assert!(!a.peer_vv.get("x.md").is_some_and(|vv| vv.contains(&("liar".to_string(), 50))));
+
+        a.receive(lie());
+        assert!(a.peer_vv.get("x.md").is_some_and(|vv| vv.contains(&("liar".to_string(), 50))));
+    }
+
+    #[test]
+    fn untrusted_hello_still_replies() {
+        let mut a = Syncer::new("a");
+        a.local_text("x.md", "hello");
+
+        let out = a.receive_untrusted_read(SyncMsg::Hello { versions: vec![], lww_versions: vec![] });
+        assert!(out.replies.iter().any(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == "x.md")));
+    }
+
+    #[test]
+    fn untrusted_read_ignores_writes() {
+        let mut a = Syncer::new("a");
+        let out = a.receive_untrusted_read(SyncMsg::Lww { path: "s.bin".into(), version: 5, bytes: b"x".to_vec() });
+        assert!(out.change.is_none());
+        assert!(out.replies.is_empty());
+        assert!(out.save.is_none());
+        let SyncMsg::Hello { lww_versions, .. } = a.hello() else { panic!("not a Hello") };
+        assert!(!lww_versions.iter().any(|(p, _)| p == "s.bin"));
+    }
+
+    #[test]
+    fn defer_conflicts_adopts_the_remote_doc() {
+        {
+            let mut z = Syncer::new("zzz");
+            let y = {
+                let mut y = Syncer::new("aaa");
+                y.local_text("board.md", "theirs");
+                y
+            };
+            z.local_text("board.md", "mine");
+            let delta = y.full_state().into_iter().find(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == "board.md")).unwrap();
+            let out = z.receive(delta);
+            assert!(out.change.is_none(), "zzz wins without deferral");
+        }
+        {
+            let mut z = Syncer::new("zzz");
+            let y = {
+                let mut y = Syncer::new("aaa");
+                y.local_text("board.md", "theirs");
+                y
+            };
+            z.local_text("board.md", "mine");
+            z.set_defer_conflicts(true);
+            let delta = y.full_state().into_iter().find(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == "board.md")).unwrap();
+            let out = z.receive(delta);
+            match out.change {
+                Some(Change::Write { bytes, .. }) => assert_eq!(bytes, b"theirs"),
+                other => panic!("expected an adopted write, got {other:?}"),
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, type AccessMode, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
 import { restoreMessage } from "./quarantine.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
@@ -26,7 +26,7 @@ export function App() {
   const [authState, setAuthState] = createSignal<AuthState>(
     {
       locked: false, device: "", authorized: false, isAuthor: false, author: "", requested: false, canRead: true,
-      epoch: 0, isAdmin: false, passkeys: 0, passkeyHere: false,
+      access: "editor", canWrite: true, epoch: 0, isAdmin: false, passkeys: 0, passkeyHere: false,
     },
   );
   // The author's inbox: who has asked for write access (device id + safety code).
@@ -58,6 +58,24 @@ export function App() {
   const askForAccess = () => { auth.requestAccess(); refreshAuth(); };
   const approve = (device: string) => { auth.grantDevice(device); refreshAuth(); };
   const revoke = (device: string) => { auth.revokeDevice(device); refreshAuth(); };
+  // A non-member of a claimed board (a Viewer-board link-holder, or no access at all on a
+  // Restricted one): the board and the card drawer are read-only (the lib wouldn't send
+  // its edits anyway).
+  const readOnly = () => authState().locked && !authState().canWrite;
+  // A non-member of a Restricted board sees no content at all — not even cards it read
+  // while the board was open (or before it was removed).
+  const noAccess = () => authState().locked && !authState().authorized && authState().access === "restricted";
+  // The Share dialog: the link, and (Admins) the general-access dial.
+  const [showShare, setShowShare] = createSignal(false);
+  // `false` when the lib refused (not an Admin, already that mode): the caller puts the
+  // dropdown back on the board's real setting.
+  const setAccess = (m: AccessMode): boolean => { const ok = auth.setAccess(m); refreshAuth(); return ok; };
+  const accessLabel = (a: AccessMode) =>
+    ({
+      restricted: "Restricted — only people you approve",
+      viewer: "Anyone with the link can view",
+      editor: "Anyone with the link can edit",
+    })[a];
   const claimPasskey = async () => {
     setPasskeyMsg("");
     if (!(await auth.claimWithPasskey())) setPasskeyMsg("passkey not set up (cancelled or unsupported)");
@@ -87,6 +105,7 @@ export function App() {
     try { setQuarantine(await listQuarantine()); } catch { /* storage unavailable */ }
   };
   const restoreFiles = async (paths: string[]) => {
+    if (readOnly()) return;
     const what = paths.length === 1 ? paths[0] : `${paths.length} files`;
     if (!confirm(`Restore ${what} into this board? Everyone on this board will get ${paths.length === 1 ? "it" : "them"}.`)) return;
     const board = boardId();
@@ -190,8 +209,13 @@ export function App() {
       }
     });
 
-    // Escape closes the Activity panel (not while a card drawer is on top).
+    // Escape closes the Share dialog, else the Activity panel (not while a card
+    // drawer is on top).
     window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && showShare()) {
+        setShowShare(false);
+        return;
+      }
       if (e.key === "Escape" && showActivity() && !openId()) closeActivity();
     });
   });
@@ -215,12 +239,14 @@ export function App() {
       .sort((a, b) => a.position - b.position);
 
   const toggleDone = async (card: Card) => {
+    if (readOnly()) return;
     // SSE round-trip (file write → watchFs → event) delivers the update.
     await patchCard(card.id, { done: !card.done });
   };
 
   // Drop a card into a column: move it (and append to the bottom of that column).
   const moveToColumn = async (cardId: string, col: string) => {
+    if (readOnly()) return;
     const card = board.cards.find((c) => c.id === cardId);
     if (!card || card.column === col) return;
     const end = board.cards
@@ -256,6 +282,9 @@ export function App() {
           </span>
         </Show>
         <div class="topbar-actions">
+          <button class="share-btn" title="Share this board and set who can open it" onClick={() => setShowShare(true)}>
+            Share
+          </button>
           <button
             ref={activityToggle}
             classList={{ "activity-toggle": true, active: showActivity() }}
@@ -294,6 +323,44 @@ export function App() {
           </button>
         </div>
       </header>
+      <Show when={showShare()}>
+        <>
+          <div class="share-backdrop" onClick={() => setShowShare(false)} />
+          <div class="share-dialog" role="dialog" aria-label="Share">
+            <h3>Share “{board.title}”</h3>
+            <div class="share-link">
+              <input class="share-link-input" readOnly value={location.href} onFocus={(e) => e.currentTarget.select()} />
+              <button class="copy-link-btn" onClick={() => void navigator.clipboard?.writeText(location.href)}>Copy link</button>
+            </div>
+            <label class="share-access">
+              General access
+              <select
+                class="access-select"
+                disabled={!(authState().locked && authState().isAdmin)}
+                onChange={(e) => {
+                  const select = e.currentTarget;
+                  if (!setAccess(select.value as AccessMode)) select.value = authState().access;
+                }}
+              >
+                <option value="restricted" selected={authState().access === "restricted"}>Restricted — only people you approve can open</option>
+                <option value="viewer" selected={authState().access === "viewer"}>Anyone with the link — Viewer</option>
+                <option value="editor" selected={authState().access === "editor"}>Anyone with the link — Editor</option>
+              </select>
+            </label>
+            <Show when={!authState().locked}>
+              <p class="auth-hint">Anyone with the link can edit. Claim the board to choose who can view or edit.</p>
+              <button class="share-claim-btn" onClick={lock}>🔓 Claim board</button>
+            </Show>
+            <Show when={authState().locked && !authState().isAdmin}>
+              <p class="auth-hint">Only the board's owner can change access.</p>
+            </Show>
+            <Show when={authState().locked && authState().isAdmin && authState().access === "restricted"}>
+              <p class="auth-hint">People with the link see nothing until you approve them.</p>
+            </Show>
+            <button class="share-close" onClick={() => setShowShare(false)}>Done</button>
+          </div>
+        </>
+      </Show>
       <div classList={{ "auth-bar": true, "with-activity": showActivity() }}>
         <Show when={!authState().locked}>
           <button
@@ -310,6 +377,7 @@ export function App() {
         </Show>
         <Show when={authState().locked && authState().isAdmin && authState().canRead}>
           <span class="auth-status owner">{authState().isAuthor ? "🔒 You own this board" : "🔒 Your device · board admin"}</span>
+          <span class="auth-hint access-hint">{accessLabel(authState().access)}</span>
           <Show when={authState().passkeys > 0} fallback={<Show when={canPasskey()}><button class="passkey-add-btn" title="Register a passkey so your other devices can join with it" onClick={claimPasskey}>🔑 Add passkey</button></Show>}>
             <span class="auth-hint passkey-on">🔑 passkey on — your other devices can join with it</span>
           </Show>
@@ -349,7 +417,7 @@ export function App() {
         <Show when={authState().locked && authState().authorized && !authState().canRead}>
           <span class="auth-status pending-key">🔒 Claimed · approved — waiting for the board key</span>
         </Show>
-        <Show when={authState().locked && !authState().authorized}>
+        <Show when={authState().locked && !authState().authorized && authState().access === "restricted"}>
           <span class="auth-status no-access">🔒 Claimed · no access</span>
           <Show
             when={!authState().requested}
@@ -360,6 +428,21 @@ export function App() {
           <Show when={canPasskey() && authState().passkeyHere}>
             <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
           </Show>
+        </Show>
+        <Show when={authState().locked && !authState().authorized && authState().access === "viewer"}>
+          <span class="auth-status view-only">👁 View only · anyone with the link can view</span>
+          <Show
+            when={!authState().requested}
+            fallback={<span class="auth-hint">✓ edit access requested — waiting for the owner to approve</span>}
+          >
+            <button class="ask-edit-btn" onClick={askForAccess}>Ask to edit</button>
+          </Show>
+          <Show when={canPasskey() && authState().passkeyHere}>
+            <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
+          </Show>
+        </Show>
+        <Show when={authState().locked && !authState().authorized && authState().access === "editor"}>
+          <span class="auth-status link-editor">🔗 Anyone with the link can edit</span>
         </Show>
         <Show when={passkeyMsg()}><span class="auth-hint passkey-msg">{passkeyMsg()}</span></Show>
         <span class="device-id" title="this browser's device id">
@@ -375,17 +458,19 @@ export function App() {
                   Deleted card <code>{id}</code> left files behind (someone edited them while it was
                   being deleted).
                 </span>
-                <button
-                  class="leftover-clean"
-                  type="button"
-                  onClick={() => void (async () => {
-                    if (!confirm(`Remove the leftover files of deleted card ${id}? This syncs to everyone.`)) return;
-                    await cleanLeftovers(id);
-                    void refresh();
-                  })()}
-                >
-                  Remove leftovers
-                </button>
+                <Show when={!readOnly()}>
+                  <button
+                    class="leftover-clean"
+                    type="button"
+                    onClick={() => void (async () => {
+                      if (!confirm(`Remove the leftover files of deleted card ${id}? This syncs to everyone.`)) return;
+                      await cleanLeftovers(id);
+                      void refresh();
+                    })()}
+                  >
+                    Remove leftovers
+                  </button>
+                </Show>
               </div>
             )}
           </For>
@@ -403,14 +488,21 @@ export function App() {
               {(p) => (
                 <li class="quarantine-item">
                   <code>{p}</code>
-                  <button type="button" class="quarantine-restore" onClick={() => void restoreFiles([p])}>Restore here</button>
+                  <Show when={!readOnly()}>
+                    <button type="button" class="quarantine-restore" onClick={() => void restoreFiles([p])}>Restore here</button>
+                  </Show>
                 </li>
               )}
             </For>
           </ul>
-          <button type="button" class="quarantine-restore-all" onClick={() => void restoreFiles(quarantine())}>Restore all</button>
+          <Show when={!readOnly()}>
+            <button type="button" class="quarantine-restore-all" onClick={() => void restoreFiles(quarantine())}>Restore all</button>
+          </Show>
           <Show when={quarantineMsg()}><p class="quarantine-msg">{quarantineMsg()}</p></Show>
         </div>
+      </Show>
+      <Show when={noAccess()}>
+        <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
       <main classList={{ columns: true, "with-activity": showActivity() }}>
         <For each={board.columns}>
@@ -429,6 +521,7 @@ export function App() {
               }}
               onDrop={(e) => {
                 e.preventDefault();
+                if (readOnly()) return;
                 const id = e.dataTransfer?.getData("text/plain") || draggedId();
                 setDragOverCol(null);
                 setDraggedId(null);
@@ -437,7 +530,7 @@ export function App() {
             >
               <h2 class="column-title">{col}</h2>
               <div class="cards">
-                <For each={cardsIn(col)}>
+                <For each={noAccess() ? [] : cardsIn(col)}>
                   {(card) => (
                     <article
                       classList={{
@@ -445,7 +538,7 @@ export function App() {
                         done: card.done,
                         dragging: draggedId() === card.id,
                       }}
-                      draggable={true}
+                      draggable={!readOnly()}
                       onDragStart={(e) => {
                         setDraggedId(card.id);
                         e.dataTransfer?.setData("text/plain", card.id);
@@ -459,6 +552,7 @@ export function App() {
                       <input
                         type="checkbox"
                         checked={card.done}
+                        disabled={readOnly()}
                         onChange={() => toggleDone(card)}
                       />
                       <span
@@ -482,7 +576,9 @@ export function App() {
                   )}
                 </For>
               </div>
-              <AddCard col={col} />
+              <Show when={!readOnly()}>
+                <AddCard col={col} />
+              </Show>
             </section>
           )}
         </For>
@@ -502,6 +598,7 @@ export function App() {
           refreshSignal={() => detailTick()}
           viewer={viewer}
           titleOf={titleOf}
+          readOnly={readOnly}
         />
       </Show>
     </Show>

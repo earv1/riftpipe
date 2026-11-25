@@ -191,6 +191,15 @@ src/:
   `Deleted` records, `deleteFile`/`isDeleted` in the file API, kanban
   card/comment delete + leftovers. Details: `docs/planned/roadmap.md`
   §Smaller ("tree/mesh (browser) deletes"); e2e `run-delete-sync.sh`.
+- **General-access dial** (branch `access-dial`, `PROTOCOL_VERSION` 7): a
+  claimed board is Restricted (default), Anyone-with-link Viewer or Editor —
+  one Admin-signed `TrustEntry::Access`, `core::epoch::board_mode` +
+  `AccessMode::admit` in both drivers. Viewer: content unsealed inside the frame
+  seal, members' signed writes only, link-holders' `Hello`/`Resync` answered
+  untrusted, view-only devices send nothing. Set from the kanban Share dialog,
+  `connect --accept --access <mode>`, or `riftpipe access <dir> [mode]`. E2E:
+  `run-access-dial-native.sh`, `run-access-dial.sh` / `e2e/access-dial.mjs`.
+  Details: `SECURITY.md` §"General access (protocol v7)".
 - **nvim bridge Phase 2 + pipe protocol v2** (branch `nvim-phase2`): unique
   CRDT agent name per `--pipe` process (a shared `"pipe"` name silently
   diverged concurrent peers); version-anchored text edits
@@ -242,7 +251,9 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
    `riftpipe revoke|grant <dir> <id>` on the native CLI (see `What's done`).
    The WebAuthn browser ceremony shipped too (passkey device-linking).
    Remaining: passkey revocation; the QR / short-code link variant; the CLI
-   has no passkey ceremony (it only verifies).
+   has no passkey ceremony (it only verifies). The Anyone-with-link Viewer
+   mode shipped with the general-access dial (protocol v7); `--access` isn't
+   in the npm wrapper yet.
 8. ~~**History view**~~ — *done:* `readEvents()` is rendered by the kanban
    board-wide Activity panel and per-card History (branch `history-view`),
    verified end-to-end over the real sealed mesh by

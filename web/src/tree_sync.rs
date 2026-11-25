@@ -376,6 +376,20 @@ pub fn revoke_device(hex_id: String) -> bool {
     }
 }
 
+/// **General access**: move this board's dial to `mode` — `"restricted"` (only approved
+/// devices read or write), `"viewer"` (anyone with the link reads; members write) or
+/// `"editor"` (anyone with the link reads and writes). Admin only; `"restricted"` from a
+/// link mode rotates the read key. `false` if we can't or `mode` is unknown.
+#[wasm_bindgen(js_name = setBoardAccess)]
+pub fn set_board_access(mode: String) -> bool {
+    let Some(m) = riftpipe_core::epoch::AccessMode::parse(&mode) else { return false };
+    let ok = crate::gossip::active_set_access(m);
+    if ok {
+        crate::events::log("auth.access", serde_json::json!({ "mode": m.as_str() }));
+    }
+    ok
+}
+
 /// Authorized devices as JSON `[{device, role, founder, me}]` (`role` is
 /// `"admin"` or `"member"`) — the owner's members list.
 #[wasm_bindgen(js_name = boardMembers)]
@@ -403,10 +417,12 @@ pub fn pending_requests() -> String {
 }
 
 /// Auth state of the active board as JSON:
-/// `{locked, device, authorized, isAuthor, author, requested, canRead, epoch,
-/// isAdmin, passkeys, passkeyHere}` — what the login UI renders. `canRead` is
-/// false on a claimed board until this device is wrapped into the latest epoch
-/// (or once it was removed); `epoch` is the latest epoch seq this device holds
+/// `{locked, device, authorized, isAuthor, author, requested, canRead, canWrite,
+/// access, epoch, isAdmin, passkeys, passkeyHere}` — what the login UI renders.
+/// `canRead` is false on a Restricted board until this device is wrapped into the
+/// latest epoch (or once it was removed); `access` is the general-access dial
+/// (`"restricted"` | `"viewer"` | `"editor"`); `canWrite` is whether this device's
+/// edits go out (false for a non-member on a Viewer or Restricted board); `epoch` is the latest epoch seq this device holds
 /// (0 = none); `passkeys` is how many registered passkeys can link a device
 /// from this page's relying party (hostname; their registrant still an
 /// Admin); `passkeyHere` is `passkeys > 0`.

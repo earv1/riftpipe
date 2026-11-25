@@ -218,7 +218,7 @@ impl Mesh {
 /// core so native and browser peers speak the same layout.
 use riftpipe_core::sync::MeshMsg;
 
-use riftpipe_core::epoch::{AccessMode, AuthResend, EpochAnnounce, EpochBook, Ingested};
+use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested, Writer};
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::JoinRequest;
@@ -238,12 +238,15 @@ pub(crate) const LEGACY_TRUST_STORE_KEY: &str = "riftpipe:trust";
 const EPOCH_STORE_PREFIX: &str = "riftpipe:epochs:";
 
 /// What handling a message (or an auth action) produced, for the driver to act
-/// on: content to apply to the syncer, messages to broadcast to the swarm, and
-/// whether to broadcast our full state too (we just gained a read key, or an
-/// admin just wrapped a newcomer in).
+/// on: content to apply to the syncer, read requests to answer without trusting
+/// them, messages to broadcast to the swarm, and whether to broadcast our full
+/// state too (we just gained a read key, an admin just wrapped a newcomer in, or
+/// the access dial moved).
 #[derive(Default)]
 struct Accepted {
     apply: Vec<SyncMsg>,
+    /// Read requests from a reader that may not write: answered via Syncer::receive_untrusted_read, never applied.
+    read_only: Vec<SyncMsg>,
     send: Vec<MeshMsg>,
     send_full_state: bool,
 }
@@ -251,6 +254,7 @@ struct Accepted {
 impl Accepted {
     fn merge(&mut self, o: Accepted) {
         self.apply.extend(o.apply);
+        self.read_only.extend(o.read_only);
         self.send.extend(o.send);
         self.send_full_state |= o.send_full_state;
     }
@@ -293,6 +297,10 @@ pub struct Auth {
     claim_marked: bool,
     /// Admin: when to re-send our auth state to a wrapped member that still asks.
     auth_resend: AuthResend,
+    /// When to re-send the winning `Access` entry to a member writing in another mode's format.
+    access_resend: AccessResend,
+    /// The mode last acted on (see note_mode_change).
+    last_mode: AccessMode,
 }
 
 impl Auth {
@@ -315,6 +323,8 @@ impl Auth {
             claimed_hint: false,
             claim_marked: false,
             auth_resend: AuthResend::new(),
+            access_resend: AccessResend::new(),
+            last_mode: AccessMode::LinkEditor,
         };
         for e in load_trust_entries(&topic, &a.identity.id()) {
             a.add_trust(e);
@@ -322,6 +332,7 @@ impl Auth {
         for an in load_epochs(&topic) {
             a.epochs.ingest(an, &a.trust);
         }
+        a.last_mode = a.mode();
         // Anything this produces is in the book and goes out with the catch-up.
         let _ = a.maintain();
         a
@@ -335,11 +346,15 @@ impl Auth {
         if self.trust.holds(&e) {
             return;
         }
-        let fresh = self.seen.insert(trust_entry_id(&e));
-        if fresh {
-            self.entries.push(e.clone());
+        // Only applied entries are stored, persisted and re-sent: one still waiting for
+        // its signer stays in the (capped) trust-log buffer until it applies.
+        let mut fresh = false;
+        if self.trust.apply(e.clone()) {
+            fresh |= self.store_entry(e);
         }
-        self.trust.apply(e);
+        for d in self.trust.take_newly_applied() {
+            fresh |= self.store_entry(d);
+        }
         if fresh {
             persist_trust_entries(&self.topic, &self.entries);
         }
@@ -349,6 +364,27 @@ impl Auth {
         self.requests.retain(|r| !trust.is_authorized(&r.device_id));
         if self.trust.is_authorized(&self.my_id()) {
             self.my_request = None;
+        }
+    }
+
+    /// Remember an applied trust entry for catch-up (deduped); `true` if new.
+    fn store_entry(&mut self, e: TrustEntry) -> bool {
+        let fresh = self.seen.insert(trust_entry_id(&e));
+        if fresh {
+            self.entries.push(e);
+        }
+        fresh
+    }
+
+    /// Repair for a member that missed an `Access` entry (see `AccessResend`): `gm` is
+    /// content an authorized peer sent in another mode's format than ours. Re-sends our
+    /// winning entry.
+    fn access_repair(&mut self, gm: &MeshMsg, acc: &mut Accepted) {
+        let MeshMsg::SignedSync(sw) = gm else { return };
+        let Some(author) = sw.author_verified() else { return };
+        let me = Some(self.my_id());
+        if let Some(entry) = self.access_resend.due(&author, me, &self.trust, js_sys::Date::now() as u64) {
+            acc.send.push(MeshMsg::Trust(entry));
         }
     }
 
@@ -374,20 +410,41 @@ impl Auth {
     }
 
     /// How this board gates reads and writes — the **only** place the browser
-    /// decides: claimed = `Restricted`, unclaimed = `LinkEditor`. A general-access
-    /// setting (e.g. `LinkViewer`) would be chosen here; see `core::epoch::AccessMode`.
+    /// decides: open until claimed (or known claimed via the OPFS hint), then the
+    /// Admin-signed general-access setting, defaulting to `Restricted` (see
+    /// `core::epoch::board_mode`).
     fn mode(&self) -> AccessMode {
-        if self.locked() {
-            AccessMode::Restricted
-        } else {
-            AccessMode::LinkEditor
-        }
+        board_mode(&self.trust, self.claimed_hint)
     }
 
-    /// Can we read new content? Always on an open board; on a restricted one only
-    /// while we hold the latest epoch key.
+    /// Can we read new content? Always on an open or Viewer board; on a restricted
+    /// one only while we hold the latest epoch key.
     fn can_read(&self) -> bool {
         !self.mode().seals_content() || self.epochs.holds_latest()
+    }
+
+    /// A link-holder on an Anyone-with-link Viewer board that isn't a member.
+    fn view_only(&self) -> bool {
+        self.mode() == AccessMode::LinkViewer && !self.authorized()
+    }
+
+    /// May this device's edits go out (UI: `canWrite`)?
+    fn can_write(&self) -> bool {
+        self.mode() == AccessMode::LinkEditor || self.authorized()
+    }
+
+    /// The dial moved: log it, and — unless view-only — ask for our full state wrapped for the
+    /// new mode, so newly admitted readers catch up and peers that missed the switch are repaired.
+    fn note_mode_change(&mut self, acc: &mut Accepted) {
+        let m = self.mode();
+        if m == self.last_mode {
+            return;
+        }
+        self.last_mode = m;
+        web_sys::console::info_1(&format!("[access] board access is now {} ({})", m.as_str(), m.describe()).into());
+        if !self.view_only() {
+            acc.send_full_state = true;
+        }
     }
 
     fn my_id(&self) -> [u8; 32] {
@@ -417,6 +474,7 @@ impl Auth {
         }
         let g = self.identity.genesis();
         self.add_trust(g.clone());
+        self.last_mode = self.mode();
         let mut acc = self.maintain();
         acc.send.insert(0, MeshMsg::Trust(g));
         Some(acc)
@@ -446,6 +504,30 @@ impl Auth {
         self.add_trust(e.clone());
         let mut acc = self.maintain();
         acc.send.insert(0, MeshMsg::Trust(e));
+        Some(acc)
+    }
+
+    /// Move the general-access dial to `mode` (we must be an Admin of a claimed board): a
+    /// signed `Access` entry; entering Restricted from a link mode also rotates the epoch.
+    /// `None` if we can't, or it's already `mode`.
+    fn set_access(&mut self, mode: AccessMode) -> Option<Accepted> {
+        if !self.is_admin() || self.mode() == mode {
+            return None;
+        }
+        let old = self.mode();
+        let clock = self.trust.next_access_clock()?;
+        let e = self.identity.set_access(mode, clock, Self::fresh_nonce());
+        self.add_trust(e.clone());
+        let mut acc = Accepted { send: vec![MeshMsg::Trust(e)], ..Default::default() };
+        if old != AccessMode::Restricted && mode == AccessMode::Restricted {
+            if let Some(a) = self.epochs.rotate(&self.identity, &self.trust) {
+                web_sys::console::info_1(&format!("[epoch] rotated to epoch {} for the switch to restricted", a.seq).into());
+                persist_epochs(&self.topic, self.epochs.announces());
+                acc.send.push(MeshMsg::Epoch(a));
+            }
+        }
+        acc.merge(self.maintain());
+        self.note_mode_change(&mut acc);
         Some(acc)
     }
 
@@ -526,8 +608,12 @@ impl Auth {
     /// Wrap an outgoing write: a `SignedSync` when the mode requires signed writes,
     /// else a plain `Sync` — then, on a restricted board, sealed under the latest
     /// epoch we hold. `None` when restricted and we hold no epoch key (the edit
-    /// stays in the syncer and goes out with our full state once we're wrapped in).
+    /// stays in the syncer and goes out with our full state once we're wrapped in),
+    /// and for anything but a read request while view-only.
     fn sign(&self, msg: SyncMsg) -> Option<MeshMsg> {
+        if self.view_only() && !msg.is_read_request() {
+            return None;
+        }
         let mode = self.mode();
         let signed = if mode.requires_signed_writes() {
             let payload = postcard::to_allocvec(&msg).unwrap_or_default();
@@ -555,11 +641,11 @@ impl Auth {
         Some(MeshMsg::Request(req))
     }
 
-    /// Our signed join request while we're approved but can't read (restricted,
-    /// not holding the latest epoch key) — broadcast to the whole swarm so an
-    /// Admin (maybe not a direct neighbor) learns our encryption key and wraps us in.
+    /// Our signed join request while we're approved but can't read or write yet (a
+    /// gated mode, not holding the latest epoch key) — broadcast to the whole swarm
+    /// so an Admin (maybe not a direct neighbor) learns our encryption key and wraps us in.
     fn read_request(&self) -> Option<MeshMsg> {
-        (self.mode().seals_content() && self.authorized() && !self.epochs.holds_latest())
+        (self.mode() != AccessMode::LinkEditor && self.authorized() && !self.epochs.holds_latest())
             .then(|| MeshMsg::Request(JoinRequest::create(&self.identity, String::new())))
     }
 
@@ -604,30 +690,26 @@ impl Auth {
         out
     }
 
-    /// The content inside a `Sync` / `SignedSync` (already opened if it arrived
-    /// sealed), if it passes the write gate: unsigned only when the mode doesn't
-    /// require signed writes; signed verified against the trust log when gated,
-    /// else just author-verified.
-    fn content_of(&self, gm: MeshMsg) -> Option<SyncMsg> {
-        let gated = self.mode().requires_signed_writes();
-        match gm {
-            MeshMsg::Sync(s) => (!gated).then_some(s),
+    /// Classify content (already opened if it arrived sealed) through the write gate
+    /// (`AccessMode::admit`): into `acc.apply`, into `acc.read_only`, or dropped. A
+    /// signed write whose signature doesn't verify is dropped.
+    fn admit_into(&self, gm: MeshMsg, acc: &mut Accepted) {
+        let (msg, writer) = match gm {
+            MeshMsg::Sync(s) => (s, Writer::Unsigned),
             MeshMsg::SignedSync(sw) => {
-                let ok = if gated {
-                    sw.verified(&self.trust).is_some() // authorized writer
-                } else {
-                    sw.author_verified().is_some() // open: any authentic signature
-                };
-                ok.then(|| postcard::from_bytes::<SyncMsg>(&sw.payload).ok()).flatten()
+                let Some(author) = sw.author_verified() else { return };
+                let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return };
+                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) })
             }
-            _ => None,
+            _ => return,
+        };
+        match self.mode().admit(&msg, writer) {
+            Admit::Apply => acc.apply.push(msg),
+            Admit::ReadOnly => acc.read_only.push(msg),
+            Admit::Drop => {}
         }
     }
 
-    /// Admin housekeeping on a restricted board (see `EpochBook::maintain`): the
-    /// founder mints epoch 1, an epoch still wrapping a revoked device is rotated
-    /// away, newly authorized devices are wrapped in (then our full state goes out
-    /// so they catch up). Empty on an open board or for non-admins.
     /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
     /// still asks gets our trust log and the latest epoch's announces again.
     fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
@@ -639,9 +721,13 @@ impl Auth {
         trust.chain(self.epochs.latest_announces().into_iter().map(MeshMsg::Epoch)).collect()
     }
 
+    /// Admin housekeeping on a claimed board, any access mode (see
+    /// `EpochBook::maintain`): the founder mints epoch 1, an epoch still wrapping a
+    /// revoked device is rotated away, newly authorized devices are wrapped in (then
+    /// our full state goes out so they catch up). Empty on an open board or for non-admins.
     fn maintain(&mut self) -> Accepted {
         let mut acc = Accepted::default();
-        if !self.mode().seals_content() {
+        if self.trust.founder().is_none() {
             return acc;
         }
         let m = self.epochs.maintain(&self.identity, &self.trust);
@@ -658,9 +744,9 @@ impl Auth {
 
     /// Are our writes held back right now (restricted, and `EpochBook::can_seal`
     /// says no: no key, the epoch we hold isn't the latest, or it still wraps a
-    /// revoked device)?
+    /// revoked device — or view-only on a Viewer board)?
     fn writes_held(&self) -> bool {
-        self.mode().seals_content() && !self.epochs.can_seal(&self.trust)
+        (self.mode().seals_content() && !self.epochs.can_seal(&self.trust)) || self.view_only()
     }
 
     /// A hold that lifted without a new key (e.g. the revoked device was
@@ -685,12 +771,14 @@ impl Auth {
             );
         }
         let mut acc = Accepted {
-            apply: ing.released.into_iter().filter_map(|m| self.content_of(m)).collect(),
-            send: Vec::new(),
             // A newly-held epoch releases writes held back: edits made while
             // keyless, or between a revoke and its rotation (`EpochBook::seal`).
             send_full_state: ing.held.is_some(),
+            ..Default::default()
         };
+        for m in ing.released {
+            self.admit_into(m, &mut acc);
+        }
         acc.merge(self.maintain());
         acc
     }
@@ -711,6 +799,7 @@ impl Auth {
                 if !was_authorized {
                     acc.send.extend(self.read_request());
                 }
+                self.note_mode_change(&mut acc);
                 acc
             }
             MeshMsg::Request(req) => {
@@ -726,20 +815,30 @@ impl Auth {
                 let ing = self.epochs.ingest(a, &self.trust);
                 self.followups(ing)
             }
+            // Sealed content opens in any mode once claimed, so writes sealed before
+            // a switch away from Restricted still land.
             MeshMsg::Sealed(s) => {
                 let mut acc = Accepted::default();
-                if self.mode().seals_content() {
+                if self.locked() {
                     if let Ok(inner) = self.epochs.open(s) {
-                        acc.apply.extend(self.content_of(inner));
+                        // Sealed on a board we think is open: its author missed the switch.
+                        if !self.mode().seals_content() {
+                            self.access_repair(&inner, &mut acc);
+                        }
+                        self.admit_into(inner, &mut acc);
                     }
                 }
                 acc
             }
-            // Restricted: content travels sealed only — an unsealed write is dropped.
+            // Restricted: content travels sealed only — an unsealed write is dropped. If an
+            // authorized member sent it, it missed the switch to Restricted and is leaking
+            // unsealed content to link-holders: re-send it the board's access setting.
             gm @ (MeshMsg::Sync(_) | MeshMsg::SignedSync(_)) => {
                 let mut acc = Accepted::default();
-                if !self.mode().seals_content() {
-                    acc.apply.extend(self.content_of(gm));
+                if self.mode().seals_content() {
+                    self.access_repair(&gm, &mut acc);
+                } else {
+                    self.admit_into(gm, &mut acc);
                 }
                 acc
             }
@@ -774,6 +873,7 @@ impl Auth {
             if !was_authorized {
                 acc.send.extend(self.read_request());
             }
+            self.note_mode_change(&mut acc);
         } else if key == epoch_store_key(&self.topic) {
             for a in decode_hex_postcard::<Vec<EpochAnnounce>>(value).unwrap_or_default() {
                 acc.merge(self.accept(MeshMsg::Epoch(a)));
@@ -1061,9 +1161,17 @@ fn apply_and_broadcast(
     out: &Out,
 ) {
     let mut msgs = acc.send;
+    let defer = au.borrow().view_only();
+    sy.borrow_mut().set_defer_conflicts(defer);
     for msg in acc.apply {
         let a = sy.borrow_mut().receive(msg);
         let replies = land(topic, sy, on_merged, a);
+        let a = au.borrow();
+        msgs.extend(replies.into_iter().filter_map(|r| a.sign(r)));
+    }
+    // A reader's request: answered, never trusted (see `Syncer::receive_untrusted_read`).
+    for msg in acc.read_only {
+        let replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
         let a = au.borrow();
         msgs.extend(replies.into_iter().filter_map(|r| a.sign(r)));
     }
@@ -1460,6 +1568,9 @@ impl GossipTreeSync {
                                 for m in &acc.send {
                                     out.swarm(m);
                                 }
+                                // View-only: a doc seeded here must never win an origin conflict.
+                                let defer = au.borrow().view_only();
+                                sy.borrow_mut().set_defer_conflicts(defer);
                                 for msg in acc.apply {
                                     // An applied Hello feeds anti-entropy: does the
                                     // sender agree with us, or must one side catch up?
@@ -1477,6 +1588,24 @@ impl GossipTreeSync {
                                     let replies = land(topic, &sy, &*on_merged, a);
                                     // A reply `Lww` is keyed: the same current-state
                                     // reply to several Hellos collapses while queued.
+                                    for r in replies {
+                                        let key = coalesce_key(&r);
+                                        let mm = au.borrow().sign(r);
+                                        if let Some(mm) = mm {
+                                            out.push(Scope::Swarm, key, &mm);
+                                        }
+                                    }
+                                }
+                                // A link-holder's read request on a Viewer board: answered
+                                // without trusting what it claims to hold. It still feeds
+                                // anti-entropy, so a reader neighbor counts as answered.
+                                let view_only = au.borrow().view_only();
+                                for msg in acc.read_only {
+                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct).and_then(|c| c.from_reader(view_only));
+                                    if let Some(c) = cmp {
+                                        ae.on_hello(js_sys::Date::now() as u64, from, c.consistent());
+                                    }
+                                    let replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
                                     for r in replies {
                                         let key = coalesce_key(&r);
                                         let mm = au.borrow().sign(r);
@@ -1713,6 +1842,20 @@ impl GossipTreeSync {
         }
     }
 
+    /// Move the board's general-access dial to `mode` (we must be an Admin), broadcast
+    /// live with our full state in the new mode's format. `false` if we can't, or it's
+    /// already `mode`.
+    pub fn set_access(&self, mode: AccessMode) -> bool {
+        let acc = self.auth.borrow_mut().set_access(mode);
+        match acc {
+            Some(acc) => {
+                self.dispatch(acc);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Remove `device` (we must be the author/Admin; never the founder): a signed
     /// revoke plus a read-key rotation, broadcast live — it can't decrypt anything
     /// new. `false` if we can't revoke it.
@@ -1810,10 +1953,12 @@ impl GossipTreeSync {
     }
 
     /// JSON snapshot for the UI: `{locked, device, authorized, isAuthor, author,
-    /// requested, canRead, epoch, isAdmin, passkeys, passkeyHere}` — `requested` is
-    /// true once we've asked and are still waiting; `canRead` is false on a claimed
-    /// board until this device is wrapped into the latest epoch (or after it was
-    /// removed); `epoch` is the latest epoch seq we hold (0 = none); `passkeys` is
+    /// requested, canRead, canWrite, access, epoch, isAdmin, passkeys, passkeyHere}` —
+    /// `requested` is true once we've asked and are still waiting; `canRead` is false
+    /// on a Restricted board until this device is wrapped into the latest epoch (or
+    /// after it was removed); `access` is the general-access dial (`"restricted"`,
+    /// `"viewer"` or `"editor"`); `canWrite` is whether our edits go out (false for a
+    /// non-member on a Viewer or Restricted board); `epoch` is the latest epoch seq we hold (0 = none); `passkeys` is
     /// how many registered passkeys can link a device from this page's relying
     /// party (hostname; their registrant still an Admin); `passkeyHere` is
     /// `passkeys > 0`.
@@ -1828,6 +1973,8 @@ impl GossipTreeSync {
             "author": a.trust.founder().map(|f| hex32(&f)).unwrap_or_default(),
             "requested": a.my_request.is_some(),
             "canRead": a.can_read(),
+            "canWrite": a.can_write(),
+            "access": a.mode().as_str(),
             "epoch": a.epochs.latest_held_seq().unwrap_or(0),
             "isAdmin": a.is_admin(),
             "passkeys": a.passkeys_for(&host).len(),
@@ -2018,6 +2165,11 @@ pub(crate) fn active_grant(device: [u8; 32]) -> bool {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.grant_device(device)).unwrap_or(false))
 }
 
+/// Move the active board's general-access dial (Admin only).
+pub(crate) fn active_set_access(mode: AccessMode) -> bool {
+    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.set_access(mode)).unwrap_or(false))
+}
+
 /// Remove a device (hex id) from the active board: revoke + read-key rotation.
 pub(crate) fn active_revoke(device: [u8; 32]) -> bool {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.revoke_device(device)).unwrap_or(false))
@@ -2059,7 +2211,7 @@ pub(crate) fn active_link_by_passkey(cred_id: Vec<u8>, nonce: [u8; 16], assertio
 pub(crate) fn active_auth_state() -> String {
     GOSSIP.with(|c| {
         c.borrow().as_ref().map(|bs| bs.auth_state()).unwrap_or_else(|| {
-            r#"{"locked":false,"device":"","authorized":false,"isAuthor":false,"author":"","requested":false,"canRead":true,"epoch":0,"isAdmin":false,"passkeys":0,"passkeyHere":false}"#.into()
+            r#"{"locked":false,"device":"","authorized":false,"isAuthor":false,"author":"","requested":false,"canRead":true,"canWrite":true,"access":"editor","epoch":0,"isAdmin":false,"passkeys":0,"passkeyHere":false}"#.into()
         })
     })
 }
@@ -2122,13 +2274,13 @@ pub fn routing_map() -> String {
 /// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
 ///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
 ///   peer";
-/// - the trust log, then the epoch announces (swarm on a restricted board, else
-///   neighbors), then our whole (signed, sealed) tree (neighbors): gossip is
-///   ephemeral, so a new neighbor learns the authorized set, any wrapped keys and
-///   the content from us. A lost content catch-up is repaired by the Hello below
-///   and by anti-entropy; nothing repairs lost auth state on its own (an Admin's
-///   `AuthResend` only answers a member that keeps asking), so on a restricted
-///   board it goes swarm-wide like the Hello;
+/// - the trust log, then the epoch announces (swarm on a claimed board, any access
+///   mode, else neighbors), then our whole (signed, sealed) tree (neighbors): gossip
+///   is ephemeral, so a new neighbor learns the authorized set, the access setting,
+///   any wrapped keys and the content from us. A lost content catch-up is repaired by
+///   the Hello below and by anti-entropy; nothing repairs lost auth state on its own
+///   (an Admin's `AuthResend` only answers a member that keeps asking), so on a
+///   claimed board it goes swarm-wide like the Hello;
 /// - our read request while approved but keyless (swarm): the admin may not be a
 ///   direct neighbor;
 /// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
@@ -2140,7 +2292,7 @@ pub fn routing_map() -> String {
 fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let ours = riftpipe_core::sync::PROTOCOL_VERSION;
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
-    let auth_scope = if au.mode().seals_content() { Scope::Swarm } else { Scope::Neighbors };
+    let auth_scope = if au.locked() { Scope::Swarm } else { Scope::Neighbors };
     out.extend(au.catchup().into_iter().map(|m| (auth_scope, None, m)));
     out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(au.sign(sy.hello()).map(|h| (Scope::Swarm, None, h)));
@@ -2355,6 +2507,178 @@ mod tests {
             .collect();
         assert!(auth.len() >= 2, "genesis + epoch 1: {auth:?}");
         assert!(auth.iter().all(|s| *s == Scope::Swarm), "{auth:?}");
+
+        // A Viewer board too: a link-holder that missed it would never learn it's view-only.
+        a.set_access(AccessMode::LinkViewer).expect("the owner opens it up");
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32]);
+        let auth: Vec<Scope> = batch
+            .iter()
+            .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
+            .map(|(s, _, _)| *s)
+            .collect();
+        assert!(auth.len() >= 3, "genesis + access + epoch 1: {auth:?}");
+        assert!(auth.iter().all(|s| *s == Scope::Swarm), "viewer: {auth:?}");
+    }
+
+    fn lww(p: &str) -> SyncMsg {
+        SyncMsg::Lww { path: p.into(), version: 1, bytes: b"1".to_vec() }
+    }
+
+    /// Claim `a`'s board, have `m` ask and be granted (wrapped into epoch 1); every
+    /// device in `others` sees the claim and the grant.
+    fn claim_and_grant(a: &mut Auth, m: &mut Auth, others: &mut [&mut Auth]) {
+        let claim = a.lock_as_author().expect("unclaimed board locks");
+        deliver(&claim, m);
+        for o in others.iter_mut() {
+            deliver(&claim, o);
+        }
+        a.accept(m.request_access().expect("m asks"));
+        let g = a.make_grant(m.my_id()).expect("owner grants m");
+        deliver(&g, m);
+        for o in others.iter_mut() {
+            deliver(&g, o);
+        }
+        assert!(m.authorized() && m.can_read(), "m is a wrapped member");
+    }
+
+    /// Anyone-with-link Viewer: a link-holder reads the owner's unsealed signed
+    /// writes; it sends nothing but read requests, which the owner answers without
+    /// applying; forged and unsigned writes are dropped.
+    #[wasm_bindgen_test]
+    fn viewer_board_reads_unsealed_and_gates_writes() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[91; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[92; 32]), topic());
+        let claim = a.lock_as_author().expect("unclaimed board locks");
+        deliver(&claim, &mut b);
+        let r = a.set_access(AccessMode::LinkViewer).expect("the owner moves the dial");
+        assert!(matches!(r.send[0], MeshMsg::Trust(TrustEntry::Access { .. })));
+        assert!(r.send_full_state, "the owner's tree goes out in the new format");
+        deliver(&r, &mut b);
+        assert_eq!(b.mode(), AccessMode::LinkViewer);
+        assert!(b.can_read() && b.view_only() && !b.can_write());
+
+        let w = a.sign(lww("a")).expect("the owner writes");
+        assert!(matches!(w, MeshMsg::SignedSync(_)), "viewer content is not epoch-sealed");
+        assert_eq!(b.accept(dup(&w)).apply.len(), 1, "a link-holder reads it");
+
+        assert!(b.sign(lww("b")).is_none(), "a view-only device sends no write");
+        let hello = b.sign(SyncMsg::Hello { versions: vec![], lww_versions: vec![] }).expect("a read request goes out");
+        let got = a.accept(hello);
+        assert!(got.apply.is_empty() && got.read_only.len() == 1, "answered, never applied");
+
+        let forged = MeshMsg::SignedSync(DeviceKey::from_seed(&[92; 32]).sign_write(postcard::to_allocvec(&lww("f")).unwrap()));
+        assert!(a.accept(forged).apply.is_empty(), "a non-member's signed write is dropped");
+        assert!(a.accept(MeshMsg::Sync(lww("p"))).apply.is_empty(), "an unsigned write is dropped");
+    }
+
+    /// Viewer → Restricted rotates the epoch: the member keeps reading, the
+    /// link-holder (never wrapped) is blind again.
+    #[wasm_bindgen_test]
+    fn switch_to_restricted_rotates_and_blinds_link_holders() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[93; 32]), topic());
+        let mut m = Auth::load(DeviceKey::from_seed(&[94; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[95; 32]), topic());
+        claim_and_grant(&mut a, &mut m, &mut [&mut b]);
+        let v = a.set_access(AccessMode::LinkViewer).unwrap();
+        deliver(&v, &mut b);
+        deliver(&v, &mut m);
+        assert!(b.can_read(), "viewer: the link-holder reads");
+        let before = a.epochs.latest_held_seq().unwrap();
+
+        let r = a.set_access(AccessMode::Restricted).expect("back to restricted");
+        assert!(r.send.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "entering restricted rotates");
+        assert_eq!(a.epochs.latest_held_seq(), Some(before + 1));
+        deliver(&r, &mut b);
+        deliver(&r, &mut m);
+        assert!(!b.can_read() && m.can_read());
+        let s = a.sign(lww("after")).unwrap();
+        assert!(matches!(s, MeshMsg::Sealed(_)));
+        assert!(b.accept(dup(&s)).apply.is_empty(), "the link-holder can't open it");
+        assert_eq!(m.accept(s).apply.len(), 1, "the member can");
+    }
+
+    /// Only an Admin of a claimed board moves the dial, and a no-op is refused.
+    #[wasm_bindgen_test]
+    fn set_access_is_admin_only_and_skips_no_ops() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut fresh = Auth::load(DeviceKey::from_seed(&[96; 32]), topic());
+        assert!(fresh.set_access(AccessMode::LinkViewer).is_none(), "an unclaimed board has no dial");
+        let mut a = Auth::load(DeviceKey::from_seed(&[97; 32]), topic());
+        let mut m = Auth::load(DeviceKey::from_seed(&[98; 32]), topic());
+        claim_and_grant(&mut a, &mut m, &mut []);
+        assert!(a.set_access(AccessMode::Restricted).is_none(), "already restricted");
+        assert!(m.set_access(AccessMode::LinkViewer).is_none(), "a Member can't move the dial");
+    }
+
+    /// Content a member sealed while the board was Restricted still lands after
+    /// the owner opens it up.
+    #[wasm_bindgen_test]
+    fn members_still_open_sealed_content_after_opening_up() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[99; 32]), topic());
+        let mut m = Auth::load(DeviceKey::from_seed(&[100; 32]), topic());
+        claim_and_grant(&mut a, &mut m, &mut []);
+        let sealed = m.sign(lww("pre")).unwrap();
+        assert!(matches!(sealed, MeshMsg::Sealed(_)));
+        a.set_access(AccessMode::LinkViewer).unwrap();
+        assert_eq!(a.accept(sealed).apply.len(), 1);
+    }
+
+    /// A member that missed the switch to Restricted (it got the rotation, not the
+    /// `Access` entry) still writes unsealed: the owner drops it and re-sends the
+    /// setting, once per signer per window; the member then seals.
+    #[wasm_bindgen_test]
+    fn a_member_that_missed_the_switch_to_restricted_is_sent_the_access_entry() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[102; 32]), topic());
+        let mut m = Auth::load(DeviceKey::from_seed(&[103; 32]), topic());
+        claim_and_grant(&mut a, &mut m, &mut []);
+        deliver(&a.set_access(AccessMode::LinkViewer).unwrap(), &mut m);
+        let r = a.set_access(AccessMode::Restricted).unwrap();
+        for msg in r.send.iter().filter(|x| matches!(x, MeshMsg::Epoch(_))) {
+            m.accept(dup(msg)); // the Trust(Access) frame is lost
+        }
+        assert_eq!(m.mode(), AccessMode::LinkViewer);
+        let leak = m.sign(lww("leak")).unwrap();
+        assert!(matches!(leak, MeshMsg::SignedSync(_)), "it still writes unsealed");
+        let got = a.accept(dup(&leak));
+        assert!(got.apply.is_empty(), "the owner drops the unsealed write");
+        assert!(got.send.iter().any(|x| matches!(x, MeshMsg::Trust(TrustEntry::Access { mode: AccessMode::Restricted, .. }))));
+        assert!(a.accept(leak).send.is_empty(), "rate-limited per signer");
+        deliver(&got, &mut m);
+        assert_eq!(m.mode(), AccessMode::Restricted);
+        assert!(matches!(m.sign(lww("ok")), Some(MeshMsg::Sealed(_))));
+    }
+
+    /// An `Access` entry whose signer isn't an Admin waits in the log's buffer: it is
+    /// neither re-sent in the catch-up nor persisted.
+    #[wasm_bindgen_test]
+    fn waiting_access_entries_are_not_resent() {
+        let mut a = Auth::load(DeviceKey::from_seed(&[104; 32]), riftpipe_core::crypto::generate_secret());
+        a.lock_as_author().unwrap();
+        a.add_trust(DeviceKey::from_seed(&[105; 32]).set_access(AccessMode::LinkEditor, 1, [1; 16]));
+        assert_eq!(a.mode(), AccessMode::Restricted);
+        assert!(!a.catchup().iter().any(|x| matches!(x, MeshMsg::Trust(TrustEntry::Access { .. }))));
+        let reloaded = Auth::load(DeviceKey::from_seed(&[104; 32]), a.topic);
+        assert!(!reloaded.entries.iter().any(|x| matches!(x, TrustEntry::Access { .. })), "not persisted");
+    }
+
+    /// A sibling tab's dial change arrives through its `storage` event: this tab
+    /// switches mode and re-sends its state in the new format.
+    #[wasm_bindgen_test]
+    fn sibling_tab_access_change_arrives_via_storage() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let mut tab1 = Auth::load(DeviceKey::from_seed(&[101; 32]), topic);
+        tab1.lock_as_author().unwrap();
+        let mut tab2 = Auth::load(DeviceKey::from_seed(&[101; 32]), topic);
+        assert_eq!(tab2.mode(), AccessMode::Restricted);
+        tab1.set_access(AccessMode::LinkViewer).unwrap();
+        let tk = trust_store_key(&topic);
+        let acc = tab2.sync_from_storage(&tk, &local_storage().unwrap().get_item(&tk).unwrap().unwrap());
+        assert_eq!(tab2.mode(), AccessMode::LinkViewer);
+        assert!(acc.send_full_state, "the dial moved: full state in the new format");
     }
 
     /// A wrapped member whose auth catch-up got lost keeps asking: the owner

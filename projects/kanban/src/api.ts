@@ -17,6 +17,7 @@ import {
   lockBoard,
   grantDevice,
   revokeDevice,
+  setBoardAccess,
   boardMembers,
   requestAccess,
   pendingRequests,
@@ -78,8 +79,9 @@ export * from "./history.ts";
 //   riftpipe.pendingRequests()   → author-only: who's asking [{device,name,safety}]
 //   riftpipe.grantDevice(id)     → author-only: approve a device to write
 //   riftpipe.revokeDevice(id)    → admin-only: remove a device (rotates the read key)
+//   riftpipe.setBoardAccess(mode)  → admin-only: "restricted" | "viewer" | "editor"
 //   riftpipe.boardMembers()      → authorized devices [{device,role,founder,me}]
-//   riftpipe.authState()         → { locked, device, authorized, isAuthor, author, requested, canRead, epoch, isAdmin, passkeys, passkeyHere }
+//   riftpipe.authState()         → { locked, device, authorized, isAuthor, author, requested, canRead, canWrite, access, epoch, isAdmin, passkeys, passkeyHere }
 //   riftpipe.passkeySupported()  → can this page use passkey device-linking (secure domain origin)?
 //   riftpipe.claimWithPasskey()  → claim the board (if unclaimed) and register a passkey — no approve click for other devices
 //   riftpipe.linkWithPasskey()   → join a claimed board by asserting its registered passkey — no approve click
@@ -93,6 +95,8 @@ export * from "./history.ts";
 //   riftpipe.restoreQuarantine(paths)  → move them into this board (skips existing paths)
 //   riftpipe.walAppend(path, line)     → append one line to a *.wal log (true = sent live)
 //   riftpipe.walEntries(path)          → a *.wal log's entries [{writer,seq,payload}] in agreed order
+/** The general-access dial: who can open the board with just its link. */
+export type AccessMode = "restricted" | "viewer" | "editor";
 export type AuthState = {
   locked: boolean;
   device: string;
@@ -101,6 +105,8 @@ export type AuthState = {
   author: string;
   requested: boolean;
   canRead: boolean;
+  access: AccessMode;
+  canWrite: boolean;
   epoch: number;
   isAdmin: boolean;
   passkeys: number;
@@ -115,6 +121,7 @@ export const auth = {
   pending: (): PendingRequest[] => JSON.parse(pendingRequests()),
   grantDevice: (id: string): boolean => grantDevice(id),
   revokeDevice: (id: string): boolean => revokeDevice(id),
+  setAccess: (m: AccessMode): boolean => setBoardAccess(m),
   members: (): Member[] => JSON.parse(boardMembers()),
   state: (): AuthState => JSON.parse(authState()),
   passkeySupported: (): boolean => passkeySupported(),
@@ -130,6 +137,7 @@ export const auth = {
   pendingRequests: () => JSON.parse(pendingRequests()),
   grantDevice: (id: string) => grantDevice(id),
   revokeDevice: (id: string) => revokeDevice(id),
+  setBoardAccess: (m: string) => setBoardAccess(m),
   boardMembers: () => JSON.parse(boardMembers()),
   authState: () => JSON.parse(authState()),
   readEvents: () => readEvents(),

@@ -29,6 +29,23 @@ async function addCard(page, title) {
   await input.fill(title);
   await input.press("Enter");
 }
+// The synced tree (not the UI — a non-member's board hides its cards): is there a card
+// titled `title`? / write a card through the lib (a non-member's UI has no add-card).
+const libCardId = (page, title) =>
+  page.evaluate(async (t) => {
+    for (const id of await window.riftpipe.listDir("tickets")) {
+      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
+      if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
+    }
+    return null;
+  }, title);
+const libHasCard = async (page, title) => (await libCardId(page, title)) !== null;
+const libAddCard = (page, title) =>
+  page.evaluate(async (t) => {
+    const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
+    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+  }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 
 async function waitState(page, pred, ms = 10000) {
@@ -100,15 +117,15 @@ try {
   // 6/7. Remaining members keep syncing post-rotation.
   await addCard(a, "after-revoke");
   await addCard(b, "b-after-revoke");
-  await addCard(c, "c-after-revoke");
+  await libAddCard(c, "c-after-revoke"); // the UI hides add-card from a removed device
   if (!(await waitCard(b, "after-revoke", 10000))) fail("remaining members keep syncing: B should read A's post-rotation card");
   if (!(await waitCard(a, "b-after-revoke", 10000))) fail("remaining members keep syncing: A should read B's post-rotation card");
   console.log("✓ A and B keep syncing after the rotation");
 
   // 8. C must not decrypt anything new; A and B must not see C's write.
   await wait(4000);
-  if (await hasCard(c, "after-revoke")) fail("revoked C must not decrypt A's post-rotation card");
-  if (await hasCard(c, "b-after-revoke")) fail("revoked C must not decrypt B's post-rotation card");
+  if (await libHasCard(c, "after-revoke")) fail("revoked C must not decrypt A's post-rotation card");
+  if (await libHasCard(c, "b-after-revoke")) fail("revoked C must not decrypt B's post-rotation card");
   if (await hasCard(a, "c-after-revoke")) fail("revoked C's write must not reach A");
   if (await hasCard(b, "c-after-revoke")) fail("revoked C's write must not reach B");
   console.log("✓ revoked C neither reads post-rotation content nor writes anything that lands");

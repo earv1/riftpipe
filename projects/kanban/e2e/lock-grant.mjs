@@ -38,6 +38,23 @@ async function addCard(page, title) {
   await input.fill(title);
   await input.press("Enter");
 }
+// The synced tree (not the UI — a non-member's board hides its cards): is there a card
+// titled `title`? / write a card through the lib (a non-member's UI has no add-card).
+const libCardId = (page, title) =>
+  page.evaluate(async (t) => {
+    for (const id of await window.riftpipe.listDir("tickets")) {
+      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
+      if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
+    }
+    return null;
+  }, title);
+const libHasCard = async (page, title) => (await libCardId(page, title)) !== null;
+const libAddCard = (page, title) =>
+  page.evaluate(async (t) => {
+    const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
+    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+  }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 
 const browser = await chromium.launch({ headless: true });
@@ -80,11 +97,11 @@ try {
 
   await addCard(a, "owner-only");
   await wait(3000);
-  if (await hasCard(b, "owner-only")) fail("claimed: un-approved B must NOT read the owner's new card");
+  if (await libHasCard(b, "owner-only")) fail("claimed: un-approved B must NOT read the owner's new card");
   console.log("✓ claimed: B cannot read the owner's new card");
 
   // B's write must be rejected by A now.
-  await addCard(b, "blocked-write");
+  await libAddCard(b, "blocked-write"); // the UI hides add-card from a non-member
   await wait(3000);
   if (await hasCard(a, "blocked-write")) fail("claimed: un-granted B's card must NOT reach A");
   console.log("✓ claimed: un-granted B's write was rejected by A");

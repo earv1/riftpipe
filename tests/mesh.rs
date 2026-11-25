@@ -1276,3 +1276,256 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
     std::fs::remove_dir_all(&da).ok();
     std::fs::remove_dir_all(&db).ok();
 }
+
+/// Poll `dir`'s `.riftpipe-auth.json` until `pred` holds (or BUDGET passes).
+async fn wait_state(dir: &std::path::Path, what: &str, pred: impl Fn(&serde_json::Value) -> bool) {
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            if riftpipe::sync::control::read_state(dir).is_some_and(|s| pred(&s)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {what}"));
+}
+
+/// The general-access dial's **Viewer** mode over the real mesh: a plain link-holder
+/// and an identity that isn't a member both read the founder's board, but only the
+/// member's write lands anywhere; the non-member asks to edit, is approved through the
+/// control file, and from then on its writes land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewer_mesh_link_holders_read_only_members_write() {
+    use riftpipe_core::epoch::AccessMode;
+    use riftpipe_core::identity::{DeviceKey, Role};
+    let (df, db, dl, dx) = (dir("vw-founder"), dir("vw-member"), dir("vw-link"), dir("vw-x"));
+    let secret = riftpipe_core::crypto::generate_secret();
+    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host_addr = dialable_addr(&host).await;
+    let b_id = DeviceKey::from_seed(&[82u8; 32]).id();
+    let x_id = DeviceKey::from_seed(&[83u8; 32]).id();
+
+    let (_tx_f, mut rx_f) = push_file(&df, "board.bin", b"for everyone");
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_l, mut rx_l) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_x, mut rx_x) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+
+    let df_task = df.clone();
+    let f_task = tokio::spawn(async move {
+        let founder = DeviceKey::from_seed(&[81u8; 32]);
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[81u8; 32]), true);
+        peer.add_trust(founder.genesis());
+        peer.add_trust(founder.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
+        peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
+        let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_f, false).await;
+    });
+    let (db_task, addr_b) = (db.clone(), host_addr.clone());
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[82u8; 32]), true);
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+    });
+    let (dl_task, addr_l) = (dl.clone(), host_addr.clone());
+    let l_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_l, &dl_task, &mut peer, &mut rx_l, false).await;
+    });
+    let (dx_task, addr_x) = (dx.clone(), host_addr.clone());
+    let x_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[83u8; 32]), true);
+        peer.set_request_name("x");
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_x, &dx_task, &mut peer, &mut rx_x, false).await;
+    });
+
+    wait_for(&[db.join("board.bin"), dl.join("board.bin"), dx.join("board.bin")], "everyone with the link reads").await;
+
+    std::fs::write(dl.join("l.bin"), b"link-holder").unwrap();
+    tx_l.send(dl.join("l.bin")).unwrap();
+    std::fs::write(dx.join("x.bin"), b"non-member").unwrap();
+    tx_x.send(dx.join("x.bin")).unwrap();
+    std::fs::write(db.join("b.bin"), b"member").unwrap();
+    tx_b.send(db.join("b.bin")).unwrap();
+    wait_for(&[df.join("b.bin"), dl.join("b.bin"), dx.join("b.bin")], "a member's write reaches everyone").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for d in [&df, &db] {
+        assert!(!d.join("l.bin").exists(), "a link-holder's write landed on {}", d.display());
+        assert!(!d.join("x.bin").exists(), "a non-member's write landed on {}", d.display());
+    }
+
+    let x_hex = hex(&x_id);
+    wait_state(&df, "X asked to edit", |s| {
+        s["requests"].as_array().is_some_and(|a| a.iter().any(|r| r["device"] == x_hex.as_str()))
+    })
+    .await;
+    riftpipe::sync::control::append(&df, "approve", &x_hex).unwrap();
+    wait_state(&df, "X is a member", |s| {
+        s["members"].as_array().is_some_and(|a| a.iter().any(|m| m["device"] == x_hex.as_str()))
+    })
+    .await;
+    std::fs::write(dx.join("x2.bin"), b"approved").unwrap();
+    tx_x.send(dx.join("x2.bin")).unwrap();
+    wait_for(&[df.join("x2.bin")], "an approved device's write lands").await;
+
+    for t in [f_task, b_task, l_task, x_task] {
+        t.abort();
+    }
+    for d in [&df, &db, &dl, &dx] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// Moving the dial on a live board: Restricted → Viewer gives a plain link-holder
+/// the existing content at once; Viewer → Restricted rotates the epoch and blinds it
+/// again; Restricted → Editor lets it write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_dial_transitions_gain_then_lose_link_read() {
+    use riftpipe_core::identity::{DeviceKey, Role};
+    let (df, db, dl) = (dir("ad-founder"), dir("ad-member"), dir("ad-link"));
+    let secret = riftpipe_core::crypto::generate_secret();
+    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host_addr = dialable_addr(&host).await;
+    let b_id = DeviceKey::from_seed(&[85u8; 32]).id();
+
+    let (tx_f, mut rx_f) = push_file(&df, "f1.bin", b"before");
+    let (_tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_l, mut rx_l) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+
+    let df_task = df.clone();
+    let f_task = tokio::spawn(async move {
+        let founder = DeviceKey::from_seed(&[84u8; 32]);
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[84u8; 32]), true);
+        peer.add_trust(founder.genesis());
+        peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
+        let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_f, false).await;
+    });
+    let (db_task, addr_b) = (db.clone(), host_addr.clone());
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[85u8; 32]), true);
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+    });
+    let (dl_task, addr_l) = (dl.clone(), host_addr.clone());
+    let l_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_l, &dl_task, &mut peer, &mut rx_l, false).await;
+    });
+
+    wait_for(&[db.join("f1.bin")], "the member reads").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!dl.join("f1.bin").exists(), "restricted: a link-holder reads nothing");
+
+    riftpipe::sync::control::append(&df, "access", "viewer").unwrap();
+    wait_state(&df, "the founder is on viewer", |s| s["access"] == "viewer").await;
+    wait_for(&[dl.join("f1.bin")], "pre-existing content reaches the new reader").await;
+
+    riftpipe::sync::control::append(&df, "access", "restricted").unwrap();
+    wait_state(&df, "restricted again, rotated", |s| {
+        s["access"] == "restricted" && s["epoch"].as_u64() >= Some(2)
+    })
+    .await;
+    std::fs::write(df.join("f2.bin"), b"after").unwrap();
+    tx_f.send(df.join("f2.bin")).unwrap();
+    wait_for(&[db.join("f2.bin")], "the member reads the post-switch write").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!dl.join("f2.bin").exists(), "restricted again: the link-holder is blind");
+
+    riftpipe::sync::control::append(&df, "access", "editor").unwrap();
+    wait_state(&df, "the founder is on editor", |s| s["access"] == "editor").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::write(dl.join("l.bin"), b"anyone edits").unwrap();
+    tx_l.send(dl.join("l.bin")).unwrap();
+    wait_for(&[df.join("l.bin")], "editor: the link-holder's write lands").await;
+
+    for t in [f_task, b_task, l_task] {
+        t.abort();
+    }
+    for d in [&df, &db, &dl] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// A revoke on a Viewer board still rotates the epoch; the revoked member is left a
+/// plain link-holder (its writes are dropped, it still reads) until the board goes
+/// Restricted, which rotates again and blinds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewer_mesh_revoked_member_loses_write_then_read() {
+    use riftpipe_core::epoch::AccessMode;
+    use riftpipe_core::identity::{DeviceKey, Role};
+    let (df, db, dc) = (dir("vr-founder"), dir("vr-member"), dir("vr-revoked"));
+    let secret = riftpipe_core::crypto::generate_secret();
+    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host_addr = dialable_addr(&host).await;
+    let b_id = DeviceKey::from_seed(&[87u8; 32]).id();
+    let c_id = DeviceKey::from_seed(&[88u8; 32]).id();
+
+    let (tx_f, mut rx_f) = push_file(&df, "v1.bin", b"viewer one");
+    let (_tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+
+    let df_task = df.clone();
+    let f_task = tokio::spawn(async move {
+        let founder = DeviceKey::from_seed(&[86u8; 32]);
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[86u8; 32]), true);
+        peer.add_trust(founder.genesis());
+        peer.add_trust(founder.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
+        peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
+        peer.add_trust(founder.grant(c_id, Role::Member, [2u8; 16]));
+        let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_f, false).await;
+    });
+    let (db_task, addr_b) = (db.clone(), host_addr.clone());
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[87u8; 32]), true);
+        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+    });
+    let (stop_c, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
+    let (dc_task, addr_c) = (dc.clone(), host_addr.clone());
+    let c_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[88u8; 32]), true);
+        tokio::select! {
+            _ = riftpipe::sync::mesh::join_and_run(secret, addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = stop_c_rx => {}
+        }
+        peer
+    });
+
+    wait_for(&[db.join("v1.bin"), dc.join("v1.bin")], "both members read").await;
+
+    riftpipe::sync::control::append(&df, "revoke", &hex(&c_id)).unwrap();
+    wait_state(&df, "the revoke rotated (viewer mode too)", |s| s["epoch"].as_u64() >= Some(2)).await;
+
+    std::fs::write(dc.join("c.bin"), b"revoked write").unwrap();
+    tx_c.send(dc.join("c.bin")).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!df.join("c.bin").exists(), "a revoked member's write is dropped by the founder");
+    assert!(!db.join("c.bin").exists(), "a revoked member's write is dropped by the member");
+
+    std::fs::write(df.join("v2.bin"), b"viewer two").unwrap();
+    tx_f.send(df.join("v2.bin")).unwrap();
+    wait_for(&[dc.join("v2.bin")], "a revoked member still reads a viewer board").await;
+
+    riftpipe::sync::control::append(&df, "access", "restricted").unwrap();
+    wait_state(&df, "restricted, rotated again", |s| s["epoch"].as_u64() >= Some(3)).await;
+    std::fs::write(df.join("r.bin"), b"restricted").unwrap();
+    tx_f.send(df.join("r.bin")).unwrap();
+    wait_for(&[db.join("r.bin")], "the member reads after the switch").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!dc.join("r.bin").exists(), "the revoked member is blind once the board is restricted");
+
+    let _ = stop_c.send(());
+    let c_peer = c_task.await.unwrap();
+    assert!(c_peer.epoch_held() < Some(2), "C was never wrapped into a post-revoke epoch");
+    assert!(c_peer.epoch_known() >= Some(3), "C saw both rotations");
+
+    f_task.abort();
+    b_task.abort();
+    for d in [&df, &db, &dc] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}

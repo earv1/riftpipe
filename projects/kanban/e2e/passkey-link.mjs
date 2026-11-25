@@ -33,6 +33,23 @@ async function addCard(page, title) {
   await input.fill(title);
   await input.press("Enter");
 }
+// The synced tree (not the UI — a non-member's board hides its cards): is there a card
+// titled `title`? / write a card through the lib (a non-member's UI has no add-card).
+const libCardId = (page, title) =>
+  page.evaluate(async (t) => {
+    for (const id of await window.riftpipe.listDir("tickets")) {
+      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
+      if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
+    }
+    return null;
+  }, title);
+const libHasCard = async (page, title) => (await libCardId(page, title)) !== null;
+const libAddCard = (page, title) =>
+  page.evaluate(async (t) => {
+    const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
+    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+  }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 
 async function waitState(page, pred, ms = 10000) {
@@ -89,14 +106,14 @@ try {
   // Keychain / Google Password Manager).
   await vb.cdp.send("WebAuthn.addCredential", { authenticatorId: vb.authenticatorId, credential: credentials[0] });
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await b.waitForSelector(".columns", { timeout: 20000 });
   const bBefore = await waitState(b, (s) => s.locked && !s.authorized && s.passkeyHere, 15000);
   if (!(bBefore.locked && !bBefore.authorized && bBefore.passkeyHere)) {
     fail(`B should see a claimed board, no access, with a passkey usable here, got ${JSON.stringify(bBefore)}`);
   }
   const bId = bBefore.device;
   await wait(2000);
-  if (await hasCard(b, "before-link")) fail("B must not read sealed content before it links");
+  if (await libHasCard(b, "before-link")) fail("B must not read sealed content before it links");
   console.log(`✓ B sees the claimed board, no access, passkey link offered (device ${bId.slice(0, 10)}…)`);
 
   // 5. B links with the passkey — no approve click on A.
