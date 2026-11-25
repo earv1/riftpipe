@@ -29,7 +29,7 @@ use riftpipe_core::epoch::{AccessMode, AuthResend, EpochBook, Ingested, OpenErro
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::sync::{
-    is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
+    is_record_path, is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
 };
 
 use crate::net::{anyerr, Result, Sink, Source};
@@ -1103,6 +1103,18 @@ impl TreePeer {
         if let SyncMsg::Delete { path, .. } = &msg {
             let full = dir.join(path);
             if !escapes(path) && !hidden(path) && self.seen.contains_key(path) {
+                let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
+                if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
+                    replies.extend(self.local_change(&full, dir));
+                }
+            }
+        }
+        // Likewise a row (`Record`) arriving for a `row.toml` edited on disk but not reported yet:
+        // record that edit first, so the per-field merge keeps it instead of the merged write
+        // overwriting it (its fields then also reach the sender, as a reply).
+        if let SyncMsg::Record { path, .. } = &msg {
+            let full = dir.join(path);
+            if is_record_path(path) && !escapes(path) && !hidden(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_change(&full, dir));
@@ -2902,6 +2914,41 @@ mod tests {
         assert_eq!(version(&s3, "b"), version(&s1, "b"), "the untouched field keeps its stamp");
         assert!(version(&s3, "a") > version(&s1, "a"), "the offline edit is re-stamped");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A row arriving for a `row.toml` edited on disk but not yet reported keeps that edit: the
+    /// local edit is recorded first, so the merged file holds both fields (and the sender gets ours).
+    #[test]
+    fn row_merge_keeps_an_unreported_local_field_edit() {
+        let (da, db) = (dir("row-unreported-a"), dir("row-unreported-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        write_row(&da, "column = \"Todo\"\ndone = false\n");
+        b.apply_and_persist(a.local_change(&da.join(ROW_P), &da).unwrap(), &db);
+
+        write_row(&db, "column = \"Todo\"\ndone = true\n"); // the watcher hasn't reported it yet
+        write_row(&da, "column = \"Doing\"\ndone = false\n");
+        let ma = a.local_change(&da.join(ROW_P), &da).unwrap();
+        let replies = b.apply_and_persist(ma, &db);
+        assert_eq!(std::fs::read_to_string(db.join(ROW_P)).unwrap(), "column = \"Doing\"\ndone = true\n");
+        let mine = replies.into_iter().find(|m| matches!(m, SyncMsg::Record { .. })).expect("b's edit goes back out");
+        a.apply_and_persist(mine, &da);
+        assert_eq!(std::fs::read_to_string(da.join(ROW_P)).unwrap(), "column = \"Doing\"\ndone = true\n");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// A row arriving for a `row.toml` created on disk but never reported merges with it too.
+    #[test]
+    fn row_merge_keeps_an_unreported_new_row() {
+        let (da, db) = (dir("row-unreported-new-a"), dir("row-unreported-new-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        write_row(&da, "column = \"Todo\"\n");
+        write_row(&db, "done = true\n");
+        let ma = a.local_change(&da.join(ROW_P), &da).unwrap();
+        b.apply_and_persist(ma, &db);
+        assert_eq!(std::fs::read_to_string(db.join(ROW_P)).unwrap(), "column = \"Todo\"\ndone = true\n");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
     }
 
     /// Deleting a row's file on one tree peer removes it on the other.
