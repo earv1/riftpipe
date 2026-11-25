@@ -7,7 +7,7 @@ join a folder an app hosts (e.g. a browser board) as a live file tree.
 
 | Script | Mode | Status | What it syncs |
 |--------|------|--------|---------------|
-| [`folder.sh`](folder.sh) | folder | works | a directory tree — `*.md` merges as a CRDT, the rest last-writer-wins |
+| [`folder.sh`](folder.sh) | folder | works | a directory tree — `*.md` merges as a CRDT, `*.png` tile-merges (64×64 tiles, concurrent edits to different tiles both survive), the rest last-writer-wins |
 | [`db.sh`](db.sh) | db | planned | a write-ahead log — frames linearized into one order (`wal-db`) |
 
 Both use the same generic verbs:

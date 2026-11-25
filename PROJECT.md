@@ -80,7 +80,8 @@ src/:
   mesh (the iroh-gossip mesh driver — joins browser share links)
   - `strategy` — the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, DESIGN §17)
   - `algo/`  — concrete algorithms: text_crdt, rsync, wal (real; wal's core
-    primitive is `riftpipe_core::wal`), lww_record (per-key LWW), image (stub)
+    primitive is `riftpipe_core::wal`), lww_record (per-key LWW), image (PNG
+    tile merge over `riftpipe_core::image`)
   - `backing` — where bytes live: FileBacking vs MemoryBacking + MemoryRegistry (§17.5)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
 - `monitor/` — metrics (one-line status to a file for tmux; connection-kind detection), process (the in-memory `process` sidecar: size+hash for all RAM resources, §17.6)
@@ -193,6 +194,14 @@ src/:
   (`nvim/test/`, `tests/nvim_bridge.rs`); npm `PipeSession { proto: 2 }` /
   `onMessage`. Details: DESIGN §15, roadmap item 22.
 
+- **Images + kanban sketch** (branch `image-canvas`, `PROTOCOL_VERSION` 7):
+  `core::image::TileImage` (PNG → 64×64 per-tile LWW, canonical re-encode);
+  folder `algo = "image"`; boards carry `.png` as tile images on the strategy
+  channel (`DurableKind::Image`); binary-safe browser file API
+  (`readFileBytes`/`writeFileBytes`); kanban attachments + a collaborative
+  per-card sketch (per-writer stroke logs `canvas/<writer>.md`). Details:
+  DESIGN §17.4, roadmap item 23; e2e `run-sketch.sh`, `run-image-merge.sh`.
+
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is
   [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). The
@@ -211,8 +220,8 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
 1. ~~Finish `wal-db`~~ — *done:* core primitive + the real `Kind::WalDb`
    folder-mode adapter (postcard-framed frames, push + reconcile, linearized
    materialization). Remaining design nuance lives in the roadmap.
-2. **Implement `image`** (tile merge) — eg-walker is the wrong granularity for
-   pixels.
+2. ~~**Implement `image`**~~ — *done* (PNG tile merge, folder + boards,
+   protocol v7; roadmap item 23).
 3. ~~**Per-resource backing in the manifest**~~ — *done* (roadmap item 18).
 4. ~~**Phase 2 nvim bridge**~~ — *done* (branch nvim-phase2).
 5. Robustness: rsync v1 caveat (Copy references advertiser's blocks — stale-basis

@@ -120,7 +120,13 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
   channel; cursors/avatars are decorations, never part of the text/file model).
 - ~~**History view** over `readEvents()`~~ *(done — board-wide Activity panel
   + per-card History; see Status)*.
-- **Attachments UI** — drop/upload into `attachments/`; rsync carries the bytes.
+- ~~**Attachments UI**~~ *(done — upload/preview/download/delete in the card
+  drawer, `attachments/`; a `.png` merges per 64×64 tile, other binaries LWW)*.
+- ~~**Sketch canvas**~~ *(done — a collaborative per-card sketch,
+  `canvas/<writer>.md` per-writer stroke logs: pen, colour, width, whole-stroke
+  eraser, session undo, live in-progress strokes, PNG export / save to the card)*.
+  Not planned for now: redo, pixel eraser, shapes/text, pan/zoom, more than one
+  canvas per card, compaction of old per-writer files.
 - **Per-field `meta.toml` merge** — a future `lww-record` Syncer doing *per-key*
   LWW (each key carries a lamport+site; merge takes the max per key) so concurrent
   edits to *different* fields of the *same* card both survive. Whole-file rsync

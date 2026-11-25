@@ -35,8 +35,10 @@ board/
     <id>/
       card.md                    # "# Title" + markdown description
       meta.toml                  # column, position, done   (structural fields)
-      comments/<ts>-<author>.md  # one file per comment (planned)
-      attachments/*              # arbitrary files (planned)
+      comments/<ts>-<author>.md  # one file per comment
+      attachments/*              # uploaded files; a .png tile-merges (64×64 tiles),
+                                 # other binaries are last-writer-wins
+      canvas/<writer>.md         # the card's sketch: one stroke log per page session
   events/<device-id>.jsonl       # append-only event log, one file per device
 ```
 
@@ -97,5 +99,8 @@ copies converged (folder mode) — the board is just files either way.
 ## Status
 Vertical slice: columns, add card, move (←/→), toggle done, live refresh —
 running fully in-browser (wasm + OPFS + gossip mesh), deployed on GitHub Pages.
-Drag-and-drop, comments UI, attachments, and a history view are next
+Comments, card attachments (upload/preview/download/delete; concurrent edits to
+different tiles of a `.png` both survive), a collaborative per-card sketch
+(pen, colour, width, eraser, undo, live peer strokes, PNG export / save to the
+card) and a history view are in; drag-and-drop is next
 ([`docs/planned.md`](docs/planned.md)).

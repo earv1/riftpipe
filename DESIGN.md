@@ -572,7 +572,7 @@ detects the drop, and re-syncs the returning peer.
 
 ---
 
-## 17. Folders & pluggable sync algorithms (IMPLEMENTED — text-crdt, rsync, wal-db, lww-record; image is a stub)
+## 17. Folders & pluggable sync algorithms (IMPLEMENTED — text-crdt, rsync, wal-db, lww-record, image)
 
 riftpipe began as one document with one CRDT. The next step is a **folder**: a
 tree of heterogeneous resources where *different files want different sync
@@ -600,8 +600,9 @@ SyncStrategy`, nothing else. It is object-safe so heterogeneous resources can
 share one link in a `HashMap<ResourceId, Box<dyn SyncStrategy>>`.
 
 `Kind`: `text-crdt` (done) · `rsync-file` (done) · `wal-db` (done) ·
-`lww-record` (done) · `image` (stub). The stub `todo!()`s its sync methods so
-a misconfigured manifest fails loudly, never silently corrupts.
+`lww-record` (done) · `image` (done, PNG tile merge — §17.4). A kind that
+isn't implemented is skipped with a warning (`Kind::is_implemented`), so a
+misconfigured manifest fails loudly, never silently corrupts.
 
 ### 17.2 rsync (IMPLEMENTED)
 
@@ -645,14 +646,48 @@ from the sync loop (a ~1s side-car task, like the metrics file): `cat` it
 whenever. Modeled on §14.2's "tmux is the compositor" — riftpipe writes a file,
 something else reads it.
 
-### 17.3 / 17.4 wal-db (IMPLEMENTED — roadmap item 6) & image (PLANNED)
+### 17.3 wal-db (IMPLEMENTED — roadmap item 6)
 
 - **wal-db** — append-only log: `state_vector` = per-writer highest-seq offset
   map; `delta_since` = missing frames; `merge` = append in writer order.
   Convergence is "union of frames," no rewrite. Compaction layered on top.
-- **image** — codec-aware tile merge: decode to a tile grid, each tile an
-  independently-versioned cell; ship/composite changed tiles. Text CRDT ops are
-  the wrong granularity for pixels.
+
+### 17.4 image (IMPLEMENTED)
+
+Codec-aware tile merge for **PNG** (`core::image`, used by folder mode's
+`algo = "image"` and by the tree/mesh dialect for every `.png`). Text CRDT ops
+are the wrong granularity for pixels, and whole-file LWW loses one side of two
+concurrent edits to different parts of a picture.
+
+- **Codec** — the pure-Rust `png` crate (wasm-clean). Every PNG is decoded to
+  RGBA8 (palettes expanded, low bit depths scaled up, 16-bit stripped, alpha
+  added) and re-encoded canonically (RGBA8, `Compression::Balanced`,
+  `Filter::Adaptive`), so every peer writes byte-identical merged files.
+- **Tile model** (`TileImage`) — 64×64 tiles, each a last-writer-wins
+  register stamped `(version, blake3-16(tile pixels))`: higher version wins,
+  ties go to the larger hash (the `rsync.rs` / `lww_record.rs` convention).
+  Versions come from one Lamport clock per image (a local edit stamps
+  clock+1; merges raise the clock to the highest version seen). The size
+  `(w, h)` is its own LWW register; tiles outside the current size are kept
+  but hidden. `observe` bumps only tiles whose visible pixels changed, so
+  re-observing the canonical write-back is a no-op.
+- **Wire** — a delta is a postcard `Patch { clock, dims?, tiles: [(tx, ty,
+  version, 64×64 tile PNG)] }`: only the changed tiles, each a tiny PNG. The
+  state advertisement is `ImageSv` (append-only enum, pinned): `Digest`
+  (16 bytes over every stamp — cheap "are we equal?") or `Grid` (every
+  tile's stamp — the peer diffs it and sends exactly the tiles it is ahead on).
+- **Fingerprint** — `blake3("riftpipe/image/v1\0" ‖ w ‖ h ‖ RGBA)`: a hash of
+  the pixels, independent of the encoder (what delete judgement compares).
+- **Limits** — PNG only: JPEG/WebP/GIF stay whole-file (rsync-file in folder
+  mode, LWW in boards; re-encoding JPEG would lose quality on every merge);
+  APNG is rejected (re-encoding would drop the animation); ancillary chunks
+  (tEXt, iCCP, gAMA, pHYs) are dropped when a merge rewrites the file; size
+  caps ≤ 16384 px a side, ≤ 16,777,216 px, decoder memory ≤ 96 MiB; an
+  undecodable file is not synced (folder mode warns once, the tree driver
+  prints `not a decodable PNG — not synced`); per-tile LWW means two
+  concurrent edits inside **one** tile pick a winner (no per-pixel merge);
+  folder mode doesn't persist strategy state across restarts (shared with
+  rsync: a restarted peer's stamps start over).
 
 ### 17.7 Folder mode — wired (CLI)
 
@@ -776,6 +811,32 @@ something else reads it.
   version is `≤` the tombstone's (text is unaffected: a re-created doc has a
   new origin). The file API's `isDeleted(path)` tells a tombstoned path from a
   merely absent one (the kanban leftovers list uses it).
+- **Tree/mesh images (v7)** — boards carry `.png` (`core::sync::is_image_path`,
+  the third part of the single classification rule: text `.md`, image `.png`,
+  else LWW) as `TileImage`s on the **existing** strategy-channel variants —
+  `StratDelta` = a tile patch, `StratAdvert` = an `ImageSv` — which the tree
+  `Syncer` now handles for image paths only (no new wire variants; folder and
+  tree sessions never share a link). A local write ships its changed tiles; a
+  merge writes the canonical PNG back only when the pixels changed. Catch-up
+  is `full_state()` (a full patch per image). Images are not part of
+  `compare_hello`: repair is **Hello-drawn** — every Hello is answered with a
+  `Digest` per held image; a peer that differs replies with its `Grid`, which
+  draws the tiles it lacks (and its own missing ones back), so a dropped tile
+  delta heals within one anti-entropy interval (the sender's `generation`
+  bump marks anti-entropy changed). Deletes are judged by **fingerprint**
+  (`seen`), not the tile clock; a tombstoned peer keeps the deleted image, and
+  a stale copy answered back to it that its kept image **dominates** only adds
+  its fingerprint to `seen` and re-asserts the `Delete`, which the holder then
+  accepts (one extra round); a patch carrying something new revives the union.
+  Re-creating a tombstoned image starts a fresh image whose clock is past the
+  deleted one's. Durable records gain `DurableKind::Image { state,
+  superseded }` (APPENDED, index 5); a v6 `Lww` record for a `.png` is
+  dropped (the file is treated as new). The native tree driver observes an
+  unscanned edit before applying an arriving tile patch (like before a
+  `Delete`), so the merge's write-back can't overwrite it. `PROTOCOL_VERSION`
+  6 → 7: a v6 peer ignores the strategy messages and still sends `Lww` for its
+  `.png` writes, which v7 ignores, so images don't sync across v6/v7 — the
+  bump surfaces that.
 - **Liveness** — a 15s recv-idle timeout (`folder::RECV_IDLE_TIMEOUT`) treats
   a peer that sends nothing for that long as dead and reconnects, even if the
   transport never reports a close; every heartbeat (5s) now starts with a
@@ -786,5 +847,5 @@ Verified end-to-end over loopback: a text file (text-crdt) and a binary blob
 (rsync) sync into a nested subdir A→B with discovery; a live edit on one side
 converges to the other; memory mode surfaces resources in the `process` file.
 
-**Still to come:** implement `wal-db` and `image`; per-resource backing choice in
+**Still to come:** implement `wal-db`; per-resource backing choice in
 the manifest (memory vs file per glob); Phase 2 granular nvim edits (§15/§16).

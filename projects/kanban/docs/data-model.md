@@ -19,7 +19,9 @@ code. (For why not SQLite/cr-sqlite, see
       comments/
         <ts>-<author>.md         # one file per comment
       attachments/
-        <whatever>               # arbitrary attached files
+        <whatever>               # arbitrary attached files (a .png tile-merges)
+      canvas/
+        <writer>.md              # one sketch stroke log per writer (page session)
   events/
     <device-id>.jsonl            # append-only event log, one file per device
 ```
@@ -36,7 +38,9 @@ They want **opposite** merge behavior, and we already have both algorithms:
 | `card.md` | title + description (prose) | **text-crdt** | concurrent edits *merge* char-level |
 | `comments/*.md` | one comment each | **text-crdt** | + each is its own file → **conflict-free** |
 | `meta.toml` | scalars: `column`, `position`, `done`, `labels` | **rsync** (LWW) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins |
-| `attachments/**` | binaries/opaque | **rsync** | efficient block transfer |
+| `attachments/*.png` | images | **image** (per-tile LWW) | concurrent edits to different 64×64 tiles both survive |
+| `attachments/**` (other) | binaries/opaque | **rsync** | efficient block transfer |
+| `canvas/<writer>.md` | sketch strokes: header + one JSON record per line | **text-crdt** | one writer per file → appends never race; every peer folds all files in Lamport order |
 | `board.md` | column defs + order | **text-crdt** | rarely concurrent; lists merge |
 
 Manifest:
@@ -54,7 +58,13 @@ algo = "text-crdt"
 [[rule]]
 glob = "**/meta.toml"
 algo = "rsync-file"
-# attachments fall to the default (rsync-file)
+[[rule]]
+glob = "**/attachments/*.png"
+algo = "image"
+[[rule]]
+glob = "**/canvas/*.md"
+algo = "text-crdt"
+# other attachments fall to the default (rsync-file)
 ```
 
 ## meta.toml
