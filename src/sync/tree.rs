@@ -25,7 +25,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 
-use riftpipe_core::epoch::{AccessMode, AuthResend, EpochBook, Ingested, OpenError};
+use riftpipe_core::epoch::{board_mode, AccessMode, Admit, AuthResend, EpochBook, Ingested, OpenError, Writer};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::sync::{record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer};
@@ -186,10 +186,13 @@ pub struct TreePeer {
     /// Entry ids already stored (blake3 of the postcard), so replays don't grow
     /// `trust_entries`.
     trust_seen: HashSet<[u8; 32]>,
-    /// The one access switch — see `riftpipe_core::epoch::AccessMode`. `Restricted`
-    /// (`--restricted`) seals content under epoch keys and rejects unsigned or
-    /// unauthorized writes; `LinkEditor` (the default) is the open board.
-    mode: AccessMode,
+    /// Started with --restricted/--access: treat the board as claimed before its trust log
+    /// arrives (nothing goes out unsealed).
+    claimed_hint: bool,
+    /// The mode last acted on (see note_mode_change).
+    last_mode: AccessMode,
+    /// A view-only local edit was held once already (warned).
+    warned_view_only: bool,
     // --- epoch-sealed content (protocol v4, restricted boards) ---
     /// Epoch keys, announces, and wrap targets. `Some` iff an identity is set.
     epochs: Option<EpochBook>,
@@ -278,7 +281,9 @@ impl TreePeer {
             trust: TrustLog::new(),
             trust_entries: Vec::new(),
             trust_seen: HashSet::new(),
-            mode: AccessMode::LinkEditor,
+            claimed_hint: false,
+            last_mode: AccessMode::LinkEditor,
+            warned_view_only: false,
             epochs: None,
             my_request: None,
             no_key_reported: HashSet::new(),
@@ -302,15 +307,16 @@ impl TreePeer {
     /// wrapped devices can open, and writes must be signed by an authorized
     /// device. Open mode (the default) leaves both off.
     pub fn set_identity(&mut self, key: DeviceKey, restricted: bool) {
-        self.mode = if restricted { AccessMode::Restricted } else { AccessMode::LinkEditor };
+        self.claimed_hint = restricted;
         self.epochs = Some(EpochBook::new(&key));
         self.my_request = Some(JoinRequest::create(&key, "cli"));
         self.identity = Some(key);
     }
 
-    /// How this peer gates reads/writes.
+    /// How this peer gates reads/writes: the general-access dial (see
+    /// `riftpipe_core::epoch::board_mode`).
     pub fn mode(&self) -> AccessMode {
-        self.mode
+        board_mode(&self.trust, self.claimed_hint)
     }
 
     /// Seq of the latest epoch this peer has seen announced (held or not).
@@ -375,9 +381,6 @@ impl TreePeer {
             let (Some(key), Some(board)) = (self.identity.as_ref(), self.board) else {
                 return AuthRestore::Skipped;
             };
-            if !self.mode.seals_content() {
-                return AuthRestore::Skipped;
-            }
             let path = auth_store::auth_path(dir, &board);
             auth_store::load(&path, &board, key)
         };
@@ -422,9 +425,6 @@ impl TreePeer {
         let (Some(key), Some(board), Some(book)) = (self.identity.as_ref(), self.board, self.epochs.as_ref()) else {
             return None;
         };
-        if !self.mode.seals_content() {
-            return None;
-        }
         let path = auth_store::auth_path(dir, &board);
         let trust: Vec<TrustEntry> = self.trust_entries.iter().chain(extra).cloned().collect();
         let saved = match auth_store::save(&path, &board, key, &trust, book.announces()) {
@@ -491,6 +491,23 @@ impl TreePeer {
         self.device_id().is_some_and(|id| self.trust.is_authorized(&id))
     }
 
+    /// A link-holder on an Anyone-with-link Viewer board that isn't a member: it reads,
+    /// but its writes are never sent (nobody would accept them).
+    fn view_only(&self) -> bool {
+        self.mode() == AccessMode::LinkViewer && !self.me_authorized()
+    }
+
+    /// The dial moved since we last acted on it: log it once and return true.
+    fn note_mode_change(&mut self) -> bool {
+        let m = self.mode();
+        if m == self.last_mode {
+            return false;
+        }
+        self.last_mode = m;
+        eprintln!("[access] board access is now {} ({})", m.as_str(), m.describe());
+        true
+    }
+
     /// Ingest a trust-log entry (idempotent) and remember it for neighbor
     /// catch-up; a now-authorized device leaves the request list. Returns whether
     /// the log now holds it.
@@ -531,11 +548,12 @@ impl TreePeer {
         trust.chain(book.latest_announces().into_iter().map(MeshMsg::Epoch)).collect()
     }
 
-    /// Our signed join request, while we can't read the board (restricted, and not
-    /// holding the latest epoch key) — broadcast to the whole swarm so an Admin
-    /// (maybe not a direct neighbor) can wrap us in once we're granted.
+    /// Our signed join request, while we can't read or write the board (a claimed board in a
+    /// gated mode, and not holding the latest epoch key) — broadcast to the whole swarm so an
+    /// Admin (maybe not a direct neighbor) can wrap us in once we're granted. On a Viewer board
+    /// this is how a link-holder with an identity asks to edit.
     pub(crate) fn read_request(&self) -> Option<MeshMsg> {
-        if !self.mode.seals_content() || self.epochs.as_ref().is_some_and(|b| b.holds_latest()) {
+        if self.mode() == AccessMode::LinkEditor || self.epochs.as_ref().is_some_and(|b| b.holds_latest()) {
             return None;
         }
         self.my_request.clone().map(MeshMsg::Request)
@@ -544,6 +562,7 @@ impl TreePeer {
     /// Session start (after `seed`): a restricted founder mints epoch 1. The
     /// announces stay in the book and reach peers via `auth_catchup`.
     pub(crate) fn startup(&mut self) -> Vec<MeshMsg> {
+        self.last_mode = self.mode();
         self.maintenance()
     }
 
@@ -551,8 +570,11 @@ impl TreePeer {
     /// identity, else a plain `Sync` (open mode) — then, on a restricted board,
     /// sealed under the current epoch. `None` when restricted and we hold no epoch
     /// key yet (the edit stays in the syncer and goes out with our full state once
-    /// we're wrapped in).
+    /// we're wrapped in), and for anything but a read request while view-only.
     pub(crate) fn sign_mesh(&self, msg: SyncMsg) -> Option<MeshMsg> {
+        if self.view_only() && !msg.is_read_request() {
+            return None;
+        }
         let signed = match &self.identity {
             Some(key) => {
                 let payload = postcard::to_allocvec(&msg).unwrap_or_default();
@@ -560,7 +582,7 @@ impl TreePeer {
             }
             None => MeshMsg::Sync(msg),
         };
-        if self.mode.seals_content() {
+        if self.mode().seals_content() {
             self.epochs.as_ref()?.seal(&signed, &self.trust)
         } else {
             Some(signed)
@@ -573,8 +595,14 @@ impl TreePeer {
     /// so once — the edit stays in the syncer and goes out with our full state when
     /// a (new) epoch key arrives.
     pub(crate) fn sign_local(&mut self, msg: SyncMsg) -> Option<MeshMsg> {
+        if self.view_only() {
+            if !std::mem::replace(&mut self.warned_view_only, true) {
+                eprintln!("[access] this board is view-only for this device (anyone with the link can view; only members edit) — local edits stay on this machine; ask an admin to approve this device to edit");
+            }
+            return None;
+        }
         let out = self.sign_mesh(msg);
-        if out.is_some() || !self.mode.seals_content() {
+        if out.is_some() || !self.mode().seals_content() {
             return out;
         }
         if self.epoch_held().is_none() {
@@ -591,36 +619,45 @@ impl TreePeer {
     }
 
     /// Accept one content message (`Sync` / `SignedSync`, already opened if it
-    /// arrived sealed): enforce signing when the mode requires it, verify a signed
-    /// write against the trust log, apply + persist, and return replies already
-    /// wrapped for the wire.
+    /// arrived sealed) through the write gate (`AccessMode::admit`): a signed write
+    /// whose signature doesn't verify is dropped; `Apply` applies + persists it;
+    /// `ReadOnly` (a link-holder's read request on a Viewer board) is answered without
+    /// trusting what it claims to hold; anything else is dropped. Returns replies
+    /// already wrapped for the wire.
     fn apply_content(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
-        let require_signed = self.mode.requires_signed_writes();
-        let inner = match msg {
-            MeshMsg::Sync(s) => {
-                if require_signed {
-                    return Outbound::default(); // unsigned write rejected on a gated board
-                }
-                s
-            }
+        let (inner, writer) = match msg {
+            MeshMsg::Sync(s) => (s, Writer::Unsigned),
             MeshMsg::SignedSync(sw) => {
-                let ok = if require_signed {
-                    // Gated: signature valid AND author authorized.
-                    sw.verified(&self.trust).is_some()
-                } else {
-                    // Open: accept any authentically-signed write.
-                    sw.author_verified().is_some()
-                };
-                if !ok {
-                    return Outbound::default();
-                }
-                match postcard::from_bytes::<SyncMsg>(&sw.payload) {
-                    Ok(m) => m,
-                    Err(_) => return Outbound::default(),
-                }
+                let Some(author) = sw.author_verified() else { return Outbound::default() };
+                let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return Outbound::default() };
+                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) })
             }
             _ => return Outbound::default(),
         };
+        let defer = self.view_only();
+        self.syncer.set_defer_conflicts(defer);
+        match self.mode().admit(&inner, writer) {
+            Admit::Drop => Outbound::default(),
+            Admit::ReadOnly => {
+                // Fed to anti-entropy like any Hello: a member whose neighbor is a reader
+                // must count it as answered (a lie only backs us off toward that reader).
+                let hello = self.syncer.compare_hello(&inner);
+                let replies = self.syncer.receive_untrusted_read(inner).replies;
+                let (swarm_keys, swarm) = replies
+                    .into_iter()
+                    .filter_map(|r| {
+                        let key = riftpipe_core::outqueue::coalesce_key(&r);
+                        self.sign_mesh(r).map(|m| (key, m))
+                    })
+                    .unzip();
+                Outbound { swarm, swarm_keys, hello }
+            }
+            Admit::Apply => self.apply_admitted(inner, dir),
+        }
+    }
+
+    /// Apply + persist one admitted content message; replies wrapped for the wire.
+    fn apply_admitted(&mut self, inner: SyncMsg, dir: &Path) -> Outbound {
         let hello = self.syncer.compare_hello(&inner);
         let (swarm_keys, swarm) = self
             .apply_and_persist(inner, dir)
@@ -677,14 +714,15 @@ impl TreePeer {
                 Outbound::swarm(out)
             }
             MeshMsg::Sealed(s) => {
-                if !self.mode.seals_content() {
+                // Sealed content opens in any mode, so writes sealed before a switch
+                // away from Restricted still land.
+                let Some(book) = self.epochs.as_mut() else {
                     if !self.warned_restricted {
                         self.warned_restricted = true;
                         eprintln!("[epoch] this board is restricted — rejoin with --restricted to request access");
                     }
                     return Outbound::default();
-                }
-                let Some(book) = self.epochs.as_mut() else { return Outbound::default() };
+                };
                 match book.open(s) {
                     Ok(inner) => self.apply_content(inner, dir),
                     Err(OpenError::NoKey { seq }) => {
@@ -697,7 +735,7 @@ impl TreePeer {
                 }
             }
             // Restricted: content travels sealed only — an unsealed write is dropped.
-            MeshMsg::Sync(_) | MeshMsg::SignedSync(_) if self.mode.seals_content() => Outbound::default(),
+            MeshMsg::Sync(_) | MeshMsg::SignedSync(_) if self.mode().seals_content() => Outbound::default(),
             MeshMsg::Sync(_) | MeshMsg::SignedSync(_) => self.apply_content(msg, dir),
             _ => Outbound::default(), // Presence/Version/Chunk not routed here
         }
@@ -769,19 +807,31 @@ impl TreePeer {
     }
 
     /// The trust log changed: announces deferred for an unknown signer may now
-    /// apply, and an Admin may need to rotate (a revoke) or wrap (a grant).
+    /// apply, an Admin may need to rotate (a revoke) or wrap (a grant), and the
+    /// access dial may have moved.
     /// `was_held`: writes were held ([`writes_held`](Self::writes_held)) before the change.
     fn after_trust_change(&mut self, dir: &Path, was_held: bool) -> Vec<MeshMsg> {
-        let Some(book) = self.epochs.as_mut() else { return Vec::new() };
-        let ing = book.retry_pending(&self.trust);
-        self.epoch_followups(ing, dir, was_held)
+        let changed = self.note_mode_change();
+        let mut out = match self.epochs.as_mut() {
+            Some(book) => {
+                let ing = book.retry_pending(&self.trust);
+                self.epoch_followups(ing, dir, was_held)
+            }
+            None => Vec::new(),
+        };
+        // The dial moved: our whole tree, wrapped for the new mode — newly admitted readers
+        // catch up at once, and peers that missed the switch are repaired.
+        if changed && !self.view_only() {
+            out.extend(self.sealed_full_state());
+        }
+        out
     }
 
     /// Are our writes held back right now (restricted, and `EpochBook::can_seal`
     /// says no: no key, the epoch we hold isn't the latest, or it still wraps a
-    /// revoked device)?
+    /// revoked device — or view-only on a Viewer board)?
     fn writes_held(&self) -> bool {
-        self.mode.seals_content() && !self.epochs.as_ref().is_some_and(|b| b.can_seal(&self.trust))
+        (self.mode().seals_content() && !self.epochs.as_ref().is_some_and(|b| b.can_seal(&self.trust))) || self.view_only()
     }
 
     /// Act on what accepting announce(s) changed: report an epoch we're not wrapped
@@ -814,12 +864,12 @@ impl TreePeer {
         out
     }
 
-    /// Admin housekeeping on a restricted board (see `EpochBook::maintain`): mint
-    /// epoch 1 as founder, rotate away from a revoked device, add-wrap newly
-    /// authorized devices. After an add-wrap our full state goes out sealed, so the
-    /// newcomer catches up.
+    /// Admin housekeeping on a claimed board, any access mode (see
+    /// `EpochBook::maintain`): mint epoch 1 as founder, rotate away from a revoked
+    /// device, add-wrap newly authorized devices. After an add-wrap our full state goes
+    /// out (sealed on a restricted board), so the newcomer catches up.
     fn maintenance(&mut self) -> Vec<MeshMsg> {
-        if !self.mode.seals_content() {
+        if self.trust.founder().is_none() {
             return Vec::new();
         }
         let (Some(key), Some(book)) = (self.identity.as_ref(), self.epochs.as_mut()) else {
@@ -839,7 +889,7 @@ impl TreePeer {
         out
     }
 
-    /// Our whole tree, wrapped for the wire (sealed on a restricted board).
+    /// Our whole tree, wrapped for the wire (sealed on a restricted board; nothing while view-only).
     fn sealed_full_state(&self) -> Vec<MeshMsg> {
         self.full_state().into_iter().filter_map(|s| self.sign_mesh(s)).collect()
     }
@@ -911,6 +961,54 @@ impl TreePeer {
         out
     }
 
+    /// Admin action (`riftpipe access <dir> <mode>`, `connect --accept --access`): sign an
+    /// `Access` entry moving the general-access dial to `mode`, persist it before applying
+    /// (like a revoke), apply it and run the follow-ups (full state for the new mode). Entering
+    /// `Restricted` from a link mode also rotates the epoch key. Returns what to broadcast.
+    pub fn set_access(&mut self, mode: AccessMode, dir: &Path) -> Vec<MeshMsg> {
+        let entry = {
+            let Some(key) = self.identity.as_ref() else {
+                eprintln!("[access] change ignored: no device identity (start with --restricted or --access)");
+                return Vec::new();
+            };
+            if self.trust.role(&key.id()) != Some(Role::Admin) {
+                eprintln!("[access] change ignored: this device is not an Admin");
+                return Vec::new();
+            }
+            if self.mode() == mode {
+                eprintln!("[access] already {}", mode.as_str());
+                return Vec::new();
+            }
+            key.set_access(mode, self.trust.next_access_clock(), rand::random::<[u8; 16]>())
+        };
+        if let Some(Err(e)) = self.write_auth(dir, Some(&entry)) {
+            eprintln!(
+                "[access] change to {} aborted: persisting it under {} failed ({e}) — nothing was applied or sent",
+                mode.as_str(),
+                dir.display()
+            );
+            return Vec::new();
+        }
+        let (was_held, old) = (self.writes_held(), self.mode());
+        self.add_trust(entry.clone());
+        let mut out = vec![MeshMsg::Trust(entry)];
+        if old != AccessMode::Restricted && mode == AccessMode::Restricted {
+            if let (Some(key), Some(book)) = (self.identity.as_ref(), self.epochs.as_mut()) {
+                if let Some(a) = book.rotate(key, &self.trust) {
+                    eprintln!(
+                        "[epoch] rotated to epoch {} for the switch to restricted — {} device(s) wrapped in",
+                        a.seq,
+                        a.wraps.len()
+                    );
+                    out.push(MeshMsg::Epoch(a));
+                }
+            }
+        }
+        out.extend(self.after_trust_change(dir, was_held));
+        self.save_auth(dir);
+        out
+    }
+
     /// Admin action (`riftpipe approve`): grant a device that has a request waiting.
     /// Unlike [`grant_device`](Self::grant_device) it refuses an id with no pending
     /// request, so a stale or mistyped approve can't authorize an arbitrary device.
@@ -967,16 +1065,18 @@ impl TreePeer {
         let my_request = self
             .my_request
             .as_ref()
-            .filter(|_| self.mode.seals_content() && !self.me_authorized())
+            .filter(|_| self.mode() != AccessMode::LinkEditor && !self.me_authorized())
             .map(|r| serde_json::json!({ "name": r.name, "safety": r.safety_code() }));
         Some(serde_json::json!({
             "version": 1,
             "device": hex32(&me),
-            "restricted": self.mode.seals_content(),
+            "restricted": self.mode().seals_content(),
+            "access": self.mode().as_str(),
+            "canWrite": self.mode() == AccessMode::LinkEditor || self.me_authorized(),
             "role": self.trust.role(&me).map(role_str),
             "founder": founder.map(|f| hex32(&f)),
             "epoch": self.epoch_held().unwrap_or(0),
-            "canRead": !self.mode.seals_content() || book.holds_latest(),
+            "canRead": !self.mode().seals_content() || book.holds_latest(),
             "members": members,
             "requests": requests,
             "inboxOverflow": self.inbox_overflow,
@@ -1963,9 +2063,12 @@ mod tests {
         assert_eq!(f["members"][0]["founder"], true);
         assert_eq!(f["members"][0]["me"], true);
         assert!(f["myRequest"].is_null(), "an authorized device isn't asking");
+        assert_eq!(f["access"], "restricted");
+        assert_eq!(f["canWrite"], true);
 
         let j = joiner.auth_state_json().unwrap();
         assert!(j["role"].is_null());
+        assert_eq!(j["canWrite"], false);
         assert_eq!(j["myRequest"]["name"], "Bob");
         assert_eq!(j["myRequest"]["safety"], req.safety_code());
         assert_eq!(j["canRead"], false);
@@ -1994,7 +2097,9 @@ mod tests {
         assert_eq!(
             keys(&f),
             [
+                "access",
                 "canRead",
+                "canWrite",
                 "device",
                 "epoch",
                 "founder",
@@ -3237,6 +3342,206 @@ mod tests {
             .expect("startup rotates to epoch 2");
         assert!(!rotated.wraps.iter().any(|w| w.device == c_id), "the revoked device isn't wrapped in");
         assert_eq!(f2.epoch_held(), Some(2));
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    // ---- the general-access dial ----
+
+    /// The founder (seed 1) of a board set to Anyone-with-link Viewer, holding epoch 1.
+    fn viewer_founder() -> TreePeer {
+        let k = DeviceKey::from_seed(&[1u8; 32]);
+        let mut f = restricted_peer(1);
+        f.add_trust(k.genesis());
+        f.add_trust(k.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
+        f.startup();
+        f
+    }
+
+    /// A copy of `m` as it would arrive over the wire.
+    fn wire(m: &MeshMsg) -> MeshMsg {
+        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
+    }
+
+    /// Viewer: a plain link-holder learns the setting from the trust log, reads the
+    /// founder's unsealed signed writes and gets its Hello answered, but its own edits
+    /// never leave it and an unsigned write is dropped by the founder.
+    #[test]
+    fn viewer_board_link_holder_reads_but_never_writes() {
+        let (df, dl) = (dir("viewer-f"), dir("viewer-l"));
+        let mut founder = viewer_founder();
+        let mut l = TreePeer::new();
+        for m in founder.auth_catchup() {
+            l.authorize_and_apply(m, &dl);
+        }
+        assert_eq!(l.mode(), AccessMode::LinkViewer);
+
+        std::fs::write(df.join("board.bin"), b"for everyone").unwrap();
+        let msg = founder.local_change(&df.join("board.bin"), &df).unwrap();
+        let out = founder.sign_mesh(msg).unwrap();
+        assert!(matches!(out, MeshMsg::SignedSync(_)), "viewer content is not epoch-sealed");
+        l.authorize_and_apply(out, &dl);
+        assert_eq!(std::fs::read(dl.join("board.bin")).unwrap(), b"for everyone");
+
+        std::fs::write(dl.join("mine.bin"), b"mine").unwrap();
+        let edit = l.local_change(&dl.join("mine.bin"), &dl).expect("the edit is kept locally");
+        assert!(l.sign_local(edit).is_none(), "a view-only edit never goes out");
+
+        founder.authorize_and_apply(MeshMsg::Sync(lww("forged.bin", b"x")), &df);
+        assert!(!df.join("forged.bin").exists(), "an unsigned write is dropped on a viewer board");
+
+        // A second link-holder that holds nothing yet asks; the founder answers with the board.
+        let (mut l2, dl2) = (TreePeer::new(), dir("viewer-l2"));
+        for m in founder.auth_catchup() {
+            l2.authorize_and_apply(m, &dl2);
+        }
+        let hello = l2.sign_mesh(l2.hello()).expect("a read request goes out");
+        let out = founder.authorize_and_apply(hello, &df);
+        assert!(!out.swarm.is_empty(), "the reader's Hello is answered");
+        for m in out.swarm {
+            l2.authorize_and_apply(m, &dl2);
+        }
+        assert_eq!(std::fs::read(dl2.join("board.bin")).unwrap(), b"for everyone");
+        for d in [&df, &dl, &dl2] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// Viewer: a member's signed (unsealed) write lands; a device with an identity that
+    /// isn't a member is view-only, and its hand-signed write is dropped — it can still
+    /// ask to edit.
+    #[test]
+    fn viewer_board_member_writes_land_nonmember_signed_writes_dont() {
+        let (df, dm, dx) = (dir("viewer-mem-f"), dir("viewer-mem-m"), dir("viewer-mem-x"));
+        let k = DeviceKey::from_seed(&[1u8; 32]);
+        let mut founder = restricted_peer(1);
+        founder.add_trust(k.genesis());
+        founder.add_trust(k.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
+        founder.add_trust(k.grant(DeviceKey::from_seed(&[2u8; 32]).id(), Role::Member, [7u8; 16]));
+        founder.startup();
+
+        let mut member = restricted_peer(2);
+        for m in founder.auth_catchup() {
+            member.authorize_and_apply(m, &dm);
+        }
+        let w = member.sign_mesh(lww("m.bin", b"member")).expect("a member writes");
+        assert!(matches!(w, MeshMsg::SignedSync(_)));
+        founder.authorize_and_apply(w, &df);
+        assert_eq!(std::fs::read(df.join("m.bin")).unwrap(), b"member");
+
+        let mut x = restricted_peer(5);
+        for m in founder.auth_catchup() {
+            x.authorize_and_apply(m, &dx);
+        }
+        assert_eq!(x.mode(), AccessMode::LinkViewer);
+        assert!(x.sign_mesh(lww("x.bin", b"x")).is_none(), "view-only: no write goes out");
+        let forged = MeshMsg::SignedSync(
+            DeviceKey::from_seed(&[5u8; 32]).sign_write(postcard::to_allocvec(&lww("x.bin", b"x")).unwrap()),
+        );
+        founder.authorize_and_apply(forged, &df);
+        assert!(!df.join("x.bin").exists(), "a non-member's signed write is dropped");
+        assert!(x.read_request().is_some(), "a non-member can ask to edit");
+        for d in [&df, &dm, &dx] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// `set_access`: Admin only, no-ops skipped, persisted, and the switch back into
+    /// Restricted rotates the epoch key.
+    #[test]
+    fn set_access_is_admin_only_persists_first_and_rotates_into_restricted() {
+        let (mut founder, df, mut member, dm, _revokee, dc) = restricted_board("dial");
+        founder.set_board(BOARD);
+        assert!(member.set_access(AccessMode::LinkViewer, &dm).is_empty(), "a Member can't move the dial");
+        assert!(founder.set_access(AccessMode::Restricted, &df).is_empty(), "already restricted");
+
+        let out = founder.set_access(AccessMode::LinkViewer, &df);
+        let access = match &out[0] {
+            MeshMsg::Trust(e @ TrustEntry::Access { .. }) => e.clone(),
+            _ => panic!("expected the Access entry first"),
+        };
+        assert_eq!(founder.mode(), AccessMode::LinkViewer);
+        assert!(!out.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "opening up doesn't rotate");
+        for m in &out {
+            member.authorize_and_apply(wire(m), &dm);
+        }
+        assert_eq!(member.mode(), AccessMode::LinkViewer);
+
+        let out = founder.set_access(AccessMode::Restricted, &df);
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "entering restricted rotates");
+        assert_eq!(founder.epoch_held(), Some(2));
+        assert!(stored_trust(&df).contains(&auth_store::trust_id(&access)), "the setting is on disk");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// A mode change sends a member's whole tree in the new mode's format; a view-only
+    /// link-holder that learns the setting sends no content (only read requests).
+    #[test]
+    fn mode_change_sends_full_state_for_members_only() {
+        let (df, dl) = (dir("mode-full-f"), dir("mode-full-l"));
+        let mut founder = founder_peer();
+        std::fs::write(df.join("a.bin"), b"a").unwrap();
+        founder.local_change(&df.join("a.bin"), &df).unwrap();
+        founder.set_board(BOARD);
+        let out = founder.set_access(AccessMode::LinkViewer, &df);
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::SignedSync(_))), "the full state goes out unsealed");
+
+        let mut l = TreePeer::new();
+        std::fs::write(dl.join("l.bin"), b"l").unwrap();
+        l.local_change(&dl.join("l.bin"), &dl).unwrap();
+        let mut sent = Vec::new();
+        for m in founder.auth_catchup() {
+            sent.extend(l.authorize_and_apply(m, &dl).swarm);
+        }
+        assert_eq!(l.mode(), AccessMode::LinkViewer);
+        let content = |m: &MeshMsg| match m {
+            MeshMsg::Sync(s) => !s.is_read_request(),
+            MeshMsg::SignedSync(_) | MeshMsg::Sealed(_) => true,
+            _ => false,
+        };
+        assert!(!sent.iter().any(content), "a view-only link-holder sends no content");
+        for d in [&df, &dl] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// Content a member sealed while the board was Restricted still lands after the
+    /// founder opens it up (sealed content opens in any mode).
+    #[test]
+    fn members_still_open_sealed_content_after_opening_up() {
+        let (mut founder, df, member, dm, _revokee, dc) = restricted_board("open-up");
+        let sealed = member.sign_mesh(lww("pre.bin", b"pre")).unwrap();
+        assert!(matches!(sealed, MeshMsg::Sealed(_)));
+        founder.set_access(AccessMode::LinkViewer, &df);
+        founder.authorize_and_apply(sealed, &df);
+        assert_eq!(std::fs::read(df.join("pre.bin")).unwrap(), b"pre");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// Housekeeping runs in Viewer mode too: a revoke rotates the epoch, and the
+    /// revoked member is left a plain link-holder — it can't write, but still reads.
+    #[test]
+    fn viewer_revoke_rotates_and_the_revoked_member_becomes_a_link_holder() {
+        let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board("viewer-revoke");
+        for m in founder.set_access(AccessMode::LinkViewer, &df) {
+            member.authorize_and_apply(wire(&m), &dm);
+            revokee.authorize_and_apply(m, &dc);
+        }
+        let out = founder.revoke_device(DeviceKey::from_seed(&[3u8; 32]).id(), &df);
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "a revoke rotates in Viewer mode");
+        for m in out {
+            member.authorize_and_apply(wire(&m), &dm);
+            revokee.authorize_and_apply(m, &dc);
+        }
+        assert!(revokee.sign_local(lww("c.bin", b"c")).is_none(), "the revoked member is view-only");
+        let v = founder.sign_mesh(lww("v.bin", b"v")).unwrap();
+        revokee.authorize_and_apply(v, &dc);
+        assert_eq!(std::fs::read(dc.join("v.bin")).unwrap(), b"v", "a link-holder still reads in Viewer");
         for d in [&df, &dm, &dc] {
             std::fs::remove_dir_all(d).ok();
         }
