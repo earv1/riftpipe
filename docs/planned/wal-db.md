@@ -56,10 +56,19 @@ owns it — `core::wal::{encode_line, parse_lines}`) keeps the log readable and
   file, so "snapshot is the interface" holds: `echo '{"card":"x"}' >> votes.wal`.
 - A leading `\` escapes a raw payload that itself starts with `@` or `\`.
 - An **unterminated last line** (a torn or in-progress append) is kept as-is at the end.
-- A malformed `@` line is dropped.
+- A malformed `@` line is dropped (and reported: the native driver logs how many — an
+  unescaped `echo '@mention' >> log.wal` is one).
+- A frame line whose `(writer, seq)` is already held never replaces the held frame:
+  editing an `@` line in the file can't rewrite history — the file is rewritten back.
 - Payloads are UTF-8, one line (no `\n`/`\r`), at most 16 KiB; writer ids match
   `[A-Za-z0-9_.~-]{1,64}`; seq ≤ `u32::MAX`; at most 64 deps. The writer id is the
-  session's sync agent (random per session, so seqs are never reused).
+  session's sync agent (64-bit random per session — `n…` native, `g…`/`p…` browser — so
+  seqs are never reused and two sessions practically never collide). A writer's next
+  seq follows its *contiguous* prefix, and appends past `u32::MAX` are refused (a new
+  session writes under a new id).
+- Appending from outside: open, append whole lines, close — per append. The driver
+  replaces the file (temp + rename) whenever it frames raw lines, so a writer that keeps
+  the file open would keep writing into the replaced inode.
 
 `examples/db.sh` shows it from a shell (`append` / `view`); the browser has
 `walAppend(path, payload)` / `walEntries(path)` (`writeFile` on a `.wal` path is
@@ -72,14 +81,24 @@ observed as a snapshot — the log only grows).
 - **Tree/mesh** (native and browser) — a local append is broadcast as
   `SyncMsg::WalFrames { path, frames }` (wire index 10, protocol v7).
 - **Anti-entropy** — a `.wal` path's entry in `Hello.versions` carries its per-writer
-  **contiguous** watermarks (the highest seq with every earlier seq held). A peer
-  answers with every frame past them, so a frame lost on the mesh is re-sent until the
-  gap fills. Frames above a gap are held but not linearized (they wait on their
+  **contiguous** watermarks (the highest seq with every earlier seq held) plus, as a
+  `("#<writer>", h)` entry, a 32-bit hash of that writer's frames up to the watermark. A
+  peer answers with every frame past them, so a frame lost on the mesh is re-sent until
+  the gap fills. Frames above a gap are held but not linearized (they wait on their
   causal predecessors).
-- **Catch-up** — `full_state` carries every frame of every log (batches of 256), so a
-  new neighbor or a restarted peer catches up.
+- **Bounded replies** — one `Hello` answer (and the WAL part of `full_state`) carries at
+  most `WAL_REPLY_MAX_BYTES` (¼ MiB, well under the 4 MiB outbound queue), lowest seqs
+  first, in batches of ≤ 256 frames / ~64 KiB. A catch-up larger than the queue so takes
+  several rounds instead of being shed down to its highest frames (which would wait
+  forever on the shed ones).
+- **Catch-up** — `full_state` (on `NeighborUp`) starts a new neighbor or a restarted peer
+  off; `Hello` rounds bring the rest.
 - **Equivocation** — two different frames claiming one `(writer, seq)`: the smaller
-  postcard encoding wins on every replica.
+  postcard encoding wins on every replica. Equal watermarks with different prefix hashes
+  make both peers re-send that writer's prefix, so anti-entropy repairs it
+  (`anti_entropy_sim::lossy_wal_equivocation_converges_on_the_winner`). Honest sessions
+  don't equivocate (64-bit ids); a malicious member can, and is out-voted only by
+  encoding size.
 
 ## Claimed boards
 
@@ -96,13 +115,22 @@ error (browser). To delete state, append a frame your reducer understands.
 
 ## Known limits
 
-- No compaction: logs and per-session writer lists grow, and so does the `Hello` entry.
+- No compaction: logs and per-session writer lists grow, and so does the `Hello` entry
+  (two entries per writer, plus hashing each writer's prefix per `Hello`). Every remote
+  message that changes the order re-encodes the whole log (twice) and, natively,
+  rewrites the whole file — cost grows with the log.
 - Native rewrite race: an append landing between the driver's re-read and its rename
   can be lost (a microsecond window, the same class as text merges).
+- Temp + rename replaces the file's inode: its permissions and a symlink at that path
+  are not kept, and an appender holding the file open writes into the replaced file
+  (append with open–write–close per line).
+- Browser: read-then-rewrite of a `.wal` file is serialized per tab (a `.wal` lock); two
+  tabs appending offline to one board's log at once can still race.
 - A failed `.wal` write that is retried can duplicate raw lines appended since (fails
   toward duplication, never loss).
-- Writer ids are not bound to device ids on claimed boards (any member can write as any
-  writer id).
+- Writer ids are not bound to device ids on claimed boards: any member can write as any
+  writer id — forge or equivocate another writer's frames, or park frames far above its
+  prefix (they wait on a gap; the writer's own next appends are unaffected).
 - A re-ordering arrival forces a full re-fold of the view.
 - The legacy WebRTC path frames appends but has no records or reconnection.
 - v6 peers don't take part in WAL sync (they skip `WalFrames`; their anti-entropy

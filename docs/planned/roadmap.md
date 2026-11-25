@@ -184,12 +184,20 @@ sense to do it, not strict priority.
    `opfs::tests::restore_syncer_frames_raw_wal_lines`,
    `tree_sync::tests::offline_wal_append_writes_raw_lines_and_lists_them`, and the
    browser↔CLI e2e `projects/kanban/e2e/run-wal-votes.sh`.
+   Review hardening: the Hello digest carries a per-writer prefix hash (anti-entropy
+   repairs equivocations), replies are capped at `WAL_REPLY_MAX_BYTES` lowest seqs
+   first (catch-ups larger than the outbound queue converge), file snapshots never
+   replace a held frame, 64-bit session writer ids, and browser `.wal` merges land
+   read-then-observe under a per-tab lock.
    *Known limits:* no compaction (logs, per-session writer lists and the Hello entry
-   grow); a native append landing between the driver's re-read and its rename can be
-   lost; a retried failed write can duplicate raw lines; writer ids aren't bound to
-   device ids on claimed boards; a re-ordering arrival re-folds the whole view; the
-   legacy WebRTC path frames appends but has no records or reconnection; v6 peers
-   don't take part (bounded anti-entropy retries). See `wal-db.md`.
+   grow; each order-changing message re-encodes the whole log); a native append landing
+   between the driver's re-read and its rename can be lost, and temp + rename drops
+   permissions/symlinks; a retried failed write can duplicate raw lines; writer ids
+   aren't bound to device ids on claimed boards (a member can forge/equivocate); two
+   browser tabs appending offline at once can race; a re-ordering arrival re-folds the
+   whole view; the legacy WebRTC path frames appends but has no records or
+   reconnection; v6 peers don't take part (bounded anti-entropy retries). See
+   `wal-db.md`.
 
 7. **DB rows as documents** — each row an id-keyed document with per-row conflict
    resolution; one local writer so locking is moot (the kanban pattern
