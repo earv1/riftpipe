@@ -751,6 +751,26 @@ fn lossy_wal_appends_converge_and_go_silent() {
     assert_eq!(sim.net.sent, sent_before, "messages kept flowing in the final 300 s after WAL appends");
 }
 
+/// A fresh peer far behind on a long log: one Hello's catch-up is larger than the
+/// outbound queue. If a reply carried every missing frame, the queue would shed its oldest
+/// (lowest-seq) batches and keep the highest — frames that wait forever on the shed ones,
+/// so every round would repeat. Capped replies (lowest seqs first) make progress each round.
+#[test]
+fn wal_catch_up_larger_than_the_queue_converges() {
+    let mut sim = Sim::new(1, 0.0, true).with_queues(1024 * 1024, 256 * 1024);
+    let payload = "x".repeat(4000);
+    for _ in 0..600 {
+        // Peer 0's long-lived log; nothing was ever broadcast.
+        sim.peers[0].syncer.local_wal("log.wal", &[&payload]).unwrap();
+    }
+    let ticks = sim.settle(960).expect("a catch-up larger than the queue never converged");
+    for (i, p) in sim.peers.iter().enumerate() {
+        assert_eq!(p.syncer.wal_entries("log.wal").len(), 600, "peer {i}");
+    }
+    assert_pairwise_consistent(&sim);
+    println!("2.4 MB catch-up through 1 MiB queues converged within {ticks} ticks; {} shed", sim.shed_total());
+}
+
 /// Equivocation under loss: two different frames claiming one `(writer, seq)` land on
 /// different peers. Their watermarks agree, so only the digest's per-writer prefix hash
 /// tells them apart — anti-entropy must still bring every peer to the one winner (the

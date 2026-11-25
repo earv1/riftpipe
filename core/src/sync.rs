@@ -35,8 +35,16 @@ pub fn is_wal_path(path: &str) -> bool {
     path.ends_with(".wal")
 }
 
-/// Frames per outgoing [`SyncMsg::WalFrames`] (catch-up is split into batches of this many).
+/// Frames per outgoing [`SyncMsg::WalFrames`] (catch-up is split into batches of at most this
+/// many frames and about [`WAL_BATCH_BYTES`]).
 pub const WAL_BATCH_FRAMES: usize = 256;
+/// Approximate encoded bytes per outgoing [`SyncMsg::WalFrames`] batch.
+pub const WAL_BATCH_BYTES: usize = 64 * 1024;
+/// Approximate WAL bytes one `Hello` reply (or one `full_state`) carries, lowest seqs first —
+/// well under [`crate::outqueue::OUT_QUEUE_MAX_BYTES`], so a catch-up larger than the
+/// outbound queue isn't shed down to its highest frames (which would wait forever on the shed
+/// ones); each anti-entropy round makes progress instead.
+pub const WAL_REPLY_MAX_BYTES: usize = crate::outqueue::OUT_QUEUE_MAX_BYTES / 16;
 /// Receive cap: frames past this in one [`SyncMsg::WalFrames`] are dropped (a later
 /// `Hello` round re-asks for them).
 pub const WAL_MAX_FRAMES_PER_MSG: usize = 4096;
@@ -548,12 +556,46 @@ fn deletable_path(p: &str) -> bool {
     !p.is_empty() && p.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 
-/// `frames` of `path` as `WalFrames` batches of at most `WAL_BATCH_FRAMES` (none if empty).
+/// A frame's approximate encoded size (budgeting only).
+fn wal_frame_bytes(f: &crate::wal::Frame) -> usize {
+    f.writer.len() + f.payload.len() + f.deps.iter().map(|(w, _)| w.len() + 6).sum::<usize>() + 12
+}
+
+/// `frames` of `path` as `WalFrames` batches of at most `WAL_BATCH_FRAMES` frames and about
+/// `WAL_BATCH_BYTES` (none if empty).
 fn wal_batches(path: &str, frames: Vec<&crate::wal::Frame>) -> Vec<SyncMsg> {
-    frames
-        .chunks(WAL_BATCH_FRAMES)
-        .map(|c| SyncMsg::WalFrames { path: path.to_string(), frames: c.iter().map(|f| (*f).clone()).collect() })
-        .collect()
+    let mut out = Vec::new();
+    let mut batch: Vec<crate::wal::Frame> = Vec::new();
+    let mut bytes = 0;
+    for f in frames {
+        let n = wal_frame_bytes(f);
+        if !batch.is_empty() && (batch.len() == WAL_BATCH_FRAMES || bytes + n > WAL_BATCH_BYTES) {
+            out.push(SyncMsg::WalFrames { path: path.to_string(), frames: std::mem::take(&mut batch) });
+            bytes = 0;
+        }
+        bytes += n;
+        batch.push(f.clone());
+    }
+    if !batch.is_empty() {
+        out.push(SyncMsg::WalFrames { path: path.to_string(), frames: batch });
+    }
+    out
+}
+
+/// The lowest-seq-first prefix of `frames` that fits `budget` (approximate bytes), which it
+/// spends; always at least one frame while any budget is left.
+fn wal_capped<'a>(mut frames: Vec<&'a crate::wal::Frame>, budget: &mut usize) -> Vec<&'a crate::wal::Frame> {
+    frames.sort_by(|a, b| (a.seq, &a.writer).cmp(&(b.seq, &b.writer)));
+    let mut out = Vec::new();
+    for f in frames {
+        let n = wal_frame_bytes(f);
+        if *budget == 0 || (n > *budget && !out.is_empty()) {
+            break;
+        }
+        *budget = budget.saturating_sub(n);
+        out.push(f);
+    }
+    out
 }
 
 /// What a peer whose `Hello` entry for a log is `vv` lacks: every frame past its contiguous
@@ -955,7 +997,8 @@ impl Syncer {
 
     /// Full self-contained state of every text doc, LWW file and tombstone (a `Delete` per deleted
     /// path, last, sorted) — broadcast to a newly-joined neighbor (gossip has no per-peer delta) so
-    /// it catches up + merges.
+    /// it catches up + merges. `.wal` logs contribute their lowest-seq frames up to
+    /// `WAL_REPLY_MAX_BYTES`; `Hello` rounds bring the rest.
     pub fn full_state(&self) -> Vec<SyncMsg> {
         let mut msgs: Vec<SyncMsg> = self
             .docs
@@ -970,10 +1013,13 @@ impl Syncer {
             })
             .collect();
         msgs.extend(self.lww_updates_for(&HashMap::new()));
+        // WAL logs: capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first — `Hello` rounds send
+        // the rest.
         let mut wal_paths: Vec<&String> = self.wals.keys().collect();
         wal_paths.sort();
+        let mut budget = WAL_REPLY_MAX_BYTES;
         for path in wal_paths {
-            msgs.extend(wal_batches(path, self.wals[path].frames()));
+            msgs.extend(wal_batches(path, wal_capped(self.wals[path].frames(), &mut budget)));
         }
         let mut deleted: Vec<&String> = self.tombs.keys().collect();
         deleted.sort();
@@ -1207,12 +1253,15 @@ impl Syncer {
                 replies.extend(self.lww_updates_for(&their_lww));
                 // WAL: every frame past the peer's contiguous watermarks, plus our copy of
                 // any writer prefix whose hash differs from theirs (equivocation repair).
+                // Capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first; the next round sends more.
                 let mut wal_paths: Vec<&String> = self.wals.keys().collect();
                 wal_paths.sort();
+                let mut budget = WAL_REPLY_MAX_BYTES;
                 for path in wal_paths {
                     let empty = Vv::new();
                     let vv = their.get(path).unwrap_or(&empty);
-                    replies.extend(wal_batches(path, wal_reply(&self.wals[path], vv)));
+                    let frames = wal_capped(wal_reply(&self.wals[path], vv), &mut budget);
+                    replies.extend(wal_batches(path, frames));
                 }
                 (None, replies)
             }
