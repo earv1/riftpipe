@@ -91,6 +91,10 @@ pub enum DurableKind {
     TextReborn { ops: Vec<u8>, superseded: Vec<u64>, past: Vec<PastTomb> },
     /// APPENDED: an LWW file re-created after deletion(s) `superseded`.
     LwwReborn { version: u64, superseded: Vec<u64> },
+    /// APPENDED: a row's per-field state (a record path, [`is_record_path`]).
+    Record { fields: Vec<(String, Field)> },
+    /// APPENDED: a row re-created after deletion(s) `superseded`.
+    RecordReborn { fields: Vec<(String, Field)>, superseded: Vec<u64> },
 }
 
 /// What [`Syncer::restore`] found.
@@ -1158,6 +1162,14 @@ impl Syncer {
                 disk: *blake3::hash(bytes).as_bytes(),
             });
         }
+        if let Some(r) = self.records.get(path) {
+            let fields = record::to_vec(r);
+            let kind = match superseded {
+                Some(superseded) => DurableKind::RecordReborn { fields, superseded },
+                None => DurableKind::Record { fields },
+            };
+            return Some(DurablePath { path: path.to_string(), kind, disk: fingerprint(&record::materialize(r)) });
+        }
         if let Some(tomb) = self.tombs.get(path) {
             let ops = tomb.doc.as_ref().map(|d| d.encode_full()).unwrap_or_default();
             return Some(DurablePath {
@@ -1182,6 +1194,7 @@ impl Syncer {
         if !deletable_path(&rec.path)
             || self.docs.contains_key(&rec.path)
             || self.lww.contains_key(&rec.path)
+            || self.records.contains_key(&rec.path)
             || self.tombs.contains_key(&rec.path)
         {
             return Restored::Unusable;
@@ -1194,6 +1207,10 @@ impl Syncer {
             DurableKind::Lww { version } => self.restore_lww(rec.path, version, Vec::new(), rec.disk, file, now),
             DurableKind::LwwReborn { version, superseded } => {
                 self.restore_lww(rec.path, version, superseded, rec.disk, file, now)
+            }
+            DurableKind::Record { fields } => self.restore_record(rec.path, fields, Vec::new(), rec.disk, file, now),
+            DurableKind::RecordReborn { fields, superseded } => {
+                self.restore_record(rec.path, fields, superseded, rec.disk, file, now)
             }
             DurableKind::Deleted { tomb, ops, past } => {
                 if !past.is_empty() {
@@ -1277,7 +1294,7 @@ impl Syncer {
         file: Option<&[u8]>,
         now: u64,
     ) -> Restored {
-        if is_text_path(&path) {
+        if is_text_path(&path) || is_record_path(&path) {
             return Restored::Unusable;
         }
         let Some(file) = file else {
@@ -1296,6 +1313,44 @@ impl Syncer {
             return Restored::Clean;
         }
         self.lww.insert(path.clone(), (version, Vec::new()));
+        Restored::Changed(self.local_lww(&path, file.to_vec(), now))
+    }
+
+    /// A restored `Record`/`RecordReborn` record: rebuild the row's fields, then reconcile them with
+    /// `file` — the same values in any formatting are clean; changed values become a local write
+    /// (only those fields get new stamps). No file means the row was deleted while we were down:
+    /// bury a tombstone with the id a live `local_delete` would have produced.
+    fn restore_record(
+        &mut self,
+        path: String,
+        fields: Vec<(String, Field)>,
+        superseded: Vec<u64>,
+        disk: [u8; 32],
+        file: Option<&[u8]>,
+        now: u64,
+    ) -> Restored {
+        if !is_record_path(&path) {
+            return Restored::Unusable;
+        }
+        let mut r = Fields::new();
+        record::merge(&mut r, fields);
+        let Some(file) = file else {
+            let ids = vec![tree_deletion_id(&path, &disk, &superseded)];
+            let version = record::max_version(&r);
+            let t = TreeTombstone { ids, seen: vec![disk], origin: None, vv: Vec::new(), version, prior: superseded };
+            self.bury(&path, t, None);
+            self.generation += 1;
+            return Restored::Deleted(self.tomb_msg(&path));
+        };
+        if !superseded.is_empty() {
+            self.superseded.insert(path.clone(), superseded);
+        }
+        if record::parse(file) == record::live(&r) {
+            self.records.insert(path, r);
+            self.generation += 1;
+            return Restored::Clean;
+        }
+        self.records.insert(path.clone(), r);
         Restored::Changed(self.local_lww(&path, file.to_vec(), now))
     }
 
@@ -1516,9 +1571,10 @@ impl Syncer {
             SyncMsg::TextDelta { path, ops, vv, origin } if self.tombs.contains_key(&path) => {
                 self.text_for_tomb(path, ops, vv, origin)
             }
-            SyncMsg::Lww { path, version, bytes } if self.tombs.contains_key(&path) => {
+            SyncMsg::Lww { path, version, bytes } if self.tombs.contains_key(&path) && !is_record_path(&path) => {
                 self.lww_for_tomb(path, version, bytes)
             }
+            SyncMsg::Record { path, fields } if self.tombs.contains_key(&path) => self.record_for_tomb(path, fields),
             SyncMsg::Resync { path } if self.tombs.contains_key(&path) => return self.reassert(&path),
             SyncMsg::Hello { versions, lww_versions } => {
                 let mut named: Vec<String> = versions
@@ -1576,16 +1632,22 @@ impl Syncer {
         if self.tombs.contains_key(path) {
             return Some(self.tomb_msg(path));
         }
-        if !self.docs.contains_key(path) && !self.lww.contains_key(path) {
+        if !self.docs.contains_key(path) && !self.lww.contains_key(path) && !self.records.contains_key(path) {
             return None;
         }
         let prior = self.superseded.remove(path).unwrap_or_default();
-        let (fp, origin, vv, version, doc) = match self.drop_live(path) {
-            (Some(d), _) => {
-                (fingerprint(d.content().as_bytes()), d.origin(), d.version_vector(), 0, Some(d))
+        // A record path never has text or LWW state: its row's tombstone is `origin: None`,
+        // `vv: []`, `version` = the max field version.
+        let (fp, origin, vv, version, doc) = if let Some(r) = self.records.remove(path) {
+            (fingerprint(&record::materialize(&r)), None, Vec::new(), record::max_version(&r), None)
+        } else {
+            match self.drop_live(path) {
+                (Some(d), _) => {
+                    (fingerprint(d.content().as_bytes()), d.origin(), d.version_vector(), 0, Some(d))
+                }
+                (None, Some((version, bytes))) => (fingerprint(&bytes), None, Vec::new(), version, None),
+                (None, None) => unreachable!("held state checked above"),
             }
-            (None, Some((version, bytes))) => (fingerprint(&bytes), None, Vec::new(), version, None),
-            (None, None) => unreachable!("held state checked above"),
         };
         let ids = vec![tree_deletion_id(path, &fp, &prior)];
         self.bury(path, TreeTombstone { ids, seen: vec![fp], origin, vv, version, prior }, doc);
@@ -1814,6 +1876,9 @@ impl Syncer {
                 origin: doc.origin(),
             });
         }
+        if let Some(r) = self.records.get(path) {
+            return Some(SyncMsg::Record { path: path.to_string(), fields: record::to_vec(r) });
+        }
         let (version, bytes) = self.lww.get(path)?;
         Some(SyncMsg::Lww { path: path.to_string(), version: *version, bytes: bytes.clone() })
     }
@@ -1900,7 +1965,7 @@ impl Syncer {
         // a newer one.) Only a copy we still hold overrules anything: after a `Restore` dropped our
         // tombstone and its content never took, we hold nothing, and a content-less `Restore`
         // would cancel this delete everywhere, leaving no copy and no tombstone.
-        let live = self.docs.contains_key(&path) || self.lww.contains_key(&path);
+        let live = self.docs.contains_key(&path) || self.lww.contains_key(&path) || self.records.contains_key(&path);
         let sup = self.superseded.get(&path).cloned().unwrap_or_default();
         if live && ids.iter().all(|id| sup.contains(id)) {
             let mut replies = vec![SyncMsg::Restore { path: path.clone(), ids: sup }];
@@ -1917,16 +1982,15 @@ impl Syncer {
 
         // Live: delete only if we provably hold nothing the deleter hadn't seen. An empty doc
         // (no ops, no origin) holds nothing at all.
-        let stale = match self.docs.get(&path) {
-            Some(d) => {
-                d.origin().is_none()
-                    || (d.origin() == origin && seen_by(d, &vv))
-                    || seen.contains(&fingerprint(d.content().as_bytes()))
-            }
-            None => {
-                let (mine, bytes) = &self.lww[&path];
-                *mine <= version || seen.contains(&fingerprint(bytes))
-            }
+        let stale = if let Some(d) = self.docs.get(&path) {
+            d.origin().is_none()
+                || (d.origin() == origin && seen_by(d, &vv))
+                || seen.contains(&fingerprint(d.content().as_bytes()))
+        } else if let Some(r) = self.records.get(&path) {
+            record::max_version(r) <= version || seen.contains(&fingerprint(&record::materialize(r)))
+        } else {
+            let (mine, bytes) = &self.lww[&path];
+            *mine <= version || seen.contains(&fingerprint(bytes))
         };
         if !stale {
             // Our concurrent edit wins: answer with it. A DIFFERENT doc than the one deleted (same
@@ -1949,22 +2013,28 @@ impl Syncer {
         }
         let prior = self.superseded.remove(&path).unwrap_or_default();
         let mut t = TreeTombstone { ids, seen, origin, vv, version, prior };
-        let kept = match self.drop_live(&path) {
-            (Some(d), _) => {
-                push_absent(&mut t.seen, fingerprint(d.content().as_bytes()), TREE_SEEN_CAP);
-                if d.origin().is_some() && d.origin() == t.origin {
-                    union_tips(&mut t.vv, &d.version_vector());
-                    Some(d)
-                } else {
+        let kept = if let Some(r) = self.records.remove(&path) {
+            push_absent(&mut t.seen, fingerprint(&record::materialize(&r)), TREE_SEEN_CAP);
+            t.version = t.version.max(record::max_version(&r));
+            None
+        } else {
+            match self.drop_live(&path) {
+                (Some(d), _) => {
+                    push_absent(&mut t.seen, fingerprint(d.content().as_bytes()), TREE_SEEN_CAP);
+                    if d.origin().is_some() && d.origin() == t.origin {
+                        union_tips(&mut t.vv, &d.version_vector());
+                        Some(d)
+                    } else {
+                        None
+                    }
+                }
+                (None, Some((mine, bytes))) => {
+                    push_absent(&mut t.seen, fingerprint(&bytes), TREE_SEEN_CAP);
+                    t.version = t.version.max(mine);
                     None
                 }
+                (None, None) => None,
             }
-            (None, Some((mine, bytes))) => {
-                push_absent(&mut t.seen, fingerprint(&bytes), TREE_SEEN_CAP);
-                t.version = t.version.max(mine);
-                None
-            }
-            (None, None) => None,
         };
         self.bury(&path, t, kept);
         Applied { change: Some(Change::Remove { path: path.clone() }), replies: Vec::new(), save: Some(path) }
@@ -2050,6 +2120,24 @@ impl Syncer {
         }
         self.untomb(&path);
         self.lww.insert(path.clone(), (version, bytes.clone()));
+        Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path) }
+    }
+
+    /// A row for a tombstoned record path: re-assert unless some field is newer than the delete
+    /// and the content is unseen; otherwise the row comes back with exactly the incoming fields.
+    fn record_for_tomb(&mut self, path: String, fields: Vec<(String, Field)>) -> Applied {
+        if !is_record_path(&path) {
+            return Applied::default(); // never revive a tombstoned text/LWW path as a record
+        }
+        let mut inc = Fields::new();
+        record::merge(&mut inc, fields);
+        let t = &self.tombs[&path].t;
+        if record::max_version(&inc) <= t.version || t.seen.contains(&fingerprint(&record::materialize(&inc))) {
+            return self.reassert(&path);
+        }
+        self.untomb(&path);
+        let bytes = record::materialize(&inc);
+        self.records.insert(path.clone(), inc);
         Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path) }
     }
 }
@@ -3354,6 +3442,20 @@ mod tests {
         let bytes = postcard::to_allocvec(&lww_reborn).unwrap();
         assert_eq!(&bytes[..3], [1, 97, 4]);
         assert_eq!(postcard::from_bytes::<DurablePath>(&bytes).unwrap(), lww_reborn);
+
+        let rec = DurablePath { path: "a".into(), kind: DurableKind::Record { fields: vec![] }, disk: [0; 32] };
+        let bytes = postcard::to_allocvec(&rec).unwrap();
+        assert!(bytes.starts_with(&[1, 97, 5, 0]), "got {bytes:?}");
+        assert_eq!(postcard::from_bytes::<DurablePath>(&bytes).unwrap(), rec);
+
+        let rec_reborn = DurablePath {
+            path: "a".into(),
+            kind: DurableKind::RecordReborn { fields: vec![], superseded: vec![] },
+            disk: [0; 32],
+        };
+        let bytes = postcard::to_allocvec(&rec_reborn).unwrap();
+        assert!(bytes.starts_with(&[1, 97, 6, 0, 0]), "got {bytes:?}");
+        assert_eq!(postcard::from_bytes::<DurablePath>(&bytes).unwrap(), rec_reborn);
     }
 
     #[test]
@@ -4807,5 +4909,146 @@ mod record_sync {
         });
         assert!(w.is_none());
         assert!(a.records.is_empty());
+    }
+
+    /// A wire round-trip copy (as a peer would receive it).
+    fn dup(m: &SyncMsg) -> SyncMsg {
+        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
+    }
+
+    fn version_of(s: &Syncer, key: &str) -> u64 {
+        s.records[ROW][key].version
+    }
+
+    #[test]
+    fn record_delete_applies_when_stale() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        b.receive(a.local_lww(ROW, b"k = 1\n".to_vec(), 100));
+        let d = a.local_delete(ROW).expect("a row is deletable");
+        assert!(matches!(&d, SyncMsg::Delete { origin: None, vv, version: 100, .. } if vv.is_empty()));
+        let r = b.receive(d);
+        assert_eq!(r.change, Some(Change::Remove { path: ROW.into() }));
+        assert!(b.is_tombstoned(ROW));
+        assert!(!b.records.contains_key(ROW));
+        assert!(matches!(b.durable(ROW).map(|d| d.kind), Some(DurableKind::Deleted { .. })));
+    }
+
+    #[test]
+    fn record_edit_beats_concurrent_delete() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        b.receive(a.local_lww(ROW, b"j = 1\nk = 1\n".to_vec(), 100));
+        let d = a.local_delete(ROW).unwrap();
+        b.local_lww(ROW, b"j = 1\nk = 2\n".to_vec(), 200);
+
+        let r = b.receive(d);
+        assert!(r.change.is_none());
+        assert!(matches!(r.replies.as_slice(), [SyncMsg::Record { path, .. }] if path == ROW));
+        assert!(!b.is_tombstoned(ROW));
+
+        let r = a.receive(r.replies.into_iter().next().unwrap());
+        assert_eq!(r.change, Some(Change::Write { path: ROW.into(), bytes: b"j = 1\nk = 2\n".to_vec() }));
+        assert!(!a.is_tombstoned(ROW));
+        assert_eq!(row_bytes(&a), row_bytes(&b));
+        assert!(a.compare_hello(&b.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn record_recreate_after_delete_overrules_it() {
+        let mut a = Syncer::new("a");
+        a.local_lww(ROW, b"j = 1\nk = 1\n".to_vec(), 100);
+        let d = a.local_delete(ROW).unwrap();
+        a.local_lww(ROW, b"j = 2\n".to_vec(), 50); // a clock behind the deleted stamps
+        assert!(a.records[ROW].values().all(|f| f.version > 100), "every field above the tombstone");
+        assert!(matches!(a.durable(ROW).map(|d| d.kind), Some(DurableKind::RecordReborn { .. })));
+
+        let r = a.receive(dup(&d));
+        assert!(r.change.is_none());
+        assert!(matches!(
+            r.replies.as_slice(),
+            [SyncMsg::Restore { path: p1, .. }, SyncMsg::Record { path: p2, .. }] if p1 == ROW && p2 == ROW
+        ));
+    }
+
+    #[test]
+    fn record_durable_round_trip() {
+        let mut a = Syncer::new("a");
+        a.local_lww(ROW, b"a = 1\nb = 1\n".to_vec(), 100);
+        let rec = a.durable(ROW).unwrap();
+        assert!(matches!(rec.kind, DurableKind::Record { .. }));
+
+        let mut x = Syncer::new("x");
+        assert!(matches!(x.restore(rec.clone(), Some(b"b = 1\na=1\n"), 500), Restored::Clean));
+        assert_eq!(x.records[ROW], a.records[ROW], "formatting differences keep the stamps");
+
+        let mut y = Syncer::new("y");
+        assert!(matches!(y.restore(rec.clone(), Some(b"a = 2\nb = 1\n"), 500), Restored::Changed(_)));
+        assert_eq!(version_of(&y, "a"), 500, "the changed field is re-stamped");
+        assert_eq!(version_of(&y, "b"), 100, "the unchanged field keeps its stamp");
+
+        let mut z = Syncer::new("z");
+        let Restored::Deleted(d) = z.restore(rec, None, 500) else { panic!("expected an offline delete") };
+        assert!(z.is_tombstoned(ROW));
+        let mut twin = Syncer::new("t");
+        twin.local_lww(ROW, b"a = 1\nb = 1\n".to_vec(), 100);
+        let live = twin.local_delete(ROW).unwrap();
+        let ids = |m: &SyncMsg| match m {
+            SyncMsg::Delete { ids, version, .. } => (ids.clone(), *version),
+            _ => panic!("expected a Delete"),
+        };
+        assert_eq!(ids(&d), ids(&live), "an offline delete mints the live delete's id");
+    }
+
+    #[test]
+    fn record_restore_refuses_a_non_record_path() {
+        let rec = DurablePath { path: "t/r1/meta.toml".into(), kind: DurableKind::Record { fields: vec![] }, disk: [0; 32] };
+        assert!(matches!(Syncer::new("x").restore(rec, Some(b""), 1), Restored::Unusable));
+        let lww = DurablePath { path: ROW.into(), kind: DurableKind::Lww { version: 5 }, disk: [0; 32] };
+        assert!(matches!(Syncer::new("x").restore(lww, Some(b"k = 1\n"), 1), Restored::Unusable));
+    }
+
+    #[test]
+    fn hello_naming_a_tombstoned_row_gets_its_delete() {
+        let mut a = Syncer::new("a");
+        let mut c = Syncer::new("c");
+        c.receive(a.local_lww(ROW, b"k = 1\n".to_vec(), 100));
+        a.local_delete(ROW).unwrap();
+        assert!(a.compare_hello(&c.hello()).unwrap().we_ahead);
+
+        let r = a.receive(c.hello());
+        assert!(r.replies.iter().any(|m| matches!(m, SyncMsg::Delete { path, .. } if path == ROW)));
+        for m in r.replies {
+            c.receive(m);
+        }
+        assert!(c.is_tombstoned(ROW));
+        assert!(a.compare_hello(&c.hello()).unwrap().consistent());
+        assert!(c.compare_hello(&a.hello()).unwrap().consistent());
+    }
+
+    #[test]
+    fn record_never_revives_a_tombstoned_non_record_path() {
+        let mut a = Syncer::new("a");
+        a.local_lww("t/m.toml", b"v".to_vec(), 100);
+        a.local_delete("t/m.toml").unwrap();
+        let r = a.receive(SyncMsg::Record {
+            path: "t/m.toml".into(),
+            fields: vec![("k".into(), Field { value: Some("1".into()), version: 9_999 })],
+        });
+        assert!(r.change.is_none() && r.save.is_none());
+        assert!(a.is_tombstoned("t/m.toml"));
+        assert!(a.records.is_empty());
+    }
+
+    #[test]
+    fn record_stale_copy_after_delete_is_answered_with_the_delete() {
+        let mut a = Syncer::new("a");
+        let stale = a.local_lww(ROW, b"k = 1\n".to_vec(), 100);
+        a.local_delete(ROW).unwrap();
+        let r = a.receive(stale);
+        assert!(r.change.is_none());
+        assert!(matches!(r.replies.as_slice(), [SyncMsg::Delete { .. }]));
+        assert!(a.is_tombstoned(ROW));
+        assert!(a.full_state().iter().any(|m| matches!(m, SyncMsg::Delete { path, .. } if path == ROW)));
     }
 }
