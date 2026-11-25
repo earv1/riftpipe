@@ -207,6 +207,14 @@ async fn file_still_there(topic: &[u8; 32], path: &str) -> bool {
     }
 }
 
+/// Is there a file at `path` on the active board's tree?
+pub async fn path_is_file(path: &str) -> bool {
+    match board_root(&active_board()).await {
+        Ok(root) => file_exists_in(&root, path).await,
+        Err(_) => false,
+    }
+}
+
 /// Is there a file at `path` under `root`?
 async fn file_exists_in(root: &FileSystemDirectoryHandle, path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -375,9 +383,39 @@ fn enqueue(key: ([u8; 32], String), f: impl FnOnce(&mut PendingWrite, bool)) {
 /// that path); `after` runs once it has landed (change events, UI nudges). Queue
 /// its record with [`queue_record`] right after, so the pair is written in order.
 pub(crate) fn queue_merged_file(topic: [u8; 32], path: String, bytes: Vec<u8>, after: impl FnOnce() + 'static) {
+    if UNDECODABLE.with(|u| u.borrow().contains(&(topic, path.clone()))) {
+        // The app wrote an undecodable `.png` there: keep it (the merged state waits in the
+        // syncer and lands once a decodable version is written).
+        return;
+    }
     enqueue((topic, path), |e, _| {
         e.file = Some(FileOp::Write(bytes));
         e.after.push(Box::new(after));
+    });
+}
+
+thread_local! {
+    /// `(board, path)`s whose `.png` the app last wrote as undecodable bytes — merges aren't
+    /// written over them until a decodable version is written (see `tree_sync::push_image`).
+    static UNDECODABLE: std::cell::RefCell<std::collections::HashSet<([u8; 32], String)>> = Default::default();
+}
+
+/// Record whether the app's latest write of image `path` on board `topic` was a decodable
+/// PNG, warning on the console when it isn't.
+pub(crate) fn note_image_decodable(topic: [u8; 32], path: &str, decodable: bool) {
+    UNDECODABLE.with(|u| {
+        let mut u = u.borrow_mut();
+        if decodable {
+            u.remove(&(topic, path.to_string()));
+        } else if u.insert((topic, path.to_string())) {
+            web_sys::console::warn_1(
+                &format!(
+                    "riftpipe: {path} is not a decodable PNG (≤16384 px a side, ≤16.7 MP, not animated) — \
+                     kept here, not synced"
+                )
+                .into(),
+            );
+        }
     });
 }
 
@@ -784,6 +822,24 @@ mod tests {
         let mut on_a: Vec<String> = tree_files(board_root(&a).await.unwrap()).await.into_iter().map(|(p, _)| p).collect();
         on_a.sort();
         assert_eq!(on_a, vec!["late.md".to_string(), "tickets/x/card.md".to_string()]);
+    }
+
+    /// A `.png` the app wrote as undecodable bytes is never overwritten by a merged image; a
+    /// decodable write re-arms merges.
+    #[wasm_bindgen_test]
+    async fn merges_never_overwrite_an_undecodable_image_write() {
+        let board = riftpipe_core::crypto::generate_secret();
+        set_active_board(board);
+        write_path_in(&board, "att/pic.png", b"GIF89a").await.unwrap();
+        note_image_decodable(board, "att/pic.png", false);
+        queue_merged_file(board, "att/pic.png".into(), b"merged".to_vec(), || {});
+        writes_settled(board, Some("att/pic.png")).await;
+        assert_eq!(read_path_bytes("att/pic.png").await.as_deref(), Some(&b"GIF89a"[..]), "kept");
+        note_image_decodable(board, "att/pic.png", true);
+        queue_merged_file(board, "att/pic.png".into(), b"merged".to_vec(), || {});
+        writes_settled(board, Some("att/pic.png")).await;
+        assert_eq!(read_path_bytes("att/pic.png").await.as_deref(), Some(&b"merged"[..]));
+        assert!(path_is_file("att/pic.png").await && !path_is_file("att").await);
     }
 
     /// Binary content round-trips byte-exactly through OPFS writes, path reads and the

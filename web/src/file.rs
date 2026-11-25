@@ -38,12 +38,12 @@ pub async fn read_file_bytes(path: String) -> Option<Vec<u8>> {
 
 /// Write raw `bytes` to `path` on the synced tree: persist to OPFS **and** push the change to
 /// peers (`.png` as a tile image, other binaries as LWW — the same classification rule as
-/// `writeFile`). Creates parent directories as needed.
+/// `writeFile`). Creates parent directories as needed. Resolves to `false` when the content is
+/// kept here but won't sync: a `.png` that isn't a decodable PNG within the image caps.
 #[wasm_bindgen(js_name = writeFileBytes)]
-pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<(), JsValue> {
+pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<bool, JsValue> {
     crate::opfs::write_path(&path, &bytes).await?;
-    crate::tree_sync::push(&path, &bytes);
-    Ok(())
+    Ok(crate::tree_sync::push(&path, &bytes))
 }
 
 /// Delete the file at `path` from the synced tree: remove it from OPFS (pruning directories left
@@ -65,6 +65,12 @@ pub async fn is_deleted(path: String) -> bool {
         Some(t) => t,
         None => crate::opfs::record_is_deleted(&path).await,
     }
+}
+
+/// Whether a FILE (not a directory) exists at `path` on the synced tree — without reading it.
+#[wasm_bindgen(js_name = isFile)]
+pub async fn is_file(path: String) -> bool {
+    crate::opfs::path_is_file(&path).await
 }
 
 /// Entry names directly under directory `path` (`""` = the tree root), as a JS

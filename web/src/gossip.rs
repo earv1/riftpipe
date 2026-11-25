@@ -1602,16 +1602,28 @@ impl GossipTreeSync {
         }
     }
 
-    /// A local `.png` write: its changed tiles, swarm-wide (an undecodable file ships nothing).
-    pub fn push_image(&self, path: &str, bytes: &[u8]) {
-        let msg = self.syncer.borrow_mut().local_image(path, bytes);
-        if let Some(msg) = msg {
-            save_local_record(self.topic, &self.syncer, path, bytes);
+    /// A local `.png` write: its changed tiles, swarm-wide, one message per ~1 MiB patch. A
+    /// stale copy (it predates tiles a peer's merge replaced) keeps those tiles, and the merged
+    /// image is written back over it. `false` (nothing ships) if the bytes aren't a decodable
+    /// PNG.
+    pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
+        let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
+        if let Some(merged) = &out.write_back {
+            let p = path.to_string();
+            crate::opfs::queue_merged_file(self.topic, p.clone(), merged.clone(), move || {
+                crate::tree_sync::dispatch_file_changed(&p);
+            });
+        }
+        if !out.msgs.is_empty() || out.write_back.is_some() {
+            save_local_record(self.topic, &self.syncer, path, out.write_back.as_deref().unwrap_or(bytes));
+        }
+        for msg in out.msgs {
             let mm = self.auth.borrow().sign(msg);
             if let Some(mm) = mm {
                 self.out.swarm(&mm);
             }
         }
+        !out.undecodable
     }
 
     pub fn push_lww(&self, path: &str, bytes: &[u8]) {
@@ -1894,15 +1906,9 @@ pub(crate) fn try_push_text(path: &str, content: &str) -> bool {
     })
 }
 
-/// Route an image push to the mesh if active; `true` if it was handled.
-pub(crate) fn try_push_image(path: &str, bytes: &[u8]) -> bool {
-    GOSSIP.with(|c| match c.borrow().as_ref() {
-        Some(bs) => {
-            bs.push_image(path, bytes);
-            true
-        }
-        None => false,
-    })
+/// Route an image push to the mesh if active: `Some(decodable)` if it was handled.
+pub(crate) fn try_push_image(path: &str, bytes: &[u8]) -> Option<bool> {
+    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.push_image(path, bytes)))
 }
 
 /// Route a structural push to the mesh if active; `true` if it was handled.
