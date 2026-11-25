@@ -1324,3 +1324,69 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     std::fs::remove_dir_all(&dj1).ok();
     std::fs::remove_dir_all(&dj2).ok();
 }
+
+/// `connect --discovery dht`: after the CLI host exits, a new CLI joiner holding
+/// only its (now dead) ticket finds an earlier joiner through the board record
+/// on a local pkarr relay — and gets the host's file from it.
+#[test]
+fn cli_dht_discovery_finds_a_peer_after_the_host_exits() {
+    let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let flags: [&std::ffi::OsStr; 5] =
+        ["--discovery".as_ref(), "dht".as_ref(), "--pkarr-relay".as_ref(), relay.url().as_ref(), "--no-direct-dht".as_ref()];
+    let dh = dir("cdd-host");
+    let dj1 = dir("cdd-j1");
+    let dj2 = dir("cdd-j2");
+    std::fs::write(dh.join("a.md"), "# from the CLI host\n").unwrap();
+    let ticket_file = PathBuf::from(format!("{}.ticket", dh.display()));
+    let _ = std::fs::remove_file(&ticket_file);
+    let logs = [cli_log("cdd-host"), cli_log("cdd-j1"), cli_log("cdd-j2")];
+
+    let host = spawn_cli(&["connect".as_ref(), "--accept".as_ref(), dh.as_os_str()].iter().chain(&flags).copied().collect::<Vec<_>>(), &logs[0]);
+    wait_until("the host printed its ticket", POLL, || {
+        std::fs::read_to_string(&ticket_file).is_ok_and(|t| !t.trim().is_empty())
+    });
+    let ticket = std::fs::read_to_string(&ticket_file).unwrap();
+
+    let joiner = |dj: &PathBuf, log: &PathBuf| {
+        let args: Vec<&std::ffi::OsStr> =
+            ["connect".as_ref(), ticket.trim().as_ref(), dj.as_os_str()].into_iter().chain(flags).collect();
+        spawn_cli(&args, log)
+    };
+    let _j1 = joiner(&dj1, &logs[1]);
+    wait_until("j1 gets a.md from the host", POLL, || dj1.join("a.md").is_file());
+    wait_until("j1 published itself into the board record", POLL, || {
+        std::fs::read_to_string(&logs[1]).is_ok_and(|l| l.contains("[rendezvous] published board record"))
+    });
+
+    drop(host);
+    std::thread::sleep(Duration::from_secs(1));
+
+    let _j2 = joiner(&dj2, &logs[2]);
+    wait_until("j2 gets a.md from j1 (found via the board record)", POLL, || dj2.join("a.md").is_file());
+    let out2 = std::fs::read_to_string(&logs[2]).unwrap();
+    assert!(out2.contains("[rendezvous] found"), "j2 resolved the board record: {out2}");
+    assert_eq!(std::fs::read(dj2.join("a.md")).unwrap(), b"# from the CLI host\n");
+
+    for d in [&dh, &dj1, &dj2] {
+        std::fs::remove_dir_all(d).ok();
+    }
+    let _ = std::fs::remove_file(&ticket_file);
+    for l in &logs {
+        std::fs::remove_file(l).ok();
+    }
+}
+
+/// A typo'd `--discovery` fails fast (exit 2) before anything binds.
+#[test]
+fn cli_rejects_an_unknown_discovery_mode() {
+    let d = dir("cdd-bogus");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["connect".as_ref(), "--accept".as_ref(), d.as_os_str(), "--discovery".as_ref(), "bogus".as_ref()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "exits non-zero");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown --discovery"), "says why: {err}");
+    assert!(!d.join(".riftpipe-host").exists(), "nothing was hosted");
+    std::fs::remove_dir_all(&d).ok();
+}
