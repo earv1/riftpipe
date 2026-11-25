@@ -15,6 +15,11 @@
 //! with backoff; NeighborUp sends a swarm-wide Hello so a one-sided reconnect
 //! pulls the other side's missed edits (`neighbor_up_catchup`).
 //!
+//! Discovery (`setDiscovery`, see `crate::rendezvous`): in `n0` mode (default) the
+//! endpoint publishes/resolves via n0 DNS; in `dht`/`both` a board-record task
+//! publishes this peer into the sealed board record on pkarr relays and resolves
+//! it at join time and on total neighbor loss.
+//!
 //! Periodic anti-entropy (`core::antientropy`): a jittered, backing-off `Hello`
 //! to direct neighbors repairs any dropped broadcast; gossip `Lagged`, a dropped
 //! partial chunked message, or a shed queued message force a round, and a round
@@ -26,7 +31,6 @@
 
 use futures_util::{FutureExt, StreamExt};
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
@@ -51,13 +55,22 @@ pub struct Node {
     /// Shared by every board joined on this endpoint: a joiner seeds its host's
     /// address here so it can dial it without waiting on discovery.
     lookup: MemoryLookup,
+    /// How this endpoint was bound to find peers; each joined board's
+    /// rendezvous task follows it.
+    discovery: crate::rendezvous::WebDiscovery,
 }
 
 impl Node {
-    /// Bind the endpoint under `sk` and mount gossip on it.
+    /// Bind the endpoint under `sk` with the page's discovery settings
+    /// (`setDiscovery`) and mount gossip on it.
     pub async fn bind(sk: SecretKey) -> Result<Node, String> {
+        Node::bind_with(sk, &crate::rendezvous::current()).await
+    }
+
+    /// Bind the endpoint under `sk` with discovery `cfg` and mount gossip on it.
+    pub async fn bind_with(sk: SecretKey, cfg: &crate::rendezvous::WebDiscovery) -> Result<Node, String> {
         let lookup = MemoryLookup::new();
-        let endpoint = Endpoint::builder(presets::N0)
+        let endpoint = crate::rendezvous::endpoint_builder(cfg)
             .secret_key(sk)
             .address_lookup(lookup.clone())
             .bind()
@@ -70,7 +83,7 @@ impl Node {
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
             .spawn();
-        Ok(Node { endpoint, _router: router, gossip, lookup })
+        Ok(Node { endpoint, _router: router, gossip, lookup, discovery: cfg.clone() })
     }
 
     pub fn id(&self) -> EndpointId {
@@ -122,6 +135,13 @@ impl Node {
             .await
             .map_err(|e| e.to_string())?;
         let (sender, receiver) = topic.split();
+        let rendezvous = crate::rendezvous::Rendezvous::spawn(
+            self.endpoint.clone(),
+            self.lookup.clone(),
+            sender.clone(),
+            secret,
+            &self.discovery,
+        );
         Ok(Mesh {
             node: self.clone(),
             sender,
@@ -129,6 +149,7 @@ impl Node {
             my_id,
             bootstrap: bootstrap_id,
             cipher: riftpipe_core::crypto::MeshCipher::from_secret(&secret),
+            rendezvous,
         })
     }
 }
@@ -147,6 +168,8 @@ pub struct Mesh {
     /// Seals/opens every gossip frame with the key derived from the board
     /// secret — the relay and non-holders see only ciphertext.
     cipher: riftpipe_core::crypto::MeshCipher,
+    /// The board-record publish/resolve task (`dht`/`both` discovery only).
+    rendezvous: Option<crate::rendezvous::Rendezvous>,
 }
 
 impl Mesh {
@@ -193,8 +216,9 @@ impl Mesh {
 
     /// Split into a broadcast sender, an event receiver, the bootstrap peer
     /// (for a re-join after total neighbor loss), the frame cipher (shared —
-    /// the recv task and the push path both seal/open with it), and the `Node`
-    /// (the endpoint/router/gossip must outlive both).
+    /// the recv task and the push path both seal/open with it), the `Node`
+    /// (the endpoint/router/gossip must outlive both), and the board-record task.
+    #[allow(clippy::type_complexity)]
     fn into_parts(
         self,
     ) -> (
@@ -203,6 +227,7 @@ impl Mesh {
         Option<EndpointId>,
         std::rc::Rc<riftpipe_core::crypto::MeshCipher>,
         Node,
+        Option<crate::rendezvous::Rendezvous>,
     ) {
         (
             self.sender,
@@ -210,6 +235,7 @@ impl Mesh {
             self.bootstrap,
             std::rc::Rc::new(self.cipher),
             self.node,
+            self.rendezvous,
         )
     }
 }
@@ -1233,7 +1259,7 @@ impl GossipTreeSync {
         use std::cell::RefCell;
         use std::rc::Rc;
         let my_id = *mesh.my_id().as_bytes();
-        let (sender, mut receiver, bootstrap, cipher, node) = mesh.into_parts();
+        let (sender, mut receiver, bootstrap, cipher, node, rendezvous) = mesh.into_parts();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         let syncer = Rc::new(RefCell::new(syncer));
         let neighbors = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
@@ -1343,6 +1369,9 @@ impl GossipTreeSync {
                     Wake::Tick => {
                         let now = js_sys::Date::now() as u64;
                         if online && rejoin.due(now) {
+                            if let Some(r) = &rendezvous {
+                                r.want_peers();
+                            }
                             let targets: Vec<EndpointId> =
                                 rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id)
                                     .iter()
@@ -2792,6 +2821,17 @@ mod tests {
 
     /// With no active session, `meshStatus()` reports a safe idle default —
     /// not whatever the last session's status happened to be.
+    /// `dht` mode binds with no n0 address lookup, and with no pkarr relays the
+    /// board-record task is skipped (nothing to publish to) — the join still works.
+    #[wasm_bindgen_test]
+    async fn node_binds_in_dht_mode_without_relays() {
+        use crate::rendezvous::{DiscoveryMode, WebDiscovery};
+        let cfg = WebDiscovery { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]) };
+        let node = Node::bind_with(SecretKey::generate(), &cfg).await.expect("bind in dht mode");
+        let mesh = node.join(riftpipe_core::crypto::generate_secret(), None, &[]).await.expect("join");
+        assert!(mesh.rendezvous.is_none());
+    }
+
     #[wasm_bindgen_test]
     fn mesh_status_is_idle_without_a_session() {
         clear_active();

@@ -1,0 +1,341 @@
+//! Browser driver for the board rendezvous record — the wasm twin of the native
+//! `net::rendezvous` (same names, same log lines). `riftpipe_core::rendezvous`
+//! holds the record format, crypto and pacing policy.
+//!
+//! In `setDiscovery("dht" | "both", …)` mode every page peer resolves the board's
+//! sealed record at session start and on total neighbour loss (seeding the
+//! listed addresses into the endpoint's `MemoryLookup` and joining them), and
+//! publishes itself into the record every ~5 min or when its address changes.
+//! Browsers can't speak UDP, so they reach the BitTorrent DHT only through pkarr
+//! relays (HTTP GET/PUT, CORS).
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::future::Future;
+
+use futures_util::future::Either;
+use futures_util::{FutureExt, StreamExt};
+use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh_dns::pkarr::SignedPacket;
+use iroh_gossip::GossipSender;
+use wasm_bindgen::prelude::*;
+
+pub use riftpipe_core::rendezvous::DiscoveryMode;
+use riftpipe_core::rendezvous::{
+    fingerprint, open_txt, parse_relays, relays_or_default, seal_txt, signing_seed, Entry, PublishSchedule, Record,
+    ResolveGate, BACKEND_TIMEOUT_MS, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
+};
+
+/// How this page's endpoint finds its peers (set by [`set_discovery`]).
+#[derive(Clone, Debug, Default)]
+pub struct WebDiscovery {
+    pub mode: DiscoveryMode,
+    /// `None` = `DEFAULT_PKARR_RELAYS`; `Some(vec![])` = no relays.
+    pub pkarr_relays: Option<Vec<String>>,
+}
+
+impl WebDiscovery {
+    pub fn relay_urls(&self) -> Vec<String> {
+        relays_or_default(&self.pkarr_relays)
+    }
+}
+
+thread_local! {
+    static CONFIG: RefCell<WebDiscovery> = RefCell::new(WebDiscovery::default());
+}
+
+/// The page's current discovery settings.
+pub fn current() -> WebDiscovery {
+    CONFIG.with(|c| c.borrow().clone())
+}
+
+/// Choose how peers find each other: `mode` = `n0` (default) | `dht` | `both`;
+/// `relays` = comma-separated pkarr relay URLs, `""` for the defaults, `none`
+/// for no relays. Call before `irohConnect`: the page's endpoint is bound once,
+/// so a later call doesn't affect it.
+#[wasm_bindgen(js_name = setDiscovery)]
+pub fn set_discovery(mode: &str, relays: &str) -> Result<(), JsValue> {
+    let mode = DiscoveryMode::parse(mode)
+        .ok_or_else(|| JsValue::from_str(&format!("unknown discovery mode {mode} (expected n0|dht|both)")))?;
+    let pkarr_relays = parse_relays(relays).map_err(|p| JsValue::from_str(&format!("bad pkarr relay {p}")))?;
+    CONFIG.with(|c| *c.borrow_mut() = WebDiscovery { mode, pkarr_relays });
+    Ok(())
+}
+
+/// The endpoint builder for `cfg.mode`: `n0`/`both` = `presets::N0`; `dht` = no
+/// address lookup service, but still the default (n0) relays.
+pub fn endpoint_builder(cfg: &WebDiscovery) -> iroh::endpoint::Builder {
+    if cfg.mode.uses_n0() {
+        Endpoint::builder(presets::N0)
+    } else {
+        Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
+    }
+}
+
+/// The key the board record is signed and stored under (shared by every link holder).
+pub fn board_key(secret: &[u8; 32]) -> SecretKey {
+    SecretKey::from_bytes(&signing_seed(secret))
+}
+
+/// Our record entry: the first relay URL, then up to 3 IP addresses.
+pub fn entry_of(addr: &EndpointAddr, now_ms: u64) -> Entry {
+    let relay = addr.addrs.iter().filter(|a| a.is_relay()).take(1);
+    let ips = addr.addrs.iter().filter(|a| a.is_ip()).take(3);
+    let addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
+    Entry { id: *addr.id.as_bytes(), addr: postcard::to_allocvec(&addrs).unwrap_or_default(), seen_ms: now_ms }
+}
+
+/// The dialable address an entry describes (`None` if malformed).
+pub fn addr_of(e: &Entry) -> Option<EndpointAddr> {
+    let id = EndpointId::from_bytes(&e.id).ok()?;
+    let addrs: Vec<TransportAddr> = postcard::from_bytes(&e.addr).ok()?;
+    Some(EndpointAddr::from_parts(id, addrs))
+}
+
+/// Open the record inside a signed packet (`None` if absent or not sealed with `secret`).
+pub fn open_packet(secret: &[u8; 32], p: &SignedPacket) -> Option<Record> {
+    open_txt(secret, &p.txt_records(TXT_NAME))
+}
+
+/// `f`, or `None` if it takes longer than `ms`.
+async fn timeout<F: Future>(ms: u32, f: F) -> Option<F::Output> {
+    match futures_util::future::select(Box::pin(f), gloo_timers::future::TimeoutFuture::new(ms)).await {
+        Either::Left((v, _)) => Some(v),
+        Either::Right(_) => None,
+    }
+}
+
+/// One client per parseable relay URL (bad URLs are skipped with a warning).
+pub fn relay_clients(urls: &[String]) -> Vec<PkarrRelayClient> {
+    let mut out = Vec::new();
+    for u in urls {
+        match url::Url::parse(u) {
+            Ok(url) => out.push(PkarrRelayClient::new(url)),
+            Err(e) => warn(&format!("[rendezvous] skipping pkarr relay {u}: {e}")),
+        }
+    }
+    out
+}
+
+/// The union of the records every relay holds (empty if none does).
+pub async fn resolve_once(clients: &[PkarrRelayClient], secret: &[u8; 32]) -> Record {
+    let key = board_key(secret).public();
+    let mut rec = Record::default();
+    for c in clients {
+        if let Some(Ok(p)) = timeout(BACKEND_TIMEOUT_MS as u32, c.resolve(key)).await {
+            if let Some(r) = open_packet(secret, &p) {
+                rec.union(r);
+            }
+        }
+    }
+    rec
+}
+
+/// Resolve, put `me` first, seal, sign, and PUT to every relay. Returns
+/// `(relays that accepted, peers listed)`; `Err` if none accepted.
+pub async fn publish_once(
+    clients: &[PkarrRelayClient],
+    secret: &[u8; 32],
+    me: &EndpointAddr,
+) -> Result<(usize, usize), String> {
+    let mut rec = resolve_once(clients, secret).await;
+    let now = now_ms();
+    rec.upsert(entry_of(me, now), now);
+    let txt = seal_txt(secret, &rec);
+    let packet =
+        SignedPacket::from_txt_strings(&board_key(secret), TXT_NAME, &txt, RECORD_TTL_S).map_err(|e| e.to_string())?;
+    let mut accepted = 0;
+    let mut last_err = String::from("no backends");
+    for c in clients {
+        match timeout(BACKEND_TIMEOUT_MS as u32, c.publish(&packet)).await {
+            Some(Ok(())) => accepted += 1,
+            Some(Err(e)) => last_err = e.to_string(),
+            None => last_err = "pkarr relay timed out".into(),
+        }
+    }
+    if accepted == 0 {
+        return Err(last_err);
+    }
+    Ok((accepted, rec.entries.len()))
+}
+
+/// [`publish_once`], then resolve again after `VERIFY_DELAY_MS`: our entry
+/// missing means a concurrent publisher overwrote us (the key is shared).
+async fn publish_and_verify(
+    clients: &[PkarrRelayClient],
+    secret: &[u8; 32],
+    me: &EndpointAddr,
+) -> Result<(usize, usize), String> {
+    let out = publish_once(clients, secret, me).await?;
+    gloo_timers::future::TimeoutFuture::new(VERIFY_DELAY_MS as u32).await;
+    let rec = resolve_once(clients, secret).await;
+    if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
+        return Err("clobbered by a concurrent publish".into());
+    }
+    Ok(out)
+}
+
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+fn info(s: &str) {
+    web_sys::console::info_1(&s.into());
+}
+
+fn warn(s: &str) {
+    web_sys::console::warn_1(&s.into());
+}
+
+/// The running publish/resolve task for one joined board; dropping it stops the task.
+pub struct Rendezvous {
+    want: futures_channel::mpsc::UnboundedSender<()>,
+    _stop: futures_channel::oneshot::Sender<()>,
+}
+
+impl Rendezvous {
+    /// Start the board-record task, or `None` when `cfg.mode` doesn't use the
+    /// record or no relay is usable. Resolves once immediately.
+    pub fn spawn(
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
+        sender: GossipSender,
+        secret: [u8; 32],
+        cfg: &WebDiscovery,
+    ) -> Option<Rendezvous> {
+        if !cfg.mode.uses_rendezvous() {
+            return None;
+        }
+        let clients = relay_clients(&cfg.relay_urls());
+        if clients.is_empty() {
+            warn("[rendezvous] no pkarr relays configured — board record disabled");
+            return None;
+        }
+        info(&format!("[discovery] mode={} — board record via {} backend(s)", cfg.mode.as_str(), clients.len()));
+        let (want, mut want_rx) = futures_channel::mpsc::unbounded::<()>();
+        let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
+        let _ = want.unbounded_send(());
+        wasm_bindgen_futures::spawn_local(async move {
+            let me = endpoint.id();
+            let total = clients.len();
+            let mut sched = PublishSchedule::new(now_ms(), (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64);
+            let mut gate = ResolveGate::new();
+            let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
+            let mut last: Option<(bool, usize)> = None;
+            let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS as u32).fuse();
+            let mut stop = stop_rx.fuse();
+            enum Wake {
+                Stop,
+                Want,
+                Tick,
+            }
+            loop {
+                let wake = futures_util::select! {
+                    _ = stop => Wake::Stop,
+                    w = want_rx.next() => if w.is_some() { Wake::Want } else { Wake::Stop },
+                    _ = ticks.next() => Wake::Tick,
+                };
+                match wake {
+                    Wake::Stop => break,
+                    Wake::Want => {
+                        while want_rx.try_recv().is_ok() {}
+                        if !gate.allow(now_ms()) {
+                            continue;
+                        }
+                        let rec = resolve_once(&clients, &secret).await;
+                        let mut ids = Vec::new();
+                        let mut new = 0;
+                        for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
+                            if let Some(addr) = addr_of(e) {
+                                ids.push(addr.id);
+                                lookup.add_endpoint_info(addr);
+                                if known.insert(e.id) {
+                                    new += 1;
+                                }
+                            }
+                        }
+                        gate.on_found(new);
+                        if !ids.is_empty() {
+                            info(&format!("[rendezvous] found {} peer(s) in the board record", ids.len()));
+                            if let Err(e) = sender.join_peers(ids).await {
+                                warn(&format!("[rendezvous] join_peers failed: {e}"));
+                            }
+                        }
+                    }
+                    Wake::Tick => {
+                        let addr = endpoint.addr();
+                        let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
+                        if !sched.due(now_ms(), fp) {
+                            continue;
+                        }
+                        let result = publish_and_verify(&clients, &secret, &addr).await;
+                        let now = now_ms();
+                        sched.on_result(now, fp, result.is_ok());
+                        match result {
+                            Ok((accepted, listed)) => {
+                                if last != Some((true, listed)) {
+                                    info(&format!(
+                                        "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{total} backend(s)"
+                                    ));
+                                }
+                                last = Some((true, listed));
+                            }
+                            Err(e) => {
+                                if !matches!(last, Some((false, _))) {
+                                    warn(&format!(
+                                        "[rendezvous] publish failed: {e} — retrying in {}s",
+                                        sched.retry_in_ms(now) / 1000
+                                    ));
+                                }
+                                last = Some((false, 0));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Some(Rendezvous { want, _stop: stop_tx })
+    }
+
+    /// Ask for a resolve (paced by `ResolveGate`): the mesh lost every neighbour.
+    pub fn want_peers(&self) {
+        let _ = self.want.unbounded_send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    #[wasm_bindgen_test]
+    fn rendezvous_packet_round_trips() {
+        let secret = riftpipe_core::crypto::generate_secret();
+        let me = EndpointAddr::from_parts(SecretKey::generate().public(), []);
+        let mut rec = Record::default();
+        rec.upsert(entry_of(&me, 42), 42);
+        let txt = seal_txt(&secret, &rec);
+        let p = SignedPacket::from_txt_strings(&board_key(&secret), TXT_NAME, &txt, RECORD_TTL_S).expect("sign");
+        let p = SignedPacket::from_bytes(p.as_bytes()).expect("verifies");
+        assert_eq!(p.public_key(), board_key(&secret).public());
+        assert_eq!(open_packet(&secret, &p), Some(rec.clone()));
+        assert_eq!(addr_of(&rec.entries[0]).map(|a| a.id), Some(me.id));
+    }
+
+    #[wasm_bindgen_test]
+    fn set_discovery_parses_modes() {
+        set_discovery("dht", "none").expect("dht + no relays");
+        let c = current();
+        assert_eq!(c.mode, DiscoveryMode::Dht);
+        assert_eq!(c.pkarr_relays, Some(vec![]));
+        set_discovery("both", "http://127.0.0.1:8791/").expect("both + one relay");
+        assert_eq!(current().pkarr_relays, Some(vec!["http://127.0.0.1:8791".to_string()]));
+        assert!(set_discovery("bogus", "").is_err());
+        assert!(set_discovery("dht", "ftp://x").is_err());
+        set_discovery("", "").expect("reset");
+        assert_eq!(current().mode, DiscoveryMode::N0);
+        assert_eq!(current().pkarr_relays, None);
+    }
+}
