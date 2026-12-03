@@ -49,17 +49,25 @@ try {
   }
   console.log("✓ Recovered files panel lists all three quarantined paths:", JSON.stringify(items));
 
-  // Restore all: the files go back to the tree root, which makes them an old root board —
-  // and the app moves that into its own project, "old-board" (from "# Old board").
+  // Restore all: the files go back to the tree root, which makes them an old root board. The
+  // app never moves it on its own: a banner offers the move, into its own project "old-board"
+  // (from "# Old board").
   await p.locator(".quarantine-restore-all").click();
   await p.waitForSelector(".quarantine-msg", { timeout: 8000 });
   const msg = await p.locator(".quarantine-msg").textContent();
   if (!msg?.includes("Restored 3 files")) fail(`restore message should say 3 files, got ${msg}`);
   const moved = () => p.evaluate(() => riftpipe.readFile("old-board/tickets/tk_quar0001/card.md"));
-  // The migration moves tickets/, then board.md last — wait for board.md to be gone too, so
-  // we don't read mid-migration (the card can land before the root board.md is removed).
-  const rootBoardGone = () => p.evaluate(() => riftpipe.readFile("board.md")).then((v) => v === null);
-  for (let i = 0; i < 40 && !((await moved()) !== null && (await rootBoardGone())); i++) await p.waitForTimeout(250);
+  await p.waitForSelector(".root-board-banner .migrate-root", { timeout: 20000 });
+  await p.waitForTimeout(1500);
+  if ((await moved()) !== null || (await p.evaluate(() => riftpipe.readFile("board.md"))) === null) {
+    fail("the restored root board must stay put until the user asks to move it");
+  }
+  console.log("✓ the restored old board waits at the root, with a Move it into a project banner");
+  await p.locator(".root-board-banner .migrate-root").click();
+  await p.waitForSelector(".migrate-msg", { timeout: 8000 });
+  const migrateMsg = await p.locator(".migrate-msg").textContent();
+  if (!migrateMsg?.includes("Moved 1 card into project “old-board”")) fail(`migrate message = ${JSON.stringify(migrateMsg)}`);
+  await p.waitForSelector(".root-board-banner", { state: "detached", timeout: 8000 }).catch(() => fail("the banner should be gone after the move"));
   if ((await moved()) !== "# Quarantined card\n") fail(`the card was not moved into old-board/, got ${JSON.stringify(await moved())}`);
   const oldBoard = await p.evaluate(() => riftpipe.readFile("old-board/board.md"));
   if (oldBoard !== "# Old board\n\n- Todo\n- Doing\n- Done\n") fail(`old-board/board.md = ${JSON.stringify(oldBoard)}`);
@@ -68,7 +76,7 @@ try {
   const mine = await p.evaluate(() => riftpipe.readFile("my-board/board.md"));
   if (!mine?.startsWith("# My Board\n")) fail(`this board's board.md must be untouched, got ${JSON.stringify(mine)}`);
   if (await p.locator(".quarantine-toggle").count()) fail("the Recovered files toggle should be gone (nothing left)");
-  console.log("✓ Restore all → root files → migrated into project old-board/; this board untouched");
+  console.log("✓ Move it into a project → migrated into project old-board/; this board untouched");
 
   // Reload: the moved card persisted and nothing is quarantined any more.
   await p.reload({ waitUntil: "load" });

@@ -74,8 +74,9 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   (`e2e/run-iroh*.sh`).
 - **Multi-board / projects:** one synced tree holds every board, one project
   per dir (`<project>/board.md`, `tickets/`, `votes.wal`, `events/`); there is
-  no top-level board. An old single board migrates in place (`migrateRootBoard`,
-  `riftboard migrate`); the All view unions every project's columns. See the
+  no top-level board. An old single board moves into a project on request (the
+  web app's *Move it into a project* banner, `riftboard migrate`; never on
+  load); the All view unions every project's columns. See the
   [README](../README.md#projects-every-board-is-a-project).
 - **Per-project history:** `<project>/events/<device-id>.jsonl`, one log per
   project; the tree-level `events/` carries only sign-in/access (`auth.*`)

@@ -26,6 +26,8 @@ import {
   getAllBoards,
   isEventLogPath,
   migrateRootBoard,
+  hasRootBoard,
+  migrationMessage,
   parseView,
   viewSearch,
   cardKey,
@@ -177,21 +179,31 @@ export function App() {
   // trigger them.
   let refreshCount = 0;
 
-  // An old single board at the tree root moves into a project (one run at a time per tab; it
-  // is idempotent, so a run triggered by its own writes is a no-op).
-  let migrating: Promise<unknown> | null = null;
-  const migrate = () =>
-    (migrating ??= migrateRootBoard().catch(() => null).finally(() => { migrating = null; }));
-  // Root files can arrive one by one (a quarantine restore, an old-version peer syncing), and
-  // a run that sees tickets/ before board.md would pick the fallback slug: migrate 1 s after
-  // the last root-board change instead.
-  let migrateTimer: ReturnType<typeof setTimeout> | null = null;
-  const scheduleMigrate = () => {
-    if (migrateTimer) clearTimeout(migrateTimer);
-    migrateTimer = setTimeout(() => {
-      migrateTimer = null;
-      if (!readOnly()) void migrate().then(() => refresh());
-    }, 1000);
+  // An old single board at the tree root (an old version's tree, a quarantine restore, an
+  // old-version peer) is never moved automatically: a stale copy would overwrite what another
+  // device already moved. Once this page is connected and knows its access, a banner offers
+  // the move; the user runs it (`migrateRootBoard` skips anything a project already has).
+  const [rootBoard, setRootBoard] = createSignal(false);
+  // Connected, with the auth state read since: whether this device may write is known.
+  const [live, setLive] = createSignal(false);
+  const [migrating, setMigrating] = createSignal(false);
+  const [migrateMsg, setMigrateMsg] = createSignal("");
+  const refreshRootBoard = async () => {
+    try { setRootBoard(await hasRootBoard()); } catch { /* storage unavailable */ }
+  };
+  const moveRootBoard = async () => {
+    if (readOnly() || migrating()) return;
+    setMigrating(true);
+    setMigrateMsg("");
+    try {
+      setMigrateMsg(migrationMessage(await migrateRootBoard()));
+    } catch (e) {
+      setMigrateMsg(`The old board couldn't be moved: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setMigrating(false);
+    }
+    await refreshRootBoard();
+    void refresh();
   };
 
   const [view, setView] = createSignal<View>(parseView(location.search));
@@ -264,10 +276,10 @@ export function App() {
     // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
     watch((path) => {
       if (isEventLogPath(path) || isCanvasPath(path)) return;
-      // A root-board file (never shown) may be an old board settling in — migrate, don't refresh.
-      if (path === "board.md" || path.startsWith("tickets/")) { scheduleMigrate(); return; }
+      // A root-board file is never shown: it only changes whether the old-board banner shows.
+      if (path === "board.md" || path.startsWith("tickets/")) { void refreshRootBoard(); return; }
       // An in-tab board switch: the new tree may hold an old root board.
-      if (path === "") scheduleMigrate();
+      if (path === "") void refreshRootBoard();
       void refresh();
     });
 
@@ -280,20 +292,24 @@ export function App() {
     const connect = async () => {
       if (location.hash === lastHash) return; // e.g. the host writing its own ticket
       lastHash = location.hash;
+      setLive(false);
       // A board switch is coming: settle pending card.edit events on the board
       // they were typed on (they're dropped if it has already switched).
       await flushPendingEdits();
+      let connected = false;
       try {
-        await connectPeer();
+        connected = await connectPeer();
       } catch (_e) {
         // no peer / signaling unavailable — runs fine solo
       }
       lastHash = location.hash; // a host may have just set the hash; don't re-trigger
+      refreshAuth();
+      setLive(connected);
     };
 
     (async () => {
-      if (!readOnly()) await migrate();
       await refresh();
+      await refreshRootBoard();
       await refreshQuarantine();
       setMyId(auth.deviceId());
       await connect();
@@ -649,12 +665,22 @@ export function App() {
           </For>
         </div>
       </Show>
+      <Show when={rootBoard() && live() && !readOnly() && !noAccess()}>
+        <div class="root-board-banner">
+          <span>An old single board was found — </span>
+          <button type="button" class="migrate-root" disabled={migrating()} onClick={() => void moveRootBoard()}>
+            Move it into a project
+          </button>
+        </div>
+      </Show>
+      <Show when={migrateMsg()}><p class="migrate-msg">{migrateMsg()}</p></Show>
       <Show when={showQuarantine() && quarantine().length > 0}>
         <div class="quarantine" id="quarantine-panel">
           <p class="quarantine-intro">
             These files are from an older version of this app, kept aside on this device only. They may
-            belong to another board — restoring puts them back in the shared tree (it leaves this list),
-            where an old board becomes its own project, and syncs them to everyone here.
+            belong to another board — restoring puts them back in the shared tree (it leaves this list)
+            and syncs them to everyone here; an old board among them can then be moved into its own
+            project.
           </p>
           <ul class="quarantine-list">
             <For each={quarantine()}>

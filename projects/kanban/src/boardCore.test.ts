@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createBoard } from "./boardCore.ts";
+import { createBoard, migrationMessage } from "./boardCore.ts";
 import { memFs } from "./memFs.ts";
 
 const mk = (init = {}) => {
@@ -169,7 +169,7 @@ Deno.test("migrateRootBoard — a titled root board and its ticket move into a p
     "tickets/tk_a1/comments/2024-01-01T00-00-00Z__ann.md": "hi",
   });
   const result = await b.migrateRootBoard();
-  assert.deepEqual(result, { slug: "my-board", cards: 1 });
+  assert.deepEqual(result, { slug: "my-board", cards: 1, alreadyMoved: 0, orphans: 0, left: [] });
   assert.equal(fs.files.get("my-board/board.md"), "# My Board\n\n- Todo\n- Done\n");
   assert.equal(text(fs.files.get("my-board/tickets/tk_a1/card.md")), "# A\n");
   assert.equal(text(fs.files.get("my-board/tickets/tk_a1/row.toml")), 'column = "Done"\ndone = true\nposition = 0\n');
@@ -193,7 +193,7 @@ Deno.test("migrateRootBoard — a root board with no `- ` columns gets the defau
 Deno.test("migrateRootBoard — tickets with no board.md fall back to slug main, titled Main", async () => {
   const { fs, b } = mk({ "tickets/tk_b1/card.md": "# B\n", "tickets/tk_b1/row.toml": 'column = "Todo"\ndone = false\nposition = 0\n' });
   const result = await b.migrateRootBoard();
-  assert.deepEqual(result, { slug: "main", cards: 1 });
+  assert.deepEqual(result, { slug: "main", cards: 1, alreadyMoved: 0, orphans: 0, left: [] });
   assert.equal(fs.files.get("main/board.md"), "# Main\n\n- Todo\n- Doing\n- Done\n");
 });
 
@@ -205,10 +205,57 @@ Deno.test("migrateRootBoard — an existing project's board.md and tickets are n
   await fs.write("tickets/tk_b1/row.toml", 'column = "Todo"\ndone = false\nposition = 0\n');
   await fs.write("my-board/tickets/tk_c1/card.md", "existing\n");
   await fs.write("tickets/tk_c1/card.md", "different\n");
-  await b.migrateRootBoard();
+  const result = await b.migrateRootBoard();
+  assert.deepEqual(result, { slug: "my-board", cards: 1, alreadyMoved: 1, orphans: 0, left: [] });
   assert.equal(fs.files.get("my-board/board.md"), "# Mine\n\n- X\n");
   assert.equal(text(fs.files.get("my-board/tickets/tk_b1/card.md")), "# B\n");
   assert.equal(fs.files.get("my-board/tickets/tk_c1/card.md"), "existing\n");
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith("tickets/")), "the root copies are gone");
+});
+
+Deno.test("migrateRootBoard — a stale copy of an already-moved board writes nothing into any project", async () => {
+  // Another device moved the board into "old" (and edited/deleted cards since); this device's
+  // root copy is out of date.
+  const { fs, events, b } = mk({
+    "old/board.md": "# Old\n\n- Todo\n- Done\n",
+    "old/tickets/tk_a1/card.md": "# A, edited since\n",
+    "old/tickets/tk_a1/row.toml": 'column = "Done"\ndone = true\nposition = 0\n',
+    "board.md": "# Old\n\n- Todo\n",
+    "tickets/tk_a1/card.md": "# A\n",
+    "tickets/tk_a1/row.toml": 'column = "Todo"\ndone = false\nposition = 0\n',
+    "tickets/tk_b2/card.md": "# B (deleted in old since)\n",
+    "tickets/tk_b2/row.toml": 'column = "Todo"\n',
+    "tickets/tk_c3/row.toml": 'column = "Todo"\n', // a deleted card's leftover row
+  });
+  fs.deleted.add("old/tickets/tk_b2/card.md");
+  const before = new Map([...fs.files].filter(([k]) => k.startsWith("old/")));
+  const result = await b.migrateRootBoard();
+  assert.deepEqual(result, { slug: "old", cards: 0, alreadyMoved: 2, orphans: 1, left: [] });
+  assert.deepEqual(new Map([...fs.files].filter(([k]) => k.startsWith("old/"))), before, "no project file written");
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith("tickets/") || k === "board.md"), "the root copy is gone");
+  assert.deepEqual(events, [], "nothing moved, nothing logged");
+});
+
+Deno.test("migrateRootBoard — no root board.md and projects exist: no main project; tickets no project has stay", async () => {
+  const { fs, b } = mk({
+    "alpha/board.md": "# Alpha\n\n- Todo\n",
+    "alpha/tickets/tk_a1/card.md": "# A\n",
+    "tickets/tk_a1/card.md": "# A (root copy)\n",
+    "tickets/tk_z9/card.md": "# Z\n",
+    "tickets/tk_z9/row.toml": 'column = "Todo"\n',
+  });
+  const result = await b.migrateRootBoard();
+  assert.deepEqual(result, { slug: null, cards: 0, alreadyMoved: 1, orphans: 0, left: ["tk_z9"] });
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith("main/")), "no main project");
+  assert.equal(fs.files.get("tickets/tk_z9/card.md"), "# Z\n");
+  assert.equal(fs.files.get("tickets/tk_a1/card.md"), undefined);
+  assert.equal(await b.hasRootBoard(), true);
+});
+
+Deno.test("hasRootBoard — a root board.md or a root ticket", async () => {
+  assert.equal(await mk({ "alpha/board.md": "# A\n" }).b.hasRootBoard(), false);
+  assert.equal(await mk({ "board.md": "# A\n" }).b.hasRootBoard(), true);
+  assert.equal(await mk({ "tickets/tk_a1/row.toml": "" }).b.hasRootBoard(), true);
 });
 
 Deno.test("migrateRootBoard — carries the root votes.wal into the project's via deps.migrateVotes", async () => {
@@ -222,11 +269,27 @@ Deno.test("migrateRootBoard — carries the root votes.wal into the project's vi
   });
   await b.migrateRootBoard();
   assert.deepEqual(calls, [["votes.wal", "my-board/votes.wal"]]);
+  assert.ok(fs.files.has("my-board/migrated-from-root.toml"), "the marker records the replay");
+
+  // The root board comes back (a stale peer, an old-version peer): the votes are not replayed again.
+  await fs.write("board.md", "# My Board\n\n- Todo\n");
+  await b.migrateRootBoard();
+  assert.equal(calls.length, 1);
 });
 
 Deno.test("migrateRootBoard — an untitled or unslugifiable title falls back to slug main", async () => {
   const { fs, b } = mk({ "board.md": "# ***\n- Todo\n" });
   const result = await b.migrateRootBoard();
-  assert.deepEqual(result, { slug: "main", cards: 0 });
+  assert.deepEqual(result, { slug: "main", cards: 0, alreadyMoved: 0, orphans: 0, left: [] });
   assert.equal(fs.files.get("main/board.md"), "# ***\n- Todo\n");
+});
+
+Deno.test("migrationMessage — says what moved, what was skipped, and what stays", () => {
+  assert.match(migrationMessage(null), /^Nothing to move/);
+  assert.equal(migrationMessage({ slug: "old", cards: 1, alreadyMoved: 0, orphans: 0, left: [] }), "Moved 1 card into project “old”.");
+  assert.equal(
+    migrationMessage({ slug: null, cards: 0, alreadyMoved: 2, orphans: 1, left: ["tk_z9"] }),
+    "2 cards already in a project: only the old copy was removed. Removed the leftover files of 1 card deleted before. " +
+      "1 card left at the tree root (tk_z9): no old board.md names a project for them.",
+  );
 });

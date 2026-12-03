@@ -129,8 +129,9 @@ session).
 - always set `--author` (or `$RIFTBOARD_AUTHOR`) to a name unique to you — one
   events log per author;
 - don't touch other projects' dirs, the tree-level `events/`, or `riftpipe.toml`;
-- if riftboard says an old single board is at the tree root, run
-  `riftboard migrate` once (or ask the owner).
+- if riftboard says an old single board is at the tree root, ask the owner:
+  `riftboard migrate` (or the web app's *Move it into a project*) must run on
+  exactly one device, while that device is synced.
 
 ## 6. Recipes
 
@@ -163,4 +164,9 @@ Edits go through the same text-merge and per-field row path the web app uses, so
 a concurrent browser edit isn't clobbered — the CLI only writes what changed.
 `riftboard migrate` moves an old root board into a project, which peers see as
 the root files deleted and the project's created (riftpipe has no rename); it
-leaves a root `votes.wal` in place.
+leaves a root `votes.wal` in place. Run it on **exactly one device, while that
+device is synced** (its `riftpipe connect` is up and caught up). It never
+copies a card a project already has (or deleted) — it only removes the stale
+root copy — removes root tickets that have no `card.md` (a deleted card's
+leftovers), and never invents a `main` project when the root `board.md` is
+gone and projects exist (those tickets stay at the root, and it says so).

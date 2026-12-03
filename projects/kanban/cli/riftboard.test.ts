@@ -458,3 +458,26 @@ Deno.test("riftboard migrate — moves the root board into a project", async () 
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("riftboard migrate — a stale root copy never overwrites the project that already has it", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/tickets/tk_old00001`, { recursive: true });
+    await Deno.mkdir(`${dir}/old-thing/tickets/tk_old00001`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/old-thing/board.md`, "# Old Thing\n\n- Todo\n- Done\n");
+    await Deno.writeTextFile(`${dir}/old-thing/tickets/tk_old00001/card.md`, "# old, edited since\n");
+    await Deno.writeTextFile(`${dir}/old-thing/tickets/tk_old00001/row.toml`, 'column = "Done"\n');
+    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/card.md`, "# old\n");
+    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/row.toml`, 'column = "Todo"\n');
+
+    const { code, out } = await runCli(dir, ["migrate", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.deepEqual(out, ["1 card already in a project: removed the root copy only"]);
+    assert.equal(await Deno.readTextFile(`${dir}/old-thing/tickets/tk_old00001/card.md`), "# old, edited since\n");
+    assert.equal(await Deno.readTextFile(`${dir}/old-thing/tickets/tk_old00001/row.toml`), 'column = "Done"\n');
+    await assert.rejects(() => Deno.stat(`${dir}/tickets/tk_old00001`));
+    await assert.rejects(() => Deno.stat(`${dir}/main`), "no main project is invented");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});

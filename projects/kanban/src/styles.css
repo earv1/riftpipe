@@ -790,6 +790,19 @@ body {
 .quarantine-restore-all { font-size: 0.8rem; cursor: pointer; }
 .quarantine-msg { margin: 0.4rem 0 0; }
 
+/* An old single board at the tree root: moved into a project only when the user asks. */
+.root-board-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 1.25rem;
+  background: #e8f1fb;
+  color: #1d4a7a;
+  font-size: 0.85rem;
+  border-bottom: 1px solid #c9dcf0;
+}
+.migrate-msg { margin: 0.4rem 1.25rem 0; font-size: 0.85rem; }
+
 /* Share dialog: the link + the general-access dial (above the drawer and Activity panel). */
 .topbar .share-btn {
   padding: 0.3rem 0.7rem;

@@ -44,6 +44,7 @@ projects (need --author too):
   project create <slug> [--title T] [--columns Todo,Doing,Done]   a new board (e.g. for a new repo)
   project rename <slug> --title T         change a board's title (its slug never changes)
   migrate                                 move an old single board at the tree root into a project
+                                          (run it on ONE device, while that device is synced)
 
 dir:    --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards
 author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file`;
@@ -260,7 +261,9 @@ export async function run(argv: string[], io: Io): Promise<number> {
     const hasBoard = (await fs.read("board.md")) !== null;
     const hasTickets = (await fs.list("tickets")).length > 0;
     if (hasBoard || hasTickets) {
-      io.err(`riftboard: an old single board is at the tree root — run "riftboard migrate" (or open the web app) to move it into a project`);
+      io.err(
+        `riftboard: an old single board is at the tree root — move it into a project with "riftboard migrate" (on one device, while it is synced) or the web app's "Move it into a project"`,
+      );
     }
   };
 
@@ -513,11 +516,21 @@ export async function run(argv: string[], io: Io): Promise<number> {
           needAuthor();
           const r = await board.migrateRootBoard();
           if (flags.json) {
-            io.out(JSON.stringify(r ? { project: r.slug, cards: r.cards } : { project: null, cards: 0 }));
+            io.out(JSON.stringify(
+              r
+                ? { project: r.slug, cards: r.cards, alreadyMoved: r.alreadyMoved, orphans: r.orphans, left: r.left }
+                : { project: null, cards: 0, alreadyMoved: 0, orphans: 0, left: [] },
+            ));
             return 0;
           }
+          const n = (k: number) => `${k} card${k === 1 ? "" : "s"}`;
           if (r) {
-            io.out(`migrated the root board into ${r.slug} (${r.cards} card${r.cards === 1 ? "" : "s"})`);
+            if (r.slug !== null) io.out(`migrated the root board into ${r.slug} (${n(r.cards)})`);
+            if (r.alreadyMoved > 0) io.out(`${n(r.alreadyMoved)} already in a project: removed the root copy only`);
+            if (r.orphans > 0) io.out(`removed the leftover files of ${n(r.orphans)} deleted before`);
+            if (r.left.length > 0) {
+              io.out(`left at the tree root (no root board.md names a project, and projects exist): ${r.left.join(", ")}`);
+            }
             if ((await fs.read(VOTES_PATH)) !== null) {
               io.out(
                 "root votes.wal left in place (its votes aren't carried over by the CLI — open the board in the web app to carry them)",

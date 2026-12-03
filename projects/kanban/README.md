@@ -97,14 +97,22 @@ belongs to the boards that declare it — asks which project to add a new card
 to. A project's slug is its dir name and never changes; **Rename** only edits
 `<slug>/board.md`'s `# Title` line.
 
-**Upgrading an old single board:** on load, the app (or `riftboard migrate`
-from the CLI) moves a root `board.md` + `tickets/` into `<slug>/` — the slug
-from the old board's title, falling back to `main`. The move syncs as a delete
-plus a create (riftpipe has no rename), so a peer still on an older app
-version sees its board emptied: **upgrade every peer together.** The web app
-carries the root's votes over too (two browsers migrating at the same instant
-could double them — a known, accepted race); `riftboard migrate` leaves the
-root `votes.wal` in place. None of this races a peer who is still joining: a
+**Upgrading an old single board:** nothing moves on its own. When the tree
+root holds an old `board.md` or `tickets/`, the app — once it is connected and
+knows you can write — shows a banner, *An old single board was found*, with a
+**Move it into a project** button; `riftboard migrate` does the same from the
+CLI. Either moves the root board into `<slug>/` — the slug from the old
+board's title, falling back to `main` only while the tree has no project yet.
+Do it on **one** device, while that device is synced: a card a project
+already has (or deleted) is never copied again — only the stale root copy is
+removed — and a root ticket with no `card.md` (a deleted card's leftovers) is
+removed, not copied. The move syncs as a delete plus a create (riftpipe has no
+rename), so a peer still on an older app version sees its board emptied:
+**upgrade every peer together.** The web app carries the root's votes over
+too, once per project (it writes `<slug>/migrated-from-root.toml` and never
+replays them again; two devices moving the same board before either has
+synced could still double them); `riftboard migrate` leaves the root
+`votes.wal` in place. None of this races a peer who is still joining: a
 write made while the local session is still connecting is queued and pushed
 once that session goes live, so a board created (or a project's first files)
 right as someone dials in still reaches them.

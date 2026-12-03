@@ -7,7 +7,8 @@ import { createBoard } from "./boardCore.ts";
 export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";
 export { EDIT_SETTLE_MS } from "./editSettle.ts";
-export type { BoardApi, BoardDeps, BoardFs } from "./boardCore.ts";
+export type { BoardApi, BoardDeps, BoardFs, RootMigration } from "./boardCore.ts";
+export { migrationMessage, MIGRATED_MARKER } from "./boardCore.ts";
 
 const api = createBoard({
   fs: { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes },
@@ -21,7 +22,7 @@ const api = createBoard({
 export const {
   getBoard, getCard, getCardDetail, addCard, patchCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,
   cleanLeftovers, listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
-  listProjects, createProject, renameProject, getAllBoards, migrateRootBoard,
+  listProjects, createProject, renameProject, getAllBoards, hasRootBoard, migrateRootBoard,
 } = api;
 
 if (typeof window !== "undefined") {

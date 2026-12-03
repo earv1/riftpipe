@@ -102,11 +102,14 @@ try {
     await window.riftpipe.writeFile("tickets/tk_old00001/card.md", "# old card\n");
     await window.riftpipe.writeFile("board.md", "# Legacy Board\n\n- Todo\n- Done\n");
   });
+  await p.waitForSelector(".root-board-banner .migrate-root", { timeout: 15000 });
+  if ((await fsRead("board.md")) === null) fail("the root board must not move before the user asks");
+  await p.locator(".root-board-banner .migrate-root").click();
   await p.waitForFunction(() => [...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === "old card"), null, { timeout: 15000 });
   if ((await fsRead("legacy-board/tickets/tk_old00001/card.md")) !== "# old card\n") fail("old card not moved to legacy-board/");
   if ((await fsRead("board.md")) !== null || (await fsList("tickets")).length) fail("root board left behind");
   if ((await fsRead("legacy-board/board.md")) !== "# Legacy Board\n\n- Todo\n- Done\n") fail("legacy board.md not kept verbatim");
-  console.log("✓ an old root board written at the root migrates into its own project");
+  console.log("✓ an old root board written at the root moves into its own project on request");
 
   const tag = (await p.locator(".card", { hasText: "alpha card" }).locator(".project-tag").textContent())?.trim();
   if (tag !== "Alpha Renamed") fail(`alpha card's project chip = ${tag}`);
