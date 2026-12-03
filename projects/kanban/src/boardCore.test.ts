@@ -109,6 +109,18 @@ Deno.test("setTags — adds/removes row fields and a card.tag event; no-op chang
   await assert.rejects(() => b.setTags("alpha", "tk_missing", ["a"], []), /no card/);
 });
 
+Deno.test("moveCard — rejects an unknown column; moves a card to the bottom of a column", async () => {
+  const { fs, b } = mk();
+  await b.createProject("alpha", "Alpha");
+  await b.addCard("alpha", "Doing", "existing");
+  const card = await b.addCard("alpha", "Todo", "x");
+  await assert.rejects(() => b.moveCard("alpha", card.id, "Nope"), /no column/);
+  const moved = await b.moveCard("alpha", card.id, "Doing");
+  assert.equal(moved.column, "Doing");
+  assert.equal(moved.position, 1);
+  assert.equal(fs.files.get(`alpha/tickets/${card.id}/row.toml`), 'column = "Doing"\ndone = false\nposition = 1\n');
+});
+
 Deno.test("patchCard — column change patches row.toml, keeps card.md, logs card.move", async () => {
   const { fs, events, b } = mk();
   await b.createProject("alpha", "Alpha");

@@ -2,7 +2,8 @@
 // a local `riftpipe connect <link> <dir>` keeps in sync); never talks to a server. Same domain
 // code as the web app (src/boardCore.ts), so it writes the exact files the browser writes.
 import { createBoard } from "../src/boardCore.ts";
-import { normalizeTag } from "../src/tags.ts";
+import { normalizeTag, UNGROOMED } from "../src/tags.ts";
+import type { Card } from "../src/boardFormat.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
@@ -270,6 +271,13 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return detail;
   };
 
+  /** Print the result of a write command: `formatCardLine`, or `cardJson` with `--json`. */
+  const printCard = async (projectName: string, c: Card): Promise<void> => {
+    const updated = await cardUpdated(fs, projectName, c.id);
+    const row: CardRow = { ...c, project: projectName, updated };
+    io.out(flags.json ? JSON.stringify(cardJson(row)) : formatCardLine(row));
+  };
+
   try {
     const code = await (async (): Promise<number> => {
       switch (command) {
@@ -347,14 +355,79 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (detail.attachments.length) io.out(`attachments: ${detail.attachments.map((a) => a.name).join(", ")}`);
           return 0;
         }
-        case "create":
-        case "edit":
-        case "move":
+        case "create": {
+          const [projectName] = rest;
+          if (!projectName) throw new UsageError("create needs <project>");
+          needAuthor();
+          await project(projectName);
+          if (flags.title === undefined) throw new UsageError("create needs --title");
+          const descSources = [flags.description !== undefined, flags.descriptionFile !== undefined, flags.descriptionStdin].filter(Boolean).length;
+          if (descSources > 1) throw new UsageError("give at most one of --description / --description-file / --description-stdin");
+          const description = flags.description !== undefined
+            ? flags.description
+            : flags.descriptionFile !== undefined
+            ? await io.readFile(flags.descriptionFile)
+            : flags.descriptionStdin
+            ? await io.readStdin()
+            : "";
+          const b = await board.getBoard(projectName);
+          const column = flags.column[0];
+          if (column !== undefined && !b.columns.includes(column)) {
+            throw new Error(`no column “${column}” (columns: ${b.columns.join(", ")})`);
+          }
+          const tags = flags.groomed ? flags.addTag : [...flags.addTag, UNGROOMED];
+          const created = await board.addCard(projectName, column ?? b.columns[0], flags.title, { tags, description });
+          await printCard(projectName, created);
+          return 0;
+        }
+        case "move": {
+          const [projectName, id, column] = rest;
+          if (!projectName || !id || !column) throw new UsageError("move needs <project> <id> <column>");
+          needAuthor();
+          await project(projectName);
+          const moved = await board.moveCard(projectName, id, column);
+          await printCard(projectName, moved);
+          return 0;
+        }
         case "done":
-        case "reopen":
+        case "reopen": {
+          const [projectName, id] = rest;
+          if (!projectName || !id) throw new UsageError(`${command} needs <project> <id>`);
+          needAuthor();
+          await project(projectName);
+          await card(projectName, id);
+          const patched = await board.patchCard(projectName, id, { done: command === "done" });
+          await printCard(projectName, patched);
+          return 0;
+        }
         case "tag":
-        case "untag":
-        case "comment":
+        case "untag": {
+          const [projectName, id, ...tags] = rest;
+          if (!projectName || !id || tags.length === 0) throw new UsageError(`${command} needs <project> <id> <tag>…`);
+          needAuthor();
+          await project(projectName);
+          const tagged = command === "tag"
+            ? await board.setTags(projectName, id, tags, [])
+            : await board.setTags(projectName, id, [], tags);
+          await printCard(projectName, tagged);
+          return 0;
+        }
+        case "comment": {
+          const [projectName, id, ...textWords] = rest;
+          if (!projectName || !id) throw new UsageError("comment needs <project> <id> (<text> | --file F | --stdin)");
+          const literal = textWords.join(" ");
+          const sources = [literal !== "", flags.file !== undefined, flags.stdin].filter(Boolean).length;
+          if (sources > 1) throw new UsageError("give exactly one of <text>, --file, --stdin");
+          if (sources === 0) throw new UsageError("comment needs <text>, --file or --stdin");
+          const text = literal !== "" ? literal : flags.file !== undefined ? await io.readFile(flags.file) : await io.readStdin();
+          const authorName = needAuthor();
+          await project(projectName);
+          await card(projectName, id);
+          await board.addComment(projectName, id, text, authorName);
+          io.out(`commented on ${projectName}/${id}`);
+          return 0;
+        }
+        case "edit":
         case "migrate":
           io.err(`riftboard: ${command} not implemented yet`);
           return 2;
