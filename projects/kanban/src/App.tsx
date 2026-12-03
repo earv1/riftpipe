@@ -456,7 +456,7 @@ export function App() {
           <button
             ref={activityToggle}
             classList={{ "activity-toggle": true, active: showActivity() }}
-            title="Board history"
+            title={view().kind === "all" ? "History of every board" : "Board history"}
             aria-expanded={showActivity()}
             aria-controls="activity-panel"
             onClick={() => setShowActivity((v) => !v)}
@@ -802,7 +802,9 @@ export function App() {
         <ActivityPanel
           viewer={viewer}
           titleOf={titleOf}
-          onOpenCard={(id) => { const p = view().kind === "board" ? project() : board.cards.find((c) => c.id === id)?.project; if (p) setOpen({ project: p, id }); }}
+          view={view}
+          projectTitle={projectTitle}
+          onOpenCard={(p, id) => setOpen({ project: p, id })}
           onClose={closeActivity}
         />
       </Show>

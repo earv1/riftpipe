@@ -1,6 +1,7 @@
 // The shared, live history store: the Activity panel and per-card History both
-// read this and nothing else — it never touches the board store, so `events/*`
-// changes never re-render the board (`App.tsx`'s `watch` ignores them too).
+// read this and nothing else — it never touches the board store, so event-log
+// changes (`events/` and every `<project>/events/`) never re-render the board
+// (`App.tsx`'s `watch` ignores them too).
 import { createSignal } from "solid-js";
 import { readEvents, watchEvents, type RiftEvent } from "./events.ts";
 import { dedupe, keepIdentity, wellFormed } from "./history.ts";
@@ -18,7 +19,7 @@ let byKey = new Map<string, RiftEvent>();
 
 async function reload(): Promise<void> {
   try {
-    // Malformed lines (any peer can write events/* on an open board) are dropped.
+    // Malformed lines (any peer can write an event log on an open board) are dropped.
     const next = keepIdentity(byKey, dedupe(wellFormed(await readEvents())) as RiftEvent[]);
     byKey = next.byKey;
     setEvents(next.list);

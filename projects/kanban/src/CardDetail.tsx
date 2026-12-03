@@ -13,6 +13,7 @@ import {
   sanitizeFileName,
   watch,
   cardHistory,
+  eventInCardScope,
   historyEvents,
   startHistory,
   absoluteTime,
@@ -383,7 +384,7 @@ export function CardDetail(props: {
             <h3 class="detail-label">History</h3>
             <ol class="card-history">
               <For
-                each={cardHistory(historyEvents(), props.id)}
+                each={cardHistory(historyEvents().filter((e) => eventInCardScope(e, props.project)), props.id)}
                 fallback={<li class="event-empty">No history yet.</li>}
               >
                 {(ev) => <EventRow event={ev} viewer={props.viewer()} titleOf={props.titleOf} inCard={true} />}

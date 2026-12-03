@@ -125,7 +125,29 @@ try {
   await p.waitForSelector(".drawer .comment-text", { timeout: 8000 });
   await p.locator(".drawer-close").click();
   console.log("✓ card drawer works on a project card from All view");
-  // @@ACTIVITY@@ (step 14 inserts here)
+  const activity = async () => {
+    await p.locator(".activity-toggle").click();
+    await p.waitForSelector(".activity .event-row", { timeout: 8000 });
+    await wait(500);
+    return p.$$eval(".activity .event-what", (els) => els.map((e) => e.textContent ?? ""));
+  };
+  if (!(await fsList("alpha/events")).length) fail("alpha's events should be in alpha/events/");
+  let lines = await activity();
+  if (!lines.some((l) => l.includes("alpha card")) || !lines.some((l) => l.includes("beta card"))) fail(`All activity misses a project: ${JSON.stringify(lines)}`);
+  if (!(await p.locator(".activity .event-project").count())) fail("All activity shows no project labels");
+  await p.locator('.activity .event-row[data-kind="card.create"] .event-open', { hasText: "beta card" }).first().click();
+  await p.waitForSelector(".drawer .detail-title", { timeout: 8000 });
+  if ((await p.locator(".drawer .detail-title").inputValue()) !== "beta card") fail("activity row opened the wrong card");
+  const hist = await p.$$eval(".drawer .card-history .event-what", (els) => els.map((e) => e.textContent ?? ""));
+  if (!hist.some((l) => l.includes("created"))) fail(`beta card history empty: ${JSON.stringify(hist)}`);
+  console.log("✓ All activity merges every board's log; rows open the right card");
+
+  await p.goto(base + "?p=beta", { waitUntil: "load" });
+  await hasTitle("beta card");
+  lines = await activity();
+  if (!lines.some((l) => l.includes("beta card"))) fail("beta activity misses its own card");
+  if (lines.some((l) => l.includes("alpha card") || l.includes("old card"))) fail(`beta activity leaks: ${JSON.stringify(lines)}`);
+  console.log("✓ project activity is scoped to its own log");
 
   console.log("\nPASS — multi-board works");
 } finally {
