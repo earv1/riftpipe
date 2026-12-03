@@ -33,6 +33,9 @@ import {
   slugifyProjectName,
   isValidProjectSlug,
   projectColor,
+  UNGROOMED,
+  allTags,
+  matchesTagFilter,
   type View,
   type ProjectInfo,
   type AccessMode,
@@ -201,6 +204,8 @@ export function App() {
   const noProjects = () => view().kind === "all" && board.loaded && projects().length === 0;
   // All view only: which projects' cards are hidden (checkbox filter).
   const [hiddenProjects, setHiddenProjects] = createSignal<string[]>([]);
+  // The tag filter (both views): "" = any, "<tag>" = has it, "!<tag>" = doesn't.
+  const [tagFilter, setTagFilter] = createSignal("");
 
   // Reload the whole board (cheap — it's local OPFS) and nudge an open card.
   let refreshSeq = 0;
@@ -344,7 +349,7 @@ export function App() {
 
   const cardsIn = (col: string): ProjCard[] =>
     board.cards
-      .filter((c) => c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)))
+      .filter((c) => c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)) && matchesTagFilter(c.tags, tagFilter()))
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
 
   const toggleDone = async (card: ProjCard) => {
@@ -716,6 +721,17 @@ export function App() {
           </For>
         </div>
       </Show>
+      <Show when={projectExists() && (allTags(board.cards).length > 0 || tagFilter() !== "")}>
+        <div class="tag-filter-bar">
+          <label>Tag{" "}
+            <select class="tag-filter" value={tagFilter()} onChange={(e) => setTagFilter(e.currentTarget.value)}>
+              <option value="">any</option>
+              <option value={`!${UNGROOMED}`}>groomed only (no #{UNGROOMED})</option>
+              <For each={allTags(board.cards)}>{(t) => <option value={t}>#{t}</option>}</For>
+            </select>
+          </label>
+        </div>
+      </Show>
       <main classList={{ columns: true, "with-activity": showActivity() }}>
         <For each={board.columns}>
           {(col) => (
@@ -776,6 +792,7 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>
                       <button
                         class="vote-btn"
                         type="button"

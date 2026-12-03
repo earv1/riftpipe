@@ -2,6 +2,10 @@ import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid
 import {
   getCardDetail,
   patchCard,
+  setTags,
+  normalizeTag,
+  isValidTag,
+  UNGROOMED,
   addComment,
   deleteCard,
   deleteComment,
@@ -198,6 +202,12 @@ export function CardDetail(props: {
     await patchCard(props.project, props.id, { done });
   };
 
+  const changeTags = async (add: string[], remove: string[]) => {
+    if (ro()) return;
+    try { await setTags(props.project, props.id, add, remove); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
+    void load();
+  };
+
   const onDeleteCard = async () => {
     if (ro()) return;
     if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
@@ -267,6 +277,38 @@ export function CardDetail(props: {
                 <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
                   Delete card
                 </button>
+              </Show>
+            </div>
+
+            <h3 class="detail-label">Tags</h3>
+            <div class="detail-tags">
+              <For each={detail()?.tags ?? []}>
+                {(t) => (
+                  <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>
+                    #{t}
+                    <Show when={!ro()}>
+                      <button type="button" class="tag-remove" title={`Remove #${t}`} onClick={() => void changeTags([], [t])}>×</button>
+                    </Show>
+                  </span>
+                )}
+              </For>
+              <Show when={!ro() && (detail()?.tags ?? []).includes(UNGROOMED)}>
+                <button type="button" class="groom-btn" onClick={() => void changeTags([], [UNGROOMED])}>Mark groomed</button>
+              </Show>
+              <Show when={!ro()}>
+                <input
+                  class="tag-input"
+                  type="text"
+                  placeholder="add tag…"
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter") return;
+                    e.preventDefault();
+                    const t = normalizeTag(e.currentTarget.value);
+                    if (!isValidTag(t)) return;
+                    e.currentTarget.value = "";
+                    void changeTags([t], []);
+                  }}
+                />
               </Show>
             </div>
 
