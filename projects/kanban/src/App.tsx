@@ -32,6 +32,7 @@ import {
   unionColumns,
   slugifyProjectName,
   isValidProjectSlug,
+  projectColor,
   type View,
   type ProjectInfo,
   type AccessMode,
@@ -198,6 +199,8 @@ export function App() {
   const projectTitle = (slug: string) => projects().find((p) => p.slug === slug)?.title ?? slug;
   /** All view of a tree with no project yet: the first-project form replaces the columns. */
   const noProjects = () => view().kind === "all" && board.loaded && projects().length === 0;
+  // All view only: which projects' cards are hidden (checkbox filter).
+  const [hiddenProjects, setHiddenProjects] = createSignal<string[]>([]);
 
   // Reload the whole board (cheap — it's local OPFS) and nudge an open card.
   let refreshSeq = 0;
@@ -341,7 +344,7 @@ export function App() {
 
   const cardsIn = (col: string): ProjCard[] =>
     board.cards
-      .filter((c) => c.column === col)
+      .filter((c) => c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)))
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
 
   const toggleDone = async (card: ProjCard) => {
@@ -697,6 +700,22 @@ export function App() {
           <button type="button" class="show-all" onClick={() => navigate({ kind: "all" })}>Show all projects</button>
         </p>
       </Show>
+      <Show when={view().kind === "all" && projects().length > 1}>
+        <div class="project-filter">
+          <For each={projects()}>
+            {(pr) => (
+              <label class="project-filter-item">
+                <input
+                  type="checkbox"
+                  checked={!hiddenProjects().includes(pr.slug)}
+                  onChange={(e) => setHiddenProjects(e.currentTarget.checked ? hiddenProjects().filter((s) => s !== pr.slug) : [...hiddenProjects(), pr.slug])}
+                />
+                <span class="project-tag" style={{ background: projectColor(pr.slug) }}>{pr.title}</span>
+              </label>
+            )}
+          </For>
+        </div>
+      </Show>
       <main classList={{ columns: true, "with-activity": showActivity() }}>
         <For each={board.columns}>
           {(col) => (
@@ -748,6 +767,9 @@ export function App() {
                         disabled={readOnly()}
                         onChange={() => toggleDone(card)}
                       />
+                      <Show when={view().kind === "all"}>
+                        <span class="project-tag" style={{ background: projectColor(card.project) }} title={card.project}>{projectTitle(card.project)}</span>
+                      </Show>
                       <span
                         class="title title-link"
                         onClick={() => setOpen({ project: card.project, id: card.id })}

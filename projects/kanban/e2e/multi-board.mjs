@@ -108,7 +108,23 @@ try {
   if ((await fsRead("legacy-board/board.md")) !== "# Legacy Board\n\n- Todo\n- Done\n") fail("legacy board.md not kept verbatim");
   console.log("✓ an old root board written at the root migrates into its own project");
 
-  // @@CHIPS@@ (step 13 inserts here)
+  const tag = (await p.locator(".card", { hasText: "alpha card" }).locator(".project-tag").textContent())?.trim();
+  if (tag !== "Alpha Renamed") fail(`alpha card's project chip = ${tag}`);
+  await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").uncheck();
+  await wait(300);
+  if ((await titles()).includes("beta card")) fail("unchecking Beta should hide its cards");
+  await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").check();
+  await hasTitle("beta card");
+  console.log("✓ project chips + filter");
+
+  await p.locator(".card .title-link", { hasText: "beta card" }).click();
+  await p.waitForSelector(".drawer .detail-title", { timeout: 8000 });
+  if ((await p.locator(".drawer .detail-title").inputValue()) !== "beta card") fail("drawer opened the wrong card");
+  await p.locator(".drawer .add-comment textarea").fill("from all");
+  await p.locator(".drawer .add-comment button").click();
+  await p.waitForSelector(".drawer .comment-text", { timeout: 8000 });
+  await p.locator(".drawer-close").click();
+  console.log("✓ card drawer works on a project card from All view");
   // @@ACTIVITY@@ (step 14 inserts here)
 
   console.log("\nPASS — multi-board works");
