@@ -8,6 +8,9 @@ const mk = (init = {}) => {
   const b = createBoard({ fs, boardId: () => "b1", logEvent: async (kind, data, project) => { events.push({ kind, data, project }); } });
   return { fs, events, b };
 };
+/** Decode a memFs file (migrateRootBoard moves files as bytes, not text). */
+const text = (v: string | Uint8Array | undefined): string | undefined =>
+  typeof v === "string" || v === undefined ? v : new TextDecoder().decode(v);
 
 Deno.test("getBoard — a project with no board.md yet is the default board, titled by its slug, nothing written", async () => {
   const { fs, b } = mk();
@@ -110,4 +113,74 @@ Deno.test("deleteCard — removes card.md and row.toml", async () => {
   await b.deleteCard("alpha", card.id);
   const remaining = [...fs.files.keys()].filter((k) => k.startsWith(`alpha/tickets/${card.id}/`));
   assert.deepEqual(remaining, []);
+});
+
+Deno.test("migrateRootBoard — a titled root board and its ticket move into a project; idempotent after", async () => {
+  const { fs, events, b } = mk({
+    "board.md": "# My Board\n\n- Todo\n- Done\n",
+    "tickets/tk_a1/card.md": "# A\n",
+    "tickets/tk_a1/row.toml": 'column = "Done"\ndone = true\nposition = 0\n',
+    "tickets/tk_a1/comments/2024-01-01T00-00-00Z__ann.md": "hi",
+  });
+  const result = await b.migrateRootBoard();
+  assert.deepEqual(result, { slug: "my-board", cards: 1 });
+  assert.equal(fs.files.get("my-board/board.md"), "# My Board\n\n- Todo\n- Done\n");
+  assert.equal(text(fs.files.get("my-board/tickets/tk_a1/card.md")), "# A\n");
+  assert.equal(text(fs.files.get("my-board/tickets/tk_a1/row.toml")), 'column = "Done"\ndone = true\nposition = 0\n');
+  assert.equal(text(fs.files.get("my-board/tickets/tk_a1/comments/2024-01-01T00-00-00Z__ann.md")), "hi");
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith("tickets/") || k === "board.md"));
+  const board = await b.getBoard("my-board");
+  assert.equal(board.cards.find((c) => c.id === "tk_a1")?.column, "Done");
+  assert.deepEqual(events, [{ kind: "project.migrate", data: { title: "My Board", cards: 1 }, project: "my-board" }]);
+
+  events.length = 0;
+  assert.equal(await b.migrateRootBoard(), null);
+  assert.deepEqual(events, []);
+});
+
+Deno.test("migrateRootBoard — a root board with no `- ` columns gets the default set", async () => {
+  const { fs, b } = mk({ "board.md": "# Old board\n\n## Todo\n" });
+  await b.migrateRootBoard();
+  assert.equal(fs.files.get("old-board/board.md"), "# Old board\n\n- Todo\n- Doing\n- Done\n");
+});
+
+Deno.test("migrateRootBoard — tickets with no board.md fall back to slug main, titled Main", async () => {
+  const { fs, b } = mk({ "tickets/tk_b1/card.md": "# B\n", "tickets/tk_b1/row.toml": 'column = "Todo"\ndone = false\nposition = 0\n' });
+  const result = await b.migrateRootBoard();
+  assert.deepEqual(result, { slug: "main", cards: 1 });
+  assert.equal(fs.files.get("main/board.md"), "# Main\n\n- Todo\n- Doing\n- Done\n");
+});
+
+Deno.test("migrateRootBoard — an existing project's board.md and tickets are never overwritten", async () => {
+  const { fs, b } = mk();
+  await b.createProject("my-board", "Mine", ["X"]);
+  await fs.write("board.md", "# My Board\n\n- Todo\n");
+  await fs.write("tickets/tk_b1/card.md", "# B\n");
+  await fs.write("tickets/tk_b1/row.toml", 'column = "Todo"\ndone = false\nposition = 0\n');
+  await fs.write("my-board/tickets/tk_c1/card.md", "existing\n");
+  await fs.write("tickets/tk_c1/card.md", "different\n");
+  await b.migrateRootBoard();
+  assert.equal(fs.files.get("my-board/board.md"), "# Mine\n\n- X\n");
+  assert.equal(text(fs.files.get("my-board/tickets/tk_b1/card.md")), "# B\n");
+  assert.equal(fs.files.get("my-board/tickets/tk_c1/card.md"), "existing\n");
+});
+
+Deno.test("migrateRootBoard — carries the root votes.wal into the project's via deps.migrateVotes", async () => {
+  const fs = memFs({ "board.md": "# My Board\n\n- Todo\n" });
+  const calls: [string, string][] = [];
+  const b = createBoard({
+    fs,
+    boardId: () => "b1",
+    logEvent: async () => {},
+    migrateVotes: async (from, to) => { calls.push([from, to]); },
+  });
+  await b.migrateRootBoard();
+  assert.deepEqual(calls, [["votes.wal", "my-board/votes.wal"]]);
+});
+
+Deno.test("migrateRootBoard — an untitled or unslugifiable title falls back to slug main", async () => {
+  const { fs, b } = mk({ "board.md": "# ***\n- Todo\n" });
+  const result = await b.migrateRootBoard();
+  assert.deepEqual(result, { slug: "main", cards: 0 });
+  assert.equal(fs.files.get("main/board.md"), "# ***\n- Todo\n");
 });

@@ -1,7 +1,7 @@
 // The kanban domain model, wired to the browser: boardCore.ts's ops over the synced OPFS tree
 // (fs.ts) and the lib's event log (events.ts). Pure format helpers live in boardFormat.ts;
 // the riftboard CLI runs the same boardCore over a local dir.
-import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId } from "./fs.ts";
+import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, walAppend, walEntries } from "./fs.ts";
 import { logEvent } from "./events.ts";
 import { createBoard } from "./boardCore.ts";
 export * from "./boardFormat.ts";
@@ -13,11 +13,15 @@ const api = createBoard({
   fs: { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes },
   logEvent: (kind, data, project) => logEvent(kind, data, project || undefined),
   boardId,
+  migrateVotes: async (from, to) => {
+    if ((await walEntries(to)).length > 0) return; // already carried over (or voted on since)
+    for (const e of await walEntries(from)) await walAppend(to, e.payload);
+  },
 });
 export const {
   getBoard, getCard, getCardDetail, addCard, patchCard, flushPendingEdits, addComment, deleteCard,
   cleanLeftovers, listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
-  listProjects, createProject, renameProject, getAllBoards,
+  listProjects, createProject, renameProject, getAllBoards, migrateRootBoard,
 } = api;
 
 if (typeof window !== "undefined") {

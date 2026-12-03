@@ -1,6 +1,6 @@
 import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, listProjects, createProject, isEventLogPath, type AccessMode, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, listProjects, createProject, isEventLogPath, migrateRootBoard, type AccessMode, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
 import { restoreMessage } from "./quarantine.ts";
 import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
@@ -136,6 +136,23 @@ export function App() {
   // trigger them.
   let refreshCount = 0;
 
+  // An old single board at the tree root moves into a project (one run at a time per tab; it
+  // is idempotent, so a run triggered by its own writes is a no-op).
+  let migrating: Promise<unknown> | null = null;
+  const migrate = () =>
+    (migrating ??= migrateRootBoard().catch(() => null).finally(() => { migrating = null; }));
+  // Root files can arrive one by one (a quarantine restore, an old-version peer syncing), and
+  // a run that sees tickets/ before board.md would pick the fallback slug: migrate 1 s after
+  // the last root-board change instead.
+  let migrateTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleMigrate = () => {
+    if (migrateTimer) clearTimeout(migrateTimer);
+    migrateTimer = setTimeout(() => {
+      migrateTimer = null;
+      if (!readOnly()) void migrate().then(() => refresh());
+    }, 1000);
+  };
+
   // Reload the whole board (cheap — it's local OPFS) and nudge an open card.
   const refresh = async () => {
     try {
@@ -171,7 +188,14 @@ export function App() {
     // file API's `watch`; each re-reads the board. The event log lives under
     // events/ and doesn't affect the board view, so skip those. No SSE, no server.
     // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
-    watch((path) => { if (isEventLogPath(path) || isCanvasPath(path)) return; void refresh(); });
+    watch((path) => {
+      if (isEventLogPath(path) || isCanvasPath(path)) return;
+      // A root-board file (never shown) may be an old board settling in — migrate, don't refresh.
+      if (path === "board.md" || path.startsWith("tickets/")) { scheduleMigrate(); return; }
+      // An in-tab board switch: the new tree may hold an old root board.
+      if (path === "") scheduleMigrate();
+      void refresh();
+    });
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);
@@ -194,6 +218,7 @@ export function App() {
     };
 
     (async () => {
+      if (!readOnly()) await migrate();
       await refresh();
       await refreshQuarantine();
       setMyId(auth.deviceId());
@@ -492,8 +517,8 @@ export function App() {
         <div class="quarantine" id="quarantine-panel">
           <p class="quarantine-intro">
             These files are from an older version of this app, kept aside on this device only. They may
-            belong to another board — restoring one moves it into this board (it leaves this list) and syncs it
-            to everyone here.
+            belong to another board — restoring puts them back in the shared tree (it leaves this list),
+            where an old board becomes its own project, and syncs them to everyone here.
           </p>
           <ul class="quarantine-list">
             <For each={quarantine()}>
@@ -510,9 +535,11 @@ export function App() {
           <Show when={!readOnly()}>
             <button type="button" class="quarantine-restore-all" onClick={() => void restoreFiles(quarantine())}>Restore all</button>
           </Show>
-          <Show when={quarantineMsg()}><p class="quarantine-msg">{quarantineMsg()}</p></Show>
         </div>
       </Show>
+      {/* Outside the panel: a restore can empty `quarantine()` (nothing left to show there), but
+          the result of that restore should still be readable. */}
+      <Show when={quarantineMsg()}><p class="quarantine-msg">{quarantineMsg()}</p></Show>
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>

@@ -48,37 +48,32 @@ try {
   }
   console.log("✓ Recovered files panel lists all three quarantined paths:", JSON.stringify(items));
 
-  // Restore all: the card.md/meta.toml pair becomes a card; board.md is
-  // skipped because this board already has its own board.md.
+  // Restore all: the files go back to the tree root, which makes them an old root board —
+  // and the app moves that into its own project, "old-board" (from "# Old board").
   await p.locator(".quarantine-restore-all").click();
-  await p.waitForFunction(
-    () => Array.from(document.querySelectorAll(".card .title")).some((e) => e.textContent?.trim() === "Quarantined card"),
-    null,
-    { timeout: 8000 },
-  );
   await p.waitForSelector(".quarantine-msg", { timeout: 8000 });
   const msg = await p.locator(".quarantine-msg").textContent();
-  if (!msg?.includes("board.md")) fail(`restore message should mention board.md, got ${msg}`);
-  const toggleAfter = await p.locator(".quarantine-toggle").textContent();
-  if (!toggleAfter?.includes("(1)")) fail(`toggle should show (1) after restoring, got ${toggleAfter}`);
-  const h1 = await p.locator("h1").textContent();
-  if (h1?.trim() !== "My Board") fail(`board.md should not be overwritten, h1=${h1}`);
-  console.log("✓ Restore all moved the card into this board, skipped board.md (already present)");
+  if (!msg?.includes("Restored 3 files")) fail(`restore message should say 3 files, got ${msg}`);
+  const moved = () => p.evaluate(() => riftpipe.readFile("old-board/tickets/tk_quar0001/card.md"));
+  for (let i = 0; i < 40 && (await moved()) === null; i++) await p.waitForTimeout(250);
+  if ((await moved()) !== "# Quarantined card\n") fail(`the card was not moved into old-board/, got ${JSON.stringify(await moved())}`);
+  const oldBoard = await p.evaluate(() => riftpipe.readFile("old-board/board.md"));
+  if (oldBoard !== "# Old board\n\n- Todo\n- Doing\n- Done\n") fail(`old-board/board.md = ${JSON.stringify(oldBoard)}`);
+  if ((await p.evaluate(() => riftpipe.readFile("board.md"))) !== null) fail("the root board.md should be gone after the migration");
+  if ((await p.evaluate(() => riftpipe.listDir("tickets"))).length) fail("root tickets/ should be empty after the migration");
+  const mine = await p.evaluate(() => riftpipe.readFile("my-board/board.md"));
+  if (!mine?.startsWith("# My Board\n")) fail(`this board's board.md must be untouched, got ${JSON.stringify(mine)}`);
+  if (await p.locator(".quarantine-toggle").count()) fail("the Recovered files toggle should be gone (nothing left)");
+  console.log("✓ Restore all → root files → migrated into project old-board/; this board untouched");
 
-  // Reload: the restored card persisted, and board.md is still quarantined.
+  // Reload: the moved card persisted and nothing is quarantined any more.
   await p.reload({ waitUntil: "load" });
-  await p.waitForSelector(".card .title", { timeout: 20000 });
-  const titles = await p.$$eval(".card .title", (els) => els.map((e) => e.textContent?.trim()));
-  if (!titles.includes("Quarantined card")) fail(`restored card lost after reload, got ${JSON.stringify(titles)}`);
-  const toggleReloaded = await p.locator(".quarantine-toggle").textContent();
-  if (!toggleReloaded?.includes("(1)")) fail(`toggle should still show (1) after reload, got ${toggleReloaded}`);
-  const remaining = await p.evaluate(() => riftpipe.listQuarantine());
-  if (JSON.stringify(remaining) !== JSON.stringify(["board.md"])) {
-    fail(`listQuarantine should be ["board.md"], got ${JSON.stringify(remaining)}`);
-  }
-  console.log("✓ restored card and remaining quarantine (board.md) both persist across reload");
+  await p.waitForSelector(".add-card input", { timeout: 20000 });
+  if ((await moved()) !== "# Quarantined card\n") fail("the moved card was lost after reload");
+  if (JSON.stringify(await p.evaluate(() => riftpipe.listQuarantine())) !== "[]") fail("listQuarantine should be empty");
+  console.log("✓ the migrated card and an empty quarantine persist across reload");
 
-  console.log("\nPASS — quarantine list and restore work end to end");
+  console.log("\nPASS — quarantine list, restore and migration work end to end");
 } finally {
   await browser.close();
 }

@@ -15,6 +15,7 @@ import {
   cardFromFiles,
   cardMd,
   DEFAULT_COLUMNS,
+  firstHeading,
   isoNow,
   parseBoardMd,
   parseCommentName,
@@ -23,10 +24,11 @@ import {
   splitCardMd,
 } from "./boardFormat.ts";
 import { attachmentTooLarge } from "./attachments.ts";
-import { Table, parseRow, type FileApi } from "../../../npm/src/rows.ts";
+import { isValidId, Table, parseRow, type FileApi } from "../../../npm/src/rows.ts";
 import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
-import { isValidProjectSlug, projectPath, retitleBoardMd, RESERVED_PROJECT_NAMES } from "./projects.ts";
+import { isValidProjectSlug, migrationSlug, projectPath, retitleBoardMd, RESERVED_PROJECT_NAMES } from "./projects.ts";
+import { VOTES_PATH } from "./votes.ts";
 
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
@@ -40,6 +42,9 @@ export interface BoardDeps {
   logEvent(kind: string, data: Record<string, unknown>, project: string): Promise<void>;
   /** The board (synced tree) writes land on; a pending card.edit typed on another is dropped. */
   boardId(): string;
+  /** Carry an old root board's votes (`from`, a .wal log) over to `to` — only when `to` has no
+   *  entries yet. The browser implements it; the CLI leaves it out (root votes stay put). */
+  migrateVotes?(from: string, to: string): Promise<void>;
 }
 
 export function createBoard(deps: BoardDeps) {
@@ -338,6 +343,40 @@ export function createBoard(deps: BoardDeps) {
     return out;
   };
 
+  /** Move an old single board at the tree root (board.md and/or tickets/) into a project
+   *  (decision 2): idempotent, never overwrites a project file, root board.md removed last.
+   *  Resolves to the project and the number of tickets moved, or null with nothing to move. */
+  const migrateRootBoard = async (): Promise<{ slug: string; cards: number } | null> => {
+    const rootText = await fs.read("board.md");
+    const ids = (await fs.list("tickets")).filter((n) => !n.startsWith(".") && isValidId(n));
+    if (rootText === null && ids.length === 0) return null;
+    const title = rootText === null ? null : firstHeading(rootText);
+    const slug = migrationSlug(title);
+    const target = projectPath(slug, "board.md");
+    if ((await fs.read(target)) === null) {
+      const keep = rootText !== null && parseBoardMd(rootText).columns.length > 0;
+      await fs.write(target, keep ? rootText! : boardMd(title ?? "Main", DEFAULT_COLUMNS));
+    }
+    const rootTickets = new Table(fs, TICKETS);
+    // row.toml first and card.md last, so no peer renders a moved card before its row.
+    const rank = (p: string) => (p.endsWith("/row.toml") ? 0 : p.endsWith("/card.md") ? 2 : 1);
+    for (const id of ids) {
+      const files = (await filesUnder(`tickets/${id}`)).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+      for (const src of files) {
+        const dst = projectPath(slug, src);
+        if (await fs.isFile(dst)) continue;
+        const bytes = await fs.readBytes(src);
+        if (bytes !== null) await fs.writeBytes(dst, bytes);
+      }
+      await rootTickets.delete(id); // card.md first, row.toml last (like deleteCard)
+    }
+    tables.delete(slug); // its row cache predates the moved rows
+    if (deps.migrateVotes) await deps.migrateVotes(VOTES_PATH, projectPath(slug, VOTES_PATH));
+    if (rootText !== null) await fs.remove("board.md");
+    await deps.logEvent("project.migrate", { title: title ?? slug, cards: ids.length }, slug);
+    return { slug, cards: ids.length };
+  };
+
   return {
     getBoard,
     getCard,
@@ -357,6 +396,7 @@ export function createBoard(deps: BoardDeps) {
     createProject,
     renameProject,
     getAllBoards,
+    migrateRootBoard,
   };
 }
 export type BoardApi = ReturnType<typeof createBoard>;

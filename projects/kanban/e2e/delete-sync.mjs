@@ -2,7 +2,7 @@
 // browser B (joins the ticket) and the CLI C (`riftpipe connect <href> <dir>`).
 //   1. B deletes a comment → it leaves A's board and C's disk.
 //   2. B goes offline (its OPFS keeps a stale copy of the card); A deletes the
-//      card → C's tickets/<id>/card.md + row.toml go away (three-peer convergence).
+//      card → C's my-board/tickets/<id>/card.md + row.toml go away (three-peer convergence).
 //   3. B comes back as a late joiner with that stale copy: the card is removed
 //      there too and never comes back anywhere.
 //   4. The CLI deletes a card directory on disk → both browsers drop the card.
@@ -17,6 +17,7 @@ import { setTimeout as sleep } from "timers/promises";
 
 const PORT = process.env.PORT || "8155";
 const NDIR = process.env.NDIR;
+const BOARD = join(NDIR, "my-board");
 const BIN = process.env.BIN || "./target/debug/riftpipe";
 const base = `http://127.0.0.1:${PORT}/`;
 const rnd = Math.random().toString(16).slice(2, 7);
@@ -57,15 +58,15 @@ async function waitPath(fn, what, ms = 60000) {
 /** The CLI-side card id whose card.md is titled `title`, or null. */
 function cardIdByTitle(title) {
   try {
-    for (const t of readdirSync(join(NDIR, "tickets"))) {
-      const p = join(NDIR, "tickets", t, "card.md");
+    for (const t of readdirSync(join(BOARD, "tickets"))) {
+      const p = join(BOARD, "tickets", t, "card.md");
       if (existsSync(p) && readFileSync(p, "utf8").split("\n").some((l) => l.trim() === `# ${title}`)) return t;
     }
   } catch {}
   return null;
 }
 function commentFiles(id) {
-  try { return readdirSync(join(NDIR, "tickets", id, "comments")).filter((f) => f.endsWith(".md")); } catch { return []; }
+  try { return readdirSync(join(BOARD, "tickets", id, "comments")).filter((f) => f.endsWith(".md")); } catch { return []; }
 }
 async function openCard(pg, title) {
   await pg.locator(".card .title-link", { hasText: title }).click();
@@ -144,8 +145,8 @@ try {
   await openCard(a, DOOMED);
   await a.locator(".drawer .card-delete").click();
   await waitGone(a, DOOMED);
-  const cardMd = join(NDIR, "tickets", doomedId, "card.md");
-  const rowToml = join(NDIR, "tickets", doomedId, "row.toml");
+  const cardMd = join(BOARD, "tickets", doomedId, "card.md");
+  const rowToml = join(BOARD, "tickets", doomedId, "row.toml");
   await waitPath(() => !existsSync(cardMd) && !existsSync(rowToml), "A's card delete never removed card.md + row.toml on the CLI");
   console.log("✓ A's card delete removed card.md and row.toml on the CLI");
 
@@ -162,7 +163,7 @@ try {
   console.log("✓ nothing came back (5 s window)");
 
   // 7. The CLI deletes a card directory on disk.
-  rmSync(join(NDIR, "tickets", keptId), { recursive: true, force: true });
+  rmSync(join(BOARD, "tickets", keptId), { recursive: true, force: true });
   await waitGone(a, KEPT);
   await waitGone(b2, KEPT);
   console.log("✓ the CLI's on-disk delete reached both browsers");
@@ -170,11 +171,11 @@ try {
   // 8a. A ticket dir whose card.md is merely MISSING (still arriving — never deleted) is not a
   //     leftover: nothing offers to remove it.
   const ARRIVING = `tk_arriving${rnd}`;
-  mkdirSync(join(NDIR, "tickets", ARRIVING), { recursive: true });
-  writeFileSync(join(NDIR, "tickets", ARRIVING, "row.toml"), 'column = "Todo"\n');
+  mkdirSync(join(BOARD, "tickets", ARRIVING), { recursive: true });
+  writeFileSync(join(BOARD, "tickets", ARRIVING, "row.toml"), 'column = "Todo"\n');
   const synced = (pg, p) => pg.waitForFunction((p) => globalThis.riftpipe.readFile(p).then((t) => t !== null), p, { timeout: 60000, polling: 300 });
-  await synced(a, `tickets/${ARRIVING}/row.toml`);
-  await synced(b2, `tickets/${ARRIVING}/row.toml`);
+  await synced(a, `my-board/tickets/${ARRIVING}/row.toml`);
+  await synced(b2, `my-board/tickets/${ARRIVING}/row.toml`);
   await sleep(1500);
   for (const [tag, pg] of [["A", a], ["B", b2]]) {
     if (await pg.locator(".leftover", { hasText: ARRIVING }).count()) {
@@ -185,21 +186,21 @@ try {
 
   // 8b. A real leftover: card.md DELETED (the CLI removes just it), row.toml kept.
   const ORPHAN = `tk_orphan${rnd}`;
-  mkdirSync(join(NDIR, "tickets", ORPHAN), { recursive: true });
-  writeFileSync(join(NDIR, "tickets", ORPHAN, "card.md"), `# orphan ${rnd}\n`);
-  writeFileSync(join(NDIR, "tickets", ORPHAN, "row.toml"), 'column = "Todo"\n');
+  mkdirSync(join(BOARD, "tickets", ORPHAN), { recursive: true });
+  writeFileSync(join(BOARD, "tickets", ORPHAN, "card.md"), `# orphan ${rnd}\n`);
+  writeFileSync(join(BOARD, "tickets", ORPHAN, "row.toml"), 'column = "Todo"\n');
   await waitCard(a, `orphan ${rnd}`);
   await waitCard(b2, `orphan ${rnd}`);
-  rmSync(join(NDIR, "tickets", ORPHAN, "card.md"));
+  rmSync(join(BOARD, "tickets", ORPHAN, "card.md"));
   const leftover = (pg) => pg.locator(".leftover", { hasText: ORPHAN });
   await leftover(a).waitFor({ timeout: 60000 });
   await leftover(b2).waitFor({ timeout: 60000 });
   console.log("✓ both browsers list the ticket whose card.md was deleted as leftovers");
   await leftover(a).locator(".leftover-clean").click();
-  await waitPath(() => !existsSync(join(NDIR, "tickets", ORPHAN, "row.toml")), "Remove leftovers never reached the CLI's disk");
+  await waitPath(() => !existsSync(join(BOARD, "tickets", ORPHAN, "row.toml")), "Remove leftovers never reached the CLI's disk");
   await leftover(b2).waitFor({ state: "detached", timeout: 60000 });
   await leftover(a).waitFor({ state: "detached", timeout: 10000 });
-  if (!existsSync(join(NDIR, "tickets", ARRIVING, "row.toml"))) throw new Error("the still-arriving card's row.toml was removed");
+  if (!existsSync(join(BOARD, "tickets", ARRIVING, "row.toml"))) throw new Error("the still-arriving card's row.toml was removed");
   console.log("✓ Remove leftovers cleared it on A, B and the CLI");
 
   console.log("PASS: deletes converge across browser+browser+CLI, incl. an offline-at-delete late joiner");

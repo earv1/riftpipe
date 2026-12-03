@@ -19,7 +19,7 @@ const BIN = process.env.BIN || "./target/debug/riftpipe";
 const SHOT_DIR = process.env.SHOT_DIR;
 const TITLE = "vote-for-me";
 const url = `http://127.0.0.1:${PORT}/`; // no hash: this tab becomes the host
-const VOTES = join(NDIR, "votes.wal");
+const VOTES = join(NDIR, "my-board", "votes.wal");
 
 const readVotes = () => (existsSync(VOTES) ? readFileSync(VOTES, "utf8") : "");
 const nonEmpty = (text) => text.split("\n").filter((l) => l.trim() !== "");
@@ -61,9 +61,9 @@ try {
   let cardPath = null;
   for (let i = 0; i < 300; i++) { // 60s budget
     try {
-      const tickets = readdirSync(join(NDIR, "tickets"));
+      const tickets = readdirSync(join(NDIR, "my-board", "tickets"));
       for (const t of tickets) {
-        const p = join(NDIR, "tickets", t, "card.md");
+        const p = join(NDIR, "my-board", "tickets", t, "card.md");
         if (existsSync(p) && readFileSync(p, "utf8").includes(TITLE)) { cardPath = p; break; }
       }
       if (cardPath) break;
@@ -113,7 +113,7 @@ try {
   let browserOrder = [];
   let cliOrder = [];
   for (let i = 0; i < 150 && !same; i++) { // 30s budget
-    browserOrder = (await page.evaluate(() => riftpipe.walEntries("votes.wal"))).map((e) => e.writer + "/" + e.seq);
+    browserOrder = (await page.evaluate(() => riftpipe.walEntries("my-board/votes.wal"))).map((e) => e.writer + "/" + e.seq);
     cliOrder = nonEmpty(readVotes()).filter((l) => l.startsWith("@")).map((l) => l.slice(1).split(" ").slice(0, 2).join("/"));
     same = browserOrder.length === 2 && JSON.stringify(browserOrder) === JSON.stringify(cliOrder);
     if (!same) await sleep(200);

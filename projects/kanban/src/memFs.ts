@@ -6,7 +6,9 @@ export function memFs(initial: Record<string, string> = {}): BoardFs & { files: 
   const deleted = new Set<string>();
   return {
     files, deleted,
-    read: async (p) => { const v = files.get(p); return typeof v === "string" ? v : null; },
+    // A file is just bytes; reading it as text decodes those bytes as UTF-8, whichever write
+    // call stored them (migrateRootBoard moves every file as bytes, text included).
+    read: async (p) => { const v = files.get(p); return v === undefined ? null : typeof v === "string" ? v : new TextDecoder().decode(v); },
     write: async (p, c) => { files.set(p, c); deleted.delete(p); },
     readBytes: async (p) => { const v = files.get(p); return v === undefined ? null : typeof v === "string" ? new TextEncoder().encode(v) : v; },
     writeBytes: async (p, d) => { files.set(p, d); deleted.delete(p); return true; },
