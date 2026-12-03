@@ -17,6 +17,7 @@
 //
 // Run: see run-request-approve-browser.sh (env PORT, WORK, BIN).
 import { chromium } from "playwright";
+import { openBoard, BOARD } from "./boards.mjs";
 import { spawn, execFileSync } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -49,8 +50,8 @@ async function addCard(page, title) {
 // titled `title`? / write a card through the lib (a non-member's UI has no add-card).
 const libCardId = (page, title) =>
   page.evaluate(async (t) => {
-    for (const id of await window.riftpipe.listDir("tickets")) {
-      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
+    for (const id of await window.riftpipe.listDir("my-board/tickets")) {
+      const md = await window.riftpipe.readFile(`my-board/tickets/${id}/card.md`);
       if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
     }
     return null;
@@ -59,17 +60,17 @@ const libHasCard = async (page, title) => (await libCardId(page, title)) !== nul
 const libAddCard = (page, title) =>
   page.evaluate(async (t) => {
     const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
-    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
-    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+    await window.riftpipe.writeFile(`my-board/tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`my-board/tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
   }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 
-// The path of the card.md under `dir/tickets/*/` whose text contains `text`, or null.
+// The path of the card.md under `dir/my-board/tickets/*/` whose text contains `text`, or null.
 function cardWithText(dir, text) {
   let ids;
-  try { ids = readdirSync(join(dir, "tickets")); } catch { return null; }
+  try { ids = readdirSync(join(dir, BOARD, "tickets")); } catch { return null; }
   for (const id of ids) {
-    const p = join(dir, "tickets", id, "card.md");
+    const p = join(dir, BOARD, "tickets", id, "card.md");
     try { if (existsSync(p) && readFileSync(p, "utf8").includes(text)) return p; } catch {}
   }
   return null;
@@ -111,7 +112,7 @@ try {
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
   await a.locator(".lock-btn").click();
   if (!(await poll(async () => (await authState(a)).isAuthor, 10000, 250))) fail("A should become the author after Claim");
@@ -168,9 +169,10 @@ try {
   // ---------------- Phase 2: CLI owner approves a browser joiner ----------------
   console.log("== phase 2: CLI owner approves a browser joiner ==");
   const F = join(WORK, "f2");
-  mkdirSync(join(F, "tickets", "tk_clifounder"), { recursive: true });
-  writeFileSync(join(F, "tickets", "tk_clifounder", "card.md"), "# from-cli-founder\n");
-  writeFileSync(join(F, "tickets", "tk_clifounder", "meta.toml"), 'column = "Todo"\nposition = 0\ndone = false\n');
+  mkdirSync(join(F, BOARD, "tickets", "tk_clifounder"), { recursive: true });
+  writeFileSync(join(F, BOARD, "board.md"), "# My Board\n\n- Todo\n- Doing\n- Done\n");
+  writeFileSync(join(F, BOARD, "tickets", "tk_clifounder", "card.md"), "# from-cli-founder\n");
+  writeFileSync(join(F, BOARD, "tickets", "tk_clifounder", "meta.toml"), 'column = "Todo"\nposition = 0\ndone = false\n');
   const founder = spawnCli("cli-f", ["connect", "--accept", F, "--restricted"]);
   clis.push(founder);
   const ticket = await poll(() => { try { return readFileSync(`${F}.ticket`, "utf8").trim(); } catch { return null; } }, 30000, 300);

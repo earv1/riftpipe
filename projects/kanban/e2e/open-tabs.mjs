@@ -3,6 +3,7 @@
 // you can add/move cards and watch them converge. Ctrl-C (or kill the process)
 // to close. Not a test; a convenience for poking at the running app.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8140";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -12,14 +13,14 @@ const browser = await chromium.launch({ headless: false, args: ["--window-size=9
 
 const host = await (await browser.newContext({ viewport: null })).newPage();
 await host.goto(base, { waitUntil: "load" });
-await host.waitForSelector(".add-card input", { timeout: 20000 });
+await openBoard(host, { timeout: 20000 });
 await host.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
 const ticket = await host.evaluate(() => location.hash.slice(1));
 console.log(`window 1 hosting; sealed ticket ${ticket.length} chars`);
 
 const joiner = await (await browser.newContext({ viewport: null })).newPage();
 await joiner.goto(base + "#" + ticket, { waitUntil: "load" });
-await joiner.waitForSelector(".add-card input", { timeout: 20000 });
+await openBoard(joiner, { timeout: 20000 });
 console.log("window 2 joined via the share link");
 console.log("\nTwo synced windows are open. Add a card in either — it appears in both.");
 console.log("Leave this process running; kill it (or close the windows) when done.\n");

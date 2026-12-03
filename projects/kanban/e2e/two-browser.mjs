@@ -5,6 +5,7 @@
 //
 // Run via run.sh, which builds the bundle and starts the static server + signal.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8123";
 const ROOM = "pw-" + Math.random().toString(16).slice(2, 10);
@@ -29,8 +30,8 @@ try {
   await b.goto(url, { waitUntil: "load" });
 
   // Both boards render (their add-card inputs exist).
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
 
   // Let the WebRTC handshake complete (both pages call connectPeer on mount).
   await a.waitForTimeout(3500);

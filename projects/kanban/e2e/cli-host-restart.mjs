@@ -6,6 +6,7 @@
 // During the gap the browser and the CLI's disk also edit DIFFERENT fields of
 // the seed card's row.toml; both edits must survive (per-field merge).
 import { chromium } from "playwright";
+import { BOARD } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync, realpathSync, rmSync } from "fs";
 import { join } from "path";
@@ -63,11 +64,11 @@ async function startCli(tag) {
   return { id, ticket };
 }
 
-const seedCard = join(NDIR, "tickets", "tk_seed0001", "card.md");
+const seedCard = join(NDIR, BOARD, "tickets", "tk_seed0001", "card.md");
 function gapCardOnDisk(title) {
   try {
-    for (const t of readdirSync(join(NDIR, "tickets"))) {
-      const p = join(NDIR, "tickets", t, "card.md");
+    for (const t of readdirSync(join(NDIR, BOARD, "tickets"))) {
+      const p = join(NDIR, BOARD, "tickets", t, "card.md");
       if (existsSync(p) && readFileSync(p, "utf8").includes(title)) return true;
     }
   } catch {}
@@ -78,10 +79,10 @@ const browser = await chromium.launch();
 let code = 1;
 try {
   const r = rnd();
-  mkdirSync(join(NDIR, "tickets", "tk_seed0001"), { recursive: true });
-  writeFileSync(join(NDIR, "board.md"), "# CLI Board\n\n- Todo\n- Doing\n- Done\n");
+  mkdirSync(join(NDIR, BOARD, "tickets", "tk_seed0001"), { recursive: true });
+  writeFileSync(join(NDIR, BOARD, "board.md"), "# CLI Board\n\n- Todo\n- Doing\n- Done\n");
   writeFileSync(seedCard, "# seed-card\n");
-  writeFileSync(join(NDIR, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = false\nposition = 1\n');
+  writeFileSync(join(NDIR, BOARD, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = false\nposition = 1\n');
 
   // Run 1: the CLI hosts; the browser joins its ticket.
   const run1 = await startCli("1");
@@ -101,10 +102,10 @@ try {
   await sleep(3000);
   const gap = "gap-card-" + r;
   await addCard(page, gap);
-  await writeFileOn(page, "tickets/tk_seed0001/card.md", "# seed-edited-in-gap\n");
+  await writeFileOn(page, "my-board/tickets/tk_seed0001/card.md", "# seed-edited-in-gap\n");
   // Different fields of one row: the browser moves the card, the CLI's disk checks it.
-  await writeFileOn(page, "tickets/tk_seed0001/row.toml", 'column = "Doing"\ndone = false\nposition = 1\n');
-  writeFileSync(join(NDIR, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = true\nposition = 1\n');
+  await writeFileOn(page, "my-board/tickets/tk_seed0001/row.toml", 'column = "Doing"\ndone = false\nposition = 1\n');
+  writeFileSync(join(NDIR, BOARD, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = true\nposition = 1\n');
   console.log("CLI stopped; browser made gap edits");
 
   // Run 2: same dir ⇒ same identity + board secret.
@@ -124,12 +125,12 @@ try {
   console.log("browser gap edits landed on the restarted CLI's disk");
 
   const merged = 'column = "Doing"\ndone = true\nposition = 1\n';
-  const seedRow = join(NDIR, "tickets", "tk_seed0001", "row.toml");
+  const seedRow = join(NDIR, BOARD, "tickets", "tk_seed0001", "row.toml");
   let rowOnDisk = "";
   let rowInBrowser = "";
   for (let i = 0; i < 450; i++) { // 90s
     rowOnDisk = existsSync(seedRow) ? readFileSync(seedRow, "utf8") : "";
-    rowInBrowser = await page.evaluate(() => globalThis.riftpipe.readFile("tickets/tk_seed0001/row.toml"));
+    rowInBrowser = await page.evaluate(() => globalThis.riftpipe.readFile("my-board/tickets/tk_seed0001/row.toml"));
     if (rowOnDisk === merged && rowInBrowser === merged) break;
     await sleep(200);
   }

@@ -3,6 +3,7 @@
 //   browser→cli: a card created in the UI must land on the CLI peer's disk.
 //   cli→browser: editing the synced card.md must update the browser UI.
 import { chromium } from "playwright";
+import { openBoard, BOARD } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -23,7 +24,7 @@ try {
   page.on("pageerror", (e) => console.log("pageerror:", e.message));
 
   await page.goto(url, { waitUntil: "load" });
-  await page.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(page, { timeout: 20000 });
 
   // The host publishes its ticket into the URL hash once it has a relay address.
   await page.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
@@ -51,9 +52,9 @@ try {
   let cardPath = null;
   for (let i = 0; i < 300; i++) { // 60s budget
     try {
-      const tickets = readdirSync(join(NDIR, "tickets"));
+      const tickets = readdirSync(join(NDIR, BOARD, "tickets"));
       for (const t of tickets) {
-        const p = join(NDIR, "tickets", t, "card.md");
+        const p = join(NDIR, BOARD, "tickets", t, "card.md");
         if (existsSync(p) && readFileSync(p, "utf8").includes(TITLE)) { cardPath = p; break; }
       }
       if (cardPath) break;

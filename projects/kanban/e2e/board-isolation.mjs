@@ -6,6 +6,7 @@
 // (Before per-board scoping, opening A's link primed B's whole tree — claimed or
 // not — into A's swarm as plain Sync.)
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8128";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -27,7 +28,7 @@ try {
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticketA = await a.evaluate(() => location.hash.slice(1));
   const titleA = "cardA-" + rnd();
@@ -38,7 +39,7 @@ try {
   const b = await (await browser.newContext()).newPage();
   b.on("pageerror", (e) => console.log("B pageerror:", e.message));
   await b.goto(base, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   await b.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticketB = await b.evaluate(() => location.hash.slice(1));
   const titleB = "cardB-" + rnd();
@@ -53,7 +54,7 @@ try {
   // B opens A's link (same context: same OPFS + identity).
   await b.goto(base + "#" + ticketA, { waitUntil: "load" });
   await b.reload({ waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   await b.waitForSelector(`text=${titleA}`, { timeout: 30000 });
   console.log("✓ B joined A's board and reads A's card");
   if (await hasCard(b, titleB)) throw new Error("B's claimed card is showing on A's board in B's tab");

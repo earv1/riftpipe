@@ -3,6 +3,7 @@
 // app fresh and becomes the host (its ticket lands in the URL hash); browser B
 // opens that #ticket link and joins. A card created in A must appear in B.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8127";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -16,7 +17,7 @@ try {
   a.on("console", (m) => { if (m.type() === "error") console.log("A console:", m.text()); });
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   console.log("A loaded; waiting for it to host (ticket in URL)...");
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
@@ -27,7 +28,7 @@ try {
   b.on("console", (m) => { if (m.type() === "error") console.log("B console:", m.text()); });
   b.on("pageerror", (e) => console.log("B pageerror:", e.message));
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   console.log("B loaded; letting the relay connection establish...");
   await b.waitForTimeout(6000);
 

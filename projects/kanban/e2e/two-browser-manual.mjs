@@ -4,6 +4,7 @@
 // bidirectionally, inspects the runtime security state, and screenshots both
 // windows so you can see it working.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8127";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -19,7 +20,7 @@ try {
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   log("A: loaded, hosting…");
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
@@ -44,7 +45,7 @@ try {
   const b = await (await browser.newContext()).newPage();
   b.on("pageerror", (e) => log("B pageerror:", e.message));
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   log("B: loaded from the share link; letting the relay connection form…");
   await b.waitForTimeout(6000);
 

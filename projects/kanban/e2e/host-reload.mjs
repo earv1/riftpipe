@@ -7,6 +7,7 @@
 //     "reconnecting"), makes gap edits, then A comes back on its link and must
 //     pull them; B must reach "connected" again.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8151";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -24,7 +25,7 @@ async function join(browser, ticket, tag) {
   pg.on("pageerror", (e) => console.log(`${tag} pageerror:`, e.message));
   await pg.goto(base + "#" + ticket, { waitUntil: "load" });
   await pg.reload({ waitUntil: "load" }); // fresh load = clean join
-  await pg.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(pg, { timeout: 20000 });
   await pg.waitForTimeout(3500); // let the swarm form
   return pg;
 }
@@ -41,8 +42,8 @@ async function waitStatus(pg, state, ms) {
 async function cardPath(pg, title) {
   return pg.evaluate(async (title) => {
     const r = globalThis.riftpipe;
-    for (const id of await r.listDir("tickets")) {
-      const p = `tickets/${id}/card.md`;
+    for (const id of await r.listDir("my-board/tickets")) {
+      const p = `my-board/tickets/${id}/card.md`;
       if (((await r.readFile(p)) ?? "").startsWith(`# ${title}`)) return p;
     }
     return null;
@@ -58,7 +59,7 @@ try {
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
   await addCard(a, "seed-" + r);
@@ -81,7 +82,7 @@ try {
   await a.waitForSelector(`text=seed-edited1-${r}`, { timeout: 60000 });
   await addCard(a, "after1-" + r);
   await b.waitForSelector(`text=after1-${r}`, { timeout: 45000 });
-  const evPath = "events/" + (await b.evaluate(() => globalThis.riftpipe.deviceId())) + ".jsonl";
+  const evPath = "my-board/events/" + (await b.evaluate(() => globalThis.riftpipe.deviceId())) + ".jsonl";
   {
     const t = Date.now();
     let ea = null, eb = null;

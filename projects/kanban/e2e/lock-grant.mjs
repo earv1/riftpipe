@@ -15,6 +15,7 @@
 //
 // Run: node e2e/lock-grant.mjs   (needs `./run.sh serve` on PORT, default 8140)
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8140";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -42,8 +43,8 @@ async function addCard(page, title) {
 // titled `title`? / write a card through the lib (a non-member's UI has no add-card).
 const libCardId = (page, title) =>
   page.evaluate(async (t) => {
-    for (const id of await window.riftpipe.listDir("tickets")) {
-      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
+    for (const id of await window.riftpipe.listDir("my-board/tickets")) {
+      const md = await window.riftpipe.readFile(`my-board/tickets/${id}/card.md`);
       if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
     }
     return null;
@@ -52,8 +53,8 @@ const libHasCard = async (page, title) => (await libCardId(page, title)) !== nul
 const libAddCard = (page, title) =>
   page.evaluate(async (t) => {
     const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
-    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
-    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+    await window.riftpipe.writeFile(`my-board/tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`my-board/tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
   }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 
@@ -61,14 +62,14 @@ const browser = await chromium.launch({ headless: true });
 try {
   const a = await (await browser.newContext()).newPage();
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
   console.log(`A hosting (${ticket.length}-char ticket)`);
 
   const b = await (await browser.newContext()).newPage();
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   await wait(1500);
   const bId = (await authState(b)).device;
   console.log(`B joined (device ${bId.slice(0, 10)}…)`);

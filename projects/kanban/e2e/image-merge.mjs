@@ -9,6 +9,7 @@
 //   6. An undecodable .png upload is flagged "not synced" in A's drawer and never syncs.
 // SHOTS=<dir> saves a screenshot of A's drawer with the merged image.
 import { chromium } from "playwright";
+import { openBoard, BOARD } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -90,8 +91,8 @@ async function waitPath(fn, what, ms = 60000) {
 }
 function cardIdByTitle(title) {
   try {
-    for (const t of readdirSync(join(NDIR, "tickets"))) {
-      const p = join(NDIR, "tickets", t, "card.md");
+    for (const t of readdirSync(join(NDIR, BOARD, "tickets"))) {
+      const p = join(NDIR, BOARD, "tickets", t, "card.md");
       if (existsSync(p) && readFileSync(p, "utf8").split("\n").some((l) => l.trim() === `# ${title}`)) return t;
     }
   } catch {}
@@ -140,7 +141,7 @@ let code = 1;
 try {
   const a = wirePage(await (await browser.newContext({ viewport: { width: 1280, height: 1100 } })).newPage(), "A");
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
   const href = await a.evaluate(() => location.href);
   console.log("A hosting");
@@ -162,7 +163,7 @@ try {
   await a.waitForSelector(".drawer .attachment-name >> text=pic.png", { timeout: 10000 });
   let id = null;
   await waitPath(() => (id = cardIdByTitle(TITLE)), "the CLI never received the card");
-  const cliPic = join(NDIR, "tickets", id, "attachments", "pic.png");
+  const cliPic = join(NDIR, BOARD, "tickets", id, "attachments", "pic.png");
   await waitPath(() => existsSync(cliPic), "the CLI never received pic.png");
   await sleep(1000);
   console.log(`✓ the CLI holds ${cliPic}`);
@@ -209,7 +210,7 @@ try {
   await a.setInputFiles(".attach-input", { name: "junk.png", mimeType: "image/png", buffer: Buffer.from("not a png") });
   await a.waitForSelector(".drawer .attach-note >> text=/not synced/", { timeout: 10000 });
   await sleep(3000);
-  if (existsSync(join(NDIR, "tickets", id, "attachments", "junk.png"))) throw new Error("an undecodable .png synced");
+  if (existsSync(join(NDIR, BOARD, "tickets", id, "attachments", "junk.png"))) throw new Error("an undecodable .png synced");
   console.log("✓ an undecodable .png is flagged 'not synced' and stays local");
   if (SHOTS) await a.locator(".drawer .attachments").screenshot({ path: join(SHOTS, "image-merge-attachments-A.png") });
 

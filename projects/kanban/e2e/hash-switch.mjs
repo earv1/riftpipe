@@ -4,6 +4,7 @@
 // and must sync with C both ways; then A switches back to its own link and must
 // show only board A's cards again.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8151";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -20,7 +21,7 @@ async function host(browser, tag) {
   const pg = await (await browser.newContext()).newPage();
   pg.on("pageerror", (e) => console.log(`${tag} pageerror:`, e.message));
   await pg.goto(base, { waitUntil: "load" });
-  await pg.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(pg, { timeout: 20000 });
   await pg.waitForFunction(() => location.hash.length > 1, null, { timeout: 40000 });
   return pg;
 }

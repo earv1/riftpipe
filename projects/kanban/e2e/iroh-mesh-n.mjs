@@ -9,6 +9,7 @@
 // (via kanbanHandle) but not the DOM = stale-UI bug; absent from OPFS = sync
 // bug. Routing map + connected peers are dumped either way.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8129";
 const N = parseInt(process.env.PEERS || "5", 10);
@@ -66,7 +67,7 @@ try {
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
   const pages = [["A", a]];
@@ -80,7 +81,7 @@ try {
     const pg = await (await browser.newContext()).newPage();
     pg.on("pageerror", (e) => console.log(`${name} pageerror:`, e.message));
     await pg.goto(base + "#" + ticket, { waitUntil: "load" });
-    await pg.waitForSelector(".add-card input", { timeout: 20000 });
+    await openBoard(pg, { timeout: 20000 });
     await pg.waitForTimeout(2500); // let the swarm admit the newcomer
     pages.push([name, pg]);
     const t = `${name}-` + rnd();
@@ -105,7 +106,7 @@ try {
   const solo = await (await browser.newContext()).newPage();
   solo.on("pageerror", (e) => console.log("SOLO pageerror:", e.message));
   await solo.goto(base, { waitUntil: "load" }); // no hash → it hosts its own board
-  await solo.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(solo, { timeout: 20000 });
   await solo.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   await solo.waitForTimeout(1500); // established solo host
   // Simulate pasting A's link into the address bar of the open tab.
@@ -139,7 +140,7 @@ try {
   const a2 = await a.context().newPage();
   a2.on("pageerror", (e) => console.log("A2 pageerror:", e.message));
   await a2.goto(base, { waitUntil: "load" });
-  await a2.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a2, { timeout: 20000 });
   const tTab = "A2-tab-" + rnd();
   await addCard(a2, tTab);
   let tabFailures = 0;

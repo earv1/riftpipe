@@ -2,6 +2,7 @@
 // ALL THREE must see ALL THREE cards — messages route through the swarm, not a
 // fixed hub. Also logs the routing map (debug view of the topology).
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8129";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -19,7 +20,7 @@ async function join(browser, ticket, tag) {
   pg.on("pageerror", (e) => console.log(`${tag} pageerror:`, e.message));
   await pg.goto(base + "#" + ticket, { waitUntil: "load" });
   await pg.reload({ waitUntil: "load" }); // fresh load = clean join
-  await pg.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(pg, { timeout: 20000 });
   await pg.waitForTimeout(3500); // let the swarm form
   return pg;
 }
@@ -30,7 +31,7 @@ try {
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
   const ta = "cardA-" + rnd();
