@@ -42,10 +42,13 @@ export function deviceLabel(device: string, v: Viewer): string {
   return device !== "" && device === v.owner ? `${base} (owner)` : base;
 }
 
-/** Who an event is by: a CLI/agent event's `author` (≤40 chars), else the device's label. */
+/** Who an event is by: the device's label, prefixed by an event's `author` (≤40 chars; the
+ *  CLI's agent name) as "author (via <label>)". `author` is just a field any writer can set, so
+ *  the device that wrote the line always shows. */
 export function eventWho(e: HistoryEvent, v: Viewer): string {
   const a = typeof e.author === "string" ? e.author.trim() : "";
-  return a ? a.slice(0, 40) : deviceLabel(e.device, v);
+  const label = deviceLabel(e.device, v);
+  return a ? `${a.slice(0, 40)} (via ${label})` : label;
 }
 
 /** A relative rendering of an ISO timestamp against `nowMs`, coarsening as the

@@ -162,7 +162,8 @@ riftboard uses the same files and formats as the web app:
 - `<project>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;
 - `<project>/board.md` — written by `project create` / `project rename`;
 - `<project>/events/<device>.jsonl` — the project's history, every line carrying
-  `author`.
+  `author`. Activity shows it as `<author> (via <device>)`: `author` is a plain
+  field any writer can set, so the device that wrote the line always shows.
 
 Edits go through the same text-merge and per-field row path the web app uses, so
 a concurrent browser edit isn't clobbered — the CLI only writes what changed.

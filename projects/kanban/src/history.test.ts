@@ -214,8 +214,11 @@ Deno.test("describe — tags and projects", () => {
 
   assert.equal(
     eventWho({ ts: "t", device: "me", kind: "k", author: "agent-1" }, v),
-    "agent-1",
+    "agent-1 (via You)",
   );
+  // A forged author can't hide the device that wrote the line.
+  const forged = eventWho({ ts: "t", device: "dev-evil", kind: "k", author: "owner" }, v);
+  assert.equal(forged, `owner (via ${deviceLabel("dev-evil", v)})`);
   assert.equal(eventWho({ ts: "t", device: "me", kind: "k" }, v), "You");
 
   assert.ok(isCardEvent(e("card.tag", { id: "tk_1", added: [], removed: [] })));
