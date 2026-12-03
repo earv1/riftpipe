@@ -8,8 +8,10 @@ import {
   describe as describeEvent,
   deviceHandle,
   deviceLabel,
+  eventWho,
   type HistoryEvent,
   isCardEvent,
+  isEventLogPath,
   isoFromFileStamp,
   isWellFormedEvent,
   keepIdentity,
@@ -172,6 +174,53 @@ Deno.test("describe — attachments, in and out of the card", () => {
   assert.ok(isCardEvent(add) && isCardEvent(del), "attachment events show in the card's History");
 });
 
+Deno.test("describe — tags and projects", () => {
+  const v: Viewer = { me: "me", owner: "owner" };
+  const e = (kind: string, rest: Record<string, unknown> = {}): HistoryEvent =>
+    ({ ts: "t", device: "me", kind, ...rest } as HistoryEvent);
+
+  assert.equal(
+    describeEvent(e("card.tag", { id: "tk_1", added: ["bug"], removed: [] }), titleOf, v, false),
+    "tagged #bug on “alpha”",
+  );
+  assert.equal(
+    describeEvent(e("card.tag", { id: "tk_1", added: ["bug"], removed: [] }), titleOf, v, true),
+    "tagged #bug",
+  );
+  assert.equal(
+    describeEvent(e("card.tag", { id: "tk_1", added: [], removed: ["ungroomed"] }), titleOf, v, false),
+    "groomed “alpha”",
+  );
+  assert.equal(
+    describeEvent(e("card.tag", { id: "tk_1", added: [], removed: ["ungroomed"] }), titleOf, v, true),
+    "groomed",
+  );
+  assert.equal(
+    describeEvent(e("card.tag", { id: "tk_1", added: ["a"], removed: ["b"] }), titleOf, v, true),
+    "tagged #a, untagged #b",
+  );
+  assert.equal(
+    describeEvent(e("project.create", { title: "X" }), titleOf, v, false),
+    "created this board, “X”",
+  );
+  assert.equal(
+    describeEvent(e("project.rename", { title: "Y" }), titleOf, v, false),
+    "renamed the board to “Y”",
+  );
+  assert.equal(
+    describeEvent(e("project.migrate", { title: "My Board", cards: 3 }), titleOf, v, false),
+    "moved the old single board “My Board” here",
+  );
+
+  assert.equal(
+    eventWho({ ts: "t", device: "me", kind: "k", author: "agent-1" }, v),
+    "agent-1",
+  );
+  assert.equal(eventWho({ ts: "t", device: "me", kind: "k" }, v), "You");
+
+  assert.ok(isCardEvent(e("card.tag", { id: "tk_1", added: [], removed: [] })));
+});
+
 Deno.test("cardHistory — filters, drops non-card events, newest first, no mutation", () => {
   const evs: HistoryEvent[] = [
     { ts: "1", device: "me", kind: "card.create", id: "tk_1" },
@@ -266,6 +315,16 @@ Deno.test("affectsEventLog — events/* and the board-switch nudge, nothing else
   assert.equal(affectsEventLog("tickets/tk_1/card.md"), false);
   assert.equal(affectsEventLog(undefined), false);
   assert.equal(affectsEventLog(1), false);
+  assert.equal(affectsEventLog("alpha/events/abc.jsonl"), true);
+  assert.equal(affectsEventLog("alpha/tickets/tk_1/card.md"), false);
+});
+
+Deno.test("isEventLogPath", () => {
+  assert.equal(isEventLogPath("events/a.jsonl"), true);
+  assert.equal(isEventLogPath("alpha/events/a.000001.jsonl"), true);
+  assert.equal(isEventLogPath("alpha/eventsx/a.jsonl"), false);
+  assert.equal(isEventLogPath("board.md"), false);
+  assert.equal(isEventLogPath("myevents/a.jsonl"), false);
 });
 
 Deno.test("keepIdentity — unchanged events keep their objects across loads", () => {
