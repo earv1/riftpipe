@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { deviceIdFor } from "./cliEvents.ts";
+import { deviceIdFor, installId } from "./cliEvents.ts";
 import { createBoard } from "../src/boardCore.ts";
 import { denoFs } from "./denoFs.ts";
 import { run, type Io } from "./riftboard.ts";
@@ -138,7 +138,7 @@ Deno.test("riftboard create — ungroomed by default, tags, author event, no tre
     assert.ok(row.includes("tag-ungroomed = true"));
     assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${id}/card.md`), "# new\n");
 
-    const device = await deviceIdFor("agent-1");
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const log = await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`);
     const lines = log.trim().split("\n").map((l) => JSON.parse(l));
     const created = lines.find((l) => l.kind === "card.create");
@@ -253,7 +253,7 @@ Deno.test("riftboard edit — full groom in one command", async () => {
     assert.ok(!after.includes("tag-ungroomed"));
     for (const key of ["column", "position", "done"]) assert.equal(pick(after, key), pick(before, key));
 
-    const device = await deviceIdFor("agent-1");
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
     const editTitle = lines.find((l) => l.kind === "card.edit" && l.field === "title");
     assert.equal(editTitle.value, "A1 groomed");
@@ -295,7 +295,7 @@ Deno.test("riftboard edit — a tag-only edit leaves card.md untouched, no card.
     const { code } = await runCli(dir, ["edit", "alpha", ids.a1, "--add-tag", "bug", "--author", "agent-1"]);
     assert.equal(code, 0);
     assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), before);
-    const device = await deviceIdFor("agent-1");
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(!lines.some((l) => l.kind === "card.edit"));
   });
@@ -390,7 +390,7 @@ Deno.test("riftboard project create — board.md, event, then usable", async () 
     assert.equal(code, 0);
     assert.equal(await Deno.readTextFile(`${dir}/gamma/board.md`), "# Gamma App\n\n- Backlog\n- Now\n");
 
-    const device = await deviceIdFor("agent-1");
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const lines = (await Deno.readTextFile(`${dir}/gamma/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(lines.length, 1);
     assert.equal(lines[0].kind, "project.create");
@@ -445,7 +445,7 @@ Deno.test("riftboard project rename", async () => {
     assert.ok(text.startsWith("# Alpha 2\n"));
     assert.ok(text.includes("- Todo"));
 
-    const device = await deviceIdFor("agent-1");
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(lines.some((l) => l.kind === "project.rename"));
 
@@ -490,7 +490,7 @@ Deno.test("riftboard migrate — moves the root board into a project", async () 
     await assert.rejects(() => Deno.stat(`${dir}/tickets/tk_old00001`));
     await Deno.stat(`${dir}/votes.wal`); // still there
 
-    const device = await deviceIdFor("agent-1");
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const lines = (await Deno.readTextFile(`${dir}/old-thing/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
     const migrated = lines.find((l) => l.kind === "project.migrate");
     assert.equal(migrated.title, "Old Thing");

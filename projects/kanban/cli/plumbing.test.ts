@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { denoFs } from "./denoFs.ts";
-import { cliEventLogger, deviceIdFor } from "./cliEvents.ts";
+import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { resolveConfig } from "./config.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -35,7 +35,7 @@ Deno.test("cliEventLogger — appends with author, per-project dir, rotates at 1
   await withTempDir(async (dir) => {
     const fs = denoFs(dir);
     const device = "dev1";
-    const log = cliEventLogger(fs, device, "agent-1", () => "2024-01-01T00:00:00.000Z");
+    const log = cliEventLogger(fs, device, "agent-1", (rel, fn) => withFileLock(`${dir}/${rel}`, fn), () => "2024-01-01T00:00:00.000Z");
     await log("card.create", { id: "tk_1" }, "alpha");
     await log("card.move", { id: "tk_1", to: "Doing" }, "alpha");
 
@@ -63,14 +63,69 @@ Deno.test("cliEventLogger — appends with author, per-project dir, rotates at 1
   });
 });
 
-Deno.test("deviceIdFor — 64 hex chars, stable, distinct per author", async () => {
-  const a = await deviceIdFor("a");
-  const a2 = await deviceIdFor("a");
-  const b = await deviceIdFor("b");
+Deno.test("deviceIdFor — 64 hex chars, stable, distinct per author and per install", async () => {
+  const a = await deviceIdFor("a", "i1");
+  const a2 = await deviceIdFor("a", "i1");
+  const b = await deviceIdFor("b", "i1");
   assert.equal(a.length, 64);
   assert.match(a, /^[0-9a-f]{64}$/);
   assert.equal(a, a2);
   assert.notEqual(a, b);
+  assert.notEqual(a, await deviceIdFor("a", "i2"), "the same author on another install is another device");
+});
+
+Deno.test("installId — created once under $XDG_CONFIG_HOME (else ~/.config), one id for concurrent first uses", async () => {
+  await withTempDir(async (dir) => {
+    const ids = await Promise.all(Array.from({ length: 8 }, () => installId({ HOME: `${dir}/home` })));
+    assert.match(ids[0], /^[0-9a-f]{32}$/);
+    assert.equal(new Set(ids).size, 1, "concurrent first uses agree");
+    assert.equal((await Deno.readTextFile(`${dir}/home/.config/riftboard/install-id`)).trim(), ids[0]);
+    assert.equal(await installId({ HOME: `${dir}/home` }), ids[0], "stable");
+
+    const xdg = await installId({ HOME: `${dir}/home`, XDG_CONFIG_HOME: `${dir}/xdg` });
+    assert.equal((await Deno.readTextFile(`${dir}/xdg/riftboard/install-id`)).trim(), xdg);
+    assert.notEqual(xdg, ids[0]);
+    const leftovers = [...Deno.readDirSync(`${dir}/xdg/riftboard`)].map((e) => e.name);
+    assert.deepEqual(leftovers, ["install-id"], "no temp file left");
+  });
+});
+
+Deno.test("cliEventLogger — concurrent appends by writers sharing a device id lose no line, across rotations", async () => {
+  await withTempDir(async (dir) => {
+    const device = "dev1";
+    const writers = 4, each = 30;
+    // Each writer its own fs + logger, as separate riftboard processes would be.
+    const logs = Array.from({ length: writers }, () =>
+      cliEventLogger(denoFs(dir), device, "agent-1", (rel, fn) => withFileLock(`${dir}/${rel}`, fn))
+    );
+    const pad = "p".repeat(400); // ~40 lines per 16 KiB segment: several rotations under contention
+    await Promise.all(logs.map(async (log, w) => {
+      for (let i = 0; i < each; i++) await log("test.append", { w, i, pad }, "alpha");
+    }));
+    const lines: { w: number; i: number }[] = [];
+    for (const name of await denoFs(dir).list("alpha/events")) {
+      if (name.startsWith(".")) continue;
+      const text = await Deno.readTextFile(`${dir}/alpha/events/${name}`);
+      for (const l of text.trim().split("\n")) lines.push(JSON.parse(l));
+    }
+    assert.equal(lines.length, writers * each, "every appended line is in the active file or a segment");
+    assert.equal(new Set(lines.map((l) => `${l.w}/${l.i}`)).size, writers * each);
+    const names = await denoFs(dir).list("alpha/events");
+    assert.ok(names.filter((n) => /^dev1\.\d{6}\.jsonl$/.test(n)).length >= 2, `rotated: ${names}`);
+    assert.ok(!names.some((n) => n.endsWith(".lock")), "the lock is released");
+  });
+});
+
+Deno.test("withFileLock — a stale lock (its writer died) is taken over", async () => {
+  await withTempDir(async (dir) => {
+    const lock = `${dir}/events/.dev1.lock`;
+    await Deno.mkdir(`${dir}/events`, { recursive: true });
+    await Deno.writeTextFile(lock, "");
+    const old = new Date(Date.now() - 60_000);
+    await Deno.utime(lock, old, old);
+    assert.equal(await withFileLock(lock, async () => "ran"), "ran");
+    await assert.rejects(() => Deno.stat(lock));
+  });
 });
 
 Deno.test("resolveConfig — flags beat env beat config; defaults; ~ expansion", () => {

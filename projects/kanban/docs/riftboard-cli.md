@@ -59,8 +59,12 @@ through**: riftboard only writes files; this `riftpipe connect` process pushes
 them signed (and, on a sealed board, sealed) with its own device key. Until it is
 approved — or on a view-only grant — its peers drop every local edit, cards and
 events alike. riftboard's `events/<id>.jsonl` file name (sha256 of
-`riftboard\0<author>`) is not a key; nothing checks it against the signer
-(decision 13).
+`riftboard\0<author>\0<install id>`, the install id a random one riftboard
+keeps in `~/.config/riftboard/install-id`, or under `$XDG_CONFIG_HOME`) is not
+a key; nothing checks it against the signer (decision 13). Two machines whose
+agents share an author name write two files; parallel runs under one author
+on one machine share a file and take turns appending (a `.<id>.lock` next to
+it, never synced).
 
 This deployment's hosted peer runs on `hal`, reachable only over the tailnet
 at `https://riftboard.rat-catfish.ts.net`. Open it there, copy its share link
@@ -127,7 +131,7 @@ session).
   for writes; you may create a board for a new repo
   (`riftboard project create <repo-slug> --title "…"`) and then work only in it;
 - always set `--author` (or `$RIFTBOARD_AUTHOR`) to a name unique to you — one
-  events log per author;
+  events log per author per machine;
 - don't touch other projects' dirs, the tree-level `events/`, or `riftpipe.toml`;
 - if riftboard says an old single board is at the tree root, ask the owner:
   `riftboard migrate` (or the web app's *Move it into a project*) must run on

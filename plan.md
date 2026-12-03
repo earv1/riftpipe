@@ -111,7 +111,9 @@ Branch `kanban-multi-board`. All paths are relative to the repo root unless they
     - It only reads and writes a local dir; there is no HTTP. A local `riftpipe connect … ~/boards`
       process syncs that dir.
     - Its events go to `<slug>/events/<device>.jsonl` of the project it touched, where `<device>` =
-      sha256(`"riftboard\0" + author`) as hex, and every line carries `author`. The rotation rules
+      sha256(`"riftboard\0" + author + "\0" + install id`) as hex (the install id: a random id in
+      `~/.config/riftboard/install-id`, so two machines sharing an author name don't share a
+      file; appends to one file take a `.<device>.lock`), and every line carries `author`. The rotation rules
       are ported from `web/src/events.rs`.
     - Agents may create a project (`riftboard project create`, e.g. a board for a new repo) and
       retitle it, but work only inside their own project.

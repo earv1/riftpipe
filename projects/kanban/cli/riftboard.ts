@@ -7,7 +7,7 @@ import { appendSection, type Card, DEFAULT_COLUMNS } from "../src/boardFormat.ts
 import { parseColumnList } from "../src/projects.ts";
 import { VOTES_PATH } from "../src/votes.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
-import { cliEventLogger, deviceIdFor } from "./cliEvents.ts";
+import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
 import { resolveConfig } from "./config.ts";
 
@@ -243,7 +243,12 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return author;
   };
   const logEvent = author
-    ? cliEventLogger(fs, await deviceIdFor(author), author)
+    ? cliEventLogger(
+      fs,
+      await deviceIdFor(author, await installId(io.env)),
+      author,
+      (rel, fn) => withFileLock(`${resolved.dir}/${rel}`, fn),
+    )
     : async (): Promise<void> => {
       needAuthor();
     };
