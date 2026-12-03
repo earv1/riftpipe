@@ -162,7 +162,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
     let on_merged = opfs_on_merged(on_change, topic);
-    let syncer = crate::opfs::restore_syncer(topic, crate::gossip::gossip_agent()).await;
+    let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::gossip_agent()).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
     // bootstrap of its own — this is how it finds its joiners again).
@@ -194,11 +194,12 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
     let wal_lock = crate::opfs::wal_lock(topic).await;
     let wal_files = crate::opfs::wal_files(topic).await;
+    // Files written or deleted with no session up (after the restore read the tree) join the
+    // Syncer before any merge can land; no await between this and going live.
+    apply_unsent(topic, &mut syncer).await;
     crate::gossip::set_active(GossipTreeSync::new(mesh, syncer, on_merged, auth));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
-    // Files written or deleted with no session up (after the restore read the tree).
-    wasm_bindgen_futures::spawn_local(push_unsent(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
     drop(wal_lock);
 
@@ -524,7 +525,7 @@ pub fn push(path: &str, bytes: &[u8]) -> bool {
 
 thread_local! {
     /// `(board, path)` of each local write or delete whose push found no session up (see
-    /// [`note_unsent`]); [`push_unsent`] replays a board's once its mesh session is live.
+    /// [`note_unsent`]); [`apply_unsent`] applies a board's to its Syncer before the session goes live.
     static UNSENT: RefCell<std::collections::HashSet<([u8; 32], String)>> = RefCell::new(Default::default());
 }
 
@@ -540,36 +541,53 @@ fn note_unsent(path: &str) {
     UNSENT.with(|u| u.borrow_mut().insert((board, path.to_string())));
 }
 
-/// Push board `topic`'s noted unsent paths ([`note_unsent`]) whose disk state the live mesh
-/// Syncer doesn't hold: a file's current bytes, or a delete of a file it still holds. A path
-/// the restore already read (written before it) is held and skipped. Stops if the session ends
-/// or the page switches boards.
-pub(crate) async fn push_unsent(topic: [u8; 32]) {
-    let mut paths: Vec<String> = UNSENT.with(|u| {
-        let mut u = u.borrow_mut();
-        let mine = u.iter().filter(|k| k.0 == topic).map(|k| k.1.clone()).collect();
-        u.retain(|k| k.0 != topic);
-        mine
-    });
-    paths.sort();
+/// Apply board `topic`'s noted unsent paths ([`note_unsent`]) to `syncer` as local changes,
+/// BEFORE the session that owns it goes live: a file's current bytes, or a delete of a file it
+/// still holds. A path the restore already read (written before it) is held and skipped. Done
+/// before going live so a peer's merge can't land first: merged against a Syncer that lacks the
+/// local write, it would overwrite the file (or bring back a deleted one). Nothing is sent here
+/// — the catch-up ships the Syncer's whole state. Loops until no path is left, and returns with
+/// none noted, so the caller can go live (synchronously) before any other write is noted.
+pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer) {
     let Ok(root) = crate::opfs::board_root(&topic).await else { return };
-    for path in paths {
-        crate::opfs::writes_settled(topic, Some(&path)).await;
-        let Some(held) = crate::gossip::try_held_disk(topic, &path) else { return };
-        let bytes = crate::opfs::read_path_bytes_under(&root, &path).await;
-        let exists = bytes.is_some() || crate::opfs::file_exists_in(&root, &path).await;
-        // A live push or merge for the path landed while we read: the session has its newest state.
-        if crate::gossip::try_held_disk(topic, &path) != Some(held) {
-            continue;
+    loop {
+        let mut paths: Vec<String> = UNSENT.with(|u| {
+            let mut u = u.borrow_mut();
+            let mine = u.iter().filter(|k| k.0 == topic).map(|k| k.1.clone()).collect();
+            u.retain(|k| k.0 != topic);
+            mine
+        });
+        if paths.is_empty() {
+            return;
         }
-        match bytes {
-            Some(b) if held != Some(*blake3::hash(&b).as_bytes()) => {
-                push(&path, &b);
+        paths.sort();
+        for path in paths {
+            crate::opfs::writes_settled(topic, Some(&path)).await;
+            let bytes = crate::opfs::read_path_bytes_under(&root, &path).await;
+            let exists = bytes.is_some() || crate::opfs::file_exists_in(&root, &path).await;
+            let held = syncer.durable(&path).map(|d| d.disk);
+            match bytes {
+                Some(b) if held != Some(*blake3::hash(&b).as_bytes()) => {
+                    if riftpipe_core::sync::is_text_path(&path) {
+                        let _ = syncer.local_text(&path, &String::from_utf8_lossy(&b));
+                    } else if riftpipe_core::sync::is_image_path(&path) {
+                        let _ = syncer.local_image(&path, &b);
+                    } else {
+                        let _ = syncer.local_lww(&path, b.clone(), js_sys::Date::now() as u64);
+                    }
+                    if let Some(rec) = syncer.durable(&path) {
+                        crate::opfs::queue_local_record(topic, &rec, &b);
+                    }
+                }
+                None if !exists && held.is_some() && !syncer.is_tombstoned(&path) => {
+                    if syncer.local_delete(&path).is_some() {
+                        if let Some(rec) = syncer.durable(&path) {
+                            crate::opfs::queue_local_delete_record(topic, &rec);
+                        }
+                    }
+                }
+                _ => {}
             }
-            None if !exists && held.is_some() && crate::gossip::try_is_tombstoned(topic, &path) == Some(false) => {
-                crate::gossip::try_push_delete(&path);
-            }
-            _ => {}
         }
     }
 }
@@ -1082,15 +1100,15 @@ mod tests {
         crate::opfs::set_active_board(topic);
         crate::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
         crate::file::write_file("p/gone.md".into(), "# gone\n".into()).await.unwrap();
-        let syncer = crate::opfs::restore_syncer(topic, gossip_agent()).await;
+        let mut syncer = crate::opfs::restore_syncer(topic, gossip_agent()).await;
         // Connecting: the restore has read the tree, no session is up yet.
         crate::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
         assert!(crate::file::delete_file("p/gone.md".into()).await.unwrap());
+        assert!(syncer.durable("p/board.md").is_none(), "the restored Syncer lacks the late file");
         let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
         let device = load_or_create_device();
+        apply_unsent(topic, &mut syncer).await;
         set_active(GossipTreeSync::new(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic)));
-        assert_eq!(try_held_disk(topic, "p/board.md"), Some(None), "the session's Syncer lacks the late file");
-        push_unsent(topic).await;
         let late = try_held_disk(topic, "p/board.md");
         let kept = try_held_disk(topic, "p/kept.md");
         let gone = try_is_tombstoned(topic, "p/gone.md");
@@ -1098,5 +1116,41 @@ mod tests {
         assert_eq!(late, Some(Some(*blake3::hash(b"# Late\n\n- Todo\n").as_bytes())), "the session holds the late file");
         assert_eq!(kept, Some(Some(*blake3::hash(b"# kept\n").as_bytes())), "the restored file is unchanged");
         assert_eq!(gone, Some(true), "the late delete reached the session");
+    }
+
+    /// The race going live guards against: a peer's merge for a path written (or deleted) while
+    /// connecting lands right as the session starts. The unsent write and delete are already
+    /// local changes in the Syncer, so an older remote row doesn't overwrite the write, and the
+    /// delete is a tombstone the catch-up ships (it is not silently dropped).
+    #[wasm_bindgen_test]
+    async fn going_live_keeps_unsent_changes_when_a_merge_lands_first() {
+        crate::gossip::clear_active();
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        let row = "p/tickets/tk_1/row.toml";
+        crate::file::write_file(row.into(), "column = \"Todo\"\n".into()).await.unwrap();
+        crate::file::write_file("p/gone.json".into(), "{}".into()).await.unwrap();
+        let mut syncer = crate::opfs::restore_syncer(topic, "me".into()).await;
+        // A peer moves the card (stamped after our restore, before our own late move).
+        let mut remote = Syncer::new("r");
+        let remote_row = remote.local_lww(row, b"column = \"Doing\"\n".to_vec(), js_sys::Date::now() as u64);
+        gloo_timers::future::TimeoutFuture::new(5).await;
+        // Connecting: this device moves the card and deletes a file; no session is up yet.
+        crate::file::write_file(row.into(), "column = \"Done\"\n".into()).await.unwrap();
+        assert!(crate::file::delete_file("p/gone.json".into()).await.unwrap());
+        apply_unsent(topic, &mut syncer).await;
+        assert!(UNSENT.with(|u| u.borrow().iter().all(|k| k.0 != topic)), "nothing is left unsent");
+
+        // The peer's merge lands first.
+        let merged = syncer.receive(remote_row).change;
+        if let Some(Change::Write { bytes, .. }) = merged {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(text.contains("Done") && !text.contains("Doing"), "the older remote move overwrote the unsent one: {text:?}");
+        }
+        let ships_delete = syncer.full_state().iter().any(|m| {
+            matches!(m, SyncMsg::Delete { path, .. } | SyncMsg::StratDelete { path, .. } if path == "p/gone.json")
+        });
+        assert!(syncer.is_tombstoned("p/gone.json"), "the unsent delete is a tombstone");
+        assert!(ships_delete, "the catch-up ships the unsent delete");
     }
 }
