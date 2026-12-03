@@ -6,7 +6,7 @@ import {
   absoluteTime,
   boardActivity,
   describe,
-  deviceLabel,
+  eventWho,
   historyEvents,
   historyNow,
   isCardEvent,
@@ -32,7 +32,7 @@ export function EventRow(props: {
   const open = props.onOpenCard && isCardEvent(e) ? props.onOpenCard : undefined;
   const body = () => (
     <>
-      <span class="event-who" title={`device ${e.device}`}>{deviceLabel(e.device, props.viewer)}</span>
+      <span class="event-who" title={`device ${e.device}`}>{eventWho(e, props.viewer)}</span>
       <time class="event-when" datetime={e.ts} title={absoluteTime(e.ts)}>
         {relativeTime(e.ts, historyNow())}
       </time>

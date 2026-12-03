@@ -11,7 +11,7 @@ export type Viewer = { me: string; owner: string };
 
 /** Event kinds that belong to a single card (have a card `id` field). */
 export const CARD_KINDS = ["card.create", "card.move", "card.check", "card.edit", "comment.add",
-  "card.delete", "comment.delete", "attachment.add", "attachment.delete"];
+  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag"];
 
 export const ADJECTIVES = [
   "amber", "brisk", "calm", "dusky", "eager", "fern", "gilded", "hazy",
@@ -42,6 +42,12 @@ export function deviceLabel(device: string, v: Viewer): string {
   return device !== "" && device === v.owner ? `${base} (owner)` : base;
 }
 
+/** Who an event is by: a CLI/agent event's `author` (≤40 chars), else the device's label. */
+export function eventWho(e: HistoryEvent, v: Viewer): string {
+  const a = typeof e.author === "string" ? e.author.trim() : "";
+  return a ? a.slice(0, 40) : deviceLabel(e.device, v);
+}
+
 /** A relative rendering of an ISO timestamp against `nowMs`, coarsening as the
  *  gap grows; falls back to the raw string for unparseable timestamps. A stamp
  *  well in the future (a peer's skewed clock, a hand-named file) shows its date
@@ -62,11 +68,15 @@ export function relativeTime(ts: string, nowMs: number): string {
   return new Date(t).toISOString().slice(0, 10);
 }
 
-/** Whether a `riftpipe:file-changed` path can change the merged event log: any
- *  `events/*` file, or `""` — the library's "the page switched boards" nudge
- *  (the whole tree, events included, is now another board's). */
+/** Whether `path` is an event-log file: under a tree-level `events/` or any `<dir>/events/`. */
+export function isEventLogPath(path: string): boolean {
+  return path.startsWith("events/") || path.includes("/events/");
+}
+
+/** Whether a `riftpipe:file-changed` path can change the merged history: an event-log file, or
+ *  `""` (an in-tab board switch). */
 export function affectsEventLog(path: unknown): boolean {
-  return typeof path === "string" && (path === "" || path.startsWith("events/"));
+  return typeof path === "string" && (path === "" || isEventLogPath(path));
 }
 
 /** A full local date-time for an event's tooltip; the raw string when `ts`
@@ -217,6 +227,26 @@ export function describe(
       const name = q(str(e.name));
       return inCard ? `deleted attachment ${name}` : `deleted attachment ${name} from ${T}`;
     }
+    case "card.tag": {
+      const list = (x: unknown): string[] => (Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : []);
+      const added = list(e.added);
+      const removed = list(e.removed);
+      let s: string;
+      if (added.length === 0 && removed.length === 1 && removed[0] === "ungroomed") s = "groomed";
+      else {
+        const parts: string[] = [];
+        if (added.length) parts.push(`tagged ${added.map((t) => "#" + t).join(" ")}`);
+        if (removed.length) parts.push(`untagged ${removed.map((t) => "#" + t).join(" ")}`);
+        s = parts.join(", ") || "changed tags";
+      }
+      return inCard ? s : s === "groomed" ? `groomed ${T}` : `${s} on ${T}`;
+    }
+    case "project.create":
+      return `created this board, ${q(str(e.title))}`;
+    case "project.rename":
+      return `renamed the board to ${q(str(e.title))}`;
+    case "project.migrate":
+      return `moved the old single board ${q(str(e.title))} here`;
     case "auth.claim":
       return "claimed the board";
     case "auth.request":
