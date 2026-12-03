@@ -1,0 +1,205 @@
+// The kanban **domain model**, in plain TypeScript over the generic file API
+// (`fs.ts`). This is the app; riftpipe knows none of it. It reads and writes the
+// same on-disk layout the native CLI materializes as real files, so a board is
+// portable between the browser and a `riftpipe connect` working copy:
+//
+//   board.md                 "# Title", then "- Column" per column (ordered)
+//   tickets/<id>/card.md      "# Card Title\n\n<markdown description>"
+//   tickets/<id>/row.toml     column (str), position (int), done (bool) — per-field merge
+//                             (riftpipe rows); legacy meta.toml still read
+//   tickets/<id>/comments/<ts>__<author>.md
+//   tickets/<id>/attachments/<name>    binary uploads (a `.png` tile-merges)
+//   tickets/<id>/canvas/<writer>.md    per-writer sketch stroke logs (`canvas.ts`)
+//
+// (This was previously Rust — `kanban-wasm`'s handler.rs/format.rs. It moved here
+// so the wasm bundle stays a generic file-sync library with nothing kanban-
+// specific baked in.)
+//
+// Pure format helpers — parse/serialize the on-disk text (no I/O), a faithful
+// port of the old Rust `format` module. Kept exported so they're unit-testable.
+// No imports: boardCore.ts (the ops over an injected file API) and board.ts
+// (the browser wiring) both build on this.
+
+export interface Card {
+  id: string;
+  title: string;
+  column: string;
+  position: number;
+  done: boolean;
+}
+export interface Comment {
+  id: string;
+  author: string;
+  ts: string;
+  text: string;
+}
+export interface Board {
+  title: string;
+  columns: string[];
+  cards: Card[];
+  /** Ids of `tickets/<id>/` dirs that hold files but whose `card.md` is DELETED (tombstoned): a
+   *  deleted card whose other files a concurrent edit kept (edit beats delete, per file). Shown
+   *  for the user to clean up, never swept automatically. A dir whose `card.md` is merely
+   *  missing (not tombstoned) is a card still arriving and is not listed. */
+  leftovers: string[];
+}
+export interface Attachment {
+  name: string;
+  path: string;
+}
+export interface CardDetail extends Card {
+  description: string;
+  comments: Comment[];
+  attachments: Attachment[];
+}
+
+export const DEFAULT_COLUMNS = ["Todo", "Doing", "Done"];
+
+/** First markdown `# ` heading, trimmed; `null` if none. */
+export function firstHeading(text: string): string | null {
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\s+$/, "");
+    if (line.startsWith("# ")) {
+      const h = line.slice(2).trim();
+      if (h) return h;
+    }
+  }
+  return null;
+}
+
+/** Parse `board.md` → title + ordered columns. Robust to a missing/blank file. */
+export function parseBoardMd(text: string): { title: string; columns: string[] } {
+  const title = firstHeading(text) ?? "Board";
+  const columns: string[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\s+$/, "");
+    if (line.startsWith("- ")) {
+      const c = line.slice(2).trim();
+      if (c) columns.push(c);
+    }
+  }
+  return { title, columns };
+}
+
+/** Serialize title + columns → `board.md` text. */
+export function boardMd(title: string, columns: string[]): string {
+  return `# ${title}\n\n` + columns.map((c) => `- ${c}\n`).join("");
+}
+
+/** Split `card.md` into title + description. */
+export function splitCardMd(text: string): { title: string; description: string } {
+  const lines = text.split("\n");
+  let title = "";
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].replace(/\s+$/, "");
+    if (line.startsWith("# ") && line.slice(2).trim()) {
+      title = line.slice(2).trim();
+      i += 1;
+      break;
+    }
+    i += 1;
+  }
+  const description = lines
+    .slice(Math.min(i, lines.length))
+    .join("\n")
+    .replace(/^\n+/, "")
+    .replace(/\s+$/, "");
+  return { title, description };
+}
+
+/** Serialize title + description → `card.md` text. */
+export function cardMd(title: string, description: string): string {
+  if (!description.trim()) return `# ${title}\n`;
+  return `# ${title}\n\n${description.replace(/\s+$/, "")}\n`;
+}
+
+/** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, three scalar fields. */
+export function parseMeta(text: string): { column: string | null; position: number; done: boolean } {
+  let column: string | null = null;
+  let position = 0;
+  let done = false;
+  for (const line of text.split("\n")) {
+    const idx = line.indexOf("=");
+    if (idx < 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k === "column") {
+      const s = unquote(v);
+      column = s === "" ? null : s;
+    } else if (k === "position") {
+      const n = parseInt(v, 10);
+      position = Number.isNaN(n) ? 0 : n;
+    } else if (k === "done") {
+      done = v === "true";
+    }
+  }
+  return { column, position, done };
+}
+
+/** Strip surrounding quotes from a TOML basic string and unescape `\\` / `\"`. */
+function unquote(v: string): string {
+  let inner = v;
+  if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) {
+    inner = inner.slice(1, -1);
+  }
+  let out = "";
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === "\\" && i + 1 < inner.length) {
+      out += inner[i + 1];
+      i += 1;
+    } else {
+      out += inner[i];
+    }
+  }
+  return out;
+}
+
+/** A card from its files' text (defaults for any missing/blank piece). */
+export function cardFromFiles(id: string, cardMdText: string, metaText: string, defaultColumn: string): Card {
+  const meta = parseMeta(metaText);
+  return {
+    id,
+    title: firstHeading(cardMdText) ?? id,
+    column: meta.column ?? defaultColumn,
+    position: meta.position,
+    done: meta.done,
+  };
+}
+
+/** Sanitize an author into a filename-safe slug `[a-z0-9-]+`, or `anon`. */
+export function sanitizeAuthor(author: string): string {
+  let out = "";
+  let prevDash = false;
+  for (const ch of author.toLowerCase()) {
+    if (/[a-z0-9-]/.test(ch)) {
+      out += ch;
+      prevDash = false;
+    } else if (!prevDash) {
+      out += "-";
+      prevDash = true;
+    }
+  }
+  const slug = out.replace(/^-+/, "").replace(/-+$/, "");
+  return slug || "anon";
+}
+
+/** Parse a comment filename stem `<ts>__<author>` → [ts, author], or null. */
+export function parseCommentName(stem: string): [string, string] | null {
+  const sep = stem.indexOf("__");
+  if (sep < 0) return null;
+  return [stem.slice(0, sep), stem.slice(sep + 2)];
+}
+
+/** ISO timestamp with `:` → `-` so it's a safe filename (matches the CLI). */
+export function isoNow(): string {
+  return new Date().toISOString().replace(/:/g, "-");
+}
+
+/** A user-supplied file name made safe as one path segment: characters outside
+ *  `[A-Za-z0-9._-]` become `_`, leading dots are stripped (no hidden/sync-state names),
+ *  at most 100 characters, `"file"` if nothing is left. */
+export function sanitizeFileName(n: string): string {
+  const s = n.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 100);
+  return s.length ? s : "file";
+}
