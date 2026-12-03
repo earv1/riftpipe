@@ -87,7 +87,7 @@ export * from "./history.ts";
 //   riftpipe.passkeySupported()  → can this page use passkey device-linking (secure domain origin)?
 //   riftpipe.claimWithPasskey()  → claim the board (if unclaimed) and register a passkey — no approve click for other devices
 //   riftpipe.linkWithPasskey()   → join a claimed board by asserting its registered passkey — no approve click
-//   riftpipe.logEvent(kind, data)    → append a debug event to this device's log
+//   riftpipe.logEvent(kind, data, project?) → append an event to a project's (or the tree-level) log
 //   riftpipe.listDir(path)           → entry names under a synced tree path
 //   riftpipe.readFile(path)          → a synced file's text (null if absent)
 //   riftpipe.writeFile(path, text)   → write + sync a file (debug / e2e)
@@ -142,14 +142,14 @@ export const auth = {
   setBoardAccess: (m: string) => setBoardAccess(m),
   boardMembers: () => JSON.parse(boardMembers()),
   authState: () => JSON.parse(authState()),
-  readEvents: () => readEvents(),
+  readEvents: (project?: string) => readEvents(project),
   passkeySupported: () => passkeySupported(),
   claimWithPasskey: () => claimWithPasskey(),
   linkWithPasskey: () => linkWithPasskey(),
   meshStatus: () => meshStatus(),
   // Anti-entropy + outbound-queue counters (diagnostics; see the lib's `meshStats`).
   meshStats: () => JSON.parse(wasmMeshStats()),
-  logEvent: (kind: string, data: Record<string, unknown> = {}) => logEvent(kind, data),
+  logEvent: (kind: string, data: Record<string, unknown> = {}, project?: string) => logEvent(kind, data, project),
   listDir: (p: string) => list(p),
   readFile: (p: string) => read(p),
   writeFile: (p: string, text: string) => write(p, text),

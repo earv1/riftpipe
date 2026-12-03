@@ -14,16 +14,18 @@ export type RiftEvent = {
   [field: string]: unknown;
 };
 
-/** Append a semantic event to this device's synced log (e.g. a card move). */
-export async function logEvent(kind: string, data: Record<string, unknown> = {}): Promise<void> {
+/** Append a semantic event to this device's synced log — in `project`'s log
+ *  (`<project>/events/`), or the tree-level log when `project` is omitted. */
+export async function logEvent(kind: string, data: Record<string, unknown> = {}, project?: string): Promise<void> {
   await ready();
-  await wasmLogEvent(kind, JSON.stringify(data));
+  await wasmLogEvent(kind, JSON.stringify(data), project);
 }
 
-/** The merged, time-sorted history across all peers. */
-export async function readEvents(): Promise<RiftEvent[]> {
+/** The merged, time-sorted history across all peers: `project`'s log (`""` = tree-level), or
+ *  every log when omitted. Each event carries `scope` (the log it came from). */
+export async function readEvents(project?: string): Promise<RiftEvent[]> {
   await ready();
-  return JSON.parse(await wasmReadEvents());
+  return JSON.parse(await wasmReadEvents(project));
 }
 
 /** Tail the log live: `cb` fires as each event is appended (local or the lib's). */
