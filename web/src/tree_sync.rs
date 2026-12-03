@@ -197,6 +197,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     crate::gossip::set_active(GossipTreeSync::new(mesh, syncer, on_merged, auth));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
+    // Files written or deleted with no session up (after the restore read the tree).
+    wasm_bindgen_futures::spawn_local(push_unsent(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
     drop(wal_lock);
 
@@ -508,6 +510,7 @@ pub fn push(path: &str, bytes: &[u8]) -> bool {
         push_wal_snapshot(path, &String::from_utf8_lossy(bytes));
         return true;
     }
+    note_unsent(path);
     if riftpipe_core::sync::is_text_path(path) {
         push_text(path, &String::from_utf8_lossy(bytes));
         true
@@ -516,6 +519,58 @@ pub fn push(path: &str, bytes: &[u8]) -> bool {
     } else {
         push_lww(path, bytes);
         true
+    }
+}
+
+thread_local! {
+    /// `(board, path)` of each local write or delete whose push found no session up (see
+    /// [`note_unsent`]); [`push_unsent`] replays a board's once its mesh session is live.
+    static UNSENT: RefCell<std::collections::HashSet<([u8; 32], String)>> = RefCell::new(Default::default());
+}
+
+/// Note `path` on the active board when no session (mesh or link) is up to take its push.
+/// Restoring a session's Syncer reads the tree, but a write landing after that read and before
+/// the session goes live (e.g. a file the app creates while connecting) would otherwise never
+/// reach the Syncer, so peers would never be sent it.
+fn note_unsent(path: &str) {
+    if crate::gossip::is_active() || SYNC.with(|c| c.borrow().is_some()) {
+        return;
+    }
+    let board = crate::opfs::active_board();
+    UNSENT.with(|u| u.borrow_mut().insert((board, path.to_string())));
+}
+
+/// Push board `topic`'s noted unsent paths ([`note_unsent`]) whose disk state the live mesh
+/// Syncer doesn't hold: a file's current bytes, or a delete of a file it still holds. A path
+/// the restore already read (written before it) is held and skipped. Stops if the session ends
+/// or the page switches boards.
+pub(crate) async fn push_unsent(topic: [u8; 32]) {
+    let mut paths: Vec<String> = UNSENT.with(|u| {
+        let mut u = u.borrow_mut();
+        let mine = u.iter().filter(|k| k.0 == topic).map(|k| k.1.clone()).collect();
+        u.retain(|k| k.0 != topic);
+        mine
+    });
+    paths.sort();
+    let Ok(root) = crate::opfs::board_root(&topic).await else { return };
+    for path in paths {
+        crate::opfs::writes_settled(topic, Some(&path)).await;
+        let Some(held) = crate::gossip::try_held_disk(topic, &path) else { return };
+        let bytes = crate::opfs::read_path_bytes_under(&root, &path).await;
+        let exists = bytes.is_some() || crate::opfs::file_exists_in(&root, &path).await;
+        // A live push or merge for the path landed while we read: the session has its newest state.
+        if crate::gossip::try_held_disk(topic, &path) != Some(held) {
+            continue;
+        }
+        match bytes {
+            Some(b) if held != Some(*blake3::hash(&b).as_bytes()) => {
+                push(&path, &b);
+            }
+            None if !exists && held.is_some() && crate::gossip::try_is_tombstoned(topic, &path) == Some(false) => {
+                crate::gossip::try_push_delete(&path);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -692,6 +747,7 @@ pub(crate) async fn wal_entries_json(path: String) -> String {
 /// Delete push (mesh if active, else link): tombstone `path` and sync the `Delete`.
 /// The caller ([`crate::file::delete_file`]) has already removed the file.
 pub(crate) fn delete(path: &str) {
+    note_unsent(path);
     if crate::gossip::try_push_delete(path) {
         return;
     }
@@ -1012,5 +1068,35 @@ mod tests {
         assert_eq!(sy.borrow().wal_entries("v.wal").len(), 1);
         let text = crate::opfs::read_path("v.wal").await.unwrap_or_default();
         assert!(text.starts_with("@me 0 - late"), "{text:?}");
+    }
+
+    /// A file written and one deleted while connecting — after the restore read the tree, before
+    /// the session went live — reach the session's Syncer once it is up; a file the restore
+    /// already read is left as is.
+    #[wasm_bindgen_test]
+    async fn going_live_pushes_writes_and_deletes_made_after_restore() {
+        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, try_is_tombstoned, Auth, GossipTreeSync, Mesh};
+        let secret = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        clear_active();
+        crate::opfs::set_active_board(topic);
+        crate::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
+        crate::file::write_file("p/gone.md".into(), "# gone\n".into()).await.unwrap();
+        let syncer = crate::opfs::restore_syncer(topic, gossip_agent()).await;
+        // Connecting: the restore has read the tree, no session is up yet.
+        crate::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
+        assert!(crate::file::delete_file("p/gone.md".into()).await.unwrap());
+        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let device = load_or_create_device();
+        set_active(GossipTreeSync::new(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic)));
+        assert_eq!(try_held_disk(topic, "p/board.md"), Some(None), "the session's Syncer lacks the late file");
+        push_unsent(topic).await;
+        let late = try_held_disk(topic, "p/board.md");
+        let kept = try_held_disk(topic, "p/kept.md");
+        let gone = try_is_tombstoned(topic, "p/gone.md");
+        clear_active();
+        assert_eq!(late, Some(Some(*blake3::hash(b"# Late\n\n- Todo\n").as_bytes())), "the session holds the late file");
+        assert_eq!(kept, Some(Some(*blake3::hash(b"# kept\n").as_bytes())), "the restored file is unchanged");
+        assert_eq!(gone, Some(true), "the late delete reached the session");
     }
 }

@@ -216,7 +216,7 @@ pub async fn path_is_file(path: &str) -> bool {
 }
 
 /// Is there a file at `path` under `root`?
-async fn file_exists_in(root: &FileSystemDirectoryHandle, path: &str) -> bool {
+pub(crate) async fn file_exists_in(root: &FileSystemDirectoryHandle, path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let Some((file, dirs)) = parts.split_last() else { return false };
     let mut dir = root.clone();
@@ -237,7 +237,7 @@ async fn read_path_under(root: &FileSystemDirectoryHandle, path: &str) -> Option
 
 /// Read an OPFS file at a nested `path` under `root` as raw bytes, or `None` if it
 /// doesn't exist.
-async fn read_path_bytes_under(root: &FileSystemDirectoryHandle, path: &str) -> Option<Vec<u8>> {
+pub(crate) async fn read_path_bytes_under(root: &FileSystemDirectoryHandle, path: &str) -> Option<Vec<u8>> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let (file, dirs) = parts.split_last()?;
     let mut dir = root.clone();

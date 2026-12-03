@@ -2121,6 +2121,11 @@ pub(crate) fn clear_active() {
     }
 }
 
+/// Whether a gossip sync is active (for any board).
+pub(crate) fn is_active() -> bool {
+    GOSSIP.with(|c| c.borrow().is_some())
+}
+
 /// Route a text push to the mesh if active; `true` if it was handled.
 pub(crate) fn try_push_text(path: &str, content: &str) -> bool {
     GOSSIP.with(|c| match c.borrow().as_ref() {
