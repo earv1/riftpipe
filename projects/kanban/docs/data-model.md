@@ -59,7 +59,7 @@ Manifest:
 ```toml
 default = "rsync-file"
 [[rule]]
-glob = "board.md"
+glob = "**/board.md"
 algo = "text-crdt"
 [[rule]]
 glob = "**/card.md"
