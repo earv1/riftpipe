@@ -2,7 +2,7 @@
 // a local `riftpipe connect <link> <dir>` keeps in sync); never talks to a server. Same domain
 // code as the web app (src/boardCore.ts), so it writes the exact files the browser writes.
 import { createBoard } from "../src/boardCore.ts";
-import { normalizeTag, UNGROOMED } from "../src/tags.ts";
+import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
 import { appendSection, type Card, DEFAULT_COLUMNS } from "../src/boardFormat.ts";
 import { parseColumnList } from "../src/projects.ts";
 import { VOTES_PATH } from "../src/votes.ts";
@@ -458,21 +458,11 @@ export async function run(argv: string[], io: Io): Promise<number> {
             flags.removeTag.length > 0 || flags.groomed || flags.ungroomed || column !== undefined ||
             flags.done || flags.open;
           if (!hasChange) throw new UsageError("edit needs at least one change flag");
-          needAuthor();
-          await project(projectName);
-          const cur = await card(projectName, id);
-
-          const title = flags.title !== undefined ? flags.title.trim() : cur.title;
-          if (flags.title !== undefined && title === "") throw new UsageError("--title can't be empty");
-
+          // Every check before any write (and before reading slow input).
+          if (flags.title !== undefined && flags.title.trim() === "") throw new UsageError("--title can't be empty");
           const descSources = [flags.description !== undefined, flags.descriptionFile !== undefined, flags.descriptionStdin]
             .filter(Boolean).length;
           if (descSources > 1) throw new UsageError("give at most one of --description / --description-file / --description-stdin");
-          let description = cur.description;
-          if (flags.description !== undefined) description = flags.description.replace(/\s+$/, "");
-          else if (flags.descriptionFile !== undefined) description = (await io.readFile(flags.descriptionFile)).replace(/\s+$/, "");
-          else if (flags.descriptionStdin) description = (await io.readStdin()).replace(/\s+$/, "");
-
           const appendSources = [flags.append !== undefined, flags.appendFile !== undefined, flags.appendStdin]
             .filter(Boolean).length;
           if (appendSources > 1) throw new UsageError("give at most one of --append / --append-file / --append-stdin");
@@ -482,31 +472,48 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (flags.descriptionStdin && flags.appendStdin) {
             throw new UsageError("--description-stdin and --append-stdin can't both be given");
           }
-          if (appendSources > 0) {
-            const text = flags.append !== undefined
-              ? flags.append
-              : flags.appendFile !== undefined
-              ? await io.readFile(flags.appendFile)
-              : await io.readStdin();
-            description = appendSection(description, text, flags.section);
-          }
-
-          if (column !== undefined) await board.moveCard(projectName, id, column);
-
           if (flags.done && flags.open) throw new UsageError("--done and --open can't both be given");
-          const patch: Partial<Card> & { description?: string } = {};
-          if (title !== cur.title) patch.title = title;
-          if (description !== cur.description) patch.description = description;
-          if (flags.done || flags.open) {
-            const done = flags.done;
-            if (done !== cur.done) patch.done = done;
-          }
-          if (Object.keys(patch).length > 0) await board.patchCard(projectName, id, patch);
-
           if (flags.groomed && flags.ungroomed) throw new UsageError("--groomed and --ungroomed can't both be given");
           const addTags = [...flags.addTag, ...(flags.ungroomed ? [UNGROOMED] : [])];
           const removeTags = [...flags.removeTag, ...(flags.groomed ? [UNGROOMED] : [])];
-          if (addTags.length > 0 || removeTags.length > 0) await board.setTags(projectName, id, addTags, removeTags);
+          cleanTags(addTags);
+          cleanTags(removeTags);
+          needAuthor();
+          await project(projectName);
+          const b = await board.getBoard(projectName);
+          if (column !== undefined && !b.columns.includes(column)) {
+            throw new Error(`no column “${column}” (columns: ${b.columns.join(", ")})`);
+          }
+          await card(projectName, id);
+
+          // Slow input (a file, an agent's piped output) first; the card is re-read when the edit
+          // runs, so a browser edit synced meanwhile isn't reverted.
+          const replaced = flags.description !== undefined
+            ? flags.description
+            : flags.descriptionFile !== undefined
+            ? await io.readFile(flags.descriptionFile)
+            : flags.descriptionStdin
+            ? await io.readStdin()
+            : undefined;
+          const appended = flags.append !== undefined
+            ? flags.append
+            : flags.appendFile !== undefined
+            ? await io.readFile(flags.appendFile)
+            : flags.appendStdin
+            ? await io.readStdin()
+            : undefined;
+          const description = replaced === undefined && appended === undefined ? undefined : (current: string) => {
+            const base = replaced === undefined ? current : replaced.replace(/\s+$/, "");
+            return appended === undefined ? base : appendSection(base, appended, flags.section);
+          };
+          await board.editCard(projectName, id, {
+            title: flags.title?.trim(),
+            description,
+            column,
+            done: flags.done ? true : flags.open ? false : undefined,
+            addTags,
+            removeTags,
+          });
 
           await board.flushPendingEdits();
           await printShow(projectName, id);

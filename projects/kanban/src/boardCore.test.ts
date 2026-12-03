@@ -293,3 +293,41 @@ Deno.test("migrationMessage — says what moved, what was skipped, and what stay
       "1 card left at the tree root (tk_z9): no old board.md names a project for them.",
   );
 });
+
+Deno.test("editCard — one row patch and one card.md write for a move, done, tags, title and an appended description", async () => {
+  const { fs, events, b } = mk();
+  await b.createProject("alpha", "Alpha");
+  const other = await b.addCard("alpha", "Doing", "other");
+  const card = await b.addCard("alpha", "Todo", "a", { tags: ["ungroomed"], description: "Old." });
+  const writes: string[] = [];
+  const write = fs.write;
+  fs.write = async (p, c) => { writes.push(p); await write(p, c); };
+  events.length = 0;
+  const out = await b.editCard("alpha", card.id, {
+    title: "A",
+    description: (d) => d + "\n\nMore.",
+    column: "Doing",
+    done: true,
+    addTags: ["p1"],
+    removeTags: ["ungroomed"],
+  });
+  assert.deepEqual(writes, [`alpha/tickets/${card.id}/row.toml`, `alpha/tickets/${card.id}/card.md`]);
+  assert.equal(fs.files.get(`alpha/tickets/${card.id}/card.md`), "# A\n\nOld.\n\nMore.\n");
+  assert.deepEqual({ column: out.column, position: out.position, done: out.done, tags: out.tags }, {
+    column: "Doing", position: other.position + 1, done: true, tags: ["p1"],
+  });
+  assert.deepEqual(events.map((e) => e.kind), ["card.move", "card.check", "card.tag"]);
+  await b.flushPendingEdits();
+  assert.deepEqual(events.slice(3).map((e) => e.data.field), ["title", "description"]);
+});
+
+Deno.test("editCard — an unknown column or a bad tag throws with nothing written", async () => {
+  const { fs, b } = mk();
+  await b.createProject("alpha", "Alpha");
+  const card = await b.addCard("alpha", "Todo", "a");
+  const before = new Map(fs.files);
+  await assert.rejects(() => b.editCard("alpha", card.id, { title: "X", column: "Nope" }), /no column/);
+  await assert.rejects(() => b.editCard("alpha", card.id, { title: "X", column: "Doing", addTags: ["!!"] }), /invalid tag/);
+  await assert.rejects(() => b.editCard("alpha", "tk_00000000", { title: "X" }), /no card/);
+  assert.deepEqual(fs.files, before);
+});

@@ -49,6 +49,17 @@ export interface BoardDeps {
   migrateVotes?(from: string, to: string): Promise<void>;
 }
 
+/** `editCard`'s changes; an absent field is left as it is. */
+export interface CardEdit {
+  title?: string;
+  /** The new description, or a function of the current one. */
+  description?: string | ((current: string) => string);
+  column?: string;
+  done?: boolean;
+  addTags?: string[];
+  removeTags?: string[];
+}
+
 /** In a project dir: written when an old root board's votes were carried into it, so no
  *  device (or re-run) ever replays them again. */
 export const MIGRATED_MARKER = "migrated-from-root.toml";
@@ -271,6 +282,53 @@ export function createBoard(deps: BoardDeps) {
     if (card.column === column) return card;
     const end = b.cards.filter((c) => c.column === column).reduce((m, c) => Math.max(m, c.position), 0) + 1;
     return await patchCard(project, id, { column, position: end });
+  };
+
+  /** Several changes to card `id` at once (the CLI's `edit`), checked before anything is written,
+   *  then one row.toml patch (column, position, done and tags together) and at most one card.md
+   *  write. The card is read when the edit runs, so `description` as a function is applied to
+   *  the description current then (e.g. append a section without reverting a concurrent edit).
+   *  A new column puts the card at its bottom. Throws on an absent card, an unknown column or a
+   *  bad tag, with nothing written. Logs what changed, like `patchCard` and `setTags`. */
+  const editCard = async (project: string, id: string, edit: CardEdit): Promise<Card> => {
+    const b = await getBoard(project);
+    if (edit.column !== undefined && !b.columns.includes(edit.column)) {
+      throw new Error(`no column “${edit.column}” (columns: ${b.columns.join(", ")})`);
+    }
+    const before = await readCardIfPresent(project, id, b.columns[0] ?? "Todo");
+    if (!before) throw new Error(`no card ${id}`);
+    const tags = tagChanges(before.tags, edit.addTags ?? [], edit.removeTags ?? []);
+    const title = edit.title === undefined ? undefined : edit.title === "" ? id : edit.title;
+
+    await migrateLegacyMeta(project, id);
+    const oldDescription = splitCardMd((await fs.read(tp(project, id, "card.md"))) ?? "").description;
+    const description = typeof edit.description === "function" ? edit.description(oldDescription) : edit.description;
+    const moved = edit.column !== undefined && edit.column !== before.column;
+    const position = moved
+      ? b.cards.filter((c) => c.column === edit.column && c.id !== id).reduce((m, c) => Math.max(m, c.position), 0) + 1
+      : undefined;
+    const done = edit.done !== undefined && edit.done !== before.done ? edit.done : undefined;
+    const rowChanges = { ...structuralChanges({ column: moved ? edit.column : undefined, position, done }), ...tags.changes };
+    if (Object.keys(rowChanges).length) await ticketsOf(project).patch(id, rowChanges);
+    const newTitle = title ?? before.title;
+    const newDescription = description ?? oldDescription;
+    if (newTitle !== before.title || newDescription !== oldDescription) {
+      await fs.write(tp(project, id, "card.md"), cardMd(newTitle, newDescription));
+    }
+
+    if (moved) await deps.logEvent("card.move", { id, from: before.column, to: edit.column }, project);
+    if (done !== undefined) await deps.logEvent("card.check", { id, done }, project);
+    if (tags.added.length || tags.removed.length) await deps.logEvent("card.tag", { id, added: tags.added, removed: tags.removed }, project);
+    if (newTitle !== before.title) settlerOf(project).queue(id, "title", before.title, newTitle);
+    if (newDescription !== oldDescription) settlerOf(project).queue(id, "description", oldDescription, newDescription);
+    return {
+      ...before,
+      title: newTitle,
+      column: moved ? edit.column! : before.column,
+      position: position ?? before.position,
+      done: done ?? before.done,
+      tags: [...before.tags.filter((t) => !tags.removed.includes(t)), ...tags.added].sort(),
+    };
   };
 
   /** Add / remove tags on card `id` (one row patch: add = field set, remove = field deleted) and
@@ -510,6 +568,7 @@ export function createBoard(deps: BoardDeps) {
     patchCard,
     moveCard,
     setTags,
+    editCard,
     flushPendingEdits,
     addComment,
     deleteCard,

@@ -326,6 +326,54 @@ Deno.test("riftboard edit — usage and column errors", async () => {
   });
 });
 
+Deno.test("riftboard edit — a usage error or a bad tag writes nothing (no partial edit)", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const files = async () => ({
+      row: await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/row.toml`),
+      md: await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`),
+    });
+    const before = await files();
+    const cases: [string[], number][] = [
+      [["--column", "Doing", "--title", "T", "--done", "--open"], 2],
+      [["--column", "Doing", "--title", "T", "--groomed", "--ungroomed"], 2],
+      [["--column", "Doing", "--title", "T", "--add-tag", "!!"], 1],
+      [["--column", "Doing", "--add-tag", "x", "--remove-tag", "x"], 1],
+      [["--title", "T", "--column", "Nope"], 1],
+    ];
+    for (const [flags, want] of cases) {
+      const { code } = await runCli(dir, ["edit", "alpha", ids.a1, ...flags, "--author", "agent-1"]);
+      assert.equal(code, want, flags.join(" "));
+      assert.deepEqual(await files(), before, `${flags.join(" ")} wrote something`);
+    }
+  });
+});
+
+Deno.test("riftboard edit --append-stdin — a browser edit synced while stdin is read isn't reverted", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const cardPath = `${dir}/alpha/tickets/${ids.a1}/card.md`;
+    const rowPath = `${dir}/alpha/tickets/${ids.a1}/row.toml`;
+    const io: Io = {
+      env: { HOME: dir },
+      out: () => {},
+      err: () => {},
+      // The agent's slow output: while it is read, a browser edit (description + a move) syncs in.
+      readStdin: async () => {
+        await Deno.writeTextFile(cardPath, "# a1\n\nEdited in the browser.\n");
+        await Deno.writeTextFile(rowPath, (await Deno.readTextFile(rowPath)).replace('column = "Todo"', 'column = "Doing"'));
+        return "agent notes";
+      },
+      readFile: (p) => Deno.readTextFile(p),
+      readConfig: () => null,
+    };
+    const code = await run(["--dir", dir, "edit", "alpha", ids.a1, "--append-stdin", "--section", "Notes", "--groomed", "--author", "agent-1"], io);
+    assert.equal(code, 0);
+    assert.equal(await Deno.readTextFile(cardPath), "# a1\n\nEdited in the browser.\n\n## Notes\n\nagent notes\n");
+    const row = await Deno.readTextFile(rowPath);
+    assert.ok(row.includes('column = "Doing"'), row);
+    assert.ok(!row.includes("tag-ungroomed"), row);
+  });
+});
+
 Deno.test("riftboard project create — board.md, event, then usable", async () => {
   await withFixture(async ({ dir }) => {
     const { code } = await runCli(dir, [
