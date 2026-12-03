@@ -227,6 +227,17 @@ export function createBoard(deps: BoardDeps) {
     return card;
   }
 
+  /** Move card `id` to the bottom of `column` (must be one of its board's columns). */
+  const moveCard = async (project: string, id: string, column: string): Promise<Card> => {
+    const b = await getBoard(project);
+    if (!b.columns.includes(column)) throw new Error(`no column “${column}” (columns: ${b.columns.join(", ")})`);
+    const card = b.cards.find((c) => c.id === id);
+    if (!card) throw new Error(`no card ${id}`);
+    if (card.column === column) return card;
+    const end = b.cards.filter((c) => c.column === column).reduce((m, c) => Math.max(m, c.position), 0) + 1;
+    return await patchCard(project, id, { column, position: end });
+  };
+
   /** Add / remove tags on card `id` (one row patch: add = field set, remove = field deleted) and
    *  log ONE card.tag event of what actually changed. Throws if the card is absent. */
   const setTags = async (project: string, id: string, add: string[], remove: string[]): Promise<Card> => {
@@ -405,6 +416,7 @@ export function createBoard(deps: BoardDeps) {
     getCardDetail,
     addCard,
     patchCard,
+    moveCard,
     setTags,
     flushPendingEdits,
     addComment,

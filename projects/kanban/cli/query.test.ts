@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { type CardRow, cardJson, filterCards, formatCardLine, sortCards } from "./query.ts";
+
+const rows: CardRow[] = [
+  { project: "alpha", id: "a1", title: "Alpha One", column: "Todo", position: 0, done: false, tags: ["bug", "p1"], updated: "2024-01-02T00:00:00.000Z" },
+  { project: "alpha", id: "a2", title: "Alpha Two", column: "Todo", position: 1, done: false, tags: [], updated: null },
+  { project: "beta", id: "b1", title: "Beta One", column: "Doing", position: 0, done: true, tags: ["bug"], updated: "2024-01-01T00:00:00.000Z" },
+  { project: "beta", id: "b2", title: "Beta Two", column: "Backlog", position: 0, done: false, tags: [], updated: "2024-01-03T00:00:00.000Z" },
+  { project: "gamma", id: "g1", title: "Gamma One", column: "Todo", position: 0, done: false, tags: ["ungroomed"], updated: null },
+];
+
+const columnOrder: Record<string, string[]> = {
+  alpha: ["Todo", "Doing"],
+  beta: ["Backlog", "Doing"],
+  gamma: ["Todo"],
+};
+
+const ids = (out: CardRow[]) => out.map((r) => r.id);
+
+Deno.test("filterCards — not done, groomed, Todo, project alpha", () => {
+  const out = filterCards(rows, { projects: ["alpha"], columns: ["Todo"], tags: [], noTags: ["ungroomed"], done: false });
+  assert.deepEqual(ids(out), ["a1", "a2"]);
+});
+
+Deno.test("filterCards — tags requires every tag in the list", () => {
+  const out = filterCards(rows, { projects: null, columns: [], tags: ["bug", "p1"], noTags: [], done: null });
+  assert.deepEqual(ids(out), ["a1"]);
+});
+
+Deno.test("filterCards — projects: null spans every board", () => {
+  const out = filterCards(rows, { projects: null, columns: [], tags: [], noTags: [], done: null });
+  assert.deepEqual(ids(out), ["a1", "a2", "b1", "b2", "g1"]);
+});
+
+Deno.test("sortCards — board order: project, then the column's index in columnOrder, then position, then id", () => {
+  const out = sortCards(rows, "board", false, columnOrder);
+  assert.deepEqual(ids(out), ["a1", "a2", "b2", "b1", "g1"]);
+});
+
+Deno.test("sortCards — updated: desc puts the newest first, asc the oldest first, null rows always last", () => {
+  const desc = sortCards(rows, "updated", true, columnOrder);
+  assert.deepEqual(ids(desc), ["b2", "a1", "b1", "a2", "g1"]);
+
+  const asc = sortCards(rows, "updated", false, columnOrder);
+  assert.deepEqual(ids(asc), ["b1", "a1", "b2", "a2", "g1"]);
+});
+
+Deno.test("formatCardLine — exact string", () => {
+  assert.equal(formatCardLine(rows[0]), "alpha/a1  [Todo]  ·  Alpha One  #bug  #p1");
+  assert.equal(formatCardLine(rows[2]), "beta/b1  [Doing]  ✓  Beta One  #bug");
+});
+
+Deno.test("cardJson — the card row's JSON shape", () => {
+  assert.deepEqual(cardJson(rows[0]), {
+    project: "alpha",
+    id: "a1",
+    title: "Alpha One",
+    column: "Todo",
+    position: 0,
+    done: false,
+    tags: ["bug", "p1"],
+    updated: "2024-01-02T00:00:00.000Z",
+  });
+});
