@@ -72,6 +72,22 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   API (`e2e/run-quarantine.sh`).
 - **Demos:** two/three-browser e2e flows over iroh + the gossip mesh
   (`e2e/run-iroh*.sh`).
+- **Multi-board / projects:** one synced tree holds every board, one project
+  per dir (`<project>/board.md`, `tickets/`, `votes.wal`, `events/`); there is
+  no top-level board. An old single board migrates in place (`migrateRootBoard`,
+  `riftboard migrate`); the All view unions every project's columns. See the
+  [README](../README.md#projects-every-board-is-a-project).
+- **Per-project history:** `<project>/events/<device-id>.jsonl`, one log per
+  project; the tree-level `events/` carries only sign-in/access (`auth.*`)
+  events. Generic log-dir support lives in riftpipe-web (`web/src/events.rs`),
+  not in kanban code.
+- **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
+  merge, so concurrent tag edits never clobber unless they touch the same
+  tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark
+  groomed" or `riftboard edit --groomed`.
+- **`riftboard` CLI:** a Deno CLI for coding agents (list/create/edit/move/
+  comment/tag a card, `project create`, `migrate`) over the same board code
+  the browser uses. See [`riftboard-cli.md`](riftboard-cli.md).
 
 The board is just files: `board.md` + `tickets/<id>/{card.md, row.toml,
 comments/*.md, attachments/*}` + `events/<device-id>.jsonl`. Prose (`card.md`,
@@ -159,6 +175,8 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
   over the generic file API in `src/fs.ts`) and deleted the Rust. `kanban-wasm`
   is now a thin passthrough linking `riftpipe-web`; `riftpipe-core`/`web` are
   app-blind.
+- **Project delete / slug rename** — move a card between projects, and a
+  rename primitive in riftpipe so a migration isn't delete + create.
 
 ### Out of scope (per the principle)
 
@@ -180,8 +198,6 @@ These need work in the riftpipe *core*, not just the app:
   a move/rename is a delete + create today. Tombstone GC follows.
 - **`--memory` boards** — keep the tree in RAM (memory backings) and surface
   resources in the `process` file (size + hash) for ephemeral boards.
-- **Multi-board** — falls out of "a parent dir of board dirs" later; v1 is one
-  board dir.
 
 ---
 

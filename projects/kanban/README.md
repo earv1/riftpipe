@@ -35,7 +35,7 @@ board/
     <id>/
       card.md                    # "# Title" + markdown description
       row.toml                   # column, position, done — a row, merged per field
-      comments/<ts>-<author>.md  # one file per comment
+      comments/<ts>__<author>.md  # one file per comment
       attachments/*              # uploaded files; a .png tile-merges (64×64 tiles),
                                  # other binaries are last-writer-wins
       canvas/<writer>.md         # the card's sketch: one stroke log per page session
@@ -68,6 +68,56 @@ riftpipe query board tickets --where column=Todo --sort position   # JSON lines
 ```
 See the planning & design docs in [`docs/`](docs/planned.md).
 
+### Tags
+
+A tag is a row field: `tag-<name> = true` in `row.toml`; removing a tag deletes
+the field. Each tag is its own per-field register (riftpipe rows), so
+concurrent tag edits on one card never clobber each other unless they touch
+the very same tag, which resolves last-writer-wins. `ungroomed` is a reserved
+tag: `riftboard create` adds it unless you pass `--groomed`; cards made in the
+web UI start with none. Groom a card — remove `ungroomed` — from the drawer's
+**Mark groomed** button or `riftboard edit … --groomed`.
+
+## Projects (every board is a project)
+
+```
+boards/                 # one synced tree (riftpipe connect <link> ./boards)
+  <project>/            # one dir per board: board.md, tickets/, votes.wal,
+    events/             #   and the board's own history (<device>.jsonl)
+  events/               # tree-level history: sign-in / access (auth.*) events only
+```
+
+There is no board at the root: a brand-new tree opens straight to a
+**"Create your first board"** form, and the topbar's **New project** adds
+every board after that. The route lives in the URL's query string — `?p=<slug>`
+opens one project; no param (or `?view=all`) opens the **All view**, which
+unions every project's columns by exact name, gives each card a coloured
+project chip, filters by a project checkbox bar, and — since a column only
+belongs to the boards that declare it — asks which project to add a new card
+to. A project's slug is its dir name and never changes; **Rename** only edits
+`<slug>/board.md`'s `# Title` line.
+
+**Upgrading an old single board:** on load, the app (or `riftboard migrate`
+from the CLI) moves a root `board.md` + `tickets/` into `<slug>/` — the slug
+from the old board's title, falling back to `main`. The move syncs as a delete
+plus a create (riftpipe has no rename), so a peer still on an older app
+version sees its board emptied: **upgrade every peer together.** The web app
+carries the root's votes over too (two browsers migrating at the same instant
+could double them — a known, accepted race); `riftboard migrate` leaves the
+root `votes.wal` in place. None of this races a peer who is still joining: a
+write made while the local session is still connecting is queued and pushed
+once that session goes live, so a board created (or a project's first files)
+right as someone dials in still reaches them.
+
+History is per project (`<project>/events/<device-id>.jsonl`, same rotation
+and sealing as any other file); the All view merges every project's log with
+the tree-level log, which carries only sign-in/access (`auth.*`) events.
+
+An agent working on project `X` stays inside `boards/X/` — query it directly
+(`riftpipe query boards/X tickets --where column=Todo`) or use
+[`riftboard`](docs/riftboard-cli.md), the agent CLI; it may create a board for
+a new repo with `riftboard project create`.
+
 ## Run it
 
 One script drives everything (rebuilds the wasm payload only when Rust
@@ -97,9 +147,9 @@ server anywhere. Scripted versions live in [`e2e/`](e2e/)
 ## Bring it to disk (vim, scripts, native tools)
 
 ```sh
-riftpipe connect <connection-id> ./board   # the board materializes as files
-$EDITOR board/tickets/<id>/card.md         # edit; it converges back to the browser
-riftpipe query board tickets --sort position   # the ticket rows as JSON lines
+riftpipe connect <connection-id> ./board               # the tree materializes as files
+$EDITOR board/riftpipe-kanban/tickets/<id>/card.md     # edit; it converges back to the browser
+riftpipe query board/riftpipe-kanban tickets --sort position   # the ticket rows as JSON lines
 ```
 `riftpipe share ./board` / `join <ticket> ./board` similarly keep two on-disk
 copies converged (folder mode) — the board is just files either way.

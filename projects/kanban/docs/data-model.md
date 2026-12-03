@@ -9,26 +9,32 @@ code. (For why not SQLite/cr-sqlite, see
 ## Layout
 
 ```
-<board>/
-  riftpipe.toml                  # the manifest (globs -> algorithm)
-  board.md                       # columns: names + order, board title
-  votes.wal                      # 👍 votes: an append-only WAL log (one frame per vote)
-  tickets/
-    <ticket-id>/                 # one folder per ticket (card)
-      card.md                    # title + markdown description (prose)
-      row.toml                   # the ticket's row: column, position, done, … (per-field merge)
-      comments/
-        <ts>-<author>.md         # one file per comment
-      attachments/
-        <whatever>               # arbitrary attached files (a .png tile-merges)
-      canvas/
-        <writer>.md              # one sketch stroke log per writer (page session)
+boards/                           # one synced tree (riftpipe connect <link> ./boards)
+  riftpipe.toml                  # the manifest (globs -> algorithm; native folder mode only)
+  <project>/                     # one board dir; a dir is a project iff it has board.md
+    board.md                    # columns: names + order, board title
+    votes.wal                   # 👍 votes: an append-only WAL log (one frame per vote)
+    tickets/
+      <ticket-id>/                # one folder per ticket (card)
+        card.md                    # title + markdown description (prose)
+        row.toml                   # the ticket's row: column, position, done, tag-<name>, … (per-field merge)
+        comments/
+          <ts>__<author>.md         # one file per comment
+        attachments/
+          <whatever>               # arbitrary attached files (a .png tile-merges)
+        canvas/
+          <writer>.md              # one sketch stroke log per writer (page session)
+    events/
+      <device-id>.jsonl           # the project's own history, one log per device
   events/
-    <device-id>.jsonl            # append-only event log, one file per device
+    <device-id>.jsonl             # tree-level history: sign-in / access (auth.*) only
 ```
 
 `<ticket-id>` is a client-generated stable id (e.g. `tk_8f3a`), so it never
 collides on merge and a move/edit always refers to the same ticket.
+`<project>` is the board's slug (`[a-z0-9-]`, 1–40 chars, dir name == slug,
+never changes) — see the [README](../README.md#projects-every-board-is-a-project)
+for the multi-board layout, routes, and migration of an old single board.
 
 ## Votes
 
@@ -49,7 +55,7 @@ They want **opposite** merge behavior, and we already have both algorithms:
 |---|---|---|---|
 | `card.md` | title + description (prose) | **text-crdt** | concurrent edits *merge* char-level |
 | `comments/*.md` | one comment each | **text-crdt** | + each is its own file → **conflict-free** |
-| `row.toml` | scalars: `column`, `position`, `done`, `labels` | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
+| `row.toml` | scalars: `column`, `position`, `done`, `tag-<name>` (one bool field per tag) | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
 | `attachments/*.png` | images | **image** (per-tile LWW) | concurrent edits to different 64×64 tiles both survive |
 | `attachments/**` (other) | binaries/opaque | **rsync** | efficient block transfer |
 | `canvas/<writer>.md` | sketch strokes: header + one JSON record per line | **text-crdt** | one writer per file → appends never race; every peer folds all files in Lamport order |
@@ -105,7 +111,8 @@ read, and is migrated to `row.toml` the first time the card is patched.
 column   = "doing"     # which column this card is in (a "move" edits this)
 position = "an"        # fractional index within the column (ordering)
 done     = false
-labels   = ["bug", "p1"]
+tag-bug  = true        # tags are one bool field per tag: tag-<name> = true
+tag-p1   = true
 assignee = "ann"
 created  = "2026-06-27T10:00:00Z"
 ```
@@ -119,6 +126,20 @@ created  = "2026-06-27T10:00:00Z"
   lexicographically; insert between two cards = pick a key strictly between
   theirs (`"a"`,`"b"` → `"an"`); reorder touches only the moved card; ties break
   on ticket id. (Figma/Logoot/LSEQ style.)
+
+## Tags
+
+A tag is one `row.toml` field, `tag-<name> = true`; removing a tag deletes
+that field (a per-field tombstone, `core/src/record.rs`). That makes every tag
+its own LWW register, so concurrent adds/removes of *different* tags on the
+same card all survive — only an add and a remove of the *same* tag race, and
+that resolves last-writer-wins, same as any other field. A single `labels`
+field holding an array (the obvious alternative) would be ONE register for the
+whole list: a concurrent add on one peer and any edit to the list on another
+would drop a tag. Tag names are `[a-z0-9-]`, 1–32 chars. `ungroomed` is a
+reserved tag: `riftboard create` adds it unless `--groomed` is passed; cards
+made in the web UI get none. Grooming a card removes `ungroomed`, via the
+drawer's "Mark groomed" button or `riftboard edit … --groomed`.
 
 ## Card membership lives on the card, not the board
 
@@ -162,7 +183,11 @@ There is no archive lane or undo.
 
 ## Change-event log (history) — IMPLEMENTED in the app
 
-Every mutation also appends a line to `events/<device-id>.jsonl` (JSONL):
+Every mutation also appends a line to `<project>/events/<device-id>.jsonl`
+(JSONL) — each project has its own log. The tree-level `events/<device-id>.jsonl`
+carries only sign-in/access (`auth.*`) events; `<project>/events/` carries
+everything else about that board, including `mesh.merge`/`mesh.delete` for a
+path under it:
 
 ```json
 {"ts":"2026-06-27T12:28:20.883Z","device":"<64-hex>","kind":"card.create","id":"tk_…","column":"Todo","title":"…"}
@@ -178,8 +203,10 @@ signing id. The log itself is a generic riftpipe-web primitive
 (`logEvent`/`readEvents`, live `riftpipe:event`); `board.ts` logs the app's
 semantic events (above, plus `comment.add`) and the library adds `mesh.merge`
 and `auth.*` lines. `events/*.jsonl` syncs as LWW (one writer per file, so
-whole-file newest-wins converges); "history" = `readEvents()`, every
-`events/*.jsonl` merged and sorted by `ts`. No UI renders it yet.
+whole-file newest-wins converges); "history" = `readEvents(dir)`, one project's
+`events/*.jsonl` (or, with no `dir`, the tree-level log plus every project's,
+merged) sorted by `ts`. Every returned event carries `scope` — the dir it was
+read from, `""` for the tree-level log; events carry no `project` field.
 
 ## Done: per-field merge (riftpipe rows)
 

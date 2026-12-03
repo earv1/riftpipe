@@ -48,7 +48,7 @@ just edits files, and the folder loop picks them up):
 - `POST /api/ticket`              → create a ticket folder (`card.md` + `meta.toml`)
 - `PATCH /api/ticket?id=`         → edit fields → write `card.md` / `meta.toml`
   (a **move** is just `column`/`position` in `meta.toml`)
-- `POST /api/comment?id=`         → write a new `comments/<ts>-<author>.md`
+- `POST /api/comment?id=`         → write a new `comments/<ts>__<author>.md`
 - `POST /api/attachment?id=`      → write into `attachments/`
 - `GET  /api/poll?since=`         → long-poll; returns changed ticket ids when
   files change on disk (so a peer's merged edit re-renders)
@@ -104,6 +104,18 @@ protocol:
 
 Because every frontend reads/writes the *same* files, the web UI, Neovim, VS Code,
 and a plain `$EDITOR` are interchangeable — open whichever; they converge.
+
+## riftboard (agent CLI)
+
+Coding agents don't drive the browser; they read and write the board tree
+directly through [`riftboard`](riftboard-cli.md), a Deno CLI that reuses the
+same board code (`boardCore.ts`, `tags.ts`, `projects.ts`, `eventLog.ts`) the
+browser uses, so a CLI edit and a browser edit are the same operation — a
+`card.md` write, a `row.toml` patch, a logged event. It only edits local
+files; a `riftpipe connect` process (started separately) is what pushes those
+edits to everyone else. The generic `riftpipe` binary stays kanban-free either
+way: the per-log-dir event log it ships (`web/src/events.rs`) is a plain
+top-level-directory feature, not kanban code (`agent.md`).
 
 ## Notes
 

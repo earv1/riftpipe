@@ -62,6 +62,12 @@ events alike. riftboard's `events/<id>.jsonl` file name (sha256 of
 `riftboard\0<author>`) is not a key; nothing checks it against the signer
 (decision 13).
 
+This deployment's hosted peer runs on `hal`, reachable only over the tailnet
+at `https://riftboard.rat-catfish.ts.net`. Open it there, copy its share link
+(the Share button), and `riftpipe connect` that link as above — it's a
+restricted board, so each new device still needs the one-time browser
+approval before its writes reach anyone else.
+
 ### macOS launchd
 
 `~/Library/LaunchAgents/dev.riftpipe.boards.plist`:
