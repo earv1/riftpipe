@@ -17,8 +17,9 @@
 //
 // Pure format helpers — parse/serialize the on-disk text (no I/O), a faithful
 // port of the old Rust `format` module. Kept exported so they're unit-testable.
-// No imports: boardCore.ts (the ops over an injected file API) and board.ts
-// (the browser wiring) both build on this.
+// No I/O, only pure imports from other no-I/O modules (tags.ts): boardCore.ts (the ops over an
+// injected file API) and board.ts (the browser wiring) both build on this.
+import { tagsFromRow } from "./tags.ts";
 
 export interface Card {
   id: string;
@@ -26,6 +27,7 @@ export interface Card {
   column: string;
   position: number;
   done: boolean;
+  tags: string[];
 }
 export interface Comment {
   id: string;
@@ -171,6 +173,7 @@ export function cardFromFiles(id: string, cardMdText: string, metaText: string, 
     column: meta.column ?? defaultColumn,
     position: meta.position,
     done: meta.done,
+    tags: tagsFromRow(metaText),
   };
 }
 

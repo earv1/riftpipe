@@ -29,6 +29,7 @@ import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 import { isValidProjectSlug, migrationSlug, projectPath, retitleBoardMd, RESERVED_PROJECT_NAMES } from "./projects.ts";
 import { VOTES_PATH } from "./votes.ts";
+import { cleanTags, tagChanges, tagRowFields } from "./tags.ts";
 
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
@@ -149,7 +150,12 @@ export function createBoard(deps: BoardDeps) {
     return out;
   }
 
-  async function addCard(project: string, column: string, title: string): Promise<Card> {
+  async function addCard(
+    project: string,
+    column: string,
+    title: string,
+    opts: { tags?: string[]; description?: string } = {},
+  ): Promise<Card> {
     const { columns } = parseBoardMd(await boardText(project));
     const col = column && column.length ? column : (columns[0] ?? "Todo");
     const id = newId();
@@ -158,10 +164,11 @@ export function createBoard(deps: BoardDeps) {
       .filter((c) => c.column === col)
       .reduce((m, c) => Math.max(m, c.position), -1);
     const finalTitle = title && title.length ? title : id;
-    await fs.write(tp(project, id, "card.md"), cardMd(finalTitle, ""));
-    await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done: false });
-    await deps.logEvent("card.create", { id, column: col, title: finalTitle }, project);
-    return { id, title: finalTitle, column: col, position: maxPos + 1, done: false };
+    const tags = cleanTags(opts.tags ?? []);
+    await fs.write(tp(project, id, "card.md"), cardMd(finalTitle, opts.description ?? ""));
+    await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done: false, ...tagRowFields(tags) });
+    await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}) }, project);
+    return { id, title: finalTitle, column: col, position: maxPos + 1, done: false, tags };
   }
 
   /** Edit settlers, one per project: live saves fire per keystroke; history records ONE
@@ -219,6 +226,21 @@ export function createBoard(deps: BoardDeps) {
     }
     return card;
   }
+
+  /** Add / remove tags on card `id` (one row patch: add = field set, remove = field deleted) and
+   *  log ONE card.tag event of what actually changed. Throws if the card is absent. */
+  const setTags = async (project: string, id: string, add: string[], remove: string[]): Promise<Card> => {
+    await migrateLegacyMeta(project, id);
+    const { columns } = parseBoardMd(await boardText(project));
+    const card = await readCardIfPresent(project, id, columns[0] ?? "Todo");
+    if (!card) throw new Error(`no card ${id}`);
+    const { changes, added, removed } = tagChanges(card.tags, add, remove);
+    if (added.length || removed.length) {
+      await ticketsOf(project).patch(id, changes);
+      await deps.logEvent("card.tag", { id, added, removed }, project);
+    }
+    return { ...card, tags: [...card.tags.filter((t) => !removed.includes(t)), ...added].sort() };
+  };
 
   async function addComment(project: string, id: string, text: string, author?: string): Promise<Comment> {
     const clean = text.trim();
@@ -383,6 +405,7 @@ export function createBoard(deps: BoardDeps) {
     getCardDetail,
     addCard,
     patchCard,
+    setTags,
     flushPendingEdits,
     addComment,
     deleteCard,

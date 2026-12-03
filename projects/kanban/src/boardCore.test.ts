@@ -75,6 +75,40 @@ Deno.test("addCard — writes card.md/row.toml, positions in order, logs card.cr
   assert.equal(second.position, 1);
 });
 
+Deno.test("addCard — tags: cleaned, as row fields, in the returned Card", async () => {
+  const { fs, b } = mk();
+  await b.createProject("alpha", "Alpha");
+  const card = await b.addCard("alpha", "Todo", "t", { tags: ["Bug", "ungroomed"] });
+  assert.equal(
+    fs.files.get(`alpha/tickets/${card.id}/row.toml`),
+    'column = "Todo"\ndone = false\nposition = 0\ntag-bug = true\ntag-ungroomed = true\n',
+  );
+  assert.deepEqual((await b.getBoard("alpha")).cards[0].tags, ["bug", "ungroomed"]);
+});
+
+Deno.test("setTags — adds/removes row fields and a card.tag event; no-op change logs nothing; rejects a missing card", async () => {
+  const { fs, events, b } = mk();
+  await b.createProject("alpha", "Alpha");
+  const card = await b.addCard("alpha", "Todo", "t", { tags: ["Bug", "ungroomed"] });
+  events.length = 0;
+  const after = await b.setTags("alpha", card.id, ["p1"], ["ungroomed"]);
+  assert.deepEqual(after.tags, ["bug", "p1"]);
+  const row = fs.files.get(`alpha/tickets/${card.id}/row.toml`) as string;
+  assert.ok(row.includes("tag-p1 = true"));
+  assert.ok(!row.includes("tag-ungroomed"));
+  assert.ok(row.includes('column = "Todo"'));
+  assert.deepEqual(events, [{ kind: "card.tag", data: { id: card.id, added: ["p1"], removed: ["ungroomed"] }, project: "alpha" }]);
+
+  events.length = 0;
+  await b.setTags("alpha", card.id, [], []);
+  assert.deepEqual(events, []);
+
+  await b.patchCard("alpha", card.id, { column: "Doing" });
+  assert.ok((fs.files.get(`alpha/tickets/${card.id}/row.toml`) as string).includes("tag-p1 = true"));
+
+  await assert.rejects(() => b.setTags("alpha", "tk_missing", ["a"], []), /no card/);
+});
+
 Deno.test("patchCard — column change patches row.toml, keeps card.md, logs card.move", async () => {
   const { fs, events, b } = mk();
   await b.createProject("alpha", "Alpha");
