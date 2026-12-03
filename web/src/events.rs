@@ -3,10 +3,18 @@
 //! merge across peers with zero conflict (one writer per file); their union,
 //! time-sorted, is a full cross-peer history.
 //!
-//! Layout per device: the active `events/<device-id>.jsonl` takes new lines;
-//! once it would pass [`SEGMENT_MAX_BYTES`] it is frozen into an immutable
-//! segment `events/<device-id>.NNNNNN.jsonl` and the active file restarts. So an
-//! append re-sends at most one small file, never the whole history.
+//! Layout per device: logs live in `events/` (tree-level) or `<dir>/events/`
+//! (one per top-level dir that logs), with the same segment rules in each. In
+//! each, the active `<device-id>.jsonl` takes new lines; once it would pass
+//! [`SEGMENT_MAX_BYTES`] it is frozen into an immutable segment
+//! `<device-id>.NNNNNN.jsonl` and the active file restarts. So an append
+//! re-sends at most one small file, never the whole history.
+//!
+//! **Log dirs.** `logEvent(kind, data, dir)` appends to `<dir>/events/`; the
+//! lib's own merge/delete events go to the owning top-level dir's log when it
+//! has one, else the tree-level log; auth events are tree-level.
+//! `readEvents(dir)` reads one dir's log; with no dir it merges all of them.
+//! Each returned event carries `scope`, the dir it was read from.
 //!
 //! Event files are whole-file LWW over best-effort gossip. If a segment's one
 //! push is dropped but the restarted (short) active file lands, a live peer
@@ -47,9 +55,37 @@ fn device_hex() -> String {
     crate::tree_sync::load_or_create_device().id().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A device's active event-log path, `events/<device-id>.jsonl`.
-fn log_path(device: &str) -> String {
-    format!("events/{device}.jsonl")
+/// The event-log directory of log dir `dir`: the tree-level `events` for `""`, else `<dir>/events`.
+pub(crate) fn events_dir(dir: &str) -> String {
+    if dir.is_empty() { "events".into() } else { format!("{dir}/events") }
+}
+
+/// Whether `dir` can name a log dir: `""` (tree-level) or one path segment that isn't
+/// dot-leading (never synced) and isn't `events` (the tree-level log itself).
+pub(crate) fn valid_log_dir(dir: &str) -> bool {
+    dir.is_empty() || (!dir.starts_with('.') && dir != "events" && !dir.contains('/') && !dir.contains('\\'))
+}
+
+/// A device's active event-log path in log dir `dir`, `[<dir>/]events/<device-id>.jsonl`.
+fn log_path(dir: &str, device: &str) -> String {
+    format!("{}/{device}.jsonl", events_dir(dir))
+}
+
+/// Path of `device`'s immutable segment number `seq` in log dir `dir`, `[<dir>/]events/<device>.NNNNNN.jsonl`.
+pub(crate) fn segment_path(dir: &str, device: &str, seq: u32) -> String {
+    format!("{}/{device}.{seq:06}.jsonl", events_dir(dir))
+}
+
+/// Whether `path` is an event-log file: under the tree-level `events/` or any `<dir>/events/`.
+pub(crate) fn is_event_log_path(path: &str) -> bool {
+    path.starts_with("events/") || path.contains("/events/")
+}
+
+/// The log dir a synced `path` would be logged under: its first segment, when the path goes
+/// deeper and that segment is a non-empty [`valid_log_dir`]; else `None` (tree-level).
+pub(crate) fn path_log_dir(path: &str) -> Option<&str> {
+    let (head, _) = path.split_once('/')?;
+    (!head.is_empty() && valid_log_dir(head)).then_some(head)
 }
 
 /// The active log rotates into an immutable segment past this size, so an append
@@ -79,7 +115,7 @@ pub(crate) fn plan_append(active: &str, line: &str, max: usize) -> Planned {
 }
 
 /// The next segment number for `device`: one past the highest `<device>.<n>.jsonl`
-/// in `names` (entries of `events/`), or 1 if it has none. Unparseable names are
+/// in `names` (entries of one log dir's `events/`), or 1 if it has none. Unparseable names are
 /// ignored.
 pub(crate) fn next_segment_seq(names: &[String], device: &str) -> u32 {
     let prefix = format!("{device}.");
@@ -88,11 +124,6 @@ pub(crate) fn next_segment_seq(names: &[String], device: &str) -> u32 {
         .filter_map(|n| n.strip_prefix(&prefix)?.strip_suffix(".jsonl")?.parse::<u32>().ok())
         .max()
         .map_or(1, |m| m + 1)
-}
-
-/// Path of `device`'s immutable segment number `seq`, `events/<device>.NNNNNN.jsonl`.
-pub(crate) fn segment_path(device: &str, seq: u32) -> String {
-    format!("events/{device}.{seq:06}.jsonl")
 }
 
 /// How long after a rotation appends keep re-pushing that segment. Time-based,
@@ -171,7 +202,7 @@ struct ActiveLog {
 
 thread_local! {
     static FLUSH: RefCell<Option<FlushPlan>> = const { RefCell::new(None) };
-    static ACTIVE: RefCell<Option<ActiveLog>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Vec<ActiveLog>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Plan a push after an append and arm a timer for it.
@@ -226,8 +257,8 @@ pub(crate) fn flush_wake(plan: &mut Option<FlushPlan>, armed_due_ms: f64, now_ms
     }
 }
 
-/// Push what's pending: recent segments due a re-push, then the active log if
-/// it changed since its last push (or, with `force`, regardless). Dropped if
+/// Push what's pending: recent segments due a re-push, then every active log
+/// that changed since its last push (or, with `force`, regardless). Dropped if
 /// the page has switched boards since — another board's log must never reach
 /// this board's mesh.
 async fn push_pending(force: bool) {
@@ -244,29 +275,26 @@ async fn push_pending(force: bool) {
         }
     }
     let force = force || !segs.is_empty();
-    let active = ACTIVE.with(|a| {
+    let due: Vec<(String, String)> = ACTIVE.with(|a| {
         let mut a = a.borrow_mut();
-        match a.as_mut() {
-            Some(l) if l.board != board => {
-                *a = None;
-                None
-            }
-            Some(l) if l.dirty || force => {
+        a.retain(|l| l.board == board);
+        a.iter_mut()
+            .filter(|l| l.dirty || force)
+            .map(|l| {
                 l.dirty = false;
-                Some((l.path.clone(), l.content.clone()))
-            }
-            _ => None,
-        }
+                (l.path.clone(), l.content.clone())
+            })
+            .collect()
     });
-    if let Some((path, content)) = active {
+    for (path, content) in due {
         crate::tree_sync::push(&path, content.as_bytes());
     }
 }
 
-const RESERVED: [&str; 3] = ["ts", "device", "kind"];
+const RESERVED: [&str; 4] = ["ts", "device", "kind", "scope"];
 
 /// One JSON event line: `{ts, device, kind, …data}`. Data fields named like a
-/// reserved field are dropped — an event's author/time/kind can't be spoofed.
+/// reserved field are dropped — an event's author/time/kind/scope can't be spoofed.
 pub(crate) fn event_line(ts: &str, device: &str, kind: &str, data: serde_json::Value) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("ts".into(), serde_json::json!(ts));
@@ -293,7 +321,8 @@ thread_local! {
 }
 
 /// Whether a `mesh.merge` for `path` at `now_ms` should be logged: never for
-/// `events/` paths (would recurse), never again within `window_ms` of the last
+/// event-log paths (`events/` at any depth — logging a merged log would
+/// recurse), never again within `window_ms` of the last
 /// log for that path. Prunes stale entries once `last` grows past 1024 paths.
 pub(crate) fn should_log_merge(
     last: &mut HashMap<String, f64>,
@@ -301,7 +330,7 @@ pub(crate) fn should_log_merge(
     now_ms: f64,
     window_ms: f64,
 ) -> bool {
-    if path.starts_with("events/") {
+    if is_event_log_path(path) {
         return false;
     }
     if let Some(t) = last.get(path) {
@@ -320,7 +349,7 @@ pub(crate) fn should_log_merge(
 pub fn log_merge(path: &str) {
     let now = js_sys::Date::now();
     if LAST_MERGE.with(|m| should_log_merge(&mut m.borrow_mut(), path, now, MERGE_LOG_COALESCE_MS)) {
-        log("mesh.merge", serde_json::json!({ "path": path }));
+        log_for_path(path, "mesh.merge", serde_json::json!({ "path": path }));
     }
 }
 
@@ -360,7 +389,7 @@ pub(crate) fn delete_log_data(batch: &[String]) -> serde_json::Value {
     serde_json::json!({ "path": paths[0], "paths": paths, "dir": common.join("/") })
 }
 
-/// Log that a peer's delete removed `path` (never for `events/` paths; a path already logged in
+/// Log that a peer's delete removed `path` (never for event-log paths; a path already logged in
 /// the last [`MERGE_LOG_COALESCE_MS`] is skipped). Deletes landing within
 /// [`DELETE_LOG_BATCH_MS`] share ONE `mesh.delete` event ([`delete_log_data`]), so a card delete
 /// costs each peer one event, not one per file.
@@ -379,16 +408,39 @@ pub fn log_delete(path: &str) {
             gloo_timers::future::TimeoutFuture::new(DELETE_LOG_BATCH_MS).await;
             let batch = PENDING_DELETES.with(|p| std::mem::take(&mut *p.borrow_mut()));
             if !batch.is_empty() {
-                log("mesh.delete", delete_log_data(&batch));
+                // A batch is logged under its first path's dir.
+                let data = delete_log_data(&batch);
+                let first = data["path"].as_str().unwrap_or_default().to_string();
+                log_for_path(&first, "mesh.delete", data);
             }
         });
     }
 }
 
+/// Which log an append goes to.
+enum LogDir {
+    /// This log dir (`""` = tree-level); an invalid one drops the event.
+    At(String),
+    /// The log of the top-level dir owning this synced path, if that dir already has an
+    /// `events/` here; else the tree-level log.
+    ForPath(String),
+}
+
+/// The log dir `d` resolves to now, or `None` to drop the event (an invalid dir).
+async fn resolve_log_dir(d: LogDir) -> Option<String> {
+    match d {
+        LogDir::At(s) => valid_log_dir(&s).then_some(s),
+        LogDir::ForPath(p) => Some(match path_log_dir(&p) {
+            Some(head) if !crate::opfs::list_path(&events_dir(head)).await.is_empty() => head.to_string(),
+            _ => String::new(),
+        }),
+    }
+}
+
 /// What a writer job does.
 enum JobOp {
-    /// Append one event line.
-    Append { kind: String, data: serde_json::Value },
+    /// Append one event line to the log `dir` resolves to.
+    Append { dir: LogDir, kind: String, data: serde_json::Value },
     /// Push this device's event files on a board that its live Syncer lacks ([`push_unsynced_files`]).
     PushUnsynced([u8; 32]),
 }
@@ -413,7 +465,7 @@ fn enqueue(job: Job) {
             wasm_bindgen_futures::spawn_local(async move {
                 while let Some(j) = rx.next().await {
                     match j.op {
-                        JobOp::Append { kind, data } => write_one(&kind, data).await,
+                        JobOp::Append { dir, kind, data } => write_one(dir, &kind, data).await,
                         JobOp::PushUnsynced(topic) => push_unsynced_files(topic).await,
                     }
                     if let Some(d) = j.done {
@@ -427,22 +479,23 @@ fn enqueue(job: Job) {
     });
 }
 
-/// Write one `{ts, device, kind, …data}` event: archive the active log into a
-/// segment first if it's full, then persist the active log to OPFS and sync both
-/// to peers. Never fails loudly — logging is additive history.
-async fn write_one(kind: &str, data: serde_json::Value) {
+/// Write one `{ts, device, kind, …data}` event to the log `dir` resolves to: archive the active
+/// log into a segment first if it's full, then persist the active log to OPFS and sync both to
+/// peers. Never fails loudly — logging is additive history.
+async fn write_one(dir: LogDir, kind: &str, data: serde_json::Value) {
+    let Some(dir) = resolve_log_dir(dir).await else { return };
     let ts = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default();
     let device = device_hex();
     let line = event_line(&ts, &device, kind, data);
-    let path = log_path(&device);
+    let path = log_path(&dir, &device);
 
     let board = crate::opfs::active_board();
     let current = crate::opfs::read_path(&path).await.unwrap_or_default();
     let planned = plan_append(&current, &line, SEGMENT_MAX_BYTES);
     let now = js_sys::Date::now();
     if let Some(archive) = planned.archive {
-        let seq = next_segment_seq(&crate::opfs::list_path("events").await, &device);
-        let seg = segment_path(&device, seq);
+        let seq = next_segment_seq(&crate::opfs::list_path(&events_dir(dir.as_str())).await, &device);
+        let seg = segment_path(&dir, &device, seq);
         if crate::opfs::write_path(&seg, archive.as_bytes()).await.is_err() {
             return;
         }
@@ -456,33 +509,44 @@ async fn write_one(kind: &str, data: serde_json::Value) {
         });
     }
     if crate::opfs::write_path(&path, planned.active.as_bytes()).await.is_ok() {
-        ACTIVE.with(|a| *a.borrow_mut() = Some(ActiveLog { board, path, content: planned.active, dirty: true }));
+        ACTIVE.with(|a| {
+            let mut a = a.borrow_mut();
+            a.retain(|l| l.board == board && l.path != path);
+            a.push(ActiveLog { board, path, content: planned.active, dirty: true });
+        });
         schedule_flush(now, kind);
         dispatch_event(&line);
     }
 }
 
-/// Push this device's event files on board `topic` whose OPFS content the live mesh Syncer doesn't
+/// Push this device's event files — in every log dir — on board `topic` whose OPFS content the live mesh Syncer doesn't
 /// hold. A batched push that fires while no session for the board is up goes nowhere: e.g. a line
 /// appended while connecting, after [`crate::opfs::restore_syncer`] read the tree. Runs on the
 /// writer queue, so no append is mid-write and each file read is its newest content.
 async fn push_unsynced_files(topic: [u8; 32]) {
     let prefix = format!("{}.", device_hex());
     let Ok(root) = crate::opfs::board_root(&topic).await else { return };
-    let Ok(dir) = crate::opfs::subdir(&root, "events", false).await else { return };
-    for name in crate::opfs::list(&dir).await {
-        if !(name.starts_with(&prefix) && name.ends_with(".jsonl")) {
+    let mut dirs = vec![String::new()];
+    dirs.extend(crate::opfs::list(&root).await.into_iter().filter(|n| !n.is_empty() && valid_log_dir(n)));
+    for d in dirs {
+        let Ok(base) = (if d.is_empty() { Ok(root.clone()) } else { crate::opfs::subdir(&root, &d, false).await }) else {
             continue;
-        }
-        let path = format!("events/{name}");
-        crate::opfs::writes_settled(topic, Some(&path)).await;
-        let Some(text) = crate::opfs::read_text(&dir, &name).await else { continue };
-        let disk = *blake3::hash(text.as_bytes()).as_bytes();
-        match crate::gossip::try_held_disk(topic, &path) {
-            None => return, // the session ended, or the page switched boards
-            Some(held) if held == Some(disk) => {}
-            Some(_) => {
-                crate::tree_sync::push(&path, text.as_bytes());
+        };
+        let Ok(dir) = crate::opfs::subdir(&base, "events", false).await else { continue };
+        for name in crate::opfs::list(&dir).await {
+            if !(name.starts_with(&prefix) && name.ends_with(".jsonl")) {
+                continue;
+            }
+            let path = format!("{}/{name}", events_dir(&d));
+            crate::opfs::writes_settled(topic, Some(&path)).await;
+            let Some(text) = crate::opfs::read_text(&dir, &name).await else { continue };
+            let disk = *blake3::hash(text.as_bytes()).as_bytes();
+            match crate::gossip::try_held_disk(topic, &path) {
+                None => return, // the session ended, or the page switched boards
+                Some(held) if held == Some(disk) => {}
+                Some(_) => {
+                    crate::tree_sync::push(&path, text.as_bytes());
+                }
             }
         }
     }
@@ -496,17 +560,33 @@ pub(crate) async fn push_unsynced(topic: [u8; 32]) {
     let _ = rx.await;
 }
 
-/// Append one event to this device's log via the tab's writer queue; resolves
+/// Append one event to this device's tree-level log via the tab's writer queue; resolves
 /// once it has been written.
 pub async fn append(kind: &str, data: serde_json::Value) {
+    append_in("", kind, data).await
+}
+
+/// Append one event to this device's log in log dir `dir` (`""` = tree-level); resolves once
+/// written (or dropped, for an invalid dir).
+pub async fn append_in(dir: &str, kind: &str, data: serde_json::Value) {
     let (tx, rx) = futures_channel::oneshot::channel();
-    enqueue(Job { op: JobOp::Append { kind: kind.into(), data }, done: Some(tx) });
+    enqueue(Job { op: JobOp::Append { dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: Some(tx) });
     let _ = rx.await;
 }
 
-/// Fire-and-forget append usable from sync contexts (queues the write).
+/// Fire-and-forget tree-level append usable from sync contexts (queues the write).
 pub fn log(kind: &str, data: serde_json::Value) {
-    enqueue(Job { op: JobOp::Append { kind: kind.into(), data }, done: None });
+    log_in("", kind, data)
+}
+
+/// Fire-and-forget append to log dir `dir`.
+pub fn log_in(dir: &str, kind: &str, data: serde_json::Value) {
+    enqueue(Job { op: JobOp::Append { dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: None });
+}
+
+/// Fire-and-forget append to the log owning synced `path` ([`LogDir::ForPath`]).
+fn log_for_path(path: &str, kind: &str, data: serde_json::Value) {
+    enqueue(Job { op: JobOp::Append { dir: LogDir::ForPath(path.into()), kind: kind.into(), data }, done: None });
 }
 
 /// Fire a `riftpipe:event` CustomEvent (detail: the JSON line) so a debug view
@@ -521,12 +601,13 @@ fn dispatch_event(line: &str) {
     }
 }
 
-/// App-facing: append a semantic event. `data_json` is a JSON object string
-/// (e.g. `{"id":"tk_1","to":"Done"}`); its fields join ts/device/kind on the line.
+/// App-facing: append a semantic event to log dir `dir` (`undefined`/`""` = the tree-level
+/// log; an invalid dir drops the event). `data_json` is a JSON object string (e.g.
+/// `{"id":"tk_1","to":"Done"}`); its fields join ts/device/kind on the line.
 #[wasm_bindgen(js_name = logEvent)]
-pub async fn log_event(kind: String, data_json: String) {
+pub async fn log_event(kind: String, data_json: String, dir: Option<String>) {
     let data = serde_json::from_str(&data_json).unwrap_or(serde_json::Value::Null);
-    append(&kind, data).await;
+    append_in(&dir.unwrap_or_default(), &kind, data).await;
 }
 
 /// The JSON-object lines of one log file. Anyone with the link can write
@@ -539,17 +620,42 @@ pub(crate) fn parse_event_lines(text: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The merged, time-sorted history across all peers, as a JSON array string —
-/// every `events/*.jsonl`, oldest first.
-#[wasm_bindgen(js_name = readEvents)]
-pub async fn read_events() -> String {
-    let mut events: Vec<serde_json::Value> = Vec::new();
-    for fname in crate::opfs::list_path("events").await {
-        if !fname.ends_with(".jsonl") {
-            continue;
+/// The log dirs present here: `""` (tree-level) plus every top-level dir with an `events/`.
+async fn log_dirs() -> Vec<String> {
+    let mut out = vec![String::new()];
+    for name in crate::opfs::list_path("").await {
+        if !name.is_empty() && valid_log_dir(&name) && !crate::opfs::list_path(&events_dir(&name)).await.is_empty() {
+            out.push(name);
         }
-        let text = crate::opfs::read_path(&format!("events/{fname}")).await.unwrap_or_default();
-        events.extend(parse_event_lines(&text));
+    }
+    out
+}
+
+/// The time-sorted history as a JSON array string, oldest first: log dir `dir`'s
+/// `events/*.jsonl` (`""` = tree-level; an invalid dir gives `[]`), or with no dir, every log
+/// dir's merged. Each event gets `scope` = the dir it was read from.
+#[wasm_bindgen(js_name = readEvents)]
+pub async fn read_events(dir: Option<String>) -> String {
+    let dirs = match dir {
+        Some(d) if valid_log_dir(&d) => vec![d],
+        Some(_) => Vec::new(),
+        None => log_dirs().await,
+    };
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    for d in dirs {
+        let base = events_dir(&d);
+        for fname in crate::opfs::list_path(&base).await {
+            if !fname.ends_with(".jsonl") {
+                continue;
+            }
+            let text = crate::opfs::read_path(&format!("{base}/{fname}")).await.unwrap_or_default();
+            for mut v in parse_event_lines(&text) {
+                if let Some(m) = v.as_object_mut() {
+                    m.insert("scope".into(), serde_json::json!(d));
+                }
+                events.push(v);
+            }
+        }
     }
     events.sort_by(|a, b| {
         let ka = a.get("ts").and_then(|v| v.as_str()).unwrap_or("");
@@ -571,13 +677,14 @@ mod tests {
             "T",
             "me",
             "card.move",
-            serde_json::json!({"ts":"x","device":"evil","kind":"y","id":"tk_1"}),
+            serde_json::json!({"ts":"x","device":"evil","kind":"y","scope":"evil","id":"tk_1"}),
         );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["ts"], "T");
         assert_eq!(v["device"], "me");
         assert_eq!(v["kind"], "card.move");
         assert_eq!(v["id"], "tk_1");
+        assert!(v.get("scope").is_none());
     }
 
     #[wasm_bindgen_test]
@@ -620,7 +727,75 @@ mod tests {
                 .collect();
         assert_eq!(next_segment_seq(&names, "dev"), 4);
         assert_eq!(next_segment_seq(&[], "dev"), 1);
-        assert_eq!(segment_path("dev", 4), "events/dev.000004.jsonl");
+        assert_eq!(segment_path("", "dev", 4), "events/dev.000004.jsonl");
+        assert_eq!(segment_path("alpha", "dev", 4), "alpha/events/dev.000004.jsonl");
+    }
+
+    #[wasm_bindgen_test]
+    fn log_dirs_and_paths() {
+        assert_eq!(events_dir(""), "events");
+        assert_eq!(events_dir("alpha"), "alpha/events");
+        assert_eq!(log_path("", "d"), "events/d.jsonl");
+        assert_eq!(log_path("alpha", "d"), "alpha/events/d.jsonl");
+        assert!(valid_log_dir(""));
+        assert!(valid_log_dir("alpha"));
+        assert!(!valid_log_dir(".x"));
+        assert!(!valid_log_dir("events"));
+        assert!(!valid_log_dir("a/b"));
+        assert_eq!(path_log_dir("alpha/tickets/t/card.md"), Some("alpha"));
+        assert_eq!(path_log_dir("board.md"), None);
+        assert_eq!(path_log_dir("events/x.jsonl"), None);
+        assert_eq!(path_log_dir(".legacy-root/x"), None);
+        assert!(is_event_log_path("events/a.jsonl"));
+        assert!(is_event_log_path("alpha/events/a.jsonl"));
+        assert!(!is_event_log_path("alpha/tickets/a.md"));
+    }
+
+    #[wasm_bindgen_test]
+    async fn append_in_writes_the_dirs_log_and_read_events_stamps_scope() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        append("auth.test", serde_json::json!({})).await;
+        append_in("alpha", "card.create", serde_json::json!({ "id": "tk_a" })).await;
+        append_in("../x", "card.create", serde_json::json!({ "id": "tk_bad" })).await; // dropped
+        let dev = device_hex();
+        assert!(crate::opfs::read_path(&log_path("alpha", &dev)).await.unwrap().contains("tk_a"));
+        let alpha: Vec<serde_json::Value> = serde_json::from_str(&read_events(Some("alpha".into())).await).unwrap();
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(alpha[0]["scope"], "alpha");
+        let all: Vec<serde_json::Value> = serde_json::from_str(&read_events(None).await).unwrap();
+        assert!(all.iter().any(|e| e["kind"] == "auth.test" && e["scope"] == ""));
+        assert!(all.iter().any(|e| e["id"] == "tk_a" && e["scope"] == "alpha"));
+        assert!(!all.iter().any(|e| e["id"] == "tk_bad"));
+        assert_eq!(read_events(Some("../x".into())).await, "[]");
+    }
+
+    #[wasm_bindgen_test]
+    async fn merge_logs_go_to_the_owning_dirs_log() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        append_in("alpha", "x", serde_json::json!({})).await; // creates alpha/events/
+        log_merge("alpha/tickets/t/card.md");
+        log_merge("beta/tickets/t/card.md");
+        append("flush", serde_json::json!({})).await; // the queue is FIFO: both merges are written
+        let alpha: Vec<serde_json::Value> = serde_json::from_str(&read_events(Some("alpha".into())).await).unwrap();
+        assert!(alpha.iter().any(|e| e["kind"] == "mesh.merge" && e["path"] == "alpha/tickets/t/card.md"));
+        let tree: Vec<serde_json::Value> = serde_json::from_str(&read_events(Some("".into())).await).unwrap();
+        assert!(
+            tree.iter().any(|e| e["kind"] == "mesh.merge" && e["path"] == "beta/tickets/t/card.md"),
+            "beta has no log yet: {tree:?}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn two_dirty_logs_both_push() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        append("a", serde_json::json!({})).await;
+        append_in("alpha", "b", serde_json::json!({})).await;
+        assert_eq!(ACTIVE.with(|a| a.borrow().iter().filter(|l| l.dirty).count()), 2);
+        push_pending(false).await;
+        assert_eq!(ACTIVE.with(|a| a.borrow().iter().filter(|l| l.dirty).count()), 0);
     }
 
     #[wasm_bindgen_test]
@@ -680,10 +855,13 @@ mod tests {
         clear_active();
         crate::opfs::set_active_board(topic);
         append("card.create", serde_json::json!({ "id": "tk_unsynced" })).await;
+        append_in("alpha", "card.create", serde_json::json!({ "id": "tk_unsynced_a" })).await;
         // Its push fires with no session up and goes nowhere.
         gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 300).await;
-        let path = log_path(&device_hex());
+        let path = log_path("", &device_hex());
         let text = crate::opfs::read_path(&path).await.expect("the line is on disk");
+        let apath = log_path("alpha", &device_hex());
+        let atext = crate::opfs::read_path(&apath).await.expect("the dir's line is on disk");
         let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
         let device = crate::tree_sync::load_or_create_device();
@@ -691,8 +869,10 @@ mod tests {
         assert_eq!(try_held_disk(topic, &path), Some(None), "the new session's Syncer lacks the log");
         push_unsynced(topic).await;
         let held = try_held_disk(topic, &path);
+        let aheld = try_held_disk(topic, &apath);
         clear_active();
         assert_eq!(held, Some(Some(*blake3::hash(text.as_bytes()).as_bytes())), "the session holds the log");
+        assert_eq!(aheld, Some(Some(*blake3::hash(atext.as_bytes()).as_bytes())), "the session holds the dir's log");
     }
 
     #[wasm_bindgen_test]
@@ -716,13 +896,17 @@ mod tests {
         crate::opfs::set_active_board(topic);
         FLUSH.with(|f| *f.borrow_mut() = None);
         let path = "events/early-wake.jsonl".to_string();
-        ACTIVE.with(|a| *a.borrow_mut() = Some(ActiveLog { board: topic, path, content: "x\n".into(), dirty: true }));
+        ACTIVE.with(|a| *a.borrow_mut() = vec![ActiveLog { board: topic, path, content: "x\n".into(), dirty: true }]);
         // Plan as if the wall clock read 300 ms ahead: the timer wakes after the debounce,
         // while `Date.now()` is still 300 ms short of the plan's due time.
         schedule_flush(js_sys::Date::now() + 300.0, "card.create");
         gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 800).await;
         assert_eq!(FLUSH.with(|f| *f.borrow()), None, "the plan was taken");
-        assert_eq!(ACTIVE.with(|a| a.borrow().as_ref().map(|l| l.dirty)), Some(false), "the active log was pushed");
+        assert_eq!(
+            ACTIVE.with(|a| a.borrow().iter().map(|l| l.dirty).collect::<Vec<_>>()),
+            vec![false],
+            "the active log was pushed"
+        );
     }
 
 
@@ -777,6 +961,7 @@ mod tests {
     fn should_log_merge_coalesces() {
         let mut last = HashMap::new();
         assert!(!should_log_merge(&mut last, "events/a.jsonl", 0.0, 10_000.0));
+        assert!(!should_log_merge(&mut last, "alpha/events/a.jsonl", 0.0, 10_000.0));
         assert!(should_log_merge(&mut last, "x.md", 0.0, 10_000.0));
         assert!(!should_log_merge(&mut last, "x.md", 5000.0, 10_000.0));
         assert!(should_log_merge(&mut last, "x.md", 10_001.0, 10_000.0));
