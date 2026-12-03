@@ -6,3 +6,4 @@ board/.site
 board/events/
 .vite/
 board-live/
+dist-cli/
