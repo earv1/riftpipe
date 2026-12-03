@@ -32,6 +32,7 @@ import {
 import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, watch, write } from "./fs.ts";
 import { tallyVotes, votePayload, votesPath } from "./votes.ts";
 import { logEvent, readEvents } from "./events.ts";
+import { viewSearch } from "./projects.ts";
 
 // Domain model + types (Board, Card, Comment, CardDetail, getBoard, addCard,
 // patchCard, getCardDetail, addComment, …) — over the file API.
@@ -281,6 +282,8 @@ export async function newBoard(): Promise<void> {
   // owner-only) if this device reopens it with nobody else online. Cost: one
   // small localStorage entry per board ever claimed/joined.
   localStorage.removeItem("riftpipe:trust");
+  // A fresh tree has no project yet — land on the All view's first-project form.
+  history.replaceState(null, "", location.pathname + viewSearch(location.search, { kind: "all" }));
   location.hash = "";
   location.reload();
 }

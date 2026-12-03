@@ -824,3 +824,13 @@ body {
 .auth-bar .auth-status.view-only,
 .auth-bar .auth-status.link-editor { color: #0b57d0; }
 .no-access-note { margin: 0.75rem 1.25rem 0; color: #8a4d00; }
+.topbar .project-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
+.topbar .new-project, .topbar .rename-project { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.topbar .new-project:hover, .topbar .rename-project:hover { color: var(--accent); border-color: var(--accent); }
+.project-missing, .first-project-note { padding: 1rem 1.25rem; color: var(--muted); }
+.first-project { max-width: 28rem; margin: 3rem auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.first-project h2 { flex-basis: 100%; margin: 0; font-size: 1.1rem; }
+.first-project p { flex-basis: 100%; margin: 0 0 0.5rem; color: var(--muted); font-size: 0.85rem; }
+.first-project input { flex: 1; font: inherit; padding: 0.3rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; }
+.add-card { flex-wrap: wrap; }
+.add-card-project { flex-basis: 100%; font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.2rem; }
