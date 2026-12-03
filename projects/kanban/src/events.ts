@@ -5,7 +5,7 @@
 // the Activity panel and per-card History (`historyStore.ts`), plus debugging.
 import { logEvent as wasmLogEvent, readEvents as wasmReadEvents } from "../wasm/pkg/kanban_wasm.js";
 import { ready, watchSiblings } from "./fs.ts";
-import { affectsEventLog } from "./history.ts";
+import { affectsEventLog, isEventLogPath } from "./history.ts";
 
 export type RiftEvent = {
   ts: string;
@@ -71,7 +71,7 @@ function install(): void {
   eventsBc?.addEventListener("message", () => notifyAll());
   // A sibling's board switch isn't ours, so only its events/* relays count.
   watchSiblings((path) => {
-    if (typeof path === "string" && path.startsWith("events/")) notifyAll();
+    if (typeof path === "string" && isEventLogPath(path)) notifyAll();
   });
 }
 

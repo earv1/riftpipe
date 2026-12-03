@@ -43,6 +43,13 @@ export interface Board {
    *  missing (not tombstoned) is a card still arriving and is not listed. */
   leftovers: string[];
 }
+export interface ProjectInfo {
+  slug: string;
+  title: string;
+}
+export interface ProjectBoard extends Board {
+  project: string;
+}
 export interface Attachment {
   name: string;
   path: string;

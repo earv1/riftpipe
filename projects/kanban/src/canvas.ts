@@ -1,7 +1,7 @@
 // The sketch canvas model: per-writer, append-only stroke logs.
 //
 // Each page load is one writer (`w<8hex>`) and owns exactly one file per card,
-// `tickets/<id>/canvas/<writer>.md` — a header line plus one JSON record per line.
+// `<project>/tickets/<id>/canvas/<writer>.md` — a header line plus one JSON record per line.
 // `.md` makes it a text CRDT on every peer, so appends travel as small deltas, and
 // because only its writer ever touches a file there is no read-modify-write race
 // (the `events/<device>.jsonl` "one writer per file" pattern).
@@ -20,6 +20,7 @@
 //   past `Number.MAX_SAFE_INTEGER` and freeze the canvas (at the cap, order falls back to
 //   writer id and sequence).
 // Pure TypeScript: no I/O, no wasm.
+import { projectPath } from "./projects.ts";
 
 export const CANVAS_W = 1600;
 export const CANVAS_H = 1000;
@@ -38,16 +39,16 @@ export type Stroke = Omit<StrokeRec, "k">;
 /** One of this page's own actions, as the undo stack holds it. */
 export type UndoAction = { kind: "stroke"; id: string } | { kind: "erase"; ids: string[] };
 
-export function canvasDir(cardId: string): string {
-  return `tickets/${cardId}/canvas`;
+export function canvasDir(project: string, cardId: string): string {
+  return projectPath(project, `tickets/${cardId}/canvas`);
 }
 
-export function canvasPath(cardId: string, writer: string): string {
-  return `${canvasDir(cardId)}/${writer}.md`;
+export function canvasPath(project: string, cardId: string, writer: string): string {
+  return `${canvasDir(project, cardId)}/${writer}.md`;
 }
 
 export function isCanvasPath(p: string): boolean {
-  return /^tickets\/[^/]+\/canvas\/[^/]+\.md$/.test(p);
+  return /^[a-z0-9-]+\/tickets\/[^/]+\/canvas\/[^/]+\.md$/.test(p);
 }
 
 /** The writer a canvas file belongs to: its file stem. */

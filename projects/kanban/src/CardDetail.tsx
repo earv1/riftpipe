@@ -43,6 +43,7 @@ function mimeOf(name: string): string {
  *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
  *  every board refresh, which would re-read every attachment per keystroke and flicker. */
 function AttachmentView(props: {
+  project: string;
   cardId: string;
   path: string;
   name: string;
@@ -86,7 +87,7 @@ function AttachmentView(props: {
           title="Delete attachment"
           onClick={() => void (async () => {
             if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
-            await deleteAttachment(props.cardId, props.name);
+            await deleteAttachment(props.project, props.cardId, props.name);
             props.onDeleted();
           })()}
         >
@@ -98,6 +99,7 @@ function AttachmentView(props: {
 }
 
 export function CardDetail(props: {
+  project: string;
   id: string;
   onClose: () => void;
   refreshSignal: () => number;
@@ -127,7 +129,7 @@ export function CardDetail(props: {
   onMount(() => startHistory());
 
   const load = async () => {
-    const d = await getCardDetail(props.id);
+    const d = await getCardDetail(props.project, props.id);
     setLoading(false);
     if (!d) {
       setNotFound(true);
@@ -168,7 +170,7 @@ export function CardDetail(props: {
           const patch = key === "title"
             ? { title: value() }
             : { description: value() };
-          await patchCard(props.id, patch);
+          await patchCard(props.project, props.id, patch);
         } while (dirty);
       } finally {
         inFlight = false;
@@ -192,13 +194,13 @@ export function CardDetail(props: {
 
   const toggleDone = async (done: boolean) => {
     if (ro()) return;
-    await patchCard(props.id, { done });
+    await patchCard(props.project, props.id, { done });
   };
 
   const onDeleteCard = async () => {
     if (ro()) return;
     if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
-    await deleteCard(props.id);
+    await deleteCard(props.project, props.id);
     props.onClose();
   };
 
@@ -208,7 +210,7 @@ export function CardDetail(props: {
     const text = comment().trim();
     if (!text) return;
     setComment("");
-    await addComment(props.id, text);
+    await addComment(props.project, props.id, text);
     // Refresh to pick up the new comment (peers see it via SSE too).
     void load();
   };
@@ -289,6 +291,7 @@ export function CardDetail(props: {
               >
                 {(path) => (
                   <AttachmentView
+                    project={props.project}
                     cardId={props.id}
                     path={path}
                     name={path.slice(path.lastIndexOf("/") + 1)}
@@ -313,7 +316,7 @@ export function CardDetail(props: {
                         continue;
                       }
                       try {
-                        const r = await addAttachment(props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                        const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
                         if (!r.synced) notes.push(notSyncedNote(r.name));
                       } catch (err) {
                         notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
@@ -329,7 +332,7 @@ export function CardDetail(props: {
             </div>
 
             <h3 class="detail-label">Sketch</h3>
-            <Sketch cardId={props.id} />
+            <Sketch project={props.project} cardId={props.id} />
 
             <h3 class="detail-label">Comments</h3>
             <div class="comments">
@@ -351,7 +354,7 @@ export function CardDetail(props: {
                           title="Delete comment"
                           onClick={() => void (async () => {
                             if (!confirm("Delete this comment? This syncs to everyone.")) return;
-                            await deleteComment(props.id, c.id);
+                            await deleteComment(props.project, props.id, c.id);
                             void load();
                           })()}
                         >

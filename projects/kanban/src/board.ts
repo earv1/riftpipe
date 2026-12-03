@@ -11,12 +11,13 @@ export type { BoardApi, BoardDeps, BoardFs } from "./boardCore.ts";
 
 const api = createBoard({
   fs: { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes },
-  logEvent,
+  logEvent: (kind, data, project) => logEvent(kind, data, project || undefined),
   boardId,
 });
 export const {
   getBoard, getCard, getCardDetail, addCard, patchCard, flushPendingEdits, addComment, deleteCard,
   cleanLeftovers, listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
+  listProjects, createProject, renameProject, getAllBoards,
 } = api;
 
 if (typeof window !== "undefined") {

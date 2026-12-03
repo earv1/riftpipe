@@ -1,10 +1,13 @@
 import { createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, type AccessMode, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
+import { getBoard, cleanLeftovers, addCard, patchCard, flushPendingEdits, connectPeer, newBoard, watch, storageSupported, auth, meshStatus, onMeshStatus, historyEvents, knownTitles, listQuarantine, restoreQuarantine, boardId, readVotes, vote, listProjects, createProject, isEventLogPath, type AccessMode, type AuthState, type PendingRequest, type Member, type Card, type MeshStatus, type Viewer } from "./api.ts";
 import { restoreMessage } from "./quarantine.ts";
 import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
+
+// Until step 12 (routes + first-project form): the one project this page shows.
+const BOOT_PROJECT = "my-board";
 
 export function App() {
   const [board, setBoard] = createStore<{
@@ -63,6 +66,12 @@ export function App() {
   // Restricted one): the board and the card drawer are read-only (the lib wouldn't send
   // its edits anyway).
   const readOnly = () => authState().locked && !authState().canWrite;
+  /** Create BOOT_PROJECT when it's missing and this board is writable (replaced in step 12). */
+  const bootProject = async () => {
+    if (readOnly()) return;
+    if ((await listProjects()).some((p) => p.slug === BOOT_PROJECT)) return;
+    try { await createProject(BOOT_PROJECT, "My Board"); } catch { /* another tab created it */ }
+  };
   // A non-member of a Restricted board sees no content at all — not even cards it read
   // while the board was open (or before it was removed).
   const noAccess = () => authState().locked && !authState().authorized && authState().access === "restricted";
@@ -130,13 +139,14 @@ export function App() {
   // Reload the whole board (cheap — it's local OPFS) and nudge an open card.
   const refresh = async () => {
     try {
+      await bootProject();
       refreshCount++;
-      const b = await getBoard();
+      const b = await getBoard(BOOT_PROJECT);
       setBoard("title", b.title);
       setBoard("columns", reconcile(b.columns));
       setBoard("cards", reconcile(b.cards, { key: "id" }));
       setBoard("leftovers", reconcile(b.leftovers));
-      setVotes(await readVotes());
+      setVotes(await readVotes(BOOT_PROJECT));
       setBoard("loaded", true);
       if (openId()) setDetailTick((n) => n + 1);
     } catch (_e) {
@@ -161,7 +171,7 @@ export function App() {
     // file API's `watch`; each re-reads the board. The event log lives under
     // events/ and doesn't affect the board view, so skip those. No SSE, no server.
     // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
-    watch((path) => { if (path.startsWith("events/") || isCanvasPath(path)) return; void refresh(); });
+    watch((path) => { if (isEventLogPath(path) || isCanvasPath(path)) return; void refresh(); });
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);
@@ -243,7 +253,7 @@ export function App() {
   const toggleDone = async (card: Card) => {
     if (readOnly()) return;
     // SSE round-trip (file write → watchFs → event) delivers the update.
-    await patchCard(card.id, { done: !card.done });
+    await patchCard(BOOT_PROJECT, card.id, { done: !card.done });
   };
 
   // Drop a card into a column: move it (and append to the bottom of that column).
@@ -254,7 +264,7 @@ export function App() {
     const end = board.cards
       .filter((c) => c.column === col)
       .reduce((m, c) => Math.max(m, c.position), 0) + 1;
-    await patchCard(cardId, { column: col, position: end });
+    await patchCard(BOOT_PROJECT, cardId, { column: col, position: end });
   };
 
   return (
@@ -466,7 +476,7 @@ export function App() {
                     type="button"
                     onClick={() => void (async () => {
                       if (!confirm(`Remove the leftover files of deleted card ${id}? This syncs to everyone.`)) return;
-                      await cleanLeftovers(id);
+                      await cleanLeftovers(BOOT_PROJECT, id);
                       void refresh();
                     })()}
                   >
@@ -569,7 +579,7 @@ export function App() {
                         title="Vote — synced as an append-only log"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void vote(card.id);
+                          void vote(BOOT_PROJECT, card.id);
                         }}
                       >
                         👍 <span class="vote-count">{votes()[card.id] ?? 0}</span>
@@ -595,6 +605,7 @@ export function App() {
       </Show>
       <Show when={openId()}>
         <CardDetail
+          project={BOOT_PROJECT}
           id={openId()!}
           onClose={() => setOpenId(null)}
           refreshSignal={() => detailTick()}
@@ -615,7 +626,7 @@ function AddCard(props: { col: string }) {
     const title = text().trim();
     if (!title) return;
     // The new card arrives via SSE; no manual refresh needed.
-    await addCard(props.col, title);
+    await addCard(BOOT_PROJECT, props.col, title);
     setText("");
   };
 

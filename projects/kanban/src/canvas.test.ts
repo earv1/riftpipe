@@ -7,6 +7,7 @@ import {
   foldCanvas,
   HEADER,
   hitStroke,
+  canvasPath,
   isCanvasPath,
   maxClock,
   MAX_T,
@@ -168,10 +169,13 @@ Deno.test("hitStroke", () => {
 });
 
 Deno.test("paths, writer ids and logical coordinates", () => {
-  assert.ok(isCanvasPath("tickets/tk_1/canvas/w0123abcd.md"));
-  assert.ok(!isCanvasPath("tickets/tk_1/canvas/sub/w.md"));
-  assert.ok(!isCanvasPath("tickets/tk_1/card.md"));
-  assert.equal(writerOf("tickets/tk_1/canvas/w0123abcd.md"), "w0123abcd");
+  assert.ok(isCanvasPath("alpha/tickets/tk_1/canvas/w0123abcd.md"));
+  assert.ok(!isCanvasPath("alpha/tickets/tk_1/canvas/sub/w.md"));
+  assert.ok(!isCanvasPath("alpha/tickets/tk_1/card.md"));
+  assert.ok(!isCanvasPath("tickets/tk_1/canvas/w.md"));
+  assert.ok(!isCanvasPath("a/b/tickets/tk_1/canvas/w.md"));
+  assert.equal(canvasPath("alpha", "tk_1", "w1"), "alpha/tickets/tk_1/canvas/w1.md");
+  assert.equal(writerOf("alpha/tickets/tk_1/canvas/w0123abcd.md"), "w0123abcd");
   assert.match(newWriterId(), /^w[0-9a-f]{8}$/);
   assert.deepEqual(toLogical(400, 250, 800, 500), [800, 500]);
   assert.deepEqual(toLogical(-5, 900, 800, 500), [0, CANVAS_H]);
