@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onMount, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
   getBoard,
@@ -869,6 +869,11 @@ export function App() {
 function AddCard(props: { col: string; project: string | null; choices: () => ProjectInfo[] }) {
   const [text, setText] = createSignal("");
   const [pick, setPick] = createSignal(""); // "" = not chosen yet; else "p:<slug>"
+  // A picked project that no longer has this column (its board.md changed) is un-picked.
+  createEffect(() => {
+    const p = pick();
+    if (p && !props.choices().some((c) => `p:${c.slug}` === p)) setPick("");
+  });
   /** The chosen project: the view's, the picked one, or the only one that has this column. */
   const target = (): string | null => {
     if (props.project !== null) return props.project;

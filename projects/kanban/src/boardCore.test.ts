@@ -331,3 +331,12 @@ Deno.test("editCard — an unknown column or a bad tag throws with nothing writt
   await assert.rejects(() => b.editCard("alpha", "tk_00000000", { title: "X" }), /no card/);
   assert.deepEqual(fs.files, before);
 });
+
+Deno.test("addCard — a column the board lacks throws, nothing written", async () => {
+  const { fs, b } = mk();
+  await b.createProject("alpha", "Alpha", ["Todo", "Done"]);
+  const before = new Map(fs.files);
+  await assert.rejects(() => b.addCard("alpha", "Doing", "x"), /no column “Doing” on alpha/);
+  assert.deepEqual(fs.files, before);
+  assert.equal((await b.addCard("alpha", "", "first column")).column, "Todo");
+});

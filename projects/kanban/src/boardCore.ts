@@ -204,6 +204,8 @@ export function createBoard(deps: BoardDeps) {
   ): Promise<Card> {
     const { columns } = parseBoardMd(await boardText(project));
     const col = column && column.length ? column : (columns[0] ?? "Todo");
+    // A card in a column its board lacks would be on no column: invisible.
+    if (!columns.includes(col)) throw new Error(`no column “${col}” on ${project} (columns: ${columns.join(", ")})`);
     const id = newId();
     const existing = (await allCards(project, columns)).cards;
     const maxPos = existing
