@@ -55,7 +55,10 @@ try {
   const msg = await p.locator(".quarantine-msg").textContent();
   if (!msg?.includes("Restored 3 files")) fail(`restore message should say 3 files, got ${msg}`);
   const moved = () => p.evaluate(() => riftpipe.readFile("old-board/tickets/tk_quar0001/card.md"));
-  for (let i = 0; i < 40 && (await moved()) === null; i++) await p.waitForTimeout(250);
+  // The migration moves tickets/, then board.md last — wait for board.md to be gone too, so
+  // we don't read mid-migration (the card can land before the root board.md is removed).
+  const rootBoardGone = () => p.evaluate(() => riftpipe.readFile("board.md")).then((v) => v === null);
+  for (let i = 0; i < 40 && !((await moved()) !== null && (await rootBoardGone())); i++) await p.waitForTimeout(250);
   if ((await moved()) !== "# Quarantined card\n") fail(`the card was not moved into old-board/, got ${JSON.stringify(await moved())}`);
   const oldBoard = await p.evaluate(() => riftpipe.readFile("old-board/board.md"));
   if (oldBoard !== "# Old board\n\n- Todo\n- Doing\n- Done\n") fail(`old-board/board.md = ${JSON.stringify(oldBoard)}`);
