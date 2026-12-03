@@ -1,0 +1,10 @@
+# Build context for deploy/*.Dockerfile — keep it small (it uploads from the Mac to hal's Docker).
+.git
+target
+**/target
+**/node_modules
+projects/kanban/dist
+projects/kanban/wasm/pkg
+web/pkg
+likec4/dist
+*.ticket
