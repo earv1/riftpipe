@@ -10,6 +10,7 @@
 //      (it travels as a tile-merged image).
 // SHOTS=<dir> saves screenshots of each stage there.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 import { readFileSync, mkdirSync, copyFileSync } from "fs";
 import { join } from "path";
 
@@ -106,14 +107,14 @@ try {
   const viewport = { width: 1280, height: 1100 };
   const a = wirePage(await (await browser.newContext({ viewport, acceptDownloads: true })).newPage(), "A");
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
   console.log(`A hosting (${ticket.length}-char ticket)`);
 
   const b = wirePage(await (await browser.newContext({ viewport })).newPage(), "B");
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   await b.waitForTimeout(4000);
 
   await addCard(a, TITLE);

@@ -1,6 +1,7 @@
 // Single-browser CRUD smoke over the TS domain layer (board.ts on the file API):
 // seed → add → move + done (patch) → open detail → comment → reload persists.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8140";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -10,7 +11,7 @@ const browser = await chromium.launch({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   await p.goto(base, { waitUntil: "load" });
-  await p.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(p, { timeout: 20000 });
 
   // Seed columns rendered (getBoard seeding via the file API).
   const cols = await p.$$eval(".column-title", (els) => els.map((e) => e.textContent?.trim()));
@@ -65,7 +66,7 @@ try {
   await p.waitForFunction(noSmokeCard, null, { timeout: 8000 });
   console.log("✓ deleteCard removed the card");
   await p.reload({ waitUntil: "load" });
-  await p.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(p, { timeout: 20000 });
   await wait(1500);
   if (!(await p.evaluate(noSmokeCard))) fail("deleted card came back after reload");
   console.log("✓ delete persisted across reload");

@@ -10,6 +10,7 @@
 //      concurrent edit would keep it) is listed, and "Remove leftovers" clears it everywhere; a
 //      dir whose card.md is merely missing (still arriving) is never listed.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -86,7 +87,7 @@ try {
   const ctxA = await browser.newContext();
   const a = wirePage(await ctxA.newPage(), "A");
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
   const href = await a.evaluate(() => location.href);
   const ticket = await a.evaluate(() => location.hash.slice(1));
@@ -95,7 +96,7 @@ try {
   const ctxB = await browser.newContext();
   const b = wirePage(await ctxB.newPage(), "B");
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
 
   cli = spawn(BIN, ["connect", href, NDIR], { stdio: ["ignore", "pipe", "pipe"] });
   cli.stdout.on("data", (d) => { cliOut += d; process.stdout.write("[cli] " + d); });

@@ -8,6 +8,7 @@
 //   synced) is rebuilt from OPFS after a reload.
 // Set SHOT_DIR to save a screenshot of the synced board.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, appendFileSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -34,7 +35,7 @@ try {
   page.on("pageerror", (e) => console.log("pageerror:", e.message));
 
   await page.goto(url, { waitUntil: "load" });
-  await page.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(page, { timeout: 20000 });
 
   // The host publishes its ticket into the URL hash once it has a relay address.
   await page.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });

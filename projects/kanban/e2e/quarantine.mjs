@@ -1,6 +1,7 @@
 // ".legacy-root/" quarantine e2e: files a pre-board-scoping version left behind
 // are listed in a "Recovered files" panel and restored into the current board.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8160";
 const base = `http://127.0.0.1:${PORT}/`;
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
@@ -11,7 +12,7 @@ try {
   p.on("dialog", (d) => d.accept());
 
   await p.goto(base, { waitUntil: "load" });
-  await p.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(p, { timeout: 20000 });
 
   // Seed a quarantine as a pre-scoping version would have left it: files at
   // the OPFS root, under .legacy-root/ (this app never writes there itself).
@@ -71,7 +72,7 @@ try {
 
   // Reload: the moved card persisted and nothing is quarantined any more.
   await p.reload({ waitUntil: "load" });
-  await p.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(p, { timeout: 20000 });
   if ((await moved()) !== "# Quarantined card\n") fail("the moved card was lost after reload");
   if (JSON.stringify(await p.evaluate(() => riftpipe.listQuarantine())) !== "[]") fail("listQuarantine should be empty");
   console.log("✓ the migrated card and an empty quarantine persist across reload");

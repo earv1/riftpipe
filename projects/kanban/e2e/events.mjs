@@ -3,6 +3,7 @@
 //   - the library's auto events (auth.claim/request/grant, mesh.merge) land;
 //   - per-device logs MERGE across peers — B's history includes A's events.
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8140";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -20,7 +21,7 @@ const browser = await chromium.launch({ headless: true });
 try {
   const a = await (await browser.newContext()).newPage();
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
 
@@ -48,7 +49,7 @@ try {
   // Second peer joins; run the auth flow so auth.* events fire.
   const b = await (await browser.newContext()).newPage();
   await b.goto(base + "#" + ticket, { waitUntil: "load" });
-  await b.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(b, { timeout: 20000 });
   await wait(1500);
 
   await a.locator(".lock-btn").click();          // auth.claim (A)

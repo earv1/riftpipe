@@ -15,6 +15,7 @@
 //
 // Run: node e2e/history.mjs   (needs `vite preview` on PORT, default 8142)
 import { chromium } from "playwright";
+import { openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8142";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -39,7 +40,7 @@ async function addCard(page, title) {
 async function join(browser, ticket) {
   const p = await (await browser.newContext()).newPage();
   await p.goto(base + "#" + ticket, { waitUntil: "load" });
-  await p.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(p, { timeout: 20000 });
   return p;
 }
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
@@ -69,7 +70,7 @@ try {
   // 1. Setup: A hosts, B joins; both open the Activity panel.
   const a = await (await browser.newContext()).newPage();
   await a.goto(base, { waitUntil: "load" });
-  await a.waitForSelector(".add-card input", { timeout: 20000 });
+  await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
   const aId = await a.evaluate(() => window.riftpipe.deviceId());
