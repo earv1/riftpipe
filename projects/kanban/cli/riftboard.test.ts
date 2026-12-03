@@ -325,3 +325,136 @@ Deno.test("riftboard edit — usage and column errors", async () => {
     assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), before);
   });
 });
+
+Deno.test("riftboard project create — board.md, event, then usable", async () => {
+  await withFixture(async ({ dir }) => {
+    const { code } = await runCli(dir, [
+      "project",
+      "create",
+      "gamma",
+      "--title",
+      "Gamma App",
+      "--columns",
+      "Backlog, Now",
+      "--author",
+      "agent-1",
+    ]);
+    assert.equal(code, 0);
+    assert.equal(await Deno.readTextFile(`${dir}/gamma/board.md`), "# Gamma App\n\n- Backlog\n- Now\n");
+
+    const device = await deviceIdFor("agent-1");
+    const lines = (await Deno.readTextFile(`${dir}/gamma/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].kind, "project.create");
+    assert.equal(lines[0].title, "Gamma App");
+    assert.deepEqual(lines[0].columns, ["Backlog", "Now"]);
+    assert.equal(lines[0].author, "agent-1");
+
+    const { out: projectsOut } = await runCli(dir, ["projects"]);
+    assert.ok(projectsOut.some((l) => l.startsWith("gamma")));
+
+    const { code: createCode } = await runCli(dir, ["create", "gamma", "--title", "x", "--column", "Now", "--author", "agent-1"]);
+    assert.equal(createCode, 0);
+  });
+});
+
+Deno.test("riftboard project create delta — default columns", async () => {
+  await withFixture(async ({ dir }) => {
+    const { code } = await runCli(dir, ["project", "create", "delta", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.equal(await Deno.readTextFile(`${dir}/delta/board.md`), "# delta\n\n- Todo\n- Doing\n- Done\n");
+  });
+});
+
+Deno.test("riftboard project create — errors", async () => {
+  await withFixture(async ({ dir }) => {
+    const { code: already } = await runCli(dir, ["project", "create", "alpha", "--author", "agent-1"]);
+    assert.equal(already, 1);
+
+    const { code: bad } = await runCli(dir, ["project", "create", "Bad", "--author", "agent-1"]);
+    assert.equal(bad, 1);
+
+    const { code: reserved } = await runCli(dir, ["project", "create", "events", "--author", "agent-1"]);
+    assert.equal(reserved, 1);
+
+    const { code: dupColumn } = await runCli(dir, ["project", "create", "x", "--columns", "A,A", "--author", "agent-1"]);
+    assert.equal(dupColumn, 1);
+
+    const { code: noSlug } = await runCli(dir, ["project", "create", "--author", "agent-1"]);
+    assert.equal(noSlug, 2);
+
+    const { code: noAuthor, err } = await runCli(dir, ["project", "create", "zeta"]);
+    assert.equal(noAuthor, 1);
+    assert.match(err.join("\n"), /set --author/);
+  });
+});
+
+Deno.test("riftboard project rename", async () => {
+  await withFixture(async ({ dir }) => {
+    const { code } = await runCli(dir, ["project", "rename", "alpha", "--title", "Alpha 2", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    const text = await Deno.readTextFile(`${dir}/alpha/board.md`);
+    assert.ok(text.startsWith("# Alpha 2\n"));
+    assert.ok(text.includes("- Todo"));
+
+    const device = await deviceIdFor("agent-1");
+    const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(lines.some((l) => l.kind === "project.rename"));
+
+    const { code: noTitle } = await runCli(dir, ["project", "rename", "alpha", "--author", "agent-1"]);
+    assert.equal(noTitle, 2);
+
+    const { code: noProject } = await runCli(dir, ["project", "rename", "nope", "--title", "x", "--author", "agent-1"]);
+    assert.equal(noProject, 1);
+  });
+});
+
+Deno.test("riftboard project — no / unknown sub-command, code 2", async () => {
+  await withFixture(async ({ dir }) => {
+    const { code: none } = await runCli(dir, ["project", "--author", "agent-1"]);
+    assert.equal(none, 2);
+    const { code: unknown } = await runCli(dir, ["project", "delete", "alpha", "--author", "agent-1"]);
+    assert.equal(unknown, 2);
+  });
+});
+
+Deno.test("riftboard migrate — moves the root board into a project", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/tickets/tk_old00001`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/board.md`, "# Old Thing\n\n- Todo\n");
+    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/card.md`, "# old\n");
+    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/row.toml`, 'column = "Todo"\ndone = false\nposition = 0\n');
+    await Deno.writeTextFile(`${dir}/votes.wal`, "x\n");
+
+    const { code: listCode, err: listErr } = await runCli(dir, ["list", "--all", "--author", "agent-1"]);
+    assert.equal(listCode, 0);
+    assert.match(listErr.join("\n"), /riftboard migrate/);
+
+    const { code, out } = await runCli(dir, ["migrate", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.equal(out[0], "migrated the root board into old-thing (1 card)");
+    assert.match(out[1], /^root votes\.wal left in place/);
+
+    assert.equal(await Deno.readTextFile(`${dir}/old-thing/board.md`), "# Old Thing\n\n- Todo\n");
+    assert.equal(await Deno.readTextFile(`${dir}/old-thing/tickets/tk_old00001/card.md`), "# old\n");
+    await assert.rejects(() => Deno.stat(`${dir}/board.md`));
+    await assert.rejects(() => Deno.stat(`${dir}/tickets/tk_old00001`));
+    await Deno.stat(`${dir}/votes.wal`); // still there
+
+    const device = await deviceIdFor("agent-1");
+    const lines = (await Deno.readTextFile(`${dir}/old-thing/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
+    const migrated = lines.find((l) => l.kind === "project.migrate");
+    assert.equal(migrated.title, "Old Thing");
+    assert.equal(migrated.cards, 1);
+
+    const { code: again, out: againOut } = await runCli(dir, ["migrate", "--author", "agent-1"]);
+    assert.equal(again, 0);
+    assert.deepEqual(againOut, ["nothing to migrate"]);
+
+    const { err: cleanErr } = await runCli(dir, ["list", "--all", "--author", "agent-1"]);
+    assert.deepEqual(cleanErr, []);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});

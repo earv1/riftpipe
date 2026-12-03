@@ -3,7 +3,9 @@
 // code as the web app (src/boardCore.ts), so it writes the exact files the browser writes.
 import { createBoard } from "../src/boardCore.ts";
 import { normalizeTag, UNGROOMED } from "../src/tags.ts";
-import { appendSection, type Card } from "../src/boardFormat.ts";
+import { appendSection, type Card, DEFAULT_COLUMNS } from "../src/boardFormat.ts";
+import { parseColumnList } from "../src/projects.ts";
+import { VOTES_PATH } from "../src/votes.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
@@ -253,6 +255,15 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return name;
   };
 
+  /** If the tree root still has an old single board, warn (once) that `migrate` would move it. */
+  const warnRootBoard = async (): Promise<void> => {
+    const hasBoard = (await fs.read("board.md")) !== null;
+    const hasTickets = (await fs.list("tickets")).length > 0;
+    if (hasBoard || hasTickets) {
+      io.err(`riftboard: an old single board is at the tree root — run "riftboard migrate" (or open the web app) to move it into a project`);
+    }
+  };
+
   /** Every card of `projects`, as `CardRow`s, plus each project's column order. */
   const loadRows = async (projects: string[]): Promise<{ rows: CardRow[]; columnOrder: Record<string, string[]> }> => {
     const rows: CardRow[] = [];
@@ -311,6 +322,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     const code = await (async (): Promise<number> => {
       switch (command) {
         case "projects": {
+          await warnRootBoard();
           for (const p of await board.listProjects()) {
             const b = await board.getBoard(p.slug);
             const open = b.cards.filter((c) => !c.done).length;
@@ -323,6 +335,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           return 0;
         }
         case "list": {
+          await warnRootBoard();
           if (flags.done && flags.open) throw new UsageError("--done and --open can't both be given");
           const sortBy = flags.sort ?? "board";
           if (!["board", "position", "updated", "title"].includes(sortBy)) throw new UsageError(`invalid --sort "${flags.sort}"`);
@@ -496,14 +509,48 @@ export async function run(argv: string[], io: Io): Promise<number> {
           await printShow(projectName, id);
           return 0;
         }
-        case "migrate":
-          io.err(`riftboard: ${command} not implemented yet`);
-          return 2;
+        case "migrate": {
+          needAuthor();
+          const r = await board.migrateRootBoard();
+          if (flags.json) {
+            io.out(JSON.stringify(r ? { project: r.slug, cards: r.cards } : { project: null, cards: 0 }));
+            return 0;
+          }
+          if (r) {
+            io.out(`migrated the root board into ${r.slug} (${r.cards} card${r.cards === 1 ? "" : "s"})`);
+            if ((await fs.read(VOTES_PATH)) !== null) {
+              io.out(
+                "root votes.wal left in place (its votes aren't carried over by the CLI — open the board in the web app to carry them)",
+              );
+            }
+          } else {
+            io.out("nothing to migrate");
+          }
+          return 0;
+        }
         case "project": {
           const sub = rest[0];
-          if (sub === "create" || sub === "rename") {
-            io.err(`riftboard: project ${sub} not implemented yet`);
-            return 2;
+          const slug = rest[1];
+          if (sub === "create") {
+            if (!slug) throw new UsageError("project create needs <slug>");
+            needAuthor();
+            const columns = flags.columns !== undefined ? parseColumnList(flags.columns) : DEFAULT_COLUMNS;
+            await board.createProject(slug, flags.title ?? "", columns);
+            const title = (flags.title ?? "").trim() || slug;
+            if (flags.json) io.out(JSON.stringify({ project: slug, title, columns }));
+            else io.out(`created ${slug}  “${title}”  columns: ${columns.join(", ")}`);
+            return 0;
+          }
+          if (sub === "rename") {
+            if (!slug) throw new UsageError("project rename needs <slug>");
+            needAuthor();
+            await project(slug);
+            if (flags.title === undefined || flags.title.trim() === "") throw new UsageError("project rename needs --title");
+            const title = flags.title.trim();
+            await board.renameProject(slug, title);
+            if (flags.json) io.out(JSON.stringify({ project: slug, title }));
+            else io.out(`renamed ${slug} → “${title}”`);
+            return 0;
           }
           throw new UsageError(`project needs a sub-command (create, rename)`);
         }
