@@ -3,7 +3,7 @@
 // code as the web app (src/boardCore.ts), so it writes the exact files the browser writes.
 import { createBoard } from "../src/boardCore.ts";
 import { normalizeTag, UNGROOMED } from "../src/tags.ts";
-import type { Card } from "../src/boardFormat.ts";
+import { appendSection, type Card } from "../src/boardFormat.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
@@ -278,6 +278,35 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.out(flags.json ? JSON.stringify(cardJson(row)) : formatCardLine(row));
   };
 
+  /** Print a card like `show`: its description and comments, or JSON with `--json`. */
+  const printShow = async (projectName: string, id: string): Promise<void> => {
+    const detail = await card(projectName, id);
+    const updated = await cardUpdated(fs, projectName, id);
+    if (flags.json) {
+      io.out(JSON.stringify({
+        ...cardJson({ ...detail, project: projectName, updated }),
+        description: detail.description,
+        comments: detail.comments.map((c) => ({ id: c.id, author: c.author, ts: c.ts, text: c.text })),
+        attachments: detail.attachments.map((a) => a.name),
+      }));
+      return;
+    }
+    io.out(`${projectName}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}`);
+    io.out(`# ${detail.title}`);
+    io.out(detail.tags.length ? `tags: ${detail.tags.map((t) => "#" + t).join(" ")}` : "tags: (none)");
+    io.out(`updated: ${updated ?? "unknown"}`);
+    io.out("");
+    io.out(detail.description.trim() ? detail.description : "(no description)");
+    io.out("");
+    io.out(`comments (${detail.comments.length}):`);
+    for (const c of detail.comments) {
+      const lines = c.text.split("\n");
+      io.out(`- ${c.ts} ${c.author}: ${lines[0]}`);
+      for (const l of lines.slice(1)) io.out(`  ${l}`);
+    }
+    if (detail.attachments.length) io.out(`attachments: ${detail.attachments.map((a) => a.name).join(", ")}`);
+  };
+
   try {
     const code = await (async (): Promise<number> => {
       switch (command) {
@@ -328,31 +357,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           const [projectName, id] = rest;
           if (!projectName || !id) throw new UsageError("show needs <project> <id>");
           await project(projectName);
-          const detail = await card(projectName, id);
-          const updated = await cardUpdated(fs, projectName, id);
-          if (flags.json) {
-            io.out(JSON.stringify({
-              ...cardJson({ ...detail, project: projectName, updated }),
-              description: detail.description,
-              comments: detail.comments.map((c) => ({ id: c.id, author: c.author, ts: c.ts, text: c.text })),
-              attachments: detail.attachments.map((a) => a.name),
-            }));
-            return 0;
-          }
-          io.out(`${projectName}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}`);
-          io.out(`# ${detail.title}`);
-          io.out(detail.tags.length ? `tags: ${detail.tags.map((t) => "#" + t).join(" ")}` : "tags: (none)");
-          io.out(`updated: ${updated ?? "unknown"}`);
-          io.out("");
-          io.out(detail.description.trim() ? detail.description : "(no description)");
-          io.out("");
-          io.out(`comments (${detail.comments.length}):`);
-          for (const c of detail.comments) {
-            const lines = c.text.split("\n");
-            io.out(`- ${c.ts} ${c.author}: ${lines[0]}`);
-            for (const l of lines.slice(1)) io.out(`  ${l}`);
-          }
-          if (detail.attachments.length) io.out(`attachments: ${detail.attachments.map((a) => a.name).join(", ")}`);
+          await printShow(projectName, id);
           return 0;
         }
         case "create": {
@@ -427,7 +432,70 @@ export async function run(argv: string[], io: Io): Promise<number> {
           io.out(`commented on ${projectName}/${id}`);
           return 0;
         }
-        case "edit":
+        case "edit": {
+          const [projectName, id] = rest;
+          if (!projectName || !id) throw new UsageError("edit needs <project> <id>");
+          const column = flags.column[0];
+          const hasChange = flags.title !== undefined || flags.description !== undefined ||
+            flags.descriptionFile !== undefined || flags.descriptionStdin || flags.append !== undefined ||
+            flags.appendFile !== undefined || flags.appendStdin || flags.addTag.length > 0 ||
+            flags.removeTag.length > 0 || flags.groomed || flags.ungroomed || column !== undefined ||
+            flags.done || flags.open;
+          if (!hasChange) throw new UsageError("edit needs at least one change flag");
+          needAuthor();
+          await project(projectName);
+          const cur = await card(projectName, id);
+
+          const title = flags.title !== undefined ? flags.title.trim() : cur.title;
+          if (flags.title !== undefined && title === "") throw new UsageError("--title can't be empty");
+
+          const descSources = [flags.description !== undefined, flags.descriptionFile !== undefined, flags.descriptionStdin]
+            .filter(Boolean).length;
+          if (descSources > 1) throw new UsageError("give at most one of --description / --description-file / --description-stdin");
+          let description = cur.description;
+          if (flags.description !== undefined) description = flags.description.replace(/\s+$/, "");
+          else if (flags.descriptionFile !== undefined) description = (await io.readFile(flags.descriptionFile)).replace(/\s+$/, "");
+          else if (flags.descriptionStdin) description = (await io.readStdin()).replace(/\s+$/, "");
+
+          const appendSources = [flags.append !== undefined, flags.appendFile !== undefined, flags.appendStdin]
+            .filter(Boolean).length;
+          if (appendSources > 1) throw new UsageError("give at most one of --append / --append-file / --append-stdin");
+          if (flags.section !== undefined && appendSources === 0) {
+            throw new UsageError("--section needs --append / --append-file / --append-stdin");
+          }
+          if (flags.descriptionStdin && flags.appendStdin) {
+            throw new UsageError("--description-stdin and --append-stdin can't both be given");
+          }
+          if (appendSources > 0) {
+            const text = flags.append !== undefined
+              ? flags.append
+              : flags.appendFile !== undefined
+              ? await io.readFile(flags.appendFile)
+              : await io.readStdin();
+            description = appendSection(description, text, flags.section);
+          }
+
+          if (column !== undefined) await board.moveCard(projectName, id, column);
+
+          if (flags.done && flags.open) throw new UsageError("--done and --open can't both be given");
+          const patch: Partial<Card> & { description?: string } = {};
+          if (title !== cur.title) patch.title = title;
+          if (description !== cur.description) patch.description = description;
+          if (flags.done || flags.open) {
+            const done = flags.done;
+            if (done !== cur.done) patch.done = done;
+          }
+          if (Object.keys(patch).length > 0) await board.patchCard(projectName, id, patch);
+
+          if (flags.groomed && flags.ungroomed) throw new UsageError("--groomed and --ungroomed can't both be given");
+          const addTags = [...flags.addTag, ...(flags.ungroomed ? [UNGROOMED] : [])];
+          const removeTags = [...flags.removeTag, ...(flags.groomed ? [UNGROOMED] : [])];
+          if (addTags.length > 0 || removeTags.length > 0) await board.setTags(projectName, id, addTags, removeTags);
+
+          await board.flushPendingEdits();
+          await printShow(projectName, id);
+          return 0;
+        }
         case "migrate":
           io.err(`riftboard: ${command} not implemented yet`);
           return 2;

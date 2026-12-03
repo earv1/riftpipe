@@ -23,14 +23,18 @@ async function makeFixture(): Promise<Fixture> {
   return { dir, ids: { a1: a1.id, a2: a2.id, a3: a3.id, b1: b1.id } };
 }
 
-async function runCli(dir: string, args: string[]): Promise<{ code: number; out: string[]; err: string[] }> {
+async function runCli(
+  dir: string,
+  args: string[],
+  stdin = "",
+): Promise<{ code: number; out: string[]; err: string[] }> {
   const out: string[] = [];
   const err: string[] = [];
   const io: Io = {
     env: { HOME: dir },
     out: (s) => out.push(s),
     err: (s) => err.push(s),
-    readStdin: () => Promise.resolve(""),
+    readStdin: () => Promise.resolve(stdin),
     readFile: (p) => Deno.readTextFile(p),
     readConfig: () => null,
   };
@@ -213,5 +217,111 @@ Deno.test("riftboard tag / untag — round trip", async () => {
     assert.equal(code2, 0);
     row = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a2}/row.toml`);
     assert.ok(!row.includes("tag-p1"));
+  });
+});
+
+Deno.test("riftboard edit — full groom in one command", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const pick = (text: string, key: string) => text.split("\n").find((l) => l.startsWith(`${key} `));
+    const before = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/row.toml`);
+
+    const { code } = await runCli(dir, [
+      "edit",
+      "alpha",
+      ids.a1,
+      "--title",
+      "A1 groomed",
+      "--description",
+      "Do X.",
+      "--append",
+      "Check Y.",
+      "--section",
+      "Acceptance",
+      "--add-tag",
+      "p1",
+      "--groomed",
+      "--author",
+      "agent-1",
+    ]);
+    assert.equal(code, 0);
+    assert.equal(
+      await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`),
+      "# A1 groomed\n\nDo X.\n\n## Acceptance\n\nCheck Y.\n",
+    );
+    const after = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/row.toml`);
+    assert.ok(after.includes("tag-p1 = true"));
+    assert.ok(!after.includes("tag-ungroomed"));
+    for (const key of ["column", "position", "done"]) assert.equal(pick(after, key), pick(before, key));
+
+    const device = await deviceIdFor("agent-1");
+    const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
+    const editTitle = lines.find((l) => l.kind === "card.edit" && l.field === "title");
+    assert.equal(editTitle.value, "A1 groomed");
+    assert.equal(editTitle.author, "agent-1");
+    const editDescription = lines.find((l) => l.kind === "card.edit" && l.field === "description");
+    assert.equal(editDescription.author, "agent-1");
+    const tagged = lines.find((l) => l.kind === "card.tag");
+    assert.deepEqual(tagged.added, ["p1"]);
+    assert.deepEqual(tagged.removed, ["ungroomed"]);
+    assert.equal(tagged.author, "agent-1");
+
+    const { out } = await runCli(dir, ["list", "alpha", "--groomed", "--column", "Todo", "--json"]);
+    assert.ok(out.some((l) => JSON.parse(l).id === ids.a1));
+  });
+});
+
+Deno.test("riftboard edit --description-file — replaces the description", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const file = await Deno.makeTempFile();
+    await Deno.writeTextFile(file, "from a file");
+    const { code } = await runCli(dir, ["edit", "alpha", ids.a1, "--description-file", file, "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), "# a1\n\nfrom a file\n");
+    await Deno.remove(file);
+  });
+});
+
+Deno.test("riftboard edit --description-stdin — reads io.readStdin", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const { code } = await runCli(dir, ["edit", "alpha", ids.a1, "--description-stdin", "--author", "agent-1"], "from stdin");
+    assert.equal(code, 0);
+    assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), "# a1\n\nfrom stdin\n");
+  });
+});
+
+Deno.test("riftboard edit — a tag-only edit leaves card.md untouched, no card.edit event", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const before = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`);
+    const { code } = await runCli(dir, ["edit", "alpha", ids.a1, "--add-tag", "bug", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), before);
+    const device = await deviceIdFor("agent-1");
+    const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(!lines.some((l) => l.kind === "card.edit"));
+  });
+});
+
+Deno.test("riftboard edit — a concurrent row edit (an unnamed field) survives", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const rowPath = `${dir}/alpha/tickets/${ids.a1}/row.toml`;
+    await Deno.writeTextFile(rowPath, (await Deno.readTextFile(rowPath)) + `x-reviewer = "ann"\n`);
+    const { code } = await runCli(dir, ["edit", "alpha", ids.a1, "--groomed", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.ok((await Deno.readTextFile(rowPath)).includes(`x-reviewer = "ann"`));
+  });
+});
+
+Deno.test("riftboard edit — usage and column errors", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const { code: noFlags } = await runCli(dir, ["edit", "alpha", ids.a1, "--author", "agent-1"]);
+    assert.equal(noFlags, 2);
+
+    const { code: both } = await runCli(dir, ["edit", "alpha", ids.a1, "--groomed", "--ungroomed", "--author", "agent-1"]);
+    assert.equal(both, 2);
+
+    const before = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`);
+    const { code: badColumn } = await runCli(dir, ["edit", "alpha", ids.a1, "--column", "Nope", "--author", "agent-1"]);
+    assert.equal(badColumn, 1);
+    assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), before);
   });
 });

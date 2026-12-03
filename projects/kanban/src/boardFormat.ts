@@ -123,6 +123,14 @@ export function cardMd(title: string, description: string): string {
   return `# ${title}\n\n${description.replace(/\s+$/, "")}\n`;
 }
 
+/** `description` with a block appended after a blank line: `## <heading>\n\n<text>` when a
+ *  heading is given, else `<text>`. Trailing whitespace trimmed; an empty base gives the block. */
+export function appendSection(description: string, text: string, heading?: string): string {
+  const block = heading && heading.trim() ? `## ${heading.trim()}\n\n${text.trim()}` : text.trim();
+  const base = description.replace(/\s+$/, "");
+  return base ? `${base}\n\n${block}` : block;
+}
+
 /** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, three scalar fields. */
 export function parseMeta(text: string): { column: string | null; position: number; done: boolean } {
   let column: string | null = null;
