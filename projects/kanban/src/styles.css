@@ -859,3 +859,7 @@ body {
 .groom-btn { font-size: 0.75rem; border: 1px solid #f0d9b5; background: #fff4e5; color: #7a4d00; border-radius: 4px; cursor: pointer; }
 .tag-filter-bar { padding: 0.4rem 1.25rem; font-size: 0.8rem; color: var(--muted); }
 .card { flex-wrap: wrap; }
+/* All view: the card's project chip on its own row above the title. */
+.card-project { flex-basis: 100%; display: flex; }
+/* A card's tag chips: their own full-width row at the bottom, so the title keeps the top row. */
+.card-tags { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; }

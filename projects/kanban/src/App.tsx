@@ -803,22 +803,23 @@ export function App() {
                         setDragOverCol(null);
                       }}
                     >
+                      <Show when={view().kind === "all"}>
+                        <div class="card-project">
+                          <span class="project-tag" style={{ background: projectColor(card.project) }} title={card.project}>{projectTitle(card.project)}</span>
+                        </div>
+                      </Show>
                       <input
                         type="checkbox"
                         checked={card.done}
                         disabled={readOnly()}
                         onChange={() => toggleDone(card)}
                       />
-                      <Show when={view().kind === "all"}>
-                        <span class="project-tag" style={{ background: projectColor(card.project) }} title={card.project}>{projectTitle(card.project)}</span>
-                      </Show>
                       <span
                         class="title title-link"
                         onClick={() => setOpen({ project: card.project, id: card.id })}
                       >
                         {card.title}
                       </span>
-                      <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>
                       <button
                         class="vote-btn"
                         type="button"
@@ -830,6 +831,11 @@ export function App() {
                       >
                         👍 <span class="vote-count">{votes()[card.key] ?? 0}</span>
                       </button>
+                      <Show when={card.tags.length > 0}>
+                        <div class="card-tags">
+                          <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>
+                        </div>
+                      </Show>
                     </article>
                   )}
                 </For>

@@ -17,6 +17,22 @@ try {
   const addIn = async (col, title) => { const i = column(col).locator(".add-card input"); await i.fill(title); await i.press("Enter"); await hasTitle(title); };
   const fsList = (path) => p.evaluate((path) => window.riftpipe.listDir(path), path);
   const fsRead = (path) => p.evaluate((path) => window.riftpipe.readFile(path), path);
+  const LONG = "a long card title that would be squeezed to a narrow column by inline tag chips";
+  /** The LONG card's chips are one `.card-tags` row below its title (and its project chip, in
+   *  the All view, a row above), and the title spans most of the card's width. */
+  const checkLayout = async (where) => {
+    const box = async (sel) => (await p.locator(".card", { hasText: LONG }).locator(sel).first().boundingBox()) ?? fail(`${where}: no ${sel} on the long card`);
+    const [card, title, tags] = [await box(":scope"), await box(".title"), await box(".card-tags")];
+    const chips = await p.locator(".card", { hasText: LONG }).locator(".card-tags .tag-chip").count();
+    if (chips !== 4) fail(`${where}: expected 4 chips in .card-tags, got ${chips}`);
+    if (tags.y < title.y + title.height - 1) fail(`${where}: chips row (y=${tags.y}) overlaps the title (bottom ${title.y + title.height})`);
+    if (title.width < card.width * 0.6) fail(`${where}: title is ${title.width}px of a ${card.width}px card`);
+    if (where === "All view") {
+      const proj = await box(".project-tag");
+      if (proj.y + proj.height > title.y + 1) fail(`${where}: the project chip should sit above the title`);
+    }
+    console.log(`✓ ${where}: tag chips on their own row under a full-width title`);
+  };
 
   await p.goto(base, { waitUntil: "load" });
   await openBoard(p);
@@ -60,6 +76,14 @@ try {
   }
   console.log("✓ an agent-written card shows the #ungroomed chip");
 
+  // Layout: a card's chips sit on their own row under the title, which keeps the card's width.
+  await p.evaluate(async (long) => {
+    await window.riftpipe.writeFile("my-board/tickets/tk_layout01/row.toml", 'column = "Todo"\ndone = false\nposition = 10\ntag-ui = true\ntag-p1 = true\ntag-needs-design = true\ntag-ungroomed = true\n');
+    await window.riftpipe.writeFile("my-board/tickets/tk_layout01/card.md", `# ${long}\n`);
+  }, LONG);
+  await hasTitle(LONG);
+  await checkLayout("project view");
+
   await p.selectOption(".tag-filter", "bug");
   if (JSON.stringify(await titles()) !== JSON.stringify(["tag me"])) fail(`#bug filter = ${JSON.stringify(await titles())}`);
   await p.selectOption(".tag-filter", "!ungroomed");
@@ -96,6 +120,7 @@ try {
 
   await p.goto(base, { waitUntil: "load" });
   await hasTitle("gamma card");
+  await checkLayout("All view");
   await p.selectOption(".tag-filter", "bug");
   await wait(300);
   if (JSON.stringify((await titles()).sort()) !== JSON.stringify(["gamma card", "tag me"])) {
