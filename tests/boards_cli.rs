@@ -258,3 +258,28 @@ fn run_syncs_every_board() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn admin_verbs_accept_board_slug() {
+    let base = temp_dir("admin-slug");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (_, err, code) = boards(&cfg, &root, &["host", "alpha"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["requests", "alpha"])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_BOARDS_DIR", &root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let expected = format!("no auth state in {}", root.join("alpha").display());
+    assert!(stderr.contains(&expected), "stderr: {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

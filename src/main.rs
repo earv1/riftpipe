@@ -245,12 +245,13 @@ async fn main() {
             let verb = args[1].clone();
             match (args.get(2), args.get(3)) {
                 (Some(dir), Some(id)) if hex_to_32(id).is_some() => {
-                    match riftpipe::sync::control::append(std::path::Path::new(dir), &verb, id) {
-                        Ok(()) => println!("queued `{verb} {id}` for the running restricted peer on {dir}"),
+                    let path = riftpipe::boards::list::resolve_dir(dir);
+                    match riftpipe::sync::control::append(&path, &verb, id) {
+                        Ok(()) => println!("queued `{verb} {id}` for the running restricted peer on {}", path.display()),
                         Err(e) => eprintln!("[riftpipe] {verb} failed: {e}"),
                     }
                 }
-                _ => eprintln!("usage: riftpipe {verb} <dir> <device-id>   # applied by the running `connect … --restricted` admin peer on <dir>"),
+                _ => eprintln!("usage: riftpipe {verb} <dir|board> <device-id>   # applied by the running `connect … --restricted` admin peer on <dir>"),
             }
         }
         // Read-only views of a running restricted peer's auth state, written to
@@ -258,12 +259,13 @@ async fn main() {
         "requests" | "members" => {
             let verb = args[1].as_str();
             let Some(dir) = args.get(2) else {
-                eprintln!("usage: riftpipe requests|members <dir> [--json]");
+                eprintln!("usage: riftpipe requests|members <dir|board> [--json]");
                 std::process::exit(2);
             };
+            let path = riftpipe::boards::list::resolve_dir(dir);
             let json = args.iter().any(|a| a == "--json");
-            let Some(state) = riftpipe::sync::control::read_state(std::path::Path::new(dir)) else {
-                eprintln!("[riftpipe] no auth state in {dir} — run `riftpipe connect … --restricted` on it first");
+            let Some(state) = riftpipe::sync::control::read_state(&path) else {
+                eprintln!("[riftpipe] no auth state in {} — run `riftpipe connect … --restricted` on it first", path.display());
                 std::process::exit(1);
             };
             if let Some(w) = riftpipe::sync::control::stale_warning(&state, riftpipe::sync::control::unix_now_secs()) {
@@ -295,12 +297,12 @@ async fn main() {
         // through the same control file `grant`/`revoke` use.
         "access" => {
             let Some(dir) = args.get(2) else {
-                eprintln!("usage: riftpipe access <dir> [restricted|viewer|editor]");
+                eprintln!("usage: riftpipe access <dir|board> [restricted|viewer|editor]");
                 std::process::exit(2);
             };
-            let path = std::path::Path::new(dir);
+            let path = riftpipe::boards::list::resolve_dir(dir);
             match args.get(3) {
-                None => match riftpipe::sync::control::read_state(path) {
+                None => match riftpipe::sync::control::read_state(&path) {
                     Some(s) => {
                         if let Some(w) = riftpipe::sync::control::stale_warning(&s, riftpipe::sync::control::unix_now_secs()) {
                             eprintln!("{w}");
@@ -309,20 +311,21 @@ async fn main() {
                     }
                     None => {
                         eprintln!(
-                            "[riftpipe] no auth state in {dir} — no peer with a device identity is running on it. A plain link-holder \
+                            "[riftpipe] no auth state in {} — no peer with a device identity is running on it. A plain link-holder \
                              (`connect <link> <dir>` without --restricted) follows the board's setting and logs `[access] board access is now …`; \
-                             the host runs `riftpipe connect --accept … --restricted|--access <mode>`"
+                             the host runs `riftpipe connect --accept … --restricted|--access <mode>`",
+                            path.display()
                         );
                         std::process::exit(1);
                     }
                 },
                 Some(m) if riftpipe_core::epoch::AccessMode::parse(m).is_some() => {
-                    let state = riftpipe::sync::control::read_state(path);
+                    let state = riftpipe::sync::control::read_state(&path);
                     if state.as_ref().and_then(|s| s.get("role")).and_then(|r| r.as_str()) != Some("admin") {
-                        eprintln!("[riftpipe] warning: the peer on {dir} isn't a running Admin — it will ignore this");
+                        eprintln!("[riftpipe] warning: the peer on {} isn't a running Admin — it will ignore this", path.display());
                     }
-                    match riftpipe::sync::control::append(path, "access", m) {
-                        Ok(()) => println!("queued `access {m}` for the running peer on {dir}"),
+                    match riftpipe::sync::control::append(&path, "access", m) {
+                        Ok(()) => println!("queued `access {m}` for the running peer on {}", path.display()),
                         Err(e) => {
                             eprintln!("[riftpipe] access failed: {e}");
                             std::process::exit(1);
@@ -339,12 +342,12 @@ async fn main() {
         // state, then queue it through the same control file `grant`/`revoke` use.
         "approve" => {
             if args.get(2).is_none() || args.len() <= 3 {
-                eprintln!("usage: riftpipe approve <dir> <device-id|safety-code>");
+                eprintln!("usage: riftpipe approve <dir|board> <device-id|safety-code>");
                 std::process::exit(2);
             }
-            let dir = args[2].clone();
+            let path = riftpipe::boards::list::resolve_dir(&args[2]);
             let target = args[3..].concat();
-            let state = riftpipe::sync::control::read_state(std::path::Path::new(&dir));
+            let state = riftpipe::sync::control::read_state(&path);
             if let Some(w) = state
                 .as_ref()
                 .and_then(|s| riftpipe::sync::control::stale_warning(s, riftpipe::sync::control::unix_now_secs()))
@@ -354,11 +357,12 @@ async fn main() {
             match riftpipe::sync::control::resolve_approve_target(state.as_ref(), &target) {
                 Ok((id, label)) => {
                     let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-                    match riftpipe::sync::control::append(std::path::Path::new(&dir), "approve", &hex) {
+                    match riftpipe::sync::control::append(&path, "approve", &hex) {
                         Ok(()) => {
                             let suffix = label.map(|l| format!(" {l}")).unwrap_or_default();
                             println!(
-                                "queued `approve` for device {hex}{suffix} — the running restricted admin peer on {dir} grants it and wraps the read key"
+                                "queued `approve` for device {hex}{suffix} — the running restricted admin peer on {} grants it and wraps the read key",
+                                path.display()
                             );
                         }
                         Err(e) => {
