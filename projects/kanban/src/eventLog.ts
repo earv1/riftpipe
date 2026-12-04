@@ -11,7 +11,11 @@ export function logPath(dir: string, device: string): string { return `${eventsD
 export function segmentPath(dir: string, device: string, seq: number): string {
   return `${eventsDir(dir)}/${device}.${String(seq).padStart(6, "0")}.jsonl`;
 }
-/** One past the highest `<device>.<n>.jsonl` among `names` (entries of one events/ dir), or 1. */
+/** One past the highest `<device>.<n>.jsonl` among `names` (entries of one events/ dir), or 1.
+ *  Only a starting point: a writer creates the segment exclusively and moves past taken numbers.
+ *  That still can't see a file in flight from another peer, so anything that moves files into
+ *  another device's writer-owned names (`<device>.jsonl`, `<device>.<n>.jsonl`) can be
+ *  overwritten by that device's own rotation before the moved file reaches it (tk_eae61782). */
 export function nextSegmentSeq(names: string[], device: string): number {
   let max = 0;
   for (const n of names) {

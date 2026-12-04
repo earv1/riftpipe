@@ -63,6 +63,36 @@ Deno.test("cliEventLogger — appends with author, per-project dir, rotates at 1
   });
 });
 
+Deno.test("denoFs.writeNew — creates a missing file, never replaces an existing one, leaves no tmp file", async () => {
+  await withTempDir(async (dir) => {
+    const fs = denoFs(dir);
+    assert.equal(await fs.writeNew("e/a.jsonl", "first\n"), true);
+    assert.equal(await fs.writeNew("e/a.jsonl", "second\n"), false);
+    assert.equal(await fs.read("e/a.jsonl"), "first\n");
+    assert.deepEqual(await fs.list("e"), ["a.jsonl"]);
+  });
+});
+
+// tk_eae61782: a segment moved into events/ (flatten) wasn't in the rotating writer's listing, and
+// the rotation archived over it. A listing that misses an existing segment must not cost it.
+Deno.test("cliEventLogger — rotation with a stale listing skips an existing segment instead of overwriting it", async () => {
+  await withTempDir(async (dir) => {
+    const disk = denoFs(dir);
+    const device = "dev1";
+    const moved = '{"kind":"mesh.merge","path":"riftpipe/board.md"}\n';
+    await disk.write(`events/${device}.000001.jsonl`, moved);
+    const full = `${'{"kind":"x"}\n'.repeat(1400)}`; // > 16 KiB with one more line
+    await disk.write(`events/${device}.jsonl`, full);
+    const stale = { ...disk, list: async (p: string) => (await disk.list(p)).filter((n) => !n.includes(".000001.")) };
+    const log = cliEventLogger(stale, device, "agent-1", (rel, fn) => withFileLock(`${dir}/${rel}`, fn));
+    await log("board.flatten", { from: "riftpipe", cards: 1 }, "");
+    assert.equal(await disk.read(`events/${device}.000001.jsonl`), moved, "the existing segment is untouched");
+    assert.equal(await disk.read(`events/${device}.000002.jsonl`), full, "the archive takes the next free number");
+    assert.equal(((await disk.read(`events/${device}.jsonl`)) ?? "").trim().split("\n").length, 1);
+    assert.ok(!(await disk.list("events")).some((n) => n.includes("riftboard-tmp")), "no tmp file left");
+  });
+});
+
 Deno.test("deviceIdFor — 64 hex chars, stable, distinct per author and per install", async () => {
   const a = await deviceIdFor("a", "i1");
   const a2 = await deviceIdFor("a", "i1");

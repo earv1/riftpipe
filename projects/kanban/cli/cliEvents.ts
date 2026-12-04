@@ -1,5 +1,5 @@
 import { eventLine, eventsDir, logPath, nextSegmentSeq, planAppend, segmentPath } from "../src/eventLog.ts";
-import type { BoardFs } from "../src/boardCore.ts";
+import type { DiskFs } from "./denoFs.ts";
 
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -76,9 +76,10 @@ export async function withFileLock<T>(lockPath: string, fn: () => Promise<T>, st
  *  project ""), rotating at 16 KiB like the browser, every line carrying `author`. Each
  *  append (and rotation) holds `<events dir>/.<device>.lock` — via `lock` — so agents that
  *  share a device id (one author, parallel runs) never lose each other's lines or segments.
- *  The lock is dot-named: never synced. */
+ *  The lock is dot-named: never synced. A segment is created exclusively at the next free
+ *  number (see `archiveSegment`), never over an existing file. */
 export function cliEventLogger(
-  fs: BoardFs,
+  fs: DiskFs,
   device: string,
   author: string,
   lock: <T>(lockRel: string, fn: () => Promise<T>) => Promise<T>,
@@ -89,10 +90,21 @@ export function cliEventLogger(
     const path = logPath(project, device);
     await lock(`${eventsDir(project)}/.${device}.lock`, async () => {
       const planned = planAppend((await fs.read(path)) ?? "", line);
-      if (planned.archive !== null) {
-        await fs.write(segmentPath(project, device, nextSegmentSeq(await fs.list(eventsDir(project)), device)), planned.archive);
-      }
+      if (planned.archive !== null) await archiveSegment(fs, project, device, planned.archive);
       await fs.write(path, planned.active);
     });
   };
+}
+
+/** Write `archive` as `device`'s next segment in log dir `project`, returning its path: the
+ *  number comes from a fresh listing, and the file is created exclusively, so a segment that
+ *  appeared meanwhile (another writer's, or one sync or a move just landed) is skipped, never
+ *  overwritten. */
+async function archiveSegment(fs: DiskFs, project: string, device: string, archive: string): Promise<string> {
+  const first = nextSegmentSeq(await fs.list(eventsDir(project)), device);
+  for (let seq = first; seq < first + 10_000; seq++) {
+    const seg = segmentPath(project, device, seq);
+    if (await fs.writeNew(seg, archive)) return seg;
+  }
+  throw new Error(`no free event-log segment number for ${device} in ${eventsDir(project)}`);
 }

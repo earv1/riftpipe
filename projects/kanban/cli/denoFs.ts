@@ -37,7 +37,15 @@ async function pruneEmptyParents(root: string, dir: string): Promise<void> {
   }
 }
 
-export function denoFs(root: string): BoardFs & { mtime(p: string): Promise<number | null> } {
+/** `denoFs`'s extras beyond BoardFs. */
+export interface DiskFs extends BoardFs {
+  mtime(p: string): Promise<number | null>;
+  /** Create `p` with `content` only if no file is there: false (nothing written) when one
+   *  exists, even one that appears between a caller's check and this write. */
+  writeNew(p: string, content: string): Promise<boolean>;
+}
+
+export function denoFs(root: string): DiskFs {
   const dirOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 
   const write = async (p: string, content: Uint8Array | string): Promise<void> => {
@@ -75,6 +83,24 @@ export function denoFs(root: string): BoardFs & { mtime(p: string): Promise<numb
     async writeBytes(p, data) {
       await write(p, data);
       return true;
+    },
+    async writeNew(p, content) {
+      // Written whole under a unique dot-temp name (never synced), then hard-linked in place:
+      // `link` fails if the target exists, where `rename` would replace it.
+      const path = abs(root, p);
+      const dirPath = dirOf(path);
+      await Deno.mkdir(dirPath, { recursive: true });
+      const tmp = `${dirPath}/.${path.slice(dirPath.length + 1)}.${crypto.randomUUID()}.riftboard-tmp`;
+      await Deno.writeTextFile(tmp, content);
+      try {
+        await Deno.link(tmp, path);
+        return true;
+      } catch (e) {
+        if (e instanceof Deno.errors.AlreadyExists) return false;
+        throw e;
+      } finally {
+        await Deno.remove(tmp).catch(() => {});
+      }
     },
     async remove(p) {
       const path = abs(root, p);
