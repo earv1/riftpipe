@@ -7,7 +7,6 @@ import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
 import { appendSection, type Card } from "../src/boardFormat.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
-import { flattenProject } from "../src/flatten.ts";
 import { denoFs } from "./denoFs.ts";
 import { resolveConfig } from "./config.ts";
 import { boardListPath, parseBoardList } from "./boardList.ts";
@@ -42,7 +41,6 @@ write (need --author / RIFTBOARD_AUTHOR):
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
   comment <board> <id> (<text> | --file F | --stdin)
   rename <board> --name N                 change a board's name (synced: every device sees it)
-  flatten <slug> [--tree <dir>]   move project <slug> to the tree root — ONE device, while synced, after every peer is upgraded
 
 dir:    the folder holding one folder per board: --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards. Boards on riftpipe's list (~/.config/riftpipe/boards.toml) are found wherever they live.
 author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file`;
@@ -53,7 +51,6 @@ function printUsage(out: (s: string) => void): void {
 
 interface Flags {
   dir?: string;
-  tree?: string;
   author?: string;
   columns?: string;
   sort?: string;
@@ -86,7 +83,6 @@ interface Flags {
 
 const FLAG_KEY: Record<string, keyof Flags> = {
   dir: "dir",
-  tree: "tree",
   author: "author",
   column: "column",
   columns: "columns",
@@ -119,7 +115,6 @@ const FLAG_KEY: Record<string, keyof Flags> = {
 const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag"]);
 const VALUE_FLAGS = new Set([
   "dir",
-  "tree",
   "author",
   "column",
   "columns",
@@ -233,31 +228,17 @@ export async function run(argv: string[], io: Io): Promise<number> {
   const resolved = resolveConfig({ dir: flags.dir, author: flags.author }, io.env, io.readConfig);
   const listEntries = parseBoardList(io.readConfig(boardListPath(io.env)) ?? "");
   const listBySlug = new Map(listEntries.map((e) => [e.slug, e]));
-  const usingTree = command === "flatten" && flags.tree !== undefined;
   let dirExists = false;
-  if (usingTree) {
-    try {
-      const st = await Deno.stat(flags.tree!);
-      if (!st.isDirectory) {
-        io.err(`riftboard: no such directory ${flags.tree!}`);
-        return 1;
-      }
-    } catch {
-      io.err(`riftboard: no such directory ${flags.tree!}`);
-      return 1;
-    }
-  } else {
-    try {
-      dirExists = (await Deno.stat(resolved.dir)).isDirectory;
-    } catch {
-      dirExists = false;
-    }
-    if (!dirExists && listEntries.length === 0) {
-      io.err(
-        `riftboard: ${resolved.dir} doesn't exist — add a board first (riftpipe boards host|join, then riftpipe boards run; see docs/riftboard-cli.md)`,
-      );
-      return 1;
-    }
+  try {
+    dirExists = (await Deno.stat(resolved.dir)).isDirectory;
+  } catch {
+    dirExists = false;
+  }
+  if (!dirExists && listEntries.length === 0) {
+    io.err(
+      `riftboard: ${resolved.dir} doesn't exist — add a board first (riftpipe boards host|join, then riftpipe boards run; see docs/riftboard-cli.md)`,
+    );
+    return 1;
   }
 
   const isBoardDir = async (dir: string): Promise<boolean> => {
@@ -598,32 +579,6 @@ export async function run(argv: string[], io: Io): Promise<number> {
           const name = await board.renameBoard(slug, flags.name);
           if (flags.json) io.out(JSON.stringify({ board: slug, name }));
           else io.out(`renamed ${slug} to “${name}”`);
-          return 0;
-        }
-        case "flatten": {
-          if (rest.length !== 1 || !rest[0]) throw new UsageError("flatten needs <slug>");
-          const [slug] = rest;
-          const treeAuthor = needAuthor();
-          const treeDir = flags.tree ?? listBySlug.get(slug)?.dir ?? `${resolved.dir}/${slug}`;
-          const treeFs = denoFs(treeDir);
-          const treeLog = cliEventLogger(
-            treeFs,
-            await deviceIdFor(treeAuthor, await installId(io.env)),
-            treeAuthor,
-            (rel, fn) => withFileLock(`${treeDir}/${rel}`, fn),
-          );
-          const r = await flattenProject(treeFs, slug, treeLog);
-          if (r.alreadyFlattened) {
-            io.out("already flattened (votes.wal left in place)");
-            return 0;
-          }
-          io.out(`moved ${r.cards} cards (${r.files} files) from ${slug}/ to the tree root`);
-          if (r.kept.length > 0) io.out(`kept (already at the root): ${r.kept.join(", ")}`);
-          if (r.votesLeft) io.out(`votes stay in ${slug}/votes.wal (not moved)`);
-          if (r.skipped > 0) {
-            io.err(`riftboard: ${r.skipped} file(s) failed to copy and were left in ${slug}/`);
-            return 1;
-          }
           return 0;
         }
         default:
