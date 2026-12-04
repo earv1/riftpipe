@@ -8,6 +8,7 @@ import { parseColumnList } from "../src/projects.ts";
 import { VOTES_PATH } from "../src/votes.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
+import { flattenProject } from "../src/flatten.ts";
 import { denoFs } from "./denoFs.ts";
 import { resolveConfig } from "./config.ts";
 
@@ -45,6 +46,7 @@ projects (need --author too):
   project rename <slug> --title T         change a board's title (its slug never changes)
   migrate                                 move an old single board at the tree root into a project
                                           (run it on ONE device, while that device is synced)
+  flatten <slug> [--tree <dir>]   move project <slug> to the tree root — ONE device, while synced, after every peer is upgraded
 
 dir:    --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards
 author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file`;
@@ -55,6 +57,7 @@ function printUsage(out: (s: string) => void): void {
 
 interface Flags {
   dir?: string;
+  tree?: string;
   author?: string;
   columns?: string;
   sort?: string;
@@ -86,6 +89,7 @@ interface Flags {
 
 const FLAG_KEY: Record<string, keyof Flags> = {
   dir: "dir",
+  tree: "tree",
   author: "author",
   column: "column",
   columns: "columns",
@@ -117,6 +121,7 @@ const FLAG_KEY: Record<string, keyof Flags> = {
 const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag"]);
 const VALUE_FLAGS = new Set([
   "dir",
+  "tree",
   "author",
   "column",
   "columns",
@@ -551,6 +556,24 @@ export async function run(argv: string[], io: Io): Promise<number> {
           } else {
             io.out("nothing to migrate");
           }
+          return 0;
+        }
+        case "flatten": {
+          if (rest.length !== 1 || !rest[0]) throw new UsageError("flatten needs <slug>");
+          const [slug] = rest;
+          const treeAuthor = needAuthor();
+          const treeDir = flags.tree ?? resolved.dir;
+          const treeFs = denoFs(treeDir);
+          const treeLog = cliEventLogger(
+            treeFs,
+            await deviceIdFor(treeAuthor, await installId(io.env)),
+            treeAuthor,
+            (rel, fn) => withFileLock(`${treeDir}/${rel}`, fn),
+          );
+          const r = await flattenProject(treeFs, slug, treeLog);
+          io.out(`moved ${r.cards} cards (${r.files} files) from ${slug}/ to the tree root`);
+          if (r.kept.length > 0) io.out(`kept (already at the root): ${r.kept.join(", ")}`);
+          if (r.votesLeft) io.out(`votes stay in ${slug}/votes.wal (not moved)`);
           return 0;
         }
         case "project": {
