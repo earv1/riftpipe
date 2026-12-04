@@ -518,3 +518,68 @@ fn run_refuses_a_sealed_host_file_that_wont_open() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `boards reset-auth-mark <slug>` drops the auth mark from a sealed host file (the restore
+/// case: a trust log older than the mark), reports it, keeps the file sealed and the board
+/// the same, and refuses while the board's peer is running (a fresh `.riftpipe-auth.json`).
+#[test]
+fn reset_auth_mark_drops_the_mark_from_a_sealed_host_file() {
+    let base = temp_dir("reset-auth-mark");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    let dir = base.join("restored");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    // A host file with mark 7 on line 3, sealed in place by `boards host --dir`.
+    let host_fixture = format!("{}\n{}\n7\n", "11".repeat(32), "22".repeat(32));
+    std::fs::write(dir.join(".riftpipe-host"), &host_fixture).unwrap();
+    let (_, err, code) = boards(&cfg, &root, &["host", "riftpipe", "--dir", dir.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let host = dir.join(".riftpipe-host");
+    let sealed = std::fs::read_to_string(&host).unwrap();
+    assert!(sealed.starts_with("rpsealed1:"));
+
+    let (_, err, code) = boards(&cfg, &root, &["reset-auth-mark", "nope"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no board “nope”"), "stderr: {err}");
+
+    // A running peer (fresh heartbeat): refused, the file untouched.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let state = dir.join(".riftpipe-auth.json");
+    std::fs::write(&state, format!(r#"{{"pid":4242,"updatedAt":{now}}}"#)).unwrap();
+    let (out, err, code) = boards(&cfg, &root, &["reset-auth-mark", "riftpipe"]);
+    assert_eq!(code, Some(1), "stdout: {out}");
+    assert!(err.contains("peer is running") && err.contains("pid 4242"), "stderr: {err}");
+    assert_eq!(std::fs::read_to_string(&host).unwrap(), sealed, "untouched while running");
+
+    // A dead peer's leftover (stale heartbeat, e.g. from the restored backup): the mark goes.
+    std::fs::write(&state, format!(r#"{{"pid":4242,"updatedAt":{}}}"#, now - 3600)).unwrap();
+    let (out, err, code) = boards(&cfg, &root, &["reset-auth-mark", "riftpipe"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("removed the auth mark (7 items)"), "stdout: {out}");
+    assert!(out.contains(&host.display().to_string()), "stdout: {out}");
+    let after = std::fs::read_to_string(&host).unwrap();
+    assert!(after.starts_with("rpsealed1:"), "re-sealed");
+    assert_ne!(after, sealed);
+    assert!(!after.contains(&"11".repeat(32)) && !after.contains(&"22".repeat(32)), "no plaintext secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&host).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+
+    // Run again: it unseals and parses the host file, and finds no mark.
+    let (out, err, code) = boards(&cfg, &root, &["reset-auth-mark", "riftpipe"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("no auth mark") && out.contains("nothing to remove"), "stdout: {out}");
+    assert_eq!(std::fs::read_to_string(&host).unwrap(), after, "left untouched");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

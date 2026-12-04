@@ -54,6 +54,7 @@ fn allowed_flags(verb: &str) -> &'static [&'static str] {
         "remove" => &[],
         "link" => &["--web"],
         "status" => &[],
+        "reset-auth-mark" => &[],
         _ => &[],
     }
 }
@@ -116,6 +117,8 @@ fn print_usage() {
     eprintln!("  link <slug> [--web <origin>]                          print a board's ticket or web link");
     eprintln!("  run                                                   keep every board on the list in sync");
     eprintln!("  status                                                show running board sync status");
+    eprintln!("  reset-auth-mark <slug>                                drop a stopped host's auth mark, to resume a restored");
+    eprintln!("                                                        older trust log");
 }
 
 fn strip_trailing_slashes(p: PathBuf) -> PathBuf {
@@ -632,13 +635,74 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
     0
 }
 
+/// Why `dir`'s peer counts as running: a peer past its auth check rewrites
+/// `control::STATE_FILE` every few seconds, so a fresh (or unstamped) one means it is live.
+/// A stale one is a dead peer's leftover (a crash, or a restored backup).
+fn running_peer(dir: &Path, now_secs: u64) -> Option<String> {
+    use crate::sync::control::{read_state, STATE_FILE, STATE_STALE_SECS};
+    let state = read_state(dir)?;
+    let pid = state.get("pid").and_then(|v| v.as_u64()).map(|p| format!("pid {p}, ")).unwrap_or_default();
+    match state.get("updatedAt").and_then(|v| v.as_u64()) {
+        Some(updated) if now_secs.saturating_sub(updated) > STATE_STALE_SECS => None,
+        Some(updated) => Some(format!("{pid}{STATE_FILE} updated {}s ago", now_secs.saturating_sub(updated))),
+        None => Some(format!("{pid}{STATE_FILE} present")),
+    }
+}
+
+/// `reset-auth-mark <slug>`: drop the auth.state high-water mark from a hosted board's
+/// `.riftpipe-host` (`mesh::drop_auth_mark`), so a restricted host resumes a trust log restored
+/// from an older backup. Refused while the board's peer is running.
+fn cmd_reset_auth_mark(flags: Flags, pos: Vec<String>) -> i32 {
+    let _ = flags;
+    let [slug] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let Some(entry) = list.get(slug) else {
+        eprintln!("no board “{slug}” on this device");
+        return 1;
+    };
+    let host_file = entry.dir.join(crate::sync::mesh::HOST_FILE);
+    if let Some(why) = running_peer(&entry.dir, crate::sync::control::unix_now_secs()) {
+        eprintln!(
+            "“{slug}”'s peer is running ({why}) — stop it first: a running host records the mark again on its next save"
+        );
+        return 1;
+    }
+    match crate::sync::mesh::drop_auth_mark(&entry.dir) {
+        Ok(0) => {
+            println!("no auth mark in {} — nothing to remove", host_file.display());
+            0
+        }
+        Ok(mark) => {
+            println!(
+                "removed the auth mark ({mark} items) from {} — the next start accepts the trust log on disk; \
+                 redo any revoke made after that copy was saved",
+                host_file.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            1
+        }
+    }
+}
+
 /// Dispatch `riftpipe boards <verb> …` (`args[0]` = binary, `args[1]` = "boards").
 pub fn run(args: &[String]) -> i32 {
     let Some(verb) = args.get(2).map(String::as_str) else {
         print_usage();
         return 2;
     };
-    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status") {
+    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status" | "reset-auth-mark") {
         print_usage();
         return 2;
     }
@@ -657,6 +721,7 @@ pub fn run(args: &[String]) -> i32 {
         "remove" => cmd_remove(flags, pos),
         "link" => cmd_link(flags, pos),
         "status" => cmd_status(flags, pos),
+        "reset-auth-mark" => cmd_reset_auth_mark(flags, pos),
         _ => unreachable!(),
     }
 }
@@ -719,6 +784,7 @@ mod tests {
             ("remove", "--dir"),
             ("link", "--name"),
             ("status", "--json"),
+            ("reset-auth-mark", "--dir"),
         ] {
             match parse_flags(&s(&[flag, "val"]), verb) {
                 ParseResult::Err(msg) => {
@@ -728,6 +794,28 @@ mod tests {
                 _ => panic!("expected {verb} {flag} to fail"),
             }
         }
+    }
+
+    /// A fresh or unstamped `.riftpipe-auth.json` is a running peer; a stale or absent one isn't.
+    #[test]
+    fn running_peer_follows_the_auth_state_heartbeat() {
+        use crate::sync::control::{STATE_FILE, STATE_STALE_SECS};
+        let dir = std::env::temp_dir().join(format!("riftpipe-running-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_000_000;
+        assert_eq!(running_peer(&dir, now), None, "no state file");
+        let state = |json: &str| std::fs::write(dir.join(STATE_FILE), json).unwrap();
+        state(&format!(r#"{{"pid":42,"updatedAt":{}}}"#, now - 3));
+        let why = running_peer(&dir, now).expect("fresh heartbeat");
+        assert!(why.contains("pid 42") && why.contains("3s ago"), "{why}");
+        state(&format!(r#"{{"pid":42,"updatedAt":{}}}"#, now - STATE_STALE_SECS));
+        assert!(running_peer(&dir, now).is_some(), "at the stale limit");
+        state(&format!(r#"{{"pid":42,"updatedAt":{}}}"#, now - STATE_STALE_SECS - 1));
+        assert_eq!(running_peer(&dir, now), None, "a dead peer's leftover");
+        state(r#"{"members":[]}"#);
+        assert!(running_peer(&dir, now).is_some(), "unstamped counts as running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

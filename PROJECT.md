@@ -44,6 +44,8 @@ CLI (all generic — no app verbs, see `agent.md`):
 `riftpipe boards host|join|list|link|remove|run|status` (manage
 `~/.config/riftpipe/boards.toml` and sync every listed board in one `boards run`
 process, one OS thread per board) ·
+`riftpipe boards reset-auth-mark <slug>` (drop a stopped host's auth.state
+high-water mark, to resume a trust log restored from a backup) ·
 `riftpipe connect <connection-id> <dir> [--signal ws://…]` (tree sync with a
 core-protocol peer, e.g. a browser board) ·
 `riftpipe connect … <dir> --restricted [--name <text>]` (a restricted board;

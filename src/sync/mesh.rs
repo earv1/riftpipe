@@ -166,9 +166,13 @@ pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 3
     Ok((sk, secret))
 }
 
-fn write_host(dir: &Path, sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> std::io::Result<()> {
+fn host_text(sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> String {
     let mark = if auth_mark > 0 { format!("{auth_mark}\n") } else { String::new() };
-    let text = format!("{}\n{}\n{mark}", hex32(&sk.to_bytes()), hex32(secret));
+    format!("{}\n{}\n{mark}", hex32(&sk.to_bytes()), hex32(secret))
+}
+
+fn write_host(dir: &Path, sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> std::io::Result<()> {
+    let text = host_text(sk, secret, auth_mark);
     crate::secrets::write_secret_file(&dir.join(HOST_FILE), text.as_bytes(), crate::secrets::is_sealed_dir(dir))
 }
 
@@ -190,6 +194,27 @@ pub fn raise_auth_mark(dir: &Path, count: u64) -> std::io::Result<()> {
     let (sk, secret) = read_host(dir)?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no parseable host file"))?;
     write_host(dir, &sk, &secret, count)
+}
+
+/// Remove the auth.state high-water mark from `<dir>/.riftpipe-host`, keeping the host
+/// identity and board secret, so the next restricted resume accepts the trust log on disk
+/// even if it is older than the mark (a restored backup). Returns the mark removed (0 = there
+/// was none; the file is then left untouched). The file is rewritten verified
+/// (`secrets::write_secret_file_verified`), sealed when it was sealed or `dir` is sealed.
+/// Only for a stopped host: a running one raises the mark again on its next save.
+pub fn drop_auth_mark(dir: &Path) -> std::io::Result<u64> {
+    let path = dir.join(HOST_FILE);
+    let (sk, secret) = read_host(dir)?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no parseable host file", path.display()))
+    })?;
+    let mark = read_auth_mark(dir);
+    if mark == 0 {
+        return Ok(0);
+    }
+    let was_sealed = std::fs::read(&path)?.starts_with(crate::secrets::SEALED_PREFIX.as_bytes());
+    let seal = was_sealed || crate::secrets::is_sealed_dir(dir);
+    crate::secrets::write_secret_file_verified(&path, host_text(&sk, &secret, 0).as_bytes(), seal)?;
+    Ok(mark)
 }
 
 /// Write `contents` to `path` so it is NEVER readable by others, not even
@@ -1224,6 +1249,9 @@ mod tests {
         let err = resume(&d).expect_err("an older copy is refused");
         assert!(err.to_string().contains("older copy of auth.state"), "{err}");
         assert!(err.to_string().contains("rerun with --new-board"), "{err}");
+        // `boards reset-auth-mark`: dropping the mark accepts the restored copy.
+        assert!(drop_auth_mark(&d).unwrap() > 3);
+        assert!(resume(&d).is_ok(), "the restored copy resumes once the mark is gone");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -1240,8 +1268,37 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// In a dir holding `secrets::MARKER_FILE` the host file is written sealed (minted and
-    /// on an auth-mark raise) and reads back as the same board. A sealed host file that
+    /// `drop_auth_mark` removes line 3 of a plaintext host file and reports it; with no mark it
+    /// leaves the file byte-for-byte; the identity and board secret are kept either way.
+    #[test]
+    fn drop_auth_mark_removes_only_the_mark() {
+        let d = dir("drop-mark");
+        assert!(drop_auth_mark(&d).is_err(), "no host file");
+        let (sk, secret) = load_or_create_host(&d, false).unwrap();
+        let host = d.join(HOST_FILE);
+        let unmarked = std::fs::read(&host).unwrap();
+        assert_eq!(drop_auth_mark(&d).unwrap(), 0, "nothing to remove");
+        assert_eq!(std::fs::read(&host).unwrap(), unmarked, "left untouched");
+        raise_auth_mark(&d, 6).unwrap();
+        assert_eq!(drop_auth_mark(&d).unwrap(), 6);
+        assert_eq!(read_auth_mark(&d), 0);
+        assert_eq!(std::fs::read(&host).unwrap(), unmarked, "plaintext stays plaintext, lines 1–2 kept");
+        let (sk2, secret2) = load_or_create_host(&d, false).unwrap();
+        assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&host).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        raise_auth_mark(&d, 2).unwrap();
+        assert!(raise_auth_mark(&d, 9).is_ok() && read_auth_mark(&d) == 9, "the mark rises again after a drop");
+        std::fs::write(&host, "corrupt\n").unwrap();
+        assert!(drop_auth_mark(&d).is_err(), "an unparseable host file is an error");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// In a dir holding `secrets::MARKER_FILE` the host file is written sealed (minted, on an
+    /// auth-mark raise and on `drop_auth_mark`) and reads back as the same board. A sealed host file that
     /// won't open (another device master key) is an error, never minted over.
     #[test]
     fn a_sealed_dir_keeps_its_host_file_sealed_and_never_mints_over_it() {
@@ -1269,6 +1326,12 @@ mod tests {
         assert!(host_resumes(&board, false));
         let (sk2, secret2) = load_or_create_host(&board, false).unwrap();
         assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board");
+        assert_eq!(drop_auth_mark(&board).unwrap(), 4, "reports the mark it removed");
+        assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX), "re-sealed after the drop");
+        assert_eq!(read_auth_mark(&board), 0);
+        let (sk3, secret3) = load_or_create_host(&board, false).unwrap();
+        assert_eq!((sk3.to_bytes(), secret3), (sk.to_bytes(), secret), "same board after the drop");
+        raise_auth_mark(&board, 5).unwrap();
 
         let before = std::fs::read(&host).unwrap();
         std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("other-cfg"));
@@ -1276,6 +1339,7 @@ mod tests {
         let err = load_or_create_host(&board, false).expect_err("won't open under another master key");
         assert!(err.to_string().contains("won't open"), "{err}");
         assert!(raise_auth_mark(&board, 9).is_err());
+        assert!(drop_auth_mark(&board).is_err(), "a host file that won't open is an error");
         assert_eq!(std::fs::read(&host).unwrap(), before, "never minted over");
 
         for (k, v) in prev {
