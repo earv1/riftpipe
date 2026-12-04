@@ -529,3 +529,37 @@ Deno.test("riftboard migrate — a stale root copy never overwrites the project 
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("riftboard flatten — moves a project folder to the tree root", async () => {
+  await withFixture(async ({ dir }) => {
+    const { code, out } = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+    assert.equal(code, 0);
+    assert.match(out[0], /^moved 3 cards \(\d+ files\) from alpha\/ to the tree root$/);
+    const rootBoard = await Deno.readTextFile(`${dir}/board.md`);
+    assert.ok(rootBoard.startsWith("# Alpha"));
+
+    const { code: listCode, out: listOut } = await runCli(dir, ["list", "--all"]);
+    assert.equal(listCode, 0);
+    assert.ok(!listOut.some((l) => l.startsWith("alpha/")));
+    assert.equal(listOut.length, 1);
+
+    const { code: projCode, out: projOut } = await runCli(dir, ["projects"]);
+    assert.equal(projCode, 0);
+    assert.equal(projOut.length, 1);
+    assert.match(projOut[0], /^beta\s+/);
+  });
+});
+
+Deno.test("riftboard flatten --tree — flattens a tree different from --dir", async () => {
+  await withFixture(async ({ dir }) => {
+    const other = await Deno.makeTempDir();
+    try {
+      const { code, out } = await runCli(other, ["flatten", "alpha", "--tree", dir, "--author", "t"]);
+      assert.equal(code, 0);
+      assert.match(out[0], /^moved 3 cards \(\d+ files\) from alpha\/ to the tree root$/);
+      assert.ok((await Deno.readTextFile(`${dir}/board.md`)).startsWith("# Alpha"));
+    } finally {
+      await Deno.remove(other, { recursive: true });
+    }
+  });
+});
