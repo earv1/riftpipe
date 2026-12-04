@@ -15,4 +15,9 @@ RUN curl -fsSL https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/w
 COPY --from=deno /deno /usr/local/bin/deno
 ENV CC_wasm32_unknown_unknown=clang AR_wasm32_unknown_unknown=llvm-ar \
     CHROMEDRIVER=/usr/bin/chromedriver DENO_DIR=/cache/deno
+# Run as uid 1000, not root: some tests make a file unremovable with chmod and expect the remove to
+# fail, which root ignores. Named volumes take the ownership of these dirs on first mount.
+RUN useradd -m -u 1000 dev && mkdir -p /src/target /src/web/target /src/projects/kanban/wasm/target \
+      /cache/deno /usr/local/cargo/registry && chown -R dev /src /cache /usr/local/cargo
+USER dev
 WORKDIR /src
