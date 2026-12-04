@@ -750,7 +750,10 @@ fn wal_entry_json(writer: &str, seq: serde_json::Value, payload: &[u8]) -> serde
 /// The `.wal` log `path`'s entries on board `topic` parsed from OPFS (frames, then raw lines
 /// as `writer: "", seq: -1`), as JSON. `"[]"` if the log doesn't exist.
 pub(crate) async fn wal_entries_json_in(topic: [u8; 32], path: String) -> String {
-    let text = crate::opfs::read_path_in(&topic, &path).await.unwrap_or_default();
+    let text = crate::opfs::read_path_bytes_in(&topic, &path)
+        .await
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
     let parsed = riftpipe_core::wal::parse_lines(&text);
     let out: Vec<serde_json::Value> = parsed
         .frames

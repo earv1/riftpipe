@@ -233,12 +233,22 @@ export async function run(argv: string[], io: Io): Promise<number> {
   }
 
   const resolved = resolveConfig({ dir: flags.dir, author: flags.author }, io.env, io.readConfig);
+  const usingTree = command === "flatten" && flags.tree !== undefined;
+  const targetDir = usingTree ? flags.tree! : resolved.dir;
   try {
-    await Deno.stat(resolved.dir);
+    const st = await Deno.stat(targetDir);
+    if (usingTree && !st.isDirectory) {
+      io.err(`riftboard: no such directory ${targetDir}`);
+      return 1;
+    }
   } catch {
-    io.err(
-      `riftboard: ${resolved.dir} doesn't exist — start the local sync copy first (riftpipe connect '<share-link>' ${resolved.dir}; see docs/riftboard-cli.md)`,
-    );
+    if (usingTree) {
+      io.err(`riftboard: no such directory ${targetDir}`);
+    } else {
+      io.err(
+        `riftboard: ${resolved.dir} doesn't exist — start the local sync copy first (riftpipe connect '<share-link>' ${resolved.dir}; see docs/riftboard-cli.md)`,
+      );
+    }
     return 1;
   }
 
@@ -580,9 +590,17 @@ export async function run(argv: string[], io: Io): Promise<number> {
             (rel, fn) => withFileLock(`${treeDir}/${rel}`, fn),
           );
           const r = await flattenProject(treeFs, slug, treeLog);
+          if (r.alreadyFlattened) {
+            io.out("already flattened (votes.wal left in place)");
+            return 0;
+          }
           io.out(`moved ${r.cards} cards (${r.files} files) from ${slug}/ to the tree root`);
           if (r.kept.length > 0) io.out(`kept (already at the root): ${r.kept.join(", ")}`);
           if (r.votesLeft) io.out(`votes stay in ${slug}/votes.wal (not moved)`);
+          if (r.skipped > 0) {
+            io.err(`riftboard: ${r.skipped} file(s) failed to copy and were left in ${slug}/`);
+            return 1;
+          }
           return 0;
         }
         case "project": {

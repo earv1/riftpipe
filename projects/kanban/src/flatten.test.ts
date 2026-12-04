@@ -50,7 +50,7 @@ Deno.test("flattenProject — existing root ticket card.md is kept and listed; s
   assert.deepEqual(res.kept, ["tickets/tk_00000001/card.md"]);
   assert.equal(res.votesLeft, false);
   assert.equal(await fs.read("tickets/tk_00000001/card.md"), "# Existing root card\n");
-  assert.equal(await fs.read("tickets/tk_00000001/row.toml"), 'column = "Todo"\n');
+  assert.equal(await fs.read("tickets/tk_00000001/row.toml"), null);
   assert.deepEqual(await fs.list("alpha"), []);
 });
 
@@ -91,4 +91,81 @@ Deno.test("flattenProject — unknown slug throws", async () => {
     () => flattenProject(fs, "nope", async () => {}),
     /no project “nope” in this tree/,
   );
+});
+
+Deno.test("flattenProject — read failure keeps source and counts skipped", async () => {
+  const base = memFs({
+    "alpha/board.md": "# Alpha\n",
+    "alpha/tickets/tk_00000001/card.md": "# Card 1\n",
+    "alpha/tickets/tk_00000001/row.toml": 'column = "Todo"\n',
+  });
+  const fs = {
+    ...base,
+    readBytes: async (p: string) => (p === "alpha/tickets/tk_00000001/row.toml" ? null : await base.readBytes(p)),
+  };
+
+  const res = await flattenProject(fs, "alpha", async () => {});
+  assert.equal(res.skipped, 1);
+  assert.equal(res.cards, 1);
+  assert.equal(await base.read("alpha/tickets/tk_00000001/row.toml"), 'column = "Todo"\n');
+  assert.equal(await base.read("tickets/tk_00000001/row.toml"), null);
+  assert.equal(await base.read("tickets/tk_00000001/card.md"), "# Card 1\n");
+  assert.equal(await base.read("alpha/tickets/tk_00000001/card.md"), null);
+});
+
+Deno.test("flattenProject — deleted card leftovers are removed without copying; tombstoned root card skips all files", async () => {
+  const fs = memFs({
+    "tickets/tk_tomb0001/card.md": "# Tomb\n",
+    "alpha/tickets/tk_leftover/row.toml": 'column = "Todo"\n',
+    "alpha/tickets/tk_leftover/comments/c1.md": "orphan",
+    "alpha/tickets/tk_tomb0001/card.md": "# Stale\n",
+    "alpha/tickets/tk_tomb0001/row.toml": 'column = "Done"\n',
+  });
+  await fs.remove("tickets/tk_tomb0001/card.md");
+
+  const res = await flattenProject(fs, "alpha", async () => {});
+  assert.equal(res.cards, 0);
+  assert.equal(res.files, 0);
+  assert.deepEqual(res.kept, ["tickets/tk_tomb0001/card.md"]);
+  assert.equal(await fs.read("tickets/tk_leftover/row.toml"), null);
+  assert.equal(await fs.read("tickets/tk_leftover/comments/c1.md"), null);
+  assert.equal(await fs.read("tickets/tk_tomb0001/row.toml"), null);
+  assert.deepEqual(await fs.list("alpha"), []);
+});
+
+Deno.test("flattenProject — rejects invalid and reserved slugs", async () => {
+  const fs = memFs({});
+  for (const bad of ["tickets", "events", "comments", "attachments", ".git", "Bad"]) {
+    await assert.rejects(
+      () => flattenProject(fs, bad, async () => {}),
+      /invalid project slug/,
+    );
+  }
+});
+
+Deno.test("flattenProject — appends to existing events/d1.from-<slug>.jsonl instead of overwriting", async () => {
+  const fs = memFs({
+    "events/d1.jsonl": '{"kind":"root"}\n',
+    "events/d1.from-alpha.jsonl": '{"kind":"prev"}\n',
+    "alpha/events/d1.jsonl": '{"kind":"next"}\n',
+  });
+
+  const res = await flattenProject(fs, "alpha", async () => {});
+  assert.equal(res.files, 1);
+  assert.equal(await fs.read("events/d1.from-alpha.jsonl"), '{"kind":"prev"}\n{"kind":"next"}\n');
+  assert.deepEqual(await fs.list("alpha"), []);
+});
+
+Deno.test("flattenProject — only votes.wal left is alreadyFlattened and logs no event", async () => {
+  const fs = memFs({ "alpha/votes.wal": "vote-data\n" });
+  const events: unknown[] = [];
+  const res = await flattenProject(fs, "alpha", async (kind, data, project) => {
+    events.push({ kind, data, project });
+  });
+  assert.equal(res.alreadyFlattened, true);
+  assert.equal(res.votesLeft, true);
+  assert.equal(res.cards, 0);
+  assert.equal(res.files, 0);
+  assert.deepEqual(events, []);
+  assert.deepEqual(await fs.list("alpha"), ["votes.wal"]);
 });

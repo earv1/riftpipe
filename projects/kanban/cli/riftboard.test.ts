@@ -573,3 +573,54 @@ Deno.test("riftboard flatten --tree — flattens a tree different from --dir", a
     }
   });
 });
+
+Deno.test("riftboard flatten --tree — succeeds when default --dir does not exist, fails when --tree does not exist", async () => {
+  await withFixture(async ({ dir }) => {
+    const missingDefault = `${dir}-missing-default`;
+    const missingTree = `${dir}-missing-tree`;
+
+    const badTree = await runCli(dir, ["flatten", "alpha", "--tree", missingTree, "--author", "t"]);
+    assert.equal(badTree.code, 1);
+    assert.match(badTree.err[0], new RegExp(`no such directory ${missingTree}`));
+
+    const ok = await runCli(missingDefault, ["flatten", "alpha", "--tree", dir, "--author", "t"]);
+    assert.equal(ok.code, 0);
+    assert.match(ok.out[0], /^moved 3 cards \(\d+ files\) from alpha\/ to the tree root$/);
+  });
+});
+
+Deno.test("riftboard flatten — rejects reserved slug and reports already flattened when only votes.wal remains", async () => {
+  await withFixture(async ({ dir }) => {
+    const reserved = await runCli(dir, ["flatten", "tickets", "--author", "t"]);
+    assert.equal(reserved.code, 1);
+    assert.match(reserved.err[0], /invalid project slug/);
+
+    await Deno.writeTextFile(`${dir}/alpha/votes.wal`, "vote\n");
+    const first = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+    assert.equal(first.code, 0);
+
+    const eventsBefore = await Deno.readTextFile(`${dir}/events/d1.jsonl`).catch(() => "");
+    const rerun = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+    assert.equal(rerun.code, 0);
+    assert.deepEqual(rerun.out, ["already flattened (votes.wal left in place)"]);
+    const eventsAfter = await Deno.readTextFile(`${dir}/events/d1.jsonl`).catch(() => "");
+    assert.equal(eventsAfter, eventsBefore);
+  });
+});
+
+Deno.test("riftboard flatten — unreadable source file is kept, reported, and exits non-zero", async () => {
+  await withFixture(async ({ dir }) => {
+    const target = `${dir}/alpha/notes.txt`;
+    await Deno.writeTextFile(target, "keep me\n");
+    await Deno.chmod(target, 0o000);
+    try {
+      const res = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+      assert.equal(res.code, 1);
+      assert.match(res.err[0], /1 file\(s\) failed to copy and were left in alpha\//);
+      await Deno.chmod(target, 0o644);
+      assert.equal(await Deno.readTextFile(target), "keep me\n");
+    } finally {
+      await Deno.chmod(target, 0o644).catch(() => {});
+    }
+  });
+});

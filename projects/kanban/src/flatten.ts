@@ -1,10 +1,15 @@
 import type { BoardFs } from "./boardCore.ts";
+import { isValidProjectSlug } from "./projects.ts";
+
+const FLATTEN_RESERVED_SLUGS = new Set(["tickets", "events", "comments", "attachments"]);
 
 export interface FlattenResult {
   cards: number;
   files: number;
   kept: string[];
   votesLeft: boolean;
+  skipped: number;
+  alreadyFlattened: boolean;
 }
 
 /** Move project `slug`'s files (`<slug>/…`) to the tree root, for a tree that should become one
@@ -26,6 +31,10 @@ export async function flattenProject(
   slug: string,
   logEvent: (kind: string, data: Record<string, unknown>, project: string) => Promise<void>,
 ): Promise<FlattenResult> {
+  if (slug.startsWith(".") || FLATTEN_RESERVED_SLUGS.has(slug) || !isValidProjectSlug(slug)) {
+    throw new Error(`invalid project slug “${slug}”`);
+  }
+
   const isFile = (p: string): Promise<boolean> => (fs.isFile ? fs.isFile(p) : Promise.resolve(false));
   const isDeleted = (p: string): Promise<boolean> => (fs.isDeleted ? fs.isDeleted(p) : Promise.resolve(false));
   const exists = async (p: string): Promise<boolean> => (await isFile(p)) || (await isDeleted(p));
@@ -44,6 +53,10 @@ export async function flattenProject(
     }
   };
   await walk(slug, "");
+
+  if (allFiles.length === 1 && allFiles[0] === "votes.wal") {
+    return { cards: 0, files: 0, kept: [], votesLeft: true, skipped: 0, alreadyFlattened: true };
+  }
 
   const tickets = new Map<string, string[]>();
   const others: string[] = [];
@@ -69,13 +82,41 @@ export async function flattenProject(
 
   let cards = 0;
   let files = 0;
+  let skipped = 0;
   const kept: string[] = [];
   let votesLeft = false;
 
   const copyFile = async (src: string, dst: string): Promise<boolean> => {
     const bytes = await fs.readBytes(src);
-    if (bytes === null) return false;
-    await fs.writeBytes(dst, bytes);
+    if (bytes === null || !(await fs.writeBytes(dst, bytes))) {
+      skipped++;
+      return false;
+    }
+    files++;
+    return true;
+  };
+
+  const appendEventFile = async (src: string, dst: string): Promise<boolean> => {
+    if (!(await isFile(dst))) return await copyFile(src, dst);
+    const srcBytes = await fs.readBytes(src);
+    if (srcBytes === null) {
+      skipped++;
+      return false;
+    }
+    const existing = await fs.readBytes(dst);
+    if (existing === null) {
+      skipped++;
+      return false;
+    }
+    const needsNl = existing.length > 0 && existing[existing.length - 1] !== 0x0a && srcBytes.length > 0;
+    const combined = new Uint8Array(existing.length + (needsNl ? 1 : 0) + srcBytes.length);
+    combined.set(existing, 0);
+    if (needsNl) combined[existing.length] = 0x0a;
+    combined.set(srcBytes, existing.length + (needsNl ? 1 : 0));
+    if (!(await fs.writeBytes(dst, combined))) {
+      skipped++;
+      return false;
+    }
     files++;
     return true;
   };
@@ -83,25 +124,35 @@ export async function flattenProject(
   // 1. Every tickets/<id>/: copy all files, then remove sources (card.md source removed LAST).
   for (const id of [...tickets.keys()].sort()) {
     const tFiles = tickets.get(id)!.sort();
+    const cardRel = `tickets/${id}/card.md`;
+    const hasCard = tFiles.includes(cardRel);
+    if (!hasCard) {
+      for (const rel of tFiles) await fs.remove(`${slug}/${rel}`);
+      continue;
+    }
+    if (await exists(cardRel)) {
+      kept.push(cardRel);
+      for (const rel of tFiles) {
+        if (rel !== cardRel) await fs.remove(`${slug}/${rel}`);
+      }
+      await fs.remove(`${slug}/${cardRel}`);
+      continue;
+    }
+    const toRemove: string[] = [];
     for (const rel of tFiles) {
       const src = `${slug}/${rel}`;
       if (await exists(rel)) {
         kept.push(rel);
-      } else {
-        const copied = await copyFile(src, rel);
-        if (copied && rel === `tickets/${id}/card.md`) cards++;
+        toRemove.push(rel);
+      } else if (await copyFile(src, rel)) {
+        if (rel === cardRel) cards++;
+        toRemove.push(rel);
       }
     }
-    const cardRel = `tickets/${id}/card.md`;
-    let hasCard = false;
-    for (const rel of tFiles) {
-      if (rel === cardRel) {
-        hasCard = true;
-        continue;
-      }
-      await fs.remove(`${slug}/${rel}`);
+    for (const rel of toRemove) {
+      if (rel !== cardRel) await fs.remove(`${slug}/${rel}`);
     }
-    if (hasCard) await fs.remove(`${slug}/${cardRel}`);
+    if (toRemove.includes(cardRel)) await fs.remove(`${slug}/${cardRel}`);
   }
 
   // 2. Every other file except board.md.
@@ -117,22 +168,23 @@ export async function flattenProject(
     }
     if (rel.startsWith("events/") && rel.endsWith(".jsonl")) {
       const dst = (await exists(rel)) ? `${rel.slice(0, -".jsonl".length)}.from-${slug}.jsonl` : rel;
-      await copyFile(src, dst);
-      await fs.remove(src);
+      if (await appendEventFile(src, dst)) await fs.remove(src);
       continue;
     }
-    if (await exists(rel)) kept.push(rel);
-    else await copyFile(src, rel);
-    await fs.remove(src);
+    if (await exists(rel)) {
+      kept.push(rel);
+      await fs.remove(src);
+    } else if (await copyFile(src, rel)) {
+      await fs.remove(src);
+    }
   }
 
   // 3. board.md last.
   if (hasBoardMd) {
     const src = `${slug}/board.md`;
-    await copyFile(src, "board.md");
-    await fs.remove(src);
+    if (await copyFile(src, "board.md")) await fs.remove(src);
   }
 
   await logEvent("board.flatten", { from: slug, cards }, "");
-  return { cards, files, kept, votesLeft };
+  return { cards, files, kept, votesLeft, skipped, alreadyFlattened: false };
 }
