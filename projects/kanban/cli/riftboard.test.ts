@@ -40,6 +40,7 @@ async function runCli(
     err: (s) => err.push(s),
     readStdin: () => Promise.resolve(stdin),
     readFile: (p) => Deno.readTextFile(p),
+    readBytes: (p) => Deno.readFile(p),
     readConfig: (p) => {
       try {
         return Deno.readTextFileSync(p);
@@ -129,6 +130,7 @@ Deno.test("riftboard --dir /nonexistent list — code 1, doesn't exist", async (
     err: (s) => err.push(s),
     readStdin: () => Promise.resolve(""),
     readFile: (p) => Deno.readTextFile(p),
+    readBytes: (p) => Deno.readFile(p),
     readConfig: () => null,
   };
   const err: string[] = [];
@@ -373,6 +375,7 @@ Deno.test("riftboard edit --append-stdin — a browser edit synced while stdin i
         return "agent notes";
       },
       readFile: (p) => Deno.readTextFile(p),
+    readBytes: (p) => Deno.readFile(p),
       readConfig: () => null,
     };
     const code = await run(["--dir", dir, "edit", "alpha", ids.a1, "--append-stdin", "--section", "Notes", "--groomed", "--author", "agent-1"], io);
@@ -447,6 +450,140 @@ Deno.test("riftboard create — on a board with board.md but no toml writes rift
     const { code } = await runCli(dir, ["create", "legacy", "--title", "first", "--author", "agent-1"]);
     assert.equal(code, 0);
     assert.equal(await Deno.readTextFile(`${dir}/legacy/riftpipe-board.toml`), 'name = "Legacy Board"\n');
+  });
+});
+
+Deno.test("riftboard attach — attaches png, links in card.md, and prints summary", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const tmp = await Deno.makeTempDir();
+    try {
+      const pic = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+      await Deno.writeFile(`${tmp}/pic.png`, pic);
+      const { code, out } = await runCli(dir, ["attach", "alpha", ids.a1, `${tmp}/pic.png`, "--author", "agent-1"]);
+      assert.equal(code, 0);
+      assert.ok(out[0].startsWith("attached pic.png"));
+      const stored = await Deno.readFile(`${dir}/alpha/tickets/${ids.a1}/attachments/pic.png`);
+      assert.deepEqual(stored, pic);
+      const md = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`);
+      assert.ok(md.endsWith("![pic.png](attachments/pic.png)\n"));
+    } finally {
+      await Deno.remove(tmp, { recursive: true });
+    }
+  });
+});
+
+Deno.test("riftboard attach — non-image leaves card.md unchanged", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const tmp = await Deno.makeTempDir();
+    try {
+      await Deno.writeTextFile(`${tmp}/notes.txt`, "hello");
+      const before = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`);
+      const { code, out } = await runCli(dir, ["attach", "alpha", ids.a1, `${tmp}/notes.txt`, "--author", "agent-1"]);
+      assert.equal(code, 0);
+      assert.ok(out[0].includes("not in the description"));
+      assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`), before);
+      assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/attachments/notes.txt`), "hello");
+    } finally {
+      await Deno.remove(tmp, { recursive: true });
+    }
+  });
+});
+
+Deno.test("riftboard attach — --name sanitises and links; --no-link and duplicate attach", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const tmp = await Deno.makeTempDir();
+    try {
+      const pic = new Uint8Array([1, 2, 3]);
+      await Deno.writeFile(`${tmp}/pic.png`, pic);
+
+      const { code: c1 } = await runCli(dir, [
+        "attach",
+        "alpha",
+        ids.a1,
+        `${tmp}/pic.png`,
+        "--name",
+        "my pic.png",
+        "--author",
+        "agent-1",
+      ]);
+      assert.equal(c1, 0);
+      assert.deepEqual(await Deno.readFile(`${dir}/alpha/tickets/${ids.a1}/attachments/my_pic.png`), pic);
+      const md1 = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`);
+      assert.ok(md1.endsWith("![my_pic.png](attachments/my_pic.png)\n"));
+
+      const { code: c2 } = await runCli(dir, [
+        "attach",
+        "alpha",
+        ids.a1,
+        `${tmp}/pic.png`,
+        "--name",
+        "my pic.png",
+        "--author",
+        "agent-1",
+      ]);
+      assert.equal(c2, 0);
+      const md2 = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`);
+      assert.equal(md2.split("![my_pic.png](attachments/my_pic.png)").length - 1, 1);
+
+      const beforeNoLink = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a2}/card.md`);
+      const { code: c3 } = await runCli(dir, [
+        "attach",
+        "alpha",
+        ids.a2,
+        `${tmp}/pic.png`,
+        "--no-link",
+        "--author",
+        "agent-1",
+      ]);
+      assert.equal(c3, 0);
+      assert.equal(await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a2}/card.md`), beforeNoLink);
+    } finally {
+      await Deno.remove(tmp, { recursive: true });
+    }
+  });
+});
+
+Deno.test("riftboard attach — errors: missing file, no author, oversized non-PNG", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const tmp = await Deno.makeTempDir();
+    try {
+      const pic = new Uint8Array([1, 2, 3]);
+      await Deno.writeFile(`${tmp}/pic.png`, pic);
+
+      const { code: missing } = await runCli(dir, ["attach", "alpha", ids.a1, `${tmp}/nope.png`, "--author", "agent-1"]);
+      assert.equal(missing, 1);
+
+      const { code: noAuthor } = await runCli(dir, ["attach", "alpha", ids.a1, `${tmp}/pic.png`]);
+      assert.equal(noAuthor, 1);
+
+      const big = new Uint8Array(15 * 1024 * 1024 + 1);
+      await Deno.writeFile(`${tmp}/big.bin`, big);
+      const { code: tooBig, err } = await runCli(dir, ["attach", "alpha", ids.a1, `${tmp}/big.bin`, "--author", "agent-1"]);
+      assert.equal(tooBig, 1);
+      assert.ok(err.join("\n").includes("other than PNG"));
+      await assert.rejects(() => Deno.stat(`${dir}/alpha/tickets/${ids.a1}/attachments/big.bin`));
+    } finally {
+      await Deno.remove(tmp, { recursive: true });
+    }
+  });
+});
+
+Deno.test("riftboard attach — --json output", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const tmp = await Deno.makeTempDir();
+    try {
+      await Deno.writeFile(`${tmp}/pic.png`, new Uint8Array([1, 2, 3]));
+      const { code, out } = await runCli(dir, ["attach", "alpha", ids.a1, `${tmp}/pic.png`, "--json", "--author", "agent-1"]);
+      assert.equal(code, 0);
+      assert.deepEqual(JSON.parse(out[0]), {
+        board: "alpha",
+        id: ids.a1,
+        attachment: "pic.png",
+        linked: true,
+      });
+    } finally {
+      await Deno.remove(tmp, { recursive: true });
+    }
   });
 });
 
