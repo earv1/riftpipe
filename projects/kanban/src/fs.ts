@@ -7,7 +7,7 @@
 // log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, walEntriesIn as wasmWalEntriesIn, linkTopic as wasmLinkTopic } from "../wasm/pkg/kanban_wasm.js";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init.
@@ -107,6 +107,45 @@ export async function isFile(path: string): Promise<boolean> {
 export async function list(path: string): Promise<string[]> {
   await ready();
   return await listDir(path);
+}
+
+// Another board's local copy (`.boards/<topic>/`), read-only: `topic` is its 64-hex id. None of
+// these creates the board's directory; an unknown topic reads as absent / empty.
+
+/** Read `path` of board `topic` as text, or `null`. */
+export async function readIn(topic: string, path: string): Promise<string | null> {
+  await ready();
+  return (await readFileIn(topic, path)) ?? null;
+}
+
+/** Read `path` of board `topic` as bytes, or `null`. */
+export async function readBytesIn(topic: string, path: string): Promise<Uint8Array | null> {
+  await ready();
+  return (await readFileBytesIn(topic, path)) ?? null;
+}
+
+/** Entry names directly under `path` of board `topic`; `[]` if absent. */
+export async function listIn(topic: string, path: string): Promise<string[]> {
+  await ready();
+  return await listDirIn(topic, path);
+}
+
+/** Whether a file exists at `path` of board `topic`. */
+export async function isFileIn(topic: string, path: string): Promise<boolean> {
+  await ready();
+  return await wasmIsFileIn(topic, path);
+}
+
+/** The `*.wal` log `path` of board `topic`, in the agreed order (`[]` if absent). */
+export async function walEntriesIn(topic: string, path: string): Promise<WalEntry[]> {
+  await ready();
+  return JSON.parse(await wasmWalEntriesIn(topic, path));
+}
+
+/** The board topic (64 hex) a share link or ticket names, or `null` if it isn't one. */
+export async function linkTopic(link: string): Promise<string | null> {
+  await ready();
+  return wasmLinkTopic(link) ?? null;
 }
 
 /** Files kept aside in the never-synced quarantine (a pre-board-scoping tree), as `/`-paths. */

@@ -42,7 +42,8 @@ body {
   font-weight: 600;
 }
 
-.topbar .new-board {
+.topbar .new-board,
+.topbar .add-board {
   padding: 0.3rem 0.7rem;
   font-size: 0.85rem;
   background: transparent;
@@ -52,7 +53,8 @@ body {
   cursor: pointer;
 }
 
-.topbar .new-board:hover {
+.topbar .new-board:hover,
+.topbar .add-board:hover {
   color: var(--accent);
   border-color: var(--accent);
 }
@@ -808,19 +810,6 @@ body {
 .quarantine-restore-all { font-size: 0.8rem; cursor: pointer; }
 .quarantine-msg { margin: 0.4rem 0 0; }
 
-/* An old single board at the tree root: moved into a project only when the user asks. */
-.root-board-banner {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.4rem 1.25rem;
-  background: #e8f1fb;
-  color: #1d4a7a;
-  font-size: 0.85rem;
-  border-bottom: 1px solid #c9dcf0;
-}
-.migrate-msg { margin: 0.4rem 1.25rem 0; font-size: 0.85rem; }
-
 /* Share dialog: the link + the general-access dial (above the drawer and Activity panel). */
 .topbar .share-btn {
   padding: 0.3rem 0.7rem;
@@ -831,8 +820,12 @@ body {
   border-radius: 6px;
   cursor: pointer;
 }
-.share-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 60; }
-.share-dialog {
+.share-backdrop,
+.new-board-backdrop,
+.add-board-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 60; }
+.share-dialog,
+.new-board-dialog,
+.add-board-dialog {
   position: fixed;
   top: 15%;
   left: 50%;
@@ -847,7 +840,14 @@ body {
   flex-direction: column;
   gap: 10px;
 }
-.share-dialog h3 { margin: 0; }
+.share-dialog h3,
+.new-board-dialog h3,
+.add-board-dialog h3 { margin: 0; }
+.new-board-dialog p { margin: 0; }
+.new-board-cancel { align-self: flex-end; }
+.add-board-dialog label { display: flex; flex-direction: column; gap: 4px; }
+.dialog-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.form-error { flex-basis: 100%; margin: 0.25rem 0 0; color: #b3261e; font-size: 0.85rem; }
 .share-link { display: flex; gap: 6px; }
 .share-link-input { flex: 1; }
 .share-access { display: flex; flex-direction: column; gap: 4px; }
@@ -855,14 +855,15 @@ body {
 .auth-bar .auth-status.view-only,
 .auth-bar .auth-status.link-editor { color: #0b57d0; }
 .no-access-note { margin: 0.75rem 1.25rem 0; color: #8a4d00; }
-.topbar .project-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
-.topbar .new-project, .topbar .rename-project { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
-.topbar .new-project:hover, .topbar .rename-project:hover { color: var(--accent); border-color: var(--accent); }
-.project-missing, .first-project-note { padding: 1rem 1.25rem; color: var(--muted); }
-.first-project { max-width: 28rem; margin: 3rem auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.first-project h2 { flex-basis: 100%; margin: 0; font-size: 1.1rem; }
-.first-project p { flex-basis: 100%; margin: 0 0 0.5rem; color: var(--muted); font-size: 0.85rem; }
-.first-project input { flex: 1; font: inherit; padding: 0.3rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; }
+.topbar .board-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
+.topbar .rename-board { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.topbar .rename-board:hover { color: var(--accent); border-color: var(--accent); }
+.start-error { padding: 1rem 1.25rem; color: #b3261e; }
+.first-board { max-width: 28rem; margin: 3rem auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; gap: 0.75rem; }
+.first-board h2 { margin: 0; font-size: 1.1rem; }
+.first-board p { margin: 0; color: var(--muted); font-size: 0.85rem; }
+.new-board-form, .open-board-link { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.new-board-form input, .open-board-link input, .add-board-dialog input { flex: 1; font: inherit; padding: 0.3rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; }
 .add-card { flex-wrap: wrap; }
 .add-card-project { flex-basis: 100%; font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.2rem; }
 .project-filter { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.5rem 1.25rem; border-bottom: 1px solid var(--border); background: var(--card); }
@@ -877,6 +878,8 @@ body {
 .groom-btn { font-size: 0.75rem; border: 1px solid #f0d9b5; background: #fff4e5; color: #7a4d00; border-radius: 4px; cursor: pointer; }
 .tag-filter-bar { padding: 0.4rem 1.25rem; font-size: 0.8rem; color: var(--muted); }
 .card { flex-wrap: wrap; }
+/* All view: another board's card (read from its local copy) — click to open that board. */
+.card.readonly { cursor: pointer; opacity: .85; }
 /* All view: the card's project chip on its own row above the title. */
 .card-project { flex-basis: 100%; display: flex; }
 /* A card's tag chips: their own full-width row at the bottom, so the title keeps the top row. */

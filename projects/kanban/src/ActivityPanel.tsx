@@ -65,6 +65,8 @@ export function ActivityPanel(props: {
   viewer: () => Viewer;
   titleOf: (id: string) => string;
   view: () => View;
+  /** The panel's title (default "Activity"). */
+  heading?: string;
   projectTitle: (slug: string) => string;
   onOpenCard: (project: string, id: string) => void;
   onClose: () => void;
@@ -82,7 +84,7 @@ export function ActivityPanel(props: {
   return (
     <aside class="activity" id="activity-panel" aria-labelledby="activity-title" tabindex="-1" ref={panel}>
       <div class="activity-head">
-        <h2 id="activity-title">Activity</h2>
+        <h2 id="activity-title">{props.heading ?? "Activity"}</h2>
         <button
           class="activity-close"
           type="button"
