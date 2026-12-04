@@ -18,6 +18,7 @@
 //!             (static + SSE change events) and the WebRTC signaling relay
 
 pub mod app;
+pub mod boards;
 pub mod crdt;
 pub mod monitor;
 pub mod net;
