@@ -2,10 +2,12 @@
 
 ## 1. What it is
 
-`riftboard` reads and writes the local `boards/` directory tree — the same tree a
-local `riftpipe connect` process keeps synced with everyone else's peers. It never
-talks to hal or any server: every command is a read or a write of files already
-on disk. A `riftpipe connect` process has to be running and synced for your edits
+`riftboard` reads and writes local board directories (one folder per board under
+`~/boards/`, plus any board on `riftpipe`'s local board list wherever it lives)
+— the same directories a `riftpipe boards run` (or `riftpipe connect`) process
+keeps synced with everyone else's peers. It never talks to hal or any server:
+every command is a read or a write of files already on disk. A `riftpipe boards
+run` (or `riftpipe connect`) process has to be running and synced for your edits
 to reach anyone else; `riftboard` itself just edits the files.
 
 ## 2. Install
@@ -31,8 +33,10 @@ from the repo root.
 
 ## 3. Where the boards dir is
 
-Precedence: `--dir` > `$RIFTBOARD_DIR` > the config file
-`~/.config/riftboard/config.toml` > `~/boards`.
+Precedence for the folder holding one folder per board: `--dir` >
+`$RIFTBOARD_DIR` > the config file `~/.config/riftboard/config.toml` >
+`~/boards`. Boards on riftpipe's list (`~/.config/riftpipe/boards.toml`) are
+found wherever their `dir` points.
 
 Example config:
 
@@ -43,19 +47,27 @@ author = "claude-myapp"
 
 `author` sets the default for `--author` / `$RIFTBOARD_AUTHOR` (see §5).
 
-## 4. Keep a local synced copy running
+## 4. Keep local synced copies running
 
-One-off:
+Add a board to this device's list (`~/.config/riftpipe/boards.toml`) and keep all
+listed boards synced with one background process:
 
 ```sh
-riftpipe connect '<share-link>' ~/boards
+riftpipe boards join '<share-link>' [--as <slug>] [--restricted --request-name "<machine>"]
+riftpipe boards host --name "My App" [--access restricted]
+riftpipe boards run
 ```
 
-Quote the link: it holds a `#`. The `?p=…` part doesn't matter.
+Or run one board one-off without the list:
 
-For a claimed restricted board, add `--restricted --name "<machine>"` and approve
+```sh
+riftpipe connect '<share-link>' ~/boards/<slug>
+```
+
+Quote the link: it holds a `#`. For a claimed restricted board, add `--restricted
+--request-name "<machine>"` (or `--name "<machine>"` on `connect`) and approve
 the device in the browser. **The approval is what lets riftboard's writes
-through**: riftboard only writes files; this `riftpipe connect` process pushes
+through**: riftboard only writes files; `riftpipe boards run` / `connect` pushes
 them signed (and, on a sealed board, sealed) with its own device key. Until it is
 approved — or on a view-only grant — its peers drop every local edit, cards and
 events alike. riftboard's `events/<id>.jsonl` file name (sha256 of
@@ -67,10 +79,10 @@ on one machine share a file and take turns appending (a `.<id>.lock` next to
 it, never synced).
 
 This deployment's hosted peer runs on `hal`, reachable only over the tailnet
-at `https://riftboard.rat-catfish.ts.net`. Open it there, copy its share link
-(the Share button), and `riftpipe connect` that link as above — it's a
-restricted board, so each new device still needs the one-time browser
-approval before its writes reach anyone else.
+at `https://riftboard.rat-catfish.ts.net`. Open it there, copy a board's share
+link (the Share button), and `riftpipe boards join` that link as above —
+restricted boards still need the one-time browser approval before a new
+device's writes reach anyone else.
 
 ### macOS launchd
 
@@ -86,9 +98,8 @@ approval before its writes reach anyone else.
   <key>ProgramArguments</key>
   <array>
     <string>/Users/<you>/.cargo/bin/riftpipe</string>
-    <string>connect</string>
-    <string><share-link></string>
-    <string>/Users/<you>/boards</string>
+    <string>boards</string>
+    <string>run</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -111,7 +122,7 @@ Load it with `launchctl load ~/Library/LaunchAgents/dev.riftpipe.boards.plist`.
 Description=riftpipe boards sync
 
 [Service]
-ExecStart=%h/.cargo/bin/riftpipe connect '<share-link>' %h/boards
+ExecStart=%h/.cargo/bin/riftpipe boards run
 Restart=always
 RestartSec=5
 
@@ -127,51 +138,42 @@ session).
 
 **Read these before running any `riftboard` write command:**
 
-- work only in your own project: always pass `<project>` and never use `--all`
-  for writes; you may create a board for a new repo
-  (`riftboard project create <repo-slug> --title "…"`) and then work only in it;
+- work only in your own board: always pass `<board>` and never use `--all`
+  for writes; list available boards with `riftboard boards` (or add a new one
+  with `riftpipe boards host --name "…"`);
 - always set `--author` (or `$RIFTBOARD_AUTHOR`) to a name unique to you — one
   events log per author per machine;
-- don't touch other projects' dirs, the tree-level `events/`, or `riftpipe.toml`;
-- if riftboard says an old single board is at the tree root, ask the owner:
-  `riftboard migrate` (or the web app's *Move it into a project*) must run on
-  exactly one device, while that device is synced.
+- don't touch other boards' dirs or `riftpipe.toml`.
 
 ## 6. Recipes
 
-- groomed, open Todo cards in my project:
-  `riftboard list myapp --column Todo --groomed --open --sort position`
-- what needs grooming: `riftboard list myapp --ungroomed`
+- see the boards on this device (by name): `riftboard boards`
+- groomed, open Todo cards in my board:
+  `riftboard list <board> --column Todo --groomed --open --sort position`
+- what needs grooming: `riftboard list <board> --ungroomed`
 - the one-command groom:
-  `riftboard edit myapp tk_1234abcd --title "…" --description-file plan.md --append "…" --section "Notes" --add-tag p1 --groomed`
-- a board for a new repo:
-  `riftboard project create myapp --title "My App" --columns "Todo,Doing,Review,Done"`
-- create: `riftboard create myapp --title "…" --description-stdin < notes.md`
-- pick up a card: `riftboard move myapp <id> Doing`, then
-  `riftboard comment myapp <id> "started"`, then `riftboard done myapp <id>`
+  `riftboard edit <board> tk_1234abcd --title "…" --description-file plan.md --append "…" --section "Notes" --add-tag p1 --groomed`
+- rename a board (synced to every device):
+  `riftboard rename <board> --name "My App"`
+- create: `riftboard create <board> --title "…" --description-stdin < notes.md`
+- pick up a card: `riftboard move <board> <id> Doing`, then
+  `riftboard comment <board> <id> "started"`, then `riftboard done <board> <id>`
 - JSON for scripts: add `--json`, one object per line
-- the raw alternative: `riftpipe query ~/boards/myapp tickets --where tag-ungroomed=true`
+- the raw alternative: `riftpipe query ~/boards/<board> tickets --where tag-ungroomed=true`
 
 ## 7. What it writes
 
 riftboard uses the same files and formats as the web app:
 
-- `<project>/tickets/<id>/card.md` — title + description;
-- `<project>/tickets/<id>/row.toml` — column/position/done/tags, per-field merge
+- `<board>/tickets/<id>/card.md` — title + description;
+- `<board>/tickets/<id>/row.toml` — column/position/done/tags, per-field merge
   (tags are `tag-<name> = true`);
-- `<project>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;
-- `<project>/board.md` — written by `project create` / `project rename`;
-- `<project>/events/<device>.jsonl` — the project's history, every line carrying
+- `<board>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;
+- `<board>/riftpipe-board.toml` + `<board>/board.md` — written by `riftboard rename`
+  (`board.md`'s `# Title` follows `riftpipe-board.toml`);
+- `<board>/events/<device>.jsonl` — the board's history, every line carrying
   `author`. Activity shows it as `<author> (via <device>)`: `author` is a plain
   field any writer can set, so the device that wrote the line always shows.
 
 Edits go through the same text-merge and per-field row path the web app uses, so
 a concurrent browser edit isn't clobbered — the CLI only writes what changed.
-`riftboard migrate` moves an old root board into a project, which peers see as
-the root files deleted and the project's created (riftpipe has no rename); it
-leaves a root `votes.wal` in place. Run it on **exactly one device, while that
-device is synced** (its `riftpipe connect` is up and caught up). It never
-copies a card a project already has (or deleted) — it only removes the stale
-root copy — removes root tickets that have no `card.md` (a deleted card's
-leftovers), and never invents a `main` project when the root `board.md` is
-gone and projects exist (those tickets stay at the root, and it says so).

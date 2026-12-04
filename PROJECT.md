@@ -41,6 +41,9 @@ cargo run -- text           # offline: eg-walker convergence demo
 CLI (all generic — no app verbs, see `agent.md`):
 `riftpipe share <file|dir> [--pipe] [--metrics <path>]` ·
 `riftpipe join <ticket> <file|dir> [--pipe]` ·
+`riftpipe boards host|join|list|link|remove|run|status` (manage
+`~/.config/riftpipe/boards.toml` and sync every listed board in one `boards run`
+process, one OS thread per board) ·
 `riftpipe connect <connection-id> <dir> [--signal ws://…]` (tree sync with a
 core-protocol peer, e.g. a browser board) ·
 `riftpipe connect … <dir> --restricted [--name <text>]` (a restricted board;
@@ -72,8 +75,8 @@ protocol, `record` (the per-field LWW row model shared by folder-mode
 `lww-record` and the tree record channel), wal frames, epoch keys, anti-entropy, outbound queue, reconnect
 backoff, crypto/identity/keywrap/onboard/passkey), `src/`
 (native binary), `web/` (riftpipe-web: app-generic wasm/browser — WebRTC/iroh
-links, gossip mesh, `opfs`, `tree_sync`, the `file` API, the `events` log;
-workspace-excluded), `projects/kanban/wasm/` (kanban-wasm: a thin passthrough
+links, gossip mesh, `opfs`, `tree_sync`, `secrets` (sealed IndexedDB), the
+`file` API, the `events` log; workspace-excluded), `projects/kanban/wasm/` (kanban-wasm: a thin passthrough
 that links riftpipe-web into the one app bundle — no kanban Rust; the board
 domain is TypeScript in `projects/kanban/src/board.ts`). See
 `docs/architecture.md` for the diagram.
@@ -95,6 +98,10 @@ src/:
     tile merge over `riftpipe_core::image`)
   - `backing` — where bytes live: FileBacking vs MemoryBacking + MemoryRegistry (§17.5)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
+- `boards/` — local board list (`~/.config/riftpipe/boards.toml`), `riftpipe-board.toml`
+  name helper, and `riftpipe boards` CLI + `boards run` multi-board runner
+- `secrets` — device master key (OS keychain / `secret-tool` / 0600 file)
+  and `rpsealed1:` secret-file sealing for `boards`-managed dirs
 - `rows`   — rows-as-documents read helpers behind `riftpipe query` (scan
   `<table>/<id>/row.toml`, decode with `[[table]]` hints, filter/sort/limit)
 - `monitor/` — metrics (one-line status to a file for tmux; connection-kind detection), process (the in-memory `process` sidecar: size+hash for all RAM resources, §17.6)
@@ -243,14 +250,27 @@ kanban board uses in the browser.
   (`readFileBytes`/`writeFileBytes`); kanban attachments + a collaborative
   per-card sketch (per-writer stroke logs `canvas/<writer>.md`). Details:
   DESIGN §17.4, roadmap item 23; e2e `run-sketch.sh`, `run-image-merge.sh`.
+- **One tree per named board, board lists & key stores** (branch `named-boards`):
+  each board is its own riftpipe tree (with `riftpipe-board.toml` holding the
+  synced name). Native `riftpipe boards host|join|list|link|remove|run|status`
+  manages `~/.config/riftpipe/boards.toml` (0600) and syncs every listed board
+  in one `boards run` process (one OS thread and tokio runtime per board).
+  Secrets at rest are sealed with a device master key: native `src/secrets.rs`
+  (macOS Keychain / `secret-tool` / `<config>/keys/master`, `rpsealed1:`
+  XChaCha20-Poly1305) and browser `web/src/secrets.rs` (`riftpipe-secrets`
+  IndexedDB encrypted under a non-extractable WebCrypto AES-GCM key, holding
+  device/iroh/board secrets and the browser's board list). Kanban uses a
+  board switcher (`?b=<slug>`), New board / Add board, one live board per tab,
+  and an All view (`?view=all`, other boards' OPFS copies read-only).
 
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is
-  [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). The
-  board is a directory tree — `board.md` +
-  `tickets/<id>/{card.md, meta.toml, comments/*.md, attachments/*}` +
-  `events/<device>.jsonl` — synced by the tree/mesh protocol (`core::sync`:
-  `.md` as text CRDT, everything else whole-file LWW) in the browser and via
+  [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). Each
+  board is its own directory tree — `riftpipe-board.toml` + `board.md` +
+  `tickets/<id>/{card.md, row.toml, comments/*.md, attachments/*}` +
+  `votes.wal` + `events/<device>.jsonl` — synced by the tree/mesh protocol
+  (`core::sync`: `.md` as text CRDT, `row.toml` per-field, `.wal` append-only,
+  everything else whole-file LWW) in the browser and via `riftpipe boards run` /
   `riftpipe connect`; `share`/`join` folder mode syncs the same tree by
   `riftpipe.toml` (there `meta.toml` is `lww-record`). There is no server: the
   page's TypeScript (`board.ts`) reads/writes the files via the wasm file API;

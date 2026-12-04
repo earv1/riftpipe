@@ -899,6 +899,29 @@ over riftpipe's wasm file API). What remains:
     caps, same-tile edits pick a winner, no v6/v7 image interop, images not in
     `compare_hello` (repair within an anti-entropy interval); sketch: no redo,
     whole-stroke eraser, one canvas per card, undo only within a page session.
+24. **Generic `riftpipe boards` + sealed key stores** — *done* (branch
+    `named-boards`). Each board is its own riftpipe tree, with an optional
+    synced `riftpipe-board.toml` (`name = "…"`) at the root (`src/boards/`).
+    - **Native board list & runner (`src/boards/`):** `riftpipe boards
+      host|join|list|link|remove|run|status` manages `<config>/boards.toml`
+      (0600, `<config>` = `$RIFTPIPE_CONFIG_DIR` / `$XDG_CONFIG_HOME/riftpipe` /
+      `~/.config/riftpipe`), mapping local slugs to board dirs (defaulting to
+      `~/boards/<slug>/`). `riftpipe boards run` syncs every listed board in one
+      process (one OS thread and current-thread tokio runtime per board,
+      reporting status to `boards-run.json`).
+    - **Native key store (`src/secrets.rs`):** a device master key stored in
+      macOS Keychain (`/usr/bin/security`), freedesktop Secret Service
+      (`secret-tool` when a session bus is present), or an owner-only file
+      `<config>/keys/master` (containers / headless; overridable via
+      `RIFTPIPE_KEYSTORE=file|keychain`). Boards managed by `riftpipe boards`
+      carry `.riftpipe-sealed` and seal `.riftpipe-host`, `.device`, and
+      `auth.state` at rest as `rpsealed1:` (XChaCha20-Poly1305); plain
+      `riftpipe connect` keeps plaintext files.
+    - **Browser key store (`web/src/secrets.rs`):** `riftpipe-secrets`
+      IndexedDB holds the device signing seed, iroh endpoint key, hosted board
+      secrets, and the app's board list AES-GCM encrypted under a
+      non-extractable WebCrypto key (`keys/master`), with verify-before-delete
+      migration from `localStorage`.
 
 ## Deliberately NOT doing
 

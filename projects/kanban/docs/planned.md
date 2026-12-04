@@ -75,23 +75,29 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   API (`e2e/run-quarantine.sh`).
 - **Demos:** two/three-browser e2e flows over iroh + the gossip mesh
   (`e2e/run-iroh*.sh`).
-- **Multi-board / projects:** one synced tree holds every board, one project
-  per dir (`<project>/board.md`, `tickets/`, `votes.wal`, `events/`); there is
-  no top-level board. An old single board moves into a project on request (the
-  web app's *Move it into a project* banner, `riftboard migrate`; never on
-  load); the All view unions every project's columns. See the
-  [README](../README.md#projects-every-board-is-a-project).
-- **Per-project history:** `<project>/events/<device-id>.jsonl`, one log per
-  project; the tree-level `events/` carries only sign-in/access (`auth.*`)
-  events. Generic log-dir support lives in riftpipe-web (`web/src/events.rs`),
-  not in kanban code.
+- **One tree per named board & device board lists:** each board is its own
+  riftpipe tree (`riftpipe-board.toml` holds the synced name, `board.md`'s
+  title follows it; `tickets/`, `votes.wal`, `events/` live at the tree root).
+  The browser stores its board list and secrets in sealed IndexedDB
+  (`riftpipe-secrets`, encrypted under a non-extractable WebCrypto key), with a
+  board switcher (`?b=<slug>`), **New board** / **Add board**, one live board
+  per tab, and the **All** view (`?view=all`, reading other boards' OPFS copies
+  read-only). Native devices keep `~/.config/riftpipe/boards.toml` via
+  `riftpipe boards host|join|list|link|remove|run|status` (one OS thread per
+  board in `boards run`, secrets sealed under a device master key). See the
+  [README](../README.md#boards-one-tree-per-board).
+- **Per-board history:** `events/<device-id>.jsonl` at the board root.
+  Generic log-dir support lives in riftpipe-web (`web/src/events.rs`), not in
+  kanban code.
 - **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
   merge, so concurrent tag edits never clobber unless they touch the same
   tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark
   groomed" or `riftboard edit --groomed`.
-- **`riftboard` CLI:** a Deno CLI for coding agents (list/create/edit/move/
-  comment/tag a card, `project create`, `migrate`) over the same board code
-  the browser uses. See [`riftboard-cli.md`](riftboard-cli.md).
+- **`riftboard` CLI:** a Deno CLI for coding agents (`boards`, `list`, `show`,
+  `create`, `edit`, `move`, `done`/`reopen`, `tag`/`untag`, `comment`,
+  `rename`) over the same board code the browser uses, finding boards under
+  `~/boards/` or on `~/.config/riftpipe/boards.toml`. See
+  [`riftboard-cli.md`](riftboard-cli.md).
 
 The board is just files: `board.md` + `tickets/<id>/{card.md, row.toml,
 comments/*.md, attachments/*}` + `events/<device-id>.jsonl`. Prose (`card.md`,
@@ -179,8 +185,18 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
   over the generic file API in `src/fs.ts`) and deleted the Rust. `kanban-wasm`
   is now a thin passthrough linking `riftpipe-web`; `riftpipe-core`/`web` are
   app-blind.
-- **Project delete / slug rename** — move a card between projects, and a
-  rename primitive in riftpipe so a migration isn't delete + create.
+- **Several live boards in one browser tab:** today one tab holds one live
+  gossip session (switching boards reconnects) and the All view reads other
+  boards' OPFS copies read-only. Planned shape: turn `riftpipe-web`'s global
+  `ACTIVE` session (`gossip::set_active` / `clear_active`) and
+  `opfs::active_board()` into a `topic → session` map; pass a board/topic to
+  every file export (`readFileIn` already takes one); join several gossip
+  topics on one iroh endpoint; carry the topic in `riftpipe:file-changed`
+  details; and have `fsOf` give every board a writable fs so the All view
+  loses its read-only cards (plus browser-side board removal and OPFS cleanup).
+- **Move cards between boards / local slug rename:** moving a card across
+  boards or renaming a board's local slug after it is added (remove + add
+  again does it today).
 
 ### Out of scope (per the principle)
 

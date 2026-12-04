@@ -11,7 +11,11 @@ riftpipe/
   Cargo.toml            root package (native binary) + workspace [core], exclude [web]
   core/                 riftpipe-core — pure, wasm-safe, the single source of truth
   src/                  the native `riftpipe` binary (lib + main) — generic verbs only:
-                        share · join · connect · serve · signal · query
+                        share · join · connect · serve · signal · query · boards
+    boards/             local board list (`boards.toml`), `riftpipe-board.toml`
+                        name helper, `riftpipe boards` verbs + `boards run`
+    secrets.rs          device master key (OS keychain / `secret-tool` / 0600
+                        file) and `rpsealed1:` secret-file sealing
     net/                transport: Link + Sink/Source seams, iroh QUIC, WebRTC,
                         negotiate (caps ladder + NegotiatedSession/Link), secure
     crdt/               re-export shim over riftpipe_core::text
@@ -23,7 +27,8 @@ riftpipe/
     app/                generic runnables: host (static + SSE), signal relay
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,
                         own lockfile): links, gossip mesh, OPFS, tree sync,
-                        auth, the file API (file.rs) + synced event log (events.rs)
+                        auth, sealed IndexedDB (`secrets.rs`), the file API
+                        (`file.rs`) + synced event log (`events.rs`)
   projects/kanban/      the showcase app: SolidJS UI + board domain in TypeScript
                         (src/board.ts over the src/fs.ts file wrapper) + kanban-wasm
                         (wasm/ — a thin passthrough linking riftpipe-web into the
@@ -327,6 +332,28 @@ sequenceDiagram
     P->>R: GET again after 3 s — our entry gone means clobbered, so retry with backoff
     Note over P,G: total neighbor loss (Rejoin due) ⇒ want_peers ⇒ resolve again (≥ 30 s apart)
 ```
+
+## Multi-board & key stores
+
+Each board is its own riftpipe tree (with `riftpipe-board.toml` holding the
+synced name at the root). Every device keeps a local, never-synced board list
+and a key store that seals board and device secrets at rest:
+
+- **Browser:** `riftpipe-secrets` (IndexedDB, `web/src/secrets.rs`) encrypts the
+  board list and device/iroh/board secrets under a non-extractable WebCrypto
+  AES-GCM key; OPFS holds each board under `.boards/<topic>/`. One tab runs one
+  live gossip session at a time (the switcher reconnects); the All view reads
+  the other boards' OPFS copies read-only.
+- **Native:** `riftpipe boards` (`src/boards/`) manages
+  `~/.config/riftpipe/boards.toml` (0600) and syncs every listed board in one
+  `riftpipe boards run` process (one OS thread per board). Secrets in
+  `boards`-managed dirs are sealed at rest (`rpsealed1:`, `src/secrets.rs`)
+  under a device master key in the OS keychain, `secret-tool`, or
+  `<config>/keys/master`.
+
+Diagram generated from [`likec4/riftboard.likec4`](../likec4/riftboard.likec4):
+
+![riftboard architecture](diagrams/riftboard_architecture.png)
 
 ## Known seams & wrinkles
 
