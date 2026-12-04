@@ -1,17 +1,16 @@
-// riftboard — the kanban CLI for coding agents. Reads and writes a LOCAL board-tree dir (the one
-// a local `riftpipe connect <link> <dir>` keeps in sync); never talks to a server. Same domain
-// code as the web app (src/boardCore.ts), so it writes the exact files the browser writes.
+// riftboard — the kanban CLI for coding agents. Reads and writes LOCAL board dirs (the ones
+// `riftpipe boards run` keeps in sync); never talks to a server. Same domain code as the web app
+// (src/boardCore.ts), so it writes the exact files the browser writes.
 import { createBoard } from "../src/boardCore.ts";
-import { subdirFs } from "../src/boardFs.ts";
+import { BOARD_NAME_FILE } from "../src/boardName.ts";
 import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
-import { appendSection, type Card, DEFAULT_COLUMNS } from "../src/boardFormat.ts";
-import { isValidProjectSlug, parseColumnList } from "../src/projects.ts";
-import { VOTES_PATH } from "../src/votes.ts";
+import { appendSection, type Card } from "../src/boardFormat.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { flattenProject } from "../src/flatten.ts";
 import { denoFs } from "./denoFs.ts";
 import { resolveConfig } from "./config.ts";
+import { boardListPath, parseBoardList } from "./boardList.ts";
 
 export interface Io {
   env: Record<string, string | undefined>;
@@ -22,34 +21,30 @@ export interface Io {
   readConfig(path: string): string | null;
 }
 
-const USAGE = `riftboard — kanban CLI for coding agents (works on a local, riftpipe-synced board dir)
+const USAGE = `riftboard — kanban CLI for coding agents (works on local, riftpipe-synced board dirs)
 
 usage: riftboard [--dir <boards>] [--author <name>] [--json] <command> …
 
 read:
-  projects                                list the boards (one per project dir)
-  list [<project>…|--all] [filters] [--sort board|position|updated|title] [--desc] [--limit N]
+  boards                                  the boards on this device, by name
+  list [<board>…|--all] [filters] [--sort board|position|updated|title] [--desc] [--limit N]
        filters (all combine): --column C (repeat = any of)  --tag T / --no-tag T (repeat = all of)
                               --open | --done   --groomed (= --no-tag ungroomed) | --ungroomed
-  show <project> <id>                     a card with its description and comments
+  show <board> <id>                       a card with its description and comments
 write (need --author / RIFTBOARD_AUTHOR):
-  create <project> --title T [--column C] [--description D | --description-file F | --description-stdin]
+  create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
          [--add-tag T]… [--groomed]       new card; tagged #ungroomed unless --groomed
-  edit <project> <id> [--title T] [--description D | --description-file F | --description-stdin]
+  edit <board> <id> [--title T] [--description D | --description-file F | --description-stdin]
          [--append TEXT | --append-file F | --append-stdin] [--section HEADING]
          [--add-tag T]… [--remove-tag T]… [--groomed | --ungroomed] [--column C] [--done | --open]
-  move <project> <id> <column>
-  done <project> <id>     reopen <project> <id>
-  tag <project> <id> <tag>…     untag <project> <id> <tag>…
-  comment <project> <id> (<text> | --file F | --stdin)
-projects (need --author too):
-  project create <slug> [--title T] [--columns Todo,Doing,Done]   a new board (e.g. for a new repo)
-  project rename <slug> --title T         change a board's title (its slug never changes)
-  migrate                                 move an old single board at the tree root into a project
-                                          (run it on ONE device, while that device is synced)
+  move <board> <id> <column>
+  done <board> <id>     reopen <board> <id>
+  tag <board> <id> <tag>…     untag <board> <id> <tag>…
+  comment <board> <id> (<text> | --file F | --stdin)
+  rename <board> --name N                 change a board's name (synced: every device sees it)
   flatten <slug> [--tree <dir>]   move project <slug> to the tree root — ONE device, while synced, after every peer is upgraded
 
-dir:    --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards
+dir:    the folder holding one folder per board: --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards. Boards on riftpipe's list (~/.config/riftpipe/boards.toml) are found wherever they live.
 author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file`;
 
 function printUsage(out: (s: string) => void): void {
@@ -64,6 +59,7 @@ interface Flags {
   sort?: string;
   limit?: string;
   title?: string;
+  name?: string;
   description?: string;
   descriptionFile?: string;
   append?: string;
@@ -99,6 +95,7 @@ const FLAG_KEY: Record<string, keyof Flags> = {
   sort: "sort",
   limit: "limit",
   title: "title",
+  name: "name",
   description: "description",
   "description-file": "descriptionFile",
   append: "append",
@@ -131,6 +128,7 @@ const VALUE_FLAGS = new Set([
   "sort",
   "limit",
   "title",
+  "name",
   "description",
   "description-file",
   "append",
@@ -206,10 +204,10 @@ class UsageError extends Error {}
 type Board = ReturnType<typeof createBoard>;
 type Fs = ReturnType<typeof denoFs>;
 
-/** `<project>`'s mtime-derived `updated` (ISO), or `null` if neither file has one. */
-async function cardUpdated(fs: Fs, project: string, id: string): Promise<string | null> {
-  const a = await fs.mtime(`${project}/tickets/${id}/card.md`);
-  const b = await fs.mtime(`${project}/tickets/${id}/row.toml`);
+/** `slug`'s mtime-derived `updated` (ISO), or `null` if neither file has one. */
+async function cardUpdated(bfs: Fs, id: string): Promise<string | null> {
+  const a = await bfs.mtime(`tickets/${id}/card.md`);
+  const b = await bfs.mtime(`tickets/${id}/row.toml`);
   const vals = [a, b].filter((v): v is number => v !== null);
   return vals.length === 0 ? null : new Date(Math.max(...vals)).toISOString();
 }
@@ -233,108 +231,147 @@ export async function run(argv: string[], io: Io): Promise<number> {
   }
 
   const resolved = resolveConfig({ dir: flags.dir, author: flags.author }, io.env, io.readConfig);
+  const listEntries = parseBoardList(io.readConfig(boardListPath(io.env)) ?? "");
+  const listBySlug = new Map(listEntries.map((e) => [e.slug, e]));
   const usingTree = command === "flatten" && flags.tree !== undefined;
-  const targetDir = usingTree ? flags.tree! : resolved.dir;
-  try {
-    const st = await Deno.stat(targetDir);
-    if (usingTree && !st.isDirectory) {
-      io.err(`riftboard: no such directory ${targetDir}`);
+  let dirExists = false;
+  if (usingTree) {
+    try {
+      const st = await Deno.stat(flags.tree!);
+      if (!st.isDirectory) {
+        io.err(`riftboard: no such directory ${flags.tree!}`);
+        return 1;
+      }
+    } catch {
+      io.err(`riftboard: no such directory ${flags.tree!}`);
       return 1;
     }
-  } catch {
-    if (usingTree) {
-      io.err(`riftboard: no such directory ${targetDir}`);
-    } else {
-      io.err(
-        `riftboard: ${resolved.dir} doesn't exist — start the local sync copy first (riftpipe connect '<share-link>' ${resolved.dir}; see docs/riftboard-cli.md)`,
-      );
+  } else {
+    try {
+      dirExists = (await Deno.stat(resolved.dir)).isDirectory;
+    } catch {
+      dirExists = false;
     }
-    return 1;
+    if (!dirExists && listEntries.length === 0) {
+      io.err(
+        `riftboard: ${resolved.dir} doesn't exist — add a board first (riftpipe boards host|join, then riftpipe boards run; see docs/riftboard-cli.md)`,
+      );
+      return 1;
+    }
   }
 
-  const fs = denoFs(resolved.dir);
+  const isBoardDir = async (dir: string): Promise<boolean> => {
+    for (const f of ["board.md", BOARD_NAME_FILE]) {
+      try {
+        if ((await Deno.stat(`${dir}/${f}`)).isFile) return true;
+      } catch { /* absent */ }
+    }
+    return false;
+  };
+
+  let cachedBoards: { slug: string; dir: string }[] | null = null;
+  const knownBoards = async (): Promise<{ slug: string; dir: string }[]> => {
+    if (cachedBoards) return cachedBoards;
+    const bySlug = new Map<string, string>();
+    if (dirExists) {
+      for await (const entry of Deno.readDir(resolved.dir)) {
+        if (!entry.isDirectory || entry.name.startsWith(".")) continue;
+        const sub = `${resolved.dir}/${entry.name}`;
+        if (await isBoardDir(sub)) bySlug.set(entry.name, sub);
+      }
+    }
+    for (const e of listEntries) bySlug.set(e.slug, e.dir);
+    cachedBoards = [...bySlug.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([slug, dir]) => ({ slug, dir }));
+    return cachedBoards;
+  };
+
+  const dirOf = (slug: string): string => {
+    const found = cachedBoards?.find((b) => b.slug === slug) ?? listBySlug.get(slug);
+    return found ? found.dir : `${resolved.dir}/${slug}`;
+  };
+
+  const fsCache = new Map<string, Fs>();
+  const fsOf = (slug: string): Fs => {
+    let f = fsCache.get(slug);
+    if (!f) {
+      f = denoFs(dirOf(slug));
+      fsCache.set(slug, f);
+    }
+    return f;
+  };
   const author = resolved.author;
   const needAuthor = (): string => {
     if (!author) throw new Error("set --author, RIFTBOARD_AUTHOR or author in the config — writes are attributed");
     return author;
   };
-  const logEvent = author
-    ? cliEventLogger(
-      fs,
-      await deviceIdFor(author, await installId(io.env)),
-      author,
-      (rel, fn) => withFileLock(`${resolved.dir}/${rel}`, fn),
-    )
-    : async (): Promise<void> => {
-      needAuthor();
-    };
+  let cachedDevice: string | null = null;
+  const loggerCache = new Map<string, ReturnType<typeof cliEventLogger>>();
+  const logEvent = async (kind: string, data: Record<string, unknown>, slug: string): Promise<void> => {
+    const auth = needAuthor();
+    let logger = loggerCache.get(slug);
+    if (!logger) {
+      cachedDevice ??= await deviceIdFor(auth, await installId(io.env));
+      const d = dirOf(slug);
+      logger = cliEventLogger(fsOf(slug), cachedDevice, auth, (rel, fn) => withFileLock(`${d}/${rel}`, fn));
+      loggerCache.set(slug, logger);
+    }
+    await logger(kind, data, "");
+  };
   const board = createBoard({
-    fs,
-    fsOf: (p) => {
-      if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
-      return subdirFs(fs, p);
-    },
+    fs: denoFs(resolved.dir),
+    fsOf,
     boardId: () => "riftboard",
     logEvent,
   });
 
-  /** `name` checked against the known projects, else throws. */
-  const project = async (name: string): Promise<string> => {
-    const slugs = (await board.listProjects()).map((p) => p.slug);
-    if (!slugs.includes(name)) throw new Error(`no project “${name}” in ${resolved.dir} (riftboard projects lists them)`);
+  /** `name` checked against the known boards, else throws. */
+  const checkBoard = async (name: string): Promise<string> => {
+    const slugs = (await knownBoards()).map((b) => b.slug);
+    if (!slugs.includes(name)) throw new Error(`no board “${name}” on this device (riftboard boards lists them)`);
     return name;
   };
 
-  /** If the tree root still has an old single board, warn (once) that `migrate` would move it. */
-  const warnRootBoard = async (): Promise<void> => {
-    const hasBoard = (await fs.read("board.md")) !== null;
-    const hasTickets = (await fs.list("tickets")).length > 0;
-    if (hasBoard || hasTickets) {
-      io.err(
-        `riftboard: an old single board is at the tree root — move it into a project with "riftboard migrate" (on one device, while it is synced) or the web app's "Move it into a project"`,
-      );
-    }
-  };
-
-  /** Every card of `projects`, as `CardRow`s, plus each project's column order. */
-  const loadRows = async (projects: string[]): Promise<{ rows: CardRow[]; columnOrder: Record<string, string[]> }> => {
+  /** Every card of `boards`, as `CardRow`s, plus each board's column order. */
+  const loadRows = async (boards: string[]): Promise<{ rows: CardRow[]; columnOrder: Record<string, string[]> }> => {
     const rows: CardRow[] = [];
     const columnOrder: Record<string, string[]> = {};
-    for (const p of projects) {
+    for (const p of boards) {
       const b = await board.getBoard(p);
       columnOrder[p] = b.columns;
-      for (const card of b.cards) rows.push({ ...card, project: p, updated: await cardUpdated(fs, p, card.id) });
+      for (const card of b.cards) rows.push({ ...card, project: p, updated: await cardUpdated(fsOf(p), card.id) });
     }
     return { rows, columnOrder };
   };
 
-  const card = async (projectName: string, id: string) => {
-    const detail = await board.getCardDetail(projectName, id);
-    if (!detail) throw new Error(`no card ${id} in ${projectName}`);
+  const card = async (boardSlug: string, id: string) => {
+    const detail = await board.getCardDetail(boardSlug, id);
+    if (!detail) throw new Error(`no card ${id} in ${boardSlug}`);
     return detail;
   };
 
   /** Print the result of a write command: `formatCardLine`, or `cardJson` with `--json`. */
-  const printCard = async (projectName: string, c: Card): Promise<void> => {
-    const updated = await cardUpdated(fs, projectName, c.id);
-    const row: CardRow = { ...c, project: projectName, updated };
+  const printCard = async (boardSlug: string, c: Card): Promise<void> => {
+    const updated = await cardUpdated(fsOf(boardSlug), c.id);
+    const row: CardRow = { ...c, project: boardSlug, updated };
     io.out(flags.json ? JSON.stringify(cardJson(row)) : formatCardLine(row));
   };
 
   /** Print a card like `show`: its description and comments, or JSON with `--json`. */
-  const printShow = async (projectName: string, id: string): Promise<void> => {
-    const detail = await card(projectName, id);
-    const updated = await cardUpdated(fs, projectName, id);
+  const printShow = async (boardSlug: string, id: string): Promise<void> => {
+    const detail = await card(boardSlug, id);
+    const updated = await cardUpdated(fsOf(boardSlug), id);
     if (flags.json) {
       io.out(JSON.stringify({
-        ...cardJson({ ...detail, project: projectName, updated }),
+        ...cardJson({ ...detail, project: boardSlug, updated }),
         description: detail.description,
         comments: detail.comments.map((c) => ({ id: c.id, author: c.author, ts: c.ts, text: c.text })),
         attachments: detail.attachments.map((a) => a.name),
       }));
       return;
     }
-    io.out(`${projectName}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}`);
+    io.out(`${boardSlug}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}`);
     io.out(`# ${detail.title}`);
     io.out(detail.tags.length ? `tags: ${detail.tags.map((t) => "#" + t).join(" ")}` : "tags: (none)");
     io.out(`updated: ${updated ?? "unknown"}`);
@@ -353,21 +390,20 @@ export async function run(argv: string[], io: Io): Promise<number> {
   try {
     const code = await (async (): Promise<number> => {
       switch (command) {
-        case "projects": {
-          await warnRootBoard();
-          for (const p of await board.listProjects()) {
-            const b = await board.getBoard(p.slug);
+        case "boards": {
+          for (const { slug } of await knownBoards()) {
+            const b = await board.getBoard(slug);
+            const name = (await board.boardName(slug)) ?? slug;
             const open = b.cards.filter((c) => !c.done).length;
             if (flags.json) {
-              io.out(JSON.stringify({ project: p.slug, title: p.title, columns: b.columns, cards: b.cards.length, open }));
+              io.out(JSON.stringify({ board: slug, name, columns: b.columns, cards: b.cards.length, open }));
             } else {
-              io.out(`${p.slug.padEnd(20)} ${p.title}  (${b.cards.length} cards, ${open} open)`);
+              io.out(`${slug.padEnd(20)} ${name}  (${b.cards.length} cards, ${open} open)`);
             }
           }
           return 0;
         }
         case "list": {
-          await warnRootBoard();
           if (flags.done && flags.open) throw new UsageError("--done and --open can't both be given");
           const sortBy = flags.sort ?? "board";
           if (!["board", "position", "updated", "title"].includes(sortBy)) throw new UsageError(`invalid --sort "${flags.sort}"`);
@@ -378,10 +414,10 @@ export async function run(argv: string[], io: Io): Promise<number> {
           }
 
           let chosen: string[];
-          if (flags.all || rest.length === 0) chosen = (await board.listProjects()).map((p) => p.slug);
+          if (flags.all || rest.length === 0) chosen = (await knownBoards()).map((b) => b.slug);
           else {
             chosen = [];
-            for (const p of rest) chosen.push(await project(p));
+            for (const p of rest) chosen.push(await checkBoard(p));
           }
 
           const { rows, columnOrder } = await loadRows(chosen);
@@ -399,17 +435,17 @@ export async function run(argv: string[], io: Io): Promise<number> {
           return 0;
         }
         case "show": {
-          const [projectName, id] = rest;
-          if (!projectName || !id) throw new UsageError("show needs <project> <id>");
-          await project(projectName);
-          await printShow(projectName, id);
+          const [boardSlug, id] = rest;
+          if (!boardSlug || !id) throw new UsageError("show needs <board> <id>");
+          await checkBoard(boardSlug);
+          await printShow(boardSlug, id);
           return 0;
         }
         case "create": {
-          const [projectName] = rest;
-          if (!projectName) throw new UsageError("create needs <project>");
+          const [boardSlug] = rest;
+          if (!boardSlug) throw new UsageError("create needs <board>");
           needAuthor();
-          await project(projectName);
+          await checkBoard(boardSlug);
           if (flags.title === undefined) throw new UsageError("create needs --title");
           const descSources = [flags.description !== undefined, flags.descriptionFile !== undefined, flags.descriptionStdin].filter(Boolean).length;
           if (descSources > 1) throw new UsageError("give at most one of --description / --description-file / --description-stdin");
@@ -420,66 +456,71 @@ export async function run(argv: string[], io: Io): Promise<number> {
             : flags.descriptionStdin
             ? await io.readStdin()
             : "";
-          const b = await board.getBoard(projectName);
+          const b = await board.getBoard(boardSlug);
           const column = flags.column[0];
           if (column !== undefined && !b.columns.includes(column)) {
             throw new Error(`no column “${column}” (columns: ${b.columns.join(", ")})`);
           }
           const tags = flags.groomed ? flags.addTag : [...flags.addTag, UNGROOMED];
-          const created = await board.addCard(projectName, column ?? b.columns[0], flags.title, { tags, description });
-          await printCard(projectName, created);
+          await board.backfillBoardName(boardSlug);
+          const created = await board.addCard(boardSlug, column ?? b.columns[0], flags.title, { tags, description });
+          await printCard(boardSlug, created);
           return 0;
         }
         case "move": {
-          const [projectName, id, column] = rest;
-          if (!projectName || !id || !column) throw new UsageError("move needs <project> <id> <column>");
+          const [boardSlug, id, column] = rest;
+          if (!boardSlug || !id || !column) throw new UsageError("move needs <board> <id> <column>");
           needAuthor();
-          await project(projectName);
-          const moved = await board.moveCard(projectName, id, column);
-          await printCard(projectName, moved);
+          await checkBoard(boardSlug);
+          await board.backfillBoardName(boardSlug);
+          const moved = await board.moveCard(boardSlug, id, column);
+          await printCard(boardSlug, moved);
           return 0;
         }
         case "done":
         case "reopen": {
-          const [projectName, id] = rest;
-          if (!projectName || !id) throw new UsageError(`${command} needs <project> <id>`);
+          const [boardSlug, id] = rest;
+          if (!boardSlug || !id) throw new UsageError(`${command} needs <board> <id>`);
           needAuthor();
-          await project(projectName);
-          await card(projectName, id);
-          const patched = await board.patchCard(projectName, id, { done: command === "done" });
-          await printCard(projectName, patched);
+          await checkBoard(boardSlug);
+          await card(boardSlug, id);
+          await board.backfillBoardName(boardSlug);
+          const patched = await board.patchCard(boardSlug, id, { done: command === "done" });
+          await printCard(boardSlug, patched);
           return 0;
         }
         case "tag":
         case "untag": {
-          const [projectName, id, ...tags] = rest;
-          if (!projectName || !id || tags.length === 0) throw new UsageError(`${command} needs <project> <id> <tag>…`);
+          const [boardSlug, id, ...tags] = rest;
+          if (!boardSlug || !id || tags.length === 0) throw new UsageError(`${command} needs <board> <id> <tag>…`);
           needAuthor();
-          await project(projectName);
+          await checkBoard(boardSlug);
+          await board.backfillBoardName(boardSlug);
           const tagged = command === "tag"
-            ? await board.setTags(projectName, id, tags, [])
-            : await board.setTags(projectName, id, [], tags);
-          await printCard(projectName, tagged);
+            ? await board.setTags(boardSlug, id, tags, [])
+            : await board.setTags(boardSlug, id, [], tags);
+          await printCard(boardSlug, tagged);
           return 0;
         }
         case "comment": {
-          const [projectName, id, ...textWords] = rest;
-          if (!projectName || !id) throw new UsageError("comment needs <project> <id> (<text> | --file F | --stdin)");
+          const [boardSlug, id, ...textWords] = rest;
+          if (!boardSlug || !id) throw new UsageError("comment needs <board> <id> (<text> | --file F | --stdin)");
           const literal = textWords.join(" ");
           const sources = [literal !== "", flags.file !== undefined, flags.stdin].filter(Boolean).length;
           if (sources > 1) throw new UsageError("give exactly one of <text>, --file, --stdin");
           if (sources === 0) throw new UsageError("comment needs <text>, --file or --stdin");
           const text = literal !== "" ? literal : flags.file !== undefined ? await io.readFile(flags.file) : await io.readStdin();
           const authorName = needAuthor();
-          await project(projectName);
-          await card(projectName, id);
-          await board.addComment(projectName, id, text, authorName);
-          io.out(`commented on ${projectName}/${id}`);
+          await checkBoard(boardSlug);
+          await card(boardSlug, id);
+          await board.backfillBoardName(boardSlug);
+          await board.addComment(boardSlug, id, text, authorName);
+          io.out(`commented on ${boardSlug}/${id}`);
           return 0;
         }
         case "edit": {
-          const [projectName, id] = rest;
-          if (!projectName || !id) throw new UsageError("edit needs <project> <id>");
+          const [boardSlug, id] = rest;
+          if (!boardSlug || !id) throw new UsageError("edit needs <board> <id>");
           const column = flags.column[0];
           const hasChange = flags.title !== undefined || flags.description !== undefined ||
             flags.descriptionFile !== undefined || flags.descriptionStdin || flags.append !== undefined ||
@@ -508,12 +549,12 @@ export async function run(argv: string[], io: Io): Promise<number> {
           cleanTags(addTags);
           cleanTags(removeTags);
           needAuthor();
-          await project(projectName);
-          const b = await board.getBoard(projectName);
+          await checkBoard(boardSlug);
+          const b = await board.getBoard(boardSlug);
           if (column !== undefined && !b.columns.includes(column)) {
             throw new Error(`no column “${column}” (columns: ${b.columns.join(", ")})`);
           }
-          await card(projectName, id);
+          await card(boardSlug, id);
 
           // Slow input (a file, an agent's piped output) first; the card is re-read when the edit
           // runs, so a browser edit synced meanwhile isn't reverted.
@@ -535,7 +576,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
             const base = replaced === undefined ? current : replaced.replace(/\s+$/, "");
             return appended === undefined ? base : appendSection(base, appended, flags.section);
           };
-          await board.editCard(projectName, id, {
+          await board.backfillBoardName(boardSlug);
+          await board.editCard(boardSlug, id, {
             title: flags.title?.trim(),
             description,
             column,
@@ -545,43 +587,25 @@ export async function run(argv: string[], io: Io): Promise<number> {
           });
 
           await board.flushPendingEdits();
-          await printShow(projectName, id);
+          await printShow(boardSlug, id);
           return 0;
         }
-        case "migrate": {
+        case "rename": {
+          const [slug] = rest;
+          if (!slug) throw new UsageError("rename needs <board>");
+          if (flags.name === undefined) throw new UsageError("rename needs --name");
           needAuthor();
-          const r = await board.migrateRootBoard();
-          if (flags.json) {
-            io.out(JSON.stringify(
-              r
-                ? { project: r.slug, cards: r.cards, alreadyMoved: r.alreadyMoved, orphans: r.orphans, left: r.left }
-                : { project: null, cards: 0, alreadyMoved: 0, orphans: 0, left: [] },
-            ));
-            return 0;
-          }
-          const n = (k: number) => `${k} card${k === 1 ? "" : "s"}`;
-          if (r) {
-            if (r.slug !== null) io.out(`migrated the root board into ${r.slug} (${n(r.cards)})`);
-            if (r.alreadyMoved > 0) io.out(`${n(r.alreadyMoved)} already in a project: removed the root copy only`);
-            if (r.orphans > 0) io.out(`removed the leftover files of ${n(r.orphans)} deleted before`);
-            if (r.left.length > 0) {
-              io.out(`left at the tree root (no root board.md names a project, and projects exist): ${r.left.join(", ")}`);
-            }
-            if ((await fs.read(VOTES_PATH)) !== null) {
-              io.out(
-                "root votes.wal left in place (its votes aren't carried over by the CLI — open the board in the web app to carry them)",
-              );
-            }
-          } else {
-            io.out("nothing to migrate");
-          }
+          await checkBoard(slug);
+          const name = await board.renameBoard(slug, flags.name);
+          if (flags.json) io.out(JSON.stringify({ board: slug, name }));
+          else io.out(`renamed ${slug} to “${name}”`);
           return 0;
         }
         case "flatten": {
           if (rest.length !== 1 || !rest[0]) throw new UsageError("flatten needs <slug>");
           const [slug] = rest;
           const treeAuthor = needAuthor();
-          const treeDir = flags.tree ?? resolved.dir;
+          const treeDir = flags.tree ?? listBySlug.get(slug)?.dir ?? `${resolved.dir}/${slug}`;
           const treeFs = denoFs(treeDir);
           const treeLog = cliEventLogger(
             treeFs,
@@ -602,32 +626,6 @@ export async function run(argv: string[], io: Io): Promise<number> {
             return 1;
           }
           return 0;
-        }
-        case "project": {
-          const sub = rest[0];
-          const slug = rest[1];
-          if (sub === "create") {
-            if (!slug) throw new UsageError("project create needs <slug>");
-            needAuthor();
-            const columns = flags.columns !== undefined ? parseColumnList(flags.columns) : DEFAULT_COLUMNS;
-            await board.createProject(slug, flags.title ?? "", columns);
-            const title = (flags.title ?? "").trim() || slug;
-            if (flags.json) io.out(JSON.stringify({ project: slug, title, columns }));
-            else io.out(`created ${slug}  “${title}”  columns: ${columns.join(", ")}`);
-            return 0;
-          }
-          if (sub === "rename") {
-            if (!slug) throw new UsageError("project rename needs <slug>");
-            needAuthor();
-            await project(slug);
-            if (flags.title === undefined || flags.title.trim() === "") throw new UsageError("project rename needs --title");
-            const title = flags.title.trim();
-            await board.renameProject(slug, title);
-            if (flags.json) io.out(JSON.stringify({ project: slug, title }));
-            else io.out(`renamed ${slug} → “${title}”`);
-            return 0;
-          }
-          throw new UsageError(`project needs a sub-command (create, rename)`);
         }
         default:
           throw new UsageError(`unknown command "${command}"`);

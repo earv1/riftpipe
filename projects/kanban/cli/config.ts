@@ -9,7 +9,7 @@ export interface Resolved {
 }
 
 /** Strip one pair of surrounding `"` and unescape `\\`, `\"` (the config's only quoting rules). */
-function unquote(raw: string): string {
+export function unquote(raw: string): string {
   const s = raw.trim();
   const inner = s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s;
   return inner.replace(/\\(["\\])/g, "$1");
@@ -22,7 +22,8 @@ function expandHome(p: string, home: string | undefined): string {
 }
 
 /** Where riftboard works and as whom: --dir / --author flags, then RIFTBOARD_DIR /
- *  RIFTBOARD_AUTHOR, then the config file (`dir = "…"`, `author = "…"`), then dir = ~/boards. */
+ *  RIFTBOARD_AUTHOR, then the config file (`dir = "…"`, `author = "…"`), then dir = ~/boards
+ *  (the folder holding one folder per board). */
 export function resolveConfig(
   flags: { dir?: string; author?: string },
   env: Record<string, string | undefined>,

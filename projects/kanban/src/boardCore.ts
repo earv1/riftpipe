@@ -30,6 +30,7 @@ import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 import { isValidProjectSlug, migrationSlug, projectPath, retitleBoardMd, RESERVED_PROJECT_NAMES } from "./projects.ts";
 import { VOTES_PATH } from "./votes.ts";
 import { cleanTags, tagChanges, tagRowFields } from "./tags.ts";
+import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
@@ -485,6 +486,52 @@ export function createBoard(deps: BoardDeps) {
     return out;
   };
 
+  /** A board's display name: `riftpipe-board.toml`, else `board.md`'s heading, else null. */
+  const boardName = async (project: string): Promise<string | null> => {
+    const bfs = deps.fsOf(project);
+    const toml = await bfs.read(BOARD_NAME_FILE);
+    if (toml !== null) {
+      const parsed = parseBoardName(toml);
+      if (parsed !== null) return parsed;
+    }
+    const md = await bfs.read("board.md");
+    return md === null ? null : firstHeading(md);
+  };
+
+  /** Write `riftpipe-board.toml` from `board.md`'s title when the toml is absent and not deleted. */
+  const backfillBoardName = async (project: string): Promise<boolean> => {
+    const bfs = deps.fsOf(project);
+    if ((await bfs.isFile(BOARD_NAME_FILE)) || (await bfs.isDeleted(BOARD_NAME_FILE))) return false;
+    const md = await bfs.read("board.md");
+    const title = md === null ? null : firstHeading(md);
+    if (title === null) return false;
+    await bfs.write(BOARD_NAME_FILE, boardNameToml(cleanBoardName(title)));
+    return true;
+  };
+
+  /** Rename a board: update `riftpipe-board.toml`, retitle `board.md` if present, log `board.rename`. */
+  const renameBoard = async (project: string, raw: string): Promise<string> => {
+    const name = cleanBoardName(raw);
+    const bfs = deps.fsOf(project);
+    await bfs.write(BOARD_NAME_FILE, boardNameToml(name));
+    const md = await bfs.read("board.md");
+    if (md !== null) await bfs.write("board.md", retitleBoardMd(md, name));
+    await deps.logEvent("board.rename", { name }, project);
+    return name;
+  };
+
+  /** Initialize a new board: write `riftpipe-board.toml`, `board.md` if absent, log `board.create`. */
+  const initBoard = async (project: string, raw: string, columns: string[] = DEFAULT_COLUMNS): Promise<string> => {
+    const name = cleanBoardName(raw);
+    const bfs = deps.fsOf(project);
+    await bfs.write(BOARD_NAME_FILE, boardNameToml(name));
+    if ((await bfs.read("board.md")) === null) {
+      await bfs.write("board.md", boardMd(name, columns));
+    }
+    await deps.logEvent("board.create", { name, columns }, project);
+    return name;
+  };
+
   /** Root ticket ids of an old single board (`tickets/<id>/`). */
   const rootTicketIds = async (): Promise<string[]> =>
     (await fs.list("tickets")).filter((n) => !n.startsWith(".") && isValidId(n));
@@ -598,6 +645,10 @@ export function createBoard(deps: BoardDeps) {
     createProject,
     renameProject,
     getAllBoards,
+    boardName,
+    backfillBoardName,
+    renameBoard,
+    initBoard,
     hasRootBoard,
     migrateRootBoard,
   };
