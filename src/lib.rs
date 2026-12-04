@@ -14,6 +14,8 @@
 //!   rows      rows-as-documents read helpers (`riftpipe query`): scan
 //!             `<table>/<id>/row.toml`, decode with `[[table]]` hints
 //!   monitor/  observability helpers: metrics + the in-memory `process` file
+//!   secrets   secrets at rest: the device master key in the OS key store and
+//!             files sealed with it (`rpsealed1:`)
 //!   app/      runnable servers on top of the plumbing: generic HTTP hosting
 //!             (static + SSE change events) and the WebRTC signaling relay
 
@@ -23,4 +25,9 @@ pub mod crdt;
 pub mod monitor;
 pub mod net;
 pub mod rows;
+pub mod secrets;
 pub mod sync;
+
+/// Unit tests that set RIFTPIPE_CONFIG_DIR or RIFTPIPE_KEYSTORE (process-wide) hold this.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -43,6 +43,9 @@ const TOPIC_CONTEXT: &str = "riftpipe board topic v1";
 const EPOCH_CONTENT_CONTEXT: &str = "riftpipe epoch content v1";
 const AEAD_CONTEXT: &str = "riftpipe mesh aead v1";
 const RENDEZVOUS_AEAD_CONTEXT: &str = "riftpipe board rendezvous aead v1";
+/// Context for sealing this device's secret files at rest under its master key
+/// (`riftpipe::secrets`), so the master key never doubles as any mesh key.
+pub const LOCAL_SECRETS_CONTEXT: &str = "riftpipe local secrets v1";
 
 /// A fresh random board secret. The caller persists it (a host, so the topic is
 /// stable across restarts) or reads it from a share link (a joiner).
@@ -87,6 +90,14 @@ impl MeshCipher {
     /// the mesh-frame AEAD key derived from the same secret.
     pub fn from_rendezvous(secret: &[u8; SECRET_LEN]) -> Self {
         let key = blake3::derive_key(RENDEZVOUS_AEAD_CONTEXT, secret);
+        let cipher = XChaCha20Poly1305::new(&Key::from(key));
+        MeshCipher { cipher }
+    }
+
+    /// Cipher for secrets sealed at rest on this device: a domain-separated KDF of
+    /// the device master key held in the OS key store.
+    pub fn from_local_key(key: &[u8; SECRET_LEN]) -> Self {
+        let key = blake3::derive_key(LOCAL_SECRETS_CONTEXT, key);
         let cipher = XChaCha20Poly1305::new(&Key::from(key));
         MeshCipher { cipher }
     }
@@ -216,6 +227,21 @@ mod tests {
         assert!(
             MeshCipher::from_secret(&k).open(&sealed).is_none(),
             "epoch content key and board secret key must differ even for the same bytes"
+        );
+    }
+
+    #[test]
+    fn local_key_cipher_roundtrips_and_another_key_cannot_open() {
+        let key = [11u8; SECRET_LEN];
+        let sealed = MeshCipher::from_local_key(&key).seal(b"host file");
+        assert_eq!(MeshCipher::from_local_key(&key).open(&sealed).as_deref(), Some(&b"host file"[..]));
+        assert!(
+            MeshCipher::from_local_key(&[12u8; SECRET_LEN]).open(&sealed).is_none(),
+            "another master key must not open it"
+        );
+        assert!(
+            MeshCipher::from_secret(&key).open(&sealed).is_none(),
+            "the local-secrets key is domain-separated from the mesh key"
         );
     }
 }
