@@ -119,8 +119,10 @@ The new link, to bookmark everywhere. It adds `?b=riftpipe`, so a device lists t
 $K riftpipe boards link riftpipe --web https://riftboard.rat-catfish.ts.net
 ```
 
-The peer still prints the bare ticket to its log on start (known issue, riftpipe/tk_45a1c825). That's harmless
-while access stays restricted.
+Image 7's peer still prints the bare ticket to its log on start (riftpipe/tk_45a1c825, fixed in later builds: the
+peer logs only `[mesh] board <8 hex> host id …`, and `boards link` is the one place that prints the ticket). That's
+harmless while access stays restricted, but the log (and loki) keeps it: once a build with the fix runs, rotate the
+link if the log may have leaked.
 
 ## 3. This laptop
 

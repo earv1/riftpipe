@@ -38,7 +38,7 @@ case "${1:-}" in
     build
     mkdir -p "$DIR"
     echo "== hosting $DIR — share the printed ticket, then append to *.wal logs here"
-    exec "$BIN" connect --accept "$DIR"
+    exec "$BIN" connect --accept "$DIR" --print-ticket
     ;;
   join)
     LINK="${2:?usage: ./db.sh join <ticket|share-link|connection-id> <dir> [-- extra flags]}"

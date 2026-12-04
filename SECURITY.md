@@ -54,6 +54,14 @@ property that makes a URL an acceptable place to put a secret at all).
 Possession of that link is **full read + write**. There is no invite step, no
 approval, no viewer/editor distinction — yet.
 
+**Logs never carry it.** A peer's output is a log (a pod log, a launchd/systemd
+journal, loki), so `connect --accept`, `share`, `connect <link>` and `boards run`
+name a board by its **fingerprint** (the first 8 hex of the topic, below) and the
+host's public EndpointId, never by the ticket. The ticket goes to the owner-only
+`<dir>.ticket` sidecar (sealed for a board `riftpipe boards` manages); it is printed
+only on request: `riftpipe boards link <slug>`, or `--print-ticket` on `share` /
+`connect --accept` (the npm wrapper passes it, since it hands the ticket to its caller).
+
 ### The rendezvous id is derived from the secret
 
 A board is an [iroh-gossip](https://github.com/n0-computer/iroh-gossip) topic, and

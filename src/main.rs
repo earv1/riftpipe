@@ -46,6 +46,9 @@ struct Opts {
     /// `connect` only: `--direct-dht` — also put/get the board record on the
     /// BitTorrent DHT directly (client-only node; off by default).
     direct_dht: bool,
+    /// `share` / `connect --accept` only: also print the ticket to stderr. Off by default: the
+    /// ticket carries the board secret, and stderr ends up in logs (`<dir>.ticket` has it).
+    print_ticket: bool,
 }
 
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
@@ -68,6 +71,7 @@ fn parse(args: &[String]) -> Opts {
         discovery: None,
         pkarr_relays: Vec::new(),
         direct_dht: false,
+        print_ticket: false,
     };
     let mut i = 2;
     while i < args.len() {
@@ -78,6 +82,7 @@ fn parse(args: &[String]) -> Opts {
             "--restricted" => o.restricted = true,
             "--new-board" => o.new_board = true,
             "--direct-dht" => o.direct_dht = true,
+            "--print-ticket" => o.print_ticket = true,
             "--grant" => {
                 if let Some(v) = args.get(i + 1).cloned() {
                     o.grant.push(v);
@@ -392,7 +397,7 @@ async fn main() {
                         eprintln!("[riftpipe] share failed: {e}");
                     }
                 }
-                None => eprintln!("usage: riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]"),
+                None => eprintln!("usage: riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]"),
             }
         }
         "join" => {
@@ -419,7 +424,7 @@ async fn main() {
                 match opts.pos.first() {
                     Some(dir) => connect_accept(dir, &opts, discovery).await,
                     None => {
-                        eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
+                        eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
                         return;
                     }
                 }
@@ -510,7 +515,8 @@ async fn main() {
             eprintln!("riftpipe — collaborative pipe");
             eprintln!("usage:");
             eprintln!("  riftpipe text                # eg-walker convergence demo (offline)");
-            eprintln!("  riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
+            eprintln!("  riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
+            eprintln!("                                      # writes the ticket to <file|dir>.ticket; --print-ticket also prints it (it holds the secret: keep it out of logs)");
             eprintln!("  riftpipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
             eprintln!("  riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://127.0.0.1:9000] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
             eprintln!("                                      # tree-sync a dir with a peer. a mesh ticket (from `connect --accept`, or a");
@@ -519,9 +525,10 @@ async fn main() {
             eprintln!("                                      # else is a signaling connection-id — WebRTC via --signal (byte totals on exit)");
             eprintln!("                                      # --restricted [--name <text>]: joins a restricted board and asks for access");
             eprintln!("                                      # automatically — a signed request carrying <text> + a safety code to compare out-of-band");
-            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]... [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
-            eprintln!("                                      # host a gossip-mesh swarm for <dir>: prints a mesh ticket a browser OR CLI");
+            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]... [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
+            eprintln!("                                      # host a gossip-mesh swarm for <dir>: writes a mesh ticket to <dir>.ticket that a browser OR CLI");
             eprintln!("                                      # peer joins with `connect <ticket> <dir>` — one protocol, N peers, no signaling.");
+            eprintln!("                                      # --print-ticket: also print the ticket (it holds the board secret — logs keep it)");
             eprintln!("                                      # <dir> is the same board across restarts (identity persists in <dir>/.riftpipe-host)");
             eprintln!("                                      # --new-board: forget <dir>/.riftpipe-host and mint a new board/link");
             eprintln!("                                      #   a --restricted host also resumes its trust log + epochs (<dir>/.riftpipe-sync/<board>/auth.state)");
@@ -563,8 +570,8 @@ async fn main() {
 }
 
 /// Serve a file for live collaboration: go online (so the ticket is dialable from
-/// anywhere via relay), print a secret-bearing ticket (also written to
-/// `<file>.ticket` for scripts), accept + authenticate one peer, then run.
+/// anywhere via relay), write the secret-bearing ticket to `<file>.ticket` (printed
+/// only with `--print-ticket`), accept + authenticate one peer, then run.
 async fn share(file: &str, opts: &Opts) -> riftpipe::net::Result<()> {
     use std::time::Duration;
     let endpoint = bind_accept().await?;
@@ -576,8 +583,8 @@ async fn share(file: &str, opts: &Opts) -> riftpipe::net::Result<()> {
     let ticket = Ticket::new(addr);
     let secret = ticket.secret;
     let encoded = ticket.encode();
-    write_ticket_sidecar(std::path::Path::new(file), &encoded);
-    eprintln!("share this ticket with a peer:\n\n{encoded}\n");
+    let sidecar = write_ticket_sidecar(std::path::Path::new(file), &encoded);
+    announce_ticket(&encoded, &sidecar, opts.print_ticket, "share this ticket with a peer");
     eprintln!("waiting for a peer to join...");
 
     // A directory -> folder mode: multiplex every resource over one link, each on
@@ -677,7 +684,12 @@ async fn connect_dial(
         let mut peer = riftpipe::sync::tree::TreePeer::new();
         let board = riftpipe_core::crypto::topic_from_secret(&secret);
         apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, board)?;
-        eprintln!("[riftpipe] joining sealed board (host {}); syncing {}", addr.id, dir.display());
+        eprintln!(
+            "[riftpipe] joining sealed board {} (host {}); syncing {}",
+            riftpipe::sync::mesh::board_fingerprint(&secret),
+            addr.id,
+            dir.display()
+        );
         return riftpipe::sync::mesh::join_and_run_with(secret, addr, discovery, &dir, &mut peer, &mut rx, watcher.is_none())
             .await;
     }
@@ -844,8 +856,8 @@ fn apply_auth(
 }
 
 /// `riftpipe connect --accept <dir>`: the hosting side of tree sync — it
-/// **hosts a gossip-mesh swarm** for `dir` and prints a mesh ticket
-/// (sidecar in `<dir>.ticket`). This is the exact protocol a browser host
+/// **hosts a gossip-mesh swarm** for `dir` and writes a mesh ticket to the
+/// `<dir>.ticket` sidecar (printed only with `--print-ticket`: it holds the board secret). This is the exact protocol a browser host
 /// speaks, so browsers and CLI peers join with the same `connect <ticket>` —
 /// one mesh, no signaling, no native-only transport. Edits on any peer
 /// converge. `_opts` (e.g. `--metrics`) is unused: the metrics side-car reports
@@ -886,10 +898,16 @@ async fn connect_accept(
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
     let addr = local_addr(conn.endpoint()).await;
     let ticket = mesh::encode_ticket(&secret, &addr);
-    write_ticket_sidecar(&dir, &ticket);
-    eprintln!("share this ticket — a browser or CLI joins the same sealed board with `connect`:\n\n{ticket}\n");
+    let sidecar = write_ticket_sidecar(&dir, &ticket);
+    announce_ticket(
+        &ticket,
+        &sidecar,
+        opts.print_ticket,
+        "share this ticket — a browser or CLI joins the same sealed board with `connect`",
+    );
     eprintln!(
-        "[mesh] host id {} — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
+        "[mesh] board {} host id {} — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
+        mesh::board_fingerprint(&secret),
         conn.endpoint().id(),
         dir.display(),
         mesh::HOST_FILE
@@ -900,12 +918,33 @@ async fn connect_accept(
 }
 
 /// The `<dir>.ticket` sidecar for scripts: owner-only, sealed when `dir` holds the
-/// `secrets::MARKER_FILE` (a board `riftpipe boards` manages). Best effort.
-fn write_ticket_sidecar(dir: &std::path::Path, ticket: &str) {
+/// `secrets::MARKER_FILE` (a board `riftpipe boards` manages). Best effort: the path if written.
+fn write_ticket_sidecar(dir: &std::path::Path, ticket: &str) -> Option<std::path::PathBuf> {
     use riftpipe::secrets::{is_sealed_dir, write_secret_file};
     let path = std::path::PathBuf::from(format!("{}.ticket", dir.display()));
-    if let Err(e) = write_secret_file(&path, ticket.as_bytes(), is_sealed_dir(dir)) {
-        eprintln!("[riftpipe] couldn't write the ticket sidecar {}: {e}", path.display());
+    match write_secret_file(&path, ticket.as_bytes(), is_sealed_dir(dir)) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            eprintln!("[riftpipe] couldn't write the ticket sidecar {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Tell the user where the ticket is without logging it: the ticket holds the board secret,
+/// and a host's stderr is a log (a pod log, a launchd/systemd journal). `--print-ticket`
+/// (`print`) prints it after `headline` as before; else only where to get it.
+fn announce_ticket(ticket: &str, sidecar: &Option<std::path::PathBuf>, print: bool, headline: &str) {
+    if print {
+        eprintln!("{headline}:\n\n{ticket}\n");
+        return;
+    }
+    match sidecar {
+        Some(path) => eprintln!(
+            "the ticket (it holds the board secret) is in {} — or `riftpipe boards link <slug>` for a managed board; --print-ticket prints it here",
+            path.display()
+        ),
+        None => eprintln!("the ticket (it holds the board secret) isn't printed — rerun with --print-ticket to print it here"),
     }
 }
 

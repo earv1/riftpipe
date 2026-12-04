@@ -31,7 +31,7 @@ export interface PipeSessionOpts {
 export class PipeSession {
   /** Host: share `file` and print a ticket peers join with. */
   static share(file: string, opts: PipeSessionOpts = {}): PipeSession {
-    return new PipeSession(["share", file, "--pipe"], opts);
+    return new PipeSession(["share", file, "--pipe", "--print-ticket"], opts);
   }
 
   /** Join a shared document via its ticket. */

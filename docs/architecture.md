@@ -107,7 +107,7 @@ sequenceDiagram
     participant P as riftpipe (this machine)
     participant R as remote peer
 
-    Note over P: riftpipe share ./file --pipe<br/>bind iroh endpoint · print ticket = (endpoint address, 256-bit secret)
+    Note over P: riftpipe share ./file --pipe<br/>bind iroh endpoint · write ticket = (endpoint address, 256-bit secret) to ./file.ticket
     R-->>P: QUIC connect — dials the EndpointId (an ed25519 pubkey, no MITM)<br/>relay bootstrap → hole-punched direct when possible · TLS 1.3 end-to-end
     P->>R: fresh 16-byte nonce
     R->>P: their nonce · BLAKE3(secret ‖ my nonce)

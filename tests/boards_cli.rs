@@ -583,3 +583,65 @@ fn reset_auth_mark_drops_the_mark_from_a_sealed_host_file() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Everything `boards host`, `boards join` and a running `boards run` print (stdout and
+/// stderr — what hal's pod log keeps) names a board by slug, fingerprint and host id, never
+/// by its ticket: no 16-hex run of the board secret appears. Only `boards link` prints it.
+#[test]
+fn boards_output_never_shows_the_board_secret() {
+    let base = temp_dir("no-secret-output");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let mut shown = String::new();
+
+    let (out, err, code) = boards(&cfg, &root, &["host", "a"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    shown += &out;
+    shown += &err;
+    std::fs::write(root.join("a/x.md"), "# from a\n").unwrap();
+
+    let log = base.join("run.log");
+    let file = std::fs::File::create(&log).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "run"])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", &root)
+        .stdout(std::process::Stdio::from(file.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(file))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting until {what}: {}", std::fs::read_to_string(&log).unwrap_or_default());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    wait("the host wrote its ticket", &|| root.join("a.ticket").is_file());
+    let (ticket, err, code) = boards(&cfg, &root, &["link", "a"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let ticket = ticket.trim().to_string();
+
+    let (out, err, code) = boards(&cfg, &root, &["join", &ticket, "--as", "b"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    shown += &out;
+    shown += &err;
+    wait("boards run joined b and synced x.md", &|| root.join("b/x.md").is_file());
+    let _ = child.kill();
+    let _ = child.wait();
+    let run_log = std::fs::read_to_string(&log).unwrap();
+    shown += &run_log;
+
+    let secret = &ticket[..64];
+    let fp = riftpipe::sync::mesh::board_fingerprint(&riftpipe::sync::mesh::decode_ticket(&ticket).unwrap().0);
+    for start in 0..=secret.len() - 16 {
+        assert!(!shown.contains(&secret[start..start + 16]), "the board secret is shown: {shown}");
+    }
+    assert!(run_log.contains(&format!("[mesh] board {fp} host id")), "the host is named by fingerprint: {run_log}");
+    assert!(run_log.contains(&format!("joining sealed board {fp}")), "the join is named by fingerprint: {run_log}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

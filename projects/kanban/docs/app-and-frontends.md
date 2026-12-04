@@ -27,7 +27,7 @@ riftpipe join <ticket> <board-dir>
 One process does three things:
 1. **Sync** — folder mode (the §17 path) over `<board-dir>`, with the kanban
    manifest (`card.md`/`comments/*.md` → text-crdt, `meta.toml`/`attachments`
-   → rsync). Reconnects on drop. Prints/loads the ticket like `share`/`join`.
+   → rsync). Reconnects on drop. Writes/loads the ticket like `share`/`join`.
 2. **Serve** — a tiny HTTP server on `127.0.0.1:<port>` (loopback only).
 3. **Bundle** — a single-file web UI embedded in the binary (`include_str!`), so
    there's nothing to install.

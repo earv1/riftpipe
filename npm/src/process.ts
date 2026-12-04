@@ -2,8 +2,10 @@
 // lines, and surface the ticket a hosting command prints.
 //
 // Conventions of the CLI this leans on:
-//   * tickets go to STDERR as a bare line (`share` prints a base32-ish token,
-//     `connect --accept` a hex mesh ticket), plus a `<path>.ticket` sidecar;
+//   * tickets go to a `<path>.ticket` sidecar, and to STDERR as a bare line only
+//     with `--print-ticket` (`share` prints a base32-ish token, `connect --accept`
+//     a hex mesh ticket) — the hosting sessions here pass it, since they hand the
+//     ticket to the caller; without it nothing secret is printed;
 //   * protocol output (`--pipe` JSON lines, `SYNCED:` breadcrumbs) is STDOUT;
 //   * everything else on stderr is human-facing status.
 

@@ -92,6 +92,13 @@ pub fn decode_ticket(s: &str) -> Option<([u8; 32], EndpointAddr)> {
     postcard::from_bytes(&bytes).ok()
 }
 
+/// A short, loggable name for the board a secret opens: the first 4 bytes of its topic
+/// (`H(secret)`) as hex — the suffix of [`crate::boards::list::fallback_slug`]. Logs print this
+/// (and the host's EndpointId), never the ticket: the ticket's first 64 hex ARE the secret.
+pub fn board_fingerprint(secret: &[u8; 32]) -> String {
+    topic_from_secret(secret)[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// `<dir>/.riftpipe-host`: line 1 = iroh secret key hex, line 2 = board secret hex, optional
 /// line 3 = a restricted host's auth.state high-water mark (decimal item count; see
 /// [`raise_auth_mark`]). Same key ⇒ same EndpointId, same secret ⇒ same topic: a restarted
@@ -465,7 +472,7 @@ pub async fn join_and_run_with(
         discovery,
     })
     .await?;
-    eprintln!("[mesh] joined board (host {}) as {} — sealed", host_id, conn.my_id);
+    eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&secret), host_id, conn.my_id);
     run(conn, dir, peer, rx, poll).await
 }
 
@@ -1049,6 +1056,17 @@ fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32]) -> Vec<(Scope, Option<S
 mod tests {
     use super::*;
     use riftpipe_core::sync::SyncMsg;
+
+    /// The loggable board name is 8 hex chars of the topic, shares nothing with the
+    /// ticket's secret hex, and matches the fallback slug a join without `?b=` gets.
+    #[test]
+    fn board_fingerprint_is_the_topic_prefix_not_the_secret() {
+        let secret = [0xabu8; 32];
+        let fp = board_fingerprint(&secret);
+        assert_eq!(fp.len(), 8);
+        assert_eq!(format!("board-{fp}"), crate::boards::list::fallback_slug(&topic_from_secret(&secret)));
+        assert!(!hex32(&secret).contains(&fp));
+    }
 
     /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
     /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.

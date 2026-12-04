@@ -11,8 +11,8 @@ over [iroh](https://www.iroh.computer/) QUIC (direct when it can hole-punch,
 relayed only to bootstrap), each link authenticated and encrypted.
 
 ```sh
-# machine A — share a folder; prints a ticket
-riftpipe share ./project
+# machine A — share a folder; --print-ticket prints its ticket (also in ./project.ticket)
+riftpipe share ./project --print-ticket
 
 # machine B — join with the ticket; the folder converges, live
 riftpipe join <ticket> ./project
@@ -119,7 +119,7 @@ cargo run -- text              # eg-walker text convergence
 
 ### Single file (live collaborative edit)
 ```sh
-riftpipe share notes.md        # prints a ticket (also written to notes.md.ticket)
+riftpipe share notes.md        # writes a ticket to notes.md.ticket (--print-ticket also prints it)
 riftpipe join <ticket> notes.md
 # edit notes.md in your $EDITOR on either side; changes converge
 ```

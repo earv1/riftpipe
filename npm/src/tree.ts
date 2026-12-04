@@ -50,7 +50,7 @@ export class TreeSession {
    * prints joins browser AND CLI peers to the same mesh.
    */
   static host(dir: string, opts: TreeSessionOpts = {}): TreeSession {
-    const args = ["connect", "--accept", dir];
+    const args = ["connect", "--accept", dir, "--print-ticket"];
     if (opts.restricted) args.push("--restricted");
     for (const id of opts.grant ?? []) args.push("--grant", id);
     return new TreeSession(args, opts);

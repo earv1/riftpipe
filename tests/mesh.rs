@@ -1757,3 +1757,76 @@ fn cli_rejects_an_unknown_discovery_mode() {
     assert!(!d.join(".riftpipe-host").exists(), "nothing was hosted");
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Run `riftpipe <args>` in the background with stdout AND stderr into `log`: everything
+/// the process shows, as a pod log or a service journal keeps it.
+fn spawn_cli_all_output(args: &[&std::ffi::OsStr], log: &std::path::Path) -> KillOnDrop {
+    use std::process::{Command, Stdio};
+    let file = std::fs::File::create(log).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(args)
+        .stdout(Stdio::from(file.try_clone().unwrap()))
+        .stderr(Stdio::from(file))
+        .spawn()
+        .unwrap();
+    KillOnDrop(child)
+}
+
+/// No 16-hex run of the ticket's board secret (its first 64 hex) appears in `text`.
+fn assert_no_board_secret(text: &str, ticket: &str, what: &str) {
+    let secret = &ticket.trim()[..64];
+    for start in 0..=secret.len() - 16 {
+        assert!(!text.contains(&secret[start..start + 16]), "{what} shows the board secret: {text}");
+    }
+}
+
+/// A CLI host and a CLI joiner log the board's fingerprint and the host id, never the
+/// ticket: it holds the board secret, and their output is a log (hal's pod log). The
+/// ticket is in `<dir>.ticket`; `--print-ticket` prints it on request.
+#[test]
+fn cli_host_and_joiner_never_log_the_ticket() {
+    let (dh, dj) = (dir("nolog-host"), dir("nolog-joiner"));
+    std::fs::write(dh.join("a.md"), "# hosted\n").unwrap();
+    let ticket_file = PathBuf::from(format!("{}.ticket", dh.display()));
+    let _ = std::fs::remove_file(&ticket_file);
+    let logs = [cli_log("nolog-host"), cli_log("nolog-joiner"), cli_log("nolog-print")];
+
+    let host = spawn_cli_all_output(&["connect".as_ref(), "--accept".as_ref(), dh.as_os_str()], &logs[0]);
+    wait_until("the host wrote its ticket", POLL, || {
+        std::fs::read_to_string(&ticket_file).is_ok_and(|t| !t.trim().is_empty())
+    });
+    let ticket = std::fs::read_to_string(&ticket_file).unwrap().trim().to_string();
+    let (_, secret) = load_or_create_host(&dh, false).unwrap();
+    assert_eq!(&ticket[..64], secret.iter().map(|b| format!("{b:02x}")).collect::<String>(), "a ticket starts with its secret");
+    let fp = riftpipe::sync::mesh::board_fingerprint(&secret);
+
+    let joiner = spawn_cli_all_output(&["connect".as_ref(), ticket.as_ref(), dj.as_os_str()], &logs[1]);
+    wait_until("the joiner synced a.md", POLL, || dj.join("a.md").is_file());
+    wait_until("the host saw the joiner", POLL, || {
+        std::fs::read_to_string(&logs[0]).is_ok_and(|l| l.contains("[mesh] neighbor up"))
+    });
+    drop(joiner);
+    drop(host);
+
+    let (host_log, joiner_log) = (std::fs::read_to_string(&logs[0]).unwrap(), std::fs::read_to_string(&logs[1]).unwrap());
+    assert_no_board_secret(&host_log, &ticket, "the host's output");
+    assert_no_board_secret(&joiner_log, &ticket, "the joiner's output");
+    assert!(host_log.contains(&format!("[mesh] board {fp} host id")), "the host names the board by fingerprint: {host_log}");
+    assert!(host_log.contains(&ticket_file.display().to_string()), "the host says where the ticket is: {host_log}");
+    assert!(joiner_log.contains(&format!("joining sealed board {fp} (host")), "the joiner names the board by fingerprint: {joiner_log}");
+
+    // --print-ticket: the explicit request still prints it.
+    let printer = spawn_cli_all_output(&["connect".as_ref(), "--accept".as_ref(), dh.as_os_str(), "--print-ticket".as_ref()], &logs[2]);
+    wait_until("--print-ticket printed the ticket", POLL, || {
+        std::fs::read_to_string(&logs[2]).is_ok_and(|l| l.contains(&ticket[..64]))
+    });
+    drop(printer);
+
+    for d in [&dh, &dj] {
+        std::fs::remove_dir_all(d).ok();
+    }
+    let _ = std::fs::remove_file(&ticket_file);
+    for l in &logs {
+        std::fs::remove_file(l).ok();
+    }
+}
