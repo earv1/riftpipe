@@ -115,32 +115,41 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Parse `<dir>/.riftpipe-host` (line 1 = iroh secret key hex, line 2 = board
-/// secret hex). `None` if absent or unparseable.
-fn read_host(path: &Path) -> Option<(SecretKey, [u8; 32])> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// Parse `<dir>/.riftpipe-host` (line 1 = iroh secret key hex, line 2 = board secret hex),
+/// sealed or plaintext (`secrets::read_secret_file`). `Ok(None)` if absent or unparseable;
+/// `Err` if it exists but can't be read or won't unseal — never a reason to mint over it.
+fn read_host(dir: &Path) -> std::io::Result<Option<(SecretKey, [u8; 32])>> {
+    let Some(bytes) = crate::secrets::read_secret_file(&dir.join(HOST_FILE))? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&bytes);
     let mut lines = text.lines();
-    let k = lines.next().and_then(parse_hex32)?;
-    let s = lines.next().and_then(parse_hex32)?;
-    Some((SecretKey::from_bytes(&k), s))
+    let parsed = lines
+        .next()
+        .and_then(parse_hex32)
+        .zip(lines.next().and_then(parse_hex32))
+        .map(|(k, s)| (SecretKey::from_bytes(&k), s));
+    Ok(parsed)
 }
 
 /// Does starting a host on `dir` resume an existing board? `fresh` = `--new-board`.
 /// An unparseable host file is not a resume: `load_or_create_host` mints a new
-/// board over it.
+/// board over it. One that can't be read (a sealed file that won't open) counts as
+/// a resume; `load_or_create_host` refuses it.
 pub fn host_resumes(dir: &Path, fresh: bool) -> bool {
-    !fresh && read_host(&dir.join(HOST_FILE)).is_some()
+    !fresh && !matches!(read_host(dir), Ok(None))
 }
 
 /// Load `<dir>/.riftpipe-host`'s persisted identity, or mint and save a fresh
 /// one. `fresh` forgets any existing file first (`--new-board`: mint a new
 /// link). Same key ⇒ same `EndpointId` ⇒ a restarted host is the SAME board.
+/// Written sealed when `dir` holds the `secrets::MARKER_FILE`.
 pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 32])> {
     let path = dir.join(HOST_FILE);
     if fresh {
         let _ = std::fs::remove_file(&path);
     }
-    if let Some(host) = read_host(&path) {
+    if let Some(host) = read_host(dir).map_err(anyerr)? {
         // A resumed file loosened by hand (or by an older build) goes back to owner-only.
         #[cfg(unix)]
         {
@@ -153,19 +162,20 @@ pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 3
     }
     let sk = SecretKey::generate();
     let secret = riftpipe_core::crypto::generate_secret();
-    write_host(&path, &sk, &secret, 0).map_err(anyerr)?;
+    write_host(dir, &sk, &secret, 0).map_err(anyerr)?;
     Ok((sk, secret))
 }
 
-fn write_host(path: &Path, sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> std::io::Result<()> {
+fn write_host(dir: &Path, sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> std::io::Result<()> {
     let mark = if auth_mark > 0 { format!("{auth_mark}\n") } else { String::new() };
-    write_owner_only(path, format!("{}\n{}\n{mark}", hex32(&sk.to_bytes()), hex32(secret)).as_bytes())
+    let text = format!("{}\n{}\n{mark}", hex32(&sk.to_bytes()), hex32(secret));
+    crate::secrets::write_secret_file(&dir.join(HOST_FILE), text.as_bytes(), crate::secrets::is_sealed_dir(dir))
 }
 
 /// The auth.state high-water mark recorded in `<dir>/.riftpipe-host` (0 if none).
 pub fn read_auth_mark(dir: &Path) -> u64 {
-    let text = std::fs::read_to_string(dir.join(HOST_FILE)).unwrap_or_default();
-    text.lines().nth(2).and_then(|l| l.trim().parse().ok()).unwrap_or(0)
+    let bytes = crate::secrets::read_secret_file(&dir.join(HOST_FILE)).ok().flatten().unwrap_or_default();
+    String::from_utf8_lossy(&bytes).lines().nth(2).and_then(|l| l.trim().parse().ok()).unwrap_or(0)
 }
 
 /// Raise the auth.state high-water mark in `<dir>/.riftpipe-host` to `count` (the
@@ -177,10 +187,9 @@ pub fn raise_auth_mark(dir: &Path, count: u64) -> std::io::Result<()> {
     if count <= read_auth_mark(dir) {
         return Ok(());
     }
-    let path = dir.join(HOST_FILE);
-    let (sk, secret) = read_host(&path)
+    let (sk, secret) = read_host(dir)?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no parseable host file"))?;
-    write_host(&path, &sk, &secret, count)
+    write_host(dir, &sk, &secret, count)
 }
 
 /// Write `contents` to `path` so it is NEVER readable by others, not even
@@ -1236,6 +1245,54 @@ mod tests {
         assert!(!host_resumes(&d, true), "--new-board");
         std::fs::write(d.join(HOST_FILE), "corrupt\n").unwrap();
         assert!(!host_resumes(&d, false), "a corrupt host file is re-minted, not resumed");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// In a dir holding `secrets::MARKER_FILE` the host file is written sealed (minted and
+    /// on an auth-mark raise) and reads back as the same board. A sealed host file that
+    /// won't open (another device master key) is an error, never minted over.
+    #[test]
+    fn a_sealed_dir_keeps_its_host_file_sealed_and_never_mints_over_it() {
+        use crate::secrets::{is_sealed_dir, reset_cache, seal_dir, SEALED_PREFIX};
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev: Vec<_> = ["RIFTPIPE_KEYSTORE", "RIFTPIPE_CONFIG_DIR"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        let d = dir("sealed-host");
+        let board = d.join("board");
+        std::fs::create_dir_all(&board).unwrap();
+        std::env::set_var("RIFTPIPE_KEYSTORE", "file");
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("cfg"));
+        reset_cache();
+
+        seal_dir(&board).unwrap();
+        assert!(is_sealed_dir(&board));
+        let (sk, secret) = load_or_create_host(&board, false).unwrap();
+        let host = board.join(HOST_FILE);
+        assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX), "minted sealed");
+        raise_auth_mark(&board, 4).unwrap();
+        assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX), "re-written sealed");
+        assert_eq!(read_auth_mark(&board), 4);
+        assert!(host_resumes(&board, false));
+        let (sk2, secret2) = load_or_create_host(&board, false).unwrap();
+        assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board");
+
+        let before = std::fs::read(&host).unwrap();
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("other-cfg"));
+        reset_cache();
+        let err = load_or_create_host(&board, false).expect_err("won't open under another master key");
+        assert!(err.to_string().contains("won't open"), "{err}");
+        assert!(raise_auth_mark(&board, 9).is_err());
+        assert_eq!(std::fs::read(&host).unwrap(), before, "never minted over");
+
+        for (k, v) in prev {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        reset_cache();
         std::fs::remove_dir_all(&d).ok();
     }
 

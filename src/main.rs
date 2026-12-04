@@ -231,9 +231,16 @@ async fn main() {
             match args.get(2) {
                 Some(dir) => {
                     let _ = std::fs::create_dir_all(dir);
-                    let key = load_or_create_device(std::path::Path::new(dir));
-                    let id: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
-                    println!("{id}");
+                    match load_or_create_device(std::path::Path::new(dir)) {
+                        Ok(key) => {
+                            let id: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
+                            println!("{id}");
+                        }
+                        Err(e) => {
+                            eprintln!("[riftpipe] device-id: {dir}/.device: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 None => eprintln!("usage: riftpipe device-id <dir>"),
             }
@@ -569,7 +576,7 @@ async fn share(file: &str, opts: &Opts) -> riftpipe::net::Result<()> {
     let ticket = Ticket::new(addr);
     let secret = ticket.secret;
     let encoded = ticket.encode();
-    let _ = std::fs::write(format!("{file}.ticket"), &encoded); // sidecar for scripts
+    write_ticket_sidecar(std::path::Path::new(file), &encoded);
     eprintln!("share this ticket with a peer:\n\n{encoded}\n");
     eprintln!("waiting for a peer to join...");
 
@@ -692,20 +699,24 @@ async fn connect_dial(
 }
 
 /// Load this device's persisted signing identity from `<dir>/.device` (a hex
-/// seed), or mint + store one. `.device` is a dot-file, so it stays machine-local
-/// and never syncs (the `hidden()` rule). The seed is secret — guard the dir.
-fn load_or_create_device(dir: &std::path::Path) -> riftpipe_core::identity::DeviceKey {
+/// seed, sealed when `dir` holds the `secrets::MARKER_FILE`), or mint + store one.
+/// `.device` is a dot-file, so it stays machine-local and never syncs (the
+/// `hidden()` rule). The seed is secret: the file is owner-only. A file that
+/// exists but can't be read (a sealed one that won't open) is an error, never
+/// minted over.
+fn load_or_create_device(dir: &std::path::Path) -> std::io::Result<riftpipe_core::identity::DeviceKey> {
+    use riftpipe::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
     use riftpipe_core::identity::DeviceKey;
     let path = dir.join(".device");
-    if let Ok(hex) = std::fs::read_to_string(&path) {
-        if let Some(seed) = hex_to_32(hex.trim()) {
-            return DeviceKey::from_seed(&seed);
+    if let Some(bytes) = read_secret_file(&path)? {
+        if let Some(seed) = std::str::from_utf8(&bytes).ok().and_then(|hex| hex_to_32(hex.trim())) {
+            return Ok(DeviceKey::from_seed(&seed));
         }
     }
     let key = DeviceKey::generate();
     let hex: String = key.seed().iter().map(|b| format!("{b:02x}")).collect();
-    let _ = std::fs::write(&path, hex);
-    key
+    write_secret_file(&path, hex.as_bytes(), is_sealed_dir(dir))?;
+    Ok(key)
 }
 
 /// Parse 64 hex chars into a 32-byte array (a device id or a seed).
@@ -758,7 +769,7 @@ fn apply_auth(
         }
         return Ok(());
     }
-    let key = load_or_create_device(dir);
+    let key = load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
     let id_hex: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
     let genesis = key.genesis();
     peer.set_identity(key, true);
@@ -875,7 +886,7 @@ async fn connect_accept(
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
     let addr = local_addr(conn.endpoint()).await;
     let ticket = mesh::encode_ticket(&secret, &addr);
-    let _ = std::fs::write(format!("{}.ticket", dir.display()), &ticket); // sidecar for scripts
+    write_ticket_sidecar(&dir, &ticket);
     eprintln!("share this ticket — a browser or CLI joins the same sealed board with `connect`:\n\n{ticket}\n");
     eprintln!(
         "[mesh] host id {} — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
@@ -886,6 +897,16 @@ async fn connect_accept(
     eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir.display());
 
     mesh::run(conn, &dir, &mut peer, &mut rx, watcher.is_none()).await
+}
+
+/// The `<dir>.ticket` sidecar for scripts: owner-only, sealed when `dir` holds the
+/// `secrets::MARKER_FILE` (a board `riftpipe boards` manages). Best effort.
+fn write_ticket_sidecar(dir: &std::path::Path, ticket: &str) {
+    use riftpipe::secrets::{is_sealed_dir, write_secret_file};
+    let path = std::path::PathBuf::from(format!("{}.ticket", dir.display()));
+    if let Err(e) = write_secret_file(&path, ticket.as_bytes(), is_sealed_dir(dir)) {
+        eprintln!("[riftpipe] couldn't write the ticket sidecar {}: {e}", path.display());
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -903,9 +924,32 @@ fn entry_without_name(
     c
 }
 
+/// Before `boards run` starts a board: seal its dir (`secrets::seal_dir`, creating the dir
+/// as `connect` would) and open its link. `list_seal_error` = why the list's plaintext links
+/// couldn't be sealed; a board still holding one isn't started. Returns the plaintext link
+/// (a join) or None (a host); Err = why the board isn't started (no secret in it).
+fn prepare_managed_board(
+    entry: &riftpipe::boards::list::BoardEntry,
+    list_seal_error: Option<&str>,
+) -> Result<Option<String>, String> {
+    use riftpipe::secrets::{seal_dir, unseal, SEALED_PREFIX};
+    std::fs::create_dir_all(&entry.dir)
+        .and_then(|()| seal_dir(&entry.dir))
+        .map_err(|e| format!("sealing its secrets in {}: {e}", entry.dir.display()))?;
+    let Some(link) = entry.link.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(why) = list_seal_error.filter(|_| !link.starts_with(SEALED_PREFIX)) {
+        return Err(format!("its link is still in plaintext and couldn't be sealed: {why}"));
+    }
+    let plain = unseal(link).map_err(|e| format!("its link: {e}"))?;
+    String::from_utf8(plain).map(Some).map_err(|_| "its link isn't text".to_string())
+}
+
 async fn boards_run(args: &[String]) {
-    use riftpipe::boards::cmd::{RunStatus, RUN_STATUS_FILE};
+    use riftpipe::boards::cmd::{seal_list_links, BoardRunState, RunStatus, RUN_STATUS_FILE};
     use riftpipe::boards::list::{config_dir, list_path, BoardEntry, BoardList};
+    use riftpipe::secrets::SEALED_PREFIX;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -932,6 +976,8 @@ async fn boards_run(args: &[String]) {
         HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut warned_empty = false;
+    // Boards that couldn't be prepared, with the reason last printed (printed once per reason).
+    let mut failed: HashMap<String, String> = HashMap::new();
 
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -965,7 +1011,17 @@ async fn boards_run(args: &[String]) {
 
         let lp = list_path();
         match BoardList::load(&lp) {
-            Ok(list) => {
+            Ok(mut list) => {
+                // A join from before sealing holds its link in plaintext: seal it in the list
+                // first. If that fails, those boards don't start (below).
+                let mut list_seal_error = None;
+                if list.boards.iter().any(|b| b.link.as_deref().is_some_and(|l| !l.starts_with(SEALED_PREFIX))) {
+                    match seal_list_links(&lp) {
+                        Ok(sealed) => list = sealed,
+                        Err(e) => list_seal_error = Some(e.to_string()),
+                    }
+                }
+
                 let to_stop: Vec<String> = running
                     .iter()
                     .filter(|(slug, (cur, _))| match list.get(slug) {
@@ -980,6 +1036,13 @@ async fn boards_run(args: &[String]) {
                     }
                     status.lock().unwrap().boards.remove(&slug);
                 }
+                failed.retain(|slug, _| {
+                    let keep = list.get(slug).is_some();
+                    if !keep {
+                        status.lock().unwrap().boards.remove(slug);
+                    }
+                    keep
+                });
 
                 if list.boards.is_empty() {
                     if !warned_empty {
@@ -998,8 +1061,25 @@ async fn boards_run(args: &[String]) {
                         continue;
                     }
                     let slug = entry.slug.clone();
+                    // The board's secrets sealed, its link opened: else it isn't started.
+                    let link = match prepare_managed_board(&entry, list_seal_error.as_deref()) {
+                        Ok(link) => link,
+                        Err(why) => {
+                            if failed.get(&slug) != Some(&why) {
+                                eprintln!("[boards] {slug}: not started — {why}");
+                            }
+                            status.lock().unwrap().boards.insert(
+                                slug.clone(),
+                                BoardRunState { state: "retrying".to_string(), since: unix_now_secs(), error: Some(why.clone()) },
+                            );
+                            failed.insert(slug, why);
+                            continue;
+                        }
+                    };
+                    failed.remove(&slug);
                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                    let thread_entry = entry.clone();
+                    let mut thread_entry = entry.clone();
+                    thread_entry.link = link;
                     let thread_opts = opts.clone();
                     let thread_status = Arc::clone(&status);
                     match std::thread::Builder::new()

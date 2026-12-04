@@ -112,7 +112,7 @@ pub fn master_key() -> io::Result<[u8; SECRET_LEN]> {
 }
 
 #[cfg(test)]
-fn reset_cache() {
+pub(crate) fn reset_cache() {
     *MASTER_KEY.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 

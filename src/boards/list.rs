@@ -23,8 +23,11 @@ pub struct BoardEntry {
     pub restricted: bool, // join: sign writes, ask to join
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_name: Option<String>, // join + restricted: name on the join request
+    /// join: the mesh ticket (hex), a secret. Stored sealed (`rpsealed1:…`, `secrets::seal`);
+    /// read with `secrets::unseal`, which also passes a plaintext ticket from before sealing.
+    /// `add`'s SameLink check compares the stored text; `boards join` compares unsealed links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>, // join: the mesh ticket (hex). Secret.
+    pub link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>, // last synced name seen (display cache only)
 }
