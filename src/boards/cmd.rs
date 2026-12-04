@@ -1,12 +1,32 @@
 //! `riftpipe boards <verb>`: manage this device's local board list (`boards.toml`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::boards::list::{
-    boards_root, fallback_slug, is_valid_slug, list_path, AddError, BoardEntry, BoardList, Role,
+    boards_root, config_dir, fallback_slug, is_valid_slug, list_path, AddError, BoardEntry,
+    BoardList, Role,
 };
 use crate::boards::meta::{clean_name, read_name, write_name_if_absent};
 use crate::sync::mesh::{decode_ticket, load_or_create_host};
+
+pub const RUN_STATUS_FILE: &str = "boards-run.json";
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct BoardRunState {
+    pub state: String, // "running" | "retrying"
+    pub since: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct RunStatus {
+    pub pid: u32,
+    pub ts: u64,
+    pub boards: BTreeMap<String, BoardRunState>,
+}
 
 #[derive(Default)]
 struct Flags {
@@ -375,13 +395,57 @@ fn cmd_link(flags: Flags, pos: Vec<String>) -> i32 {
     0
 }
 
+fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
+    let _ = flags;
+    if !pos.is_empty() {
+        print_usage();
+        return 2;
+    }
+    let path = config_dir().join(RUN_STATUS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("riftpipe boards run isn't running here");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let status: RunStatus = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let updated_ago = now.saturating_sub(status.ts);
+    println!("boards run pid {}, updated {}s ago", status.pid, updated_ago);
+    if updated_ago > 30 {
+        eprintln!("stale — is it still running?");
+    }
+    for (slug, b) in &status.boards {
+        let since_ago = now.saturating_sub(b.since);
+        match &b.error {
+            Some(err) => println!("{:<20} {} since {}s, error: {err}", slug, b.state, since_ago),
+            None => println!("{:<20} {} since {}s", slug, b.state, since_ago),
+        }
+    }
+    0
+}
+
 /// Dispatch `riftpipe boards <verb> …` (`args[0]` = binary, `args[1]` = "boards").
 pub fn run(args: &[String]) -> i32 {
     let Some(verb) = args.get(2).map(String::as_str) else {
         print_usage();
         return 2;
     };
-    if !matches!(verb, "list" | "host" | "join" | "remove" | "link") {
+    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status") {
         print_usage();
         return 2;
     }
@@ -399,6 +463,7 @@ pub fn run(args: &[String]) -> i32 {
         "join" => cmd_join(flags, pos),
         "remove" => cmd_remove(flags, pos),
         "link" => cmd_link(flags, pos),
+        "status" => cmd_status(flags, pos),
         _ => unreachable!(),
     }
 }

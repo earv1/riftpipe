@@ -17,6 +17,7 @@ use riftpipe::sync::pipe::{run_pipe_reconnecting, Role};
 use riftpipe::sync::workspace::Workspace;
 
 /// Parsed CLI options for `share`/`join`/`connect`.
+#[derive(Clone, Default)]
 struct Opts {
     pos: Vec<String>,
     pipe: bool,
@@ -492,6 +493,7 @@ async fn main() {
             }
         }
         "query" => query_cmd(&args),
+        "boards" if args.get(2).map(String::as_str) == Some("run") => boards_run(&args).await,
         "boards" => std::process::exit(riftpipe::boards::cmd::run(&args)),
         _ => {
             eprintln!("riftpipe — collaborative pipe");
@@ -880,6 +882,262 @@ async fn connect_accept(
     eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir.display());
 
     mesh::run(conn, &dir, &mut peer, &mut rx, watcher.is_none()).await
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn entry_without_name(
+    e: &riftpipe::boards::list::BoardEntry,
+) -> riftpipe::boards::list::BoardEntry {
+    let mut c = e.clone();
+    c.name = None;
+    c
+}
+
+async fn boards_run(args: &[String]) {
+    use riftpipe::boards::cmd::{RunStatus, RUN_STATUS_FILE};
+    use riftpipe::boards::list::{config_dir, list_path, BoardEntry, BoardList};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let opts = parse(args);
+    if let Err(e) = discovery_config(&opts) {
+        eprintln!("[riftpipe] {e}");
+        std::process::exit(2);
+    }
+
+    let status_path = config_dir().join(RUN_STATUS_FILE);
+    if let Ok(text) = std::fs::read_to_string(&status_path) {
+        if let Ok(existing) = serde_json::from_str::<RunStatus>(&text) {
+            let now = unix_now_secs();
+            if existing.pid != std::process::id() && now.saturating_sub(existing.ts) < 15 {
+                eprintln!("riftpipe boards run is already running (pid {})", existing.pid);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let status = Arc::new(Mutex::new(RunStatus::default()));
+    let mut running: HashMap<String, (BoardEntry, tokio::sync::oneshot::Sender<()>)> =
+        HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut warned_empty = false;
+
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+
+    loop {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = std::fs::remove_file(&status_path);
+                    std::process::exit(0);
+                }
+                _ = sigterm.recv() => {
+                    let _ = std::fs::remove_file(&status_path);
+                    std::process::exit(0);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = std::fs::remove_file(&status_path);
+                    std::process::exit(0);
+                }
+            }
+        }
+
+        let lp = list_path();
+        match BoardList::load(&lp) {
+            Ok(list) => {
+                let to_stop: Vec<String> = running
+                    .iter()
+                    .filter(|(slug, (cur, _))| match list.get(slug) {
+                        Some(next) => entry_without_name(next) != entry_without_name(cur),
+                        None => true,
+                    })
+                    .map(|(slug, _)| slug.clone())
+                    .collect();
+                for slug in to_stop {
+                    if let Some((_, stop_tx)) = running.remove(&slug) {
+                        let _ = stop_tx.send(());
+                    }
+                    status.lock().unwrap().boards.remove(&slug);
+                }
+
+                if list.boards.is_empty() {
+                    if !warned_empty {
+                        eprintln!(
+                            "[boards] no boards on this device's list ({}) — riftpipe boards host|join",
+                            lp.display()
+                        );
+                        warned_empty = true;
+                    }
+                } else {
+                    warned_empty = false;
+                }
+
+                for entry in list.boards {
+                    if running.contains_key(&entry.slug) {
+                        continue;
+                    }
+                    let slug = entry.slug.clone();
+                    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                    let thread_entry = entry.clone();
+                    let thread_opts = opts.clone();
+                    let thread_status = Arc::clone(&status);
+                    match std::thread::Builder::new()
+                        .name(format!("board-{slug}"))
+                        .spawn(move || {
+                            board_thread(thread_entry, thread_opts, stop_rx, thread_status)
+                        }) {
+                        Ok(_) => {
+                            running.insert(slug, (entry, stop_tx));
+                        }
+                        Err(e) => {
+                            eprintln!("[boards] {slug}: failed to spawn thread: {e}");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[boards] can't read {}: {e} — keeping the boards running",
+                    lp.display()
+                );
+            }
+        }
+
+        if let Some(parent) = status_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let snapshot = {
+            let mut st = status.lock().unwrap();
+            st.pid = std::process::id();
+            st.ts = unix_now_secs();
+            serde_json::to_vec_pretty(&*st)
+        };
+        if let Ok(bytes) = snapshot {
+            let mut tmp_os = status_path.as_os_str().to_os_string();
+            tmp_os.push(".tmp");
+            let tmp_path = std::path::PathBuf::from(tmp_os);
+            if std::fs::write(&tmp_path, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp_path, &status_path);
+            }
+        }
+    }
+}
+
+fn board_thread(
+    entry: riftpipe::boards::list::BoardEntry,
+    mut opts: Opts,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+    status: Arc<std::sync::Mutex<riftpipe::boards::cmd::RunStatus>>,
+) {
+    use riftpipe::boards::cmd::BoardRunState;
+    use riftpipe::boards::list::Role;
+    use std::time::Duration;
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[boards] {}: failed to build runtime: {e}", entry.slug);
+            return;
+        }
+    };
+
+    let dir = entry.dir.to_string_lossy().into_owned();
+    rt.block_on(async move {
+        loop {
+            match entry.role {
+                Role::Host => {
+                    opts.accept = true;
+                    opts.access = entry.access.clone();
+                    opts.pos = vec![dir.clone()];
+                    eprintln!("[boards] {}: starting host in {dir}", entry.slug);
+                }
+                Role::Join => {
+                    opts.restricted = entry.restricted;
+                    opts.name = entry.request_name.clone();
+                    let link = entry.link.clone().unwrap_or_default();
+                    opts.pos = vec![link, dir.clone()];
+                    eprintln!("[boards] {}: starting join in {dir}", entry.slug);
+                }
+            }
+
+            {
+                let mut st = status.lock().unwrap();
+                st.boards.insert(
+                    entry.slug.clone(),
+                    BoardRunState {
+                        state: "running".to_string(),
+                        since: unix_now_secs(),
+                        error: None,
+                    },
+                );
+            }
+
+            let discovery = discovery_config(&opts).expect("checked");
+            let res = match entry.role {
+                Role::Host => {
+                    tokio::select! {
+                        r = connect_accept(&dir, &opts, discovery) => r,
+                        _ = &mut stop => return,
+                    }
+                }
+                Role::Join => {
+                    let link = entry.link.as_deref().unwrap_or("");
+                    tokio::select! {
+                        r = connect_dial(link, &dir, &opts, discovery) => r,
+                        _ = &mut stop => return,
+                    }
+                }
+            };
+
+            let (msg, err_opt) = match res {
+                Ok(()) => ("ok".to_string(), None),
+                Err(e) => {
+                    let s = e.to_string();
+                    (s.clone(), Some(s))
+                }
+            };
+            eprintln!(
+                "[boards] {}: session ended ({msg}) — restarting in 10 s",
+                entry.slug
+            );
+            {
+                let mut st = status.lock().unwrap();
+                st.boards.insert(
+                    entry.slug.clone(),
+                    BoardRunState {
+                        state: "retrying".to_string(),
+                        since: unix_now_secs(),
+                        error: err_opt,
+                    },
+                );
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = &mut stop => return,
+            }
+        }
+    });
 }
 
 /// `riftpipe serve`: static-host `dir` (with SPA index.html fallback) plus SSE

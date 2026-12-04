@@ -127,3 +127,60 @@ fn boards_list_host_join_remove_link() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore = "binds iroh endpoints; run by hand"]
+fn run_syncs_every_board() {
+    let base = temp_dir("run");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (_, err, code) = boards(&cfg, &root, &["host", "a"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let (_, err, code) = boards(&cfg, &root, &["host", "b"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "run"])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_BOARDS_DIR", &root)
+        .spawn()
+        .unwrap();
+
+    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&status_path) {
+            if let Ok(st) = serde_json::from_str::<riftpipe::boards::cmd::RunStatus>(&text) {
+                let a_ok = st.boards.get("a").map(|b| b.state.as_str()) == Some("running");
+                let b_ok = st.boards.get("b").map(|b| b.state.as_str()) == Some("running");
+                if a_ok
+                    && b_ok
+                    && root.join("a.ticket").is_file()
+                    && root.join("b.ticket").is_file()
+                {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("boards run did not bring a and b to running with tickets within 30 s");
+    }
+
+    let (out, err, code) = boards(&cfg, &root, &["status"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("a") && out.contains("b"), "stdout: {out:?}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&base);
+}
