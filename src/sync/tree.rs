@@ -1818,7 +1818,9 @@ pub async fn connect(
 ) -> Result<()> {
     let link = crate::net::webrtc::connect_via_signaling(signal, room).await?;
     let (mut sink, mut source) = link.into_halves(counters);
-    eprintln!("[riftpipe] connected to room '{room}' (WebRTC); syncing {dir}");
+    // Not the room: a link that didn't decode as a mesh ticket (one truncated in a copy) lands
+    // here, and its text still starts with the board secret.
+    eprintln!("[riftpipe] connected to the signaling room (WebRTC); syncing {dir}");
     run_over(&mut sink, &mut source, dir).await
 }
 
