@@ -180,14 +180,17 @@ fn load_key(backend: &Backend) -> io::Result<Option<[u8; SECRET_LEN]>> {
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|e| spawn_error("secret-tool", e))?;
-            if out.status.success() && !out.stdout.is_empty() {
-                return parse_key(backend, &String::from_utf8_lossy(&out.stdout)).map(Some);
+            match classify_secret_tool_lookup(out.status.success(), out.status.code(), &out.stdout, &out.stderr) {
+                LookupOutcome::Found => parse_key(backend, &String::from_utf8_lossy(&out.stdout)).map(Some),
+                LookupOutcome::Missing => Ok(None),
+                LookupOutcome::Failed => {
+                    let what = match out.status.code() {
+                        Some(c) => format!("reading the device master key (exit {c})"),
+                        None => "reading the device master key (killed by a signal)".to_string(),
+                    };
+                    Err(tool_error("secret-tool", &what, &out.stderr, None))
+                }
             }
-            // `lookup` of a missing item: exit 1, nothing on stdout or stderr.
-            if out.stdout.is_empty() && out.stderr.iter().all(u8::is_ascii_whitespace) {
-                return Ok(None);
-            }
-            Err(tool_error("secret-tool", "reading the device master key", &out.stderr, None))
         }
         Backend::File(dir) => {
             let path = dir.join(ACCOUNT);
@@ -204,6 +207,28 @@ fn load_key(backend: &Backend) -> io::Result<Option<[u8; SECRET_LEN]>> {
     }
 }
 
+/// What a `secret-tool lookup` run meant.
+#[derive(Debug, PartialEq, Eq)]
+enum LookupOutcome {
+    Found,
+    Missing,
+    Failed,
+}
+
+/// Classify `secret-tool lookup`'s exit. "No key yet" is ONLY exit code 1 with empty stdout and
+/// empty stderr; a signal, another code, or any D-Bus/keyring error text is a failure (never a
+/// reason to mint a new key).
+fn classify_secret_tool_lookup(success: bool, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> LookupOutcome {
+    if success {
+        return if stdout.is_empty() { LookupOutcome::Failed } else { LookupOutcome::Found };
+    }
+    if code == Some(1) && stdout.is_empty() && stderr.is_empty() {
+        LookupOutcome::Missing
+    } else {
+        LookupOutcome::Failed
+    }
+}
+
 /// Store a freshly minted key (hex). Never overwrites an existing entry: a concurrent
 /// minter's key may already seal files, so a clash surfaces at the read-back instead.
 fn store_key(backend: &Backend, hex: &str) -> io::Result<()> {
@@ -216,6 +241,15 @@ fn store_key(backend: &Backend, hex: &str) -> io::Result<()> {
         Backend::SecretTool => {
             let tool = secret_tool_path()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "secret-tool: not on PATH"))?;
+            // libsecret's `store` REPLACES an item with the same attributes, so it can't be
+            // trusted to refuse. The guard is this look-up right before storing: a key that
+            // exists wins and is not touched. A small race remains between the look-up and the
+            // store (two first-run minters): if both pass the look-up, the later store replaces
+            // the earlier key. The read-back afterwards only detects a replacement that lands
+            // before it. The race is narrowed, not closed.
+            if load_key(backend)?.is_some() {
+                return Ok(());
+            }
             run_with_stdin(
                 Command::new(tool).args([
                     "store",
@@ -228,7 +262,14 @@ fn store_key(backend: &Backend, hex: &str) -> io::Result<()> {
                 "secret-tool",
                 hex,
                 hex,
-            )
+            )?;
+            match load_key(backend)? {
+                Some(back) if HEXLOWER.encode(&back) == hex => Ok(()),
+                _ => Err(io::Error::other(
+                    "secret-tool: the stored device master key differs from the one just stored \
+                     (another riftpipe stored one at the same time?) — run again",
+                )),
+            }
         }
         Backend::File(dir) => {
             let mut builder = std::fs::DirBuilder::new();
@@ -241,7 +282,7 @@ fn store_key(backend: &Backend, hex: &str) -> io::Result<()> {
             builder.create(dir)?;
             tighten(dir, 0o700);
             let path = dir.join(ACCOUNT);
-            let tmp = dir.join(format!("{ACCOUNT}.{}.{}.tmp", std::process::id(), rand::random::<u64>()));
+            let tmp = unique_tmp_path(&path);
             create_owner_only(&tmp, hex.as_bytes())?;
             // A hard link publishes the complete file atomically and fails if one exists.
             let linked = std::fs::hard_link(&tmp, &path);
@@ -291,8 +332,15 @@ fn tighten(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
-/// Create `path` (must not exist) with mode 0600, write `bytes`, fsync.
-fn create_owner_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// A unique sibling temp path for `path`: `<path>.<pid>.<random>.tmp`, built from the OsStr.
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{:016x}.tmp", std::process::id(), rand::random::<u64>()));
+    PathBuf::from(name)
+}
+
+/// Create `path` (must not exist) with mode 0600, write `bytes`, fsync. Removes `path` on failure.
+pub(crate) fn create_owner_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -419,10 +467,7 @@ fn seal_file_in_place(path: &Path) -> io::Result<()> {
     if plain.starts_with(SEALED_PREFIX.as_bytes()) {
         return Ok(());
     }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".sealed-tmp");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = unique_tmp_path(path);
     create_owner_only(&tmp, seal(&plain)?.as_bytes())?;
     let verified = read_secret_file(&tmp).and_then(|back| match back {
         Some(back) if back == plain => Ok(()),
@@ -590,7 +635,7 @@ mod tests {
         assert_eq!(read_secret_file(&host).unwrap().unwrap(), host_text.as_bytes());
         assert_eq!(read_secret_file(&ticket).unwrap().unwrap(), b"0123abcd");
         assert!(!dir.join(DEVICE_FILE).exists(), "a missing file stays missing");
-        assert!(!dir.join(".riftpipe-host.sealed-tmp").exists());
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         #[cfg(unix)]
         assert_eq!(mode(&host), 0o600);
 
@@ -604,6 +649,46 @@ mod tests {
             .map(|p| std::fs::read(p).unwrap())
             .collect();
         assert_eq!(before, after, "a second seal_dir changes nothing");
+    }
+
+    #[test]
+    fn secret_tool_lookup_classification() {
+        use LookupOutcome::*;
+        assert_eq!(classify_secret_tool_lookup(true, Some(0), b"ab", b""), Found);
+        assert_eq!(classify_secret_tool_lookup(true, Some(0), b"", b""), Failed);
+        assert_eq!(classify_secret_tool_lookup(false, Some(1), b"", b""), Missing);
+        assert_eq!(classify_secret_tool_lookup(false, Some(1), b"", b"\n"), Failed);
+        assert_eq!(classify_secret_tool_lookup(false, Some(1), b"x", b""), Failed);
+        assert_eq!(classify_secret_tool_lookup(false, Some(2), b"", b""), Failed);
+        assert_eq!(classify_secret_tool_lookup(false, None, b"", b""), Failed, "signal");
+        assert_eq!(
+            classify_secret_tool_lookup(false, Some(1), b"", b"Cannot autolaunch D-Bus"),
+            Failed
+        );
+    }
+
+    #[test]
+    fn unique_tmp_paths_differ_and_keep_the_name() {
+        let p = Path::new("/x/y/file");
+        let (a, b) = (unique_tmp_path(p), unique_tmp_path(p));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().starts_with("/x/y/file.") && a.to_string_lossy().ends_with(".tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rename_leaves_no_temp_file() {
+        let env = Env::new("renamefail");
+        let target = env.root.join("target");
+        std::fs::create_dir_all(target.join("child")).unwrap(); // rename of a file onto a non-empty dir fails
+        assert!(write_secret_file(&target, b"s3cret", false).is_err());
+        assert!(write_secret_file(&target, b"s3cret", true).is_err());
+        let strays: Vec<_> = std::fs::read_dir(&env.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "stray temp files: {strays:?}");
     }
 
     #[test]

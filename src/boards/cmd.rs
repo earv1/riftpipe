@@ -136,8 +136,11 @@ fn resolve_target_dir(dir_flag: Option<String>, slug: &str) -> Result<PathBuf, S
     Ok(strip_trailing_slashes(abs))
 }
 
+/// An OS advisory lock (`flock`) on `boards.toml.lock`. The kernel drops it when the holder
+/// dies, so a lock file left behind by a crashed process never blocks anyone. The file itself
+/// is never deleted (deleting it would let two holders lock different inodes).
 struct BoardListLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl BoardListLock {
@@ -160,19 +163,19 @@ impl BoardListLock {
         let mut os = list_path.as_os_str().to_os_string();
         os.push(".lock");
         let lock_path = PathBuf::from(os);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -181,15 +184,9 @@ impl BoardListLock {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(e) => return Err(e),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
         }
-    }
-}
-
-impl Drop for BoardListLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -664,10 +661,24 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 
         drop(guard);
-        assert!(!dir.join("boards.toml.lock").exists());
+        assert!(dir.join("boards.toml.lock").exists(), "the lock file is never deleted");
 
         // Re-acquire succeeds after drop
         let _guard2 = BoardListLock::acquire(&lp).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_lock_file_from_a_crashed_holder_does_not_block() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-lock-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("boards.toml");
+        // What a SIGKILLed holder leaves: the file exists, nobody holds the lock.
+        std::fs::write(dir.join("boards.toml.lock"), "12345\n").unwrap();
+        let _guard =
+            BoardListLock::acquire_with_timeout(&lp, std::time::Duration::from_millis(200))
+                .expect("a leftover lock file must not block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

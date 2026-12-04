@@ -3908,11 +3908,19 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// Make every auth.state write under `d` for BOARD fail (its tmp path is a dir).
+    /// Make every auth.state write under `d` for BOARD fail (its parent dir is read-only, so no
+    /// temp file can be created). Undo with `fix_auth_writes`.
     fn break_auth_writes(d: &Path) -> PathBuf {
-        let tmp = PathBuf::from(format!("{}.tmp", auth_store::auth_path(d, &BOARD).display()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        tmp
+        use std::os::unix::fs::PermissionsExt;
+        let parent = auth_store::auth_path(d, &BOARD).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        parent
+    }
+
+    fn fix_auth_writes(parent: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// The ids of the trust entries `d`'s auth.state holds for the founder (seed 1).
@@ -3941,7 +3949,7 @@ mod tests {
         assert_eq!(founder.epoch_held(), Some(1), "no rotation");
         assert_eq!(stored_trust(&df), before, "the file is unchanged");
 
-        std::fs::remove_dir(&tmp).unwrap();
+        fix_auth_writes(&tmp);
         let out = founder.revoke_device(c_id, &df);
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(_))));
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)));
@@ -3967,7 +3975,7 @@ mod tests {
         assert!(founder.auth_save_failing);
         assert!(!auth_store::auth_path(&d, &BOARD).exists());
 
-        std::fs::remove_dir(&tmp).unwrap();
+        fix_auth_writes(&tmp);
         founder.save_auth(&d);
         assert!(!founder.auth_save_failing);
         assert_eq!(stored_trust(&d).len(), 1, "the genesis is on disk");

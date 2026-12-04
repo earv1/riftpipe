@@ -188,21 +188,13 @@ pub fn raise_auth_mark(dir: &Path, count: u64) -> std::io::Result<()> {
 /// `path` (which replaces any looser-permissioned file there). The parent dir is
 /// fsynced after the rename (unix), so the new file survives a power loss.
 pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    // Unique temp (never a shared name, never pre-unlinked); removed on any failure.
+    let tmp = crate::secrets::unique_tmp_path(path);
+    crate::secrets::create_owner_only(&tmp, contents)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(contents)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
