@@ -6,6 +6,8 @@
   --text: #172b4d;
   --muted: #6b778c;
   --accent: #0052cc;
+  --backdrop: rgba(9, 30, 66, 0.5);
+  --shadow-strong: rgba(9, 30, 66, 0.25);
 }
 
 * {
@@ -283,7 +285,7 @@ body {
   background: #0747a6;
 }
 
-/* Clickable card titles open the detail drawer. */
+/* Clickable card titles open the card view. */
 .title-link {
   cursor: pointer;
 }
@@ -293,29 +295,78 @@ body {
   text-decoration: underline;
 }
 
-/* ---- Card detail drawer ---- */
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(9, 30, 66, 0.5);
-  z-index: 50;
+/* ---- Card view (modal) ---- */
+dialog.card-modal {
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  width: min(1100px, calc(100vw - 3rem));
+  max-width: none;
+  max-height: calc(100dvh - 3rem);
+  overflow-y: auto;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 12px 40px var(--shadow-strong);
 }
 
-.drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  height: 100vh;
-  width: 420px;
-  max-width: 100vw;
-  background: var(--card);
-  box-shadow: -4px 0 16px rgba(9, 30, 66, 0.25);
-  z-index: 51;
-  overflow-y: auto;
-  padding: 1.5rem 1.5rem 2rem;
+dialog.card-modal::backdrop {
+  background: var(--backdrop);
+}
+
+html:has(dialog.card-modal[open]) {
+  overflow: hidden;
+}
+
+.card-modal-body {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 18rem;
+  grid-template-areas: "head head" "main side";
+  gap: 1rem 1.75rem;
+  padding: 1.5rem 1.75rem 2rem;
+}
+
+.card-head {
+  grid-area: head;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.card-main,
+.card-side {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  min-width: 0;
+}
+
+.card-main {
+  grid-area: main;
+}
+
+.card-side {
+  grid-area: side;
+}
+
+@media (max-width: 900px) {
+  .card-modal-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "head" "main" "side";
+  }
+}
+
+@media (max-width: 640px) {
+  dialog.card-modal {
+    width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+  }
+  .card-modal-body {
+    padding: 1rem 1rem 1.5rem;
+  }
 }
 
 .drawer-close {
@@ -624,7 +675,7 @@ body {
   border-color: var(--accent);
 }
 
-/* z-index 40 keeps the panel under the card drawer (50/51). */
+/* z-index 40; the card view is a modal <dialog> in the top layer, so it covers the panel. */
 .activity {
   position: fixed;
   top: 0;
@@ -802,7 +853,7 @@ body {
 .quarantine-restore-all { font-size: 0.8rem; cursor: pointer; }
 .quarantine-msg { margin: 0.4rem 0 0; }
 
-/* Share dialog: the link + the general-access dial (above the drawer and Activity panel). */
+/* Share dialog: the link + the general-access dial (above the Activity panel). */
 .topbar .share-btn {
   padding: 0.3rem 0.7rem;
   font-size: 0.85rem;

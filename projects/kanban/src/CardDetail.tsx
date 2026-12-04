@@ -226,14 +226,40 @@ export function CardDetail(props: {
     void load();
   };
 
-  return (
-    <>
-      <div class="drawer-backdrop" onClick={() => props.onClose()} />
-      <aside class="drawer">
-        <button class="drawer-close" type="button" onClick={() => props.onClose()}>
-          ×
-        </button>
+  let dlg!: HTMLDialogElement;
+  let downOnBackdrop = false;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  onMount(() => dlg.showModal());
+  onCleanup(() => {
+    if (dlg.open) dlg.close();
+    if (opener?.isConnected) opener.focus();
+  });
 
+  return (
+    <dialog
+      ref={dlg}
+      class="drawer card-modal"
+      aria-label={title() || "Card"}
+      onCancel={(e) => {
+        e.preventDefault();
+        props.onClose();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || e.defaultPrevented) return;
+        e.preventDefault();
+        // Keep App's window Esc handler from also closing the Activity panel under the card.
+        e.stopPropagation();
+        props.onClose();
+      }}
+      onPointerDown={(e) => {
+        downOnBackdrop = e.target === dlg;
+      }}
+      onClick={(e) => {
+        if (e.target === dlg && downOnBackdrop) props.onClose();
+        downOnBackdrop = false;
+      }}
+    >
+      <div class="card-modal-body">
         <Show
           when={!loading()}
           fallback={<div class="drawer-loading">loading…</div>}
@@ -249,192 +275,201 @@ export function CardDetail(props: {
               </div>
             }
           >
-            <input
-              class="detail-title"
-              type="text"
-              value={title()}
-              readOnly={ro()}
-              onFocus={() => (titleFocused = true)}
-              onBlur={() => {
-                titleFocused = false;
-                void saveTitle();
-              }}
-              onInput={(e) => onTitleInput(e.currentTarget.value)}
-            />
+            <header class="card-head">
+              <button class="drawer-close" type="button" onClick={() => props.onClose()}>
+                ×
+              </button>
+              <input
+                class="detail-title"
+                type="text"
+                value={title()}
+                readOnly={ro()}
+                onFocus={() => (titleFocused = true)}
+                onBlur={() => {
+                  titleFocused = false;
+                  void saveTitle();
+                }}
+                onInput={(e) => onTitleInput(e.currentTarget.value)}
+              />
 
-            <div class="detail-meta">
-              <label class="detail-done">
-                <input
-                  type="checkbox"
-                  checked={detail()?.done ?? false}
-                  disabled={ro()}
-                  onChange={(e) => void toggleDone(e.currentTarget.checked)}
-                />
-                Done
-              </label>
-              <span class="detail-column">{detail()?.column}</span>
+              <div class="detail-meta">
+                <label class="detail-done">
+                  <input
+                    type="checkbox"
+                    checked={detail()?.done ?? false}
+                    disabled={ro()}
+                    onChange={(e) => void toggleDone(e.currentTarget.checked)}
+                  />
+                  Done
+                </label>
+                <span class="detail-column">{detail()?.column}</span>
+                <Show when={!ro()}>
+                  <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
+                    Delete card
+                  </button>
+                </Show>
+              </div>
+            </header>
+
+            <div class="card-main">
+              <label class="detail-label">Description</label>
+              <textarea
+                class="detail-description"
+                value={description()}
+                readOnly={ro()}
+                onFocus={() => (descFocused = true)}
+                onBlur={() => {
+                  descFocused = false;
+                  void saveDescription();
+                }}
+                onInput={(e) => onDescInput(e.currentTarget.value)}
+              />
+
+              <h3 class="detail-label">Sketch</h3>
+              <Sketch project={props.project} cardId={props.id} />
+
+              <h3 class="detail-label">Comments</h3>
+              <div class="comments">
+                <For
+                  each={detail()?.comments ?? []}
+                  fallback={<div class="comments-empty">No comments yet.</div>}
+                >
+                  {(c) => (
+                    <div class="comment">
+                      <div class="comment-head">
+                        <span class="comment-author">{c.author}</span>
+                        <time class="comment-ts" datetime={isoFromFileStamp(c.ts)} title={absoluteTime(isoFromFileStamp(c.ts))}>
+                          {relativeTime(isoFromFileStamp(c.ts), historyNow())}
+                        </time>
+                        <Show when={!ro()}>
+                          <button
+                            class="comment-delete"
+                            type="button"
+                            title="Delete comment"
+                            onClick={() => void (async () => {
+                              if (!confirm("Delete this comment? This syncs to everyone.")) return;
+                              await deleteComment(props.project, props.id, c.id);
+                              void load();
+                            })()}
+                          >
+                            Delete
+                          </button>
+                        </Show>
+                      </div>
+                      <div class="comment-text">{c.text}</div>
+                    </div>
+                  )}
+                </For>
+              </div>
+
               <Show when={!ro()}>
-                <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
-                  Delete card
-                </button>
+                <form class="add-comment" onSubmit={submitComment}>
+                  <textarea
+                    placeholder="Add a comment…"
+                    value={comment()}
+                    onInput={(e) => setComment(e.currentTarget.value)}
+                  />
+                  <button type="submit">Comment</button>
+                </form>
               </Show>
             </div>
 
-            <h3 class="detail-label">Tags</h3>
-            <div class="detail-tags">
-              <For each={detail()?.tags ?? []}>
-                {(t) => (
-                  <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>
-                    #{t}
-                    <Show when={!ro()}>
-                      <button type="button" class="tag-remove" title={`Remove #${t}`} onClick={() => void changeTags([], [t])}>×</button>
-                    </Show>
-                  </span>
-                )}
-              </For>
-              <Show when={!ro() && (detail()?.tags ?? []).includes(UNGROOMED)}>
-                <button type="button" class="groom-btn" onClick={() => void changeTags([], [UNGROOMED])}>Mark groomed</button>
-              </Show>
-              <Show when={!ro()}>
+            <aside class="card-side">
+              <h3 class="detail-label">Tags</h3>
+              <div class="detail-tags">
+                <For each={detail()?.tags ?? []}>
+                  {(t) => (
+                    <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>
+                      #{t}
+                      <Show when={!ro()}>
+                        <button type="button" class="tag-remove" title={`Remove #${t}`} onClick={() => void changeTags([], [t])}>×</button>
+                      </Show>
+                    </span>
+                  )}
+                </For>
+                <Show when={!ro() && (detail()?.tags ?? []).includes(UNGROOMED)}>
+                  <button type="button" class="groom-btn" onClick={() => void changeTags([], [UNGROOMED])}>Mark groomed</button>
+                </Show>
+                <Show when={!ro()}>
+                  <input
+                    class="tag-input"
+                    type="text"
+                    placeholder="add tag…"
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter") return;
+                      e.preventDefault();
+                      const t = normalizeTag(e.currentTarget.value);
+                      if (!isValidTag(t)) return;
+                      e.currentTarget.value = "";
+                      void changeTags([t], []);
+                    }}
+                  />
+                </Show>
+              </div>
+
+              <h3 class="detail-label">Attachments</h3>
+              <div class="attachments">
+                {/* Keyed by path (a string), so a refresh re-reads bytes without remounting. */}
+                <For
+                  each={(detail()?.attachments ?? []).map((a) => a.path)}
+                  fallback={<div class="attachments-empty">No attachments.</div>}
+                >
+                  {(path) => (
+                    <AttachmentView
+                      project={props.project}
+                      cardId={props.id}
+                      path={path}
+                      name={path.slice(path.lastIndexOf("/") + 1)}
+                      onDeleted={() => void load()}
+                    />
+                  )}
+                </For>
                 <input
-                  class="tag-input"
-                  type="text"
-                  placeholder="add tag…"
-                  onKeyDown={(e) => {
-                    if (e.key !== "Enter") return;
-                    e.preventDefault();
-                    const t = normalizeTag(e.currentTarget.value);
-                    if (!isValidTag(t)) return;
-                    e.currentTarget.value = "";
-                    void changeTags([t], []);
+                  class="attach-input"
+                  type="file"
+                  multiple
+                  onChange={(e) => {
+                    const input = e.currentTarget;
+                    const files = [...(input.files ?? [])];
+                    void (async () => {
+                      const notes: string[] = [];
+                      for (const f of files) {
+                        // Refuse before reading a file that can't sync anyway.
+                        const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
+                        if (tooLarge) {
+                          notes.push(tooLarge);
+                          continue;
+                        }
+                        try {
+                          const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                          if (!r.synced) notes.push(notSyncedNote(r.name));
+                        } catch (err) {
+                          notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
+                        }
+                      }
+                      setAttachNotes(notes);
+                      input.value = "";
+                      void load();
+                    })();
                   }}
                 />
-              </Show>
-            </div>
+                <For each={attachNotes()}>{(n) => <div class="attach-note">{n}</div>}</For>
+              </div>
 
-            <label class="detail-label">Description</label>
-            <textarea
-              class="detail-description"
-              value={description()}
-              readOnly={ro()}
-              onFocus={() => (descFocused = true)}
-              onBlur={() => {
-                descFocused = false;
-                void saveDescription();
-              }}
-              onInput={(e) => onDescInput(e.currentTarget.value)}
-            />
-
-            <h3 class="detail-label">Attachments</h3>
-            <div class="attachments">
-              {/* Keyed by path (a string), so a refresh re-reads bytes without remounting. */}
-              <For
-                each={(detail()?.attachments ?? []).map((a) => a.path)}
-                fallback={<div class="attachments-empty">No attachments.</div>}
-              >
-                {(path) => (
-                  <AttachmentView
-                    project={props.project}
-                    cardId={props.id}
-                    path={path}
-                    name={path.slice(path.lastIndexOf("/") + 1)}
-                    onDeleted={() => void load()}
-                  />
-                )}
-              </For>
-              <input
-                class="attach-input"
-                type="file"
-                multiple
-                onChange={(e) => {
-                  const input = e.currentTarget;
-                  const files = [...(input.files ?? [])];
-                  void (async () => {
-                    const notes: string[] = [];
-                    for (const f of files) {
-                      // Refuse before reading a file that can't sync anyway.
-                      const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
-                      if (tooLarge) {
-                        notes.push(tooLarge);
-                        continue;
-                      }
-                      try {
-                        const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
-                        if (!r.synced) notes.push(notSyncedNote(r.name));
-                      } catch (err) {
-                        notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
-                      }
-                    }
-                    setAttachNotes(notes);
-                    input.value = "";
-                    void load();
-                  })();
-                }}
-              />
-              <For each={attachNotes()}>{(n) => <div class="attach-note">{n}</div>}</For>
-            </div>
-
-            <h3 class="detail-label">Sketch</h3>
-            <Sketch project={props.project} cardId={props.id} />
-
-            <h3 class="detail-label">Comments</h3>
-            <div class="comments">
-              <For
-                each={detail()?.comments ?? []}
-                fallback={<div class="comments-empty">No comments yet.</div>}
-              >
-                {(c) => (
-                  <div class="comment">
-                    <div class="comment-head">
-                      <span class="comment-author">{c.author}</span>
-                      <time class="comment-ts" datetime={isoFromFileStamp(c.ts)} title={absoluteTime(isoFromFileStamp(c.ts))}>
-                        {relativeTime(isoFromFileStamp(c.ts), historyNow())}
-                      </time>
-                      <Show when={!ro()}>
-                        <button
-                          class="comment-delete"
-                          type="button"
-                          title="Delete comment"
-                          onClick={() => void (async () => {
-                            if (!confirm("Delete this comment? This syncs to everyone.")) return;
-                            await deleteComment(props.project, props.id, c.id);
-                            void load();
-                          })()}
-                        >
-                          Delete
-                        </button>
-                      </Show>
-                    </div>
-                    <div class="comment-text">{c.text}</div>
-                  </div>
-                )}
-              </For>
-            </div>
-
-            <Show when={!ro()}>
-              <form class="add-comment" onSubmit={submitComment}>
-                <textarea
-                  placeholder="Add a comment…"
-                  value={comment()}
-                  onInput={(e) => setComment(e.currentTarget.value)}
-                />
-                <button type="submit">Comment</button>
-              </form>
-            </Show>
-
-            {/* Reads only the history store: live, independent of refreshSignal. */}
-            <h3 class="detail-label">History</h3>
-            <ol class="card-history">
-              <For
-                each={cardHistory(historyEvents().filter((e) => eventInCardScope(e, props.project)), props.id)}
-                fallback={<li class="event-empty">No history yet.</li>}
-              >
-                {(ev) => <EventRow event={ev} viewer={props.viewer()} titleOf={props.titleOf} inCard={true} />}
-              </For>
-            </ol>
+              {/* Reads only the history store: live, independent of refreshSignal. */}
+              <h3 class="detail-label">History</h3>
+              <ol class="card-history">
+                <For
+                  each={cardHistory(historyEvents().filter((e) => eventInCardScope(e, props.project)), props.id)}
+                  fallback={<li class="event-empty">No history yet.</li>}
+                >
+                  {(ev) => <EventRow event={ev} viewer={props.viewer()} titleOf={props.titleOf} inCard={true} />}
+                </For>
+              </ol>
+            </aside>
           </Show>
         </Show>
-      </aside>
-    </>
+      </div>
+    </dialog>
   );
 }

@@ -1120,7 +1120,15 @@ export function App() {
                       </Show>
                       <span
                         class="title title-link"
+                        role="button"
+                        tabIndex={0}
                         onClick={() => { if (!card.readonly) showCard({ project: card.project, id: card.id }); }}
+                        onKeyDown={(e) => {
+                          if ((e.key === "Enter" || e.key === " ") && !card.readonly) {
+                            e.preventDefault();
+                            showCard({ project: card.project, id: card.id });
+                          }
+                        }}
                       >
                         {card.title}
                       </span>
