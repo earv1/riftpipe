@@ -28,7 +28,6 @@ import { isValidId, Table, parseRow, type FileApi } from "../../../npm/src/rows.
 import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 import { isValidProjectSlug, migrationSlug, projectPath, retitleBoardMd, RESERVED_PROJECT_NAMES } from "./projects.ts";
-import { VOTES_PATH } from "./votes.ts";
 import { cleanTags, tagChanges, tagRowFields } from "./tags.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 
@@ -46,10 +45,6 @@ export interface BoardDeps {
   logEvent(kind: string, data: Record<string, unknown>, project: string): Promise<void>;
   /** The board (synced tree) writes land on; a pending card.edit typed on another is dropped. */
   boardId(): string;
-  /** Carry an old root board's votes (`from`, a .wal log) over to `to` — only when `to` has no
-   *  entries yet. Called by `migrateRootBoard` at most once per project (`MIGRATED_MARKER`).
-   *  The browser implements it; the CLI leaves it out (root votes stay put). */
-  migrateVotes?(from: string, to: string): Promise<void>;
 }
 
 /** `editCard`'s changes; an absent field is left as it is. */
@@ -62,10 +57,6 @@ export interface CardEdit {
   addTags?: string[];
   removeTags?: string[];
 }
-
-/** In a project dir: written when an old root board's votes were carried into it, so no
- *  device (or re-run) ever replays them again. */
-export const MIGRATED_MARKER = "migrated-from-root.toml";
 
 /** What `migrateRootBoard` did. */
 export interface RootMigration {
@@ -543,9 +534,7 @@ export function createBoard(deps: BoardDeps) {
    *  - a target file that exists or was deleted is never written;
    *  - with no root board.md to name the project, the `main` fallback is only used when the tree
    *    has no project yet; otherwise the tickets no project has are left in place (`left`).
-   *  The root votes (`deps.migrateVotes`) are carried over once per project: the
-   *  `MIGRATED_MARKER` file records it. The root board.md is removed last. Resolves to what it
-   *  did, or null with nothing to move. */
+   *  The root board.md is removed last. Resolves to what it did, or null with nothing to move. */
   const migrateRootBoard = async (): Promise<RootMigration | null> => {
     const rootText = await fs.read("board.md");
     const ids = await rootTicketIds();
@@ -599,14 +588,6 @@ export function createBoard(deps: BoardDeps) {
         cards++;
       }
       await rootTickets.delete(id); // card.md first, row.toml last (like deleteCard)
-    }
-    if (slug !== null) {
-      const marker = projectPath(slug, MIGRATED_MARKER);
-      if (deps.migrateVotes && (await fs.read(marker)) === null && !(await fs.isDeleted(marker))) {
-        // The marker first: an interrupted replay loses votes rather than doubling them later.
-        await fs.write(marker, `votes = "${isoNow()}"\n`);
-        await deps.migrateVotes(VOTES_PATH, projectPath(slug, VOTES_PATH));
-      }
     }
     if (rootText !== null) await fs.remove("board.md");
     if (slug !== null && (createdBoard || cards > 0)) {

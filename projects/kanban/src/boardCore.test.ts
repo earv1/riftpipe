@@ -265,26 +265,6 @@ Deno.test("hasRootBoard — a root board.md or a root ticket", async () => {
   assert.equal(await mk({ "tickets/tk_a1/row.toml": "" }).b.hasRootBoard(), true);
 });
 
-Deno.test("migrateRootBoard — carries the root votes.wal into the project's via deps.migrateVotes", async () => {
-  const fs = memFs({ "board.md": "# My Board\n\n- Todo\n" });
-  const calls: [string, string][] = [];
-  const b = createBoard({
-    fs,
-    fsOf: fsOf(fs),
-    boardId: () => "b1",
-    logEvent: async () => {},
-    migrateVotes: async (from, to) => { calls.push([from, to]); },
-  });
-  await b.migrateRootBoard();
-  assert.deepEqual(calls, [["votes.wal", "my-board/votes.wal"]]);
-  assert.ok(fs.files.has("my-board/migrated-from-root.toml"), "the marker records the replay");
-
-  // The root board comes back (a stale peer, an old-version peer): the votes are not replayed again.
-  await fs.write("board.md", "# My Board\n\n- Todo\n");
-  await b.migrateRootBoard();
-  assert.equal(calls.length, 1);
-});
-
 Deno.test("migrateRootBoard — an untitled or unslugifiable title falls back to slug main", async () => {
   const { fs, b } = mk({ "board.md": "# ***\n- Todo\n" });
   const result = await b.migrateRootBoard();

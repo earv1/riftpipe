@@ -82,7 +82,7 @@ web UI start with none. Groom a card — remove `ungroomed` — from the drawer'
 
 ```
 boards/                 # one synced tree (riftpipe connect <link> ./boards)
-  <project>/            # one dir per board: board.md, tickets/, votes.wal,
+  <project>/            # one dir per board: board.md, tickets/,
     events/             #   and the board's own history (<device>.jsonl)
   events/               # tree-level history: sign-in / access (auth.*) events only
 ```
@@ -118,11 +118,8 @@ already has (or deleted) is never copied again — only the stale root copy is
 removed — and a root ticket with no `card.md` (a deleted card's leftovers) is
 removed, not copied. The move syncs as a delete plus a create (riftpipe has no
 rename), so a peer still on an older app version sees its board emptied:
-**upgrade every peer together.** The web app carries the root's votes over
-too, once per project (it writes `<slug>/migrated-from-root.toml` and never
-replays them again; two devices moving the same board before either has
-synced could still double them); `riftboard migrate` leaves the root
-`votes.wal` in place. None of this races a peer who is still joining: a
+**upgrade every peer together.** A root `votes.wal` (cards had 👍 votes once)
+stays where it is; nothing reads it. None of this races a peer who is still joining: a
 write made while the local session is still connecting is queued and pushed
 once that session goes live, so a board created (or a project's first files)
 right as someone dials in still reaches them.

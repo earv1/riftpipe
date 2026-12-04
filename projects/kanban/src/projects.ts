@@ -1,6 +1,6 @@
 // Multi-board ("projects") helpers — pure, no I/O (unit-tested in projects.test.ts).
 // One synced tree holds PROJECT boards only, one per directory `<slug>/` (board.md, tickets/,
-// votes.wal, and the project's history events/). The tree root holds no board: only the
+// and the project's history events/). The tree root holds no board: only the
 // tree-level log `events/` (auth.* history) and, on disk, riftpipe.toml. An old single board at
 // the root is moved into a project by boardCore's migrateRootBoard.
 

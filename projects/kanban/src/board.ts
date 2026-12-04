@@ -4,7 +4,7 @@
 //
 // One board is live (its link is in `location.hash`; the wasm's active tree holds its files at
 // the root); every other board on this browser's list is read from its local copy, read-only.
-import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, walAppend, walEntries, readIn, readBytesIn, listIn, isFileIn } from "./fs.ts";
+import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, readIn, readBytesIn, listIn, isFileIn } from "./fs.ts";
 import { logEvent, setLiveScope } from "./events.ts";
 import { createBoard, type BoardFs } from "./boardCore.ts";
 import { readOnlyFs, ReadOnlyBoardError, type ReadSide } from "./readOnlyFs.ts";
@@ -12,7 +12,7 @@ export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";
 export { EDIT_SETTLE_MS } from "./editSettle.ts";
 export type { BoardApi, BoardDeps, BoardFs, RootMigration } from "./boardCore.ts";
-export { migrationMessage, MIGRATED_MARKER } from "./boardCore.ts";
+export { migrationMessage } from "./boardCore.ts";
 export { ReadOnlyBoardError } from "./readOnlyFs.ts";
 
 const treeFs: BoardFs = { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes };
@@ -35,11 +35,6 @@ export function setBoards(
 /** The live board's slug, or null. */
 export function liveSlug(): string | null {
   return liveOf()?.slug ?? null;
-}
-
-/** A listed board's topic (64 hex) by slug, or null. */
-export function boardTopic(slug: string): string | null {
-  return topicOfSlug(slug);
 }
 
 const NOTHING: ReadSide = {
@@ -67,10 +62,6 @@ const api = createBoard({
     await logEvent(kind, data, undefined);
   },
   boardId,
-  migrateVotes: async (from, to) => {
-    if ((await walEntries(to)).length > 0) return; // already carried over (or voted on since)
-    for (const e of await walEntries(from)) await walAppend(to, e.payload);
-  },
 });
 export const {
   getBoard, getCard, getCardDetail, addCard, patchCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,

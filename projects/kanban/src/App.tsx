@@ -18,8 +18,6 @@ import {
   listQuarantine,
   restoreQuarantine,
   boardId,
-  readVotes,
-  vote,
   getAllBoards,
   getBoard,
   boardName,
@@ -112,8 +110,6 @@ export function App() {
     if (c !== null && !wasOpen && !replace) history.pushState(null, "", url);
     else history.replaceState(null, "", url);
   };
-  // Per-card 👍 tally — a local view folded from the synced `votes.wal` log.
-  const [votes, setVotes] = createSignal<Record<string, number>>({});
   const [detailTick, setDetailTick] = createSignal(0);
   // OPFS failed at runtime (e.g. WebKit without working storage) — the board
   // is view-only and nothing persists; say so instead of spinning forever.
@@ -302,7 +298,6 @@ export function App() {
       const boards = v.kind === "all"
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
-      const tallies = await Promise.all(boards.map((b) => readVotes(b.project)));
       const name = await boardName(lv.slug);
       if (n !== refreshSeq) return; // a newer refresh (or a view switch) superseded this one
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
@@ -316,9 +311,6 @@ export function App() {
         ),
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
-      const vt: Record<string, number> = {};
-      boards.forEach((b, i) => { for (const [id, k] of Object.entries(tallies[i])) vt[cardKey(b.project, id)] = k; });
-      setVotes(vt);
       setBoard("loaded", true);
       if (open()) setDetailTick((x) => x + 1);
       const want = pendingCard;
@@ -1123,19 +1115,6 @@ export function App() {
                       >
                         {card.title}
                       </span>
-                      <Show when={!card.readonly}>
-                        <button
-                          class="vote-btn"
-                          type="button"
-                          title="Vote — synced as an append-only log"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void vote(card.project, card.id);
-                          }}
-                        >
-                          👍 <span class="vote-count">{votes()[card.key] ?? 0}</span>
-                        </button>
-                      </Show>
                       <Show when={card.tags.length > 0}>
                         <div class="card-tags">
                           <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>

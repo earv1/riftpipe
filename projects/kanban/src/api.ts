@@ -29,9 +29,7 @@ import {
   meshStatus as wasmMeshStatus,
   meshStats as wasmMeshStats,
 } from "../wasm/pkg/kanban_wasm.js";
-import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, walEntriesIn, watch, write } from "./fs.ts";
-import { tallyVotes, votePayload, VOTES_PATH } from "./votes.ts";
-import { boardTopic, liveSlug, ReadOnlyBoardError } from "./board.ts";
+import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, watch, write } from "./fs.ts";
 import { logEvent, readEvents } from "./events.ts";
 
 // Domain model + types (Board, Card, Comment, CardDetail, getBoard, addCard,
@@ -43,20 +41,6 @@ export * from "./tags.ts";
 // sibling-tab edits. The app calls `watch(() => refresh())` once.
 export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile, linkTopic, ready } from "./fs.ts";
 export * from "./attachments.ts";
-// Votes: state in the append-only `votes.wal`, the per-card tally a local view.
-export { VOTES_PATH, tallyVotes, parseVote, votesPath } from "./votes.ts";
-/** Board `project`'s per-card vote tally, folded from its `votes.wal` entries: the live board's
- *  synced log, another board's local copy. */
-export async function readVotes(project: string): Promise<Record<string, number>> {
-  if (project === liveSlug()) return tallyVotes(await walEntries(VOTES_PATH));
-  const topic = boardTopic(project);
-  return tallyVotes(topic === null ? [] : await walEntriesIn(topic, VOTES_PATH));
-}
-/** Vote for `cardId` on the live board `project`: one appended frame in its `votes.wal`. */
-export async function vote(project: string, cardId: string): Promise<void> {
-  if (project !== liveSlug()) throw new ReadOnlyBoardError(project);
-  await walAppend(VOTES_PATH, votePayload(cardId));
-}
 // The synced, cross-peer event log (history + debugging).
 export { logEvent, readEvents, onEvent, type RiftEvent } from "./events.ts";
 // Live peer-to-peer connection status, for a status pill or similar UI.

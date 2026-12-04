@@ -244,14 +244,6 @@ body {
   word-break: break-word;
 }
 
-.vote-btn {
-  margin-left: auto;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  font-size: 0.85em;
-}
-
 .done .title {
   text-decoration: line-through;
   color: var(--muted);

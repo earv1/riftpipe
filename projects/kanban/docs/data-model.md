@@ -13,7 +13,6 @@ boards/                           # one synced tree (riftpipe connect <link> ./b
   riftpipe.toml                  # the manifest (globs -> algorithm; native folder mode only)
   <project>/                     # one board dir; a dir is a project iff it has board.md
     board.md                    # columns: names + order, board title
-    votes.wal                   # 👍 votes: an append-only WAL log (one frame per vote)
     tickets/
       <ticket-id>/                # one folder per ticket (card)
         card.md                    # title + markdown description (prose)
@@ -36,16 +35,12 @@ collides on merge and a move/edit always refers to the same ticket.
 never changes) — see the [README](../README.md#projects-every-board-is-a-project)
 for the multi-board layout, routes, and migration of an old single board.
 
-## Votes
+## Votes (removed)
 
-`votes.wal` is a riftpipe **`.wal` log** (`docs/planned/wal-db.md`): each 👍 click
-appends one frame with payload `{"card":"<ticket-id>"}` (`walAppend`). The log is
-the synced **state** — append-only, never deleted, every peer holding the frames in
-one agreed order. The per-card count is a **view**: `votes.ts`'s `tallyVotes` folds
-`walEntries("votes.wal")` on every refresh; it is never written to a synced file.
-From a CLI peer, `echo '{"card":"tk_8f3a"}' >> votes.wal` is a vote too. Votes for a
-deleted card are ignored by the view (un-voting would be a frame the reducer
-understands — not built).
+Cards no longer have a 👍 vote button: the Activity log already says who did what.
+A board may still hold a `votes.wal` from an earlier version (a riftpipe `.wal`
+log, which is never deleted); it stays where it is, still syncs as a `.wal` log,
+and nothing reads it.
 
 ## Why prose and structure are separate files
 

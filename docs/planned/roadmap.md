@@ -217,8 +217,9 @@ sense to do it, not strict priority.
    (`local_wal`, `wal_observe`, watermarks in `Hello.versions`, `full_state`
    catch-up; never tombstoned). Native (`src/sync/tree.rs`: tmp+rename rewrites
    that keep unreported appends) and browser (`walAppend`/`walEntries`, OPFS
-   restore frames raw lines) both speak it; `examples/db.sh` has `append`/`view`;
-   kanban votes (`votes.wal`, a 👍 per card) is the demo consumer.
+   restore frames raw lines) both speak it; `examples/db.sh` has `append`/`view`.
+   The WAL has no app consumer at the moment, only `examples/db.sh` (kanban's 👍
+   votes, its first consumer, were removed: the Activity log covers them).
    *Wire:* APPENDED `SyncMsg::WalFrames` (index 10), `PROTOCOL_VERSION` 7.
    *Proofs:* `core::sync::wal_sync::*` (e.g. `gapped_frames_wait_and_are_repaired_by_hello`,
    `view_is_deterministic_across_arrival_orders`), `core::wal::tests::*`,
@@ -227,7 +228,8 @@ sense to do it, not strict priority.
    `tests/mesh.rs::mesh_wal_appends_converge_and_catch_up_a_restarted_peer`,
    `opfs::tests::restore_syncer_frames_raw_wal_lines`,
    `tree_sync::tests::offline_wal_append_writes_raw_lines_and_lists_them`, and the
-   browser↔CLI e2e `projects/kanban/e2e/run-wal-votes.sh`.
+   browser↔CLI e2e `projects/kanban/e2e/run-wal.sh` (a `log.wal`; the kanban app
+   only hosts the board).
    Review hardening: the Hello digest carries a per-writer prefix hash (anti-entropy
    repairs equivocations), replies are capped at `WAL_REPLY_MAX_BYTES` lowest seqs
    first (catch-ups larger than the outbound queue converge), file snapshots never

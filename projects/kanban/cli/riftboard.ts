@@ -620,7 +620,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           }
           io.out(`moved ${r.cards} cards (${r.files} files) from ${slug}/ to the tree root`);
           if (r.kept.length > 0) io.out(`kept (already at the root): ${r.kept.join(", ")}`);
-          if (r.votesLeft) io.out(`votes stay in ${slug}/votes.wal (not moved)`);
+          if (r.votesLeft) io.out(`${slug}/votes.wal left in place (not moved)`);
           if (r.skipped > 0) {
             io.err(`riftboard: ${r.skipped} file(s) failed to copy and were left in ${slug}/`);
             return 1;
