@@ -66,6 +66,32 @@ pub fn topic_of(secret: &[u8; 32]) -> TopicId {
     TopicId::from_bytes(topic_from_secret(secret))
 }
 
+/// Encode a mesh ticket: `hex(postcard((secret, addr)))` — the exact encoding of
+/// `web/src/iroh_link.rs::ticket_of` and the inverse of [`decode_ticket`],
+/// so a browser or CLI peer joins our board from the printed string. The 32-byte
+/// **secret** both names the topic (`H(secret)`) and keys the frame cipher, so
+/// possession of the ticket is what grants access (see `SECURITY.md`).
+pub fn encode_ticket(secret: &[u8; 32], addr: &EndpointAddr) -> String {
+    postcard::to_allocvec(&(secret, addr))
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Decode a mesh ticket into `(secret, addr)` — the inverse of
+/// [`encode_ticket`], matching `web/src/iroh_link.rs`. `None` if `s` isn't
+/// a valid such ticket (so the caller falls through to signaling).
+pub fn decode_ticket(s: &str) -> Option<([u8; 32], EndpointAddr)> {
+    if s.is_empty() || !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    postcard::from_bytes(&bytes).ok()
+}
+
 /// `<dir>/.riftpipe-host`: line 1 = iroh secret key hex, line 2 = board secret hex, optional
 /// line 3 = a restricted host's auth.state high-water mark (decimal item count; see
 /// [`raise_auth_mark`]). Same key ⇒ same EndpointId, same secret ⇒ same topic: a restarted
