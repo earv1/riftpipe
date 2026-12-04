@@ -57,6 +57,12 @@ pub async fn board_root(topic: &[u8; 32]) -> Result<FileSystemDirectoryHandle, J
     subdir(&boards, &hex(topic), true).await
 }
 
+/// The root of board `topic`'s synced tree, if it already exists (never creates a directory).
+async fn board_root_existing(topic: &[u8; 32]) -> Option<FileSystemDirectoryHandle> {
+    let boards = subdir(&opfs_root().await.ok()?, BOARDS_DIR, false).await.ok()?;
+    subdir(&boards, &hex(topic), false).await.ok()
+}
+
 /// The OPFS root directory for this origin.
 pub async fn opfs_root() -> Result<FileSystemDirectoryHandle, JsValue> {
     let nav = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?.navigator();
@@ -215,6 +221,14 @@ pub async fn path_is_file(path: &str) -> bool {
     }
 }
 
+/// Is there a file at `path` on board `topic`'s tree (never creates the board's directory)?
+pub(crate) async fn path_is_file_in(topic: &[u8; 32], path: &str) -> bool {
+    match board_root_existing(topic).await {
+        Some(root) => file_exists_in(&root, path).await,
+        None => false,
+    }
+}
+
 /// Is there a file at `path` under `root`?
 pub(crate) async fn file_exists_in(root: &FileSystemDirectoryHandle, path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -260,11 +274,31 @@ pub async fn read_path_bytes(path: &str) -> Option<Vec<u8>> {
     read_path_bytes_under(&board_root(&active_board()).await.ok()?, path).await
 }
 
+/// Read an OPFS file at a nested `path` on board `topic` as raw bytes, or `None`
+/// if the board or file doesn't exist (never creates the board's directory).
+pub(crate) async fn read_path_bytes_in(topic: &[u8; 32], path: &str) -> Option<Vec<u8>> {
+    read_path_bytes_under(&board_root_existing(topic).await?, path).await
+}
+
 /// Entry names directly under a nested directory `path` (`""` = root). Empty if
 /// the directory doesn't exist. Powers the generic `listDir` JS export.
 pub async fn list_path(path: &str) -> Vec<String> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let Ok(mut dir) = board_root(&active_board()).await else { return Vec::new() };
+    for d in parts {
+        match subdir(&dir, d, false).await {
+            Ok(sub) => dir = sub,
+            Err(_) => return Vec::new(),
+        }
+    }
+    list(&dir).await
+}
+
+/// Entry names directly under a nested directory `path` (`""` = root) on board `topic`.
+/// Empty if the board or directory doesn't exist (never creates the board's directory).
+pub(crate) async fn list_path_in(topic: &[u8; 32], path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(mut dir) = board_root_existing(topic).await else { return Vec::new() };
     for d in parts {
         match subdir(&dir, d, false).await {
             Ok(sub) => dir = sub,

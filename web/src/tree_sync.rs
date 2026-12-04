@@ -743,28 +743,38 @@ pub(crate) async fn reobserve_wal_files(
     crate::opfs::writes_settled(topic, None).await;
 }
 
+fn wal_entry_json(writer: &str, seq: serde_json::Value, payload: &[u8]) -> serde_json::Value {
+    serde_json::json!({ "writer": writer, "seq": seq, "payload": String::from_utf8_lossy(payload) })
+}
+
+/// The `.wal` log `path`'s entries on board `topic` parsed from OPFS (frames, then raw lines
+/// as `writer: "", seq: -1`), as JSON. `"[]"` if the log doesn't exist.
+pub(crate) async fn wal_entries_json_in(topic: [u8; 32], path: String) -> String {
+    let text = crate::opfs::read_path_in(&topic, &path).await.unwrap_or_default();
+    let parsed = riftpipe_core::wal::parse_lines(&text);
+    let out: Vec<serde_json::Value> = parsed
+        .frames
+        .iter()
+        .map(|f| wal_entry_json(&f.writer, f.seq.into(), &f.payload))
+        .chain(parsed.raw.iter().map(|r| wal_entry_json("", (-1).into(), r.as_bytes())))
+        .collect();
+    serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
+}
+
 /// The `.wal` log `path`'s entries as JSON (see [`crate::file::wal_entries`]): the live mesh
 /// sync's agreed frames when one is up for the active board, else parsed from the OPFS file
 /// (frames, then raw lines as `writer: "", seq: -1`).
 pub(crate) async fn wal_entries_json(path: String) -> String {
-    let entry = |writer: &str, seq: serde_json::Value, payload: &[u8]| {
-        serde_json::json!({ "writer": writer, "seq": seq, "payload": String::from_utf8_lossy(payload) })
-    };
-    let out: Vec<serde_json::Value> =
-        match crate::gossip::try_wal_entries(crate::opfs::active_board(), &path) {
-            Some(frames) => frames.iter().map(|f| entry(&f.writer, f.seq.into(), &f.payload)).collect(),
-            None => {
-                let text = crate::opfs::read_path(&path).await.unwrap_or_default();
-                let parsed = riftpipe_core::wal::parse_lines(&text);
-                parsed
-                    .frames
-                    .iter()
-                    .map(|f| entry(&f.writer, f.seq.into(), &f.payload))
-                    .chain(parsed.raw.iter().map(|r| entry("", (-1).into(), r.as_bytes())))
-                    .collect()
-            }
-        };
-    serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
+    match crate::gossip::try_wal_entries(crate::opfs::active_board(), &path) {
+        Some(frames) => {
+            let out: Vec<serde_json::Value> = frames
+                .iter()
+                .map(|f| wal_entry_json(&f.writer, f.seq.into(), &f.payload))
+                .collect();
+            serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
+        }
+        None => wal_entries_json_in(crate::opfs::active_board(), path).await,
+    }
 }
 
 /// Delete push (mesh if active, else link): tombstone `path` and sync the `Delete`.
