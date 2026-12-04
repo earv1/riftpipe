@@ -7,6 +7,7 @@ import {
   flushPendingEdits,
   connectPeer,
   startNewBoard,
+  hostsOwnBoard,
   transport,
   watch,
   storageSupported,
@@ -513,7 +514,7 @@ export function App() {
       replaceRoute(target.slug, target.link);
       return target.slug;
     }
-    if (localStorage.getItem("riftpipe:board_secret") !== null) return "host";
+    if (hostsOwnBoard()) return "host";
     return null;
   };
 

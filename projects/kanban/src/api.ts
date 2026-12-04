@@ -28,6 +28,8 @@ import {
   linkWithPasskey,
   meshStatus as wasmMeshStatus,
   meshStats as wasmMeshStats,
+  secretGet,
+  secretRemove,
 } from "../wasm/pkg/kanban_wasm.js";
 import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, walEntriesIn, watch, write } from "./fs.ts";
 import { tallyVotes, votePayload, VOTES_PATH } from "./votes.ts";
@@ -272,6 +274,11 @@ export function transport(): string {
   return env.VITE_TRANSPORT ?? new URLSearchParams(location.search).get("transport") ?? "iroh";
 }
 
+/** Does this browser host a board of its own (a persisted board secret)? Call after `ready()`. */
+export function hostsOwnBoard(): boolean {
+  return secretGet("riftpipe:board_secret") !== undefined;
+}
+
 /**
  * Prepare to host a fresh board: drop the board secret (the next connect with an
  * empty hash mints a new one ⇒ a new topic and a brand-new, unrelated share link)
@@ -285,7 +292,7 @@ export function startNewBoard(): void {
   // Nothing in OPFS is wiped: boards live under `.boards/<topic>/`, and a
   // pre-scoping tree was already adopted or quarantined (`.legacy-root/`, never
   // synced) on the first connect — decided once, so a new board can't adopt it.
-  localStorage.removeItem("riftpipe:board_secret");
+  secretRemove("riftpipe:board_secret");
   // Drop the legacy (board-unscoped) trust log: it belonged to the old board.
   // The per-board claim + epoch announces (`riftpipe:trust:v2:<topic>`,
   // `riftpipe:epochs:<topic>`) are kept ON PURPOSE: the new board has a new

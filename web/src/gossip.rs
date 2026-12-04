@@ -2442,7 +2442,7 @@ mod tests {
         assert!(!foreign.locked(), "legacy log must not migrate into a board we don't host");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_some(), "legacy log kept");
 
-        let prior_secret = store.get_item("riftpipe:board_secret").unwrap();
+        let prior_secret = crate::secrets::get("riftpipe:board_secret");
         let own_secret = riftpipe_core::crypto::generate_secret();
         crate::tree_sync::persist_board_secret(&own_secret);
         let own = Auth::load(DeviceKey::from_seed(&[34; 32]), riftpipe_core::crypto::topic_from_secret(&own_secret));
@@ -2457,8 +2457,8 @@ mod tests {
         assert!(own.locked() && own.is_author(), "our own legacy claim migrates into our hosted board");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_none(), "legacy key removed after migration");
         match prior_secret {
-            Some(s) => store.set_item("riftpipe:board_secret", &s).unwrap(),
-            None => store.remove_item("riftpipe:board_secret").unwrap(),
+            Some(s) => crate::secrets::set("riftpipe:board_secret", &s),
+            None => crate::secrets::remove("riftpipe:board_secret"),
         }
     }
 

@@ -306,23 +306,17 @@ fn decide_legacy_root(
     }
 }
 
-/// This device's persisted signing identity (localStorage `riftpipe:device`),
-/// or a freshly minted + stored one. The seed is secret; only the id is shared.
+/// This device's persisted signing identity (secret `riftpipe:device`, sealed at
+/// rest — see [`crate::secrets`]), or a freshly minted + stored one. The seed is
+/// secret; only the id is shared.
 pub(crate) fn load_or_create_device() -> riftpipe_core::identity::DeviceKey {
     use riftpipe_core::identity::DeviceKey;
     const STORE_KEY: &str = "riftpipe:device";
-    let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
-    if let Some(store) = &storage {
-        if let Ok(Some(hex)) = store.get_item(STORE_KEY) {
-            if let Some(seed) = hex32(&hex) {
-                return DeviceKey::from_seed(&seed);
-            }
-        }
+    if let Some(seed) = crate::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
+        return DeviceKey::from_seed(&seed);
     }
     let key = DeviceKey::generate();
-    if let Some(store) = &storage {
-        let _ = store.set_item(STORE_KEY, &to_hex(&key.seed()));
-    }
+    crate::secrets::set(STORE_KEY, &to_hex(&key.seed()));
     key
 }
 
@@ -439,29 +433,22 @@ pub fn auth_state() -> String {
     crate::gossip::active_auth_state()
 }
 
-/// Load the browser's persisted iroh identity from localStorage, or generate +
-/// store one. A stable identity means a host's shareable ticket survives reloads.
+/// Load the browser's persisted iroh identity (secret `riftpipe:iroh_sk`), or
+/// generate + store one. A stable identity means a host's shareable ticket survives reloads.
 pub(crate) fn load_or_create_secret_key() -> iroh::SecretKey {
     const STORE_KEY: &str = "riftpipe:iroh_sk";
-    let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
-    if let Some(store) = &storage {
-        if let Ok(Some(hex)) = store.get_item(STORE_KEY) {
-            if let Some(bytes) = hex32(&hex) {
-                return iroh::SecretKey::from_bytes(&bytes);
-            }
-        }
+    if let Some(bytes) = crate::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
+        return iroh::SecretKey::from_bytes(&bytes);
     }
     let sk = iroh::SecretKey::generate();
-    if let Some(store) = &storage {
-        let _ = store.set_item(STORE_KEY, &to_hex(&sk.to_bytes()));
-    }
+    crate::secrets::set(STORE_KEY, &to_hex(&sk.to_bytes()));
     sk
 }
 
-/// localStorage key for the persisted board secret.
+/// Secret key of the persisted board secret.
 const BOARD_SECRET_KEY: &str = "riftpipe:board_secret";
 
-/// Load the host's persisted board secret from localStorage, or mint + store
+/// Load the host's persisted board secret, or mint + store
 /// one. Persisting it keeps the board's topic (`H(secret)`) — and so the share
 /// link — stable across reloads, exactly as [`load_or_create_secret_key`] keeps
 /// the endpoint identity stable.
@@ -476,17 +463,13 @@ pub(crate) fn load_or_create_board_secret() -> [u8; 32] {
 
 /// The board secret this browser hosts (persisted), if any — never mints one.
 pub(crate) fn persisted_board_secret() -> Option<[u8; 32]> {
-    let store = web_sys::window().and_then(|w| w.local_storage().ok().flatten())?;
-    let hex = store.get_item(BOARD_SECRET_KEY).ok()??;
-    hex32(&hex)
+    hex32(&crate::secrets::get(BOARD_SECRET_KEY)?)
 }
 
 /// Persist `secret` as the board secret (so a reloaded host keeps the same
 /// topic + link).
 pub(crate) fn persist_board_secret(secret: &[u8; 32]) {
-    if let Some(store) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = store.set_item(BOARD_SECRET_KEY, &to_hex(secret));
-    }
+    crate::secrets::set(BOARD_SECRET_KEY, &to_hex(secret));
 }
 
 fn to_hex(bytes: &[u8]) -> String {
