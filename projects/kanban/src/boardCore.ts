@@ -24,11 +24,10 @@ import {
   splitCardMd,
 } from "./boardFormat.ts";
 import { attachmentTooLarge } from "./attachments.ts";
-import { isValidId, Table, parseRow, type FileApi } from "../../../npm/src/rows.ts";
+import { Table, parseRow, type FileApi } from "../../../npm/src/rows.ts";
 import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
-import { isValidProjectSlug, migrationSlug, projectPath, retitleBoardMd, RESERVED_PROJECT_NAMES } from "./projects.ts";
-import { VOTES_PATH } from "./votes.ts";
+import { retitleBoardMd } from "./projects.ts";
 import { cleanTags, tagChanges, tagRowFields } from "./tags.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 
@@ -39,17 +38,12 @@ export interface BoardFs extends FileApi {
   isFile(p: string): Promise<boolean>;
 }
 export interface BoardDeps {
-  fs: BoardFs;
   /** The file API of board `project`, paths relative to that board's root. */
   fsOf(project: string): BoardFs;
   /** Append an event to `project`'s log (`""` = the tree-level log). */
   logEvent(kind: string, data: Record<string, unknown>, project: string): Promise<void>;
   /** The board (synced tree) writes land on; a pending card.edit typed on another is dropped. */
   boardId(): string;
-  /** Carry an old root board's votes (`from`, a .wal log) over to `to` — only when `to` has no
-   *  entries yet. Called by `migrateRootBoard` at most once per project (`MIGRATED_MARKER`).
-   *  The browser implements it; the CLI leaves it out (root votes stay put). */
-  migrateVotes?(from: string, to: string): Promise<void>;
 }
 
 /** `editCard`'s changes; an absent field is left as it is. */
@@ -63,42 +57,7 @@ export interface CardEdit {
   removeTags?: string[];
 }
 
-/** In a project dir: written when an old root board's votes were carried into it, so no
- *  device (or re-run) ever replays them again. */
-export const MIGRATED_MARKER = "migrated-from-root.toml";
-
-/** What `migrateRootBoard` did. */
-export interface RootMigration {
-  /** The project the old board moved into; null when it could name none (no root board.md, and
-   *  the tree already has projects). */
-  slug: string | null;
-  /** Root tickets copied into the project. */
-  cards: number;
-  /** Root tickets a project already has (or deleted): only their root copy was removed. */
-  alreadyMoved: number;
-  /** Root tickets with no card.md (a deleted card's leftovers): removed, not copied. */
-  orphans: number;
-  /** Root tickets left in place (no project to move them into). */
-  left: string[];
-}
-
-const cardsN = (n: number) => `${n} card${n === 1 ? "" : "s"}`;
-
-/** A one-paragraph report of a `migrateRootBoard` run, for the user who asked for it. */
-export function migrationMessage(r: RootMigration | null): string {
-  if (r === null) return "Nothing to move — the old board is gone (another device may have moved it already).";
-  const parts: string[] = [];
-  if (r.slug !== null) parts.push(`Moved ${cardsN(r.cards)} into project “${r.slug}”.`);
-  if (r.alreadyMoved > 0) parts.push(`${cardsN(r.alreadyMoved)} already in a project: only the old copy was removed.`);
-  if (r.orphans > 0) parts.push(`Removed the leftover files of ${cardsN(r.orphans)} deleted before.`);
-  if (r.left.length > 0) {
-    parts.push(`${cardsN(r.left.length)} left at the tree root (${r.left.join(", ")}): no old board.md names a project for them.`);
-  }
-  return parts.join(" ");
-}
-
 export function createBoard(deps: BoardDeps) {
-  const fs = deps.fs;
   /** `project`'s tickets table (`tickets/<id>/row.toml` under `deps.fsOf(project)`). */
   const ticketsOf = (project: string): Table =>
     new Table(deps.fsOf(project), { ...TICKETS, dir: "tickets" });
@@ -125,7 +84,7 @@ export function createBoard(deps: BoardDeps) {
   }
 
   /** `project`'s board.md text, or (absent — not created, or still syncing) the default board
-   *  titled by its slug. Never writes: only createProject writes a board.md. */
+   *  titled by its slug. Never writes: only initBoard writes a board.md. */
   const boardText = async (project: string): Promise<string> =>
     (await deps.fsOf(project).read("board.md")) ?? boardMd(project, DEFAULT_COLUMNS);
 
@@ -360,23 +319,19 @@ export function createBoard(deps: BoardDeps) {
     return { id: name, author: auth, ts, text: clean };
   }
 
-  /** Every file under `dir` (recursively) in `targetFs`, skipping dot-entries. */
-  async function filesUnderFs(targetFs: BoardFs, dir: string): Promise<string[]> {
+  /** Every file under `dir` (recursively) in `project`, skipping dot-entries. */
+  async function filesUnder(project: string, dir: string): Promise<string[]> {
+    const bfs = deps.fsOf(project);
     const out: string[] = [];
-    for (const name of await targetFs.list(dir)) {
+    for (const name of await bfs.list(dir)) {
       if (name.startsWith(".")) continue;
       const p = `${dir}/${name}`;
       // A file check, not a read: a binary attachment reads as `null` text but is still a file,
       // and reading every byte just to tell files from directories is wasteful.
-      if (await targetFs.isFile(p)) out.push(p);
-      else out.push(...(await filesUnderFs(targetFs, p)));
+      if (await bfs.isFile(p)) out.push(p);
+      else out.push(...(await filesUnder(project, p)));
     }
     return out;
-  }
-
-  /** Every file under `dir` (recursively) in `project`, skipping dot-entries. */
-  function filesUnder(project: string, dir: string): Promise<string[]> {
-    return filesUnderFs(deps.fsOf(project), dir);
   }
 
   /** Delete a card: card.md FIRST (so no peer renders a half-deleted card), then every other file
@@ -437,41 +392,6 @@ export function createBoard(deps: BoardDeps) {
     await deps.logEvent("comment.delete", { id, comment: commentId }, project);
   }
 
-  /** The projects in this tree: every `<slug>/` holding a board.md, by slug. */
-  const listProjects = async (): Promise<ProjectInfo[]> => {
-    const out: ProjectInfo[] = [];
-    for (const slug of (await fs.list("")).filter(isValidProjectSlug).sort()) {
-      const text = await fs.read(projectPath(slug, "board.md"));
-      if (text !== null) out.push({ slug, title: parseBoardMd(text).title });
-    }
-    return out;
-  };
-  /** Create project `slug` (`<slug>/board.md`, titled `title` — the slug when blank — with
-   *  `columns`). Throws on an invalid slug, a bad column list, or an existing project. */
-  const createProject = async (slug: string, title: string, columns: string[] = DEFAULT_COLUMNS): Promise<string> => {
-    if (!isValidProjectSlug(slug)) {
-      throw new Error(`“${slug}” can't be a project name — use a-z, 0-9 and inner dashes, at most 40 (not ${RESERVED_PROJECT_NAMES.join(" or ")})`);
-    }
-    const cols = columns.map((c) => c.trim());
-    if (cols.length === 0 || cols.some((c) => c === "" || c.includes("\n"))) throw new Error("a project needs at least one non-empty column");
-    if (new Set(cols).size !== cols.length) throw new Error("a column is listed twice");
-    const path = projectPath(slug, "board.md");
-    if ((await fs.read(path)) !== null) throw new Error(`a project “${slug}” already exists`);
-    const t = title.trim() || slug;
-    await fs.write(path, boardMd(t, cols));
-    await deps.logEvent("project.create", { title: t, columns: cols }, slug);
-    return slug;
-  };
-  /** Change a project's display title (its board.md `# ` line); the slug never changes. */
-  const renameProject = async (project: string, title: string): Promise<void> => {
-    const clean = title.trim();
-    if (!clean) return;
-    const path = projectPath(project, "board.md");
-    const text = await fs.read(path);
-    if (text === null) throw new Error(`no project “${project}” here`);
-    await fs.write(path, retitleBoardMd(text, clean));
-    await deps.logEvent("project.rename", { title: clean }, project);
-  };
   /** Every board in `projects`, loaded. */
   const getAllBoards = async (projects: ProjectInfo[]): Promise<ProjectBoard[]> => {
     const out: ProjectBoard[] = [];
@@ -525,96 +445,6 @@ export function createBoard(deps: BoardDeps) {
     return name;
   };
 
-  /** Root ticket ids of an old single board (`tickets/<id>/`). */
-  const rootTicketIds = async (): Promise<string[]> =>
-    (await fs.list("tickets")).filter((n) => !n.startsWith(".") && isValidId(n));
-
-  /** Whether the tree root holds an old single board (a `board.md` or `tickets/`) that
-   *  `migrateRootBoard` would move. */
-  const hasRootBoard = async (): Promise<boolean> =>
-    (await fs.read("board.md")) !== null || (await rootTicketIds()).length > 0;
-
-  /** Move an old single board at the tree root (board.md and/or tickets/) into a project
-   *  (decision 2). Run on request only (the web app's banner, `riftboard migrate`), on a synced
-   *  device: a stale copy must never overwrite what another device already moved, so
-   *  - a ticket id that exists in any project (or was deleted there) is never copied — only its
-   *    root copy is removed (another device, or an earlier run, moved it);
-   *  - a root ticket with no card.md (a deleted card's leftovers) is removed, not copied;
-   *  - a target file that exists or was deleted is never written;
-   *  - with no root board.md to name the project, the `main` fallback is only used when the tree
-   *    has no project yet; otherwise the tickets no project has are left in place (`left`).
-   *  The root votes (`deps.migrateVotes`) are carried over once per project: the
-   *  `MIGRATED_MARKER` file records it. The root board.md is removed last. Resolves to what it
-   *  did, or null with nothing to move. */
-  const migrateRootBoard = async (): Promise<RootMigration | null> => {
-    const rootText = await fs.read("board.md");
-    const ids = await rootTicketIds();
-    if (rootText === null && ids.length === 0) return null;
-    // Every project dir (with or without a board.md yet) that might already hold a root ticket.
-    const projectDirs = (await fs.list("")).filter(isValidProjectSlug);
-    const inSomeProject = async (id: string, dirs: string[]): Promise<boolean> => {
-      for (const p of dirs) {
-        if ((await fs.list(projectPath(p, tp(id)))).length > 0) return true;
-        if ((await fs.isDeleted(projectPath(p, tp(id, "card.md")))) || (await fs.isDeleted(projectPath(p, tp(id, "row.toml"))))) return true;
-      }
-      return false;
-    };
-    const hasProjects = (await listProjects()).length > 0;
-    const title = rootText === null ? null : firstHeading(rootText);
-    // No root board.md to name the project and projects exist already (a peer's migration whose
-    // board.md delete arrived first, say): never invent a `main` project.
-    const slug = rootText === null && hasProjects ? null : migrationSlug(title);
-    const dirs = slug !== null && !projectDirs.includes(slug) ? [...projectDirs, slug] : projectDirs;
-
-    let createdBoard = false;
-    if (slug !== null) {
-      const target = projectPath(slug, "board.md");
-      if ((await fs.read(target)) === null && !(await fs.isDeleted(target))) {
-        const keep = rootText !== null && parseBoardMd(rootText).columns.length > 0;
-        await fs.write(target, keep ? rootText! : boardMd(title ?? "Main", DEFAULT_COLUMNS));
-        createdBoard = true;
-      }
-    }
-    const rootTickets = new Table(fs, TICKETS);
-    // row.toml first and card.md last, so no peer renders a moved card before its row.
-    const rank = (p: string) => (p.endsWith("/row.toml") ? 0 : p.endsWith("/card.md") ? 2 : 1);
-    let cards = 0, alreadyMoved = 0, orphans = 0;
-    const left: string[] = [];
-    for (const id of ids) {
-      if ((await fs.read(`tickets/${id}/card.md`)) === null) {
-        orphans++;
-      } else if (await inSomeProject(id, dirs)) {
-        alreadyMoved++;
-      } else if (slug === null) {
-        left.push(id);
-        continue;
-      } else {
-        const files = (await filesUnderFs(fs, `tickets/${id}`)).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-        for (const src of files) {
-          const dst = projectPath(slug, src);
-          if ((await fs.isFile(dst)) || (await fs.isDeleted(dst))) continue;
-          const bytes = await fs.readBytes(src);
-          if (bytes !== null) await fs.writeBytes(dst, bytes);
-        }
-        cards++;
-      }
-      await rootTickets.delete(id); // card.md first, row.toml last (like deleteCard)
-    }
-    if (slug !== null) {
-      const marker = projectPath(slug, MIGRATED_MARKER);
-      if (deps.migrateVotes && (await fs.read(marker)) === null && !(await fs.isDeleted(marker))) {
-        // The marker first: an interrupted replay loses votes rather than doubling them later.
-        await fs.write(marker, `votes = "${isoNow()}"\n`);
-        await deps.migrateVotes(VOTES_PATH, projectPath(slug, VOTES_PATH));
-      }
-    }
-    if (rootText !== null) await fs.remove("board.md");
-    if (slug !== null && (createdBoard || cards > 0)) {
-      await deps.logEvent("project.migrate", { title: title ?? slug, cards }, slug);
-    }
-    return { slug, cards, alreadyMoved, orphans, left };
-  };
-
   return {
     getBoard,
     getCard,
@@ -633,16 +463,11 @@ export function createBoard(deps: BoardDeps) {
     readAttachment,
     deleteAttachment,
     deleteComment,
-    listProjects,
-    createProject,
-    renameProject,
     getAllBoards,
     boardName,
     backfillBoardName,
     renameBoard,
     initBoard,
-    hasRootBoard,
-    migrateRootBoard,
   };
 }
 export type BoardApi = ReturnType<typeof createBoard>;

@@ -1,47 +1,17 @@
-// Multi-board ("projects") helpers — pure, no I/O (unit-tested in projects.test.ts).
-// One synced tree holds PROJECT boards only, one per directory `<slug>/` (board.md, tickets/,
-// votes.wal, and the project's history events/). The tree root holds no board: only the
-// tree-level log `events/` (auth.* history) and, on disk, riftpipe.toml. An old single board at
-// the root is moved into a project by boardCore's migrateRootBoard.
+// Board & view helpers — pure, no I/O (unit-tested in projects.test.ts).
 
 import { isValidBoardSlug } from "./boardList.ts";
 
-/** Names a project dir may not take: the tree-level log dir, and an old root board's tickets dir. */
-export const RESERVED_PROJECT_NAMES = ["events", "tickets"];
 export const MAX_PROJECT_SLUG = 40;
-/** The slug an old root board migrates to when its title gives none. */
-export const FALLBACK_PROJECT = "main";
 
 export function isValidProjectSlug(s: string): boolean {
-  return s.length <= MAX_PROJECT_SLUG && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(s) &&
-    !RESERVED_PROJECT_NAMES.includes(s);
+  return s.length <= MAX_PROJECT_SLUG && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(s);
 }
 
-/** A display name → its dir slug (may be "" or reserved — check with isValidProjectSlug). */
+/** A display name → its dir slug (may be "" — check with isValidProjectSlug). */
 export function slugifyProjectName(name: string): string {
   return name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
     .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, MAX_PROJECT_SLUG).replace(/-+$/, "");
-}
-
-/** The slug an old root board with title `title` (null = no board.md / no heading) migrates to. */
-export function migrationSlug(title: string | null): string {
-  const s = slugifyProjectName(title ?? "");
-  return isValidProjectSlug(s) ? s : FALLBACK_PROJECT;
-}
-
-/** `rel` inside `project`'s board dir. Throws on an invalid slug (a bug in the caller). */
-export function projectPath(project: string, rel: string): string {
-  if (!isValidProjectSlug(project)) throw new Error(`invalid project “${project}”`);
-  return `${project}/${rel}`;
-}
-
-/** The project a synced path belongs to: its first segment when that is a valid slug and the
- *  path goes deeper, else null (tree-level: `events/…`, `riftpipe.toml`, an old root board). */
-export function projectOfPath(path: string): string | null {
-  const i = path.indexOf("/");
-  if (i <= 0) return null;
-  const head = path.slice(0, i);
-  return isValidProjectSlug(head) ? head : null;
 }
 
 type Ev = { kind: string; [field: string]: unknown };

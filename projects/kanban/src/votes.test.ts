@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { parseVote, tallyVotes, votePayload, votesPath } from "./votes.ts";
+import { parseVote, tallyVotes, votePayload } from "./votes.ts";
 
 const e = (payload: string, seq = 0) => ({ writer: "w", seq, payload });
 // The tally is a prototype-less object; compare its entries as a plain one.
@@ -25,10 +25,6 @@ Deno.test("tallyVotes — order doesn't matter", () => {
 
 Deno.test("votePayload — round-trips through parseVote", () => {
   assert.equal(parseVote(votePayload("tk_1")), "tk_1");
-});
-
-Deno.test("votesPath — project's vote log", () => {
-  assert.equal(votesPath("a"), "a/votes.wal");
 });
 
 Deno.test("tallyVotes — card ids that name Object.prototype members count like any other", () => {

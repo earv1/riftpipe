@@ -11,9 +11,7 @@ interface Fixture {
 
 async function makeFixture(): Promise<Fixture> {
   const dir = await Deno.makeTempDir();
-  const fs = denoFs(dir);
   const board = createBoard({
-    fs,
     fsOf: (p) => denoFs(`${dir}/${p}`),
     boardId: () => "fixture",
     logEvent: async () => {},
@@ -415,7 +413,6 @@ Deno.test("riftboard boards — includes a board only in boards.toml and list wo
     const tmp2 = await Deno.makeTempDir();
     try {
       const b = createBoard({
-        fs: denoFs(tmp2),
         fsOf: (p) => denoFs(`${tmp2}/${p}`),
         boardId: () => "ext",
         logEvent: async () => {},

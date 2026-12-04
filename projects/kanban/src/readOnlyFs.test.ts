@@ -12,7 +12,6 @@ Deno.test("readOnlyFs — reads board and cards, rejects writes with ReadOnlyBoa
   const m = memFs(initial);
   const ro = readOnlyFs(m, "b");
   const board = createBoard({
-    fs: ro,
     fsOf: () => ro,
     logEvent: async () => {
       throw new Error("no");

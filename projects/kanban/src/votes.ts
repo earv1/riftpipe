@@ -1,15 +1,9 @@
 // kanban votes: STATE = `votes.wal` (synced, append-only, one frame per vote);
 // VIEW = the per-card tally (derived here, never written). Pure, so it is
 // unit-tested; `readVotes`/`vote` (api.ts) do the I/O over the file API.
-import { projectPath } from "./projects.ts";
 
-/** A board's vote log, relative to its project dir. */
+/** A board's vote log, at the board's tree root. */
 export const VOTES_PATH = "votes.wal";
-
-/** `project`'s vote log path. */
-export function votesPath(project: string): string {
-  return projectPath(project, VOTES_PATH);
-}
 
 /** The card id a vote payload (`{"card":"<id>"}`) names, or `null` if malformed. */
 export function parseVote(payload: string): string | null {

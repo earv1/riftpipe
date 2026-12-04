@@ -5,12 +5,9 @@ import {
   eventInView,
   eventProject,
   isValidProjectSlug,
-  migrationSlug,
   parseColumnList,
   parseView,
   projectColor,
-  projectOfPath,
-  projectPath,
   retitleBoardMd,
   slugifyProjectName,
   unionColumns,
@@ -30,32 +27,9 @@ Deno.test("isValidProjectSlug", () => {
   for (const s of ["alpha", "a", "my-app2", "main", "all"]) {
     assert.equal(isValidProjectSlug(s), true, s);
   }
-  for (const s of ["", "-a", "a-", "A", "tickets", "events", "a/b", ".x", "x".repeat(41)]) {
+  for (const s of ["", "-a", "a-", "A", "a/b", ".x", "x".repeat(41)]) {
     assert.equal(isValidProjectSlug(s), false, s);
   }
-});
-
-Deno.test("migrationSlug", () => {
-  assert.equal(migrationSlug("My Board"), "my-board");
-  assert.equal(migrationSlug(null), "main");
-  assert.equal(migrationSlug("***"), "main");
-  assert.equal(migrationSlug("Tickets"), "main");
-  assert.equal(migrationSlug("riftpipe kanban"), "riftpipe-kanban");
-});
-
-Deno.test("projectPath", () => {
-  assert.equal(projectPath("alpha", "tickets/t/card.md"), "alpha/tickets/t/card.md");
-  assert.throws(() => projectPath("", "board.md"));
-  assert.throws(() => projectPath("tickets", "x"));
-});
-
-Deno.test("projectOfPath", () => {
-  assert.equal(projectOfPath("alpha/tickets/t/card.md"), "alpha");
-  assert.equal(projectOfPath("tickets/t/card.md"), null);
-  assert.equal(projectOfPath("board.md"), null);
-  assert.equal(projectOfPath("events/x.jsonl"), null);
-  assert.equal(projectOfPath("Bad/x"), null);
-  assert.equal(projectOfPath("alpha"), null);
 });
 
 Deno.test("eventProject", () => {
