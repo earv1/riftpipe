@@ -64,7 +64,7 @@ function AttachmentView(props: {
   let seq = 0;
   const reload = async (path: string) => {
     const n = ++seq;
-    const bytes = await readAttachment(path);
+    const bytes = await readAttachment(props.project, path);
     if (n !== seq || path !== props.path) return; // a newer read (or path) won
     swap(bytes ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeOf(props.name) })) : null);
   };

@@ -2,9 +2,10 @@
 // a local `riftpipe connect <link> <dir>` keeps in sync); never talks to a server. Same domain
 // code as the web app (src/boardCore.ts), so it writes the exact files the browser writes.
 import { createBoard } from "../src/boardCore.ts";
+import { subdirFs } from "../src/boardFs.ts";
 import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
 import { appendSection, type Card, DEFAULT_COLUMNS } from "../src/boardFormat.ts";
-import { parseColumnList } from "../src/projects.ts";
+import { isValidProjectSlug, parseColumnList } from "../src/projects.ts";
 import { VOTES_PATH } from "../src/votes.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
@@ -257,7 +258,15 @@ export async function run(argv: string[], io: Io): Promise<number> {
     : async (): Promise<void> => {
       needAuthor();
     };
-  const board = createBoard({ fs, boardId: () => "riftboard", logEvent });
+  const board = createBoard({
+    fs,
+    fsOf: (p) => {
+      if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
+      return subdirFs(fs, p);
+    },
+    boardId: () => "riftboard",
+    logEvent,
+  });
 
   /** `name` checked against the known projects, else throws. */
   const project = async (name: string): Promise<string> => {

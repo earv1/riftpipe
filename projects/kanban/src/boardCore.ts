@@ -39,6 +39,8 @@ export interface BoardFs extends FileApi {
 }
 export interface BoardDeps {
   fs: BoardFs;
+  /** The file API of board `project`, paths relative to that board's root. */
+  fsOf(project: string): BoardFs;
   /** Append an event to `project`'s log (`""` = the tree-level log). */
   logEvent(kind: string, data: Record<string, unknown>, project: string): Promise<void>;
   /** The board (synced tree) writes land on; a pending card.edit typed on another is dropped. */
@@ -97,29 +99,31 @@ export function migrationMessage(r: RootMigration | null): string {
 export function createBoard(deps: BoardDeps) {
   const fs = deps.fs;
   const tables = new Map<string, Table>();
-  /** `project`'s tickets table (`<project>/tickets/<id>/row.toml`). */
+  /** `project`'s tickets table (`tickets/<id>/row.toml` under `deps.fsOf(project)`). */
   const ticketsOf = (project: string): Table => {
     let t = tables.get(project);
     if (!t) {
-      t = new Table(fs, { ...TICKETS, dir: projectPath(project, "tickets") });
+      t = new Table(deps.fsOf(project), { ...TICKETS, dir: "tickets" });
       tables.set(project, t);
     }
     return t;
   };
-  const tp = (project: string, id: string, rel?: string) => projectPath(project, rel ? `tickets/${id}/${rel}` : `tickets/${id}`);
+  const tp = (id: string, rel?: string) => (rel ? `tickets/${id}/${rel}` : `tickets/${id}`);
 
   /** A card's structural fields text: its `row.toml`, else a legacy `meta.toml`, else empty. */
   async function metaText(project: string, id: string): Promise<string> {
-    return (await fs.read(ticketsOf(project).rowPath(id))) ?? (await fs.read(tp(project, id, "meta.toml"))) ?? "";
+    const bfs = deps.fsOf(project);
+    return (await bfs.read(ticketsOf(project).rowPath(id))) ?? (await bfs.read(tp(id, "meta.toml"))) ?? "";
   }
 
   /** Move a legacy `meta.toml` to `row.toml` (unless a row already exists — it wins), then drop it. */
   async function migrateLegacyMeta(project: string, id: string): Promise<void> {
-    const legacy = tp(project, id, "meta.toml");
-    const old = await fs.read(legacy);
+    const bfs = deps.fsOf(project);
+    const legacy = tp(id, "meta.toml");
+    const old = await bfs.read(legacy);
     if (old === null) return;
-    if ((await fs.read(ticketsOf(project).rowPath(id))) === null) await ticketsOf(project).put(id, parseRow(old, TICKETS));
-    await fs.remove(legacy);
+    if ((await bfs.read(ticketsOf(project).rowPath(id))) === null) await ticketsOf(project).put(id, parseRow(old, TICKETS));
+    await bfs.remove(legacy);
   }
 
   function newId(): string {
@@ -129,31 +133,32 @@ export function createBoard(deps: BoardDeps) {
   /** `project`'s board.md text, or (absent — not created, or still syncing) the default board
    *  titled by its slug. Never writes: only createProject writes a board.md. */
   const boardText = async (project: string): Promise<string> =>
-    (await fs.read(projectPath(project, "board.md"))) ?? boardMd(project, DEFAULT_COLUMNS);
+    (await deps.fsOf(project).read("board.md")) ?? boardMd(project, DEFAULT_COLUMNS);
 
   async function readCard(project: string, id: string, defaultCol: string): Promise<Card> {
-    const cardMdText = (await fs.read(tp(project, id, "card.md"))) ?? "";
+    const cardMdText = (await deps.fsOf(project).read(tp(id, "card.md"))) ?? "";
     return cardFromFiles(id, cardMdText, await metaText(project, id), defaultCol);
   }
 
   /** `readCard`, or `null` when `card.md` is absent — being deleted (card.md goes first) — or
    *  not a card. */
   async function readCardIfPresent(project: string, id: string, defaultCol: string): Promise<Card | null> {
-    const cardMdText = await fs.read(tp(project, id, "card.md"));
+    const cardMdText = await deps.fsOf(project).read(tp(id, "card.md"));
     if (cardMdText === null) return null;
     return cardFromFiles(id, cardMdText, await metaText(project, id), defaultCol);
   }
 
   async function allCards(project: string, columns: string[]): Promise<{ cards: Card[]; leftovers: string[] }> {
     const defaultCol = columns[0] ?? "Todo";
-    const ids = await fs.list(projectPath(project, "tickets"));
+    const bfs = deps.fsOf(project);
+    const ids = await bfs.list("tickets");
     const cards: Card[] = [];
     const leftovers: string[] = [];
     for (const id of ids) {
       if (id.startsWith(".")) continue;
       const card = await readCardIfPresent(project, id, defaultCol);
       if (card) cards.push(card);
-      else if ((await fs.isDeleted(tp(project, id, "card.md"))) && (await filesUnder(tp(project, id))).length > 0) {
+      else if ((await bfs.isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0) {
         leftovers.push(id);
       }
     }
@@ -175,21 +180,22 @@ export function createBoard(deps: BoardDeps) {
     const { columns } = parseBoardMd(await boardText(project));
     const card = await readCardIfPresent(project, id, columns[0] ?? "Todo");
     if (!card) return null;
-    const { description } = splitCardMd((await fs.read(tp(project, id, "card.md"))) ?? "");
+    const { description } = splitCardMd((await deps.fsOf(project).read(tp(id, "card.md"))) ?? "");
     const comments = await readComments(project, id);
     const attachments = await listAttachments(project, id);
     return { ...card, description, comments, attachments };
   }
 
   async function readComments(project: string, id: string): Promise<Comment[]> {
+    const bfs = deps.fsOf(project);
     const out: Comment[] = [];
-    for (const fname of await fs.list(tp(project, id, "comments"))) {
+    for (const fname of await bfs.list(tp(id, "comments"))) {
       if (!fname.endsWith(".md")) continue;
       const stem = fname.slice(0, -3);
       const parsed = parseCommentName(stem);
       if (!parsed) continue;
       const [ts, author] = parsed;
-      const text = ((await fs.read(tp(project, id, `comments/${fname}`))) ?? "").replace(/\s+$/, "");
+      const text = ((await bfs.read(tp(id, `comments/${fname}`))) ?? "").replace(/\s+$/, "");
       out.push({ id: stem, author, ts, text });
     }
     out.sort((a, b) => a.ts.localeCompare(b.ts));
@@ -213,7 +219,7 @@ export function createBoard(deps: BoardDeps) {
       .reduce((m, c) => Math.max(m, c.position), -1);
     const finalTitle = title && title.length ? title : id;
     const tags = cleanTags(opts.tags ?? []);
-    await fs.write(tp(project, id, "card.md"), cardMd(finalTitle, opts.description ?? ""));
+    await deps.fsOf(project).write(tp(id, "card.md"), cardMd(finalTitle, opts.description ?? ""));
     await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done: false, ...tagRowFields(tags) });
     await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}) }, project);
     return { id, title: finalTitle, column: col, position: maxPos + 1, done: false, tags };
@@ -246,8 +252,9 @@ export function createBoard(deps: BoardDeps) {
     await migrateLegacyMeta(project, id);
     const { columns } = parseBoardMd(await boardText(project));
     const card = await readCard(project, id, columns[0] ?? "Todo");
+    const bfs = deps.fsOf(project);
     const before = { ...card };
-    const oldCardMd = (await fs.read(tp(project, id, "card.md"))) ?? "";
+    const oldCardMd = (await bfs.read(tp(id, "card.md"))) ?? "";
     let { description } = splitCardMd(oldCardMd);
     const oldDescription = description;
 
@@ -263,7 +270,7 @@ export function createBoard(deps: BoardDeps) {
     // re-serialize card.md when title or description changed (avoids prose drift).
     const rowChanges = structuralChanges(patch);
     if (Object.keys(rowChanges).length) await ticketsOf(project).patch(id, rowChanges);
-    if (touchedText) await fs.write(tp(project, id, "card.md"), cardMd(card.title, description));
+    if (touchedText) await bfs.write(tp(id, "card.md"), cardMd(card.title, description));
 
     // Record semantic history — the same events the old server logged.
     if (card.column !== before.column) await deps.logEvent("card.move", { id, from: before.column, to: card.column }, project);
@@ -303,7 +310,8 @@ export function createBoard(deps: BoardDeps) {
     const title = edit.title === undefined ? undefined : edit.title === "" ? id : edit.title;
 
     await migrateLegacyMeta(project, id);
-    const oldDescription = splitCardMd((await fs.read(tp(project, id, "card.md"))) ?? "").description;
+    const bfs = deps.fsOf(project);
+    const oldDescription = splitCardMd((await bfs.read(tp(id, "card.md"))) ?? "").description;
     const description = typeof edit.description === "function" ? edit.description(oldDescription) : edit.description;
     const moved = edit.column !== undefined && edit.column !== before.column;
     const position = moved
@@ -315,7 +323,7 @@ export function createBoard(deps: BoardDeps) {
     const newTitle = title ?? before.title;
     const newDescription = description ?? oldDescription;
     if (newTitle !== before.title || newDescription !== oldDescription) {
-      await fs.write(tp(project, id, "card.md"), cardMd(newTitle, newDescription));
+      await bfs.write(tp(id, "card.md"), cardMd(newTitle, newDescription));
     }
 
     if (moved) await deps.logEvent("card.move", { id, from: before.column, to: edit.column }, project);
@@ -353,23 +361,28 @@ export function createBoard(deps: BoardDeps) {
     const auth = sanitizeAuthor(author ?? "anon");
     const ts = isoNow();
     const name = `${ts}__${auth}`;
-    await fs.write(tp(project, id, `comments/${name}.md`), clean);
+    await deps.fsOf(project).write(tp(id, `comments/${name}.md`), clean);
     await deps.logEvent("comment.add", { id, comment: name }, project);
     return { id: name, author: auth, ts, text: clean };
   }
 
-  /** Every file under `dir` (recursively), skipping dot-entries. */
-  async function filesUnder(dir: string): Promise<string[]> {
+  /** Every file under `dir` (recursively) in `targetFs`, skipping dot-entries. */
+  async function filesUnderFs(targetFs: BoardFs, dir: string): Promise<string[]> {
     const out: string[] = [];
-    for (const name of await fs.list(dir)) {
+    for (const name of await targetFs.list(dir)) {
       if (name.startsWith(".")) continue;
       const p = `${dir}/${name}`;
       // A file check, not a read: a binary attachment reads as `null` text but is still a file,
       // and reading every byte just to tell files from directories is wasteful.
-      if (await fs.isFile(p)) out.push(p);
-      else out.push(...(await filesUnder(p)));
+      if (await targetFs.isFile(p)) out.push(p);
+      else out.push(...(await filesUnderFs(targetFs, p)));
     }
     return out;
+  }
+
+  /** Every file under `dir` (recursively) in `project`, skipping dot-entries. */
+  function filesUnder(project: string, dir: string): Promise<string[]> {
+    return filesUnderFs(deps.fsOf(project), dir);
   }
 
   /** Delete a card: card.md FIRST (so no peer renders a half-deleted card), then every other file
@@ -385,15 +398,16 @@ export function createBoard(deps: BoardDeps) {
    *  tickets/<id>/, row.toml last. A no-op unless its card.md is (still) deleted — a card that came
    *  back, or one still arriving, is never touched. */
   async function cleanLeftovers(project: string, id: string): Promise<void> {
-    const dir = tp(project, id);
-    if ((await fs.read(`${dir}/card.md`)) !== null || !(await fs.isDeleted(`${dir}/card.md`))) return;
+    const bfs = deps.fsOf(project);
+    const dir = tp(id);
+    if ((await bfs.read(`${dir}/card.md`)) !== null || !(await bfs.isDeleted(`${dir}/card.md`))) return;
     await ticketsOf(project).delete(id);
   }
 
   /** Card `id`'s attachments, sorted by name. */
   async function listAttachments(project: string, id: string): Promise<Attachment[]> {
-    const dir = tp(project, id, "attachments");
-    return (await fs.list(dir))
+    const dir = tp(id, "attachments");
+    return (await deps.fsOf(project).list(dir))
       .filter((name) => !name.startsWith("."))
       .sort()
       .map((name) => ({ name, path: `${dir}/${name}` }));
@@ -407,25 +421,25 @@ export function createBoard(deps: BoardDeps) {
     const clean = sanitizeFileName(name);
     const tooLarge = attachmentTooLarge(clean, bytes.length);
     if (tooLarge) throw new Error(tooLarge);
-    const synced = await fs.writeBytes(tp(project, id, `attachments/${clean}`), bytes);
+    const synced = await deps.fsOf(project).writeBytes(tp(id, `attachments/${clean}`), bytes);
     await deps.logEvent("attachment.add", { id, name: clean }, project);
     return { name: clean, synced };
   }
 
   /** An attachment's bytes, or `null` if it is gone. */
-  async function readAttachment(path: string): Promise<Uint8Array | null> {
-    return await fs.readBytes(path);
+  async function readAttachment(project: string, path: string): Promise<Uint8Array | null> {
+    return await deps.fsOf(project).readBytes(path);
   }
 
   /** Delete attachment `name` of card `id`. */
   async function deleteAttachment(project: string, id: string, name: string): Promise<void> {
-    await fs.remove(tp(project, id, `attachments/${name}`));
+    await deps.fsOf(project).remove(tp(id, `attachments/${name}`));
     await deps.logEvent("attachment.delete", { id, name }, project);
   }
 
   /** Delete one comment of card `id`. */
   async function deleteComment(project: string, id: string, commentId: string): Promise<void> {
-    await fs.remove(tp(project, id, `comments/${commentId}.md`));
+    await deps.fsOf(project).remove(tp(id, `comments/${commentId}.md`));
     await deps.logEvent("comment.delete", { id, comment: commentId }, project);
   }
 
@@ -500,8 +514,8 @@ export function createBoard(deps: BoardDeps) {
     const projectDirs = (await fs.list("")).filter(isValidProjectSlug);
     const inSomeProject = async (id: string, dirs: string[]): Promise<boolean> => {
       for (const p of dirs) {
-        if ((await fs.list(tp(p, id))).length > 0) return true;
-        if ((await fs.isDeleted(tp(p, id, "card.md"))) || (await fs.isDeleted(tp(p, id, "row.toml")))) return true;
+        if ((await fs.list(projectPath(p, tp(id)))).length > 0) return true;
+        if ((await fs.isDeleted(projectPath(p, tp(id, "card.md")))) || (await fs.isDeleted(projectPath(p, tp(id, "row.toml"))))) return true;
       }
       return false;
     };
@@ -535,7 +549,7 @@ export function createBoard(deps: BoardDeps) {
         left.push(id);
         continue;
       } else {
-        const files = (await filesUnder(`tickets/${id}`)).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+        const files = (await filesUnderFs(fs, `tickets/${id}`)).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
         for (const src of files) {
           const dst = projectPath(slug, src);
           if ((await fs.isFile(dst)) || (await fs.isDeleted(dst))) continue;

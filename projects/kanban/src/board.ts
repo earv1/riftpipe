@@ -3,15 +3,23 @@
 // the riftboard CLI runs the same boardCore over a local dir.
 import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, walAppend, walEntries } from "./fs.ts";
 import { logEvent } from "./events.ts";
-import { createBoard } from "./boardCore.ts";
+import { createBoard, type BoardFs } from "./boardCore.ts";
+import { subdirFs } from "./boardFs.ts";
+import { isValidProjectSlug } from "./projects.ts";
 export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";
 export { EDIT_SETTLE_MS } from "./editSettle.ts";
 export type { BoardApi, BoardDeps, BoardFs, RootMigration } from "./boardCore.ts";
 export { migrationMessage, MIGRATED_MARKER } from "./boardCore.ts";
 
+const treeFs: BoardFs = { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes };
+
 const api = createBoard({
-  fs: { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes },
+  fs: treeFs,
+  fsOf: (p) => {
+    if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
+    return subdirFs(treeFs, p);
+  },
   logEvent: (kind, data, project) => logEvent(kind, data, project || undefined),
   boardId,
   migrateVotes: async (from, to) => {

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { deviceIdFor, installId } from "./cliEvents.ts";
 import { createBoard } from "../src/boardCore.ts";
+import { subdirFs } from "../src/boardFs.ts";
+import { isValidProjectSlug } from "../src/projects.ts";
 import { denoFs } from "./denoFs.ts";
 import { run, type Io } from "./riftboard.ts";
 
@@ -12,7 +14,15 @@ interface Fixture {
 async function makeFixture(): Promise<Fixture> {
   const dir = await Deno.makeTempDir();
   const fs = denoFs(dir);
-  const board = createBoard({ fs, boardId: () => "fixture", logEvent: async () => {} });
+  const board = createBoard({
+    fs,
+    fsOf: (p) => {
+      if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
+      return subdirFs(fs, p);
+    },
+    boardId: () => "fixture",
+    logEvent: async () => {},
+  });
   await board.createProject("alpha", "Alpha");
   await board.createProject("beta", "Beta");
   const a1 = await board.addCard("alpha", "Todo", "a1", { tags: ["ungroomed"] });

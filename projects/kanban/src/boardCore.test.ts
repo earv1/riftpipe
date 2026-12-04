@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { createBoard, migrationMessage } from "./boardCore.ts";
+import { subdirFs } from "./boardFs.ts";
+import { isValidProjectSlug } from "./projects.ts";
 import { memFs } from "./memFs.ts";
+
+const fsOf = (fs: ReturnType<typeof memFs>) => (p: string) => {
+  if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
+  return subdirFs(fs, p);
+};
 
 const mk = (init = {}) => {
   const fs = memFs(init);
   const events: { kind: string; data: Record<string, unknown>; project: string }[] = [];
-  const b = createBoard({ fs, boardId: () => "b1", logEvent: async (kind, data, project) => { events.push({ kind, data, project }); } });
+  const b = createBoard({ fs, fsOf: fsOf(fs), boardId: () => "b1", logEvent: async (kind, data, project) => { events.push({ kind, data, project }); } });
   return { fs, events, b };
 };
 /** Decode a memFs file (migrateRootBoard moves files as bytes, not text). */
@@ -263,6 +270,7 @@ Deno.test("migrateRootBoard — carries the root votes.wal into the project's vi
   const calls: [string, string][] = [];
   const b = createBoard({
     fs,
+    fsOf: fsOf(fs),
     boardId: () => "b1",
     logEvent: async () => {},
     migrateVotes: async (from, to) => { calls.push([from, to]); },
