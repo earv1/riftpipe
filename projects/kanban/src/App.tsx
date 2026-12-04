@@ -59,8 +59,10 @@ import {
   BOARD_LIST_KEY,
   byTopic,
   bySlug,
+  emptyList,
   freeSlug,
   loadList,
+  migrateList,
   proposedSlug,
   saveList,
   setLast,
@@ -69,6 +71,7 @@ import {
   updateEntry,
   type BoardList,
 } from "./boardList.ts";
+import { secretKV } from "./fs.ts";
 import { cleanBoardName } from "./boardName.ts";
 
 /** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
@@ -240,11 +243,12 @@ export function App() {
   // The ws transport (native bridge) puts a signaling room in the hash, not a link: no list,
   // one unlisted board.
   const wsMode = transport() === "ws";
-  const [boardList, setBoardList] = createSignal<BoardList>(loadList(localStorage));
+  const [boardList, setBoardList] = createSignal<BoardList>(emptyList());
   /** Change the stored list: re-read first (another tab may have changed it), save, show. */
   const updateBoards = (f: (l: BoardList) => BoardList): BoardList => {
-    const next = f(loadList(localStorage));
-    saveList(localStorage, next);
+    const kv = secretKV();
+    const next = f(loadList(kv));
+    saveList(kv, next);
     setBoardList(next);
     return next;
   };
@@ -371,7 +375,7 @@ export function App() {
   /** Make listed board `slug` live (its link is already in the hash): connect, note what the
    *  connect learned (a host's ticket), remember it as the last board, and show it. */
   const goLive = async (slug: string) => {
-    const entry = bySlug(loadList(localStorage), slug);
+    const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return;
     setNeedFirstBoard(false);
     setLiveBoard({ slug, topic: entry.topic });
@@ -400,7 +404,7 @@ export function App() {
    *  is live already. The URL changes now, on the click (a later push is one Back skips); the
    *  connect is queued and reads the URL when it runs, so a Back pressed meanwhile wins. */
   const switchBoard = (slug: string): Promise<void> => {
-    const entry = bySlug(loadList(localStorage), slug);
+    const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return Promise.resolve();
     const next: View = { kind: "board", project: slug };
     if (liveBoard()?.slug === slug && location.hash === "#" + entry.link) {
@@ -427,7 +431,7 @@ export function App() {
     const ticket = link.slice(link.lastIndexOf("#") + 1).trim();
     const topic = ticket ? await linkTopic(ticket) : null;
     if (topic === null) return { error: "that isn't a board link" };
-    const known = byTopic(loadList(localStorage), topic);
+    const known = byTopic(loadList(secretKV()), topic);
     if (known) return { error: `this board is already here as “${known.slug}”`, known: known.slug };
     try {
       updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: false, name: null }));
@@ -443,7 +447,7 @@ export function App() {
     if (topic === null) return "";
     let search = "";
     try { search = new URL(link).search; } catch { /* a bare ticket */ }
-    return freeSlug(loadList(localStorage), proposedSlug(search, topic));
+    return freeSlug(loadList(secretKV()), proposedSlug(search, topic));
   };
 
   // ── New board (this browser hosts it) ──
@@ -452,7 +456,7 @@ export function App() {
   const createNewBoard = (raw: string): Promise<string | null> => inBoardOrder(async () => {
     let name: string;
     try { name = cleanBoardName(raw); } catch (e) { return e instanceof Error ? e.message : String(e); }
-    const slug = freeSlug(loadList(localStorage), slugifyBoardName(name) || "board");
+    const slug = freeSlug(loadList(secretKV()), slugifyBoardName(name) || "board");
     await flushPendingEdits();
     startNewBoard();
     setLiveBoard(null);
@@ -479,7 +483,8 @@ export function App() {
    *  pre-upgrade browser's own board: connect with no link), or null (no board yet). A link this
    *  list doesn't know is added (asking for a label when its slug is taken). */
   const resolveStart = async (): Promise<string | "host" | null> => {
-    const list = loadList(localStorage);
+    const kv = secretKV();
+    const list = loadList(kv);
     setBoardList(list);
     const hash = location.hash.slice(1);
     if (hash) {
@@ -497,7 +502,7 @@ export function App() {
         if (bySlug(list, slug)) slug = await askAddBoard(hash, freeSlug(list, slug));
         else {
           const err = await addBoardFromLink(hash, slug);
-          if (err) slug = await askAddBoard(hash, freeSlug(loadList(localStorage), slug));
+          if (err) slug = await askAddBoard(hash, freeSlug(loadList(kv), slug));
         }
         if (slug !== null) {
           replaceRoute(slug, hash);
@@ -507,7 +512,7 @@ export function App() {
       }
     }
     const v = parseView(location.search);
-    const fresh = loadList(localStorage);
+    const fresh = loadList(kv);
     const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
     if (target) {
@@ -529,8 +534,9 @@ export function App() {
       setBoard("loaded", true);
       return;
     }
-    const known = byTopic(loadList(localStorage), topic);
-    const slug = known?.slug ?? freeSlug(loadList(localStorage), "my-board");
+    const kv = secretKV();
+    const known = byTopic(loadList(kv), topic);
+    const slug = known?.slug ?? freeSlug(loadList(kv), "my-board");
     if (!known) updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: true, name: null }));
     replaceRoute(slug, ticket);
     await goLive(slug);
@@ -581,6 +587,8 @@ export function App() {
 
     void (async () => {
       await ready();
+      migrateList(localStorage, secretKV());
+      setBoardList(loadList(secretKV()));
       setMyId(auth.deviceId());
       refreshAuth();
       // Poll the lib's auth state — it changes as the board is locked or as
@@ -594,7 +602,7 @@ export function App() {
     window.addEventListener("popstate", onRoute);
     // Another tab changed this browser's board list (added a board, saw a new name).
     window.addEventListener("storage", (e) => {
-      if (e.key === BOARD_LIST_KEY) setBoardList(loadList(localStorage));
+      if (e.key === BOARD_LIST_KEY) setBoardList(loadList(secretKV()));
     });
 
     // The library fires this when a peer speaks a different protocol version.

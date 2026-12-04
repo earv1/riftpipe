@@ -7,7 +7,8 @@
 // log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, walEntriesIn as wasmWalEntriesIn, linkTopic as wasmLinkTopic, unlockSecrets } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, walEntriesIn as wasmWalEntriesIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet } from "../wasm/pkg/kanban_wasm.js";
+import type { KV } from "./boardList.ts";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init. Then unlock the sealed secrets (device key, iroh key,
@@ -163,6 +164,14 @@ export async function restoreQuarantine(paths: string[]): Promise<string[]> {
   const done = await wasmRestoreQuarantine(paths);
   for (const p of done) fireChanged(p);
   return done;
+}
+
+/** KV backed by the sealed secret store. Call after `ready()`. */
+export function secretKV(): KV {
+  return {
+    getItem: (k) => secretGet(k) ?? null,
+    setItem: (k, v) => secretSet(k, v),
+  };
 }
 
 /** An opaque id of the board this file API currently addresses (changes when

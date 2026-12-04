@@ -97,6 +97,18 @@ export function saveList(kv: KV, l: BoardList): void {
   kv.setItem(BOARD_LIST_KEY, JSON.stringify(l));
 }
 
+/** Move `BOARD_LIST_KEY` from `from` to `to` when `to` has none and `from` has one; only removes
+ *  from `from` when `to.getItem` reads back the exact written value. */
+export function migrateList(from: KV & { removeItem(k: string): void }, to: KV): void {
+  if (to.getItem(BOARD_LIST_KEY) !== null) return;
+  const raw = from.getItem(BOARD_LIST_KEY);
+  if (raw === null) return;
+  to.setItem(BOARD_LIST_KEY, raw);
+  if (to.getItem(BOARD_LIST_KEY) === raw) {
+    from.removeItem(BOARD_LIST_KEY);
+  }
+}
+
 export function bySlug(l: BoardList, slug: string): BoardEntry | null {
   return l.boards.find((b) => b.slug === slug) ?? null;
 }
