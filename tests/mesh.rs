@@ -1526,6 +1526,16 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
 
     riftpipe::sync::control::append(&df, "revoke", &hex(&c_id)).unwrap();
     wait_state(&df, "the revoke rotated (viewer mode too)", |s| s["epoch"].as_u64() >= Some(2)).await;
+    // Until the revoke reaches B, a write from C is concurrent with it: B, not knowing yet,
+    // accepts it and later re-sends its tree (c.bin included) signed by itself, which the
+    // founder rightly accepts from a member — the propagation window, not a gate failure.
+    // So C writes only once B has applied the revoke too.
+    let c_hex = hex(&c_id);
+    wait_state(&db, "the member applied the revoke", |s| {
+        s["epoch"].as_u64() >= Some(2)
+            && s["members"].as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|m| m["device"] != c_hex.as_str()))
+    })
+    .await;
 
     std::fs::write(dc.join("c.bin"), b"revoked write").unwrap();
     tx_c.send(dc.join("c.bin")).unwrap();
