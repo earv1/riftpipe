@@ -241,8 +241,11 @@ rotates.
   `Epoch` announces, so it learns device ids and how many devices are wrapped
   in, but not the keys. Every content message sealed under the new epoch fails
   to open (native logs `[epoch] no key for epoch N — this device is not
-  wrapped in`; the browser reports `canRead: false`), and its own writes are
-  rejected everywhere. It keeps whatever it already decrypted. During the
+  wrapped in`; the browser reports `canRead: false`), and every peer that has
+  seen the revoke rejects its writes. A write it made before a peer saw the
+  revoke can survive: that peer accepts it, and later re-sends it under its own
+  signature (content isn't tagged with its original author), so it reaches
+  peers that had already revoked it. It keeps whatever it already decrypted. During the
   propagation window, a remaining member that hasn't yet seen the revoke
   still seals under the old epoch, which the revoked device can still read —
   inherent to eventual consistency, not a bug. A member that has seen the
