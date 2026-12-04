@@ -32,6 +32,8 @@ import {
   isEventLogPath,
   parseView,
   viewSearch,
+  parseCardParam,
+  cardSearch,
   cardKey,
   unionColumns,
   projectColor,
@@ -39,6 +41,7 @@ import {
   allTags,
   matchesTagFilter,
   type View,
+  type CardRef,
   type ProjectInfo,
   type AccessMode,
   type AuthState,
@@ -92,7 +95,23 @@ export function App() {
     loaded: boolean;
   }>({ title: "", columns: [], colsOf: {}, cards: [], leftovers: [], loaded: false });
 
-  const [open, setOpen] = createSignal<{ project: string; id: string } | null>(null);
+  const [open, setOpen] = createSignal<CardRef | null>(null);
+  // The URL's `card`, waiting for the live board to list it (on a fresh tab its cards sync in
+  // after the connect). Any card opened or closed, or a board switch, drops the wait.
+  let pendingCard: CardRef | null = null;
+  /** Show card `c` (null: close the drawer) and name it in the URL's `card` param: opening one is
+   *  a new history entry (Back closes it); switching cards, closing, or `replace` rewrite the
+   *  current entry. */
+  const showCard = (c: CardRef | null, replace = false) => {
+    pendingCard = null;
+    const wasOpen = open() !== null;
+    setOpen(c);
+    const search = cardSearch(location.search, c);
+    if (search === location.search) return;
+    const url = location.pathname + search + location.hash;
+    if (c !== null && !wasOpen && !replace) history.pushState(null, "", url);
+    else history.replaceState(null, "", url);
+  };
   // Per-card 👍 tally — a local view folded from the synced `votes.wal` log.
   const [votes, setVotes] = createSignal<Record<string, number>>({});
   const [detailTick, setDetailTick] = createSignal(0);
@@ -302,6 +321,11 @@ export function App() {
       setVotes(vt);
       setBoard("loaded", true);
       if (open()) setDetailTick((x) => x + 1);
+      const want = pendingCard;
+      if (want !== null && !noAccess() && board.cards.some((c) => c.key === cardKey(want.project, want.id) && !c.readonly)) {
+        pendingCard = null;
+        setOpen(want);
+      }
       if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
         updateBoards((l) => updateEntry(l, lv.slug, { name }));
       }
@@ -327,9 +351,10 @@ export function App() {
 
   const navigate = (next: View) => {
     void flushPendingEdits();
-    history.pushState(null, "", location.pathname + viewSearch(location.search, next) + location.hash);
+    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + location.hash);
     setView(next);
     setOpen(null);
+    pendingCard = null;
     void refresh();
   };
 
@@ -388,7 +413,8 @@ export function App() {
     await refresh();
   };
 
-  /** `?b=<slug>` (or the All view, when the URL asks for it) and `#<link>`, replacing this entry. */
+  /** `?b=<slug>` (or the All view, when the URL asks for it) and `#<link>`, replacing this entry
+   *  (a `card` param stays). */
   const replaceRoute = (slug: string, link: string) => {
     const next: View = parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
     history.replaceState(null, "", location.pathname + viewSearch(location.search, next) + "#" + link);
@@ -406,7 +432,7 @@ export function App() {
       if (view().kind !== "board") navigate(next);
       return Promise.resolve();
     }
-    history.pushState(null, "", location.pathname + viewSearch(location.search, next) + "#" + entry.link);
+    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + "#" + entry.link);
     setView(next);
     setOpen(null);
     return inBoardOrder(applyRoute);
@@ -464,9 +490,10 @@ export function App() {
     setNeedFirstBoard(false);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     const next: View = { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + viewSearch(location.search, next) + "#" + ticket);
+    history.replaceState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + "#" + ticket);
     setView(next);
     setOpen(null);
+    pendingCard = null;
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
@@ -532,15 +559,28 @@ export function App() {
     const slug = known?.slug ?? freeSlug(loadList(localStorage), "my-board");
     if (!known) updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: true, name: null }));
     replaceRoute(slug, ticket);
+    awaitUrlCard(slug);
     await goLive(slug);
   };
 
-  /** Open the board the URL names (startup, back/forward, a pasted link). */
+  /** Open the URL's card once live board `slug` lists it. A `card` naming another board, or
+   *  malformed, is dropped from the URL; one the board doesn't list (yet) just never opens. */
+  const awaitUrlCard = (slug: string) => {
+    const c = parseCardParam(location.search);
+    pendingCard = c !== null && c.project === slug ? c : null;
+    if (pendingCard === null && new URLSearchParams(location.search).has("card")) {
+      history.replaceState(null, "", location.pathname + cardSearch(location.search, null) + location.hash);
+    }
+  };
+
+  /** Open the board the URL names (startup, back/forward, a pasted link), and its card. */
   const applyRoute = async () => {
     setOpen(null);
+    pendingCard = null;
     if (wsMode) {
       setView({ kind: "board", project: WS_BOARD });
       setLiveBoard({ slug: WS_BOARD, topic: boardId() });
+      awaitUrlCard(WS_BOARD);
       await connect();
       setLiveReady(true);
       setMesh(meshStatus());
@@ -557,6 +597,7 @@ export function App() {
       }
       return;
     }
+    awaitUrlCard(slug);
     await goLive(slug);
   };
   // Popstate and hashchange can both fire for one navigation: the second finds the board live.
@@ -663,7 +704,8 @@ export function App() {
   /** Another board's card (All view): open that board, then the card. */
   const openOtherCard = async (card: ProjCard) => {
     await switchBoard(card.project);
-    if (liveBoard()?.slug === card.project) setOpen({ project: card.project, id: card.id });
+    // The switch was this click's history entry: the card joins it, so one Back returns to All.
+    if (liveBoard()?.slug === card.project) showCard({ project: card.project, id: card.id }, true);
   };
 
   const renameCurrent = async () => {
@@ -1077,7 +1119,7 @@ export function App() {
                       </Show>
                       <span
                         class="title title-link"
-                        onClick={() => { if (!card.readonly) setOpen({ project: card.project, id: card.id }); }}
+                        onClick={() => { if (!card.readonly) showCard({ project: card.project, id: card.id }); }}
                       >
                         {card.title}
                       </span>
@@ -1121,7 +1163,7 @@ export function App() {
           view={view}
           heading={view().kind === "all" ? `Activity — ${liveName()}` : "Activity"}
           projectTitle={projectTitle}
-          onOpenCard={(p, id) => setOpen({ project: p, id })}
+          onOpenCard={(p, id) => showCard({ project: p, id })}
           onClose={closeActivity}
         />
       </Show>
@@ -1129,7 +1171,7 @@ export function App() {
         <CardDetail
           project={open()!.project}
           id={open()!.id}
-          onClose={() => setOpen(null)}
+          onClose={() => showCard(null)}
           refreshSignal={() => detailTick()}
           viewer={viewer}
           titleOf={titleOf}

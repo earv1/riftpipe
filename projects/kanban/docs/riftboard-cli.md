@@ -51,7 +51,8 @@ One-off:
 riftpipe connect '<share-link>' ~/boards
 ```
 
-Quote the link: it holds a `#`. The `?p=…` part doesn't matter.
+Quote the link: it holds a `#`. Only the `#…` ticket matters: the `?b=…` and
+`card=…` parts are for the web app.
 
 For a claimed restricted board, add `--restricted --name "<machine>"` and approve
 the device in the browser. **The approval is what lets riftboard's writes

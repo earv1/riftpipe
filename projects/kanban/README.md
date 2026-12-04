@@ -89,13 +89,23 @@ boards/                 # one synced tree (riftpipe connect <link> ./boards)
 
 There is no board at the root: a brand-new tree opens straight to a
 **"Create your first board"** form, and the topbar's **New project** adds
-every board after that. The route lives in the URL's query string — `?p=<slug>`
-opens one project; no param (or `?view=all`) opens the **All view**, which
-unions every project's columns by exact name, gives each card a coloured
+every board after that. The route lives in the URL's query string — `?b=<slug>`
+opens one board; `?view=all` opens the **All view** (an old `?p=` is ignored),
+which unions every project's columns by exact name, gives each card a coloured
 project chip, filters by a project checkbox bar, and — since a column only
 belongs to the boards that declare it — asks which project to add a new card
 to. A project's slug is its dir name and never changes; **Rename** only edits
 `<slug>/board.md`'s `# Title` line.
+
+**Card links:** the open card is in the URL too, so the address bar is a link
+straight to it — `?b=<slug>&card=<card id>#<ticket>`, the id as the CLI shows
+it (`tk_…`), e.g. `?b=riftpipe&card=tk_3f9a01c2#<ticket>`. In the All view,
+which names no board, the card carries its board: `?view=all&card=<slug>/<card
+id>` (written `%2F`). Opening a card is a new history entry, so **Back** closes
+it; closing it, or switching to another card, rewrites the entry. A
+link opens its card once the board lists it — on a fresh tab, after the cards
+sync in. A card the board doesn't have (deleted, or not synced) just leaves the
+board showing; a `card` naming another board is dropped from the URL.
 
 **Upgrading an old single board:** nothing moves on its own. When the tree
 root holds an old `board.md` or `tickets/`, the app — once it is connected and

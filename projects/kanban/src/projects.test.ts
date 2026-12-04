@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import {
   cardKey,
+  cardSearch,
   eventInCardScope,
   eventInView,
   eventProject,
   isValidProjectSlug,
   migrationSlug,
+  parseCardParam,
   parseColumnList,
   parseView,
   projectColor,
@@ -144,4 +146,40 @@ Deno.test("parseColumnList", () => {
   assert.deepEqual(parseColumnList(" A ,, B "), ["A", "B"]);
   assert.throws(() => parseColumnList(""));
   assert.throws(() => parseColumnList("A,A"));
+});
+
+Deno.test("parseCardParam", () => {
+  assert.equal(parseCardParam(""), null);
+  assert.equal(parseCardParam("?b=alpha"), null);
+  assert.deepEqual(parseCardParam("?b=alpha&card=tk_0a1b2c3d"), { project: "alpha", id: "tk_0a1b2c3d" });
+  // The All view's form names the board; so may a board link (its board wins over `?b=`).
+  assert.deepEqual(parseCardParam("?view=all&card=beta%2Ftk_1"), { project: "beta", id: "tk_1" });
+  assert.deepEqual(parseCardParam("?view=all&card=beta/tk_1"), { project: "beta", id: "tk_1" });
+  assert.deepEqual(parseCardParam("?b=alpha&card=beta%2Ftk_1"), { project: "beta", id: "tk_1" });
+  // A bare id needs `?b=`: in the All view, or with an old `?p=`, it names no board.
+  assert.equal(parseCardParam("?view=all&card=tk_1"), null);
+  assert.equal(parseCardParam("?p=alpha&card=tk_1"), null);
+  assert.equal(parseCardParam("?card=tk_1"), null);
+  for (const bad of ["", "a/b/c", "Bad/tk_1", "alpha/", "/tk_1", "tk.1", "..%2Fx"]) {
+    assert.equal(parseCardParam(`?b=alpha&card=${bad}`), null, bad);
+  }
+});
+
+Deno.test("cardSearch", () => {
+  const c = { project: "alpha", id: "tk_0a1b2c3d" };
+  assert.equal(cardSearch("?b=alpha", c), "?b=alpha&card=tk_0a1b2c3d");
+  assert.equal(cardSearch("?view=all", c), "?view=all&card=alpha%2Ftk_0a1b2c3d");
+  assert.equal(cardSearch("?b=beta", c), "?b=beta&card=alpha%2Ftk_0a1b2c3d");
+  // Switching cards replaces the param in place; other params stay.
+  assert.equal(cardSearch("?signal=x&b=alpha&card=tk_9&z=1", c), "?signal=x&b=alpha&card=tk_0a1b2c3d&z=1");
+  assert.equal(cardSearch("?b=alpha&card=tk_9", null), "?b=alpha");
+  assert.equal(cardSearch("?card=tk_9", null), "");
+  assert.equal(cardSearch("", null), "");
+  // What it writes parses back to the same card.
+  for (const s of ["?b=alpha", "?view=all", "?b=beta"]) assert.deepEqual(parseCardParam(cardSearch(s, c)), c, s);
+});
+
+Deno.test("viewSearch keeps the card param", () => {
+  assert.equal(viewSearch("?b=a&card=tk_1", { kind: "board", project: "a" }), "?b=a&card=tk_1");
+  assert.equal(viewSearch("?view=all&card=a%2Ftk_1", { kind: "all" }), "?view=all&card=a%2Ftk_1");
 });

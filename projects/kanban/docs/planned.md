@@ -85,6 +85,11 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   project; the tree-level `events/` carries only sign-in/access (`auth.*`)
   events. Generic log-dir support lives in riftpipe-web (`web/src/events.rs`),
   not in kanban code.
+- **Card links:** the open card is in the URL (`?b=<slug>&card=<id>`, in the
+  All view `card=<slug>/<id>`), so the address bar links straight to it; a
+  reload or a fresh tab opens it once the board lists it, Back closes it
+  (`e2e/run-card-links.sh`). See the
+  [README](../README.md#projects-every-board-is-a-project).
 - **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
   merge, so concurrent tag edits never clobber unless they touch the same
   tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark
