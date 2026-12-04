@@ -158,3 +158,102 @@ pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsVal
 pub fn active_board() -> String {
     crate::opfs::active_board().iter().map(|b| format!("{b:02x}")).collect()
 }
+
+fn topic_from_hex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Read a file at `path` on board `board` (64 hex chars) as text — `null`/undefined if absent
+/// or `board` is invalid. Read-only; never creates the board's directory.
+#[wasm_bindgen(js_name = readFileIn)]
+pub async fn read_file_in(board: String, path: String) -> Option<String> {
+    let topic = topic_from_hex(&board)?;
+    String::from_utf8(crate::opfs::read_path_bytes_in(&topic, &path).await?).ok()
+}
+
+/// Read a file at `path` on board `board` (64 hex chars) as raw bytes — `null`/undefined if
+/// absent or `board` is invalid. Read-only; never creates the board's directory.
+#[wasm_bindgen(js_name = readFileBytesIn)]
+pub async fn read_file_bytes_in(board: String, path: String) -> Option<Vec<u8>> {
+    let topic = topic_from_hex(&board)?;
+    crate::opfs::read_path_bytes_in(&topic, &path).await
+}
+
+/// Entry names directly under directory `path` (`""` = the tree root) on board `board` (64 hex
+/// chars); empty if absent or `board` is invalid. Read-only; never creates the board's directory.
+#[wasm_bindgen(js_name = listDirIn)]
+pub async fn list_dir_in(board: String, path: String) -> Vec<String> {
+    let Some(topic) = topic_from_hex(&board) else { return Vec::new() };
+    crate::opfs::list_path_in(&topic, &path).await
+}
+
+/// Whether a FILE (not a directory) exists at `path` on board `board` (64 hex chars); `false` if
+/// absent or `board` is invalid. Read-only; never creates the board's directory.
+#[wasm_bindgen(js_name = isFileIn)]
+pub async fn is_file_in(board: String, path: String) -> bool {
+    let Some(topic) = topic_from_hex(&board) else { return false };
+    crate::opfs::path_is_file_in(&topic, &path).await
+}
+
+/// The `.wal` log `path`'s entries on board `board` (64 hex chars) as JSON; `"[]"` if absent or
+/// `board` is invalid. Read-only; never creates the board's directory.
+#[wasm_bindgen(js_name = walEntriesIn)]
+pub async fn wal_entries_in(board: String, path: String) -> String {
+    let Some(topic) = topic_from_hex(&board) else { return "[]".into() };
+    if topic == crate::opfs::active_board() {
+        crate::tree_sync::wal_entries_json(path).await
+    } else {
+        crate::tree_sync::wal_entries_json_in(topic, path).await
+    }
+}
+
+/// Topic hex of a share ticket (or full URL ending in `#<ticket>`); `null`/undefined if it
+/// doesn't parse. Read-only; never creates the board's directory.
+#[wasm_bindgen(js_name = linkTopic)]
+pub fn link_topic(link: String) -> Option<String> {
+    let ticket = link.rsplit_once('#').map_or(link.as_str(), |(_, t)| t);
+    let (secret, _) = crate::iroh_link::parse_ticket(ticket).ok()?;
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    Some(topic.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    fn hex32(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[wasm_bindgen_test]
+    async fn read_another_board_and_link_topic() {
+        let a = riftpipe_core::crypto::generate_secret();
+        let b = riftpipe_core::crypto::generate_secret();
+        let hex_a = hex32(&a);
+        let hex_b = hex32(&b);
+
+        crate::opfs::write_path_in(&a, "a/b.md", b"x").await.unwrap();
+
+        assert_eq!(read_file_in(hex_a.clone(), "a/b.md".into()).await.as_deref(), Some("x"));
+        assert_eq!(list_dir_in(hex_a.clone(), "a".into()).await, vec!["b.md".to_string()]);
+        assert!(is_file_in(hex_a, "a/b.md".into()).await);
+        assert_eq!(read_file_in(hex_b, "a/b.md".into()).await, None);
+        assert!(list_dir_in("zz".into(), "".into()).await.is_empty());
+
+        let secret = riftpipe_core::crypto::generate_secret();
+        let addr = iroh::EndpointAddr::from_parts(iroh::SecretKey::generate().public(), []);
+        let ticket = crate::iroh_link::ticket_of(&secret, &addr);
+        let expected = hex32(&riftpipe_core::crypto::topic_from_secret(&secret));
+        assert_eq!(link_topic(ticket.clone()).as_deref(), Some(expected.as_str()));
+        assert_eq!(link_topic(format!("https://example.test/#{}", ticket)).as_deref(), Some(expected.as_str()));
+        assert_eq!(link_topic("not-a-ticket".into()), None);
+    }
+}
