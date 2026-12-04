@@ -1,0 +1,151 @@
+// riftboard: the kanban app and its agents. One board is one riftpipe tree,
+// with its own NAME, owner (founder), members and keys. Each device keeps its
+// own LOCAL list of the boards it has joined, looked up by name. The list is
+// never synced; the board secrets in it are encrypted at rest.
+// Element kinds are declared project-wide in security.likec4.
+// Rendered by `npm run diagrams`.
+
+model {
+  rbOwner = actor 'You' {
+    description 'Owns some boards and is a member of others. Finds a board by its NAME.'
+  }
+  rbOtherOwner = actor 'Another owner' {
+    description 'Owns their own board and approves who joins it. You are just a member there.'
+  }
+  rbAgent = actor 'Coding agent' {
+    description 'Works one repo. Uses the riftboard CLI on the board with that repo\'s name.'
+  }
+
+  rbRelay = system 'n0 relay / discovery' {
+    description 'Routes QUIC + gossip. Sees only sealed ciphertext.'
+  }
+
+  // ---- A board: one tree, one owner, one name ----
+  rbBoards = system 'Boards (one riftpipe tree each)' {
+    description 'No shared parent tree: every board has its own link, topic, trust log and epoch key.'
+    rbBoardMine = artifact 'Board "riftpipe"' {
+      description 'NAME in the board itself (board.md title + a stable name field). Founder = your device. hal is a member, so it is always online.'
+    }
+    rbBoardOther = artifact 'Board "client-x"' {
+      description 'Founded by another owner. Its own member list and key: your devices are approved here separately.'
+    }
+    rbTrust = component 'Per-board trust log + epoch key' {
+      description 'Who may read and write this board. Restricted: each device is approved once per board, by that board\'s admin.'
+    }
+  }
+
+  // ---- Your browser ----
+  rbBrowser = system 'Browser: riftboard web app' {
+    rbUi = component 'UI (SolidJS)' {
+      description 'Board switcher by NAME, board view, All view across open boards, Add board (paste a link) / New board (pick a name).'
+    }
+    rbList = component 'Local board list' {
+      description 'IndexedDB, this device only, never synced: name -> topic, link, role, last opened. Rename = a local alias, the board name stays.'
+    }
+    rbKeys = component 'Secure key store' {
+      description 'WebCrypto: a non-extractable AES-GCM key in IndexedDB encrypts every board secret and the device signing key at rest. Replaces today\'s plaintext localStorage. Optional: unlock with a passkey (PRF).'
+    }
+    rbWasm = component 'riftpipe-web (wasm)' {
+      description 'One live session per open board (today: one global session). Seals and signs frames.'
+    }
+    rbOpfs = artifact 'OPFS .boards/<topic>/' {
+      description 'Each board\'s files, as today: board.md, tickets/, events/.'
+    }
+  }
+
+  // ---- An agent machine (this Mac) ----
+  rbMachine = system 'Agent machine' {
+    rbCli = component 'riftboard CLI' {
+      description 'riftboard list <name> --groomed --open, edit, create... A project argument = a board name.'
+    }
+    rbMachineList = artifact 'Local board list' {
+      description '~/.config/riftpipe/boards.toml (0600) or the macOS Keychain: name -> link. Per machine, so an agent machine only holds the boards you gave it.'
+    }
+    rbDaemon = component 'riftpipe sync (one process)' {
+      description 'Reads the local list, keeps one session per board, syncs each into ~/boards/<name>/. Replaces one riftpipe connect per board.'
+    }
+    rbDisk = artifact '~/boards/<name>/' {
+      description 'One folder per board, each its own tree. Same files as the browser.'
+    }
+  }
+
+  // ---- hal (k3s, tailnet only) ----
+  rbHal = system 'hal (k3s)' {
+    rbWeb = component 'static-web-server' {
+      description 'Serves the app bundle at riftboard.rat-catfish.ts.net (tailnet only). No board data.'
+    }
+    rbHalDaemon = component 'riftpipe sync (always on)' {
+      description 'Same daemon as an agent machine: a member of each board on hal\'s list, so boards stay reachable when every laptop is off.'
+    }
+    rbHalList = artifact 'hal board list' {
+      description 'A SOPS secret / file on the PVC: name -> link for every board hal keeps online.'
+    }
+    rbPvc = artifact 'PVC /data/boards/<name>/' {
+      description 'One folder per board. Backed up nightly with restic.'
+    }
+  }
+
+  // ---- Relations ----
+  rbOwner -> rbBrowser.rbUi 'opens a board by NAME'
+  rbOwner -> rbBoards.rbBoardMine 'founds + administers'
+  rbOwner -> rbBoards.rbBoardOther 'member'
+  rbOtherOwner -> rbBoards.rbBoardOther 'founds + administers'
+  rbBrowser.rbUi -> rbBrowser.rbList 'name -> board'
+  rbBrowser.rbList -> rbBrowser.rbKeys 'board secrets encrypted at rest'
+  rbBrowser.rbUi -> rbBrowser.rbWasm 'connect each open board'
+  rbBrowser.rbWasm -> rbBrowser.rbOpfs 'per-board files'
+  rbBrowser.rbWasm -> rbRelay 'sealed gossip, per board topic'
+
+  rbAgent -> rbMachine.rbCli 'riftboard ... <name>'
+  rbMachine.rbCli -> rbMachine.rbDisk 'reads + writes files'
+  rbMachine.rbDaemon -> rbMachine.rbMachineList 'which boards, by name'
+  rbMachine.rbDaemon -> rbMachine.rbDisk 'syncs each board folder'
+  rbMachine.rbDaemon -> rbRelay 'sealed gossip, per board topic'
+
+  rbHal.rbWeb -> rbBrowser.rbUi 'serves the bundle'
+  rbHal.rbHalDaemon -> rbHal.rbHalList 'which boards'
+  rbHal.rbHalDaemon -> rbHal.rbPvc 'syncs each board folder'
+  rbHal.rbHalDaemon -> rbRelay 'sealed gossip, per board topic'
+
+  rbBrowser.rbWasm -> rbBoards.rbTrust 'checks every frame against'
+  rbMachine.rbDaemon -> rbBoards.rbTrust 'checks every frame against'
+  rbHal.rbHalDaemon -> rbBoards.rbTrust 'checks every frame against'
+  rbBoards.rbBoardMine -> rbBoards.rbTrust 'own'
+  rbBoards.rbBoardOther -> rbBoards.rbTrust 'own'
+}
+
+views {
+  view riftboard_architecture {
+    title 'riftboard: one tree per board, a local board list per device'
+    include rbOwner, rbOtherOwner, rbAgent, rbRelay
+    include rbBoards, rbBoards.*
+    include rbBrowser, rbMachine, rbHal
+    autoLayout TopBottom
+  }
+
+  view riftboard_browser {
+    title 'Browser: local board list + secure key store'
+    include rbOwner, rbRelay, rbHal.rbWeb, rbBoards.rbTrust
+    include rbBrowser, rbBrowser.*
+    autoLayout TopBottom
+  }
+
+  view riftboard_agent_machine {
+    title 'Agent machine and hal: one sync process for every board on the local list'
+    include rbAgent, rbRelay, rbBoards.rbTrust
+    include rbMachine, rbMachine.*
+    include rbHal, rbHal.rbHalDaemon, rbHal.rbHalList, rbHal.rbPvc
+    autoLayout TopBottom
+  }
+
+  dynamic view riftboard_flow_find_by_name {
+    title 'Going back to a board later: by its name'
+    rbOwner -> rbBrowser.rbUi 'picks "riftpipe" in the switcher'
+    rbBrowser.rbUi -> rbBrowser.rbList 'look up "riftpipe"'
+    rbBrowser.rbList -> rbBrowser.rbKeys 'decrypt its board secret'
+    rbBrowser.rbUi -> rbBrowser.rbWasm 'connect that board'
+    rbBrowser.rbWasm -> rbRelay 'join its topic'
+    rbAgent -> rbMachine.rbCli 'riftboard list riftpipe --groomed'
+    rbMachine.rbCli -> rbMachine.rbDisk 'read ~/boards/riftpipe/'
+  }
+}
