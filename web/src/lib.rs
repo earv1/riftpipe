@@ -33,6 +33,8 @@ pub mod opfs;
 pub mod passkey;
 /// Board rendezvous record for browser peers (`setDiscovery`) — find peers with no n0 DNS.
 pub mod rendezvous;
+/// The device key, iroh key and board secret, sealed at rest (unlockSecrets/secretGet/secretSet/secretRemove).
+mod secrets;
 /// Per-file sync of a shared file tree over an established WebRTC link.
 pub mod tree_sync;
 
@@ -502,8 +504,7 @@ mod tests {
     /// stored key), so a host's shareable ticket survives a page reload. No network.
     #[wasm_bindgen_test]
     fn persisted_iroh_identity_is_stable() {
-        let store = web_sys::window().unwrap().local_storage().unwrap().unwrap();
-        store.remove_item("riftpipe:iroh_sk").ok();
+        crate::secrets::remove("riftpipe:iroh_sk");
         let id1 = crate::tree_sync::load_or_create_secret_key().public();
         let id2 = crate::tree_sync::load_or_create_secret_key().public();
         assert_eq!(id1, id2, "second call returns the persisted identity");

@@ -7,13 +7,15 @@
 // log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, walEntriesIn as wasmWalEntriesIn, linkTopic as wasmLinkTopic } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, walEntriesIn as wasmWalEntriesIn, linkTopic as wasmLinkTopic, unlockSecrets } from "../wasm/pkg/kanban_wasm.js";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
-// (board.ts and up) never touch init.
+// (board.ts and up) never touch init. Then unlock the sealed secrets (device key, iroh key,
+// board secret: IndexedDB, encrypted with a non-extractable WebCrypto key), moving any left
+// in localStorage, before anything reads them.
 let _ready: Promise<unknown> | null = null;
 export function ready(): Promise<unknown> {
-  return (_ready ??= init());
+  return (_ready ??= init().then(() => unlockSecrets()));
 }
 
 // Cross-tab bridge: tabs in one browser profile share one OPFS tree but not one
