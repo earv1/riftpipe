@@ -148,6 +148,11 @@ try {
   });
 
   await step("6", async () => {
+    // Only the live board syncs, so A must have Alpha open for B to fetch it.
+    await a.selectOption(".board-select", { label: "Alpha" });
+    await a.waitForURL(/[?&]b=alpha(&|#|$)/, { timeout: TIMEOUT });
+    await hasTitle(a, "a1");
+
     const alphaHash = new URL(alphaLink).hash;
     await b.goto(`${base}?b=beta${alphaHash}`, { waitUntil: "load" });
     await b.waitForSelector(".add-board-dialog", { timeout: TIMEOUT });
@@ -166,14 +171,14 @@ try {
 
   await step("7", async () => {
     await a.reload({ waitUntil: "load" });
-    await a.waitForURL(/[?&]b=beta(&|#|$)/, { timeout: TIMEOUT });
-    await hasTitle(a, "b1");
+    await a.waitForURL(/[?&]b=alpha(&|#|$)/, { timeout: TIMEOUT });
+    await hasTitle(a, "a1");
     await a.waitForFunction(
       () => {
         const sel = document.querySelector(".board-select");
         if (!sel) return false;
         const opt = sel.options[sel.selectedIndex];
-        return opt?.textContent?.trim() === "Beta Two";
+        return opt?.textContent?.trim() === "Alpha";
       },
       null,
       { timeout: TIMEOUT },
