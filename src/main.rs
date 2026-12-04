@@ -492,6 +492,7 @@ async fn main() {
             }
         }
         "query" => query_cmd(&args),
+        "boards" => std::process::exit(riftpipe::boards::cmd::run(&args)),
         _ => {
             eprintln!("riftpipe — collaborative pipe");
             eprintln!("usage:");
@@ -533,6 +534,7 @@ async fn main() {
             eprintln!("  riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]   # tiny in-memory pkarr relay (tests / self-hosted board discovery)");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
+            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status>   # manage this device's board list and sync");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
             eprintln!("(text-crdt / rsync-file / wal-db / lww-record / image — PNG tile merge). See DESIGN.md §17.");
@@ -652,7 +654,7 @@ async fn connect_dial(
 ) -> riftpipe::net::Result<()> {
     // A share link carries the ticket in its URL fragment (after the LAST '#').
     let target = target.rsplit('#').next().unwrap_or(target);
-    if let Some((secret, addr)) = decode_mesh_ticket(target) {
+    if let Some((secret, addr)) = riftpipe::sync::mesh::decode_ticket(target) {
         // Browser mesh path: join the board's sealed gossip swarm as a native
         // peer. The secret from the ticket derives the topic + frame cipher.
         // (No --metrics here yet: the metrics side-car reports a single peer's
@@ -824,32 +826,6 @@ fn apply_auth(
     Ok(())
 }
 
-/// Encode a mesh ticket: `hex(postcard((secret, addr)))` — the exact encoding of
-/// `web/src/iroh_link.rs::ticket_of` and the inverse of [`decode_mesh_ticket`],
-/// so a browser or CLI peer joins our board from the printed string. The 32-byte
-/// **secret** both names the topic (`H(secret)`) and keys the frame cipher, so
-/// possession of the ticket is what grants access (see `SECURITY.md`).
-fn encode_mesh_ticket(secret: &[u8; 32], addr: &iroh::EndpointAddr) -> String {
-    postcard::to_allocvec(&(secret, addr))
-        .unwrap_or_default()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// Decode a mesh ticket into `(secret, addr)` — the inverse of
-/// [`encode_mesh_ticket`], matching `web/src/iroh_link.rs`. `None` if `s` isn't
-/// a valid such ticket (so the caller falls through to signaling).
-fn decode_mesh_ticket(s: &str) -> Option<([u8; 32], iroh::EndpointAddr)> {
-    if s.is_empty() || s.len() % 2 != 0 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bytes: Vec<u8> = (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect::<Option<_>>()?;
-    postcard::from_bytes(&bytes).ok()
-}
-
 /// `riftpipe connect --accept <dir>`: the hosting side of tree sync — it
 /// **hosts a gossip-mesh swarm** for `dir` and prints a mesh ticket
 /// (sidecar in `<dir>.ticket`). This is the exact protocol a browser host
@@ -892,7 +868,7 @@ async fn connect_accept(
     .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
     let addr = local_addr(conn.endpoint()).await;
-    let ticket = encode_mesh_ticket(&secret, &addr);
+    let ticket = mesh::encode_ticket(&secret, &addr);
     let _ = std::fs::write(format!("{}.ticket", dir.display()), &ticket); // sidecar for scripts
     eprintln!("share this ticket — a browser or CLI joins the same sealed board with `connect`:\n\n{ticket}\n");
     eprintln!(

@@ -1,0 +1,404 @@
+//! `riftpipe boards <verb>`: manage this device's local board list (`boards.toml`).
+
+use std::path::{Path, PathBuf};
+
+use crate::boards::list::{
+    boards_root, fallback_slug, is_valid_slug, list_path, AddError, BoardEntry, BoardList, Role,
+};
+use crate::boards::meta::{clean_name, read_name, write_name_if_absent};
+use crate::sync::mesh::{decode_ticket, load_or_create_host};
+
+#[derive(Default)]
+struct Flags {
+    name: Option<String>,
+    dir: Option<String>,
+    access: Option<String>,
+    as_slug: Option<String>,
+    request_name: Option<String>,
+    web: Option<String>,
+    restricted: bool,
+    json: bool,
+}
+
+enum ParseResult {
+    Ok(Flags, Vec<String>),
+    Err(String),
+}
+
+fn parse_flags(args: &[String]) -> ParseResult {
+    let mut flags = Flags::default();
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--restricted" => flags.restricted = true,
+            "--json" => flags.json = true,
+            "--name" | "--dir" | "--access" | "--as" | "--request-name" | "--web" => {
+                let Some(val) = args.get(i + 1).cloned() else {
+                    return ParseResult::Err(format!("{a} requires a value"));
+                };
+                match a {
+                    "--name" => flags.name = Some(val),
+                    "--dir" => flags.dir = Some(val),
+                    "--access" => flags.access = Some(val),
+                    "--as" => flags.as_slug = Some(val),
+                    "--request-name" => flags.request_name = Some(val),
+                    "--web" => flags.web = Some(val),
+                    _ => unreachable!(),
+                }
+                i += 1;
+            }
+            s if s.starts_with('-') => {
+                return ParseResult::Err(format!("unknown flag {s}"));
+            }
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    ParseResult::Ok(flags, pos)
+}
+
+fn print_usage() {
+    eprintln!("usage: riftpipe boards <verb> [options]");
+    eprintln!("  list [--json]                                         list boards on this device");
+    eprintln!("  host <slug> [--name N] [--dir D] [--access M]         create/register a hosted board");
+    eprintln!("  join <link> [--as S] [--dir D] [--restricted] [--request-name N]");
+    eprintln!("                                                        join a board from a link or ticket");
+    eprintln!("  remove <slug>                                         remove a board from this device's list");
+    eprintln!("  link <slug> [--web <origin>]                          print a board's ticket or web link");
+    eprintln!("  run                                                   keep every board on the list in sync");
+    eprintln!("  status                                                show running board sync status");
+}
+
+fn resolve_target_dir(dir_flag: Option<String>, slug: &str) -> Result<PathBuf, String> {
+    match dir_flag {
+        Some(d) => {
+            let p = PathBuf::from(d);
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(p))
+                    .map_err(|e| format!("cannot resolve current directory: {e}"))
+            }
+        }
+        None => Ok(boards_root().join(slug)),
+    }
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::Host => "host",
+        Role::Join => "join",
+    }
+}
+
+fn cmd_list(flags: Flags, pos: Vec<String>) -> i32 {
+    if !pos.is_empty() {
+        print_usage();
+        return 2;
+    }
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    if list.boards.is_empty() {
+        eprintln!("no boards on this device yet — riftpipe boards host <slug> | join <link>");
+        return 0;
+    }
+    let mut entries: Vec<&BoardEntry> = list.boards.iter().collect();
+    entries.sort_by(|a, b| a.slug.cmp(&b.slug));
+    for entry in entries {
+        let name = read_name(&entry.dir).or_else(|| entry.name.clone());
+        let role = role_str(entry.role);
+        if flags.json {
+            let obj = serde_json::json!({
+                "slug": entry.slug,
+                "name": name,
+                "role": role,
+                "dir": entry.dir,
+            });
+            println!("{obj}");
+        } else {
+            let display_name = name.as_deref().unwrap_or("(no name yet)");
+            println!(
+                "{:<20} {}  {}  {}",
+                entry.slug,
+                display_name,
+                role,
+                entry.dir.display()
+            );
+        }
+    }
+    0
+}
+
+fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
+    let [slug] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    if !is_valid_slug(slug) {
+        eprintln!("{}", AddError::InvalidSlug(slug.clone()));
+        return 2;
+    }
+    if let Some(ref access) = flags.access {
+        if riftpipe_core::epoch::AccessMode::parse(access).is_none() {
+            eprintln!("[riftpipe] --access must be restricted, viewer or editor (got {access:?})");
+            return 2;
+        }
+    }
+    let name_raw = flags.name.as_deref().unwrap_or(slug);
+    let name = match clean_name(name_raw) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("[riftpipe] {e}");
+            return 2;
+        }
+    };
+    let dir = match resolve_target_dir(flags.dir, slug) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+
+    let lp = list_path();
+    let mut list = match BoardList::load(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let entry = BoardEntry {
+        slug: slug.clone(),
+        dir: dir.clone(),
+        role: Role::Host,
+        access: flags.access,
+        restricted: false,
+        request_name: None,
+        link: None,
+        name: Some(name.clone()),
+    };
+    if let Err(e) = list.add(entry) {
+        eprintln!("{e}");
+        return 1;
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+    if let Err(e) = write_name_if_absent(&dir, &name) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+    if let Err(e) = load_or_create_host(&dir, false) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+    if let Err(e) = list.save(&lp) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+
+    println!(
+        "hosting board “{slug}” in {} — riftpipe boards run keeps it in sync",
+        dir.display()
+    );
+    0
+}
+
+fn slug_from_link(link: &str, secret: &[u8; 32], as_slug: Option<String>) -> String {
+    if let Some(s) = as_slug {
+        return s;
+    }
+    if let Ok(parsed) = url::Url::parse(link) {
+        if let Some((_, b)) = parsed.query_pairs().find(|(k, _)| k == "b") {
+            if is_valid_slug(&b) {
+                return b.into_owned();
+            }
+        }
+    }
+    let topic = riftpipe_core::crypto::topic_from_secret(secret);
+    fallback_slug(&topic)
+}
+
+fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
+    let [link] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    let ticket = link.rsplit('#').next().unwrap_or(link);
+    let Some((secret, _addr)) = decode_ticket(ticket) else {
+        eprintln!("not a board link");
+        return 2;
+    };
+    let slug = slug_from_link(link, &secret, flags.as_slug);
+    let dir = match resolve_target_dir(flags.dir, &slug) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+
+    let lp = list_path();
+    let mut list = match BoardList::load(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let entry = BoardEntry {
+        slug: slug.clone(),
+        dir: dir.clone(),
+        role: Role::Join,
+        access: None,
+        restricted: flags.restricted,
+        request_name: flags.request_name,
+        link: Some(ticket.to_string()),
+        name: None,
+    };
+    if let Err(e) = list.add(entry) {
+        eprintln!("{e}");
+        return 1;
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+    if let Err(e) = list.save(&lp) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+
+    println!(
+        "joined board “{slug}” in {} — riftpipe boards run keeps it in sync",
+        dir.display()
+    );
+    0
+}
+
+fn cmd_remove(flags: Flags, pos: Vec<String>) -> i32 {
+    let _ = flags;
+    let [slug] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    let lp = list_path();
+    let mut list = match BoardList::load(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let Some(removed) = list.remove(slug) else {
+        eprintln!("no board “{slug}” on this device");
+        return 1;
+    };
+    if let Err(e) = list.save(&lp) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+    println!(
+        "removed “{slug}” from this device's list; its files stay in {}",
+        removed.dir.display()
+    );
+    0
+}
+
+fn ticket_sidecar_path(dir: &Path) -> PathBuf {
+    let mut os = dir.as_os_str().to_os_string();
+    os.push(".ticket");
+    PathBuf::from(os)
+}
+
+fn cmd_link(flags: Flags, pos: Vec<String>) -> i32 {
+    let [slug] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let Some(entry) = list.get(slug) else {
+        eprintln!("no board “{slug}” on this device");
+        return 1;
+    };
+    let ticket = match entry.role {
+        Role::Host => {
+            let sidecar = ticket_sidecar_path(&entry.dir);
+            match std::fs::read_to_string(&sidecar) {
+                Ok(t) => {
+                    let trimmed = t.trim().to_string();
+                    if trimmed.is_empty() {
+                        eprintln!("no ticket yet — run riftpipe boards run first");
+                        return 1;
+                    }
+                    trimmed
+                }
+                Err(_) => {
+                    eprintln!("no ticket yet — run riftpipe boards run first");
+                    return 1;
+                }
+            }
+        }
+        Role::Join => match entry.link.clone() {
+            Some(l) => l,
+            None => {
+                eprintln!("no ticket yet — run riftpipe boards run first");
+                return 1;
+            }
+        },
+    };
+
+    if let Some(origin) = flags.web {
+        let origin = origin.trim_end_matches('/');
+        println!("{origin}/?b={slug}#{ticket}");
+    } else {
+        println!("{ticket}");
+    }
+    0
+}
+
+/// Dispatch `riftpipe boards <verb> …` (`args[0]` = binary, `args[1]` = "boards").
+pub fn run(args: &[String]) -> i32 {
+    let Some(verb) = args.get(2).map(String::as_str) else {
+        print_usage();
+        return 2;
+    };
+    if !matches!(verb, "list" | "host" | "join" | "remove" | "link") {
+        print_usage();
+        return 2;
+    }
+    let (flags, pos) = match parse_flags(&args[3..]) {
+        ParseResult::Ok(f, p) => (f, p),
+        ParseResult::Err(msg) => {
+            eprintln!("[riftpipe] boards: {msg}");
+            print_usage();
+            return 2;
+        }
+    };
+    match verb {
+        "list" => cmd_list(flags, pos),
+        "host" => cmd_host(flags, pos),
+        "join" => cmd_join(flags, pos),
+        "remove" => cmd_remove(flags, pos),
+        "link" => cmd_link(flags, pos),
+        _ => unreachable!(),
+    }
+}
