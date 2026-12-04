@@ -10,6 +10,7 @@ use crate::boards::list::{
     BoardList, Role,
 };
 use crate::boards::meta::{clean_name, read_name, write_name_if_absent};
+use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
 use crate::sync::mesh::{decode_ticket, load_or_create_host};
 
 pub const RUN_STATUS_FILE: &str = "boards-run.json";
@@ -193,6 +194,53 @@ impl Drop for BoardListLock {
     }
 }
 
+/// `boards run`: seal every plaintext `link` (a join from before sealing) in the list at
+/// `path`, under the list lock. The sealed list goes to `<path>.sealed-tmp` first; it is
+/// reloaded, each link unsealed and compared, and only then renamed over the plaintext.
+/// Returns the list as it now is on disk.
+pub fn seal_list_links(path: &Path) -> std::io::Result<BoardList> {
+    let _lock = BoardListLock::acquire(path)?;
+    let list = BoardList::load(path)?;
+    let is_plain = |link: &Option<String>| link.as_deref().is_some_and(|l| !l.starts_with(SEALED_PREFIX));
+    if !list.boards.iter().any(|b| is_plain(&b.link)) {
+        return Ok(list);
+    }
+    let mut sealed = list.clone();
+    for entry in &mut sealed.boards {
+        if let Some(link) = entry.link.as_mut().filter(|l| !l.starts_with(SEALED_PREFIX)) {
+            *link = seal(link.as_bytes())?;
+        }
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".sealed-tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let verified = sealed.save(&tmp).and_then(|()| {
+        let back = BoardList::load(&tmp)?;
+        let same = back == sealed
+            && back.boards.len() == list.boards.len()
+            && back.boards.iter().zip(&list.boards).all(|(b, orig)| match (&b.link, &orig.link) {
+                (Some(s), Some(o)) if is_plain(&orig.link) => {
+                    s.starts_with(SEALED_PREFIX) && unseal(s).is_ok_and(|plain| plain == o.as_bytes())
+                }
+                (s, o) => s == o,
+            });
+        if same {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{}: the sealed copy didn't read back to the original — left the links in plaintext",
+                path.display()
+            )))
+        }
+    });
+    if let Err(e) = verified.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(sealed)
+}
+
 fn role_str(role: Role) -> &'static str {
     match role {
         Role::Host => "host",
@@ -308,6 +356,11 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }
+    // Sealed before anything else writes a secret into the dir.
+    if let Err(e) = seal_dir(&dir) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
     if let Err(e) = write_name_if_absent(&dir, &name) {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
@@ -377,6 +430,9 @@ fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
             return 1;
         }
     };
+    // `add` checks slug, folder and link in that order. Stored links are sealed (a fresh
+    // nonce each time), so its link check can't compare them: the entry goes in without
+    // one, the plaintext links are compared here, then the sealed link is set.
     let entry = BoardEntry {
         slug: slug.clone(),
         dir: dir.clone(),
@@ -384,15 +440,37 @@ fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
         access: None,
         restricted: flags.restricted,
         request_name: flags.request_name,
-        link: Some(ticket.to_string()),
+        link: None,
         name: None,
     };
     if let Err(e) = list.add(entry) {
         eprintln!("{e}");
         return 1;
     }
+    // A link that won't open can't match.
+    if let Some(existing) = list.boards.iter().find(|b| {
+        b.link.as_deref().and_then(|l| unseal(l).ok()).as_deref() == Some(ticket.as_bytes())
+    }) {
+        eprintln!("{}", AddError::SameLink { slug: existing.slug.clone() });
+        return 1;
+    }
+    let sealed_link = match seal(ticket.as_bytes()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: sealing the link: {e}");
+            return 1;
+        }
+    };
+    if let Some(added) = list.boards.iter_mut().find(|b| b.slug == slug) {
+        added.link = Some(sealed_link);
+    }
 
     if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[riftpipe] boards: {e}");
+        return 1;
+    }
+    // Sealed before anything else writes a secret into the dir.
+    if let Err(e) = seal_dir(&dir) {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }
@@ -470,23 +548,33 @@ fn cmd_link(flags: Flags, pos: Vec<String>) -> i32 {
     let ticket = match entry.role {
         Role::Host => {
             let sidecar = ticket_sidecar_path(&entry.dir);
-            match std::fs::read_to_string(&sidecar) {
-                Ok(t) => {
-                    let trimmed = t.trim().to_string();
+            match read_secret_file(&sidecar) {
+                Ok(Some(t)) => {
+                    let trimmed = String::from_utf8_lossy(&t).trim().to_string();
                     if trimmed.is_empty() {
                         eprintln!("no ticket yet — run riftpipe boards run first");
                         return 1;
                     }
                     trimmed
                 }
-                Err(_) => {
+                Ok(None) => {
                     eprintln!("no ticket yet — run riftpipe boards run first");
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!("[riftpipe] boards: {e}");
                     return 1;
                 }
             }
         }
-        Role::Join => match entry.link.clone() {
-            Some(l) => l,
+        Role::Join => match entry.link.as_deref() {
+            Some(l) => match unseal(l) {
+                Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
+                Err(e) => {
+                    eprintln!("[riftpipe] boards: {slug}'s link: {e}");
+                    return 1;
+                }
+            },
             None => {
                 eprintln!("no ticket yet — run riftpipe boards run first");
                 return 1;

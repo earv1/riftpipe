@@ -15,11 +15,20 @@ fn temp_dir(tag: &str) -> PathBuf {
     std::fs::canonicalize(&d).unwrap()
 }
 
+/// No 64-char run of `ticket` (its board secret is the first 64 hex) appears in `text`.
+fn assert_no_plaintext_ticket(text: &str, ticket: &str) {
+    assert!(ticket.len() >= 64);
+    for start in 0..=ticket.len() - 64 {
+        assert!(!text.contains(&ticket[start..start + 64]), "plaintext ticket run at {start}");
+    }
+}
+
 fn boards(cfg: &Path, root: &Path, args: &[&str]) -> (String, String, Option<i32>) {
     let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
         .arg("boards")
         .args(args)
         .env("RIFTPIPE_CONFIG_DIR", cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
         .env("RIFTPIPE_BOARDS_DIR", root)
         .output()
         .unwrap();
@@ -50,6 +59,11 @@ fn boards_list_host_join_remove_link() {
     assert!(out.contains("hosting board “alpha”"));
     assert_eq!(read_name(&root.join("alpha")).as_deref(), Some("Alpha One"));
     assert!(root.join("alpha/.riftpipe-host").is_file());
+    // A managed board's host file is sealed under the device master key (File backend here).
+    assert!(root.join("alpha/.riftpipe-sealed").is_file());
+    let host_text = std::fs::read_to_string(root.join("alpha/.riftpipe-host")).unwrap();
+    assert!(host_text.starts_with("rpsealed1:"), "host file not sealed");
+    assert!(cfg.join("keys/master").is_file());
 
     #[cfg(unix)]
     {
@@ -89,6 +103,12 @@ fn boards_list_host_join_remove_link() {
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(out.contains("joined board “client-x”"));
     assert!(root.join("client-x").is_dir());
+    assert!(root.join("client-x/.riftpipe-sealed").is_file());
+    // The join link is stored sealed: no 64-hex run of the ticket in boards.toml.
+    let list_text = std::fs::read_to_string(cfg.join("boards.toml")).unwrap();
+    assert_no_plaintext_ticket(&list_text, &ticket);
+    let list = riftpipe::boards::list::BoardList::load(&cfg.join("boards.toml")).unwrap();
+    assert!(list.get("client-x").unwrap().link.as_deref().unwrap().starts_with("rpsealed1:"));
 
     // same link again with --as other -> exit 1
     let (_, err, code) = boards(&cfg, &root, &["join", &url, "--as", "other"]);
@@ -169,6 +189,7 @@ fn boards_flag_validation_trailing_slashes_and_concurrent_hosts() {
         .args(["boards", "host", "relboard"])
         .current_dir(&base)
         .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
         .env("RIFTPIPE_BOARDS_DIR", "rel-boards/")
         .output()
         .unwrap();
@@ -185,6 +206,7 @@ fn boards_flag_validation_trailing_slashes_and_concurrent_hosts() {
         let child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
             .args(["boards", "host", &slug])
             .env("RIFTPIPE_CONFIG_DIR", &cfg)
+            .env("RIFTPIPE_KEYSTORE", "file")
             .env("RIFTPIPE_BOARDS_DIR", &root)
             .spawn()
             .unwrap();
@@ -219,6 +241,7 @@ fn run_syncs_every_board() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
         .args(["boards", "run"])
         .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
         .env("RIFTPIPE_BOARDS_DIR", &root)
         .spawn()
         .unwrap();
@@ -273,6 +296,7 @@ fn admin_verbs_accept_board_slug() {
     let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
         .args(["requests", "alpha"])
         .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
         .env("RIFTPIPE_BOARDS_DIR", &root)
         .output()
         .unwrap();
@@ -280,6 +304,217 @@ fn admin_verbs_accept_board_slug() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     let expected = format!("no auth state in {}", root.join("alpha").display());
     assert!(stderr.contains(&expected), "stderr: {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Tests that point this process's key store at a temp config dir hold this.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RIFTPIPE_KEYSTORE=file and RIFTPIPE_CONFIG_DIR=`cfg` for in-process `secrets` calls; restored on drop.
+struct KeystoreEnv {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl KeystoreEnv {
+    fn new(cfg: &Path) -> KeystoreEnv {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = ["RIFTPIPE_KEYSTORE", "RIFTPIPE_CONFIG_DIR"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        std::env::set_var("RIFTPIPE_KEYSTORE", "file");
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", cfg);
+        KeystoreEnv { _guard: guard, prev }
+    }
+}
+
+impl Drop for KeystoreEnv {
+    fn drop(&mut self) {
+        for (k, v) in &self.prev {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+fn device_id(cfg: &Path, dir: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .arg("device-id")
+        .arg(dir)
+        .env("RIFTPIPE_CONFIG_DIR", cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A board dir hosted by plain `riftpipe connect --accept` before this change (hal's
+/// `/data/boards`: plaintext `.riftpipe-host` with an auth mark, `.device`, `<dir>.ticket`):
+/// plain `connect` still reads it as is and leaves it plaintext; `boards host --dir` seals
+/// it in place, and it is still the same board, device and link.
+#[test]
+fn a_plain_connect_dir_resumes_the_same_board_plain_then_sealed() {
+    use riftpipe::sync::mesh::{host_resumes, load_or_create_host, read_auth_mark};
+    let base = temp_dir("plain-upgrade");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    let dir = base.join("data-boards");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _env = KeystoreEnv::new(&cfg);
+
+    // Fixture: what a plain `connect --accept --access restricted` left behind.
+    let sk = iroh::SecretKey::from_bytes(&[0x11; 32]);
+    let secret = [0x22u8; 32];
+    let host_fixture = format!("{}\n{}\n7\n", "11".repeat(32), "22".repeat(32));
+    let device_seed = "33".repeat(32);
+    let ticket = encode_ticket(&secret, &iroh::EndpointAddr::new(sk.public()));
+    let sidecar = base.join("data-boards.ticket");
+    std::fs::write(dir.join(".riftpipe-host"), &host_fixture).unwrap();
+    std::fs::write(dir.join(".device"), &device_seed).unwrap();
+    std::fs::write(&sidecar, &ticket).unwrap();
+    let expected_device =
+        riftpipe_core::identity::DeviceKey::from_seed(&[0x33; 32]).id().iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // After the upgrade, plain connect (no marker): same board, files untouched, no master key.
+    assert!(host_resumes(&dir, false));
+    let (sk1, secret1) = load_or_create_host(&dir, false).unwrap();
+    assert_eq!((sk1.to_bytes(), secret1), (sk.to_bytes(), secret));
+    assert_eq!(read_auth_mark(&dir), 7);
+    assert_eq!(device_id(&cfg, &dir), expected_device);
+    assert_eq!(std::fs::read_to_string(dir.join(".riftpipe-host")).unwrap(), host_fixture);
+    assert_eq!(std::fs::read_to_string(dir.join(".device")).unwrap(), device_seed);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), ticket);
+    assert!(!cfg.join("keys/master").exists(), "plain connect never touches the key store");
+
+    // `boards host` takes the dir over: sealed in place, same board, device and link.
+    let (_, err, code) = boards(&cfg, &root, &["host", "riftpipe", "--dir", dir.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(dir.join(".riftpipe-sealed").is_file());
+    for path in [dir.join(".riftpipe-host"), dir.join(".device"), sidecar.clone()] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("rpsealed1:"), "{} not sealed", path.display());
+        assert_no_plaintext_ticket(&text, &ticket);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+    assert_eq!(riftpipe::secrets::read_secret_file(&dir.join(".riftpipe-host")).unwrap().unwrap(), host_fixture.as_bytes());
+    assert!(host_resumes(&dir, false));
+    let (sk2, secret2) = load_or_create_host(&dir, false).unwrap();
+    assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board after sealing");
+    assert_eq!(topic_from_secret(&secret2), topic_from_secret(&secret));
+    assert_eq!(read_auth_mark(&dir), 7, "the auth mark survives sealing");
+    assert_eq!(device_id(&cfg, &dir), expected_device, "same device after sealing");
+    let (out, err, code) = boards(&cfg, &root, &["link", "riftpipe"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(out.trim(), ticket, "same link after sealing");
+
+    a_plaintext_join_link_still_works_and_gets_sealed(&cfg, &root);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A join link stored in plaintext by an older riftpipe still works with `boards link`,
+/// and `seal_list_links` (what `boards run` does first) seals it in place, once. Called
+/// from the test above: the process caches one device master key, so in-process sealing
+/// stays on that test's config dir.
+fn a_plaintext_join_link_still_works_and_gets_sealed(cfg: &Path, root: &Path) {
+    use riftpipe::boards::list::{BoardEntry, BoardList, Role};
+
+    let secret = [5u8; 32];
+    let ticket = encode_ticket(&secret, &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()));
+    let list_path = cfg.join("boards.toml");
+    let mut old = BoardList::load(&list_path).unwrap();
+    let before = old.boards.len();
+    old.add(BoardEntry {
+        slug: "old".into(),
+        dir: root.join("old"),
+        role: Role::Join,
+        access: None,
+        restricted: true,
+        request_name: Some("me".into()),
+        link: Some(ticket.clone()),
+        name: None,
+    })
+    .unwrap();
+    old.save(&list_path).unwrap();
+
+    let (out, err, code) = boards(cfg, root, &["link", "old"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(out.trim(), ticket);
+
+    let sealed = riftpipe::boards::cmd::seal_list_links(&list_path).unwrap();
+    let text = std::fs::read_to_string(&list_path).unwrap();
+    assert_no_plaintext_ticket(&text, &ticket);
+    assert!(!cfg.join("boards.toml.sealed-tmp").exists());
+    let entry = sealed.get("old").unwrap();
+    assert!(entry.link.as_deref().unwrap().starts_with("rpsealed1:"));
+    assert_eq!(BoardList::load(&list_path).unwrap(), sealed);
+    let mut without_link = entry.clone();
+    without_link.link = old.boards[before].link.clone();
+    assert_eq!(without_link, old.boards[before], "only the link changed");
+
+    let (out, err, code) = boards(cfg, root, &["link", "old"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(out.trim(), ticket);
+    // The same link can't join twice, though the stored text is sealed.
+    let (_, err, code) = boards(cfg, root, &["join", &ticket, "--as", "again"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("already on this device as “old”"), "stderr: {err}");
+
+    riftpipe::boards::cmd::seal_list_links(&list_path).unwrap();
+    assert_eq!(std::fs::read_to_string(&list_path).unwrap(), text, "a second run changes nothing");
+}
+
+/// `boards run` never mints over a sealed host file it can't open (the device master key
+/// is gone): the board stays down, `retrying` with the error, the file untouched.
+#[test]
+fn run_refuses_a_sealed_host_file_that_wont_open() {
+    let base = temp_dir("run-lost-key");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (_, err, code) = boards(&cfg, &root, &["host", "lost"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let host = root.join("lost/.riftpipe-host");
+    let before = std::fs::read(&host).unwrap();
+    std::fs::remove_file(cfg.join("keys/master")).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "run"])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", &root)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut seen = None;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&status_path) {
+            if let Ok(st) = serde_json::from_str::<riftpipe::boards::cmd::RunStatus>(&text) {
+                if let Some(b) = st.boards.get("lost").filter(|b| b.state == "retrying") {
+                    seen = b.error.clone();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let error = seen.expect("boards run should report the board as retrying");
+    assert!(error.contains("won't open"), "error: {error}");
+    assert_eq!(std::fs::read(&host).unwrap(), before, "never minted over");
 
     let _ = std::fs::remove_dir_all(&base);
 }
