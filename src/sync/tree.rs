@@ -1622,6 +1622,20 @@ impl Default for TreePeer {
     }
 }
 
+/// Whether a watcher event reports a content/namespace change. Read-only
+/// access events (`Open`, `Read`, `Close(Read|Execute|Any)`, ...) are noise —
+/// and feedback: re-reading a file to diff it fires `IN_OPEN` for that same
+/// path, which would queue it again forever. `Any`/`Other` stay true (they can
+/// mean "rescan"); only `Access(Close(Write))` counts among access kinds.
+pub(crate) fn is_change(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    match kind {
+        notify::EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        notify::EventKind::Access(_) => false,
+        _ => true,
+    }
+}
+
 /// Start a recursive watcher on `dir`, feeding event paths into the returned
 /// channel. If the watcher can't start, warn and return `(None, rx)` — the
 /// caller passes `poll = watcher.is_none()` to [`run`] so the session degrades
@@ -1630,6 +1644,9 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res {
+            if !is_change(&ev.kind) {
+                return;
+            }
             for p in ev.paths {
                 let _ = tx.send(p);
             }
@@ -1809,6 +1826,61 @@ pub async fn connect(
 mod tests {
     use super::*;
     use crate::net::mock_pair;
+    use notify::event::{AccessKind, AccessMode as NAccessMode, CreateKind, ModifyKind, RemoveKind};
+    use notify::EventKind;
+
+    #[test]
+    fn is_change_filters_read_only_access() {
+        assert!(!is_change(&EventKind::Access(AccessKind::Open(NAccessMode::Read))));
+        assert!(!is_change(&EventKind::Access(AccessKind::Open(NAccessMode::Any))));
+        assert!(!is_change(&EventKind::Access(AccessKind::Read)));
+        assert!(!is_change(&EventKind::Access(AccessKind::Close(NAccessMode::Read))));
+        assert!(!is_change(&EventKind::Access(AccessKind::Close(NAccessMode::Execute))));
+        assert!(!is_change(&EventKind::Access(AccessKind::Close(NAccessMode::Any))));
+        assert!(!is_change(&EventKind::Access(AccessKind::Any)));
+        assert!(is_change(&EventKind::Access(AccessKind::Close(NAccessMode::Write))));
+        assert!(is_change(&EventKind::Create(CreateKind::File)));
+        assert!(is_change(&EventKind::Modify(ModifyKind::Any)));
+        assert!(is_change(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_change(&EventKind::Any));
+        assert!(is_change(&EventKind::Other));
+    }
+
+    #[tokio::test]
+    async fn watch_ignores_reads_but_sees_writes() {
+        let d = dir("watch-reads");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let (w, mut rx) = watch(&d);
+        let _w = w.expect("watcher starts");
+        // Drain startup/creation events.
+        sleep(Duration::from_millis(300)).await;
+        while rx.try_recv().is_ok() {}
+
+        #[cfg(target_os = "linux")]
+        {
+            for _ in 0..20 {
+                let _ = std::fs::read_to_string(&f).unwrap();
+            }
+            assert!(
+                timeout(Duration::from_millis(500), rx.recv()).await.is_err(),
+                "read-only access must not produce events"
+            );
+        }
+
+        std::fs::write(&f, "two").unwrap();
+        let got = timeout(Duration::from_secs(5), async {
+            while let Some(p) = rx.recv().await {
+                if p.file_name() == f.file_name() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .await;
+        assert!(matches!(got, Ok(Some(_))), "write must produce an event");
+    }
+
     use riftpipe_core::identity::DeviceKey;
     use riftpipe_core::sync::DurableKind;
     use tokio::time::{sleep, timeout};

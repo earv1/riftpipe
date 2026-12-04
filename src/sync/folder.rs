@@ -550,7 +550,7 @@ pub async fn run_folder_reconnecting(
     // fallback poll in `session` still keeps things in sync.
     let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let _watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
+        if matches!(&res, Ok(ev) if crate::sync::tree::is_change(&ev.kind)) {
             let _ = watch_tx.send(());
         }
     }) {

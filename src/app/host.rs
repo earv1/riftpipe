@@ -62,6 +62,9 @@ impl Host {
             let clients2 = clients.clone();
             let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(ev) = res {
+                    if !crate::sync::tree::is_change(&ev.kind) {
+                        return;
+                    }
                     let mut seen = std::collections::HashSet::new();
                     for p in ev.paths {
                         if let Some(msg) = message(&p) {
