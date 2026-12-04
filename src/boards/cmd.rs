@@ -37,6 +37,7 @@ struct Flags {
     as_slug: Option<String>,
     request_name: Option<String>,
     web: Option<String>,
+    link_file: Option<String>,
     restricted: bool,
     json: bool,
 }
@@ -50,7 +51,7 @@ fn allowed_flags(verb: &str) -> &'static [&'static str] {
     match verb {
         "list" => &["--json"],
         "host" => &["--name", "--dir", "--access"],
-        "join" => &["--as", "--dir", "--restricted", "--request-name"],
+        "join" => &["--as", "--dir", "--restricted", "--request-name", "--link-file"],
         "remove" => &[],
         "link" => &["--web"],
         "status" => &[],
@@ -68,7 +69,7 @@ fn parse_flags(args: &[String], verb: &str) -> ParseResult {
         let a = args[i].as_str();
         match a {
             "--restricted" | "--json" | "--name" | "--dir" | "--access" | "--as"
-            | "--request-name" | "--web" => {
+            | "--request-name" | "--web" | "--link-file" => {
                 if verb == "host" && a == "--restricted" {
                     return ParseResult::Err("use --access restricted".to_string());
                 }
@@ -92,11 +93,14 @@ fn parse_flags(args: &[String], verb: &str) -> ParseResult {
                         "--as" => flags.as_slug = Some(val),
                         "--request-name" => flags.request_name = Some(val),
                         "--web" => flags.web = Some(val),
+                        "--link-file" => flags.link_file = Some(val),
                         _ => unreachable!(),
                     }
                     i += 1;
                 }
             }
+            // `-` = read the value from stdin (`boards join -`), not a flag.
+            "-" => pos.push(args[i].clone()),
             s if s.starts_with('-') => {
                 return ParseResult::Err(format!("unknown flag {s}"));
             }
@@ -111,8 +115,10 @@ fn print_usage() {
     eprintln!("usage: riftpipe boards <verb> [options]");
     eprintln!("  list [--json]                                         list boards on this device");
     eprintln!("  host <slug> [--name N] [--dir D] [--access M]         create/register a hosted board");
-    eprintln!("  join <link> [--as S] [--dir D] [--restricted] [--request-name N]");
-    eprintln!("                                                        join a board from a link or ticket");
+    eprintln!("  join (- | --link-file F | <link>) [--as S] [--dir D] [--restricted] [--request-name N]");
+    eprintln!("                                                        join a board from a link or ticket: `-` reads it from");
+    eprintln!("                                                        stdin, --link-file from a file; a <link> argument shows");
+    eprintln!("                                                        in ps and shell history (it holds the board secret)");
     eprintln!("  remove <slug>                                         remove a board from this device's list");
     eprintln!("  link <slug> [--web <origin>]                          print a board's ticket or web link");
     eprintln!("  run                                                   keep every board on the list in sync");
@@ -396,11 +402,70 @@ fn slug_from_link(link: &str, secret: &[u8; 32], as_slug: Option<String>) -> Str
     fallback_slug(&topic)
 }
 
+/// Where `boards join` takes its link from. The argument form leaks: any user on the machine
+/// sees argv in `ps`, and the shell keeps it in its history. Stdin and a file don't.
+enum LinkSource {
+    Stdin,
+    File(String),
+    Arg(String),
+}
+
+impl LinkSource {
+    fn of(flags: &Flags, pos: &[String]) -> Option<LinkSource> {
+        match (pos, &flags.link_file) {
+            ([dash], None) if dash == "-" => Some(LinkSource::Stdin),
+            ([], Some(f)) => Some(LinkSource::File(f.clone())),
+            ([link], None) => Some(LinkSource::Arg(link.clone())),
+            _ => None,
+        }
+    }
+
+    /// The link (stdin: its first non-blank line), whitespace trimmed; Err = why it couldn't be
+    /// read (never the link).
+    fn read(self) -> Result<String, String> {
+        let text = match self {
+            // The first non-blank line, so a pasted link needs only Enter (no ^D).
+            LinkSource::Stdin => {
+                use std::io::{BufRead, IsTerminal};
+                let stdin = std::io::stdin();
+                if stdin.is_terminal() {
+                    eprintln!("paste the board link, then Enter:");
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = stdin.lock().read_line(&mut line).map_err(|e| format!("reading the link from stdin: {e}"))?;
+                    if n == 0 || !line.trim().is_empty() {
+                        break line;
+                    }
+                }
+            }
+            LinkSource::File(f) => std::fs::read_to_string(&f).map_err(|e| format!("reading the link from {f}: {e}"))?,
+            LinkSource::Arg(link) => {
+                eprintln!(
+                    "[riftpipe] boards: note — a link given as an argument shows in ps and shell history; \
+                     `riftpipe boards join - …` reads it from stdin, `--link-file F` from a file"
+                );
+                link
+            }
+        };
+        Ok(text.trim().to_string())
+    }
+}
+
 fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
-    let [link] = pos.as_slice() else {
+    let Some(source) = LinkSource::of(&flags, &pos) else {
         print_usage();
         return 2;
     };
+    let link = match source.read() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let link = link.as_str();
     let ticket = link.rsplit('#').next().unwrap_or(link);
     let Some((secret, _addr)) = decode_ticket(ticket) else {
         eprintln!("not a board link");

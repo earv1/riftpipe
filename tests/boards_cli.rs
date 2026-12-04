@@ -645,3 +645,82 @@ fn boards_output_never_shows_the_board_secret() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `riftpipe boards <args>` with `input` on stdin.
+fn boards_stdin(cfg: &Path, root: &Path, args: &[&str], input: &str) -> (String, String, Option<i32>) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .arg("boards")
+        .args(args)
+        .env("RIFTPIPE_CONFIG_DIR", cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap(), out.status.code())
+}
+
+/// `boards join -` reads the link from stdin and `--link-file F` from a file, so it never
+/// sits in argv (`ps`) or shell history; the argument form still works and says it leaks.
+#[test]
+fn boards_join_reads_the_link_from_stdin_or_a_file() {
+    let base = temp_dir("join-stdin");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let link_of = |seed: u8| {
+        let ticket = encode_ticket(&[seed; 32], &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()));
+        (format!("https://x/?b=from-url-{seed}#{ticket}"), ticket)
+    };
+
+    // stdin: its first non-blank line; the slug still comes from ?b=.
+    let (url, ticket) = link_of(1);
+    let (out, err, code) = boards_stdin(&cfg, &root, &["join", "-"], &format!("\n  {url}\nignored\n"));
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("joined board “from-url-1”"), "stdout: {out}");
+    assert!(!err.contains("shows in ps"), "no argv warning for stdin: {err}");
+    assert_no_plaintext_ticket(&format!("{out}{err}"), &ticket);
+    let (out, _, code) = boards(&cfg, &root, &["link", "from-url-1"]);
+    assert_eq!((code, out.trim()), (Some(0), ticket.as_str()), "the stored link is the stdin one");
+
+    // --link-file, with --as and the board's other flags.
+    let (url, ticket) = link_of(2);
+    let file = base.join("link.txt");
+    std::fs::write(&file, format!("  {url}\n\n")).unwrap();
+    let (out, err, code) =
+        boards(&cfg, &root, &["join", "--link-file", file.to_str().unwrap(), "--as", "filed", "--restricted"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("joined board “filed”"), "stdout: {out}");
+    assert_no_plaintext_ticket(&format!("{out}{err}"), &ticket);
+    let list = riftpipe::boards::list::BoardList::load(&cfg.join("boards.toml")).unwrap();
+    assert!(list.get("filed").unwrap().restricted);
+
+    // The argument form still joins, with a note that it leaks.
+    let (url, _) = link_of(3);
+    let (out, err, code) = boards(&cfg, &root, &["join", &url, "--as", "argv"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("joined board “argv”"), "stdout: {out}");
+    assert!(err.contains("shows in ps and shell history"), "stderr: {err}");
+
+    // Exactly one source; an empty stdin or a missing file is no link.
+    let (url, _) = link_of(4);
+    assert_eq!(boards_stdin(&cfg, &root, &["join", "-", "--link-file", file.to_str().unwrap()], &url).2, Some(2));
+    assert_eq!(boards(&cfg, &root, &["join", &url, "--link-file", file.to_str().unwrap()]).2, Some(2));
+    assert_eq!(boards(&cfg, &root, &["join"]).2, Some(2));
+    assert_eq!(boards_stdin(&cfg, &root, &["join", "-", "-"], &url).2, Some(2));
+    let (_, err, code) = boards_stdin(&cfg, &root, &["join", "-"], "");
+    assert_eq!(code, Some(2));
+    assert!(err.contains("not a board link"), "stderr: {err}");
+    let (_, err, code) = boards(&cfg, &root, &["join", "--link-file", base.join("nope").to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("reading the link from"), "stderr: {err}");
+    assert_eq!(boards_stdin(&cfg, &root, &["link", "-"], "").2, Some(1), "`-` is a value only for join");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

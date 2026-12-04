@@ -150,6 +150,11 @@ riftpipe boards join "$LINK" --as riftpipe --dir ~/boards/riftpipe --restricted 
 riftpipe boards list                         # riftpipe  …  join  /Users/earv1/boards/riftpipe
 ```
 
+The link holds the board secret, and as an argument `ps` shows it to every user on the machine while `boards join`
+runs. f7bfb9f only takes it that way. A riftpipe with the riftpipe/tk_45a1c825 fix reads it from stdin instead, out
+of `ps`: `printf '%s\n' "$LINK" | riftpipe boards join - --as riftpipe …` (or `--link-file <file>`). Use that form
+when installing a later build.
+
 `boards join` seals `~/boards/riftpipe/.device` with a master key it creates in the login Keychain (service
 `riftpipe`, account `master`). macOS may ask once to allow `security` to use it.
 
@@ -180,6 +185,7 @@ anyway, its `.device` was lost. Stop and roll back the laptop; don't approve a n
 Each agent machine from pre-check 1 repeats step 3: stop its sync process, tar its tree, move `~/boards` to
 `~/boards/riftpipe`, and install `riftpipe` (`cargo install --path . --locked`) and `riftboard` from `f7bfb9f`. Then
 run `riftpipe boards join '<its link>' --as riftpipe --dir ~/boards/riftpipe --restricted --request-name <its name>`
+(with a later build: `riftpipe boards join - …` and paste the link, so it stays out of `ps` and the shell history)
 and swap `riftpipe boards run` in for `connect` (under systemd: `ExecStart=%h/.cargo/bin/riftpipe boards run`).
 On a machine with no Keychain (Linux without `secret-tool` and a session bus), the master key is a 0600 file in
 `~/.config/riftpipe/keys/`.

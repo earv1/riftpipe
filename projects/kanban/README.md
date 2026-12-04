@@ -142,7 +142,8 @@ server anywhere. Scripted versions live in [`e2e/`](e2e/)
 ## Bring it to disk (vim, scripts, native tools)
 
 ```sh
-riftpipe boards join '<share-link>' --as myboard       # add to ~/.config/riftpipe/boards.toml
+riftpipe boards join - --as myboard                    # paste the link + Enter; adds it to ~/.config/riftpipe/boards.toml
+                                                       # (a link argument also works, but shows in ps / shell history)
 riftpipe boards run                                    # keep every listed board synced
 # or one-off: riftpipe connect <connection-id> ~/boards/myboard
 $EDITOR ~/boards/myboard/tickets/<id>/card.md          # edit; it converges back to the browser

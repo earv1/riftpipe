@@ -53,10 +53,15 @@ Add a board to this device's list (`~/.config/riftpipe/boards.toml`) and keep al
 listed boards synced with one background process:
 
 ```sh
-riftpipe boards join '<share-link>' [--as <slug>] [--restricted --request-name "<machine>"]
+riftpipe boards join - [--as <slug>] [--restricted --request-name "<machine>"]   # then paste the link + Enter
 riftpipe boards host --name "My App" [--access restricted]
 riftpipe boards run
 ```
+
+`boards join -` reads the link from stdin (`pbpaste | riftpipe boards join - …` works
+too), `--link-file <file>` from a file. The link holds the board secret: given as an
+argument (`riftpipe boards join '<share-link>'`, still accepted) it shows in `ps` to
+every user on the machine and stays in your shell history.
 
 Or run one board one-off without the list:
 
@@ -64,7 +69,9 @@ Or run one board one-off without the list:
 riftpipe connect '<share-link>' ~/boards/<slug>
 ```
 
-Quote the link: it holds a `#`. For a claimed restricted board, add `--restricted
+Quote the link: it holds a `#`. `connect` takes it only as an argument, so `ps`
+shows it for as long as it runs: on a shared machine use `boards join -` +
+`boards run` instead. For a claimed restricted board, add `--restricted
 --request-name "<machine>"` (or `--name "<machine>"` on `connect`) and approve
 the device in the browser. **The approval is what lets riftboard's writes
 through**: riftboard only writes files; `riftpipe boards run` / `connect` pushes

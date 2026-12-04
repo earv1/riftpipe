@@ -62,6 +62,13 @@ host's public EndpointId, never by the ticket. The ticket goes to the owner-only
 only on request: `riftpipe boards link <slug>`, or `--print-ticket` on `share` /
 `connect --accept` (the npm wrapper passes it, since it hands the ticket to its caller).
 
+**Nor should argv.** Any user on a machine sees every process's arguments (`ps`), and
+the shell keeps them in its history. `riftpipe boards join -` reads the link from stdin
+(`--link-file <file>` from a file); `boards run` then starts the board in-process, so
+the link never reaches an argument list. `boards join '<link>'` still works but warns,
+and `riftpipe connect '<link>' <dir>` / `join <ticket> <file>` take it only as an
+argument: `ps` shows it for as long as they run.
+
 ### The rendezvous id is derived from the secret
 
 A board is an [iroh-gossip](https://github.com/n0-computer/iroh-gossip) topic, and
