@@ -547,7 +547,7 @@ async fn main() {
             eprintln!("  riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]   # tiny in-memory pkarr relay (tests / self-hosted board discovery)");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
-            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status>   # manage this device's board list and sync");
+            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark>   # manage this device's board list and sync");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
             eprintln!("(text-crdt / rsync-file / wal-db / lww-record / image — PNG tile merge). See DESIGN.md §17.");

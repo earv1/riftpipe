@@ -467,12 +467,20 @@ fn seal_file_in_place(path: &Path) -> io::Result<()> {
     if plain.starts_with(SEALED_PREFIX.as_bytes()) {
         return Ok(());
     }
+    write_secret_file_verified(path, &plain, true)
+}
+
+/// Write `bytes` to `path` owner-only, sealed when `seal` is true, verified before `path` is
+/// replaced: a unique temp file is written, read back (unsealed) and compared with `bytes`, then
+/// renamed over `path`. On any failure `path` is left as it was.
+pub fn write_secret_file_verified(path: &Path, bytes: &[u8], seal: bool) -> io::Result<()> {
+    let stored = if seal { self::seal(bytes)?.into_bytes() } else { bytes.to_vec() };
     let tmp = unique_tmp_path(path);
-    create_owner_only(&tmp, seal(&plain)?.as_bytes())?;
+    create_owner_only(&tmp, &stored)?;
     let verified = read_secret_file(&tmp).and_then(|back| match back {
-        Some(back) if back == plain => Ok(()),
+        Some(back) if back == bytes => Ok(()),
         _ => Err(io::Error::other(format!(
-            "{}: the sealed copy didn't read back to the original — left it in plaintext",
+            "{}: the new copy didn't read back to what was written — left the file as it was",
             path.display()
         ))),
     });
