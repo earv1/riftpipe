@@ -640,7 +640,7 @@ fn boards_output_never_shows_the_board_secret() {
     for start in 0..=secret.len() - 16 {
         assert!(!shown.contains(&secret[start..start + 16]), "the board secret is shown: {shown}");
     }
-    assert!(run_log.contains(&format!("[mesh] board {fp} host id")), "the host is named by fingerprint: {run_log}");
+    assert!(run_log.contains(&format!("(board {fp})")), "the host is named by fingerprint: {run_log}");
     assert!(run_log.contains(&format!("joining sealed board {fp}")), "the join is named by fingerprint: {run_log}");
 
     let _ = std::fs::remove_dir_all(&base);

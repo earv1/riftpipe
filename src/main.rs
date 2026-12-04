@@ -906,9 +906,9 @@ async fn connect_accept(
         "share this ticket — a browser or CLI joins the same sealed board with `connect`",
     );
     eprintln!(
-        "[mesh] board {} host id {} — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
-        mesh::board_fingerprint(&secret),
+        "[mesh] host id {} (board {}) — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
         conn.endpoint().id(),
+        mesh::board_fingerprint(&secret),
         dir.display(),
         mesh::HOST_FILE
     );

@@ -1811,7 +1811,7 @@ fn cli_host_and_joiner_never_log_the_ticket() {
     let (host_log, joiner_log) = (std::fs::read_to_string(&logs[0]).unwrap(), std::fs::read_to_string(&logs[1]).unwrap());
     assert_no_board_secret(&host_log, &ticket, "the host's output");
     assert_no_board_secret(&joiner_log, &ticket, "the joiner's output");
-    assert!(host_log.contains(&format!("[mesh] board {fp} host id")), "the host names the board by fingerprint: {host_log}");
+    assert!(host_log.contains(&format!("(board {fp})")), "the host names the board by fingerprint: {host_log}");
     assert!(host_log.contains(&ticket_file.display().to_string()), "the host says where the ticket is: {host_log}");
     assert!(joiner_log.contains(&format!("joining sealed board {fp} (host")), "the joiner names the board by fingerprint: {joiner_log}");
 
