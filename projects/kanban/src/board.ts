@@ -36,11 +36,6 @@ export function liveSlug(): string | null {
   return liveOf()?.slug ?? null;
 }
 
-/** A listed board's topic (64 hex) by slug, or null. */
-export function boardTopic(slug: string): string | null {
-  return topicOfSlug(slug);
-}
-
 const NOTHING: ReadSide = {
   read: async () => null,
   readBytes: async () => null,

@@ -130,8 +130,9 @@ kanban board uses in the browser.
   `@writer seq deps payload` lines, a raw `>>` line is a local append, views are
   folded locally and never synced; logs are never tombstoned. Native
   (`src/sync/tree.rs`), browser (`walAppend`/`walEntries`), `examples/db.sh`
-  (`append`/`view`), and kanban votes (`votes.wal`, a 👍 per card) — proved by
-  `run-wal-votes.sh` (browser↔CLI) and `tests/mesh.rs::mesh_wal_appends_*`.
+  (`append`/`view`) — proved by `projects/kanban/e2e/run-wal.sh` (browser↔CLI)
+  and `tests/mesh.rs::mesh_wal_appends_*`. No app consumes the WAL at the moment,
+  only `examples/db.sh` (kanban's 👍 votes were removed).
   *Resume:* design + known limits in `docs/planned/wal-db.md`.
 - **Folder sync — CLI-wired (DESIGN §17):** `share <dir>` /
   `join <ticket> <dir>` sync a whole tree; each file gets the algorithm
@@ -270,7 +271,7 @@ kanban board uses in the browser.
   [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). Each
   board is its own directory tree — `riftpipe-board.toml` + `board.md` +
   `tickets/<id>/{card.md, row.toml, comments/*.md, attachments/*}` +
-  `votes.wal` + `events/<device>.jsonl` — synced by the tree/mesh protocol
+  `events/<device>.jsonl` — synced by the tree/mesh protocol
   (`core::sync`: `.md` as text CRDT, `row.toml` per-field, `.wal` append-only,
   everything else whole-file LWW) in the browser and via `riftpipe boards run` /
   `riftpipe connect`; `share`/`join` folder mode syncs the same tree by

@@ -69,7 +69,8 @@ Or run one board one-off without the list:
 riftpipe connect '<share-link>' ~/boards/<slug>
 ```
 
-Quote the link: it holds a `#`. `connect` takes it only as an argument, so `ps`
+Quote the link: it holds a `#`. Only the `#…` part matters to riftpipe: the
+`?b=…` and `card=…` parts are for the web app. `connect` takes it only as an argument, so `ps`
 shows it for as long as it runs: on a shared machine use `boards join -` +
 `boards run` instead. For a claimed restricted board, add `--restricted
 --request-name "<machine>"` (or `--name "<machine>"` on `connect`) and approve

@@ -1,5 +1,6 @@
 // Board & view helpers — pure, no I/O (unit-tested in projects.test.ts).
 
+import { isValidId } from "../../../npm/src/rows.ts";
 import { isValidBoardSlug } from "./boardList.ts";
 
 export const MAX_PROJECT_SLUG = 40;
@@ -54,10 +55,14 @@ export function parseView(search: string): View | null {
 export function viewSearch(search: string, view: View): string {
   const q = new URLSearchParams(search);
   q.delete("p");
-  q.delete("b");
-  q.delete("view");
-  if (view.kind === "board") q.set("b", view.project);
-  else q.set("view", "all");
+  // set() keeps a param where it was, so a `card` after `b` stays after it.
+  if (view.kind === "board") {
+    q.delete("view");
+    q.set("b", view.project);
+  } else {
+    q.delete("b");
+    q.set("view", "all");
+  }
   const s = q.toString();
   return s ? `?${s}` : "";
 }
@@ -79,6 +84,37 @@ export function projectColor(project: string): string {
 /** A card's key across boards (ids are random per board, keys are unique). */
 export function cardKey(project: string, id: string): string {
   return `${project}/${id}`;
+}
+
+/** A card on a board: what the card drawer shows and the URL's `card` param names. */
+export type CardRef = { project: string; id: string };
+
+/** The card a URL query string opens: `card=<id>` on the `?b=` board, or `card=<board>/<id>` (its
+ *  cardKey — the All view's form, where no `?b=` names the board). Null when there is no `card`,
+ *  or it is malformed, or it is a bare id with no `?b=`. */
+export function parseCardParam(search: string): CardRef | null {
+  const q = new URLSearchParams(search);
+  const c = q.get("card");
+  if (c === null) return null;
+  const i = c.indexOf("/");
+  const v = parseView(search);
+  const project = i >= 0 ? c.slice(0, i) : v?.kind === "board" ? v.project : null;
+  const id = i >= 0 ? c.slice(i + 1) : c;
+  if (project === null || !isValidBoardSlug(project) || !isValidId(id)) return null;
+  return { project, id };
+}
+
+/** `search` with the `card` param set for `card` (null = removed; other params kept): "?…" or "".
+ *  A bare id when `?b=` names the card's board, else its cardKey `<board>/<id>`. */
+export function cardSearch(search: string, card: CardRef | null): string {
+  const q = new URLSearchParams(search);
+  if (card === null) q.delete("card");
+  else {
+    const v = parseView(search);
+    q.set("card", v?.kind === "board" && v.project === card.project ? card.id : cardKey(card.project, card.id));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
 }
 
 /** `board.md` text with its title (first non-empty `# ` heading) replaced — or prepended when it

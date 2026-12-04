@@ -115,8 +115,8 @@ and a plain `$EDITOR` are interchangeable — open whichever; they converge.
   session to the selected board; **New board** creates a fresh board (keeping
   the browser's iroh identity) and **Add board** joins one from a share link.
   The **All** view (`?view=all`) unions columns across listed boards, reading
-  the other boards' local OPFS copies **read-only** (no drag, checkbox, or
-  votes; clicking a card switches to that board and opens it; Activity shows
+  the other boards' local OPFS copies **read-only** (no drag or
+  checkbox; clicking a card switches to that board and opens it; Activity shows
   the live board's history).
 - **Native (`riftpipe boards`):** `riftpipe boards host|join|list|link|remove|run|status`
   manages `~/.config/riftpipe/boards.toml` (0600, each entry pointing to its

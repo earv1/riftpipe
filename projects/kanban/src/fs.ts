@@ -7,7 +7,7 @@
 // log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, walEntriesIn as wasmWalEntriesIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet } from "../wasm/pkg/kanban_wasm.js";
 import type { KV } from "./boardList.ts";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
@@ -137,12 +137,6 @@ export async function listIn(topic: string, path: string): Promise<string[]> {
 export async function isFileIn(topic: string, path: string): Promise<boolean> {
   await ready();
   return await wasmIsFileIn(topic, path);
-}
-
-/** The `*.wal` log `path` of board `topic`, in the agreed order (`[]` if absent). */
-export async function walEntriesIn(topic: string, path: string): Promise<WalEntry[]> {
-  await ready();
-  return JSON.parse(await wasmWalEntriesIn(topic, path));
 }
 
 /** The board topic (64 hex) a share link or ticket names, or `null` if it isn't one. */

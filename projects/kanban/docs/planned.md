@@ -30,9 +30,6 @@ Companion design docs (co-located here):
 A working vertical slice over a board *directory* (no SQLite, no new sync engine):
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
-- **Votes:** a 👍 button per card; state is the append-only `votes.wal` log (a
-  riftpipe `.wal` WAL — one frame per vote, synced browser ↔ CLI in one agreed
-  order), the count a local view (`src/votes.ts`; `e2e/run-wal-votes.sh`).
 - **Ticket detail drawer:** live (debounce-free) title + description editing with
   clobber-safety; comments (one file each under `comments/`, conflict-free), shown
   with relative times (local date-time on hover).
@@ -77,7 +74,7 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   (`e2e/run-iroh*.sh`).
 - **One tree per named board & device board lists:** each board is its own
   riftpipe tree (`riftpipe-board.toml` holds the synced name, `board.md`'s
-  title follows it; `tickets/`, `votes.wal`, `events/` live at the tree root).
+  title follows it; `tickets/`, `events/` live at the tree root).
   The browser stores its board list and secrets in sealed IndexedDB
   (`riftpipe-secrets`, encrypted under a non-extractable WebCrypto key), with a
   board switcher (`?b=<slug>`), **New board** / **Add board**, one live board
@@ -89,6 +86,11 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
 - **Per-board history:** `events/<device-id>.jsonl` at the board root.
   Generic log-dir support lives in riftpipe-web (`web/src/events.rs`), not in
   kanban code.
+- **Card links:** the open card is in the URL (`?b=<slug>&card=<id>`, in the
+  All view `card=<slug>/<id>`), so the address bar links straight to it; a
+  reload or a fresh tab opens it once the board lists it, Back closes it
+  (`e2e/run-card-links.sh`). See the
+  [README](../README.md#boards-one-tree-per-board).
 - **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
   merge, so concurrent tag edits never clobber unless they touch the same
   tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark

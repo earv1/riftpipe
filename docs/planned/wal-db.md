@@ -38,8 +38,8 @@ linearization of logs, not text merge.
   exchange them as `SyncMsg::WalFrames`.
 - **The file** — a `.wal` file (on disk, or in the browser's OPFS) holds the frames in
   their agreed (linearized) order as UTF-8 lines. It is always rebuilt from the frames.
-- **View (never synced)** — an app's reducer folds the frames in that order (kanban:
-  the 👍 count per card). Views live in memory, in a dot-path, or on stdout — never in
+- **View (never synced)** — an app's reducer folds the frames in that order (today
+  only `examples/db.sh`'s `view`: no app consumes the WAL at the moment). Views live in memory, in a dot-path, or on stdout — never in
   a synced file. Same frame set → same order → same view.
 
 ## Tree dialect (`.wal`)
@@ -53,7 +53,7 @@ owns it — `core::wal::{encode_line, parse_lines}`) keeps the log readable and
   comma-joined list of `writer:seq`; the payload is the rest of the line, verbatim.
 - A **raw line** is any non-empty, newline-terminated line not starting with `@` — a
   *local append*. The driver frames it under this peer's writer id and rewrites the
-  file, so "snapshot is the interface" holds: `echo '{"card":"x"}' >> votes.wal`.
+  file, so "snapshot is the interface" holds: `echo '{"row":"x"}' >> log.wal`.
 - A leading `\` escapes a raw payload that itself starts with `@` or `\`.
 - An **unterminated last line** (a torn or in-progress append) is kept as-is at the end.
 - A malformed `@` line is dropped (and reported: the native driver logs how many — an

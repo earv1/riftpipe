@@ -85,7 +85,6 @@ web UI start with none. Groom a card — remove `ungroomed` — from the drawer'
   riftpipe-board.toml   # synced board name (`name = "..."`)
   board.md              # columns + board title (follows riftpipe-board.toml)
   tickets/              # cards (card.md, row.toml, comments/, attachments/, canvas/)
-  votes.wal             # 👍 votes (append-only WAL)
   events/               # board history (<device>.jsonl)
 ```
 
@@ -107,6 +106,20 @@ to the board:
   `~/boards/<slug>/`, with secrets sealed under a device master key in the OS
   keychain or `<config>/keys/master`. `riftpipe boards run` syncs every listed
   board in one process (one OS thread per board).
+
+**Card links:** the open card is in the URL too, so the address bar is a link
+straight to it — `?b=<slug>&card=<card id>#<link>`, the id as the CLI shows
+it (`tk_…`), e.g. `?b=riftpipe&card=tk_3f9a01c2#<link>`. In the All view,
+which names no board, the card carries its board: `?view=all&card=<slug>/<card
+id>` (written `%2F`). Opening a card is a new history entry, so **Back** closes
+it; closing it, or switching to another card, rewrites the entry. A
+link opens its card once the board lists it — on a fresh tab, after the cards
+sync in. A card the board doesn't have (deleted, or not synced) just leaves the
+board showing; a `card` naming another board is dropped from the URL.
+
+Cards have no 👍 vote button any more (the Activity log covers it): a board's
+`votes.wal` from an older version stays in the tree, still syncs, and nothing
+reads it.
 
 An agent working on board `X` works inside `~/boards/X/` (or wherever `boards.toml`
 points it) — query it directly (`riftpipe query ~/boards/X tickets --where column=Todo`)
