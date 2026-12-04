@@ -253,7 +253,12 @@ brand-new board there, with a new identity and link. So on hal, "moving the fold
 5. Check that `$K riftpipe members /data/boards`, the `host id` line and the ticket hash all match pre-check 2.
 
 If the peer then refuses to start because the trust log is older than the mark in `.riftpipe-host`: that file is
-plaintext in this snapshot, so docs/riftboard.md's `sed -i 3d /data/boards/.riftpipe-host` works.
+plaintext in this snapshot, so the mark (line 3) can be dropped by hand. Do step 1 again, open the restore shell
+(homeserver `docs/riftboard.md` → Restore, step 2), run `sed -i 3d /data/boards/.riftpipe-host` in it, then
+`kubectl -n riftboard scale deploy/riftboard --replicas=1` and step 4's `flux resume` again. Then redo any `revoke`
+made after the snapshot. `riftpipe boards reset-auth-mark` is not for this case:
+it works on a board on the list, and image 4 has neither the list nor the command. It is the way to do this on a
+sealed board (homeserver `docs/riftboard.md` → Restore).
 
 hal loses any edits made after the snapshot. A device that still has them syncs them back.
 

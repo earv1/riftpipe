@@ -469,6 +469,14 @@ same board. None of it ever syncs (dot-paths are machine-local):
     back `.riftpipe-host` together with it (or restore a whole-dir backup);
     this check doesn't stop that, and a joiner has no mark at all. A rolled-back
     joiner trusts the old log until the board's catch-up reaches it.
+  - Restoring a backup on purpose: `riftpipe boards reset-auth-mark <slug>`
+    drops the mark from a listed host's `.riftpipe-host` (unsealed, rewritten
+    without line 3, sealed again and read back before it replaces the file) and
+    prints the count it removed. It refuses while the board's peer is running
+    (a fresh `.riftpipe-auth.json`), since a running host records the mark
+    again on its next save. Anyone who can run it as this user could already
+    edit the files, so it adds no new rollback path. Redo any revoke made after
+    the restored copy was saved.
   - A keyed-BLAKE3 tag (key from the `.device` seed) and the board id guard
     it. A corrupt, edited or foreign file is rejected whole: a restricted
     host refuses to resume; a joiner ignores it and relearns from the board.
