@@ -20,7 +20,7 @@
 // SHOTS=<dir> also saves screenshots of the Share dialog and the auth bar in each mode.
 // Run: see run-access-dial.sh (env PORT, WORK, BIN, SHOTS).
 import { chromium } from "playwright";
-import { openBoard, BOARD } from "./boards.mjs";
+import { openBoard } from "./boards.mjs";
 import { spawn, execFileSync } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join } from "path";
@@ -52,8 +52,8 @@ async function addCard(page, title) {
 // The synced tree, not the UI (a Restricted non-member's board hides its cards).
 const libHasCard = (page, title) =>
   page.evaluate(async (t) => {
-    for (const id of await window.riftpipe.listDir("my-board/tickets")) {
-      const md = await window.riftpipe.readFile(`my-board/tickets/${id}/card.md`);
+    for (const id of await window.riftpipe.listDir("tickets")) {
+      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
       if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return true;
     }
     return false;
@@ -65,12 +65,12 @@ async function waitState(page, pred, ms = 10000) {
   return null;
 }
 
-// The path of the card.md under `dir/my-board/tickets/*/` whose text contains `text`, or null.
+// The path of the card.md under `dir/tickets/*/` whose text contains `text`, or null.
 function cardWithText(dir, text) {
   let ids;
-  try { ids = readdirSync(join(dir, BOARD, "tickets")); } catch { return null; }
+  try { ids = readdirSync(join(dir, "tickets")); } catch { return null; }
   for (const id of ids) {
-    const p = join(dir, BOARD, "tickets", id, "card.md");
+    const p = join(dir, "tickets", id, "card.md");
     try { if (existsSync(p) && readFileSync(p, "utf8").includes(text)) return p; } catch {}
   }
   return null;
@@ -158,9 +158,9 @@ try {
   await shot(b, "viewer-link-holder");
   console.log("✓ B (link-holder) reads the board read-only");
 
-  await b.evaluate(() => window.riftpipe.writeFile("my-board/tickets/tk_forged/card.md", "# forged\n"));
+  await b.evaluate(() => window.riftpipe.writeFile("tickets/tk_forged/card.md", "# forged\n"));
   await wait(5000);
-  if ((await a.evaluate(() => window.riftpipe.readFile("my-board/tickets/tk_forged/card.md"))) !== null)
+  if ((await a.evaluate(() => window.riftpipe.readFile("tickets/tk_forged/card.md"))) !== null)
     fail("a view-only device's write (forced through the lib) reached the owner");
   console.log("✓ while B is view-only, a write forced through its lib doesn't reach A (it is held on B)");
 
@@ -172,7 +172,7 @@ try {
   await openBoard(b, { timeout: 30000 });
   await addCard(b, "b-edit");
   if (!(await waitCard(a, "b-edit", 30000))) fail("the approved member's card should reach A");
-  if (!(await poll(async () => (await a.evaluate(() => window.riftpipe.readFile("my-board/tickets/tk_forged/card.md"))) !== null, 30000)))
+  if (!(await poll(async () => (await a.evaluate(() => window.riftpipe.readFile("tickets/tk_forged/card.md"))) !== null, 30000)))
     fail("approving B should publish the edit it held while view-only");
   console.log("✓ approving B published the edit it held while view-only (documented)");
   await b.locator(".share-btn").click();
@@ -222,9 +222,9 @@ try {
   clis.push(lCli);
   if (!(await waitCardFile(L, "pre-viewer", 60000))) fail("a plain CLI link-holder should read the viewer board");
   console.log("✓ a plain CLI link-holder reads the browser's viewer board");
-  mkdirSync(join(L, BOARD, "tickets", "tk_cliview"), { recursive: true });
-  writeFileSync(join(L, BOARD, "tickets", "tk_cliview", "card.md"), "# from-cli-viewer\n");
-  writeFileSync(join(L, BOARD, "tickets", "tk_cliview", "meta.toml"), 'column = "Todo"\nposition = 9\ndone = false\n');
+  mkdirSync(join(L, "tickets", "tk_cliview"), { recursive: true });
+  writeFileSync(join(L, "tickets", "tk_cliview", "card.md"), "# from-cli-viewer\n");
+  writeFileSync(join(L, "tickets", "tk_cliview", "meta.toml"), 'column = "Todo"\nposition = 9\ndone = false\n');
   await wait(8000);
   if (await hasCard(a, "from-cli-viewer")) fail("a CLI link-holder's card reached the owner on a viewer board");
   if (!(await poll(() => lCli.err.includes("view-only for this device"), 10000))) fail("the CLI link-holder should warn its edits stay local");
@@ -234,10 +234,10 @@ try {
   // ---------------- Phase 3: CLI owner, browser link-holder ----------------
   console.log("== phase 3: CLI owner, browser link-holder ==");
   const F = join(WORK, "f3");
-  mkdirSync(join(F, BOARD, "tickets", "tk_clifounder"), { recursive: true });
-  writeFileSync(join(F, BOARD, "board.md"), "# My Board\n\n- Todo\n- Doing\n- Done\n");
-  writeFileSync(join(F, BOARD, "tickets", "tk_clifounder", "card.md"), "# from-cli-founder\n");
-  writeFileSync(join(F, BOARD, "tickets", "tk_clifounder", "meta.toml"), 'column = "Todo"\nposition = 0\ndone = false\n');
+  mkdirSync(join(F, "tickets", "tk_clifounder"), { recursive: true });
+  writeFileSync(join(F, "board.md"), "# My Board\n\n- Todo\n- Doing\n- Done\n");
+  writeFileSync(join(F, "tickets", "tk_clifounder", "card.md"), "# from-cli-founder\n");
+  writeFileSync(join(F, "tickets", "tk_clifounder", "meta.toml"), 'column = "Todo"\nposition = 0\ndone = false\n');
   const founder = spawnCli("cli-f", ["connect", "--accept", F, "--access", "viewer"]);
   clis.push(founder);
   const ticket = await poll(() => { try { return readFileSync(`${F}.ticket`, "utf8").trim(); } catch { return null; } }, 30000, 300);
@@ -252,9 +252,9 @@ try {
   if (shown !== "viewer") fail(`riftpipe access should print viewer, got ${JSON.stringify(shown)}`);
   console.log(run(["access", F, "restricted"]).trim());
   if (!(await waitState(d, (s) => s.access === "restricted" && !s.canRead, 30000))) fail("D should lose read when the CLI owner restricts");
-  mkdirSync(join(F, BOARD, "tickets", "tk_after"), { recursive: true });
-  writeFileSync(join(F, BOARD, "tickets", "tk_after", "card.md"), "# cli-after-restrict\n");
-  writeFileSync(join(F, BOARD, "tickets", "tk_after", "meta.toml"), 'column = "Todo"\nposition = 1\ndone = false\n');
+  mkdirSync(join(F, "tickets", "tk_after"), { recursive: true });
+  writeFileSync(join(F, "tickets", "tk_after", "card.md"), "# cli-after-restrict\n");
+  writeFileSync(join(F, "tickets", "tk_after", "meta.toml"), 'column = "Todo"\nposition = 1\ndone = false\n');
   await wait(8000);
   if (await libHasCard(d, "cli-after-restrict")) fail("D read a card the CLI owner wrote after restricting");
   console.log("✓ `riftpipe access <dir> restricted` blinds the browser link-holder");

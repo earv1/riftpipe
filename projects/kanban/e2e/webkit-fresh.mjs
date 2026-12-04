@@ -11,7 +11,7 @@ pg.on("console", (m) => console.log(`console.${m.type()}:`, m.text().slice(0, 30
 let code = 1;
 try {
   await pg.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "load" });
-  // A fresh tree has no project yet — create "my-board" before the columns exist.
+  // A fresh browser has no board yet — name the first one ("My Board") before the columns exist.
   await openBoard(pg, { timeout: 20000 });
   await pg.waitForSelector(".column", { timeout: 20000 });
   const cols = await pg.locator(".column").count();

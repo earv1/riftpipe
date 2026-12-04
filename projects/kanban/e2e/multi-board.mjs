@@ -1,156 +1,119 @@
-// Multi-board e2e: every board is a project in a <slug>/ dir of one tree; with no project the
-// app offers to create one; ?p=<slug> picks a board, no param is the All view (linkable,
-// back/forward); an old root board is moved into a project.
+// Multi-board e2e on the board list: one tree per board. With no board the app asks to name the
+// first one; New board keeps the first on the list; `?b=<slug>` and the `.board-select` switcher
+// pick the live board (linkable, back/forward); the All view lists every board, the others
+// read-only.
 import { chromium } from "playwright";
 const PORT = process.env.PORT || "8164";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 const answers = []; // queued prompt() answers
-let lastDialog = "";
 const browser = await chromium.launch({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
-  p.on("dialog", (d) => { lastDialog = d.message(); return d.type() === "prompt" ? d.accept(answers.shift() ?? "") : d.accept(); });
+  p.on("dialog", (d) => d.type() === "prompt" ? d.accept(answers.shift() ?? "") : d.accept());
   const titles = () => p.$$eval(".card .title", (els) => els.map((e) => e.textContent?.trim()));
   const h1 = async () => (await p.locator("h1").textContent())?.trim();
   const column = (name) => p.locator(".column", { has: p.locator(".column-title", { hasText: name }) });
   const hasTitle = (t) => p.waitForFunction((t) => [...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === t), t, { timeout: 8000 });
+  const onlyTitles = (want) => p.waitForFunction((want) => JSON.stringify([...document.querySelectorAll(".card .title")].map((e) => e.textContent?.trim()).sort()) === JSON.stringify(want), [...want].sort(), { timeout: 8000 })
+    .catch(async () => fail(`expected cards ${JSON.stringify(want)}, got ${JSON.stringify(await titles())}`));
   const addIn = async (col, title) => { const i = column(col).locator(".add-card input"); await i.fill(title); await i.press("Enter"); await hasTitle(title); };
   const fsList = (path) => p.evaluate((path) => window.riftpipe.listDir(path), path);
   const fsRead = (path) => p.evaluate((path) => window.riftpipe.readFile(path), path);
+  const switcher = () => p.$$eval(".board-select option", (els) => els.map((e) => e.textContent?.trim()));
 
   await p.goto(base, { waitUntil: "load" });
-  await p.waitForSelector(".first-project", { timeout: 20000 });
-  if (await p.locator(".add-card input").count()) fail("an empty tree must show no columns");
-  if ((await fsList("")).some((n) => n === "board.md" || n === "tickets")) fail("nothing may be written at the root");
-  await p.locator(".first-project input").fill("Alpha");
-  await p.locator(".first-project button[type=submit]").click();
-  await p.waitForURL(/[?&]p=alpha/, { timeout: 8000 });
+  await p.waitForSelector(".first-board", { timeout: 20000 });
+  if (await p.locator(".add-card input").count()) fail("a browser with no board must show no columns");
+  await p.locator(".first-board input[name=board-name]").fill("Alpha");
+  await p.locator(".first-board button[type=submit]").click();
+  await p.waitForURL(/[?&]b=alpha/, { timeout: 20000 });
   await p.waitForSelector(".add-card input", { timeout: 8000 });
   if ((await h1()) !== "Alpha") fail(`h1 = ${await h1()}`);
   await addIn("Todo", "alpha card");
-  if ((await fsList("alpha/tickets")).length !== 1) fail("alpha card should be under alpha/tickets/");
-  if (!(await fsRead("alpha/board.md"))?.startsWith("# Alpha\n")) fail("alpha/board.md not written");
-  if ((await fsRead("board.md")) !== null) fail("no root board.md");
-  console.log("✓ first-project form → alpha/board.md, ?p=alpha, its own cards");
+  if ((await fsList("tickets")).length !== 1) fail("alpha card should be under the tree's tickets/");
+  if (!(await fsRead("board.md"))?.startsWith("# Alpha\n")) fail("board.md not written at the tree root");
+  if (!/name = "Alpha"/.test((await fsRead("riftpipe-board.toml")) ?? "")) fail("riftpipe-board.toml should name the board");
+  console.log("✓ first-board form → board.md at the tree root, ?b=alpha, its own cards");
 
-  answers.push("Beta");
-  await p.locator(".new-project").click();
-  await p.waitForURL(/[?&]p=beta/, { timeout: 8000 });
+  await p.locator(".new-board").click();
+  await p.locator(".new-board-dialog input[name=board-name]").fill("Beta");
+  await p.locator(".new-board-dialog button[type=submit]").click();
+  await p.waitForURL(/[?&]b=beta/, { timeout: 20000 });
+  await p.waitForSelector(".new-board-dialog", { state: "detached", timeout: 8000 });
   await addIn("Doing", "beta card");
-  if (JSON.stringify(await titles()) !== '["beta card"]') fail(`beta shows ${JSON.stringify(await titles())}`);
-  console.log("✓ New project → a separate board");
+  await onlyTitles(["beta card"]);
+  if (!(await fsRead("board.md"))?.startsWith("# Beta\n")) fail("Beta's tree should hold its own board.md");
+  if (JSON.stringify(await switcher()) !== '["Alpha","Beta","All boards"]') fail(`switcher = ${JSON.stringify(await switcher())}`);
+  console.log("✓ New board → a separate board; the first board stays on the list");
 
-  answers.push("alpha");
-  await p.locator(".new-project").click();
-  await wait(500);
-  if (!lastDialog.includes("already exists")) fail(`duplicate project should alert, got ${lastDialog}`);
-  if (!/[?&]p=beta/.test(p.url())) fail("a failed create must not navigate");
-  answers.push("Events");
-  await p.locator(".new-project").click();
-  await wait(500);
-  if (!lastDialog.includes("can't name a project")) fail(`reserved name should alert, got ${lastDialog}`);
-  console.log("✓ duplicate and reserved names refused");
-
-  await p.selectOption(".project-select", "p:alpha");
-  await p.waitForURL(/[?&]p=alpha/, { timeout: 8000 });
-  await hasTitle("alpha card");
+  await p.selectOption(".board-select", "b:alpha");
+  await p.waitForURL(/[?&]b=alpha/, { timeout: 20000 });
+  await onlyTitles(["alpha card"]);
   await p.goBack();
-  await p.waitForURL(/[?&]p=beta/, { timeout: 8000 });
-  await hasTitle("beta card");
-  console.log("✓ switcher + back/forward (popstate)");
+  await p.waitForURL(/[?&]b=beta/, { timeout: 8000 });
+  await onlyTitles(["beta card"]);
+  console.log("✓ switcher shows only the chosen board's cards; back/forward (popstate)");
 
-  await p.goto(base + "?p=alpha", { waitUntil: "load" });
-  await hasTitle("alpha card");
+  await p.goto(base + "?b=alpha", { waitUntil: "load" });
+  await onlyTitles(["alpha card"]);
   answers.push("Alpha Renamed");
-  await p.locator(".rename-project").click();
+  await p.locator(".rename-board").click();
   await p.waitForFunction(() => document.querySelector("h1")?.textContent?.trim() === "Alpha Renamed", null, { timeout: 8000 });
-  const bmd = await fsRead("alpha/board.md");
+  const bmd = await fsRead("board.md");
   if (!bmd?.startsWith("# Alpha Renamed\n") || !bmd.includes("- Todo")) fail(`rename wrote ${JSON.stringify(bmd)}`);
-  if (!/[?&]p=alpha/.test(p.url())) fail("rename must keep the slug");
-  console.log("✓ deep link ?p=alpha + rename keeps the folder");
+  if (!/[?&]b=alpha/.test(p.url())) fail("rename must keep the slug");
+  await p.waitForFunction(() => [...document.querySelectorAll(".board-select option")].some((o) => o.textContent?.trim() === "Alpha Renamed"), null, { timeout: 8000 });
+  console.log("✓ deep link ?b=alpha + rename keeps the slug, the switcher shows the new name");
 
-  await p.goto(base + "?p=nope", { waitUntil: "load" });
-  await p.waitForSelector(".project-missing", { timeout: 20000 });
-  if (await p.locator(".add-card input").count()) fail("a missing project shows no columns");
-  if ((await fsList("")).includes("nope")) fail("opening ?p=nope must not create it");
-  console.log("✓ unknown project → notice, nothing created");
+  await p.goto(base + "?b=nope", { waitUntil: "load" });
+  await p.waitForURL(/[?&]b=alpha/, { timeout: 20000 });
+  await onlyTitles(["alpha card"]);
+  console.log("✓ a slug not on the list → the last board");
 
-  await p.goto(base, { waitUntil: "load" });
+  await p.selectOption(".board-select", "all");
+  await p.waitForURL(/[?&]view=all/, { timeout: 8000 });
   await hasTitle("beta card");
-  if ((await h1()) !== "All projects") fail(`All h1 = ${await h1()}`);
+  if ((await h1()) !== "All boards") fail(`All h1 = ${await h1()}`);
   for (const t of ["alpha card", "beta card"]) if (!(await titles()).includes(t)) fail(`All view misses ${t}`);
-  console.log("✓ no param = All view: every board's cards");
+  const betaCard = p.locator(".card", { hasText: "beta card" });
+  if (!(await betaCard.getAttribute("class"))?.includes("readonly")) fail("another board's card should be read-only in the All view");
+  if (await betaCard.locator('input[type="checkbox"]').count()) fail("a read-only card has no done checkbox");
+  if ((await p.locator(".card", { hasText: "alpha card" }).getAttribute("class"))?.includes("readonly")) fail("the live board's card must stay editable");
+  console.log("✓ All view: every board's cards, the other board's read-only");
 
-  const [aid] = await fsList("alpha/tickets");
+  const [aid] = await fsList("tickets");
   await p.locator(".card", { hasText: "alpha card" }).dragTo(column("Doing"));
-  await p.waitForFunction(async (aid) => (await window.riftpipe.readFile(`alpha/tickets/${aid}/row.toml`))?.includes('column = "Doing"'), aid, { timeout: 8000 });
-  console.log("✓ drag in All view writes the card's own board");
-
-  const todo = column("Todo");
-  await todo.locator(".add-card-project").selectOption("p:beta");
-  await todo.locator(".add-card input").fill("beta from all");
-  await todo.locator(".add-card input").press("Enter");
-  await hasTitle("beta from all");
-  if ((await fsList("beta/tickets")).length !== 2) fail("All-view add should land in beta/tickets/");
-  console.log("✓ All-view add asks which project");
-
-  // An old single board at the root (as an old-version peer would write it) moves into a project.
-  await p.evaluate(async () => {
-    await window.riftpipe.writeFile("tickets/tk_old00001/row.toml", 'column = "Todo"\ndone = false\nposition = 0\n');
-    await window.riftpipe.writeFile("tickets/tk_old00001/card.md", "# old card\n");
-    await window.riftpipe.writeFile("board.md", "# Legacy Board\n\n- Todo\n- Done\n");
-  });
-  await p.waitForSelector(".root-board-banner .migrate-root", { timeout: 15000 });
-  if ((await fsRead("board.md")) === null) fail("the root board must not move before the user asks");
-  await p.locator(".root-board-banner .migrate-root").click();
-  await p.waitForFunction(() => [...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === "old card"), null, { timeout: 15000 });
-  if ((await fsRead("legacy-board/tickets/tk_old00001/card.md")) !== "# old card\n") fail("old card not moved to legacy-board/");
-  if ((await fsRead("board.md")) !== null || (await fsList("tickets")).length) fail("root board left behind");
-  if ((await fsRead("legacy-board/board.md")) !== "# Legacy Board\n\n- Todo\n- Done\n") fail("legacy board.md not kept verbatim");
-  console.log("✓ an old root board written at the root moves into its own project on request");
+  await p.waitForFunction(async (aid) => (await window.riftpipe.readFile(`tickets/${aid}/row.toml`))?.includes('column = "Doing"'), aid, { timeout: 8000 });
+  await addIn("Todo", "alpha from all");
+  if ((await fsList("tickets")).length !== 2) fail("All-view add should land on the live board");
+  console.log("✓ drag and add in the All view write the live board");
 
   const tag = (await p.locator(".card", { hasText: "alpha card" }).locator(".project-tag").textContent())?.trim();
-  if (tag !== "Alpha Renamed") fail(`alpha card's project chip = ${tag}`);
+  if (tag !== "Alpha Renamed") fail(`alpha card's board chip = ${tag}`);
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").uncheck();
   await wait(300);
   if ((await titles()).includes("beta card")) fail("unchecking Beta should hide its cards");
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").check();
   await hasTitle("beta card");
-  console.log("✓ project chips + filter");
+  console.log("✓ board chips + filter");
 
-  await p.locator(".card .title-link", { hasText: "beta card" }).click();
+  await betaCard.click();
+  await p.waitForURL(/[?&]b=beta/, { timeout: 20000 });
   await p.waitForSelector(".drawer .detail-title", { timeout: 8000 });
-  if ((await p.locator(".drawer .detail-title").inputValue()) !== "beta card") fail("drawer opened the wrong card");
-  await p.locator(".drawer .add-comment textarea").fill("from all");
-  await p.locator(".drawer .add-comment button").click();
-  await p.waitForSelector(".drawer .comment-text", { timeout: 8000 });
+  if ((await p.locator(".drawer .detail-title").inputValue()) !== "beta card") fail("the drawer opened the wrong card");
   await p.locator(".drawer-close").click();
-  console.log("✓ card drawer works on a project card from All view");
-  const activity = async () => {
-    await p.locator(".activity-toggle").click();
-    await p.waitForSelector(".activity .event-row", { timeout: 8000 });
-    await wait(500);
-    return p.$$eval(".activity .event-what", (els) => els.map((e) => e.textContent ?? ""));
-  };
-  if (!(await fsList("alpha/events")).length) fail("alpha's events should be in alpha/events/");
-  let lines = await activity();
-  if (!lines.some((l) => l.includes("alpha card")) || !lines.some((l) => l.includes("beta card"))) fail(`All activity misses a project: ${JSON.stringify(lines)}`);
-  if (!(await p.locator(".activity .event-project").count())) fail("All activity shows no project labels");
-  await p.locator('.activity .event-row[data-kind="card.create"] .event-open', { hasText: "beta card" }).first().click();
-  await p.waitForSelector(".drawer .detail-title", { timeout: 8000 });
-  if ((await p.locator(".drawer .detail-title").inputValue()) !== "beta card") fail("activity row opened the wrong card");
-  const hist = await p.$$eval(".drawer .card-history .event-what", (els) => els.map((e) => e.textContent ?? ""));
-  if (!hist.some((l) => l.includes("created"))) fail(`beta card history empty: ${JSON.stringify(hist)}`);
-  console.log("✓ All activity merges every board's log; rows open the right card");
+  await onlyTitles(["beta card"]);
+  console.log("✓ a read-only card opens its board, then the card");
 
-  await p.goto(base + "?p=beta", { waitUntil: "load" });
-  await hasTitle("beta card");
-  lines = await activity();
+  await p.locator(".activity-toggle").click();
+  await p.waitForSelector(".activity .event-row", { timeout: 8000 });
+  await wait(500);
+  const lines = await p.$$eval(".activity .event-what", (els) => els.map((e) => e.textContent ?? ""));
   if (!lines.some((l) => l.includes("beta card"))) fail("beta activity misses its own card");
-  if (lines.some((l) => l.includes("alpha card") || l.includes("old card"))) fail(`beta activity leaks: ${JSON.stringify(lines)}`);
-  console.log("✓ project activity is scoped to its own log");
+  if (lines.some((l) => l.includes("alpha card"))) fail(`beta activity leaks: ${JSON.stringify(lines)}`);
+  console.log("✓ activity is the live board's own log");
 
   console.log("\nPASS — multi-board works");
 } finally {

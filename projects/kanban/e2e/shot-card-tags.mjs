@@ -1,4 +1,4 @@
-// Capture a card with a long title and several tags, in the project view and the All view, for
+// Capture a card with a long title and several tags, in the board view and the All view, for
 // visual evidence of the card layout (tag chips on their own row under the title).
 // Run against a `vite preview` of the built app: PORT=8166 OUT=/tmp/riftboard-shots node shot-card-tags.mjs
 import { chromium } from "playwright";
@@ -15,10 +15,10 @@ try {
   await p.goto(base, { waitUntil: "load" });
   await openBoard(p);
   await p.evaluate(async (long) => {
-    await window.riftpipe.writeFile("my-board/tickets/tk_shot0001/row.toml", 'column = "Todo"\ndone = false\nposition = 1\ntag-bug = true\ntag-ui = true\ntag-p1 = true\ntag-ungroomed = true\n');
-    await window.riftpipe.writeFile("my-board/tickets/tk_shot0001/card.md", `# ${long}\n`);
-    await window.riftpipe.writeFile("my-board/tickets/tk_shot0002/row.toml", 'column = "Todo"\ndone = false\nposition = 2\n');
-    await window.riftpipe.writeFile("my-board/tickets/tk_shot0002/card.md", "# an untagged card\n");
+    await window.riftpipe.writeFile("tickets/tk_shot0001/row.toml", 'column = "Todo"\ndone = false\nposition = 1\ntag-bug = true\ntag-ui = true\ntag-p1 = true\ntag-ungroomed = true\n');
+    await window.riftpipe.writeFile("tickets/tk_shot0001/card.md", `# ${long}\n`);
+    await window.riftpipe.writeFile("tickets/tk_shot0002/row.toml", 'column = "Todo"\ndone = false\nposition = 2\n');
+    await window.riftpipe.writeFile("tickets/tk_shot0002/card.md", "# an untagged card\n");
   }, LONG);
   const card = p.locator(".card", { hasText: LONG });
   await card.waitFor({ timeout: 8000 });
@@ -26,7 +26,7 @@ try {
   const todo = p.locator(".column", { has: p.locator(".column-title", { hasText: "Todo" }) });
   await todo.screenshot({ path: `${out}/${prefix}-project.png` });
 
-  await p.goto(base, { waitUntil: "load" }); // no ?p= → the All view
+  await p.goto(base + "?view=all", { waitUntil: "load" });
   await p.locator(".card", { hasText: LONG }).waitFor({ timeout: 8000 });
   await p.waitForTimeout(300);
   await todo.screenshot({ path: `${out}/${prefix}-all.png` });

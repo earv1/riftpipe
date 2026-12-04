@@ -38,8 +38,8 @@ async function addCard(page, title) {
 // titled `title`? / write a card through the lib (a non-member's UI has no add-card).
 const libCardId = (page, title) =>
   page.evaluate(async (t) => {
-    for (const id of await window.riftpipe.listDir("my-board/tickets")) {
-      const md = await window.riftpipe.readFile(`my-board/tickets/${id}/card.md`);
+    for (const id of await window.riftpipe.listDir("tickets")) {
+      const md = await window.riftpipe.readFile(`tickets/${id}/card.md`);
       if (md !== null && md.split("\n")[0].replace(/^#\s*/, "").trim() === t) return id;
     }
     return null;
@@ -48,8 +48,8 @@ const libHasCard = async (page, title) => (await libCardId(page, title)) !== nul
 const libAddCard = (page, title) =>
   page.evaluate(async (t) => {
     const id = `tk_lib${Math.random().toString(36).slice(2, 8)}`;
-    await window.riftpipe.writeFile(`my-board/tickets/${id}/card.md`, `# ${t}\n`);
-    await window.riftpipe.writeFile(`my-board/tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
+    await window.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${t}\n`);
+    await window.riftpipe.writeFile(`tickets/${id}/meta.toml`, 'column = "Todo"\nposition = 9\ndone = false\n');
   }, title);
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 

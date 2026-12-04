@@ -1,8 +1,8 @@
 // In-tab board switch over the real iroh mesh, both ways, with no reload: A
 // hosts board A, C hosts board C. A pastes C's link into its hash (same tab ⇒
-// same page-lifetime iroh Node, re-subscribed to C's topic, key never rebound)
-// and must sync with C both ways; then A switches back to its own link and must
-// show only board A's cards again.
+// same page-lifetime iroh Node, re-subscribed to C's topic, key never rebound),
+// adds it to its list and must sync with C both ways; then A switches back to its
+// own board from the switcher and must show only board A's cards again.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
 
@@ -40,15 +40,22 @@ try {
   await addCard(c, "c-card-" + r);
   console.log("A and C each host their own board");
 
-  // A → board C, same tab.
+  // A → board C, same tab. The URL still says ?b=my-board, which A's list already has: the
+  // Add-board dialog asks for a label, prefilled with a free one.
   await a.evaluate((t) => { location.hash = t; }, ticketC);
+  await a.waitForSelector(".add-board-dialog", { timeout: 20000 });
+  const label = await a.locator(".add-board-dialog input[name=board-slug]").inputValue();
+  if (label !== "my-board-2") throw new Error(`the Add-board dialog should propose my-board-2, got ${JSON.stringify(label)}`);
+  await a.locator(".add-board-dialog button[type=submit]").click();
+  await a.waitForURL(/[?&]b=my-board-2/, { timeout: 20000 });
   await a.waitForSelector(`text=c-card-${r}`, { timeout: 45000 });
   await addCard(a, "a-in-c-" + r);
   await c.waitForSelector(`text=a-in-c-${r}`, { timeout: 45000 });
   console.log("A switched to board C and syncs both ways:", JSON.stringify(await status(a)));
 
-  // A → back to board A, same tab.
-  await a.evaluate((t) => { location.hash = t; }, ticketA);
+  // A → back to board A, same tab, from the switcher.
+  await a.selectOption(".board-select", "b:my-board");
+  await a.waitForURL((u) => u.hash === "#" + ticketA, { timeout: 20000 });
   await a.waitForSelector(`text=a-own-${r}`, { timeout: 30000 });
   await a.waitForTimeout(3000);
   const leaked = await a.locator(`text=c-card-${r}`).count();

@@ -64,9 +64,14 @@ try {
   if (await hasCard(a, titleB)) throw new Error("claimed board B's card leaked into board A");
   console.log("✓ claimed board B's card did NOT reach board A");
 
-  // Back on its own board, B has card-B and none of A's.
-  await b.goto(base + "#" + ticketB, { waitUntil: "load" });
-  await b.reload({ waitUntil: "load" });
+  // A's board joined B's list beside its own; back on its own board (the switcher), B has card-B
+  // and none of A's.
+  const options = await b.$$eval(".board-select option", (els) => els.map((e) => e.value));
+  if (options.length !== 3 || !options.includes("b:my-board") || !options.includes("all")) {
+    throw new Error(`B's switcher should list both boards and All, got ${JSON.stringify(options)}`);
+  }
+  await b.selectOption(".board-select", "b:my-board");
+  await b.waitForURL((u) => u.hash === "#" + ticketB, { timeout: 20000 });
   await b.waitForSelector(`text=${titleB}`, { timeout: 20000 });
   await wait(1500);
   if (await hasCard(b, titleA)) throw new Error("board A's card leaked into B's own board");
