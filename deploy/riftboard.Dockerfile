@@ -1,9 +1,11 @@
 # syntax=docker/dockerfile:1
 # riftboard — the riftpipe kanban board as the homeserver (hal) runs it; the chart is the homeserver
-# repo's kubernetes/yaml/apps/src/misc/riftboard.ts. One image, three uses:
-#   riftpipe connect --accept /data/boards ...   the always-on board host (container `peer`)
+# repo's kubernetes/yaml/apps/src/misc/riftboard.ts. One image, four uses:
+#   riftpipe boards run                          the always-on board host (container `peer`, env
+#                                                RIFTPIPE_CONFIG_DIR=/data/config RIFTPIPE_BOARDS_DIR=/data/boards RIFTPIPE_KEYSTORE=file)
+#   riftboard-layout /data riftpipe              init container: moves a one-tree volume to a folder per board
 #   /srv/riftboard/web                           the built kanban bundle, copied out by an init container
-#   riftpipe requests|approve|members|access     admin commands, via kubectl exec into `peer`
+#   riftpipe requests|approve|members|access <board>   admin commands, via kubectl exec into `peer`
 # Build + push: deploy/riftboard-build.sh <tag> (hal's Docker, linux/amd64).
 FROM denoland/deno:bin-2.9.7 AS deno
 
@@ -33,6 +35,8 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/riftpipe /usr/local/bin/riftpipe
+COPY deploy/riftboard-layout.sh /usr/local/bin/riftboard-layout
+RUN chmod 0755 /usr/local/bin/riftboard-layout
 COPY --from=build /src/projects/kanban/dist /srv/riftboard/web
 ARG RIFTPIPE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=$RIFTPIPE_COMMIT
@@ -40,5 +44,6 @@ LABEL org.opencontainers.image.revision=$RIFTPIPE_COMMIT
 RUN echo "$RIFTPIPE_COMMIT" > /srv/riftboard/web/version.txt
 # Smoke test: the binary runs on this libc.
 RUN riftpipe device-id /tmp/smoke >/dev/null && rm -r /tmp/smoke
+RUN RIFTPIPE_CONFIG_DIR=/tmp/c RIFTPIPE_BOARDS_DIR=/tmp/b RIFTPIPE_KEYSTORE=file riftpipe boards host smoke && RIFTPIPE_CONFIG_DIR=/tmp/c riftpipe boards list | grep -q smoke && rm -r /tmp/c /tmp/b
 USER 1000:1000
 CMD ["riftpipe"]
