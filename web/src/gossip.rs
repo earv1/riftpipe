@@ -247,7 +247,7 @@ use riftpipe_core::sync::MeshMsg;
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested, Writer};
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
-use riftpipe_core::onboard::JoinRequest;
+use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
 use riftpipe_core::sync::{Applied, Change, SyncMsg};
 
 /// localStorage key prefix: `riftpipe:trust:v2:<hex topic>` = `hex(postcard(Vec<TrustEntry>))`.
@@ -654,15 +654,16 @@ impl Auth {
         }
     }
 
-    /// Ask to become a writer on a locked board: build a signed join request
-    /// (idempotent — reuses ours), remember it for re-announce, and return it to
+    /// Ask to become a writer on a locked board: build a join request signed with
+    /// display name `name` (cleaned to the canonical form every peer accepts, see
+    /// `is_canonical_name`), remember it for re-announce, and return it to
     /// broadcast. `None` when there's nothing to ask (open board, or we're
     /// already authorized).
-    fn request_access(&mut self) -> Option<MeshMsg> {
+    fn request_access(&mut self, name: &str) -> Option<MeshMsg> {
         if !self.locked() || self.authorized() {
             return None;
         }
-        let req = JoinRequest::create(&self.identity, String::new());
+        let req = JoinRequest::create(&self.identity, clean_name(name));
         self.my_request = Some(req.clone());
         Some(MeshMsg::Request(req))
     }
@@ -675,19 +676,23 @@ impl Auth {
             .then(|| MeshMsg::Request(JoinRequest::create(&self.identity, String::new())))
     }
 
-    /// Record an incoming access request: an authentic one teaches the epoch book
-    /// the device's encryption key (owner side: whom to wrap); it joins the inbox
-    /// if the device isn't already authorized. Deduped by device.
+    /// Record an incoming access request: an authentic one with a canonical name
+    /// (`is_canonical_name`: the safety code hashes the signed name, so the name
+    /// shown must be exactly that) teaches the epoch book the device's encryption
+    /// key (owner side: whom to wrap); it joins the inbox if the device isn't
+    /// already authorized. One entry per device: a re-signed request (new name)
+    /// replaces the older one, so the inbox shows the code the requester shows.
     fn ingest_request(&mut self, req: JoinRequest) {
-        if !req.verify() {
+        if !req.verify() || !is_canonical_name(&req.name) {
             return;
         }
         self.epochs.learn_request(&req);
         if self.trust.is_authorized(&req.device_id) {
             return;
         }
-        if !self.requests.iter().any(|r| r.device_id == req.device_id) {
-            self.requests.push(req);
+        match self.requests.iter_mut().find(|r| r.device_id == req.device_id) {
+            Some(old) => *old = req,
+            None => self.requests.push(req),
         }
     }
 
@@ -1948,11 +1953,11 @@ impl GossipTreeSync {
         }
     }
 
-    /// Ask to become a writer on a locked board — broadcast a signed join
-    /// request so the owner sees it and can approve. `false` when there's
-    /// nothing to ask (open board, or already authorized).
-    pub fn request_access(&self) -> bool {
-        match self.auth.borrow_mut().request_access() {
+    /// Ask to become a writer on a locked board — broadcast a join request
+    /// signed with display name `name`, so the owner sees it and can approve.
+    /// `false` when there's nothing to ask (open board, or already authorized).
+    pub fn request_access(&self, name: &str) -> bool {
+        match self.auth.borrow_mut().request_access(name) {
             Some(m) => {
                 self.out.swarm(&m);
                 true
@@ -2001,8 +2006,9 @@ impl GossipTreeSync {
     }
 
     /// JSON snapshot for the UI: `{locked, device, authorized, isAuthor, author,
-    /// requested, canRead, canWrite, access, epoch, isAdmin, passkeys, passkeyHere}` —
-    /// `requested` is true once we've asked and are still waiting; `canRead` is false
+    /// requested, myRequest, canRead, canWrite, access, epoch, isAdmin, passkeys, passkeyHere}` —
+    /// `requested` is true once we've asked and are still waiting, and `myRequest` is then
+    /// `{name, safety}` (the signed name and the safety code the owner sees; else null); `canRead` is false
     /// on a Restricted board until this device is wrapped into the latest epoch (or
     /// after it was removed); `access` is the general-access dial (`"restricted"`,
     /// `"viewer"` or `"editor"`); `canWrite` is whether our edits go out (false for a
@@ -2020,6 +2026,7 @@ impl GossipTreeSync {
             "isAuthor": a.is_author(),
             "author": a.trust.founder().map(|f| hex32(&f)).unwrap_or_default(),
             "requested": a.my_request.is_some(),
+            "myRequest": a.my_request.as_ref().map(|r| serde_json::json!({ "name": r.name, "safety": r.safety_code() })),
             "canRead": a.can_read(),
             "canWrite": a.can_write(),
             "access": a.mode().as_str(),
@@ -2239,8 +2246,8 @@ pub(crate) fn active_members() -> String {
 }
 
 /// Ask for write access on the active (locked) board.
-pub(crate) fn active_request_access() -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.request_access()).unwrap_or(false))
+pub(crate) fn active_request_access(name: &str) -> bool {
+    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.request_access(name)).unwrap_or(false))
 }
 
 /// Pending access requests on the active board (JSON array).
@@ -2590,7 +2597,7 @@ mod tests {
         for o in others.iter_mut() {
             deliver(&claim, o);
         }
-        a.accept(m.request_access().expect("m asks"));
+        a.accept(m.request_access("").expect("m asks"));
         let g = a.make_grant(m.my_id()).expect("owner grants m");
         deliver(&g, m);
         for o in others.iter_mut() {
@@ -2739,6 +2746,33 @@ mod tests {
         assert!(acc.send_full_state, "the dial moved: full state in the new format");
     }
 
+    /// A browser's access request carries its (cleaned) display name, and the owner's
+    /// inbox lists the same name and safety code the requester holds; a re-signed
+    /// request replaces the older one, and a non-canonical name is dropped.
+    #[wasm_bindgen_test]
+    fn a_named_request_reaches_the_inbox_with_the_requesters_safety_code() {
+        let topic = riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[106; 32]), topic());
+        let claim = a.lock_as_author().expect("unclaimed board locks");
+        let mut b = Auth::load(DeviceKey::from_seed(&[107; 32]), topic());
+        deliver(&claim, &mut b);
+        assert!(b.locked() && !b.authorized());
+
+        a.accept(b.request_access("  Chrome on macOS\u{202E} ").expect("b asks"));
+        let mine = b.my_request.clone().expect("b remembers its request");
+        assert_eq!(mine.name, "Chrome on macOS?", "signed with the cleaned name");
+        assert_eq!(a.pending().len(), 1);
+        assert_eq!((a.pending()[0].name.as_str(), a.pending()[0].safety_code()), (mine.name.as_str(), mine.safety_code()));
+
+        a.accept(b.request_access("Bob's laptop").expect("b asks again"));
+        assert_eq!(a.pending().len(), 1, "one entry per device");
+        assert_eq!(a.pending()[0].safety_code(), b.my_request.as_ref().unwrap().safety_code(), "the newer request wins");
+
+        let c = DeviceKey::from_seed(&[108; 32]);
+        a.accept(MeshMsg::Request(JoinRequest::create(&c, "Carol ")));
+        assert!(!a.pending().iter().any(|r| r.device_id == c.id()), "a non-canonical name is dropped");
+    }
+
     /// A wrapped member whose auth catch-up got lost keeps asking: the owner
     /// re-sends its trust log + the current epoch, once per `AUTH_RESEND_MIN_MS`.
     #[wasm_bindgen_test]
@@ -2782,8 +2816,8 @@ mod tests {
         let early = a.sign(SyncMsg::Lww { path: "early".into(), version: 1, bytes: b"0".to_vec() }).expect("owner seals");
         assert!(b.accept(dup(&early)).apply.is_empty(), "un-approved b can't open sealed content");
 
-        a.accept(b.request_access().expect("b asks"));
-        a.accept(c.request_access().expect("c asks"));
+        a.accept(b.request_access("").expect("b asks"));
+        a.accept(c.request_access("").expect("c asks"));
         let gb = a.make_grant(b_id).expect("owner grants b");
         deliver(&gb, &mut b);
         deliver(&gb, &mut c);
@@ -2828,8 +2862,8 @@ mod tests {
         for to in [&mut b, &mut c, &mut d] {
             deliver(&claim, to);
         }
-        a.accept(b.request_access().expect("b asks"));
-        a.accept(c.request_access().expect("c asks"));
+        a.accept(b.request_access("").expect("b asks"));
+        a.accept(c.request_access("").expect("c asks"));
         let (b_id, c_id) = (b.my_id(), c.my_id());
         for g in [a.make_grant(b_id).expect("grant b"), a.make_grant(c_id).expect("grant c")] {
             deliver(&g, &mut b);
@@ -2861,8 +2895,8 @@ mod tests {
         let mut c = Auth::load(DeviceKey::from_seed(&[73; 32]), topic());
         deliver(&claim, &mut b);
         deliver(&claim, &mut c);
-        a.accept(b.request_access().unwrap());
-        a.accept(c.request_access().unwrap());
+        a.accept(b.request_access("").unwrap());
+        a.accept(c.request_access("").unwrap());
         let (b_id, c_id) = (b.my_id(), c.my_id());
         for g in [a.make_grant(b_id).unwrap(), a.make_grant(c_id).unwrap()] {
             deliver(&g, &mut b);

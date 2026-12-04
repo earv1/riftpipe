@@ -80,13 +80,13 @@ export * from "./history.ts";
 // for console use:
 //   riftpipe.deviceId()          → this browser's device id
 //   riftpipe.lockBoard()         → become this board's author (locks it)
-//   riftpipe.requestAccess()     → ask the author for write access
+//   riftpipe.requestAccess(name?) → ask the author for write access, signed with a display name
 //   riftpipe.pendingRequests()   → author-only: who's asking [{device,name,safety}]
 //   riftpipe.grantDevice(id)     → author-only: approve a device to write
 //   riftpipe.revokeDevice(id)    → admin-only: remove a device (rotates the read key)
 //   riftpipe.setBoardAccess(mode)  → admin-only: "restricted" | "viewer" | "editor"
 //   riftpipe.boardMembers()      → authorized devices [{device,role,founder,me}]
-//   riftpipe.authState()         → { locked, device, authorized, isAuthor, author, requested, canRead, canWrite, access, epoch, isAdmin, passkeys, passkeyHere }
+//   riftpipe.authState()         → { locked, device, authorized, isAuthor, author, requested, myRequest, canRead, canWrite, access, epoch, isAdmin, passkeys, passkeyHere }
 //   riftpipe.passkeySupported()  → can this page use passkey device-linking (secure domain origin)?
 //   riftpipe.claimWithPasskey()  → claim the board (if unclaimed) and register a passkey — no approve click for other devices
 //   riftpipe.linkWithPasskey()   → join a claimed board by asserting its registered passkey — no approve click
@@ -109,6 +109,8 @@ export type AuthState = {
   isAuthor: boolean;
   author: string;
   requested: boolean;
+  /** Our waiting access request: its signed name and the safety code the owner sees. */
+  myRequest: { name: string; safety: string } | null;
   canRead: boolean;
   access: AccessMode;
   canWrite: boolean;
@@ -122,7 +124,7 @@ export type Member = { device: string; role: "admin" | "member"; founder: boolea
 export const auth = {
   deviceId: (): string => deviceId(),
   lockBoard: (): boolean => lockBoard(),
-  requestAccess: (): boolean => requestAccess(),
+  requestAccess: (name: string): boolean => requestAccess(name),
   pending: (): PendingRequest[] => JSON.parse(pendingRequests()),
   grantDevice: (id: string): boolean => grantDevice(id),
   revokeDevice: (id: string): boolean => revokeDevice(id),
@@ -138,7 +140,7 @@ export const auth = {
   routingMap: () => JSON.parse(routingMap()),
   deviceId: () => deviceId(),
   lockBoard: () => lockBoard(),
-  requestAccess: () => requestAccess(),
+  requestAccess: (name?: string) => requestAccess(name),
   pendingRequests: () => JSON.parse(pendingRequests()),
   grantDevice: (id: string) => grantDevice(id),
   revokeDevice: (id: string) => revokeDevice(id),

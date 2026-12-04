@@ -10,10 +10,12 @@
 //
 //   Phase 2 — CLI owner approves a browser joiner:
 //     A CLI founder hosts a `--restricted` board with a pre-written card. B
-//     (browser) opens its ticket, drops to "no access", and clicks "Ask to join".
-//     `riftpipe requests <dir> --json` lists B's request; `riftpipe approve <dir>
-//     <safety-code>` grants it. B then reads the founder's card, and B's card
-//     reaches the founder's disk.
+//     (browser) opens its ticket, drops to "no access", names itself in the
+//     name field (prefilled "<browser> on <OS>") and clicks "Ask to join"; it then
+//     shows "waiting for the owner to approve" with its safety code.
+//     `riftpipe requests <dir> --json` lists B's request with that name and the
+//     same safety code; `riftpipe approve <dir> <safety-code>` grants it. B then
+//     reads the founder's card, and B's card reaches the founder's disk.
 //
 // Run: see run-request-approve-browser.sh (env PORT, WORK, BIN).
 import { chromium } from "playwright";
@@ -188,11 +190,22 @@ try {
   if (await libHasCard(b, "from-cli-founder")) fail("an unapproved browser joiner read the CLI founder's card");
   console.log("✓ B joined the CLI board with no access and can't read its card");
 
+  const defaultName = await b.locator(".ask-name").inputValue();
+  if (!/^Chrome on \w+/.test(defaultName)) fail(`B's name field should default to "<browser> on <OS>", got ${JSON.stringify(defaultName)}`);
+  await b.locator(".ask-name").fill("  e2e browser ");
   await b.locator(".ask-btn").click();
+  await b.waitForSelector(".request-waiting .my-safety", { timeout: 5000 });
+  const bShown = (await b.locator(".request-waiting .my-safety").innerText()).trim();
+  const bShownName = (await b.locator(".request-waiting .my-request-name").innerText()).trim();
+  if (!/^[0-9a-f]{4} [0-9a-f]{4}$/.test(bShown)) fail(`B should show its safety code while waiting, got ${JSON.stringify(bShown)}`);
+  if (!(await b.locator(".request-waiting").innerText()).includes("waiting for the owner to approve")) fail("B should say it's waiting for approval");
+  console.log(`✓ B shows "waiting for approval" with safety code ${bShown} as “${bShownName}”`);
   const bId = (await authState(b)).device;
   const bReq = await poll(() => (cliJson("requests", F) ?? []).find((r) => r.device === bId), 30000);
   if (!bReq) fail(`the CLI founder's requests never listed B (${bId})`);
-  console.log(`✓ CLI \`requests\` lists B's request (safety ${bReq.safety})`);
+  if (bReq.safety !== bShown) fail(`the host lists B's safety code ${bReq.safety}, B shows ${bShown}`);
+  if (bReq.name !== "e2e browser" || bShownName !== "e2e browser") fail(`B's request name: host ${JSON.stringify(bReq.name)}, B ${JSON.stringify(bShownName)} (want "e2e browser")`);
+  console.log(`✓ CLI \`requests\` lists B's request as “${bReq.name}” with the same safety code ${bReq.safety}`);
 
   console.log(run(["approve", F, bReq.safety]).trim());
   await b.waitForSelector(".auth-status.editor", { timeout: 30000 });

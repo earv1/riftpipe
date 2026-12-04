@@ -49,6 +49,7 @@ import {
   type Viewer,
 } from "./api.ts";
 import { restoreMessage } from "./quarantine.ts";
+import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
 import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
@@ -77,7 +78,7 @@ export function App() {
   // author), and whether this device is the author / authorized to write.
   const [authState, setAuthState] = createSignal<AuthState>(
     {
-      locked: false, device: "", authorized: false, isAuthor: false, author: "", requested: false, canRead: true,
+      locked: false, device: "", authorized: false, isAuthor: false, author: "", requested: false, myRequest: null, canRead: true,
       access: "editor", canWrite: true, epoch: 0, isAdmin: false, passkeys: 0, passkeyHere: false,
     },
   );
@@ -107,7 +108,35 @@ export function App() {
     setCanPasskey(auth.passkeySupported());
   };
   const lock = () => { auth.lockBoard(); refreshAuth(); };
-  const askForAccess = () => { auth.requestAccess(); refreshAuth(); };
+  // The display name our access request is signed with (shown to the owner, like the CLI's --name).
+  const [requestName, setRequestName] = createSignal(savedDeviceName());
+  const askForAccess = () => { saveDeviceName(requestName().trim()); auth.requestAccess(requestName()); refreshAuth(); };
+  // Before asking: the name field and the ask button. After: waiting, with the safety code to
+  // compare with the one the owner sees (`riftpipe requests`, or the owner's inbox).
+  const AskOrWaiting = (p: { askClass: string; askLabel: string; what: string }) => (
+    <Show
+      when={!authState().requested}
+      fallback={
+        <span class="auth-hint request-waiting">
+          ✓ {p.what} requested — waiting for the owner to approve · safety code{" "}
+          <b class="my-safety">{authState().myRequest?.safety}</b>
+          <Show when={authState().myRequest?.name}>{(n) => <> as “<span class="my-request-name">{n()}</span>”</>}</Show>
+          {" "}— the owner should see the same code
+        </span>
+      }
+    >
+      <input
+        class="ask-name"
+        type="text"
+        maxlength="64"
+        placeholder="your name or device"
+        aria-label="Name shown to the board owner"
+        value={requestName()}
+        onInput={(e) => setRequestName(e.currentTarget.value)}
+      />
+      <button class={p.askClass} onClick={askForAccess}>{p.askLabel}</button>
+    </Show>
+  );
   const approve = (device: string) => { auth.grantDevice(device); refreshAuth(); };
   const revoke = (device: string) => { auth.revokeDevice(device); refreshAuth(); };
   // A non-member of a claimed board (a Viewer-board link-holder, or no access at all on a
@@ -608,24 +637,14 @@ export function App() {
         </Show>
         <Show when={authState().locked && !authState().authorized && authState().access === "restricted"}>
           <span class="auth-status no-access">🔒 Claimed · no access</span>
-          <Show
-            when={!authState().requested}
-            fallback={<span class="auth-hint">✓ access requested — waiting for the owner to approve</span>}
-          >
-            <button class="ask-btn" onClick={askForAccess}>Ask to join</button>
-          </Show>
+          <AskOrWaiting askClass="ask-btn" askLabel="Ask to join" what="access" />
           <Show when={canPasskey() && authState().passkeyHere}>
             <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
           </Show>
         </Show>
         <Show when={authState().locked && !authState().authorized && authState().access === "viewer"}>
           <span class="auth-status view-only">👁 View only · anyone with the link can view</span>
-          <Show
-            when={!authState().requested}
-            fallback={<span class="auth-hint">✓ edit access requested — waiting for the owner to approve</span>}
-          >
-            <button class="ask-edit-btn" onClick={askForAccess}>Ask to edit</button>
-          </Show>
+          <AskOrWaiting askClass="ask-edit-btn" askLabel="Ask to edit" what="edit access" />
           <Show when={canPasskey() && authState().passkeyHere}>
             <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
           </Show>

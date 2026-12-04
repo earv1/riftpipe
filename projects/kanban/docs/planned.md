@@ -48,7 +48,10 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
 - **Claim / request-to-join auth bar, with epoch-sealed read revocation:** the
   first opener claims the board (becomes the owner; content is now sealed
   under a rotating epoch key); others see "no access" until approved and can
-  "Ask to join"; the owner approves from an inbox and can **Remove** a member
+  "Ask to join" under a name (prefilled "<browser> on <OS>", like the CLI's
+  `--name`), then see their request's safety code while they wait, to compare
+  with the owner's inbox or `riftpipe requests` (`e2e/request-approve.mjs`);
+  the owner approves from an inbox and can **Remove** a member
   from the auth bar's members list, which rotates the read key — the removed
   device decrypts nothing new (`e2e/lock-grant.mjs`, `e2e/epoch-revoke.mjs`).
   Passkey buttons (shown only on a secure domain origin, not an IP):

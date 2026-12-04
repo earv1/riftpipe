@@ -401,11 +401,14 @@ pub fn board_members() -> String {
 }
 
 /// **Ask for access**: request write access on a locked board. Broadcasts a
-/// signed join request so the author sees it in their approval inbox. `true` if
-/// a request went out, `false` if the board is open or we're already authorized.
+/// join request signed with display `name` (optional, like the CLI's `--name`;
+/// trimmed, control/format characters replaced, capped) so the author sees it in
+/// their approval inbox; `authState().myRequest` then carries its safety code.
+/// `true` if a request went out, `false` if the board is open or we're already
+/// authorized.
 #[wasm_bindgen(js_name = requestAccess)]
-pub fn request_access() -> bool {
-    let ok = crate::gossip::active_request_access();
+pub fn request_access(name: Option<String>) -> bool {
+    let ok = crate::gossip::active_request_access(name.as_deref().unwrap_or(""));
     if ok {
         crate::events::log("auth.request", serde_json::json!({}));
     }
@@ -420,8 +423,10 @@ pub fn pending_requests() -> String {
 }
 
 /// Auth state of the active board as JSON:
-/// `{locked, device, authorized, isAuthor, author, requested, canRead, canWrite,
+/// `{locked, device, authorized, isAuthor, author, requested, myRequest, canRead, canWrite,
 /// access, epoch, isAdmin, passkeys, passkeyHere}` — what the login UI renders.
+/// `myRequest` is `{name, safety}` while our access request waits (the safety code
+/// to compare with the one the owner sees), else null.
 /// `canRead` is false on a Restricted board until this device is wrapped into the
 /// latest epoch (or once it was removed); `access` is the general-access dial
 /// (`"restricted"` | `"viewer"` | `"editor"`); `canWrite` is whether this device's
