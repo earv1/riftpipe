@@ -93,23 +93,27 @@ Deno.test("eventInCardScope", () => {
 });
 
 Deno.test("parseView", () => {
-  assert.deepEqual(parseView(""), { kind: "all" });
+  assert.equal(parseView(""), null);
   assert.deepEqual(parseView("?view=all"), { kind: "all" });
-  assert.deepEqual(parseView("?p=alpha"), { kind: "board", project: "alpha" });
-  assert.deepEqual(parseView("?p=tickets"), { kind: "all" });
-  assert.deepEqual(parseView("?p=Bad"), { kind: "all" });
-  assert.deepEqual(parseView("?signal=ws%3A%2F%2Fx&p=b"), { kind: "board", project: "b" });
+  assert.deepEqual(parseView("?b=alpha"), { kind: "board", project: "alpha" });
+  assert.deepEqual(parseView("?b=tickets"), { kind: "board", project: "tickets" });
+  assert.equal(parseView("?b=Bad"), null);
+  assert.equal(parseView("?p=alpha"), null); // an old project link: no param
+  assert.deepEqual(parseView("?b=Bad&view=all"), { kind: "all" });
+  assert.deepEqual(parseView("?view=all&b=a"), { kind: "board", project: "a" });
+  assert.deepEqual(parseView("?signal=ws%3A%2F%2Fx&b=b"), { kind: "board", project: "b" });
 });
 
 Deno.test("viewSearch", () => {
   assert.equal(
     viewSearch("?signal=ws%3A%2F%2Fx", { kind: "board", project: "a" }),
-    "?signal=ws%3A%2F%2Fx&p=a",
+    "?signal=ws%3A%2F%2Fx&b=a",
   );
-  assert.equal(viewSearch("?p=a", { kind: "all" }), "");
+  assert.equal(viewSearch("?b=a", { kind: "all" }), "?view=all");
+  assert.equal(viewSearch("?p=a", { kind: "all" }), "?view=all");
   assert.equal(
     viewSearch("?view=all&p=a&x=1", { kind: "board", project: "b" }),
-    "?x=1&p=b",
+    "?x=1&b=b",
   );
 });
 

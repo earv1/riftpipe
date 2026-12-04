@@ -1,13 +1,13 @@
 import { createEffect, createMemo, createSignal, onMount, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
-  getBoard,
   cleanLeftovers,
   addCard,
   patchCard,
   flushPendingEdits,
   connectPeer,
-  newBoard,
+  startNewBoard,
+  transport,
   watch,
   storageSupported,
   auth,
@@ -20,20 +20,20 @@ import {
   boardId,
   readVotes,
   vote,
-  listProjects,
-  createProject,
-  renameProject,
   getAllBoards,
+  getBoard,
+  boardName,
+  backfillBoardName,
+  renameBoard,
+  initBoard,
+  setBoards,
+  linkTopic,
+  ready,
   isEventLogPath,
-  migrateRootBoard,
-  hasRootBoard,
-  migrationMessage,
   parseView,
   viewSearch,
   cardKey,
   unionColumns,
-  slugifyProjectName,
-  isValidProjectSlug,
   projectColor,
   UNGROOMED,
   allTags,
@@ -53,9 +53,34 @@ import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
 import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
+import {
+  addEntry,
+  BOARD_LIST_KEY,
+  byTopic,
+  bySlug,
+  freeSlug,
+  loadList,
+  proposedSlug,
+  saveList,
+  setLast,
+  slugifyBoardName,
+  sortedEntries,
+  updateEntry,
+  type BoardList,
+} from "./boardList.ts";
+import { cleanBoardName } from "./boardName.ts";
 
-/** A card, tagged with the project (board) it came from and a cross-board-unique key. */
-type ProjCard = Card & { project: string; key: string };
+/** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
+ *  key. `readonly`: another board's card, read from its local copy (only the live board is
+ *  open for changes). */
+type ProjCard = Card & { project: string; key: string; readonly: boolean };
+
+/** The ws transport's live board: a signaling room, not on the board list. */
+const WS_BOARD = "board";
+
+/** A request to the Add-board dialog: a link and a label to start from; `resolve` (startup: a
+ *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
+type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
 export function App() {
   const [board, setBoard] = createStore<{
@@ -208,70 +233,83 @@ export function App() {
   // trigger them.
   let refreshCount = 0;
 
-  // An old single board at the tree root (an old version's tree, a quarantine restore, an
-  // old-version peer) is never moved automatically: a stale copy would overwrite what another
-  // device already moved. Once this page is connected and knows its access, a banner offers
-  // the move; the user runs it (`migrateRootBoard` skips anything a project already has).
-  const [rootBoard, setRootBoard] = createSignal(false);
-  // Connected, with the auth state read since: whether this device may write is known.
-  const [live, setLive] = createSignal(false);
-  const [migrating, setMigrating] = createSignal(false);
-  const [migrateMsg, setMigrateMsg] = createSignal("");
-  const refreshRootBoard = async () => {
-    try { setRootBoard(await hasRootBoard()); } catch { /* storage unavailable */ }
+  // ── The board list (this browser's, never synced) and the one live board ──
+  // The live board is the one whose link is in `location.hash`: the wasm's active tree holds its
+  // files at the root. Every other board on the list is read from its local copy, read-only.
+  // The ws transport (native bridge) puts a signaling room in the hash, not a link: no list,
+  // one unlisted board.
+  const wsMode = transport() === "ws";
+  const [boardList, setBoardList] = createSignal<BoardList>(loadList(localStorage));
+  /** Change the stored list: re-read first (another tab may have changed it), save, show. */
+  const updateBoards = (f: (l: BoardList) => BoardList): BoardList => {
+    const next = f(loadList(localStorage));
+    saveList(localStorage, next);
+    setBoardList(next);
+    return next;
   };
-  const moveRootBoard = async () => {
-    if (readOnly() || migrating()) return;
-    setMigrating(true);
-    setMigrateMsg("");
-    try {
-      setMigrateMsg(migrationMessage(await migrateRootBoard()));
-    } catch (e) {
-      setMigrateMsg(`The old board couldn't be moved: ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setMigrating(false);
-    }
-    await refreshRootBoard();
-    void refresh();
-  };
+  const [liveBoard, setLiveBoard] = createSignal<{ slug: string; topic: string } | null>(null);
+  setBoards(liveBoard, (slug) => bySlug(boardList(), slug)?.topic ?? null);
+  /** No board on this browser yet: the first-board form replaces the columns. */
+  const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
+  /** Startup couldn't open this browser's own (pre-upgrade) board. */
+  const [startError, setStartError] = createSignal("");
+  // Boards whose riftpipe-board.toml this session already backfilled (or found present).
+  const backfilled = new Set<string>();
 
-  const [view, setView] = createSignal<View>(parseView(location.search));
-  const [projects, setProjects] = createSignal<ProjectInfo[]>([]);
-  /** The project the project view shows ("" in the All view). */
+  const [view, setView] = createSignal<View>(parseView(location.search) ?? { kind: "board", project: "" });
+  /** The switcher's boards, by name: `{slug, title}`. */
+  const projects = createMemo<ProjectInfo[]>(() =>
+    sortedEntries(boardList()).map((e) => ({ slug: e.slug, title: e.name ?? e.slug }))
+  );
+  /** The board the board view shows ("" in the All view). */
   const project = (): string => { const v = view(); return v.kind === "board" ? v.project : ""; };
-  const projectExists = () => view().kind === "all" || projects().some((p) => p.slug === project());
   const projectTitle = (slug: string) => projects().find((p) => p.slug === slug)?.title ?? slug;
-  /** All view of a tree with no project yet: the first-project form replaces the columns. */
-  const noProjects = () => view().kind === "all" && board.loaded && projects().length === 0;
-  // All view only: which projects' cards are hidden (checkbox filter).
+  const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
+  // All view only: which boards' cards are hidden (checkbox filter).
   const [hiddenProjects, setHiddenProjects] = createSignal<string[]>([]);
   // The tag filter (both views): "" = any, "<tag>" = has it, "!<tag>" = doesn't.
   const [tagFilter, setTagFilter] = createSignal("");
 
-  // Reload the whole board (cheap — it's local OPFS) and nudge an open card.
+  // Reload the whole board (cheap — it's local OPFS) and nudge an open card. Nothing is read
+  // before a board is live: reading the tree with no link would mint a board secret.
   let refreshSeq = 0;
   const refresh = async () => {
     const n = ++refreshSeq;
+    const lv = liveBoard();
+    if (lv === null) return;
     try {
       refreshCount++;
-      const list = await listProjects();
       const v = view();
       const boards = v.kind === "all"
-        ? await getAllBoards(list)
-        : list.some((p) => p.slug === v.project) ? [{ project: v.project, ...(await getBoard(v.project)) }] : [];
+        ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
+        : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
       const tallies = await Promise.all(boards.map((b) => readVotes(b.project)));
+      const name = await boardName(lv.slug);
       if (n !== refreshSeq) return; // a newer refresh (or a view switch) superseded this one
-      setProjects(list);
-      setBoard("title", v.kind === "all" ? "All projects" : boards[0]?.title ?? v.project);
+      setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
-      setBoard("cards", reconcile(boards.flatMap((b) => b.cards.map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id) }))), { key: "key" }));
-      setBoard("leftovers", reconcile(boards.flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
+      setBoard(
+        "cards",
+        reconcile(
+          boards.flatMap((b) => b.cards.map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
+          { key: "key" },
+        ),
+      );
+      setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       const vt: Record<string, number> = {};
       boards.forEach((b, i) => { for (const [id, k] of Object.entries(tallies[i])) vt[cardKey(b.project, id)] = k; });
       setVotes(vt);
       setBoard("loaded", true);
       if (open()) setDetailTick((x) => x + 1);
+      if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
+        updateBoards((l) => updateEntry(l, lv.slug, { name }));
+      }
+      // A board without riftpipe-board.toml gets one from board.md's title (once its access is known).
+      if (name !== null && liveReady() && !readOnly() && !backfilled.has(lv.slug)) {
+        backfilled.add(lv.slug);
+        try { await backfillBoardName(lv.slug); } catch { /* the board's access changed — next session */ }
+      }
     } catch (_e) {
       // Transient once loaded — the next event retries. But if the very first
       // load fails, storage is broken: show no board + warning rather than an
@@ -295,6 +333,235 @@ export function App() {
     void refresh();
   };
 
+  // Board changes (a route, a switch, a new board) run one at a time: a Back pressed while a
+  // switch still connects waits for it, so neither connects to the other's board.
+  let boardChain: Promise<unknown> = Promise.resolve();
+  const inBoardOrder = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const run = boardChain.then(fn);
+    boardChain = run.catch((e) => console.warn("couldn't open the board:", e));
+    return run;
+  };
+
+  // Connect P2P to the board whose link is in the URL hash. Merges arrive via `watch`.
+  let lastHash: string | null = null; // null => never connected (empty hash is valid)
+  /** Connected, with the auth state read since: whether this device may write is known. */
+  const [liveReady, setLiveReady] = createSignal(false);
+  const connect = async (): Promise<{ connected: boolean; hostTicket: string | null } | null> => {
+    const hash = location.hash;
+    if (hash === lastHash) return null; // the board is already live
+    lastHash = hash;
+    setLiveReady(false);
+    // A board switch is coming: settle pending card.edit events on the board
+    // they were typed on (they're dropped if it has already switched).
+    await flushPendingEdits();
+    let res = { connected: false, hostTicket: null as string | null };
+    try {
+      res = await connectPeer(hash);
+    } catch (_e) {
+      // no peer / signaling unavailable — runs fine solo
+    }
+    // A host has just put its ticket in the hash; don't re-trigger. (Not any other hash change:
+    // that is a navigation that came in while this connected, and it still has to connect.)
+    if (res.hostTicket && location.hash === "#" + res.hostTicket) lastHash = location.hash;
+    refreshAuth();
+    return res;
+  };
+
+  /** Make listed board `slug` live (its link is already in the hash): connect, note what the
+   *  connect learned (a host's ticket), remember it as the last board, and show it. */
+  const goLive = async (slug: string) => {
+    const entry = bySlug(loadList(localStorage), slug);
+    if (!entry) return;
+    setNeedFirstBoard(false);
+    setLiveBoard({ slug, topic: entry.topic });
+    const res = await connect();
+    updateBoards((l) => {
+      let next = setLast(l, slug);
+      if (res?.hostTicket && (res.hostTicket !== entry.link || !entry.hosted)) {
+        next = updateEntry(next, slug, { link: res.hostTicket, hosted: true });
+      }
+      return next;
+    });
+    setLiveReady(true);
+    setMesh(meshStatus());
+    void refreshQuarantine();
+    await refresh();
+  };
+
+  /** `?b=<slug>` (or the All view, when the URL asks for it) and `#<link>`, replacing this entry. */
+  const replaceRoute = (slug: string, link: string) => {
+    const next: View = parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
+    history.replaceState(null, "", location.pathname + viewSearch(location.search, next) + "#" + link);
+    setView(next);
+  };
+
+  /** Switch the live board to listed board `slug` (a new history entry), or just show it when it
+   *  is live already. The URL changes now, on the click (a later push is one Back skips); the
+   *  connect is queued and reads the URL when it runs, so a Back pressed meanwhile wins. */
+  const switchBoard = (slug: string): Promise<void> => {
+    const entry = bySlug(loadList(localStorage), slug);
+    if (!entry) return Promise.resolve();
+    const next: View = { kind: "board", project: slug };
+    if (liveBoard()?.slug === slug && location.hash === "#" + entry.link) {
+      if (view().kind !== "board") navigate(next);
+      return Promise.resolve();
+    }
+    history.pushState(null, "", location.pathname + viewSearch(location.search, next) + "#" + entry.link);
+    setView(next);
+    setOpen(null);
+    return inBoardOrder(applyRoute);
+  };
+
+  // ── Add board (a link from someone else) ──
+  const [addBoardReq, setAddBoardReq] = createSignal<AddBoardRequest | null>(null);
+  /** The Add-board dialog, prefilled; resolves to the slug added, or null when cancelled. */
+  const askAddBoard = (link: string, slug: string) =>
+    new Promise<string | null>((resolve) => {
+      setBoard("loaded", true); // the dialog shows over the (empty) page, not the loading screen
+      setAddBoardReq({ link, slug, resolve });
+    });
+  /** Put the board `link` names on the list as `slug`. Returns the error to show, or null. A board
+   *  already on the list returns `{ known }`. */
+  const addBoardFromLink = async (link: string, slug: string): Promise<{ error: string; known?: string } | null> => {
+    const ticket = link.slice(link.lastIndexOf("#") + 1).trim();
+    const topic = ticket ? await linkTopic(ticket) : null;
+    if (topic === null) return { error: "that isn't a board link" };
+    const known = byTopic(loadList(localStorage), topic);
+    if (known) return { error: `this board is already here as “${known.slug}”`, known: known.slug };
+    try {
+      updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: false, name: null }));
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e) };
+    }
+    return null;
+  };
+  /** The label a link proposes on this list (its `?b=`, else `board-<topic>`), made free. */
+  const proposedLabel = async (link: string): Promise<string> => {
+    const ticket = link.slice(link.lastIndexOf("#") + 1).trim();
+    const topic = ticket ? await linkTopic(ticket) : null;
+    if (topic === null) return "";
+    let search = "";
+    try { search = new URL(link).search; } catch { /* a bare ticket */ }
+    return freeSlug(loadList(localStorage), proposedSlug(search, topic));
+  };
+
+  // ── New board (this browser hosts it) ──
+  const [showNewBoard, setShowNewBoard] = createSignal(false);
+  /** Start a fresh board named `raw` and make it live. Returns the error to show, or null. */
+  const createNewBoard = (raw: string): Promise<string | null> => inBoardOrder(async () => {
+    let name: string;
+    try { name = cleanBoardName(raw); } catch (e) { return e instanceof Error ? e.message : String(e); }
+    const slug = freeSlug(loadList(localStorage), slugifyBoardName(name) || "board");
+    await flushPendingEdits();
+    startNewBoard();
+    setLiveBoard(null);
+    await connect(); // an empty hash: this browser hosts a fresh board; the hash becomes its ticket
+    const ticket = location.hash.slice(1);
+    const topic = ticket ? await linkTopic(ticket) : null;
+    if (topic === null) return "couldn't start a board here (offline?) — reload and try again";
+    updateBoards((l) => setLast(addEntry(l, { slug, topic, link: ticket, hosted: true, name }), slug));
+    setLiveBoard({ slug, topic });
+    setNeedFirstBoard(false);
+    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
+    const next: View = { kind: "board", project: slug };
+    history.replaceState(null, "", location.pathname + viewSearch(location.search, next) + "#" + ticket);
+    setView(next);
+    setOpen(null);
+    setLiveReady(true);
+    setMesh(meshStatus());
+    void refreshQuarantine();
+    await refresh();
+    return null;
+  });
+
+  /** The board the URL names, its link put in the hash and its slug in `?b=` — or "host" (a
+   *  pre-upgrade browser's own board: connect with no link), or null (no board yet). A link this
+   *  list doesn't know is added (asking for a label when its slug is taken). */
+  const resolveStart = async (): Promise<string | "host" | null> => {
+    const list = loadList(localStorage);
+    setBoardList(list);
+    const hash = location.hash.slice(1);
+    if (hash) {
+      const topic = await linkTopic(hash);
+      if (topic === null) {
+        console.warn("the URL's #… isn't a board link; ignoring it");
+        history.replaceState(null, "", location.pathname + location.search);
+      } else {
+        const known = byTopic(list, topic);
+        if (known) {
+          replaceRoute(known.slug, hash);
+          return known.slug;
+        }
+        let slug: string | null = proposedSlug(location.search, topic);
+        if (bySlug(list, slug)) slug = await askAddBoard(hash, freeSlug(list, slug));
+        else {
+          const err = await addBoardFromLink(hash, slug);
+          if (err) slug = await askAddBoard(hash, freeSlug(loadList(localStorage), slug));
+        }
+        if (slug !== null) {
+          replaceRoute(slug, hash);
+          return slug;
+        }
+        history.replaceState(null, "", location.pathname + location.search); // cancelled: no link
+      }
+    }
+    const v = parseView(location.search);
+    const fresh = loadList(localStorage);
+    const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
+    const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
+    if (target) {
+      replaceRoute(target.slug, target.link);
+      return target.slug;
+    }
+    if (localStorage.getItem("riftpipe:board_secret") !== null) return "host";
+    return null;
+  };
+
+  /** A pre-upgrade browser's own hosted board: connect as before (an empty hash hosts it), then
+   *  put it on the list. */
+  const openOwnBoard = async () => {
+    await connect();
+    const ticket = location.hash.slice(1);
+    const topic = ticket ? await linkTopic(ticket) : null;
+    if (topic === null) {
+      setStartError("This browser's board couldn't be opened (offline?) — reload to try again.");
+      setBoard("loaded", true);
+      return;
+    }
+    const known = byTopic(loadList(localStorage), topic);
+    const slug = known?.slug ?? freeSlug(loadList(localStorage), "my-board");
+    if (!known) updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: true, name: null }));
+    replaceRoute(slug, ticket);
+    await goLive(slug);
+  };
+
+  /** Open the board the URL names (startup, back/forward, a pasted link). */
+  const applyRoute = async () => {
+    setOpen(null);
+    if (wsMode) {
+      setView({ kind: "board", project: WS_BOARD });
+      setLiveBoard({ slug: WS_BOARD, topic: boardId() });
+      await connect();
+      setLiveReady(true);
+      setMesh(meshStatus());
+      void refreshQuarantine();
+      await refresh();
+      return;
+    }
+    const slug = await resolveStart();
+    if (slug === "host") return openOwnBoard();
+    if (slug === null) {
+      if (liveBoard() === null) {
+        setNeedFirstBoard(true);
+        setBoard("loaded", true);
+      }
+      return;
+    }
+    await goLive(slug);
+  };
+  // Popstate and hashchange can both fire for one navigation: the second finds the board live.
+  const onRoute = () => void inBoardOrder(applyRoute).catch(() => {});
+
   onMount(() => {
     (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
 
@@ -305,55 +572,29 @@ export function App() {
     // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
     watch((path) => {
       if (isEventLogPath(path) || isCanvasPath(path)) return;
-      // A root-board file is never shown: it only changes whether the old-board banner shows.
-      if (path === "board.md" || path.startsWith("tickets/")) { void refreshRootBoard(); return; }
-      // An in-tab board switch: the new tree may hold an old root board.
-      if (path === "") void refreshRootBoard();
       void refresh();
     });
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);
 
-    // Connect P2P when the URL carries a connection id / ticket. No id =>
-    // single-player, no server. Merges arrive via `watch` above.
-    let lastHash: string | null = null; // null => never connected (empty hash is valid)
-    const connect = async () => {
-      if (location.hash === lastHash) return; // e.g. the host writing its own ticket
-      lastHash = location.hash;
-      setLive(false);
-      // A board switch is coming: settle pending card.edit events on the board
-      // they were typed on (they're dropped if it has already switched).
-      await flushPendingEdits();
-      let connected = false;
-      try {
-        connected = await connectPeer();
-      } catch (_e) {
-        // no peer / signaling unavailable — runs fine solo
-      }
-      lastHash = location.hash; // a host may have just set the hash; don't re-trigger
-      refreshAuth();
-      setLive(connected);
-    };
-
-    (async () => {
-      await refresh();
-      await refreshRootBoard();
-      await refreshQuarantine();
+    void (async () => {
+      await ready();
       setMyId(auth.deviceId());
-      await connect();
-      await refreshQuarantine();
-      setMesh(meshStatus());
       refreshAuth();
+      // Poll the lib's auth state — it changes as the board is locked or as
+      // grants/genesis arrive from peers over the mesh.
+      setInterval(refreshAuth, 2000);
+      onRoute();
     })();
 
-    // Poll the lib's auth state — it changes as the board is locked or as
-    // grants/genesis arrive from peers over the mesh.
-    setInterval(refreshAuth, 2000);
-
-    // Pasting a share link into this tab changes the hash — reconnect to it.
-    // The new board's status replaces the old one's on the pill straight away.
-    window.addEventListener("hashchange", () => void connect().then(() => { setMesh(meshStatus()); void refreshQuarantine(); }));
+    // Pasting a share link into this tab changes the hash; back/forward changes the route.
+    window.addEventListener("hashchange", onRoute);
+    window.addEventListener("popstate", onRoute);
+    // Another tab changed this browser's board list (added a board, saw a new name).
+    window.addEventListener("storage", (e) => {
+      if (e.key === BOARD_LIST_KEY) setBoardList(loadList(localStorage));
+    });
 
     // The library fires this when a peer speaks a different protocol version.
     window.addEventListener("riftpipe:protocol-mismatch", (e) => {
@@ -365,17 +606,18 @@ export function App() {
       }
     });
 
-    // Switching the route in another tab, or going back/forward in this one.
-    window.addEventListener("popstate", () => { setView(parseView(location.search)); setOpen(null); void refresh(); });
-
-    // Escape closes the Share dialog, else the Activity panel (not while a card
-    // drawer is on top).
+    // Escape closes a dialog, else the Activity panel (not while a card drawer is on top).
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && showShare()) {
-        setShowShare(false);
+      if (e.key !== "Escape") return;
+      if (showShare()) return void setShowShare(false);
+      if (showNewBoard()) return void setShowNewBoard(false);
+      const req = addBoardReq();
+      if (req) {
+        setAddBoardReq(null);
+        req.resolve?.(null);
         return;
       }
-      if (e.key === "Escape" && showActivity() && !open()) closeActivity();
+      if (showActivity() && !open()) closeActivity();
     });
   });
 
@@ -398,7 +640,7 @@ export function App() {
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
 
   const toggleDone = async (card: ProjCard) => {
-    if (readOnly()) return;
+    if (readOnly() || card.readonly) return;
     // SSE round-trip (file write → watchFs → event) delivers the update.
     await patchCard(card.project, card.id, { done: !card.done });
   };
@@ -407,7 +649,7 @@ export function App() {
   const moveToColumn = async (key: string, col: string) => {
     if (readOnly()) return;
     const card = board.cards.find((c) => c.key === key);
-    if (!card || card.column === col) return;
+    if (!card || card.readonly || card.column === col) return;
     if (!(board.colsOf[card.project] ?? []).includes(col)) {
       alert(`“${projectTitle(card.project)}” has no “${col}” column — the card stays in “${card.column}”.`);
       return;
@@ -418,36 +660,29 @@ export function App() {
     await patchCard(card.project, card.id, { column: col, position: end });
   };
 
-  /** Create project `name` (its slug derived from it), or open it when it already exists and
-   *  `openExisting` is set. Navigates to it; alerts on an error. */
-  const createAndOpen = async (name: string, openExisting: boolean) => {
-    const title = name.trim();
-    const slug = slugifyProjectName(title);
-    if (!isValidProjectSlug(slug)) {
-      alert(`“${title}” can't name a project folder — use letters or digits (not “events” or “tickets”).`);
-      return;
-    }
-    try {
-      if (!(openExisting && (await listProjects()).some((p) => p.slug === slug))) await createProject(slug, title);
-      navigate({ kind: "board", project: slug });
-    } catch (e) {
-      if (openExisting && (await listProjects()).some((p) => p.slug === slug)) navigate({ kind: "board", project: slug });
-      else alert(e instanceof Error ? e.message : String(e));
-    }
+  /** Another board's card (All view): open that board, then the card. */
+  const openOtherCard = async (card: ProjCard) => {
+    await switchBoard(card.project);
+    if (liveBoard()?.slug === card.project) setOpen({ project: card.project, id: card.id });
   };
-  const newProject = async () => {
-    if (readOnly()) return;
-    const name = prompt("New project name (its folder is derived from it, e.g. “My App” → my-app):");
-    if (!name || !name.trim()) return;
-    await createAndOpen(name, false);
-  };
+
   const renameCurrent = async () => {
-    if (readOnly() || view().kind !== "board") return;
+    const lv = liveBoard();
+    if (readOnly() || view().kind !== "board" || lv === null) return;
     const name = prompt("Rename this board:", board.title);
     if (!name || !name.trim()) return;
-    try { await renameProject(project(), name); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
+    try {
+      const clean = await renameBoard(lv.slug, name);
+      if (!wsMode) updateBoards((l) => updateEntry(l, lv.slug, { name: clean }));
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    }
     void refresh();
   };
+
+  /** The link to share the live board: its slug (a joiner's proposed label) and its ticket. */
+  const shareLink = () =>
+    wsMode ? location.href : location.origin + location.pathname + "?b=" + (liveBoard()?.slug ?? "") + location.hash;
 
   return (
     <Show when={board.loaded} fallback={<div class="loading">loading…</div>}>
@@ -470,22 +705,20 @@ export function App() {
       </Show>
       <header classList={{ topbar: true, "with-activity": showActivity() }}>
         <h1>{board.title}</h1>
-        <Show when={projects().length > 0 || view().kind === "board"}>
+        <Show when={!wsMode && liveBoard() !== null}>
           <select
-            class="project-select"
+            class="board-select"
             title="Board"
             onChange={(e) => {
               const val = e.currentTarget.value;
-              navigate(val === "all" ? { kind: "all" } : { kind: "board", project: val.slice(2) });
+              if (val === "all") navigate({ kind: "all" });
+              else void switchBoard(val.slice(2));
             }}
           >
-            <option value="all" selected={view().kind === "all"}>All projects</option>
             <For each={projects()}>
-              {(pr) => <option value={`p:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{pr.title}</option>}
+              {(pr) => <option value={`b:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{pr.title}</option>}
             </For>
-            <Show when={!projectExists()}>
-              <option value={`p:${project()}`} selected>{project()} (not found)</option>
-            </Show>
+            <option value="all" selected={view().kind === "all"}>All boards</option>
           </select>
         </Show>
         <Show when={mesh().state !== "idle"}>
@@ -494,25 +727,24 @@ export function App() {
           </span>
         </Show>
         <div class="topbar-actions">
-          <Show when={!readOnly() && !noProjects()}>
-            <button class="new-project" title="Create a new project board in this tree" onClick={() => void newProject()}>New project</button>
+          <Show when={view().kind === "board" && liveBoard() !== null && !readOnly()}>
+            <button class="rename-board" title="Rename this board (every device sees the new name)" onClick={() => void renameCurrent()}>Rename</button>
           </Show>
-          <Show when={view().kind === "board" && projectExists() && !readOnly()}>
-            <button class="rename-project" title="Rename this board (its folder name stays)" onClick={() => void renameCurrent()}>Rename</button>
+          <Show when={liveBoard() !== null}>
+            <button class="share-btn" title="Share this board and set who can open it" onClick={() => setShowShare(true)}>
+              Share
+            </button>
+            <button
+              ref={activityToggle}
+              classList={{ "activity-toggle": true, active: showActivity() }}
+              title={view().kind === "all" ? `History of “${liveName()}” (the open board)` : "Board history"}
+              aria-expanded={showActivity()}
+              aria-controls="activity-panel"
+              onClick={() => setShowActivity((v) => !v)}
+            >
+              Activity
+            </button>
           </Show>
-          <button class="share-btn" title="Share this board and set who can open it" onClick={() => setShowShare(true)}>
-            Share
-          </button>
-          <button
-            ref={activityToggle}
-            classList={{ "activity-toggle": true, active: showActivity() }}
-            title={view().kind === "all" ? "History of every board" : "Board history"}
-            aria-expanded={showActivity()}
-            aria-controls="activity-panel"
-            onClick={() => setShowActivity((v) => !v)}
-          >
-            Activity
-          </button>
           <Show when={quarantine().length > 0}>
             <button
               classList={{ "quarantine-toggle": true, active: showQuarantine() }}
@@ -524,21 +756,14 @@ export function App() {
               Recovered files ({quarantine().length})
             </button>
           </Show>
-          <button
-            class="new-board"
-            title="Start a fresh, empty board with a new share link"
-            onClick={() => {
-              if (
-                confirm(
-                  "Start a fresh board? This clears the local board and its share link.",
-                )
-              ) {
-                void newBoard();
-              }
-            }}
-          >
-            New board
-          </button>
+          <Show when={!wsMode}>
+            <button class="new-board" title="Start a fresh, empty board with its own share link" onClick={() => setShowNewBoard(true)}>
+              New board
+            </button>
+            <button class="add-board" title="Add a board someone shared with you (paste its link)" onClick={() => setAddBoardReq({ link: "", slug: "" })}>
+              Add board
+            </button>
+          </Show>
         </div>
       </header>
       <Show when={showShare()}>
@@ -547,8 +772,8 @@ export function App() {
           <div class="share-dialog" role="dialog" aria-label="Share">
             <h3>Share “{board.title}”</h3>
             <div class="share-link">
-              <input class="share-link-input" readOnly value={location.href} onFocus={(e) => e.currentTarget.select()} />
-              <button class="copy-link-btn" onClick={() => void navigator.clipboard?.writeText(location.href)}>Copy link</button>
+              <input class="share-link-input" readOnly value={shareLink()} onFocus={(e) => e.currentTarget.select()} />
+              <button class="copy-link-btn" onClick={() => void navigator.clipboard?.writeText(shareLink())}>Copy link</button>
             </div>
             <label class="share-access">
               General access
@@ -579,84 +804,123 @@ export function App() {
           </div>
         </>
       </Show>
-      <div classList={{ "auth-bar": true, "with-activity": showActivity() }}>
-        <Show when={!authState().locked}>
-          <button
-            class="lock-btn"
-            title="Become this board's owner — only you (and people you approve) can read or edit"
-            onClick={lock}
-          >
-            🔓 Claim board (you become the owner)
-          </button>
-          <Show when={canPasskey()}>
-            <button class="passkey-claim-btn" title="Claim this board and register a passkey (Face ID / Touch ID / security key) — your other devices can then join with it, no approval needed" onClick={claimPasskey}>🔑 Claim with passkey</button>
+      <Show when={showNewBoard()}>
+        <>
+          <div class="new-board-backdrop" onClick={() => setShowNewBoard(false)} />
+          <div class="new-board-dialog" role="dialog" aria-label="New board">
+            <h3>New board</h3>
+            <p class="auth-hint">A fresh, empty board this browser hosts, with its own share link. Your other boards stay on the list.</p>
+            <NewBoardForm submit={createNewBoard} onDone={() => setShowNewBoard(false)} />
+            <button type="button" class="new-board-cancel" onClick={() => setShowNewBoard(false)}>Cancel</button>
+          </div>
+        </>
+      </Show>
+      <Show when={addBoardReq()}>
+        {(req) => (
+          <AddBoardDialog
+            request={req()}
+            add={addBoardFromLink}
+            propose={proposedLabel}
+            onAdded={(slug) => {
+              const { resolve } = req(); // read before clearing: the <Show> drops `req` with it
+              setAddBoardReq(null);
+              if (resolve) resolve(slug);
+              else void switchBoard(slug);
+            }}
+            onSwitch={(slug) => {
+              const { resolve } = req();
+              setAddBoardReq(null);
+              resolve?.(null);
+              void switchBoard(slug);
+            }}
+            onCancel={() => {
+              const { resolve } = req();
+              setAddBoardReq(null);
+              resolve?.(null);
+            }}
+          />
+        )}
+      </Show>
+      <Show when={liveBoard() !== null}>
+        <div classList={{ "auth-bar": true, "with-activity": showActivity() }}>
+          <Show when={!authState().locked}>
+            <button
+              class="lock-btn"
+              title="Become this board's owner — only you (and people you approve) can read or edit"
+              onClick={lock}
+            >
+              🔓 Claim board (you become the owner)
+            </button>
+            <Show when={canPasskey()}>
+              <button class="passkey-claim-btn" title="Claim this board and register a passkey (Face ID / Touch ID / security key) — your other devices can then join with it, no approval needed" onClick={claimPasskey}>🔑 Claim with passkey</button>
+            </Show>
+            <span class="auth-hint">anyone with the link can edit until you claim it</span>
           </Show>
-          <span class="auth-hint">anyone with the link can edit until you claim it</span>
-        </Show>
-        <Show when={authState().locked && authState().isAdmin && authState().canRead}>
-          <span class="auth-status owner">{authState().isAuthor ? "🔒 You own this board" : "🔒 Your device · board admin"}</span>
-          <span class="auth-hint access-hint">{accessLabel(authState().access)}</span>
-          <Show when={authState().passkeys > 0} fallback={<Show when={canPasskey()}><button class="passkey-add-btn" title="Register a passkey so your other devices can join with it" onClick={claimPasskey}>🔑 Add passkey</button></Show>}>
-            <span class="auth-hint passkey-on">🔑 passkey on — your other devices can join with it</span>
-          </Show>
-          <Show
-            when={pending().length > 0}
-            fallback={<span class="auth-hint">no access requests — people who ask will show up here</span>}
-          >
-            <span class="auth-hint">access requests:</span>
-            <For each={pending()}>
-              {(req) => (
-                <span class="req">
-                  <span class="req-id" title={`device ${req.device}\nsafety code ${req.safety}`}>
-                    {req.name || "someone"} · {req.device.slice(0, 8)}… · {req.safety}
+          <Show when={authState().locked && authState().isAdmin && authState().canRead}>
+            <span class="auth-status owner">{authState().isAuthor ? "🔒 You own this board" : "🔒 Your device · board admin"}</span>
+            <span class="auth-hint access-hint">{accessLabel(authState().access)}</span>
+            <Show when={authState().passkeys > 0} fallback={<Show when={canPasskey()}><button class="passkey-add-btn" title="Register a passkey so your other devices can join with it" onClick={claimPasskey}>🔑 Add passkey</button></Show>}>
+              <span class="auth-hint passkey-on">🔑 passkey on — your other devices can join with it</span>
+            </Show>
+            <Show
+              when={pending().length > 0}
+              fallback={<span class="auth-hint">no access requests — people who ask will show up here</span>}
+            >
+              <span class="auth-hint">access requests:</span>
+              <For each={pending()}>
+                {(req) => (
+                  <span class="req">
+                    <span class="req-id" title={`device ${req.device}\nsafety code ${req.safety}`}>
+                      {req.name || "someone"} · {req.device.slice(0, 8)}… · {req.safety}
+                    </span>
+                    <button class="approve-btn" onClick={() => approve(req.device)}>Approve</button>
                   </span>
-                  <button class="approve-btn" onClick={() => approve(req.device)}>Approve</button>
-                </span>
-              )}
-            </For>
+                )}
+              </For>
+            </Show>
+            <Show when={members().some((m) => !m.me)}>
+              <span class="auth-hint">members:</span>
+              <For each={members().filter((m) => !m.me)}>
+                {(m) => (
+                  <span class="member">
+                    <span class="req-id" title={`device ${m.device}`}>{m.device.slice(0, 8)}… · {m.role}</span>
+                    <Show when={!m.founder}>
+                      <button class="revoke-btn" title="Remove this device — it can't read anything new" onClick={() => revoke(m.device)}>Remove</button>
+                    </Show>
+                  </span>
+                )}
+              </For>
+            </Show>
           </Show>
-          <Show when={members().some((m) => !m.me)}>
-            <span class="auth-hint">members:</span>
-            <For each={members().filter((m) => !m.me)}>
-              {(m) => (
-                <span class="member">
-                  <span class="req-id" title={`device ${m.device}`}>{m.device.slice(0, 8)}… · {m.role}</span>
-                  <Show when={!m.founder}>
-                    <button class="revoke-btn" title="Remove this device — it can't read anything new" onClick={() => revoke(m.device)}>Remove</button>
-                  </Show>
-                </span>
-              )}
-            </For>
+          <Show when={authState().locked && authState().authorized && !authState().isAdmin && authState().canRead}>
+            <span class="auth-status editor">🔒 Claimed · you can edit</span>
           </Show>
-        </Show>
-        <Show when={authState().locked && authState().authorized && !authState().isAdmin && authState().canRead}>
-          <span class="auth-status editor">🔒 Claimed · you can edit</span>
-        </Show>
-        <Show when={authState().locked && authState().authorized && !authState().canRead}>
-          <span class="auth-status pending-key">🔒 Claimed · approved — waiting for the board key</span>
-        </Show>
-        <Show when={authState().locked && !authState().authorized && authState().access === "restricted"}>
-          <span class="auth-status no-access">🔒 Claimed · no access</span>
-          <AskOrWaiting askClass="ask-btn" askLabel="Ask to join" what="access" />
-          <Show when={canPasskey() && authState().passkeyHere}>
-            <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
+          <Show when={authState().locked && authState().authorized && !authState().canRead}>
+            <span class="auth-status pending-key">🔒 Claimed · approved — waiting for the board key</span>
           </Show>
-        </Show>
-        <Show when={authState().locked && !authState().authorized && authState().access === "viewer"}>
-          <span class="auth-status view-only">👁 View only · anyone with the link can view</span>
-          <AskOrWaiting askClass="ask-edit-btn" askLabel="Ask to edit" what="edit access" />
-          <Show when={canPasskey() && authState().passkeyHere}>
-            <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
+          <Show when={authState().locked && !authState().authorized && authState().access === "restricted"}>
+            <span class="auth-status no-access">🔒 Claimed · no access</span>
+            <AskOrWaiting askClass="ask-btn" askLabel="Ask to join" what="access" />
+            <Show when={canPasskey() && authState().passkeyHere}>
+              <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
+            </Show>
           </Show>
-        </Show>
-        <Show when={authState().locked && !authState().authorized && authState().access === "editor"}>
-          <span class="auth-status link-editor">🔗 Anyone with the link can edit</span>
-        </Show>
-        <Show when={passkeyMsg()}><span class="auth-hint passkey-msg">{passkeyMsg()}</span></Show>
-        <span class="device-id" title="this browser's device id">
-          id: {authState().device.slice(0, 10)}…
-        </span>
-      </div>
+          <Show when={authState().locked && !authState().authorized && authState().access === "viewer"}>
+            <span class="auth-status view-only">👁 View only · anyone with the link can view</span>
+            <AskOrWaiting askClass="ask-edit-btn" askLabel="Ask to edit" what="edit access" />
+            <Show when={canPasskey() && authState().passkeyHere}>
+              <button class="passkey-link-btn" title="This is my board — join with my passkey (no approval needed)" onClick={linkPasskey}>🔑 Link with my passkey</button>
+            </Show>
+          </Show>
+          <Show when={authState().locked && !authState().authorized && authState().access === "editor"}>
+            <span class="auth-status link-editor">🔗 Anyone with the link can edit</span>
+          </Show>
+          <Show when={passkeyMsg()}><span class="auth-hint passkey-msg">{passkeyMsg()}</span></Show>
+          <span class="device-id" title="this browser's device id">
+            id: {authState().device.slice(0, 10)}…
+          </span>
+        </div>
+      </Show>
       <Show when={board.leftovers.length > 0}>
         <div class="leftovers">
           <For each={board.leftovers}>
@@ -684,22 +948,12 @@ export function App() {
           </For>
         </div>
       </Show>
-      <Show when={rootBoard() && live() && !readOnly() && !noAccess()}>
-        <div class="root-board-banner">
-          <span>An old single board was found — </span>
-          <button type="button" class="migrate-root" disabled={migrating()} onClick={() => void moveRootBoard()}>
-            Move it into a project
-          </button>
-        </div>
-      </Show>
-      <Show when={migrateMsg()}><p class="migrate-msg">{migrateMsg()}</p></Show>
       <Show when={showQuarantine() && quarantine().length > 0}>
         <div class="quarantine" id="quarantine-panel">
           <p class="quarantine-intro">
             These files are from an older version of this app, kept aside on this device only. They may
             belong to another board — restoring puts them back in the shared tree (it leaves this list)
-            and syncs them to everyone here; an old board among them can then be moved into its own
-            project.
+            and syncs them to everyone here.
           </p>
           <ul class="quarantine-list">
             <For each={quarantine()}>
@@ -724,32 +978,15 @@ export function App() {
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
-      <Show when={noProjects() && !noAccess()}>
-        <Show
-          when={!readOnly()}
-          fallback={<p class="first-project-note">No projects here yet. Projects shared with you appear here once they sync.</p>}
-        >
-          <form
-            class="first-project"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const input = e.currentTarget.querySelector("input") as HTMLInputElement;
-              void createAndOpen(input.value || "My Board", true);
-            }}
-          >
-            <h2>Create your first board</h2>
-            <p>Every board is a project in this tree. Projects shared with you appear here once they sync.</p>
-            <input name="title" type="text" value="My Board" aria-label="Board name" />
-            <button type="submit">Create board</button>
-          </form>
-        </Show>
+      <Show when={needFirstBoard()}>
+        <div class="first-board">
+          <h2>Name your first board</h2>
+          <p>A board this browser hosts, with its own share link. Boards shared with you open from their link.</p>
+          <NewBoardForm submit={createNewBoard} />
+          <OpenBoardLink add={addBoardFromLink} propose={proposedLabel} onAdded={(slug) => void switchBoard(slug)} />
+        </div>
       </Show>
-      <Show when={!projectExists()}>
-        <p class="project-missing">
-          No project “{project()}” in this board tree (yet — it may still be syncing).{" "}
-          <button type="button" class="show-all" onClick={() => navigate({ kind: "all" })}>Show all projects</button>
-        </p>
-      </Show>
+      <Show when={startError()}><p class="start-error">{startError()}</p></Show>
       <Show when={view().kind === "all" && projects().length > 1}>
         <div class="project-filter">
           <For each={projects()}>
@@ -766,7 +1003,7 @@ export function App() {
           </For>
         </div>
       </Show>
-      <Show when={projectExists() && (allTags(board.cards).length > 0 || tagFilter() !== "")}>
+      <Show when={liveBoard() !== null && (allTags(board.cards).length > 0 || tagFilter() !== "")}>
         <div class="tag-filter-bar">
           <label>Tag{" "}
             <select class="tag-filter" value={tagFilter()} onChange={(e) => setTagFilter(e.currentTarget.value)}>
@@ -810,8 +1047,11 @@ export function App() {
                         card: true,
                         done: card.done,
                         dragging: draggedId() === card.key,
+                        readonly: card.readonly,
                       }}
-                      draggable={!readOnly()}
+                      draggable={!readOnly() && !card.readonly}
+                      title={card.readonly ? `On “${projectTitle(card.project)}” — click to open that board` : undefined}
+                      onClick={() => { if (card.readonly) void openOtherCard(card); }}
                       onDragStart={(e) => {
                         setDraggedId(card.key);
                         e.dataTransfer?.setData("text/plain", card.key);
@@ -827,29 +1067,33 @@ export function App() {
                           <span class="project-tag" style={{ background: projectColor(card.project) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
                       </Show>
-                      <input
-                        type="checkbox"
-                        checked={card.done}
-                        disabled={readOnly()}
-                        onChange={() => toggleDone(card)}
-                      />
+                      <Show when={!card.readonly}>
+                        <input
+                          type="checkbox"
+                          checked={card.done}
+                          disabled={readOnly()}
+                          onChange={() => toggleDone(card)}
+                        />
+                      </Show>
                       <span
                         class="title title-link"
-                        onClick={() => setOpen({ project: card.project, id: card.id })}
+                        onClick={() => { if (!card.readonly) setOpen({ project: card.project, id: card.id }); }}
                       >
                         {card.title}
                       </span>
-                      <button
-                        class="vote-btn"
-                        type="button"
-                        title="Vote — synced as an append-only log"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void vote(card.project, card.id);
-                        }}
-                      >
-                        👍 <span class="vote-count">{votes()[card.key] ?? 0}</span>
-                      </button>
+                      <Show when={!card.readonly}>
+                        <button
+                          class="vote-btn"
+                          type="button"
+                          title="Vote — synced as an append-only log"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void vote(card.project, card.id);
+                          }}
+                        >
+                          👍 <span class="vote-count">{votes()[card.key] ?? 0}</span>
+                        </button>
+                      </Show>
                       <Show when={card.tags.length > 0}>
                         <div class="card-tags">
                           <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>
@@ -859,8 +1103,12 @@ export function App() {
                   )}
                 </For>
               </div>
-              <Show when={!readOnly()}>
-                <AddCard col={col} project={view().kind === "all" ? null : project()} choices={() => projects().filter((pr) => (board.colsOf[pr.slug] ?? []).includes(col))} />
+              <Show when={!readOnly() && liveBoard() !== null}>
+                <AddCard
+                  col={col}
+                  project={view().kind === "all" ? null : project()}
+                  choices={() => projects().filter((pr) => pr.slug === liveBoard()?.slug && (board.colsOf[pr.slug] ?? []).includes(col))}
+                />
               </Show>
             </section>
           )}
@@ -871,6 +1119,7 @@ export function App() {
           viewer={viewer}
           titleOf={titleOf}
           view={view}
+          heading={view().kind === "all" ? `Activity — ${liveName()}` : "Activity"}
           projectTitle={projectTitle}
           onOpenCard={(p, id) => setOpen({ project: p, id })}
           onClose={closeActivity}
@@ -933,5 +1182,142 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
       />
       <button type="submit">+</button>
     </form>
+  );
+}
+
+/** Name a new board and start it (`submit` returns an error to show, or null when done). */
+function NewBoardForm(props: { submit: (name: string) => Promise<string | null>; onDone?: () => void }) {
+  const [error, setError] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const submit = async (e: SubmitEvent) => {
+    e.preventDefault();
+    if (busy()) return;
+    const input = (e.currentTarget as HTMLFormElement).elements.namedItem("board-name") as HTMLInputElement;
+    setBusy(true);
+    setError("");
+    const err = await props.submit(input.value.trim() || "My Board");
+    setBusy(false);
+    if (err) setError(err);
+    else props.onDone?.();
+  };
+  return (
+    <form class="new-board-form" onSubmit={submit}>
+      <input name="board-name" type="text" value="My Board" maxlength="80" aria-label="Board name" />
+      <button type="submit" disabled={busy()}>Create board</button>
+      <Show when={error()}><p class="form-error">{error()}</p></Show>
+    </form>
+  );
+}
+
+type AddBoardResult = { error: string; known?: string } | null;
+
+/** The Add-board dialog: a link and this device's label for it (proposed from the link). */
+function AddBoardDialog(props: {
+  request: AddBoardRequest;
+  add: (link: string, slug: string) => Promise<AddBoardResult>;
+  propose: (link: string) => Promise<string>;
+  onAdded: (slug: string) => void;
+  onSwitch: (slug: string) => void;
+  onCancel: () => void;
+}) {
+  const [link, setLink] = createSignal(props.request.link);
+  const [slug, setSlug] = createSignal(props.request.slug);
+  const [error, setError] = createSignal("");
+  const [known, setKnown] = createSignal<string | null>(null);
+  let labelEdited = false;
+  const onLink = async (v: string) => {
+    setLink(v);
+    setError("");
+    setKnown(null);
+    if (labelEdited) return;
+    const proposed = await props.propose(v);
+    if (link() === v && !labelEdited) setSlug(proposed);
+  };
+  const submit = async (e: SubmitEvent) => {
+    e.preventDefault();
+    const label = slug().trim();
+    const err = await props.add(link(), label);
+    if (err) {
+      setError(err.error);
+      setKnown(err.known ?? null);
+      return;
+    }
+    props.onAdded(label);
+  };
+  return (
+    <>
+      <div class="add-board-backdrop" onClick={() => props.onCancel()} />
+      <form class="add-board-dialog" role="dialog" aria-label="Add a board" onSubmit={submit}>
+        <h3>Add a board</h3>
+        <label>
+          Link
+          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} onInput={(e) => void onLink(e.currentTarget.value)} />
+        </label>
+        <label>
+          Label on this device
+          <input
+            name="board-slug"
+            type="text"
+            maxlength="40"
+            value={slug()}
+            onInput={(e) => {
+              labelEdited = true;
+              setSlug(e.currentTarget.value);
+              setError("");
+            }}
+          />
+        </label>
+        <Show when={error()}>
+          <p class="form-error">
+            {error()}{" "}
+            <Show when={known()}>
+              {(k) => <button type="button" class="switch-to-board" onClick={() => props.onSwitch(k())}>Open it</button>}
+            </Show>
+          </p>
+        </Show>
+        <div class="dialog-actions">
+          <button type="submit">Add board</button>
+          <button type="button" class="add-board-cancel" onClick={() => props.onCancel()}>Cancel</button>
+        </div>
+      </form>
+    </>
+  );
+}
+
+/** The first-board page's "Open a board link": adds the board under its proposed label. */
+function OpenBoardLink(props: {
+  add: (link: string, slug: string) => Promise<AddBoardResult>;
+  propose: (link: string) => Promise<string>;
+  onAdded: (slug: string) => void;
+}) {
+  const [link, setLink] = createSignal("");
+  const [error, setError] = createSignal("");
+  const open = async () => {
+    setError("");
+    const slug = await props.propose(link());
+    const err = await props.add(link(), slug);
+    if (err?.known) props.onAdded(err.known);
+    else if (err) setError(err.error);
+    else props.onAdded(slug);
+  };
+  return (
+    <div class="open-board-link">
+      <input
+        name="board-link"
+        type="text"
+        placeholder="Open a board link…"
+        aria-label="Open a board link"
+        value={link()}
+        onInput={(e) => setLink(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void open();
+          }
+        }}
+      />
+      <button type="button" class="open-board-link-btn" onClick={() => void open()}>Open</button>
+      <Show when={error()}><p class="form-error">{error()}</p></Show>
+    </div>
   );
 }

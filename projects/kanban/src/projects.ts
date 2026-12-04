@@ -4,6 +4,8 @@
 // tree-level log `events/` (auth.* history) and, on disk, riftpipe.toml. An old single board at
 // the root is moved into a project by boardCore's migrateRootBoard.
 
+import { isValidBoardSlug } from "./boardList.ts";
+
 /** Names a project dir may not take: the tree-level log dir, and an old root board's tickets dir. */
 export const RESERVED_PROJECT_NAMES = ["events", "tickets"];
 export const MAX_PROJECT_SLUG = 40;
@@ -67,20 +69,25 @@ export function eventInCardScope(e: Ev, project: string): boolean {
   return s === project || s === "";
 }
 
-/** The view a URL query string selects: `?p=<valid slug>` → that project, anything else → All. */
-export function parseView(search: string): View {
-  const p = new URLSearchParams(search).get("p");
-  if (p !== null && isValidProjectSlug(p)) return { kind: "board", project: p };
-  return { kind: "all" };
+/** The view a URL query string selects: `?b=<valid board slug>` → that board (`project` = the
+ *  slug), `?view=all` → All, neither → null (the list's last board). An old `?p=` is ignored. */
+export function parseView(search: string): View | null {
+  const q = new URLSearchParams(search);
+  const b = q.get("b");
+  if (b !== null && isValidBoardSlug(b)) return { kind: "board", project: b };
+  if (q.get("view") === "all") return { kind: "all" };
+  return null;
 }
 
-/** `search` with the view params set for `view` (other params kept): "?…" or "". The All view
- *  has no param. */
+/** `search` with the view params set for `view` (other params kept; an old `p` dropped): "?…"
+ *  or "". A board is `b=<slug>`, the All view `view=all`. */
 export function viewSearch(search: string, view: View): string {
   const q = new URLSearchParams(search);
   q.delete("p");
+  q.delete("b");
   q.delete("view");
-  if (view.kind === "board") q.set("p", view.project);
+  if (view.kind === "board") q.set("b", view.project);
+  else q.set("view", "all");
   const s = q.toString();
   return s ? `?${s}` : "";
 }

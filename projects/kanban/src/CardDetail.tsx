@@ -29,7 +29,6 @@ import {
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
 import { Sketch } from "./Sketch.tsx";
-import { projectPath } from "./projects.ts";
 
 const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -71,7 +70,7 @@ function AttachmentView(props: {
   };
   createEffect(() => void reload(props.path));
   const off = watch((p) => {
-    if (p === projectPath(props.project, props.path)) void reload(props.path);
+    if (p === props.path) void reload(props.path);
   });
   onCleanup(() => {
     off();

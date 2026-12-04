@@ -14,18 +14,27 @@ export type RiftEvent = {
   [field: string]: unknown;
 };
 
-/** Append a semantic event to this device's synced log — in `project`'s log
- *  (`<project>/events/`), or the tree-level log when `project` is omitted. */
+/** Append a semantic event to this device's synced log — the live board's log (`events/` at
+ *  its tree root) when `project` is omitted. */
 export async function logEvent(kind: string, data: Record<string, unknown> = {}, project?: string): Promise<void> {
   await ready();
   await wasmLogEvent(kind, JSON.stringify(data), project);
 }
 
-/** The merged, time-sorted history across all peers: `project`'s log (`""` = tree-level), or
- *  every log when omitted. Each event carries `scope` (the log it came from). */
-export async function readEvents(project?: string): Promise<RiftEvent[]> {
+/** The live board's slug (`board.ts`'s `setBoards` registers it); "" before one is open. */
+let liveScope: () => string = () => "";
+export function setLiveScope(scope: () => string): void {
+  liveScope = scope;
+}
+
+/** The live board's merged, time-sorted history across all peers (its tree-root `events/`).
+ *  Each event's `scope` is the live board's slug. */
+export async function readEvents(): Promise<RiftEvent[]> {
   await ready();
-  return JSON.parse(await wasmReadEvents(project));
+  const scope = liveScope();
+  const evs: RiftEvent[] = JSON.parse(await wasmReadEvents(""));
+  for (const e of evs) e.scope = scope;
+  return evs;
 }
 
 /** Tail the log live: `cb` fires as each event is appended (local or the lib's). */

@@ -29,10 +29,10 @@ import {
   meshStatus as wasmMeshStatus,
   meshStats as wasmMeshStats,
 } from "../wasm/pkg/kanban_wasm.js";
-import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, watch, write } from "./fs.ts";
-import { tallyVotes, votePayload, votesPath } from "./votes.ts";
+import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, walEntriesIn, watch, write } from "./fs.ts";
+import { tallyVotes, votePayload, VOTES_PATH } from "./votes.ts";
+import { boardTopic, liveSlug, ReadOnlyBoardError } from "./board.ts";
 import { logEvent, readEvents } from "./events.ts";
-import { viewSearch } from "./projects.ts";
 
 // Domain model + types (Board, Card, Comment, CardDetail, getBoard, addCard,
 // patchCard, getCardDetail, addComment, …) — over the file API.
@@ -41,17 +41,21 @@ export * from "./projects.ts";
 export * from "./tags.ts";
 // The file-tree change subscription: fires on local writes, remote merges, and
 // sibling-tab edits. The app calls `watch(() => refresh())` once.
-export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile } from "./fs.ts";
+export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile, linkTopic, ready } from "./fs.ts";
 export * from "./attachments.ts";
 // Votes: state in the append-only `votes.wal`, the per-card tally a local view.
 export { VOTES_PATH, tallyVotes, parseVote, votesPath } from "./votes.ts";
-/** `project`'s per-card vote tally, folded from its `votes.wal` entries. */
+/** Board `project`'s per-card vote tally, folded from its `votes.wal` entries: the live board's
+ *  synced log, another board's local copy. */
 export async function readVotes(project: string): Promise<Record<string, number>> {
-  return tallyVotes(await walEntries(votesPath(project)));
+  if (project === liveSlug()) return tallyVotes(await walEntries(VOTES_PATH));
+  const topic = boardTopic(project);
+  return tallyVotes(topic === null ? [] : await walEntriesIn(topic, VOTES_PATH));
 }
-/** Vote for `cardId` in `project`: one appended frame in its `votes.wal`. */
+/** Vote for `cardId` on the live board `project`: one appended frame in its `votes.wal`. */
 export async function vote(project: string, cardId: string): Promise<void> {
-  await walAppend(votesPath(project), votePayload(cardId));
+  if (project !== liveSlug()) throw new ReadOnlyBoardError(project);
+  await walAppend(VOTES_PATH, votePayload(cardId));
 }
 // The synced, cross-peer event log (history + debugging).
 export { logEvent, readEvents, onEvent, type RiftEvent } from "./events.ts";
@@ -147,7 +151,7 @@ export const auth = {
   setBoardAccess: (m: string) => setBoardAccess(m),
   boardMembers: () => JSON.parse(boardMembers()),
   authState: () => JSON.parse(authState()),
-  readEvents: (project?: string) => readEvents(project),
+  readEvents: () => readEvents(),
   passkeySupported: () => passkeySupported(),
   claimWithPasskey: () => claimWithPasskey(),
   linkWithPasskey: () => linkWithPasskey(),
@@ -212,22 +216,21 @@ function signalUrl(): string {
  *
  * Default transport is **iroh** — no signaling server, no host you run (traffic
  * rides n0's free relays). The URL hash carries the host's ticket; an empty hash
- * means *this* tab is the host, and we write its ticket into the URL so it's
- * shareable. `?transport=ws` (or `VITE_TRANSPORT=ws`) selects the WebSocket-
- * signaling + WebRTC path instead (used by the native bridge).
+ * means *this* tab is the host, and we write its ticket into the URL (with
+ * `history.replaceState`: no hashchange) so it's shareable. `?transport=ws` (or
+ * `VITE_TRANSPORT=ws`) selects the WebSocket-signaling + WebRTC path instead (used
+ * by the native bridge). Resolves to whether it connected and, when this tab hosts
+ * the board, the ticket it published. `hash` is the URL hash the caller is connecting for
+ * (`location.hash` when it started); the ticket is published only while the URL still has it,
+ * so a navigation made while this connected isn't overwritten.
  */
-export async function connectPeer(): Promise<boolean> {
+export async function connectPeer(hash = location.hash): Promise<{ connected: boolean; hostTicket: string | null }> {
   await ready();
   // The lib nudges the app on every merge via `riftpipe:file-changed`; connect
   // just needs a callback argument, so pass a no-op.
   const noop = () => {};
-  const transport =
-    env.VITE_TRANSPORT ??
-    new URLSearchParams(location.search).get("transport") ??
-    "iroh";
-
-  if (transport === "iroh") {
-    const ticket = location.hash.slice(1);
+  if (transport() === "iroh") {
+    const ticket = hash.slice(1);
     // Discovery must be set before the page's endpoint binds (in irohConnect).
     const q = new URLSearchParams(location.search);
     try {
@@ -237,18 +240,21 @@ export async function connectPeer(): Promise<boolean> {
     }
     try {
       const result = await irohConnect(ticket, noop);
-      // Host (empty ticket in): publish the returned ticket to the URL to share.
-      if (typeof result === "string" && result) location.hash = result;
-      return true;
+      // Host: publish the returned ticket to the URL to share.
+      if (typeof result === "string" && result) {
+        if (location.hash === hash) history.replaceState(history.state, "", location.pathname + location.search + "#" + result);
+        return { connected: true, hostTicket: result };
+      }
+      return { connected: true, hostTicket: null };
     } catch (e) {
       console.warn("iroh connect failed; working solo:", e);
-      return false;
+      return { connected: false, hostTicket: null };
     }
   }
 
   // WebSocket signaling + WebRTC (native bridge / legacy).
   const id = connectionId();
-  if (!id) return false;
+  if (!id) return { connected: false, hostTicket: null };
   configureIce(
     env.VITE_STUN ?? "stun:stun.l.google.com:19302",
     env.VITE_TURN ?? "",
@@ -257,25 +263,28 @@ export async function connectPeer(): Promise<boolean> {
     false,
   );
   await connectAndSync(signalUrl(), id, noop);
-  return true;
+  return { connected: true, hostTicket: null };
+}
+
+/** The transport this page connects with: `iroh` (a share ticket in the hash), or `ws` (a
+ *  signaling room id in the hash — the native bridge; no board list). */
+export function transport(): string {
+  return env.VITE_TRANSPORT ?? new URLSearchParams(location.search).get("transport") ?? "iroh";
 }
 
 /**
- * Start a fresh board: drop the persisted iroh identity (a new key ⇒ a new
- * EndpointId ⇒ a new share ticket) and the board secret (⇒ a new topic), clear
- * the URL hash, and reload — the tab comes back as the host of an empty board
- * and writes its fresh ticket into the URL. Each board's files live in their
- * own OPFS directory (keyed by topic), so the new board starts empty and the
- * old board's files stay with the old board (reopen its link to get them back)
- * — they are never wiped, and never carried into the new board.
+ * Prepare to host a fresh board: drop the board secret (the next connect with an
+ * empty hash mints a new one ⇒ a new topic and a brand-new, unrelated share link)
+ * and clear the URL hash. No reload — the caller connects. The iroh identity
+ * (`riftpipe:iroh_sk`) is KEPT: every board this browser hosts shares its
+ * EndpointId, and the link's address tells host from joiner per board. Each
+ * board's files live in their own OPFS directory (keyed by topic), so the new
+ * board starts empty and the other boards' files stay where they are.
  */
-export async function newBoard(): Promise<void> {
+export function startNewBoard(): void {
   // Nothing in OPFS is wiped: boards live under `.boards/<topic>/`, and a
   // pre-scoping tree was already adopted or quarantined (`.legacy-root/`, never
   // synced) on the first connect — decided once, so a new board can't adopt it.
-  localStorage.removeItem("riftpipe:iroh_sk");
-  // Drop the board secret too: a new board must mint a fresh secret, so it gets
-  // a new topic (H(secret)) and a brand-new, unrelated share link.
   localStorage.removeItem("riftpipe:board_secret");
   // Drop the legacy (board-unscoped) trust log: it belonged to the old board.
   // The per-board claim + epoch announces (`riftpipe:trust:v2:<topic>`,
@@ -284,8 +293,5 @@ export async function newBoard(): Promise<void> {
   // owner-only) if this device reopens it with nobody else online. Cost: one
   // small localStorage entry per board ever claimed/joined.
   localStorage.removeItem("riftpipe:trust");
-  // A fresh tree has no project yet — land on the All view's first-project form.
-  history.replaceState(null, "", location.pathname + viewSearch(location.search, { kind: "all" }));
-  location.hash = "";
-  location.reload();
+  history.replaceState(history.state, "", location.pathname + location.search);
 }
