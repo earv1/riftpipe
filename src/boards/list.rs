@@ -173,18 +173,27 @@ impl BoardList {
         }
     }
 
-    /// Absent file → empty list. Unparseable → io::ErrorKind::InvalidData with the toml error.
+    /// Absent file → empty list. Unparseable → io::ErrorKind::InvalidData naming file and line only.
     pub fn load(path: &Path) -> std::io::Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Ok(text) => toml::from_str(&text).map_err(|e| {
+                let msg = match e.span() {
+                    Some(span) => {
+                        let offset = span.start.min(text.len());
+                        let line = text[..offset].bytes().filter(|&b| b == b'\n').count() + 1;
+                        format!("invalid {} at line {line}", path.display())
+                    }
+                    None => format!("invalid {}", path.display()),
+                };
+                std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
             Err(e) => Err(e),
         }
     }
 
-    /// Create the parent dir (0700), write `<path>.tmp` with mode 0600, rename over `path`. The text is
-    /// "# riftpipe board list — this device only, never synced. Managed by `riftpipe boards`.\n" +
+    /// Create the parent dir (0700), write a unique temp file with mode 0600, sync, rename over `path`.
+    /// The text is "# riftpipe board list — this device only, never synced. Managed by `riftpipe boards`.\n" +
     /// toml::to_string(self).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -203,26 +212,32 @@ impl BoardList {
         let text = format!("{LIST_HEADER}{body}");
 
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".{}.{}.tmp", std::process::id(), rand::random::<u64>()));
         let tmp_path = PathBuf::from(tmp_os);
 
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(text.as_bytes())?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
         drop(file);
-
-        std::fs::rename(&tmp_path, path)
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn get(&self, slug: &str) -> Option<&BoardEntry> {
@@ -346,9 +361,47 @@ mod tests {
         assert_eq!(BoardList::load(&missing).unwrap(), BoardList::new());
 
         let bad = dir.join("bad.toml");
-        std::fs::write(&bad, "version = 1\n[[board]]\nslug = 3\n").unwrap();
+        std::fs::write(&bad, "version = 1\n[[board]]\nlink = \"secret-link-value\"\nslug = 3\n").unwrap();
         let err = BoardList::load(&bad).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains("bad.toml"), "error should name file: {msg}");
+        assert!(msg.contains("line 4"), "error should name line: {msg}");
+        assert!(!msg.contains("secret-link-value"), "error leaked secret: {msg}");
+        assert!(!msg.contains("link="), "error leaked snippet: {msg}");
+        assert!(!msg.contains("link ="), "error leaked snippet: {msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_cleans_temp_file_on_error_and_ignores_fixed_tmp_symlink() {
+        let dir = temp_dir("save-atomic");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A pre-existing <path>.tmp symlink must not be touched or followed.
+        let target = dir.join("boards.toml");
+        let fixed_tmp = dir.join("boards.toml.tmp");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &fixed_tmp).unwrap();
+
+        let mut list = BoardList::new();
+        list.add(host_entry("alpha", "/tmp/alpha")).unwrap();
+        list.save(&target).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+
+        // If rename fails (target is a directory), the temp file is removed.
+        let bad_target = dir.join("dir_target");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        assert!(list.save(&bad_target).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp") && e.file_name() != "boards.toml.tmp")
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -45,29 +45,55 @@ enum ParseResult {
     Err(String),
 }
 
-fn parse_flags(args: &[String]) -> ParseResult {
+fn allowed_flags(verb: &str) -> &'static [&'static str] {
+    match verb {
+        "list" => &["--json"],
+        "host" => &["--name", "--dir", "--access"],
+        "join" => &["--as", "--dir", "--restricted", "--request-name"],
+        "remove" => &[],
+        "link" => &["--web"],
+        "status" => &[],
+        _ => &[],
+    }
+}
+
+fn parse_flags(args: &[String], verb: &str) -> ParseResult {
+    let allowed = allowed_flags(verb);
     let mut flags = Flags::default();
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--restricted" => flags.restricted = true,
-            "--json" => flags.json = true,
-            "--name" | "--dir" | "--access" | "--as" | "--request-name" | "--web" => {
-                let Some(val) = args.get(i + 1).cloned() else {
-                    return ParseResult::Err(format!("{a} requires a value"));
-                };
-                match a {
-                    "--name" => flags.name = Some(val),
-                    "--dir" => flags.dir = Some(val),
-                    "--access" => flags.access = Some(val),
-                    "--as" => flags.as_slug = Some(val),
-                    "--request-name" => flags.request_name = Some(val),
-                    "--web" => flags.web = Some(val),
-                    _ => unreachable!(),
+            "--restricted" | "--json" | "--name" | "--dir" | "--access" | "--as"
+            | "--request-name" | "--web" => {
+                if verb == "host" && a == "--restricted" {
+                    return ParseResult::Err("use --access restricted".to_string());
                 }
-                i += 1;
+                if !allowed.contains(&a) {
+                    return ParseResult::Err(format!("{verb} does not take {a}"));
+                }
+                if matches!(a, "--restricted" | "--json") {
+                    match a {
+                        "--restricted" => flags.restricted = true,
+                        "--json" => flags.json = true,
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let Some(val) = args.get(i + 1).cloned() else {
+                        return ParseResult::Err(format!("{a} requires a value"));
+                    };
+                    match a {
+                        "--name" => flags.name = Some(val),
+                        "--dir" => flags.dir = Some(val),
+                        "--access" => flags.access = Some(val),
+                        "--as" => flags.as_slug = Some(val),
+                        "--request-name" => flags.request_name = Some(val),
+                        "--web" => flags.web = Some(val),
+                        _ => unreachable!(),
+                    }
+                    i += 1;
+                }
             }
             s if s.starts_with('-') => {
                 return ParseResult::Err(format!("unknown flag {s}"));
@@ -91,19 +117,79 @@ fn print_usage() {
     eprintln!("  status                                                show running board sync status");
 }
 
+fn strip_trailing_slashes(p: PathBuf) -> PathBuf {
+    p.components().collect()
+}
+
 fn resolve_target_dir(dir_flag: Option<String>, slug: &str) -> Result<PathBuf, String> {
-    match dir_flag {
-        Some(d) => {
-            let p = PathBuf::from(d);
-            if p.is_absolute() {
-                Ok(p)
-            } else {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(p))
-                    .map_err(|e| format!("cannot resolve current directory: {e}"))
+    let raw = match dir_flag {
+        Some(d) => PathBuf::from(d),
+        None => boards_root().join(slug),
+    };
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(raw))
+            .map_err(|e| format!("cannot resolve current directory: {e}"))?
+    };
+    Ok(strip_trailing_slashes(abs))
+}
+
+struct BoardListLock {
+    path: PathBuf,
+}
+
+impl BoardListLock {
+    fn acquire(list_path: &Path) -> std::io::Result<Self> {
+        Self::acquire_with_timeout(list_path, std::time::Duration::from_secs(5))
+    }
+
+    fn acquire_with_timeout(
+        list_path: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        if let Some(parent) = list_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
         }
-        None => Ok(boards_root().join(slug)),
+        let mut os = list_path.as_os_str().to_os_string();
+        os.push(".lock");
+        let lock_path = PathBuf::from(os);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("timed out waiting for lock {}", lock_path.display()),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for BoardListLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -189,6 +275,13 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
     };
 
     let lp = list_path();
+    let _lock = match BoardListLock::acquire(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
     let mut list = match BoardList::load(&lp) {
         Ok(l) => l,
         Err(e) => {
@@ -270,6 +363,13 @@ fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
     };
 
     let lp = list_path();
+    let _lock = match BoardListLock::acquire(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
     let mut list = match BoardList::load(&lp) {
         Ok(l) => l,
         Err(e) => {
@@ -315,6 +415,13 @@ fn cmd_remove(flags: Flags, pos: Vec<String>) -> i32 {
         return 2;
     };
     let lp = list_path();
+    let _lock = match BoardListLock::acquire(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
     let mut list = match BoardList::load(&lp) {
         Ok(l) => l,
         Err(e) => {
@@ -338,7 +445,8 @@ fn cmd_remove(flags: Flags, pos: Vec<String>) -> i32 {
 }
 
 fn ticket_sidecar_path(dir: &Path) -> PathBuf {
-    let mut os = dir.as_os_str().to_os_string();
+    let clean = strip_trailing_slashes(dir.to_path_buf());
+    let mut os = clean.into_os_string();
     os.push(".ticket");
     PathBuf::from(os)
 }
@@ -449,7 +557,7 @@ pub fn run(args: &[String]) -> i32 {
         print_usage();
         return 2;
     }
-    let (flags, pos) = match parse_flags(&args[3..]) {
+    let (flags, pos) = match parse_flags(&args[3..], verb) {
         ParseResult::Ok(f, p) => (f, p),
         ParseResult::Err(msg) => {
             eprintln!("[riftpipe] boards: {msg}");
@@ -465,5 +573,101 @@ pub fn run(args: &[String]) -> i32 {
         "link" => cmd_link(flags, pos),
         "status" => cmd_status(flags, pos),
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn resolve_target_dir_absolutizes_and_strips_trailing_slashes() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+
+        // Relative --dir with trailing slashes -> absolute, no trailing slash
+        let d = resolve_target_dir(Some("rel/board///".into()), "alpha").unwrap();
+        assert!(d.is_absolute(), "expected absolute: {d:?}");
+        assert_eq!(d, cwd.join("rel/board"));
+        assert_eq!(
+            ticket_sidecar_path(&d),
+            cwd.join("rel/board.ticket")
+        );
+
+        // Absolute --dir with trailing slash -> no trailing slash, sidecar outside dir
+        let abs = resolve_target_dir(Some("/tmp/myboard/".into()), "alpha").unwrap();
+        assert_eq!(abs, PathBuf::from("/tmp/myboard"));
+        assert_eq!(
+            ticket_sidecar_path(&abs),
+            PathBuf::from("/tmp/myboard.ticket")
+        );
+
+        // Relative RIFTPIPE_BOARDS_DIR -> absolutized
+        let prev = std::env::var_os("RIFTPIPE_BOARDS_DIR");
+        std::env::set_var("RIFTPIPE_BOARDS_DIR", "rel-boards/");
+        let from_env = resolve_target_dir(None, "beta").unwrap();
+        match prev {
+            Some(v) => std::env::set_var("RIFTPIPE_BOARDS_DIR", v),
+            None => std::env::remove_var("RIFTPIPE_BOARDS_DIR"),
+        }
+        assert!(from_env.is_absolute(), "expected absolute: {from_env:?}");
+        assert_eq!(from_env, cwd.join("rel-boards/beta"));
+    }
+
+    #[test]
+    fn parse_flags_rejects_unsupported_flags_per_verb() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        match parse_flags(&s(&["alpha", "--restricted"]), "host") {
+            ParseResult::Err(msg) => assert_eq!(msg, "use --access restricted"),
+            _ => panic!("expected error"),
+        }
+        for (verb, flag) in [
+            ("host", "--json"),
+            ("host", "--as"),
+            ("join", "--access"),
+            ("join", "--web"),
+            ("list", "--dir"),
+            ("remove", "--dir"),
+            ("link", "--name"),
+            ("status", "--json"),
+        ] {
+            match parse_flags(&s(&[flag, "val"]), verb) {
+                ParseResult::Err(msg) => {
+                    assert!(msg.contains(verb), "msg={msg}");
+                    assert!(msg.contains(flag), "msg={msg}");
+                }
+                _ => panic!("expected {verb} {flag} to fail"),
+            }
+        }
+    }
+
+    #[test]
+    fn board_list_lock_blocks_and_releases() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lp = dir.join("boards.toml");
+
+        let guard = BoardListLock::acquire(&lp).unwrap();
+        assert!(dir.join("boards.toml.lock").exists());
+
+        // Second acquire times out while held
+        let err = BoardListLock::acquire_with_timeout(
+            &lp,
+            std::time::Duration::from_millis(60),
+        )
+        .err()
+        .expect("should time out while lock held");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(guard);
+        assert!(!dir.join("boards.toml.lock").exists());
+
+        // Re-acquire succeeds after drop
+        let _guard2 = BoardListLock::acquire(&lp).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

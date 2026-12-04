@@ -99,16 +99,9 @@ export function migrationMessage(r: RootMigration | null): string {
 
 export function createBoard(deps: BoardDeps) {
   const fs = deps.fs;
-  const tables = new Map<string, Table>();
   /** `project`'s tickets table (`tickets/<id>/row.toml` under `deps.fsOf(project)`). */
-  const ticketsOf = (project: string): Table => {
-    let t = tables.get(project);
-    if (!t) {
-      t = new Table(deps.fsOf(project), { ...TICKETS, dir: "tickets" });
-      tables.set(project, t);
-    }
-    return t;
-  };
+  const ticketsOf = (project: string): Table =>
+    new Table(deps.fsOf(project), { ...TICKETS, dir: "tickets" });
   const tp = (id: string, rel?: string) => (rel ? `tickets/${id}/${rel}` : `tickets/${id}`);
 
   /** A card's structural fields text: its `row.toml`, else a legacy `meta.toml`, else empty. */
@@ -608,7 +601,6 @@ export function createBoard(deps: BoardDeps) {
       await rootTickets.delete(id); // card.md first, row.toml last (like deleteCard)
     }
     if (slug !== null) {
-      tables.delete(slug); // its row cache predates the moved rows
       const marker = projectPath(slug, MIGRATED_MARKER);
       if (deps.migrateVotes && (await fs.read(marker)) === null && !(await fs.isDeleted(marker))) {
         // The marker first: an interrupted replay loses votes rather than doubling them later.

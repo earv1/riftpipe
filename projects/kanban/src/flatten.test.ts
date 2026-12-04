@@ -36,7 +36,7 @@ Deno.test("flattenProject — moves cards, comments, attachments, board.md; leav
   assert.deepEqual(events, [{ kind: "board.flatten", data: { from: "alpha", cards: 2 }, project: "" }]);
 });
 
-Deno.test("flattenProject — existing root ticket card.md is kept and listed; source is removed", async () => {
+Deno.test("flattenProject — existing root ticket card.md is kept and listed; remaining files copy and source is removed", async () => {
   const fs = memFs({
     "board.md": "# Old Root\n",
     "tickets/tk_00000001/card.md": "# Existing root card\n",
@@ -50,7 +50,7 @@ Deno.test("flattenProject — existing root ticket card.md is kept and listed; s
   assert.deepEqual(res.kept, ["tickets/tk_00000001/card.md"]);
   assert.equal(res.votesLeft, false);
   assert.equal(await fs.read("tickets/tk_00000001/card.md"), "# Existing root card\n");
-  assert.equal(await fs.read("tickets/tk_00000001/row.toml"), null);
+  assert.equal(await fs.read("tickets/tk_00000001/row.toml"), 'column = "Todo"\n');
   assert.deepEqual(await fs.list("alpha"), []);
 });
 
@@ -93,24 +93,41 @@ Deno.test("flattenProject — unknown slug throws", async () => {
   );
 });
 
-Deno.test("flattenProject — read failure keeps source and counts skipped", async () => {
+Deno.test("flattenProject — failed copy keeps ticket dir untouched in <slug>/; re-run finishes all files at root", async () => {
   const base = memFs({
     "alpha/board.md": "# Alpha\n",
     "alpha/tickets/tk_00000001/card.md": "# Card 1\n",
     "alpha/tickets/tk_00000001/row.toml": 'column = "Todo"\n',
+    "alpha/tickets/tk_00000001/comments/c1.md": "hello",
   });
+  let failRow = true;
   const fs = {
     ...base,
-    readBytes: async (p: string) => (p === "alpha/tickets/tk_00000001/row.toml" ? null : await base.readBytes(p)),
+    readBytes: async (p: string) =>
+      failRow && p === "alpha/tickets/tk_00000001/row.toml" ? null : await base.readBytes(p),
   };
 
-  const res = await flattenProject(fs, "alpha", async () => {});
-  assert.equal(res.skipped, 1);
-  assert.equal(res.cards, 1);
+  const res1 = await flattenProject(fs, "alpha", async () => {});
+  assert.equal(res1.skipped, 1);
+  assert.equal(res1.cards, 1);
+  // Whole ticket dir in alpha/ is untouched (including card.md and comment)
+  assert.equal(await base.read("alpha/tickets/tk_00000001/card.md"), "# Card 1\n");
   assert.equal(await base.read("alpha/tickets/tk_00000001/row.toml"), 'column = "Todo"\n');
+  assert.equal(await base.read("alpha/tickets/tk_00000001/comments/c1.md"), "hello");
   assert.equal(await base.read("tickets/tk_00000001/row.toml"), null);
   assert.equal(await base.read("tickets/tk_00000001/card.md"), "# Card 1\n");
-  assert.equal(await base.read("alpha/tickets/tk_00000001/card.md"), null);
+  assert.equal(await base.read("tickets/tk_00000001/comments/c1.md"), "hello");
+
+  // Re-run after fixing the transient failure -> remaining files copy, existing root files kept, alpha/ cleaned
+  failRow = false;
+  const res2 = await flattenProject(fs, "alpha", async () => {});
+  assert.equal(res2.skipped, 0);
+  assert.equal(res2.files, 1);
+  assert.deepEqual(res2.kept, ["tickets/tk_00000001/card.md", "tickets/tk_00000001/comments/c1.md"]);
+  assert.equal(await base.read("tickets/tk_00000001/card.md"), "# Card 1\n");
+  assert.equal(await base.read("tickets/tk_00000001/row.toml"), 'column = "Todo"\n');
+  assert.equal(await base.read("tickets/tk_00000001/comments/c1.md"), "hello");
+  assert.deepEqual(await base.list("alpha"), []);
 });
 
 Deno.test("flattenProject — deleted card leftovers are removed without copying; tombstoned root card skips all files", async () => {

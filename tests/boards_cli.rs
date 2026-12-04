@@ -129,6 +129,80 @@ fn boards_list_host_join_remove_link() {
 }
 
 #[test]
+fn boards_flag_validation_trailing_slashes_and_concurrent_hosts() {
+    let base = temp_dir("strict");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+
+    // host --restricted specifically errors "use --access restricted"
+    let (_, err, code) = boards(&cfg, &root, &["host", "alpha", "--restricted"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("use --access restricted"), "stderr: {err}");
+
+    // Per-verb flag rejection names both the flag and the verb
+    for (args, verb, flag) in [
+        (&["host", "alpha", "--json"][..], "host", "--json"),
+        (&["join", "x", "--access", "editor"][..], "join", "--access"),
+        (&["list", "--dir", "/tmp"][..], "list", "--dir"),
+        (&["remove", "alpha", "--web", "https://w"][..], "remove", "--web"),
+        (&["link", "alpha", "--name", "A"][..], "link", "--name"),
+        (&["status", "--json"][..], "status", "--json"),
+    ] {
+        let (_, err, code) = boards(&cfg, &root, args);
+        assert_eq!(code, Some(2), "args={args:?} stderr={err}");
+        assert!(err.contains(verb) && err.contains(flag), "args={args:?} stderr={err}");
+    }
+
+    // Trailing slash on --dir is stripped so sidecar is <dir>.ticket, not <dir>/.ticket
+    let trailing = format!("{}/", base.join("slashed").display());
+    let (_, err, code) = boards(&cfg, &root, &["host", "slashed", "--dir", &trailing]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    std::fs::write(base.join("slashed.ticket"), "my-sidecar-ticket\n").unwrap();
+    let (out, err, code) = boards(&cfg, &root, &["link", "slashed"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(out.trim(), "my-sidecar-ticket");
+
+    // Relative RIFTPIPE_BOARDS_DIR is absolutized in boards.toml
+    let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "host", "relboard"])
+        .current_dir(&base)
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_BOARDS_DIR", "rel-boards/")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let list = riftpipe::boards::list::BoardList::load(&cfg.join("boards.toml")).unwrap();
+    let rel_entry = list.get("relboard").unwrap();
+    assert!(rel_entry.dir.is_absolute(), "expected absolute dir: {:?}", rel_entry.dir);
+    assert_eq!(rel_entry.dir, base.join("rel-boards/relboard"));
+
+    // Concurrent host invocations do not lose updates
+    let mut children = Vec::new();
+    for i in 0..4 {
+        let slug = format!("conc-{i}");
+        let child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+            .args(["boards", "host", &slug])
+            .env("RIFTPIPE_CONFIG_DIR", &cfg)
+            .env("RIFTPIPE_BOARDS_DIR", &root)
+            .spawn()
+            .unwrap();
+        children.push((slug, child));
+    }
+    for (slug, mut child) in children {
+        let st = child.wait().unwrap();
+        assert_eq!(st.code(), Some(0), "concurrent host {slug} failed");
+    }
+    let list = riftpipe::boards::list::BoardList::load(&cfg.join("boards.toml")).unwrap();
+    for i in 0..4 {
+        assert!(list.get(&format!("conc-{i}")).is_some(), "missing conc-{i}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 #[ignore = "binds iroh endpoints; run by hand"]
 fn run_syncs_every_board() {
     let base = temp_dir("run");

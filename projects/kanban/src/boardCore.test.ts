@@ -420,3 +420,38 @@ Deno.test("initBoard — writes toml and board.md, keeps an existing board.md, l
   assert.equal(fs.files.get("beta/board.md"), "# Keep Me\n\n- Custom\n");
   assert.deepEqual(events[0], { kind: "board.create", data: { name: "Beta", columns: ["Todo", "Doing", "Done"] }, project: "beta" });
 });
+
+Deno.test("ticketsOf — uses current deps.fsOf(project) when it switches between read-only and writable", async () => {
+  const backing = memFs({ "alpha/board.md": "# Alpha\n\n- Todo\n" });
+  const roErr = () => new Error("ReadOnlyBoardError");
+  const rwFs = subdirFs(backing, "alpha");
+  const roFs = {
+    ...rwFs,
+    write: async () => { throw roErr(); },
+    writeBytes: async () => { throw roErr(); },
+    remove: async () => { throw roErr(); },
+  };
+
+  let writable = false;
+  const b = createBoard({
+    fs: backing,
+    fsOf: () => (writable ? rwFs : roFs),
+    boardId: () => "b1",
+    logEvent: async () => {},
+  });
+
+  // Read first while read-only, then try to write -> refused
+  await b.getBoard("alpha");
+  await assert.rejects(() => b.addCard("alpha", "Todo", "One"), /ReadOnlyBoardError/);
+
+  // Switch fsOf to writable -> writes succeed on backing
+  writable = true;
+  const card = await b.addCard("alpha", "Todo", "One");
+  assert.equal(card.title, "One");
+  assert.ok(backing.files.has(`alpha/tickets/${card.id}/row.toml`));
+
+  // Switch back to read-only -> writes refused again
+  writable = false;
+  await assert.rejects(() => b.patchCard("alpha", card.id, { title: "Two" }), /ReadOnlyBoardError/);
+  await assert.rejects(() => b.deleteCard("alpha", card.id), /ReadOnlyBoardError/);
+});

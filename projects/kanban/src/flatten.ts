@@ -130,7 +130,7 @@ export async function flattenProject(
       for (const rel of tFiles) await fs.remove(`${slug}/${rel}`);
       continue;
     }
-    if (await exists(cardRel)) {
+    if (await isDeleted(cardRel)) {
       kept.push(cardRel);
       for (const rel of tFiles) {
         if (rel !== cardRel) await fs.remove(`${slug}/${rel}`);
@@ -138,21 +138,23 @@ export async function flattenProject(
       await fs.remove(`${slug}/${cardRel}`);
       continue;
     }
-    const toRemove: string[] = [];
+    let failed = false;
     for (const rel of tFiles) {
       const src = `${slug}/${rel}`;
       if (await exists(rel)) {
         kept.push(rel);
-        toRemove.push(rel);
       } else if (await copyFile(src, rel)) {
         if (rel === cardRel) cards++;
-        toRemove.push(rel);
+      } else {
+        failed = true;
       }
     }
-    for (const rel of toRemove) {
-      if (rel !== cardRel) await fs.remove(`${slug}/${rel}`);
+    if (!failed) {
+      for (const rel of tFiles) {
+        if (rel !== cardRel) await fs.remove(`${slug}/${rel}`);
+      }
+      await fs.remove(`${slug}/${cardRel}`);
     }
-    if (toRemove.includes(cardRel)) await fs.remove(`${slug}/${cardRel}`);
   }
 
   // 2. Every other file except board.md.
