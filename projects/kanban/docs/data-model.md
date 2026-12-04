@@ -9,32 +9,49 @@ code. (For why not SQLite/cr-sqlite, see
 ## Layout
 
 ```
-boards/                           # one synced tree (riftpipe connect <link> ./boards)
-  riftpipe.toml                  # the manifest (globs -> algorithm; native folder mode only)
-  <project>/                     # one board dir; a dir is a project iff it has board.md
-    board.md                    # columns: names + order, board title
-    votes.wal                   # 👍 votes: an append-only WAL log (one frame per vote)
-    tickets/
-      <ticket-id>/                # one folder per ticket (card)
-        card.md                    # title + markdown description (prose)
-        row.toml                   # the ticket's row: column, position, done, tag-<name>, … (per-field merge)
-        comments/
-          <ts>__<author>.md         # one file per comment
-        attachments/
-          <whatever>               # arbitrary attached files (a .png tile-merges)
-        canvas/
-          <writer>.md              # one sketch stroke log per writer (page session)
-    events/
-      <device-id>.jsonl           # the project's own history, one log per device
+<board>/                          # one synced tree = one board (e.g. ~/boards/<slug>/)
+  riftpipe.toml                   # optional manifest (globs -> algorithm; native folder mode only)
+  riftpipe-board.toml             # synced board name (`name = "..."`; generic riftpipe, LWW)
+  board.md                        # columns: names + order, board title (follows riftpipe-board.toml)
+  votes.wal                       # 👍 votes: an append-only WAL log (one frame per vote)
+  tickets/
+    <ticket-id>/                  # one folder per ticket (card)
+      card.md                     # title + markdown description (prose)
+      row.toml                    # the ticket's row: column, position, done, tag-<name>, … (per-field merge)
+      comments/
+        <ts>__<author>.md         # one file per comment
+      attachments/
+        <whatever>                # arbitrary attached files (a .png tile-merges)
+      canvas/
+        <writer>.md               # one sketch stroke log per writer (page session)
   events/
-    <device-id>.jsonl             # tree-level history: sign-in / access (auth.*) only
+    <device-id>.jsonl             # the board's history, one log per device
 ```
 
 `<ticket-id>` is a client-generated stable id (e.g. `tk_8f3a`), so it never
 collides on merge and a move/edit always refers to the same ticket.
-`<project>` is the board's slug (`[a-z0-9-]`, 1–40 chars, dir name == slug,
-never changes) — see the [README](../README.md#projects-every-board-is-a-project)
-for the multi-board layout, routes, and migration of an old single board.
+
+## One tree per board & the device board list
+
+Each board is its own riftpipe tree (its own link, topic, trust log, and keys)
+rather than a subfolder in one shared tree. Its synced name lives in
+`riftpipe-board.toml` at the tree root (`name = "…"`), and `board.md`'s `# Title`
+follows it on rename so text editors and older readers still see the right
+title.
+
+Each device keeps a **local, never-synced board list** that maps a local slug
+(`<slug>`) to the board:
+
+- **Browser:** stored in `riftpipe-secrets` (IndexedDB, sealed under a
+  non-extractable WebCrypto AES-GCM key); OPFS holds each board's tree under
+  `.boards/<topic>/`.
+- **Native:** `~/.config/riftpipe/boards.toml` (0600, managed by `riftpipe boards`;
+  secrets in the board dir are sealed with a device master key in the OS
+  keychain or `<config>/keys/master`). Each entry stores the board's absolute
+  `dir` (defaulting to `~/boards/<slug>/`).
+
+See the [README](../README.md#boards-one-tree-per-board) for routes, the
+switcher, and `riftpipe boards`.
 
 ## Votes
 
@@ -183,11 +200,9 @@ There is no archive lane or undo.
 
 ## Change-event log (history) — IMPLEMENTED in the app
 
-Every mutation also appends a line to `<project>/events/<device-id>.jsonl`
-(JSONL) — each project has its own log. The tree-level `events/<device-id>.jsonl`
-carries only sign-in/access (`auth.*`) events; `<project>/events/` carries
-everything else about that board, including `mesh.merge`/`mesh.delete` for a
-path under it:
+Every mutation also appends a line to `events/<device-id>.jsonl` (JSONL) at
+the board root — alongside sign-in/access (`auth.*`) and `mesh.merge`/
+`mesh.delete` lines for that board:
 
 ```json
 {"ts":"2026-06-27T12:28:20.883Z","device":"<64-hex>","kind":"card.create","id":"tk_…","column":"Todo","title":"…"}
@@ -203,10 +218,9 @@ signing id. The log itself is a generic riftpipe-web primitive
 (`logEvent`/`readEvents`, live `riftpipe:event`); `board.ts` logs the app's
 semantic events (above, plus `comment.add`) and the library adds `mesh.merge`
 and `auth.*` lines. `events/*.jsonl` syncs as LWW (one writer per file, so
-whole-file newest-wins converges); "history" = `readEvents(dir)`, one project's
-`events/*.jsonl` (or, with no `dir`, the tree-level log plus every project's,
-merged) sorted by `ts`. Every returned event carries `scope` — the dir it was
-read from, `""` for the tree-level log; events carry no `project` field.
+whole-file newest-wins converges); "history" = `readEvents()` over the board's
+`events/*.jsonl`, sorted by `ts`. Every returned event carries `scope` (`""` for
+the board root).
 
 ## Done: per-field merge (riftpipe rows)
 

@@ -18,7 +18,8 @@ has no kanban verbs**; the app composes with generic ones.
 ```
 deno task build                          # static bundle (incl. wasm) -> dist/
 riftpipe serve ./dist [--port 8080]      # host the bundle (or Pages / any static host)
-riftpipe connect <conn-id> <board-dir>   # sync a browser board to real files
+riftpipe boards host|join|list|link|remove|run|status   # manage + sync local boards
+riftpipe connect <conn-id> <board-dir>   # sync one browser board to real files
 riftpipe share <board-dir>               # …or folder-mode between machines
 riftpipe join <ticket> <board-dir>
 ```
@@ -105,22 +106,39 @@ protocol:
 Because every frontend reads/writes the *same* files, the web UI, Neovim, VS Code,
 and a plain `$EDITOR` are interchangeable — open whichever; they converge.
 
+## Multi-board: browser switcher & native `riftpipe boards`
+
+- **Browser (one live board per tab):** each board is its own riftpipe tree. The
+  device's board list lives in sealed IndexedDB (`riftpipe-secrets`, encrypted
+  with a non-extractable WebCrypto key) and maps local slugs to board links.
+  The topbar **switcher** (`?b=<slug>`) reconnects the tab's single live
+  session to the selected board; **New board** creates a fresh board (keeping
+  the browser's iroh identity) and **Add board** joins one from a share link.
+  The **All** view (`?view=all`) unions columns across listed boards, reading
+  the other boards' local OPFS copies **read-only** (no drag, checkbox, or
+  votes; clicking a card switches to that board and opens it; Activity shows
+  the live board's history).
+- **Native (`riftpipe boards`):** `riftpipe boards host|join|list|link|remove|run|status`
+  manages `~/.config/riftpipe/boards.toml` (0600, each entry pointing to its
+  board folder, defaulting to `~/boards/<slug>/`). `riftpipe boards run`
+  syncs every listed board in one process (one OS thread and tokio runtime per
+  board), sealing board secrets under a device master key in the OS keychain (or
+  `<config>/keys/master`).
+
 ## riftboard (agent CLI)
 
-Coding agents don't drive the browser; they read and write the board tree
-directly through [`riftboard`](riftboard-cli.md), a Deno CLI that reuses the
-same board code (`boardCore.ts`, `tags.ts`, `projects.ts`, `eventLog.ts`) the
-browser uses, so a CLI edit and a browser edit are the same operation — a
-`card.md` write, a `row.toml` patch, a logged event. It only edits local
-files; a `riftpipe connect` process (started separately) is what pushes those
+Coding agents don't drive the browser; they read and write local board
+directories directly through [`riftboard`](riftboard-cli.md), a Deno CLI that
+reuses the same board code (`boardCore.ts`, `tags.ts`, `boardName.ts`,
+`eventLog.ts`) the browser uses, so a CLI edit and a browser edit are the same
+operation — a `card.md` write, a `row.toml` patch, a logged event. It only edits
+local files; `riftpipe boards run` (or `riftpipe connect`) is what pushes those
 edits to everyone else. The generic `riftpipe` binary stays kanban-free either
-way: the per-log-dir event log it ships (`web/src/events.rs`) is a plain
-top-level-directory feature, not kanban code (`agent.md`).
+way: `riftpipe boards` and the per-log-dir event log (`web/src/events.rs`) are
+app-agnostic (`agent.md`).
 
 ## Notes
 
-- **Multi-board** falls out of "a parent dir of board dirs" later; v1 is one
-  board dir.
 - **`--memory`** keeps the tree in RAM (memory backings) and surfaces resources
   in the `process` file (size+hash) — ephemeral boards.
 - **Security** = riftpipe's: the ticket is the secret; loopback-only HTTP keeps

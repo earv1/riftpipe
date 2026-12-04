@@ -78,53 +78,40 @@ tag: `riftboard create` adds it unless you pass `--groomed`; cards made in the
 web UI start with none. Groom a card — remove `ungroomed` — from the drawer's
 **Mark groomed** button or `riftboard edit … --groomed`.
 
-## Projects (every board is a project)
+## Boards (one tree per board)
 
 ```
-boards/                 # one synced tree (riftpipe connect <link> ./boards)
-  <project>/            # one dir per board: board.md, tickets/, votes.wal,
-    events/             #   and the board's own history (<device>.jsonl)
-  events/               # tree-level history: sign-in / access (auth.*) events only
+<board>/                # one synced tree = one board (e.g. ~/boards/<slug>/)
+  riftpipe-board.toml   # synced board name (`name = "..."`)
+  board.md              # columns + board title (follows riftpipe-board.toml)
+  tickets/              # cards (card.md, row.toml, comments/, attachments/, canvas/)
+  votes.wal             # 👍 votes (append-only WAL)
+  events/               # board history (<device>.jsonl)
 ```
 
-There is no board at the root: a brand-new tree opens straight to a
-**"Create your first board"** form, and the topbar's **New project** adds
-every board after that. The route lives in the URL's query string — `?p=<slug>`
-opens one project; no param (or `?view=all`) opens the **All view**, which
-unions every project's columns by exact name, gives each card a coloured
-project chip, filters by a project checkbox bar, and — since a column only
-belongs to the boards that declare it — asks which project to add a new card
-to. A project's slug is its dir name and never changes; **Rename** only edits
-`<slug>/board.md`'s `# Title` line.
+Each board is its own riftpipe tree (its own link, topic, trust log, and keys).
+Every device keeps a **local, never-synced board list** mapping a local slug
+to the board:
 
-**Upgrading an old single board:** nothing moves on its own. When the tree
-root holds an old `board.md` or `tickets/`, the app — once it is connected and
-knows you can write — shows a banner, *An old single board was found*, with a
-**Move it into a project** button; `riftboard migrate` does the same from the
-CLI. Either moves the root board into `<slug>/` — the slug from the old
-board's title, falling back to `main` only while the tree has no project yet.
-Do it on **one** device, while that device is synced: a card a project
-already has (or deleted) is never copied again — only the stale root copy is
-removed — and a root ticket with no `card.md` (a deleted card's leftovers) is
-removed, not copied. The move syncs as a delete plus a create (riftpipe has no
-rename), so a peer still on an older app version sees its board emptied:
-**upgrade every peer together.** The web app carries the root's votes over
-too, once per project (it writes `<slug>/migrated-from-root.toml` and never
-replays them again; two devices moving the same board before either has
-synced could still double them); `riftboard migrate` leaves the root
-`votes.wal` in place. None of this races a peer who is still joining: a
-write made while the local session is still connecting is queued and pushed
-once that session goes live, so a board created (or a project's first files)
-right as someone dials in still reaches them.
+- **Browser:** stored in `riftpipe-secrets` (IndexedDB, sealed under a
+  non-extractable WebCrypto key); OPFS holds each board under `.boards/<topic>/`.
+  One tab holds **one live board** at a time: the topbar **switcher** (`?b=<slug>`)
+  reconnects to the selected board, **New board** founds a board (keeping the
+  browser's iroh identity), and **Add board** joins a link. No param (or
+  `?view=all`) opens the **All view**, which unions every listed board's columns
+  by exact name, gives each card a coloured board chip, and shows other boards'
+  local OPFS copies **read-only** (clicking a card switches to that board and
+  opens it). **Rename** updates both `riftpipe-board.toml` and `board.md`'s `# Title`.
+- **Native:** `~/.config/riftpipe/boards.toml` (0600, managed by
+  `riftpipe boards host|join|list|link|remove|run|status`), defaulting to
+  `~/boards/<slug>/`, with secrets sealed under a device master key in the OS
+  keychain or `<config>/keys/master`. `riftpipe boards run` syncs every listed
+  board in one process (one OS thread per board).
 
-History is per project (`<project>/events/<device-id>.jsonl`, same rotation
-and sealing as any other file); the All view merges every project's log with
-the tree-level log, which carries only sign-in/access (`auth.*`) events.
-
-An agent working on project `X` stays inside `boards/X/` — query it directly
-(`riftpipe query boards/X tickets --where column=Todo`) or use
-[`riftboard`](docs/riftboard-cli.md), the agent CLI; it may create a board for
-a new repo with `riftboard project create`.
+An agent working on board `X` works inside `~/boards/X/` (or wherever `boards.toml`
+points it) — query it directly (`riftpipe query ~/boards/X tickets --where column=Todo`)
+or use [`riftboard`](docs/riftboard-cli.md), the agent CLI (`riftboard boards`,
+`riftboard list X`, `riftboard rename X --name "…"`).
 
 ## Run it
 
@@ -155,9 +142,11 @@ server anywhere. Scripted versions live in [`e2e/`](e2e/)
 ## Bring it to disk (vim, scripts, native tools)
 
 ```sh
-riftpipe connect <connection-id> ./board               # the tree materializes as files
-$EDITOR board/riftpipe-kanban/tickets/<id>/card.md     # edit; it converges back to the browser
-riftpipe query board/riftpipe-kanban tickets --sort position   # the ticket rows as JSON lines
+riftpipe boards join '<share-link>' --as myboard       # add to ~/.config/riftpipe/boards.toml
+riftpipe boards run                                    # keep every listed board synced
+# or one-off: riftpipe connect <connection-id> ~/boards/myboard
+$EDITOR ~/boards/myboard/tickets/<id>/card.md          # edit; it converges back to the browser
+riftpipe query ~/boards/myboard tickets --sort position   # the ticket rows as JSON lines
 ```
 `riftpipe share ./board` / `join <ticket> ./board` similarly keep two on-disk
 copies converged (folder mode) — the board is just files either way.
