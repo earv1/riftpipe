@@ -567,6 +567,15 @@ async fn drain_writes() {
     }
 }
 
+/// Whether a merged write (or removal) of `path` on board `topic` is queued or being written.
+pub(crate) fn write_queued(topic: [u8; 32], path: &str) -> bool {
+    WRITES.with(|q| {
+        let q = q.borrow();
+        let key = (topic, path.to_string());
+        q.in_flight.as_ref() == Some(&key) || q.pending.contains_key(&key)
+    })
+}
+
 /// Wait until no write for board `topic` (only for `path`, if given) is queued or
 /// in flight — so a restore (e.g. a fast in-tab switch back to this board) reads
 /// settled file/record pairs, and a local write lands after any older merge.

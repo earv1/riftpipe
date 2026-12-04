@@ -116,7 +116,10 @@ pub(crate) fn plan_append(active: &str, line: &str, max: usize) -> Planned {
 
 /// The next segment number for `device`: one past the highest `<device>.<n>.jsonl`
 /// in `names` (entries of one log dir's `events/`), or 1 if it has none. Unparseable names are
-/// ignored.
+/// ignored. Only a starting point: [`write_segment`] moves past numbers already taken. That still
+/// can't see a file in flight from another peer, so anything that moves files into another
+/// device's writer-owned names (`<device>.jsonl`, `<device>.<n>.jsonl`) can be overwritten by that
+/// device's own rotation before the moved file reaches it (tk_eae61782).
 pub(crate) fn next_segment_seq(names: &[String], device: &str) -> u32 {
     let prefix = format!("{device}.");
     names
@@ -494,11 +497,8 @@ async fn write_one(dir: LogDir, kind: &str, data: serde_json::Value) {
     let planned = plan_append(&current, &line, SEGMENT_MAX_BYTES);
     let now = js_sys::Date::now();
     if let Some(archive) = planned.archive {
-        let seq = next_segment_seq(&crate::opfs::list_path(&events_dir(dir.as_str())).await, &device);
-        let seg = segment_path(&dir, &device, seq);
-        if crate::opfs::write_path(&seg, archive.as_bytes()).await.is_err() {
-            return;
-        }
+        let names = crate::opfs::list_path(&events_dir(dir.as_str())).await;
+        let Some(seg) = write_segment(board, &dir, &device, &names, &archive).await else { return };
         // A segment goes out at once (the restarted active file must not land
         // first and shrink a peer's copy), then once more after the re-push gap.
         crate::tree_sync::push(&seg, archive.as_bytes());
@@ -517,6 +517,33 @@ async fn write_one(dir: LogDir, kind: &str, data: serde_json::Value) {
         schedule_flush(now, kind);
         dispatch_event(&line);
     }
+}
+
+/// Whether segment `path` on board `topic` is taken in a way OPFS doesn't show yet: a merged write
+/// of it queued for OPFS, or a record (live or tombstone) in the board's mesh Syncer, which holds a
+/// peer's file before it lands.
+fn segment_held(topic: [u8; 32], path: &str) -> bool {
+    crate::opfs::write_queued(topic, path)
+        || matches!(crate::gossip::try_held_disk(topic, path), Some(Some(_)))
+        || crate::gossip::try_is_tombstoned(topic, path) == Some(true)
+}
+
+/// Write `archive` as `device`'s segment in log dir `dir` on board `topic`, at the first number
+/// from [`next_segment_seq`] of `names` (a listing taken just before) that is free: one whose file
+/// is in OPFS or [`segment_held`] is skipped, so a segment missing from the listing (a peer's or a
+/// moved one, still landing) is never overwritten. The path written, or `None` if the write failed.
+async fn write_segment(topic: [u8; 32], dir: &str, device: &str, names: &[String], archive: &str) -> Option<String> {
+    let first = next_segment_seq(names, device);
+    for seq in first..first.saturating_add(10_000) {
+        let seg = segment_path(dir, device, seq);
+        // Held is checked again after the OPFS await: the Syncer holds a merge from the moment it
+        // arrives, so one that arrives during the await is caught there.
+        if segment_held(topic, &seg) || crate::opfs::path_is_file_in(&topic, &seg).await || segment_held(topic, &seg) {
+            continue;
+        }
+        return crate::opfs::write_path_in(&topic, &seg, archive.as_bytes()).await.ok().map(|_| seg);
+    }
+    None
 }
 
 /// Push this device's event files — in every log dir — on board `topic` whose OPFS content the live mesh Syncer doesn't
@@ -729,6 +756,53 @@ mod tests {
         assert_eq!(next_segment_seq(&[], "dev"), 1);
         assert_eq!(segment_path("", "dev", 4), "events/dev.000004.jsonl");
         assert_eq!(segment_path("alpha", "dev", 4), "alpha/events/dev.000004.jsonl");
+    }
+
+    /// A segment the listing missed — in OPFS already, or a merge still queued for OPFS — is
+    /// skipped, never overwritten.
+    #[wasm_bindgen_test]
+    async fn write_segment_skips_segments_the_listing_missed() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        crate::opfs::set_active_board(topic);
+        let (s1, s2) = (segment_path("", "dev", 1), segment_path("", "dev", 2));
+        crate::opfs::write_path_in(&topic, &s1, b"moved\n").await.unwrap();
+        crate::opfs::queue_merged_file(topic, s2.clone(), b"merged\n".to_vec(), || {});
+        let seg = write_segment(topic, "", "dev", &[], "archive\n").await;
+        assert_eq!(seg.as_deref(), Some("events/dev.000003.jsonl"));
+        crate::opfs::writes_settled(topic, None).await;
+        assert_eq!(crate::opfs::read_path(&s1).await.as_deref(), Some("moved\n"));
+        assert_eq!(crate::opfs::read_path(&s2).await.as_deref(), Some("merged\n"));
+        assert_eq!(crate::opfs::read_path("events/dev.000003.jsonl").await.as_deref(), Some("archive\n"));
+    }
+
+    /// tk_eae61782: a flatten moved this device's `000001` segment into `events/` just before this
+    /// device's active log there rotated; the rotation numbered from an OPFS listing that lacked
+    /// it and archived over it, its newer write winning everywhere. Here the moved segment is held
+    /// by the mesh Syncer but hasn't landed in OPFS: the rotation must take `000002`.
+    #[wasm_bindgen_test]
+    async fn rotation_never_archives_over_a_segment_the_syncer_holds() {
+        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
+        let secret = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        clear_active();
+        crate::opfs::set_active_board(topic);
+        let dev = device_hex();
+        let full = format!("{}\n", "x".repeat(SEGMENT_MAX_BYTES - 10));
+        crate::opfs::write_path_in(&topic, &log_path("", &dev), full.as_bytes()).await.unwrap();
+        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
+        let device = crate::tree_sync::load_or_create_device();
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, topic)));
+        let s1 = segment_path("", &dev, 1);
+        let moved = "{\"kind\":\"mesh.merge\",\"path\":\"riftpipe/board.md\"}\n";
+        crate::tree_sync::push(&s1, moved.as_bytes()); // held by the Syncer, not in OPFS
+        append("mesh.merge", serde_json::json!({ "path": "tickets/t/card.md" })).await;
+        let held = try_held_disk(topic, &s1);
+        clear_active();
+        assert_eq!(held, Some(Some(*blake3::hash(moved.as_bytes()).as_bytes())), "the moved segment is untouched");
+        assert_eq!(crate::opfs::read_path(&s1).await, None, "nothing was archived at 000001");
+        assert_eq!(crate::opfs::read_path(&segment_path("", &dev, 2)).await.as_deref(), Some(full.as_str()));
+        assert!(crate::opfs::read_path(&log_path("", &dev)).await.unwrap().contains("tickets/t/card.md"));
     }
 
     #[wasm_bindgen_test]

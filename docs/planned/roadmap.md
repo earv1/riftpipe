@@ -766,10 +766,16 @@ over riftpipe's wasm file API). What remains:
       keeps objects; the app keeps string `ts`/`device`/`kind`).
     - Event data can't overwrite `ts`/`device`/`kind`; grant/revoke log
       `target`.
+    - A rotation never archives over an existing segment: it skips numbers
+      taken in OPFS, the merge write queue or the Syncer's records (riftboard
+      creates its segment exclusively).
     - Sealed like content on claimed boards (`e2e/history.mjs`).
     - *Remaining:* old segments are never deleted (now buildable on
       `deleteFile`);
-      sibling tabs of one profile can still race.
+      sibling tabs of one profile can still race; a file moved into a live
+      device's own log names (`<device>.jsonl`, `<device>.NNNNNN.jsonl`) can
+      still be overwritten by that device's rotation before the move reaches
+      it (tk_eae61782).
 18. ~~Per-resource backing in the manifest~~ — *done.* `riftpipe.toml` rules
     take an optional `backing = "memory" | "file"` per glob (first matching
     rule wins, as for `algo`); absent, a resource inherits the run's mode, so
