@@ -1,4 +1,4 @@
-// Tags e2e: chips on cards, drawer add/remove + Mark groomed, tag filter in both the project
+// Tags e2e: chips on cards, drawer add/remove + Mark groomed, tag filter in both the board
 // view and the All view.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
@@ -6,11 +6,10 @@ const PORT = process.env.PORT || "8165";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
-const answers = []; // queued prompt() answers
 const browser = await chromium.launch({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
-  p.on("dialog", (d) => d.type() === "prompt" ? d.accept(answers.shift() ?? "") : d.accept());
+  p.on("dialog", (d) => d.accept());
   const titles = () => p.$$eval(".card .title", (els) => els.map((e) => e.textContent?.trim()));
   const column = (name) => p.locator(".column", { has: p.locator(".column-title", { hasText: name }) });
   const hasTitle = (t) => p.waitForFunction((t) => [...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === t), t, { timeout: 8000 });
@@ -45,16 +44,16 @@ try {
   await p.waitForFunction(() => [...document.querySelectorAll(".drawer .tag-chip")].some((e) => e.textContent?.includes("#bug")), null, { timeout: 8000 });
   console.log("✓ tag-input adds a tag chip");
 
-  const tickets = await fsList("my-board/tickets");
+  const tickets = await fsList("tickets");
   let id = null;
-  for (const t of tickets) if ((await fsRead(`my-board/tickets/${t}/card.md`))?.startsWith("# tag me")) id = t;
+  for (const t of tickets) if ((await fsRead(`tickets/${t}/card.md`))?.startsWith("# tag me")) id = t;
   if (!id) fail(`couldn't find “tag me”'s ticket dir among ${JSON.stringify(tickets)}`);
-  if (!(await fsRead(`my-board/tickets/${id}/row.toml`))?.includes("tag-bug = true")) fail("row.toml should carry tag-bug = true");
+  if (!(await fsRead(`tickets/${id}/row.toml`))?.includes("tag-bug = true")) fail("row.toml should carry tag-bug = true");
   console.log("✓ tag persisted as tag-bug = true in row.toml");
 
   await p.locator(".drawer .tag-chip .tag-remove").click();
   await p.waitForFunction(
-    async (id) => !((await window.riftpipe.readFile(`my-board/tickets/${id}/row.toml`)) ?? "").includes("tag-bug"),
+    async (id) => !((await window.riftpipe.readFile(`tickets/${id}/row.toml`)) ?? "").includes("tag-bug"),
     id,
     { timeout: 8000 },
   );
@@ -67,8 +66,8 @@ try {
 
   // An agent's card, written directly (no app round-trip): tagged #ungroomed on arrival.
   await p.evaluate(async () => {
-    await window.riftpipe.writeFile("my-board/tickets/tk_agent001/row.toml", 'column = "Todo"\ndone = false\nposition = 9\ntag-ungroomed = true\n');
-    await window.riftpipe.writeFile("my-board/tickets/tk_agent001/card.md", "# agent card\n");
+    await window.riftpipe.writeFile("tickets/tk_agent001/row.toml", 'column = "Todo"\ndone = false\nposition = 9\ntag-ungroomed = true\n');
+    await window.riftpipe.writeFile("tickets/tk_agent001/card.md", "# agent card\n");
   });
   await hasTitle("agent card");
   if (!(await p.locator(".card", { hasText: "agent card" }).locator(".tag-chip.ungroomed").count())) {
@@ -78,8 +77,8 @@ try {
 
   // Layout: a card's chips sit on their own row under the title, which keeps the card's width.
   await p.evaluate(async (long) => {
-    await window.riftpipe.writeFile("my-board/tickets/tk_layout01/row.toml", 'column = "Todo"\ndone = false\nposition = 10\ntag-ui = true\ntag-p1 = true\ntag-needs-design = true\ntag-ungroomed = true\n');
-    await window.riftpipe.writeFile("my-board/tickets/tk_layout01/card.md", `# ${long}\n`);
+    await window.riftpipe.writeFile("tickets/tk_layout01/row.toml", 'column = "Todo"\ndone = false\nposition = 10\ntag-ui = true\ntag-p1 = true\ntag-needs-design = true\ntag-ungroomed = true\n');
+    await window.riftpipe.writeFile("tickets/tk_layout01/card.md", `# ${long}\n`);
   }, LONG);
   await hasTitle(LONG);
   await checkLayout("project view");
@@ -96,19 +95,20 @@ try {
   await p.waitForSelector(".drawer .detail-title", { timeout: 8000 });
   await p.locator(".drawer .groom-btn").click();
   await p.waitForFunction(
-    async () => !((await window.riftpipe.readFile("my-board/tickets/tk_agent001/row.toml")) ?? "").includes("tag-ungroomed"),
+    async () => !((await window.riftpipe.readFile("tickets/tk_agent001/row.toml")) ?? "").includes("tag-ungroomed"),
     null,
     { timeout: 8000 },
   );
-  if (!(await fsRead("my-board/tickets/tk_agent001/row.toml"))?.includes('column = "Todo"')) fail("grooming must not move the card");
+  if (!(await fsRead("tickets/tk_agent001/row.toml"))?.includes('column = "Todo"')) fail("grooming must not move the card");
   await p.locator(".drawer-close").click();
   await p.waitForSelector(".drawer", { state: "detached", timeout: 8000 });
   console.log("✓ Mark groomed clears #ungroomed without moving the card");
 
-  // All view: a tag filter matches across every project.
-  answers.push("Gamma");
-  await p.locator(".new-project").click();
-  await p.waitForURL(/[?&]p=gamma/, { timeout: 8000 });
+  // All view: a tag filter matches across every board on the list.
+  await p.locator(".new-board").click();
+  await p.locator(".new-board-dialog input[name=board-name]").fill("Gamma");
+  await p.locator(".new-board-dialog button[type=submit]").click();
+  await p.waitForURL(/[?&]b=gamma/, { timeout: 20000 });
   await addIn("Todo", "gamma card");
   await p.locator(".card .title-link", { hasText: "gamma card" }).click();
   await p.waitForSelector(".drawer .detail-title", { timeout: 8000 });
@@ -118,7 +118,7 @@ try {
   await p.locator(".drawer-close").click();
   await p.waitForSelector(".drawer", { state: "detached", timeout: 8000 });
 
-  await p.goto(base, { waitUntil: "load" });
+  await p.goto(base + "?view=all", { waitUntil: "load" });
   await hasTitle("gamma card");
   await checkLayout("All view");
   await p.selectOption(".tag-filter", "bug");
@@ -126,7 +126,7 @@ try {
   if (JSON.stringify((await titles()).sort()) !== JSON.stringify(["gamma card", "tag me"])) {
     fail(`All-view #bug filter = ${JSON.stringify(await titles())}`);
   }
-  console.log("✓ All view: tag filter matches across every project");
+  console.log("✓ All view: tag filter matches across every board");
 
   console.log("\nPASS — tags work");
 } finally {

@@ -198,7 +198,7 @@ try {
 
   // 9. An events/* change reaches B's Activity without re-rendering B's board.
   const n0 = await b.evaluate(() => window.riftpipe.boardRefreshes());
-  await a.evaluate(() => window.riftpipe.logEvent("test.ping", { n: 1 }, "my-board"));
+  await a.evaluate(() => window.riftpipe.logEvent("test.ping", { n: 1 }));
   if (!(await until(async () => (await rows(b, ".activity")).some((r) => r.kind === "test.ping"), 15000))) {
     fail("B's Activity should show A's test.ping");
   }
@@ -213,7 +213,7 @@ try {
   if (!(await until(async () => (await b.evaluate(() => window.riftpipe.listDir("events"))).includes("zz-malformed.jsonl"), 15000))) {
     fail("B should receive the malformed log file");
   }
-  await a.evaluate(() => window.riftpipe.logEvent("test.after-malformed", {}, "my-board"));
+  await a.evaluate(() => window.riftpipe.logEvent("test.after-malformed", {}));
   if (!(await until(async () => (await rows(b, ".activity")).some((r) => r.kind === "test.after-malformed"), 15000))) {
     fail("B's Activity should keep updating after malformed event lines arrive");
   }

@@ -6,7 +6,7 @@
 //      from B, and only finds B through the board record.
 // Fails if any page requests n0's DNS (dns.iroh.link).
 import { chromium } from "playwright";
-import { openBoard, BOARD } from "./boards.mjs";
+import { openBoard } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync } from "fs";
 import { join } from "path";
@@ -67,8 +67,8 @@ try {
 
   await waitFor("A's card on the CLI peer's disk", 60000, () => {
     try {
-      return readdirSync(join(NDIR, BOARD, "tickets")).some((t) => {
-        const p = join(NDIR, BOARD, "tickets", t, "card.md");
+      return readdirSync(join(NDIR, "tickets")).some((t) => {
+        const p = join(NDIR, "tickets", t, "card.md");
         return existsSync(p) && readFileSync(p, "utf8").includes(TITLE);
       });
     } catch {

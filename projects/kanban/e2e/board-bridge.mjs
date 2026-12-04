@@ -4,7 +4,7 @@
 //   browser→native: a card created in the UI must land on the native disk.
 //   native→browser: editing the native card.md must update the browser UI.
 import { chromium } from "playwright";
-import { openBoard, BOARD } from "./boards.mjs";
+import { openBoard } from "./boards.mjs";
 import { readdirSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { setTimeout as sleep } from "timers/promises";
@@ -37,9 +37,9 @@ try {
   let cardPath = null;
   for (let i = 0; i < 60; i++) {
     try {
-      const tickets = readdirSync(join(NDIR, BOARD, "tickets"));
+      const tickets = readdirSync(join(NDIR, "tickets"));
       if (tickets.length) {
-        const p = join(NDIR, BOARD, "tickets", tickets[0], "card.md");
+        const p = join(NDIR, "tickets", tickets[0], "card.md");
         if (existsSync(p)) { cardPath = p; break; }
       }
     } catch {}

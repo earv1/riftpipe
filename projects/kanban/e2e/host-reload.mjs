@@ -42,8 +42,8 @@ async function waitStatus(pg, state, ms) {
 async function cardPath(pg, title) {
   return pg.evaluate(async (title) => {
     const r = globalThis.riftpipe;
-    for (const id of await r.listDir("my-board/tickets")) {
-      const p = `my-board/tickets/${id}/card.md`;
+    for (const id of await r.listDir("tickets")) {
+      const p = `tickets/${id}/card.md`;
       if (((await r.readFile(p)) ?? "").startsWith(`# ${title}`)) return p;
     }
     return null;
@@ -82,7 +82,7 @@ try {
   await a.waitForSelector(`text=seed-edited1-${r}`, { timeout: 60000 });
   await addCard(a, "after1-" + r);
   await b.waitForSelector(`text=after1-${r}`, { timeout: 45000 });
-  const evPath = "my-board/events/" + (await b.evaluate(() => globalThis.riftpipe.deviceId())) + ".jsonl";
+  const evPath = "events/" + (await b.evaluate(() => globalThis.riftpipe.deviceId())) + ".jsonl";
   {
     const t = Date.now();
     let ea = null, eb = null;
