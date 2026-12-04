@@ -4,15 +4,14 @@
 //
 // One board is live (its link is in `location.hash`; the wasm's active tree holds its files at
 // the root); every other board on this browser's list is read from its local copy, read-only.
-import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, walAppend, walEntries, readIn, readBytesIn, listIn, isFileIn } from "./fs.ts";
+import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, readIn, readBytesIn, listIn, isFileIn } from "./fs.ts";
 import { logEvent, setLiveScope } from "./events.ts";
 import { createBoard, type BoardFs } from "./boardCore.ts";
 import { readOnlyFs, ReadOnlyBoardError, type ReadSide } from "./readOnlyFs.ts";
 export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";
 export { EDIT_SETTLE_MS } from "./editSettle.ts";
-export type { BoardApi, BoardDeps, BoardFs, RootMigration } from "./boardCore.ts";
-export { migrationMessage, MIGRATED_MARKER } from "./boardCore.ts";
+export type { BoardApi, BoardDeps, BoardFs } from "./boardCore.ts";
 export { ReadOnlyBoardError } from "./readOnlyFs.ts";
 
 const treeFs: BoardFs = { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes };
@@ -60,23 +59,17 @@ function readSideOf(topic: string | null): ReadSide {
 }
 
 const api = createBoard({
-  fs: treeFs,
   fsOf: (slug) => (slug === liveSlug() ? treeFs : readOnlyFs(readSideOf(topicOfSlug(slug)), slug)),
   logEvent: async (kind, data, project) => {
     if (project !== liveSlug()) throw new ReadOnlyBoardError(project);
     await logEvent(kind, data, undefined);
   },
   boardId,
-  migrateVotes: async (from, to) => {
-    if ((await walEntries(to)).length > 0) return; // already carried over (or voted on since)
-    for (const e of await walEntries(from)) await walAppend(to, e.payload);
-  },
 });
 export const {
   getBoard, getCard, getCardDetail, addCard, patchCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,
   cleanLeftovers, listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
-  listProjects, createProject, renameProject, getAllBoards, hasRootBoard, migrateRootBoard,
-  boardName, backfillBoardName, renameBoard, initBoard,
+  getAllBoards, boardName, backfillBoardName, renameBoard, initBoard,
 } = api;
 
 if (typeof window !== "undefined") {

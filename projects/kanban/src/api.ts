@@ -46,7 +46,7 @@ export * from "./tags.ts";
 export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile, linkTopic, ready } from "./fs.ts";
 export * from "./attachments.ts";
 // Votes: state in the append-only `votes.wal`, the per-card tally a local view.
-export { VOTES_PATH, tallyVotes, parseVote, votesPath } from "./votes.ts";
+export { VOTES_PATH, tallyVotes, parseVote } from "./votes.ts";
 /** Board `project`'s per-card vote tally, folded from its `votes.wal` entries: the live board's
  *  synced log, another board's local copy. */
 export async function readVotes(project: string): Promise<Record<string, number>> {

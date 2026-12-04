@@ -34,7 +34,7 @@ export function EventRow(props: {
   projectTitle?: (slug: string) => string;
 }) {
   const e = props.event;
-  // A tree-level card event belongs to an old root board; it can't be opened (no project to open it in).
+  // A card event with an empty scope has no board to open it in.
   const open = props.onOpenCard && isCardEvent(e) && eventProject(e) !== "" ? props.onOpenCard : undefined;
   const body = () => (
     <>

@@ -320,7 +320,6 @@ export async function run(argv: string[], io: Io): Promise<number> {
     await logger(kind, data, "");
   };
   const board = createBoard({
-    fs: denoFs(resolved.dir),
     fsOf,
     boardId: () => "riftboard",
     logEvent,
