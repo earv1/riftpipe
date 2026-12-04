@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { deviceIdFor, installId } from "./cliEvents.ts";
 import { createBoard } from "../src/boardCore.ts";
-import { subdirFs } from "../src/boardFs.ts";
-import { isValidProjectSlug } from "../src/projects.ts";
 import { denoFs } from "./denoFs.ts";
 import { run, type Io } from "./riftboard.ts";
 
@@ -16,15 +14,12 @@ async function makeFixture(): Promise<Fixture> {
   const fs = denoFs(dir);
   const board = createBoard({
     fs,
-    fsOf: (p) => {
-      if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
-      return subdirFs(fs, p);
-    },
+    fsOf: (p) => denoFs(`${dir}/${p}`),
     boardId: () => "fixture",
     logEvent: async () => {},
   });
-  await board.createProject("alpha", "Alpha");
-  await board.createProject("beta", "Beta");
+  await board.initBoard("alpha", "Alpha");
+  await board.initBoard("beta", "Beta");
   const a1 = await board.addCard("alpha", "Todo", "a1", { tags: ["ungroomed"] });
   const a2 = await board.addCard("alpha", "Todo", "a2");
   const a3 = await board.addCard("alpha", "Doing", "a3");
@@ -37,16 +32,23 @@ async function runCli(
   dir: string,
   args: string[],
   stdin = "",
+  envExtra: Record<string, string | undefined> = {},
 ): Promise<{ code: number; out: string[]; err: string[] }> {
   const out: string[] = [];
   const err: string[] = [];
   const io: Io = {
-    env: { HOME: dir },
+    env: { HOME: dir, ...envExtra },
     out: (s) => out.push(s),
     err: (s) => err.push(s),
     readStdin: () => Promise.resolve(stdin),
     readFile: (p) => Deno.readTextFile(p),
-    readConfig: () => null,
+    readConfig: (p) => {
+      try {
+        return Deno.readTextFileSync(p);
+      } catch {
+        return null;
+      }
+    },
   };
   const code = await run(["--dir", dir, ...args], io);
   return { code, out, err };
@@ -61,9 +63,9 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
   }
 }
 
-Deno.test("riftboard projects — lists every project", async () => {
+Deno.test("riftboard boards — lists every board", async () => {
   await withFixture(async ({ dir }) => {
-    const { code, out } = await runCli(dir, ["projects"]);
+    const { code, out } = await runCli(dir, ["boards"]);
     assert.equal(code, 0);
     assert.equal(out.length, 2);
     assert.match(out[0], /^alpha\s+Alpha\s+\(3 cards, 2 open\)$/);
@@ -114,11 +116,11 @@ Deno.test("riftboard show --json — tags and empty comments", async () => {
   });
 });
 
-Deno.test("riftboard show — unknown project, code 1", async () => {
+Deno.test("riftboard show — unknown board, code 1", async () => {
   await withFixture(async ({ dir }) => {
     const { code, err } = await runCli(dir, ["show", "nope", "x"]);
     assert.equal(code, 1);
-    assert.match(err.join("\n"), /no project/);
+    assert.match(err.join("\n"), /no board “nope” on this device \(riftboard boards lists them\)/);
   });
 });
 
@@ -384,165 +386,76 @@ Deno.test("riftboard edit --append-stdin — a browser edit synced while stdin i
   });
 });
 
-Deno.test("riftboard project create — board.md, event, then usable", async () => {
+Deno.test("riftboard rename — rewrites both files and logs board.rename", async () => {
   await withFixture(async ({ dir }) => {
-    const { code } = await runCli(dir, [
-      "project",
-      "create",
-      "gamma",
-      "--title",
-      "Gamma App",
-      "--columns",
-      "Backlog, Now",
-      "--author",
-      "agent-1",
-    ]);
+    const { code, out } = await runCli(dir, ["rename", "alpha", "--name", "Alpha 2", "--author", "agent-1"]);
     assert.equal(code, 0);
-    assert.equal(await Deno.readTextFile(`${dir}/gamma/board.md`), "# Gamma App\n\n- Backlog\n- Now\n");
-
-    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
-    const lines = (await Deno.readTextFile(`${dir}/gamma/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(lines.length, 1);
-    assert.equal(lines[0].kind, "project.create");
-    assert.equal(lines[0].title, "Gamma App");
-    assert.deepEqual(lines[0].columns, ["Backlog", "Now"]);
-    assert.equal(lines[0].author, "agent-1");
-
-    const { out: projectsOut } = await runCli(dir, ["projects"]);
-    assert.ok(projectsOut.some((l) => l.startsWith("gamma")));
-
-    const { code: createCode } = await runCli(dir, ["create", "gamma", "--title", "x", "--column", "Now", "--author", "agent-1"]);
-    assert.equal(createCode, 0);
-  });
-});
-
-Deno.test("riftboard project create delta — default columns", async () => {
-  await withFixture(async ({ dir }) => {
-    const { code } = await runCli(dir, ["project", "create", "delta", "--author", "agent-1"]);
-    assert.equal(code, 0);
-    assert.equal(await Deno.readTextFile(`${dir}/delta/board.md`), "# delta\n\n- Todo\n- Doing\n- Done\n");
-  });
-});
-
-Deno.test("riftboard project create — errors", async () => {
-  await withFixture(async ({ dir }) => {
-    const { code: already } = await runCli(dir, ["project", "create", "alpha", "--author", "agent-1"]);
-    assert.equal(already, 1);
-
-    const { code: bad } = await runCli(dir, ["project", "create", "Bad", "--author", "agent-1"]);
-    assert.equal(bad, 1);
-
-    const { code: reserved } = await runCli(dir, ["project", "create", "events", "--author", "agent-1"]);
-    assert.equal(reserved, 1);
-
-    const { code: dupColumn } = await runCli(dir, ["project", "create", "x", "--columns", "A,A", "--author", "agent-1"]);
-    assert.equal(dupColumn, 1);
-
-    const { code: noSlug } = await runCli(dir, ["project", "create", "--author", "agent-1"]);
-    assert.equal(noSlug, 2);
-
-    const { code: noAuthor, err } = await runCli(dir, ["project", "create", "zeta"]);
-    assert.equal(noAuthor, 1);
-    assert.match(err.join("\n"), /set --author/);
-  });
-});
-
-Deno.test("riftboard project rename", async () => {
-  await withFixture(async ({ dir }) => {
-    const { code } = await runCli(dir, ["project", "rename", "alpha", "--title", "Alpha 2", "--author", "agent-1"]);
-    assert.equal(code, 0);
+    assert.deepEqual(out, ["renamed alpha to “Alpha 2”"]);
+    assert.equal(await Deno.readTextFile(`${dir}/alpha/riftpipe-board.toml`), 'name = "Alpha 2"\n');
     const text = await Deno.readTextFile(`${dir}/alpha/board.md`);
     assert.ok(text.startsWith("# Alpha 2\n"));
     assert.ok(text.includes("- Todo"));
 
     const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
     const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
-    assert.ok(lines.some((l) => l.kind === "project.rename"));
+    assert.ok(lines.some((l) => l.kind === "board.rename" && l.name === "Alpha 2"));
 
-    const { code: noTitle } = await runCli(dir, ["project", "rename", "alpha", "--author", "agent-1"]);
-    assert.equal(noTitle, 2);
+    const { code: noName } = await runCli(dir, ["rename", "alpha", "--author", "agent-1"]);
+    assert.equal(noName, 2);
 
-    const { code: noProject } = await runCli(dir, ["project", "rename", "nope", "--title", "x", "--author", "agent-1"]);
-    assert.equal(noProject, 1);
+    const { code: noBoard, err } = await runCli(dir, ["rename", "nope", "--name", "x", "--author", "agent-1"]);
+    assert.equal(noBoard, 1);
+    assert.match(err.join("\n"), /no board “nope” on this device/);
   });
 });
 
-Deno.test("riftboard project — no / unknown sub-command, code 2", async () => {
+Deno.test("riftboard boards — includes a board only in boards.toml and list works on it", async () => {
   await withFixture(async ({ dir }) => {
-    const { code: none } = await runCli(dir, ["project", "--author", "agent-1"]);
-    assert.equal(none, 2);
-    const { code: unknown } = await runCli(dir, ["project", "delete", "alpha", "--author", "agent-1"]);
-    assert.equal(unknown, 2);
+    const cfgDir = await Deno.makeTempDir();
+    const tmp2 = await Deno.makeTempDir();
+    try {
+      const b = createBoard({
+        fs: denoFs(tmp2),
+        fsOf: (p) => denoFs(`${tmp2}/${p}`),
+        boardId: () => "ext",
+        logEvent: async () => {},
+      });
+      await b.initBoard("gamma", "Gamma External");
+      await b.addCard("gamma", "Todo", "g1");
+      await Deno.writeTextFile(
+        `${cfgDir}/boards.toml`,
+        `version = 1\n\n[[board]]\nslug = "gamma"\ndir = "${tmp2}/gamma"\nrole = "join"\n`,
+      );
+
+      const { code, out } = await runCli(dir, ["boards"], "", { RIFTPIPE_CONFIG_DIR: cfgDir });
+      assert.equal(code, 0);
+      assert.equal(out.length, 3);
+      assert.match(out[2], /^gamma\s+Gamma External\s+\(1 cards, 1 open\)$/);
+
+      const { code: listCode, out: listOut } = await runCli(dir, ["list", "gamma"], "", { RIFTPIPE_CONFIG_DIR: cfgDir });
+      assert.equal(listCode, 0);
+      assert.equal(listOut.length, 1);
+      assert.match(listOut[0], /^gamma\/tk_/);
+    } finally {
+      await Deno.remove(cfgDir, { recursive: true });
+      await Deno.remove(tmp2, { recursive: true });
+    }
   });
 });
 
-Deno.test("riftboard migrate — moves the root board into a project", async () => {
-  const dir = await Deno.makeTempDir();
-  try {
-    await Deno.mkdir(`${dir}/tickets/tk_old00001`, { recursive: true });
-    await Deno.writeTextFile(`${dir}/board.md`, "# Old Thing\n\n- Todo\n");
-    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/card.md`, "# old\n");
-    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/row.toml`, 'column = "Todo"\ndone = false\nposition = 0\n');
-    await Deno.writeTextFile(`${dir}/votes.wal`, "x\n");
-
-    const { code: listCode, err: listErr } = await runCli(dir, ["list", "--all", "--author", "agent-1"]);
-    assert.equal(listCode, 0);
-    assert.match(listErr.join("\n"), /riftboard migrate/);
-
-    const { code, out } = await runCli(dir, ["migrate", "--author", "agent-1"]);
+Deno.test("riftboard create — on a board with board.md but no toml writes riftpipe-board.toml", async () => {
+  await withFixture(async ({ dir }) => {
+    await Deno.mkdir(`${dir}/legacy`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/legacy/board.md`, "# Legacy Board\n\n- Todo\n");
+    const { code } = await runCli(dir, ["create", "legacy", "--title", "first", "--author", "agent-1"]);
     assert.equal(code, 0);
-    assert.equal(out[0], "migrated the root board into old-thing (1 card)");
-    assert.match(out[1], /^root votes\.wal left in place/);
-
-    assert.equal(await Deno.readTextFile(`${dir}/old-thing/board.md`), "# Old Thing\n\n- Todo\n");
-    assert.equal(await Deno.readTextFile(`${dir}/old-thing/tickets/tk_old00001/card.md`), "# old\n");
-    await assert.rejects(() => Deno.stat(`${dir}/board.md`));
-    await assert.rejects(() => Deno.stat(`${dir}/tickets/tk_old00001`));
-    await Deno.stat(`${dir}/votes.wal`); // still there
-
-    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
-    const lines = (await Deno.readTextFile(`${dir}/old-thing/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
-    const migrated = lines.find((l) => l.kind === "project.migrate");
-    assert.equal(migrated.title, "Old Thing");
-    assert.equal(migrated.cards, 1);
-
-    const { code: again, out: againOut } = await runCli(dir, ["migrate", "--author", "agent-1"]);
-    assert.equal(again, 0);
-    assert.deepEqual(againOut, ["nothing to migrate"]);
-
-    const { err: cleanErr } = await runCli(dir, ["list", "--all", "--author", "agent-1"]);
-    assert.deepEqual(cleanErr, []);
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-});
-
-Deno.test("riftboard migrate — a stale root copy never overwrites the project that already has it", async () => {
-  const dir = await Deno.makeTempDir();
-  try {
-    await Deno.mkdir(`${dir}/tickets/tk_old00001`, { recursive: true });
-    await Deno.mkdir(`${dir}/old-thing/tickets/tk_old00001`, { recursive: true });
-    await Deno.writeTextFile(`${dir}/old-thing/board.md`, "# Old Thing\n\n- Todo\n- Done\n");
-    await Deno.writeTextFile(`${dir}/old-thing/tickets/tk_old00001/card.md`, "# old, edited since\n");
-    await Deno.writeTextFile(`${dir}/old-thing/tickets/tk_old00001/row.toml`, 'column = "Done"\n');
-    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/card.md`, "# old\n");
-    await Deno.writeTextFile(`${dir}/tickets/tk_old00001/row.toml`, 'column = "Todo"\n');
-
-    const { code, out } = await runCli(dir, ["migrate", "--author", "agent-1"]);
-    assert.equal(code, 0);
-    assert.deepEqual(out, ["1 card already in a project: removed the root copy only"]);
-    assert.equal(await Deno.readTextFile(`${dir}/old-thing/tickets/tk_old00001/card.md`), "# old, edited since\n");
-    assert.equal(await Deno.readTextFile(`${dir}/old-thing/tickets/tk_old00001/row.toml`), 'column = "Done"\n');
-    await assert.rejects(() => Deno.stat(`${dir}/tickets/tk_old00001`));
-    await assert.rejects(() => Deno.stat(`${dir}/main`), "no main project is invented");
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
+    assert.equal(await Deno.readTextFile(`${dir}/legacy/riftpipe-board.toml`), 'name = "Legacy Board"\n');
+  });
 });
 
 Deno.test("riftboard flatten — moves a project folder to the tree root", async () => {
   await withFixture(async ({ dir }) => {
-    const { code, out } = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+    const { code, out } = await runCli(dir, ["flatten", "alpha", "--tree", dir, "--author", "t"]);
     assert.equal(code, 0);
     assert.match(out[0], /^moved 3 cards \(\d+ files\) from alpha\/ to the tree root$/);
     const rootBoard = await Deno.readTextFile(`${dir}/board.md`);
@@ -553,10 +466,10 @@ Deno.test("riftboard flatten — moves a project folder to the tree root", async
     assert.ok(!listOut.some((l) => l.startsWith("alpha/")));
     assert.equal(listOut.length, 1);
 
-    const { code: projCode, out: projOut } = await runCli(dir, ["projects"]);
-    assert.equal(projCode, 0);
-    assert.equal(projOut.length, 1);
-    assert.match(projOut[0], /^beta\s+/);
+    const { code: boardsCode, out: boardsOut } = await runCli(dir, ["boards"]);
+    assert.equal(boardsCode, 0);
+    assert.equal(boardsOut.length, 1);
+    assert.match(boardsOut[0], /^beta\s+/);
   });
 });
 
@@ -591,16 +504,16 @@ Deno.test("riftboard flatten --tree — succeeds when default --dir does not exi
 
 Deno.test("riftboard flatten — rejects reserved slug and reports already flattened when only votes.wal remains", async () => {
   await withFixture(async ({ dir }) => {
-    const reserved = await runCli(dir, ["flatten", "tickets", "--author", "t"]);
+    const reserved = await runCli(dir, ["flatten", "tickets", "--tree", dir, "--author", "t"]);
     assert.equal(reserved.code, 1);
     assert.match(reserved.err[0], /invalid project slug/);
 
     await Deno.writeTextFile(`${dir}/alpha/votes.wal`, "vote\n");
-    const first = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+    const first = await runCli(dir, ["flatten", "alpha", "--tree", dir, "--author", "t"]);
     assert.equal(first.code, 0);
 
     const eventsBefore = await Deno.readTextFile(`${dir}/events/d1.jsonl`).catch(() => "");
-    const rerun = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+    const rerun = await runCli(dir, ["flatten", "alpha", "--tree", dir, "--author", "t"]);
     assert.equal(rerun.code, 0);
     assert.deepEqual(rerun.out, ["already flattened (votes.wal left in place)"]);
     const eventsAfter = await Deno.readTextFile(`${dir}/events/d1.jsonl`).catch(() => "");
@@ -614,7 +527,7 @@ Deno.test("riftboard flatten — unreadable source file is kept, reported, and e
     await Deno.writeTextFile(target, "keep me\n");
     await Deno.chmod(target, 0o000);
     try {
-      const res = await runCli(dir, ["flatten", "alpha", "--author", "t"]);
+      const res = await runCli(dir, ["flatten", "alpha", "--tree", dir, "--author", "t"]);
       assert.equal(res.code, 1);
       assert.match(res.err[0], /1 file\(s\) failed to copy and were left in alpha\//);
       await Deno.chmod(target, 0o644);

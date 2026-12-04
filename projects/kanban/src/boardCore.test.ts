@@ -348,3 +348,75 @@ Deno.test("addCard — a column the board lacks throws, nothing written", async 
   assert.deepEqual(fs.files, before);
   assert.equal((await b.addCard("alpha", "", "first column")).column, "Todo");
 });
+
+Deno.test("boardName — reads riftpipe-board.toml, falls back to board.md heading, else null", async () => {
+  const { fs, b } = mk({
+    "alpha/riftpipe-board.toml": 'name = "Toml Name"\n',
+    "alpha/board.md": "# Md Name\n\n- Todo\n",
+    "beta/board.md": "# Only Md\n\n- Todo\n",
+  });
+  assert.equal(await b.boardName("alpha"), "Toml Name");
+  assert.equal(await b.boardName("beta"), "Only Md");
+  assert.equal(await b.boardName("gamma"), null);
+  // Blank name in toml falls back to board.md
+  await fs.write("alpha/riftpipe-board.toml", 'name = ""\n');
+  assert.equal(await b.boardName("alpha"), "Md Name");
+});
+
+Deno.test("backfillBoardName — writes toml from board.md, never overwrites and never resurrects a deleted toml", async () => {
+  const { fs, b } = mk({
+    "alpha/board.md": "# Alpha   Board\n\n- Todo\n",
+    "beta/board.md": "# Beta\n\n- Todo\n",
+    "beta/riftpipe-board.toml": 'name = "Existing"\n',
+  });
+  assert.equal(await b.backfillBoardName("alpha"), true);
+  assert.equal(fs.files.get("alpha/riftpipe-board.toml"), 'name = "Alpha Board"\n');
+
+  // Does not overwrite existing toml
+  assert.equal(await b.backfillBoardName("beta"), false);
+  assert.equal(fs.files.get("beta/riftpipe-board.toml"), 'name = "Existing"\n');
+
+  // Does not resurrect a deleted toml
+  await fs.remove("alpha/riftpipe-board.toml");
+  assert.equal(await b.backfillBoardName("alpha"), false);
+  assert.equal(fs.files.get("alpha/riftpipe-board.toml"), undefined);
+
+  // No board.md -> false
+  assert.equal(await b.backfillBoardName("gamma"), false);
+});
+
+Deno.test("renameBoard — writes both files and logs board.rename", async () => {
+  const { fs, events, b } = mk({
+    "alpha/board.md": "# Old Title\n\n- Backlog\n- Done\n",
+  });
+  const name = await b.renameBoard("alpha", "  New   Title ");
+  assert.equal(name, "New Title");
+  assert.equal(fs.files.get("alpha/riftpipe-board.toml"), 'name = "New Title"\n');
+  assert.equal(fs.files.get("alpha/board.md"), "# New Title\n\n- Backlog\n- Done\n");
+  assert.deepEqual(events, [{ kind: "board.rename", data: { name: "New Title" }, project: "alpha" }]);
+
+  // Works when board.md does not exist
+  events.length = 0;
+  await b.renameBoard("beta", "Beta");
+  assert.equal(fs.files.get("beta/riftpipe-board.toml"), 'name = "Beta"\n');
+  assert.equal(fs.files.get("beta/board.md"), undefined);
+  assert.deepEqual(events, [{ kind: "board.rename", data: { name: "Beta" }, project: "beta" }]);
+});
+
+Deno.test("initBoard — writes toml and board.md, keeps an existing board.md, logs board.create", async () => {
+  const { fs, events, b } = mk({
+    "beta/board.md": "# Keep Me\n\n- Custom\n",
+  });
+  const n1 = await b.initBoard("alpha", "Alpha", ["Todo", "Done"]);
+  assert.equal(n1, "Alpha");
+  assert.equal(fs.files.get("alpha/riftpipe-board.toml"), 'name = "Alpha"\n');
+  assert.equal(fs.files.get("alpha/board.md"), "# Alpha\n\n- Todo\n- Done\n");
+  assert.deepEqual(events[0], { kind: "board.create", data: { name: "Alpha", columns: ["Todo", "Done"] }, project: "alpha" });
+
+  events.length = 0;
+  const n2 = await b.initBoard("beta", "Beta");
+  assert.equal(n2, "Beta");
+  assert.equal(fs.files.get("beta/riftpipe-board.toml"), 'name = "Beta"\n');
+  assert.equal(fs.files.get("beta/board.md"), "# Keep Me\n\n- Custom\n");
+  assert.deepEqual(events[0], { kind: "board.create", data: { name: "Beta", columns: ["Todo", "Doing", "Done"] }, project: "beta" });
+});
