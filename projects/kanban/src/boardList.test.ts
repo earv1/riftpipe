@@ -11,6 +11,7 @@ import {
   type KV,
   loadList,
   MAX_BOARD_SLUG,
+  migrateList,
   parseList,
   proposedSlug,
   removeEntry,
@@ -36,12 +37,15 @@ function entry(overrides: Partial<BoardEntry> = {}): BoardEntry {
   };
 }
 
-function mapKV(): KV {
+function mapKV(): KV & { removeItem(k: string): void } {
   const m = new Map<string, string>();
   return {
     getItem: (k) => m.get(k) ?? null,
     setItem: (k, v) => {
       m.set(k, v);
+    },
+    removeItem: (k) => {
+      m.delete(k);
     },
   };
 }
@@ -218,4 +222,28 @@ Deno.test("sortedEntries", () => {
   const sorted = sortedEntries(list);
   assert.deepEqual(sorted.map((b) => b.slug), ["aardvark", "a-slug", "z-slug"]);
   assert.deepEqual(list.boards.map((b) => b.slug), ["z-slug", "a-slug", "aardvark"]);
+});
+
+Deno.test("migrateList", () => {
+  const from = mapKV();
+  const to = mapKV();
+  const raw = JSON.stringify(setLast(addEntry(emptyList(), entry()), "alpha"));
+  from.setItem(BOARD_LIST_KEY, raw);
+
+  migrateList(from, to);
+  assert.equal(to.getItem(BOARD_LIST_KEY), raw);
+  assert.equal(from.getItem(BOARD_LIST_KEY), null);
+
+  // Second call is a no-op even if `from` has another value.
+  from.setItem(BOARD_LIST_KEY, "other");
+  migrateList(from, to);
+  assert.equal(to.getItem(BOARD_LIST_KEY), raw);
+  assert.equal(from.getItem(BOARD_LIST_KEY), "other");
+
+  // Mismatching read-back leaves `from` intact.
+  const dropFrom = mapKV();
+  dropFrom.setItem(BOARD_LIST_KEY, raw);
+  const dropTo: KV = { getItem: () => null, setItem: () => {} };
+  migrateList(dropFrom, dropTo);
+  assert.equal(dropFrom.getItem(BOARD_LIST_KEY), raw);
 });
