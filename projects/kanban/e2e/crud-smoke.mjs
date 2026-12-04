@@ -54,10 +54,14 @@ try {
   if (!after.includes("smoke card")) fail(`card lost after reload, got ${JSON.stringify(after)}`);
   console.log("✓ persisted across reload");
 
+  // The open card is in the URL (`card=`), so the reload reopened its drawer.
+  await p.waitForSelector(".drawer .comment-text", { timeout: 8000 });
+  const reopened = await p.locator(".drawer .detail-title").inputValue();
+  if (reopened !== "smoke card") fail(`reload should reopen the card from card=, got ${JSON.stringify(reopened)}`);
+  console.log("✓ reload reopened the card (card= in the URL)");
+
   // Delete the comment, then the card (deleteComment / deleteCard → deleteFile).
   p.on("dialog", (d) => d.accept());
-  await p.locator(".card .title-link", { hasText: "smoke card" }).click();
-  await p.waitForSelector(".drawer .comment-text", { timeout: 8000 });
   await p.locator(".drawer .comment-delete").click();
   await p.waitForSelector(".drawer .comments-empty", { timeout: 8000 });
   console.log("✓ deleteComment removed the comment");
