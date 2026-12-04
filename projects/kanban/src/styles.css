@@ -8,6 +8,14 @@
   --accent: #0052cc;
   --backdrop: rgba(9, 30, 66, 0.5);
   --shadow-strong: rgba(9, 30, 66, 0.25);
+  --link: #0052cc;
+  --code-bg: #ebecf0;
+  --hl-keyword: #cf222e;
+  --hl-string: #0a3069;
+  --hl-number: #0550ae;
+  --hl-title: #6f42c1;
+  --hl-comment: #57606a;
+  --hl-attr: #953800;
 }
 
 * {
@@ -596,7 +604,6 @@ html:has(dialog.card-modal[open]) {
 
 .comment-text {
   line-height: 1.4;
-  white-space: pre-wrap;
   word-break: break-word;
 }
 
@@ -927,3 +934,180 @@ html:has(dialog.card-modal[open]) {
 .card-project { flex-basis: 100%; display: flex; }
 /* A card's tag chips: their own full-width row at the bottom, so the title keeps the top row. */
 .card-tags { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; }
+
+/* Description section head, Edit / Done, rendered markdown */
+.detail-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.detail-edit,
+.detail-edit-done {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--link);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.detail-description-empty {
+  color: var(--muted);
+  font-style: italic;
+  cursor: pointer;
+  margin: 0;
+}
+
+.markdown {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown pre,
+.markdown table {
+  margin: 0 0 0.6rem;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-weight: 600;
+  margin: 0.9rem 0 0.4rem;
+}
+
+.markdown h1 {
+  font-size: 1.25rem;
+}
+
+.markdown h2 {
+  font-size: 1.1rem;
+}
+
+.markdown h3 {
+  font-size: 1rem;
+}
+
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-size: 0.9rem;
+}
+
+.markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--code-bg);
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+}
+
+.markdown pre {
+  background: var(--code-bg);
+  padding: 0.6rem 0.75rem;
+  border-radius: 6px;
+  overflow-x: auto;
+}
+
+.markdown pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.82rem;
+}
+
+.markdown blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 0.75rem;
+  color: var(--muted);
+}
+
+.markdown table {
+  border-collapse: collapse;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--border);
+  padding: 0.25rem 0.5rem;
+}
+
+.markdown img.md-img {
+  display: block;
+  max-width: 100%;
+  max-height: 480px;
+  border-radius: 4px;
+}
+
+.markdown a {
+  color: var(--link);
+}
+
+.markdown .md-link-inert {
+  color: inherit;
+  text-decoration: underline dotted;
+}
+
+.markdown .md-remote-img::before {
+  content: "🖼 ";
+}
+
+.markdown .md-img-alt {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-built_in,
+.hljs-type,
+.hljs-literal,
+.hljs-selector-tag {
+  color: var(--hl-keyword);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-symbol {
+  color: var(--hl-string);
+}
+
+.hljs-number,
+.hljs-variable,
+.hljs-template-variable {
+  color: var(--hl-number);
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-title.class_ {
+  color: var(--hl-title);
+}
+
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: var(--hl-comment);
+  font-style: italic;
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-params,
+.hljs-section {
+  color: var(--hl-attr);
+}

@@ -1,4 +1,4 @@
-import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, createEffect, on, For, onCleanup, onMount, Show } from "solid-js";
 import {
   getCardDetail,
   patchCard,
@@ -29,6 +29,7 @@ import {
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
 import { Sketch } from "./Sketch.tsx";
+import { Markdown } from "./Markdown.tsx";
 
 const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -187,6 +188,19 @@ export function CardDetail(props: {
   const saveTitle = liveSaver("title", title);
   const saveDescription = liveSaver("description", description);
 
+  const [editing, setEditing] = createSignal(false);
+  let descEl: HTMLTextAreaElement | undefined;
+  const startEdit = () => {
+    if (ro()) return;
+    setEditing(true);
+    requestAnimationFrame(() => descEl?.focus());
+  };
+  const stopEdit = () => {
+    setEditing(false);
+    void saveDescription();
+  };
+  createEffect(on(() => props.id, () => setEditing(false), { defer: true }));
+
   const onTitleInput = (v: string) => {
     setTitle(v);
     saveTitle();
@@ -312,18 +326,49 @@ export function CardDetail(props: {
             </header>
 
             <div class="card-main">
-              <label class="detail-label">Description</label>
-              <textarea
-                class="detail-description"
-                value={description()}
-                readOnly={ro()}
-                onFocus={() => (descFocused = true)}
-                onBlur={() => {
-                  descFocused = false;
-                  void saveDescription();
-                }}
-                onInput={(e) => onDescInput(e.currentTarget.value)}
-              />
+              <div class="detail-section-head">
+                <h3 class="detail-label">Description</h3>
+                <Show when={!ro() && !editing()}>
+                  <button type="button" class="detail-edit" onClick={startEdit}>Edit</button>
+                </Show>
+                <Show when={editing()}>
+                  <button type="button" class="detail-edit-done" onClick={stopEdit}>Done</button>
+                </Show>
+              </div>
+              <Show
+                when={editing()}
+                fallback={
+                  <Show
+                    when={description().trim() !== ""}
+                    fallback={
+                      <p class="detail-description-empty" onClick={startEdit}>
+                        {ro() ? "No description." : "No description. Click Edit to add one."}
+                      </p>
+                    }
+                  >
+                    <Markdown class="detail-description-view" text={description()} project={props.project} cardId={props.id} />
+                  </Show>
+                }
+              >
+                <textarea
+                  ref={descEl}
+                  class="detail-description"
+                  value={description()}
+                  readOnly={ro()}
+                  onFocus={() => (descFocused = true)}
+                  onBlur={() => {
+                    descFocused = false;
+                    void saveDescription();
+                  }}
+                  onInput={(e) => onDescInput(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      stopEdit();
+                    }
+                  }}
+                />
+              </Show>
 
               <h3 class="detail-label">Sketch</h3>
               <Sketch project={props.project} cardId={props.id} />
@@ -356,7 +401,7 @@ export function CardDetail(props: {
                           </button>
                         </Show>
                       </div>
-                      <div class="comment-text">{c.text}</div>
+                      <Markdown class="comment-text" text={c.text} project={props.project} cardId={props.id} />
                     </div>
                   )}
                 </For>
