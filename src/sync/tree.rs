@@ -4230,6 +4230,12 @@ mod tests {
             revokee.authorize_and_apply(m, &dc);
         }
         assert!(revokee.sign_local(lww("c.bin", b"c")).is_none(), "the revoked member is view-only");
+        let forged = MeshMsg::SignedSync(
+            DeviceKey::from_seed(&[3u8; 32]).sign_write(postcard::to_allocvec(&lww("c.bin", b"c")).unwrap()),
+        );
+        founder.authorize_and_apply(wire(&forged), &df);
+        member.authorize_and_apply(forged, &dm);
+        assert!(!df.join("c.bin").exists() && !dm.join("c.bin").exists(), "a revoked member's signed write is dropped");
         let v = founder.sign_mesh(lww("v.bin", b"v")).unwrap();
         revokee.authorize_and_apply(v, &dc);
         assert_eq!(std::fs::read(dc.join("v.bin")).unwrap(), b"v", "a link-holder still reads in Viewer");
