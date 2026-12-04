@@ -30,7 +30,7 @@ const SECURITY_TOOL: &str = "/usr/bin/security";
 /// `security find-generic-password`'s exit status for errSecItemNotFound.
 const SECURITY_NOT_FOUND: i32 = 44;
 
-/// A board dir's device signing seed (`load_or_create_device` in the binary).
+/// A board dir's device signing seed (`sync::mesh::load_or_create_device`).
 const DEVICE_FILE: &str = ".device";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

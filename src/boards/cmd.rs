@@ -11,7 +11,7 @@ use crate::boards::list::{
 };
 use crate::boards::meta::{clean_name, read_name, write_name_if_absent};
 use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
-use crate::sync::mesh::{decode_ticket, load_or_create_host};
+use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE};
 
 pub const RUN_STATUS_FILE: &str = "boards-run.json";
 
@@ -306,12 +306,14 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("{}", AddError::InvalidSlug(slug.clone()));
         return 2;
     }
-    if let Some(ref access) = flags.access {
-        if riftpipe_core::epoch::AccessMode::parse(access).is_none() {
-            eprintln!("[riftpipe] --access must be restricted, viewer or editor (got {access:?})");
+    let access = match flags.access.as_deref().map(|a| (a, riftpipe_core::epoch::AccessMode::parse(a))) {
+        None => None,
+        Some((_, Some(mode))) => Some(mode),
+        Some((a, None)) => {
+            eprintln!("[riftpipe] --access must be restricted, viewer or editor (got {a:?})");
             return 2;
         }
-    }
+    };
     let name_raw = flags.name.as_deref().unwrap_or(slug);
     let name = match clean_name(name_raw) {
         Ok(n) => n,
@@ -371,9 +373,20 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }
+    let minted = !host_resumes(&dir, false);
     if let Err(e) = load_or_create_host(&dir, false) {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
+    }
+    // A new board with access control gets its founder's trust state now, so `boards run`
+    // resumes it; an existing board keeps whatever trust log it has (or lacks).
+    if let (Some(mode), true) = (access, minted) {
+        if let Err(e) = found_restricted_host(&dir, mode) {
+            // Unfounded: drop the minted board, so a rerun mints and founds a new one.
+            let _ = std::fs::remove_file(dir.join(HOST_FILE));
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
     }
     if let Err(e) = list.save(&lp) {
         eprintln!("[riftpipe] boards: {e}");

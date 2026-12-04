@@ -465,6 +465,12 @@ same board. None of it ever syncs (dot-paths are machine-local):
   skipped, so a device revoked live stays revoked; re-authorize it live with
   `riftpipe grant`. A restricted host also keeps a high-water mark on line 3:
   the item count of its last `auth.state` save (next bullet).
+  `riftpipe boards host <slug> --access <mode>` mints the host file and, in the
+  same step, saves the founder's trust state a first host start would (this
+  `.device` as founder, the access setting, epoch 1, the mark), so the first
+  `boards run` resumes it like any restart. It founds only a host file it just
+  minted, never one already in the dir: an existing board without a trust log
+  stays refused.
 - **`<dir>/.riftpipe-sync/<hex topic>/auth.state`** (restricted CLI host or joiner):
   - It holds the trust log and the epoch announces this peer accepted, **never
     a raw epoch key**. Wraps are ciphertext to each recipient, and this device

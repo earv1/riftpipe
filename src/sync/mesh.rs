@@ -112,7 +112,7 @@ fn hex32(b: &[u8; 32]) -> String {
 }
 
 fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
+    if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -285,6 +285,64 @@ fn refuse(dir: &Path, why: &str) -> Result<()> {
          trust log could re-authorize a revoked device; rerun with --new-board to mint a new board/link",
         dir.display()
     )))
+}
+
+/// Load this device's persisted signing identity from `<dir>/.device` (a hex
+/// seed, sealed when `dir` holds the `secrets::MARKER_FILE`), or mint + store one.
+/// `.device` is a dot-file, so it stays machine-local and never syncs (the
+/// `hidden()` rule). The seed is secret: the file is owner-only. A file that
+/// exists but can't be read (a sealed one that won't open) is an error, never
+/// minted over.
+pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::identity::DeviceKey> {
+    use crate::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
+    use riftpipe_core::identity::DeviceKey;
+    let path = dir.join(".device");
+    if let Some(bytes) = read_secret_file(&path)? {
+        if let Some(seed) = std::str::from_utf8(&bytes).ok().and_then(|hex| parse_hex32(hex.trim())) {
+            return Ok(DeviceKey::from_seed(&seed));
+        }
+    }
+    let key = DeviceKey::generate();
+    write_secret_file(&path, hex32(&key.seed()).as_bytes(), is_sealed_dir(dir))?;
+    Ok(key)
+}
+
+/// `boards host --access <mode>`: found the board whose `<dir>/.riftpipe-host` was just
+/// minted — persist what a first `connect --accept --access <mode>` start persists: this
+/// `.device` as founder (Admin), the access setting, epoch 1, and the auth mark. The first
+/// `boards run` then resumes it like any restarted restricted host; a board whose trust log
+/// is lost later is still refused ([`check_restricted_resume`]). Only for a freshly minted host
+/// file: an existing board without a trust log must stay refused. Errs unless the result
+/// passes the resume check.
+pub fn found_restricted_host(dir: &Path, access: riftpipe_core::epoch::AccessMode) -> Result<()> {
+    let (_, secret) =
+        read_host(dir).map_err(anyerr)?.ok_or_else(|| anyerr(format!("{}/{HOST_FILE}: no host file", dir.display())))?;
+    let board = topic_from_secret(&secret);
+    let device = |dir: &Path| load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())));
+    let key = device(dir)?;
+    let genesis = key.genesis();
+    let mut founder = TreePeer::new();
+    founder.set_identity(key, true);
+    founder.set_board(board);
+    match founder.restore_auth(dir) {
+        AuthRestore::Absent if read_auth_mark(dir) > 0 => {
+            return refuse(dir, "its persisted trust log/epochs are gone, though it saved some before");
+        }
+        AuthRestore::Absent => {
+            founder.track_auth_mark();
+            founder.add_trust(genesis);
+            let _ = founder.access_at_startup(access, dir);
+            let _ = founder.startup(); // mints epoch 1
+            founder.save_auth(dir);
+        }
+        AuthRestore::Rejected(why) => return Err(anyerr(format!("{}: its trust log was rejected ({why})", dir.display()))),
+        AuthRestore::Restored { .. } | AuthRestore::Skipped => {}
+    }
+    let mut resumed = TreePeer::new();
+    resumed.set_identity(device(dir)?, true);
+    resumed.set_board(board);
+    let restore = resumed.restore_auth(dir);
+    check_restricted_resume(dir, true, &restore, resumed.founder(), resumed.device_id(), read_auth_mark(dir))
 }
 
 /// This board's remembered peers (`<dir>/.riftpipe-peers`), or an empty book
@@ -1229,6 +1287,43 @@ mod tests {
         load_or_create_host(&d, true).unwrap();
         assert_eq!(read_auth_mark(&d), 0, "--new-board starts a new mark");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// `found_restricted_host` (`boards host --access <mode>`) persists what a first host start
+    /// does, so a resume passes `check_restricted_resume`; with the trust log deleted afterwards
+    /// the resume is refused and founding again is refused too (the auth mark remembers it).
+    #[test]
+    fn a_founded_host_resumes_and_a_lost_trust_log_stays_refused() {
+        use riftpipe_core::epoch::AccessMode;
+        for mode in [AccessMode::Restricted, AccessMode::LinkViewer, AccessMode::LinkEditor] {
+            let d = dir(&format!("found-{}", mode.as_str()));
+            let (_, secret) = load_or_create_host(&d, false).unwrap();
+            let board = topic_from_secret(&secret);
+            found_restricted_host(&d, mode).unwrap();
+            assert!(read_auth_mark(&d) >= 2, "genesis + epoch 1 recorded");
+
+            let resume = |d: &Path| {
+                let mut p = TreePeer::new();
+                p.set_identity(load_or_create_device(d).unwrap(), true);
+                p.set_board(board);
+                let restore = p.restore_auth(d);
+                let ok = check_restricted_resume(d, true, &restore, p.founder(), p.device_id(), read_auth_mark(d));
+                (p, ok)
+            };
+            let (p, ok) = resume(&d);
+            ok.unwrap();
+            assert_eq!(p.mode(), mode, "the access setting is founded");
+            assert_eq!(p.epoch_held(), Some(1), "epoch 1 is minted and held");
+            assert_eq!(p.founder(), p.device_id());
+            found_restricted_host(&d, mode).unwrap(); // a founded board is left as is
+
+            std::fs::remove_file(crate::sync::auth_store::auth_path(&d, &board)).unwrap();
+            let err = resume(&d).1.expect_err("a lost trust log is refused");
+            assert!(err.to_string().contains("no persisted trust log"), "{err}");
+            assert!(found_restricted_host(&d, mode).is_err(), "never re-founded");
+            assert!(!crate::sync::auth_store::auth_path(&d, &board).exists());
+            std::fs::remove_dir_all(&d).ok();
+        }
     }
 
     /// Restoring an older copy of auth.state (from before a live revoke) is refused

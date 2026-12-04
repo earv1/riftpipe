@@ -236,7 +236,7 @@ async fn main() {
             match args.get(2) {
                 Some(dir) => {
                     let _ = std::fs::create_dir_all(dir);
-                    match load_or_create_device(std::path::Path::new(dir)) {
+                    match riftpipe::sync::mesh::load_or_create_device(std::path::Path::new(dir)) {
                         Ok(key) => {
                             let id: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
                             println!("{id}");
@@ -710,27 +710,6 @@ async fn connect_dial(
     res
 }
 
-/// Load this device's persisted signing identity from `<dir>/.device` (a hex
-/// seed, sealed when `dir` holds the `secrets::MARKER_FILE`), or mint + store one.
-/// `.device` is a dot-file, so it stays machine-local and never syncs (the
-/// `hidden()` rule). The seed is secret: the file is owner-only. A file that
-/// exists but can't be read (a sealed one that won't open) is an error, never
-/// minted over.
-fn load_or_create_device(dir: &std::path::Path) -> std::io::Result<riftpipe_core::identity::DeviceKey> {
-    use riftpipe::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
-    use riftpipe_core::identity::DeviceKey;
-    let path = dir.join(".device");
-    if let Some(bytes) = read_secret_file(&path)? {
-        if let Some(seed) = std::str::from_utf8(&bytes).ok().and_then(|hex| hex_to_32(hex.trim())) {
-            return Ok(DeviceKey::from_seed(&seed));
-        }
-    }
-    let key = DeviceKey::generate();
-    let hex: String = key.seed().iter().map(|b| format!("{b:02x}")).collect();
-    write_secret_file(&path, hex.as_bytes(), is_sealed_dir(dir))?;
-    Ok(key)
-}
-
 /// Parse 64 hex chars into a 32-byte array (a device id or a seed).
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -781,7 +760,7 @@ fn apply_auth(
         }
         return Ok(());
     }
-    let key = load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
+    let key = riftpipe::sync::mesh::load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
     let id_hex: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
     let genesis = key.genesis();
     peer.set_identity(key, true);

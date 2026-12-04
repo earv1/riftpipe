@@ -724,3 +724,132 @@ fn boards_join_reads_the_link_from_stdin_or_a_file() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `riftpipe <args>` (any verb) against this test's config dir and boards root.
+fn riftpipe_cmd(cfg: &Path, root: &Path, args: &[&str]) -> (String, String, Option<i32>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(args)
+        .env("RIFTPIPE_CONFIG_DIR", cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", root)
+        .output()
+        .unwrap();
+    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap(), out.status.code())
+}
+
+/// `boards run` in the background, its stdout+stderr in `log`.
+fn spawn_boards_run(cfg: &Path, root: &Path, log: &Path) -> std::process::Child {
+    let file = std::fs::File::create(log).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "run"])
+        .env("RIFTPIPE_CONFIG_DIR", cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", root)
+        .stdout(std::process::Stdio::from(file.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(file))
+        .spawn()
+        .unwrap()
+}
+
+/// Every `auth.state` under `<dir>/.riftpipe-sync/`.
+fn auth_states(dir: &Path) -> Vec<PathBuf> {
+    let Ok(boards) = std::fs::read_dir(dir.join(".riftpipe-sync")) else { return Vec::new() };
+    boards.filter_map(|e| e.ok()).map(|e| e.path().join("auth.state")).filter(|p| p.is_file()).collect()
+}
+
+/// A board made with `boards host <slug> --access restricted|editor` starts under `boards run`
+/// (tk_4112c200: it used to be refused for having no trust log): `boards host` founds it, so
+/// the first run resumes it. A `--restricted` joiner's request is approved by safety code with
+/// `riftpipe approve <slug> <code>` and then reads the board. The resume guard still holds: once
+/// the trust log is deleted, `boards run` refuses the board.
+#[test]
+fn a_new_restricted_board_starts_under_boards_run_and_approves_a_joiner() {
+    let base = temp_dir("restricted-host");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let x = root.join("x");
+
+    let (_, err, code) = boards(&cfg, &root, &["host", "x", "--access", "restricted"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let (_, err, code) = boards(&cfg, &root, &["host", "e", "--access", "editor"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(auth_states(&x).len(), 1, "boards host founded x's trust log");
+    assert_eq!(auth_states(&root.join("e")).len(), 1, "and e's");
+    assert!(x.join(".device").is_file());
+    std::fs::write(x.join("secret.md"), "# for members only\n").unwrap();
+
+    let log = base.join("run.log");
+    let mut child = spawn_boards_run(&cfg, &root, &log);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let wait = |what: &str, ok: &mut dyn FnMut() -> bool| {
+        while !ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting until {what}: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let state_of = |slug: &str| {
+        let text = std::fs::read_to_string(&status_path).ok()?;
+        let st = serde_json::from_str::<riftpipe::boards::cmd::RunStatus>(&text).ok()?;
+        st.boards.get(slug).cloned()
+    };
+    wait("x and e host (tickets written, status running)", &mut || {
+        root.join("x.ticket").is_file()
+            && root.join("e.ticket").is_file()
+            && state_of("x").is_some_and(|b| b.state == "running")
+            && state_of("e").is_some_and(|b| b.state == "running")
+    });
+
+    let (ticket, err, code) = boards(&cfg, &root, &["link", "x"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let (_, err, code) =
+        boards(&cfg, &root, &["join", ticket.trim(), "--as", "y", "--restricted", "--request-name", "Bob"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+
+    let mut request = None;
+    wait("x's host lists y's join request", &mut || {
+        let (out, _, code) = riftpipe_cmd(&cfg, &root, &["requests", "x", "--json"]);
+        request = (code == Some(0))
+            .then(|| serde_json::from_str::<serde_json::Value>(&out).ok())
+            .flatten()
+            .and_then(|v| v.as_array()?.first().cloned());
+        request.is_some()
+    });
+    let request = request.unwrap();
+    assert_eq!(request.get("name").and_then(|v| v.as_str()), Some("Bob"));
+    assert_eq!(request.get("device").and_then(|v| v.as_str()), Some(device_id(&cfg, &root.join("y")).as_str()));
+    assert!(!root.join("y/secret.md").exists(), "an unapproved joiner doesn't read the board");
+    let code_text = request.get("safety").and_then(|v| v.as_str()).unwrap().replace(' ', "");
+    let (out, err, code) = riftpipe_cmd(&cfg, &root, &["approve", "x", &code_text]);
+    assert_eq!(code, Some(0), "stdout: {out} stderr: {err}");
+    wait("the approved joiner reads x", &mut || root.join("y/secret.md").is_file());
+    let _ = child.kill();
+    let _ = child.wait();
+    let run_log = std::fs::read_to_string(&log).unwrap();
+    assert!(!run_log.contains("won't resume"), "no board was refused: {run_log}");
+
+    // The guard: x's trust log deleted after a run → boards run refuses x.
+    let states = auth_states(&x);
+    assert_eq!(states.len(), 1);
+    std::fs::remove_file(&states[0]).unwrap();
+    let _ = std::fs::remove_file(&status_path);
+    let mut child = spawn_boards_run(&cfg, &root, &log);
+    let mut error = None;
+    wait("boards run refuses x", &mut || {
+        error = state_of("x").filter(|b| b.state == "retrying").and_then(|b| b.error);
+        error.is_some()
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let error = error.unwrap();
+    assert!(error.contains("won't resume it") && error.contains("no persisted trust log"), "error: {error}");
+    assert!(auth_states(&x).is_empty(), "nothing re-founded the deleted trust log");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
