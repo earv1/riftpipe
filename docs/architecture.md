@@ -250,7 +250,7 @@ layout a native `riftpipe connect` working copy shows as real files.
 A board's peers (browser tabs and `riftpipe connect` CLIs) share one
 iroh-gossip topic. When one of them reloads or restarts, it comes back as the
 *same* peer on the *same* board: its key and board secret persist (localStorage,
-or `<dir>/.riftpipe-host`), and its per-path sync history persists in the
+or `<dir>/.riftpipe-host`; a CLI joiner's key in `<dir>/.riftpipe-endpoint`), and its per-path sync history persists in the
 never-synced `.riftpipe-sync/` dir and is restored before the mesh starts. A
 restricted peer likewise restores its trust log and verified epoch announces
 (`auth.state`) first, so a revoked device stays revoked. A swarm-wide `Hello` on
@@ -258,7 +258,9 @@ every `NeighborUp` makes a one-sided reconnect pull what the other side has and
 we lack. A neighbor that re-dials us after a same-key restart is swapped in
 silently by iroh-gossip (no NeighborDown/Up on our side); the restarted side's
 `Join` is answered (iroh-gossip ≥ 0.102), so it gets its NeighborUp and sends
-that `Hello`. Policy (backoff, peer book, link state) lives in `core::reconnect`;
+that `Hello`. A host nobody is connected to backs off its re-dials to 5 min (its
+joiners re-dial it every ≤16 s), and the native peer book drops ids unseen for 7
+days. Policy (backoff, peer book, link state) lives in `core::reconnect`;
 both drivers (`src/sync/mesh.rs`, `web/src/gossip.rs`) apply it.
 
 **Anti-entropy.** Between reconnects, any broadcast gossip drops is repaired
