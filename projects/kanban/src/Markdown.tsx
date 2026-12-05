@@ -61,6 +61,12 @@ export function Markdown(props: {
     const project = props.project;
     const cardId = props.cardId;
     const tasksEnabled = props.onToggleTask !== undefined;
+    // Rebuilding the HTML (after a tick, say) drops the focus: a keyboard user's focused box is
+    // focused again, by its index among the task items.
+    const active = document.activeElement;
+    const focusedTask = active instanceof HTMLInputElement && active.classList.contains("md-task-box") && el.contains(active)
+      ? active.dataset.task
+      : undefined;
     el.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src));
     const ac = new AbortController();
     const cleanups: (() => void)[] = [];
@@ -80,6 +86,7 @@ export function Markdown(props: {
     for (const box of el.querySelectorAll<HTMLInputElement>("input.md-task-box")) {
       box.setAttribute("aria-label", taskText(box));
       box.disabled = !tasksEnabled;
+      if (box.dataset.task === focusedTask) box.focus({ preventScroll: true });
     }
     const heading = props.description ? el.querySelector<HTMLElement>(".md-subtasks-heading") : null;
     const progress = subtaskProgress(src);

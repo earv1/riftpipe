@@ -132,6 +132,21 @@ try {
     if (await editing()) fail("ticking entered edit mode");
   });
 
+  await step("3c Space ticks the focused box and the focus stays on it, so Space again unticks it", async () => {
+    const focusedTask = () => p.evaluate(() => {
+      const a = document.activeElement;
+      return a?.matches(".detail-description-view input.md-task-box") ? a.dataset.task : null;
+    });
+    await view.locator("input.md-task-box").nth(2).focus();
+    await p.keyboard.press("Space");
+    await until("three ticked by Space", async () => (await cardMd(id))?.includes("- [x] three"));
+    if ((await focusedTask()) !== "2") fail(`after the tick the focus is on task ${await focusedTask()}`);
+    await p.keyboard.press("Space");
+    await until("three unticked by Space", async () => (await cardMd(id))?.includes("- [ ] three"));
+    if ((await focusedTask()) !== "2") fail(`after the untick the focus is on task ${await focusedTask()}`);
+    if (await editing()) fail("Space on a box entered edit mode");
+  });
+
   await step("4 a link click follows the link and doesn't edit", async () => {
     const popup = context.waitForEvent("page", { timeout: TIMEOUT });
     await view.locator("a", { hasText: "link" }).click();
