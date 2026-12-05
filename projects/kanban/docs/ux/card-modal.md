@@ -389,3 +389,75 @@ title) all exit 0.
 
 ### Still open (≥ 2)
 F6, F7, F8, F9, F10, F11, F13, F14 (all S2), N1 (S2).
+
+## Loop 2
+
+The S2s of reading and layout (F6–F11) and N1. Before = `loop-1/after` (copied to
+`/tmp/riftpipe-ux/card-modal/loop-2/before/`), after = `/tmp/riftpipe-ux/card-modal/loop-2/after/`.
+
+### Fixed
+- **F6 [S2]** → `--muted: #56637a` (`styles.css:7`, the value step 14 gives Classic): 6.07:1 on
+  #fff, 5.56:1 on #f4f5f7, 5.14:1 on #ebecf0 (was 4.52 / 4.15 / 3.83). A root token, so the board's
+  muted text gets it too.
+- **F7 [S2]** → `.markdown { font-size: 15px }` and `max-width: 36em` on its `p, ul, ol, blockquote`
+  (`styles.css:1037`, `:1047`); code, tables and images keep the column width so wide code scrolls
+  no more than before. Counted on `desktop-open.png`: paragraph four's full lines hold 79 and 75
+  characters (baseline: 111 at 14 px). A first try with `max-width: 75ch` on the whole block was ~709 px (the
+  `ch` of the UI font is wide) and changed nothing, so it was replaced.
+- **F8 [S2]** → description headings scale under the 1.25rem title: `h1 1.125rem`, `h2 1rem`,
+  `h3 .9375rem`, `h4–h6 .875rem` (`styles.css:1078`).
+- **F9 [S2]** → the Edit-mode button reads "Done editing" (`CardDetail.tsx:349`, class unchanged).
+- **F10 [S2]** → "Delete card" moved from the header to the end of `.card-side` (after History,
+  `CardDetail.tsx:558`), a quiet outlined button in `--muted` that turns `--danger` (new `:root`
+  token `#b3261e`, 6.54:1 on #fff) on hover and focus (`styles.css:487`). The `confirm()` stays.
+- **F11 [S2]** → × moved out of the header into `.card-modal-bar` (`CardDetail.tsx:285`). Above
+  640 px the bar is `display: contents` and × sits in the dialog's corner as before
+  (`styles.css:405`); at ≤ 640 px the bar is sticky at the top with the card background and a
+  bottom rule, × 40×40 (`styles.css:381`). A first try with a `position: fixed` round × covered the
+  comments' Delete buttons while scrolling (`loop-2` first run, `mobile-tile-2.png`), so the bar
+  replaced it.
+- **N1 [S2]** → `.attach-field` renders only for writers (`CardDetail.tsx:508`). **E2e changed:**
+  `card-images.mjs` step 7 now also checks the viewer has no `.attach-input`.
+- Also fixed on the way: × had no accessible name beyond "×"; it now has `aria-label="Close card"`
+  and `title="Close (Esc)"`. And **F16 [S1]**: × is now the first focusable element while the card
+  loads, so `showModal()` focuses it instead of the whole dialog; the 2 px ring around the entire
+  modal is gone (`kbd-00.png`: the ring is on ×).
+
+### Before → after
+| | before (`loop-1/after/summary.md`) | after (`loop-2/after/summary.md`) |
+| --- | --- | --- |
+| axe critical / serious, each viewport | 0 / 0 | 0 / 0 |
+| targets < 24 px (failing 2.5.8), desktop / tablet / mobile | 20 / 20 / 20 (0) | 20 / 20 / 19 (0) |
+| h-overflow in the dialog | 0 | 0 |
+| keyboard: steps without visible focus | 0 | 0 |
+| focus on open | the `<dialog>` | `button.drawer-close` |
+| console errors | 0 | 0 |
+| content height desktop / tablet / mobile | 1,873 / 2,542 / 2,891 px | 2,101 / 2,795 / 3,098 px |
+| mobile close button | scrolls away | stays in view |
+
+Shots compared side by side:
+- `desktop-open.png`: the description's h1 is visibly smaller than the title; prose wraps at
+  ~540 px; "Delete card" no longer sits next to ×, it is the last item in the side column, grey.
+- `tablet-edit.png`: the edit button reads "Done editing"; the card-state checkbox keeps "Done".
+- `mobile-open.png`, `mobile-tile-1..3.png`: a 48 px bar with × stays on top of every tile; the
+  comments' Delete buttons scroll under it instead of being covered.
+- Comment heads (`desktop-tile-1.png`): timestamps and Delete are darker (#56637a).
+
+### Regressed
+- Caught and fixed in this loop: with × outside `.card-modal-body`, the body (positioned, later in
+  the DOM) sat on top of it at desktop width, so × looked fine in the shots but a click hit the
+  body (`run-card-links.sh` step 5 timed out on `.drawer-close`). `.drawer-close` got `z-index: 1`
+  (`styles.css:413`); card-links passes.
+- Content is 228 / 253 / 207 px taller (15 px prose, the narrower measure); one more scroll tile at
+  no viewport. Accepted: reading comfort is the point of F7.
+- The mobile bar takes 48 px of every screen. Accepted for H3 (the only visible way out on a phone).
+
+### New findings
+- none of severity ≥ 2.
+
+### Checks
+`deno test src/`, `deno check src/index.tsx`; `run-card-modal.sh`, `run-card-markdown.sh`,
+`run-card-images.sh`, `run-card-links.sh`, `run-crud-smoke.sh` all exit 0 on the final build.
+
+### Still open (≥ 2)
+F13, F14 (S2).

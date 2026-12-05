@@ -4,11 +4,12 @@
   --card: #ffffff;
   --border: #dfe1e6;
   --text: #172b4d;
-  --muted: #6b778c;
+  --muted: #56637a;
   --accent: #0052cc;
   --backdrop: rgba(9, 30, 66, 0.5);
   --shadow-strong: rgba(9, 30, 66, 0.25);
   --link: #0052cc;
+  --danger: #b3261e;
   --code-bg: #ebecf0;
   --hl-keyword: #cf222e;
   --hl-string: #0a3069;
@@ -375,12 +376,41 @@ html:has(dialog.card-modal[open]) {
   .card-modal-body {
     padding: 1rem 1rem 1.5rem;
   }
+  /* The full-screen card scrolls for several screens and a phone has no Esc: × stays in view,
+     in a bar the content scrolls under (a floating × would cover the controls at the right). */
+  .card-modal .card-modal-bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    justify-content: flex-end;
+    padding: 0.25rem 0.5rem;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+  }
+  .card-modal .drawer-close {
+    position: static;
+    width: 2.5rem;
+    height: 2.5rem;
+  }
+  .card-modal-body {
+    padding-top: 0.75rem;
+  }
+  .card-modal .detail-title {
+    margin-right: 0;
+  }
+}
+
+/* Wider screens: no bar, × sits in the dialog's top corner (the dialog is its containing block). */
+.card-modal-bar {
+  display: contents;
 }
 
 .drawer-close {
   position: absolute;
   top: 0.75rem;
   right: 0.85rem;
+  z-index: 1; /* above .card-modal-body, which comes later and is positioned */
   border: none;
   background: transparent;
   font-size: 1.6rem;
@@ -454,14 +484,22 @@ html:has(dialog.card-modal[open]) {
   letter-spacing: 0.04em;
 }
 
+/* Last in the side column and quiet: it shows its danger only when hovered or focused. */
 .card-delete {
-  margin-left: auto;
-  color: #c9372c;
-  border: 1px solid #c9372c;
+  align-self: flex-start;
+  margin-top: 0.75rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
   background: none;
   border-radius: 4px;
   padding: 2px 8px;
   cursor: pointer;
+}
+
+.card-delete:hover,
+.card-delete:focus-visible {
+  color: var(--danger);
+  border-color: var(--danger);
 }
 
 .detail-label {
@@ -997,8 +1035,17 @@ html:has(dialog.card-modal[open]) {
 }
 
 .markdown {
+  font-size: 15px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+/* Prose keeps a readable measure (about 75 characters); code, tables and images use the column. */
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote {
+  max-width: 36em;
 }
 
 .markdown > :first-child {
@@ -1028,22 +1075,23 @@ html:has(dialog.card-modal[open]) {
   margin: 0.9rem 0 0.4rem;
 }
 
+/* Under the card title (1.25rem): a description's h1 must not read as a second title. */
 .markdown h1 {
-  font-size: 1.25rem;
+  font-size: 1.125rem;
 }
 
 .markdown h2 {
-  font-size: 1.1rem;
+  font-size: 1rem;
 }
 
 .markdown h3 {
-  font-size: 1rem;
+  font-size: 0.9375rem;
 }
 
 .markdown h4,
 .markdown h5,
 .markdown h6 {
-  font-size: 0.9rem;
+  font-size: 0.875rem;
 }
 
 .markdown code {

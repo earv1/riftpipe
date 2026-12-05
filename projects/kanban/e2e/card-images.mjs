@@ -207,7 +207,7 @@ try {
     if (r !== "revoked") throw new Error(`fetch(blob) gave ${r}`);
   });
 
-  await step("7 a viewer sees the image but gets no Edit or Insert", async () => {
+  await step("7 a viewer sees the image but gets no Edit, Insert or file picker", async () => {
     await setDial(a, "viewer");
     d = await joinView(browser, base + "#" + ticket, "D");
     await d.waitForSelector(".auth-status.view-only", { timeout: 40000 });
@@ -216,6 +216,7 @@ try {
     await waitWidth(d, 30000);
     if ((await d.locator(".detail-edit").count()) !== 0) throw new Error("viewer has Edit");
     if ((await d.locator(".attachment-insert").count()) !== 0) throw new Error("viewer has Insert");
+    if ((await d.locator(".attach-input").count()) !== 0) throw new Error("viewer has the file picker");
   });
 
   await step("8 no tracker hits, no attachment bytes over HTTP, remote image is a link", async () => {

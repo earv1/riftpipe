@@ -281,6 +281,12 @@ export function CardDetail(props: {
         downOnBackdrop = false;
       }}
     >
+      {/* The close button's bar: in the top corner, and kept in view on a phone (styles.css). */}
+      <div class="card-modal-bar">
+        <button class="drawer-close" type="button" aria-label="Close card" title="Close (Esc)" onClick={() => props.onClose()}>
+          ×
+        </button>
+      </div>
       <div class="card-modal-body">
         <Show
           when={!loading()}
@@ -298,9 +304,6 @@ export function CardDetail(props: {
             }
           >
             <header class="card-head">
-              <button class="drawer-close" type="button" onClick={() => props.onClose()}>
-                ×
-              </button>
               {/* A one-row textarea that grows with the title (field-sizing), so a long title wraps
                   instead of being cut off; Enter ends the edit. */}
               <textarea
@@ -333,11 +336,6 @@ export function CardDetail(props: {
                   Done
                 </label>
                 <span class="detail-column">{detail()?.column}</span>
-                <Show when={!ro()}>
-                  <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
-                    Delete card
-                  </button>
-                </Show>
               </div>
             </header>
 
@@ -348,7 +346,7 @@ export function CardDetail(props: {
                   <button type="button" class="detail-edit" onClick={startEdit}>Edit</button>
                 </Show>
                 <Show when={editing()}>
-                  <button type="button" class="detail-edit-done" onClick={stopEdit}>Done</button>
+                  <button type="button" class="detail-edit-done" onClick={stopEdit}>Done editing</button>
                 </Show>
               </div>
               <Show
@@ -507,39 +505,41 @@ export function CardDetail(props: {
                     );
                   }}
                 </For>
-                <div class="attach-field">
-                  <label class="attach-label" for="card-attach-input">Attach files</label>
-                  <input
-                    id="card-attach-input"
-                    class="attach-input"
-                    type="file"
-                    multiple
-                    onChange={(e) => {
-                      const input = e.currentTarget;
-                      const files = [...(input.files ?? [])];
-                      void (async () => {
-                        const notes: string[] = [];
-                        for (const f of files) {
-                          // Refuse before reading a file that can't sync anyway.
-                          const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
-                          if (tooLarge) {
-                            notes.push(tooLarge);
-                            continue;
+                <Show when={!ro()}>
+                  <div class="attach-field">
+                    <label class="attach-label" for="card-attach-input">Attach files</label>
+                    <input
+                      id="card-attach-input"
+                      class="attach-input"
+                      type="file"
+                      multiple
+                      onChange={(e) => {
+                        const input = e.currentTarget;
+                        const files = [...(input.files ?? [])];
+                        void (async () => {
+                          const notes: string[] = [];
+                          for (const f of files) {
+                            // Refuse before reading a file that can't sync anyway.
+                            const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
+                            if (tooLarge) {
+                              notes.push(tooLarge);
+                              continue;
+                            }
+                            try {
+                              const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                              if (!r.synced) notes.push(notSyncedNote(r.name));
+                            } catch (err) {
+                              notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
+                            }
                           }
-                          try {
-                            const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
-                            if (!r.synced) notes.push(notSyncedNote(r.name));
-                          } catch (err) {
-                            notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
-                          }
-                        }
-                        setAttachNotes(notes);
-                        input.value = "";
-                        void load();
-                      })();
-                    }}
-                  />
-                </div>
+                          setAttachNotes(notes);
+                          input.value = "";
+                          void load();
+                        })();
+                      }}
+                    />
+                  </div>
+                </Show>
                 <For each={attachNotes()}>{(n) => <div class="attach-note">{n}</div>}</For>
               </div>
 
@@ -553,6 +553,13 @@ export function CardDetail(props: {
                   {(ev) => <EventRow event={ev} viewer={props.viewer()} titleOf={props.titleOf} inCard={true} />}
                 </For>
               </ol>
+
+              {/* Destructive and rare: last, and quiet until hovered or focused. */}
+              <Show when={!ro()}>
+                <button class="card-delete" type="button" onClick={() => void onDeleteCard()}>
+                  Delete card
+                </button>
+              </Show>
             </aside>
           </Show>
         </Show>
