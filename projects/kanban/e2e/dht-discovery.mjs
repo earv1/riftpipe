@@ -50,6 +50,8 @@ try {
   await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
   const href = await a.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
+  // C opens the board link on this page's URL: the invite drops `?discovery=dht&pkarr=…`.
+  const cLink = url + "#" + (await a.evaluate(() => globalThis.riftpipe.boardLink()));
   console.log("share link:", href.slice(0, 90) + "...");
 
   console.log(`spawning: ${BIN} connect <href> ${NDIR} --discovery dht --pkarr-relay ${RELAY}`);
@@ -89,7 +91,7 @@ try {
   const c = await ctxC.newPage();
   const cLines = [];
   watchPage(c, "C", cLines);
-  await c.goto(href, { waitUntil: "load" });
+  await c.goto(cLink, { waitUntil: "load" });
   await c.waitForSelector(`text=${TITLE}`, { timeout: 90000 });
   console.log("C's [rendezvous] lines:", cLines.filter((l) => l.includes("[rendezvous]") || l.includes("[discovery]")));
   if (!cLines.some((l) => l.includes("[rendezvous] found"))) throw new Error("C never resolved the board record");

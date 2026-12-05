@@ -111,6 +111,11 @@ try {
   await solo.waitForTimeout(1500); // established solo host
   // Simulate pasting A's link into the address bar of the open tab.
   await solo.evaluate((t) => { location.hash = t; }, ticket);
+  // Its URL says ?b=my-board, which its list already has (its own board): the Add-board dialog
+  // asks for a label for A's board, prefilled with a free one.
+  await solo.waitForSelector(".add-board-dialog", { timeout: 20000 });
+  await solo.locator(".add-board-dialog button[type=submit]").click();
+  await solo.waitForURL(/[?&]b=my-board-2/, { timeout: 20000 });
   await solo.waitForTimeout(4000); // let the hashchange reconnect settle
   const soloCard = "SOLO-live-" + rnd();
   const t2 = `A-after-solo-` + rnd();
