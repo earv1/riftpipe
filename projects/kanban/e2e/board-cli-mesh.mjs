@@ -28,7 +28,7 @@ try {
 
   // The host has its ticket (its board link) once it has a relay address.
   await page.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
-  const href = await page.evaluate(() => location.href);
+  const href = await page.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
   console.log("share link:", href.slice(0, 60) + "...");
 
   // The CLI joins the share link — no signaling, straight onto the gossip mesh.

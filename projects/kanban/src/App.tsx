@@ -648,6 +648,8 @@ export function App() {
     (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
     // The live board's link, which the address bar no longer shows (console / e2e use).
     (globalThis as any).riftpipe.boardLink = () => liveLink();
+    // The Share dialog's invite to the live board (`?b=<slug>#<link>`).
+    (globalThis as any).riftpipe.shareLink = () => shareLink();
 
     // One subscription for every change to the synced tree — our own edits, a
     // peer's merged edit, or another tab in this profile. All funnel through the

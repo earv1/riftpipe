@@ -49,7 +49,7 @@ try {
   await a.goto(url, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
-  const href = await a.evaluate(() => location.href);
+  const href = await a.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
   console.log("share link:", href.slice(0, 90) + "...");
 
   console.log(`spawning: ${BIN} connect <href> ${NDIR} --discovery dht --pkarr-relay ${RELAY}`);

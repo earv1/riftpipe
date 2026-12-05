@@ -88,7 +88,7 @@ try {
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
   await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
-  const href = await a.evaluate(() => location.href);
+  const href = await a.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
   const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   console.log(`A hosting (${ticket.length}-char ticket)`);
 
