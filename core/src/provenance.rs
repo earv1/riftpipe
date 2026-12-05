@@ -54,6 +54,19 @@ pub struct PendingComp {
     /// [`content_fingerprint`] of the text right after the compensation: a restore that took the
     /// compensated FILE in as a fresh local edit (the record write was lost) still matches it.
     pub content: [u8; 32],
+    /// `held[path]` right after the compensation: the device's ops it accounted for.
+    pub ends: BTreeMap<String, u64>,
+}
+
+impl PendingComp {
+    /// Whether `doc` holds this compensation: its first op, or — the file landed but its record
+    /// didn't — exactly the compensated text over every op it accounted for. (The text alone
+    /// isn't enough: a doc restored from before the late ops arrived reads the same.)
+    pub fn landed_in(&self, doc: &crate::text::EgWalkerText) -> bool {
+        doc.knows(&self.agent, self.seq as usize)
+            || (content_fingerprint(&doc.content()) == self.content
+                && self.ends.iter().all(|(agent, end)| *end == 0 || doc.knows(agent, *end as usize - 1)))
+    }
 }
 
 /// The fingerprint a [`PendingComp`] keeps of a text (blake3 of its UTF-8 bytes).
@@ -149,6 +162,7 @@ mod tests {
                     agent: device_agent(&id(1), 9),
                     seq: 12,
                     content: content_fingerprint("hi"),
+                    ends: BTreeMap::from([("y".to_string(), 2u64)]),
                 }],
             }],
         };

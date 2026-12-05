@@ -1002,10 +1002,7 @@ impl Syncer {
                 if rolled.contains(&p.path) {
                     continue;
                 }
-                let durable = docs.get(&p.path).is_some_and(|d| {
-                    d.knows(&p.agent, p.seq as usize)
-                        || crate::provenance::content_fingerprint(&d.content()) == p.content
-                });
+                let durable = docs.get(&p.path).is_some_and(|d| p.landed_in(d));
                 if !durable {
                     mark.held.insert(p.path.clone(), p.prev);
                     rolled.insert(p.path);
@@ -1922,6 +1919,7 @@ impl Syncer {
                     agent: agent.clone(),
                     seq: first,
                     content,
+                    ends: ends.clone(),
                 });
             }
             mark.held.insert(path.to_string(), ends);
@@ -6427,6 +6425,7 @@ mod provenance_tests {
                         agent: agent.clone(),
                         seq: 0,
                         content: [0; 32],
+                        ends: BTreeMap::new(),
                     },
                     PendingComp {
                         path: P.into(),
@@ -6434,6 +6433,7 @@ mod provenance_tests {
                         agent,
                         seq: 999,
                         content: [0; 32],
+                        ends: BTreeMap::new(),
                     },
                 ],
             }],
@@ -6627,6 +6627,7 @@ mod provenance_tests {
         let (mut r, mut b, mut c) = board();
         r.set_compensator(false);
         r.mark_revoked(dev(3));
+        let rec_clean = r.durable(P).unwrap();
         let late = c.local_text(P, "world\n").unwrap();
         give(&mut b, vec![late]);
         give(&mut r, full(&b));
@@ -6674,5 +6675,17 @@ mod provenance_tests {
         let mark = &r4.late_marks().marks[0];
         assert!(mark.pending.is_empty());
         assert_eq!(mark.held[P], marks_after.marks[0].held[P]);
+
+        // Only a record from BEFORE the late ops survived: same text as the compensated one, but
+        // the compensation isn't there — it rolls back and runs again once the late ops return.
+        let mut r5 = peer(1, 50);
+        r5.restore(rec_clean, Some(b"hello world\n"), 0);
+        r5.set_late_marks(marks_after.clone());
+        r5.set_compensator(true);
+        r5.settle_late();
+        assert!(r5.late_marks().marks[0].pending.is_empty());
+        assert!(r5.late_marks().marks[0].held.get(P).is_none_or(|h| h.is_empty()));
+        give(&mut r5, full(&b));
+        assert_eq!(text(&r5), "hello world\n");
     }
 }
