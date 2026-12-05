@@ -467,6 +467,26 @@ html:has(dialog.card-modal[open]) {
   color: var(--muted);
 }
 
+.copy-card-link {
+  margin-left: auto;
+  padding: 0.2rem 0.6rem;
+  font: inherit;
+  font-size: 0.8rem;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.copy-card-link:hover,
+.copy-card-link:focus-visible {
+  color: var(--link);
+  border-color: var(--link);
+}
+.copy-card-link.copied {
+  color: var(--link);
+}
+
 .detail-column {
   font-size: 0.8rem;
   font-weight: 700;

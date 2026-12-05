@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   cardKey,
   cardSearch,
+  cardShareLink,
   eventInCardScope,
   eventInView,
   eventProject,
@@ -156,4 +157,14 @@ Deno.test("cardSearch", () => {
 Deno.test("viewSearch keeps the card param", () => {
   assert.equal(viewSearch("?b=a&card=tk_1", { kind: "board", project: "a" }), "?b=a&card=tk_1");
   assert.equal(viewSearch("?view=all&card=a%2Ftk_1", { kind: "all" }), "?view=all&card=a%2Ftk_1");
+});
+
+Deno.test("cardShareLink — ?b=<board>&card=<id> on the app's URL; its query and any fragment (a board link) dropped", () => {
+  assert.equal(cardShareLink("https://riftboard.rat-catfish.ts.net", "riftpipe", "tk_1b2c3d4e"), "https://riftboard.rat-catfish.ts.net/?b=riftpipe&card=tk_1b2c3d4e");
+  assert.equal(cardShareLink("http://127.0.0.1:8167/", "a-b", "tk_00000001"), "http://127.0.0.1:8167/?b=a-b&card=tk_00000001");
+  assert.equal(cardShareLink("https://x.example/app/?b=old&card=tk_00000002#secret", "new", "tk_00000003"), "https://x.example/app/?b=new&card=tk_00000003");
+  // It reads back as the card it names.
+  const link = new URL(cardShareLink("https://x.example/", "riftpipe", "tk_1b2c3d4e"));
+  assert.deepEqual(parseCardParam(link.search), { project: "riftpipe", id: "tk_1b2c3d4e" });
+  assert.equal(link.hash, "");
 });

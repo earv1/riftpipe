@@ -38,6 +38,7 @@ import {
   viewSearch,
   parseCardParam,
   cardSearch,
+  cardShareLink,
   cardKey,
   unionColumns,
   projectHue,
@@ -1241,6 +1242,7 @@ export function App() {
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
+          shareLink={wsMode ? undefined : cardShareLink(location.origin + location.pathname, c.project, c.id)}
         />}
       </Show>
     </Show>

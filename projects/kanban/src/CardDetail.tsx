@@ -109,8 +109,28 @@ export function CardDetail(props: {
   titleOf: (id: string) => string;
   /** View-only (a link-holder on a Viewer board): nothing here may write. */
   readOnly?: () => boolean;
+  /** This card's share link (no board secret in it): the "Copy link" button copies it. */
+  shareLink?: string;
 }) {
   const ro = () => props.readOnly?.() ?? false;
+  /** "Copied" shows for a moment after a copy. */
+  const [copied, setCopied] = createSignal(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(copiedTimer));
+  const copyLink = async () => {
+    const link = props.shareLink;
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+    } catch {
+      // No clipboard here (or it was refused): hand the link over to copy by hand.
+      prompt("Copy this card's link:", link);
+      return;
+    }
+    setCopied(true);
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => setCopied(false), 2000);
+  };
   /** The history events that can concern this card (its own board's). */
   const scopedEvents = () => historyEvents().filter((e) => eventInCardScope(e, props.project));
   const [detail, setDetail] = createSignal<CardDetailT | null>(null);
@@ -350,6 +370,18 @@ export function CardDetail(props: {
 
               <div class="detail-meta">
                 <span class="detail-column">{detail()?.column}</span>
+                <Show when={props.shareLink}>
+                  <button
+                    type="button"
+                    class="copy-card-link"
+                    classList={{ copied: copied() }}
+                    title="Copy a link to this card (it opens on devices that have this board)"
+                    onClick={() => void copyLink()}
+                  >
+                    {copied() ? "Copied ✓" : "Copy link"}
+                  </button>
+                  <span class="visually-hidden" role="status">{copied() ? "Link copied" : ""}</span>
+                </Show>
               </div>
             </header>
 

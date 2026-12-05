@@ -117,6 +117,18 @@ export function cardSearch(search: string, card: CardRef | null): string {
   return s ? `?${s}` : "";
 }
 
+/** Card `id`'s share link on board `project`: `<app>?b=<board>&card=<id>`, where `app` is the
+ *  app's URL (its query and fragment dropped). It names the board by its slug and never carries
+ *  the board's link (its secret): it opens the card on a device that already has the board. */
+export function cardShareLink(app: string, project: string, id: string): string {
+  const u = new URL(app);
+  u.search = "";
+  u.hash = "";
+  u.searchParams.set("b", project);
+  u.searchParams.set("card", id);
+  return u.href;
+}
+
 /** `board.md` text with its title (first non-empty `# ` heading) replaced — or prepended when it
  *  has none. Columns and any other lines are kept byte-for-byte. */
 export function retitleBoardMd(text: string, title: string): string {
