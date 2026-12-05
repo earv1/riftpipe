@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createBoard } from "./boardCore.ts";
+import { columnForDone, createBoard } from "./boardCore.ts";
+import { doneColumn, isDoneColumn } from "./boardFormat.ts";
 import { subdirFs } from "./boardFs.ts";
 import { isValidProjectSlug } from "./projects.ts";
 import { memFs } from "./memFs.ts";
@@ -131,10 +132,10 @@ Deno.test("deleteCard — removes card.md and row.toml", async () => {
   assert.deepEqual(remaining, []);
 });
 
-Deno.test("editCard — one row patch and one card.md write for a move, done, tags, title and an appended description", async () => {
+Deno.test("editCard — one row patch and one card.md write for done (a move to Done), tags, title and an appended description", async () => {
   const { fs, events, b } = mk();
   await b.initBoard("alpha", "Alpha");
-  const other = await b.addCard("alpha", "Doing", "other");
+  const other = await b.addCard("alpha", "Done", "other");
   const card = await b.addCard("alpha", "Todo", "a", { tags: ["ungroomed"], description: "Old." });
   const writes: string[] = [];
   const write = fs.write;
@@ -143,7 +144,6 @@ Deno.test("editCard — one row patch and one card.md write for a move, done, ta
   const out = await b.editCard("alpha", card.id, {
     title: "A",
     description: (d) => d + "\n\nMore.",
-    column: "Doing",
     done: true,
     addTags: ["p1"],
     removeTags: ["ungroomed"],
@@ -151,11 +151,12 @@ Deno.test("editCard — one row patch and one card.md write for a move, done, ta
   assert.deepEqual(writes, [`alpha/tickets/${card.id}/row.toml`, `alpha/tickets/${card.id}/card.md`]);
   assert.equal(fs.files.get(`alpha/tickets/${card.id}/card.md`), "# A\n\nOld.\n\nMore.\n");
   assert.deepEqual({ column: out.column, position: out.position, done: out.done, tags: out.tags }, {
-    column: "Doing", position: other.position + 1, done: true, tags: ["p1"],
+    column: "Done", position: other.position + 1, done: true, tags: ["p1"],
   });
-  assert.deepEqual(events.map((e) => e.kind), ["card.move", "card.check", "card.tag"]);
+  assert.match(fs.files.get(`alpha/tickets/${card.id}/row.toml`) as string, /column = "Done"\ndone = true\n/);
+  assert.deepEqual(events.map((e) => e.kind), ["card.move", "card.tag"]);
   await b.flushPendingEdits();
-  assert.deepEqual(events.slice(3).map((e) => e.data.field), ["title", "description"]);
+  assert.deepEqual(events.slice(2).map((e) => e.data.field), ["title", "description"]);
 });
 
 Deno.test("editCard — an unknown column or a bad tag throws with nothing written", async () => {
@@ -282,4 +283,58 @@ Deno.test("ticketsOf — uses current deps.fsOf(project) when it switches betwee
   writable = false;
   await assert.rejects(() => b.patchCard("alpha", card.id, { title: "Two" }), /ReadOnlyBoardError/);
   await assert.rejects(() => b.deleteCard("alpha", card.id), /ReadOnlyBoardError/);
+});
+
+Deno.test("doneColumn — the column named Done (any case), else the last", () => {
+  assert.equal(doneColumn(["Todo", "DONE", "Archive"]), "DONE");
+  assert.equal(doneColumn(["Backlog", "Now", "Shipped"]), "Shipped");
+  assert.equal(doneColumn([]), undefined);
+  assert.equal(isDoneColumn(["Todo", "Done"], "Done"), true);
+  assert.equal(isDoneColumn(["Todo", "Done"], "Todo"), false);
+});
+
+Deno.test("columnForDone — done picks the Done column, open leaves it for the first, a contradiction throws", () => {
+  const cols = ["Todo", "Doing", "Done"];
+  assert.equal(columnForDone(cols, "Doing", undefined, true), "Done");
+  assert.equal(columnForDone(cols, "Done", undefined, false), "Todo");
+  assert.equal(columnForDone(cols, "Doing", undefined, false), "Doing");
+  assert.equal(columnForDone(cols, "Todo", "Doing"), "Doing");
+  assert.equal(columnForDone(cols, "Todo", "Done", true), "Done");
+  assert.throws(() => columnForDone(cols, "Todo", "Doing", true), /Done column is “Done”/);
+  assert.throws(() => columnForDone(cols, "Todo", "Done", false));
+});
+
+Deno.test("patchCard / addCard — moving into the Done column sets the stored flag, out of it clears it; one card.move", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const card = await b.addCard("alpha", "Todo", "x");
+  const row = () => fs.files.get(`alpha/tickets/${card.id}/row.toml`) as string;
+  events.length = 0;
+  const done = await b.patchCard("alpha", card.id, { column: "Done", position: 1 });
+  assert.equal(done.done, true);
+  assert.match(row(), /done = true/);
+  assert.equal((await b.getCard("alpha", card.id))!.done, true);
+  await b.patchCard("alpha", card.id, { column: "Doing" });
+  assert.match(row(), /done = false/);
+  assert.deepEqual(events.map((e) => e.kind), ["card.move", "card.move"]);
+  // A title edit leaves the flag alone.
+  await b.patchCard("alpha", card.id, { title: "y" });
+  assert.match(row(), /done = false/);
+
+  const shipped = await b.addCard("alpha", "Done", "shipped");
+  assert.equal(shipped.done, true);
+  assert.match(fs.files.get(`alpha/tickets/${shipped.id}/row.toml`) as string, /done = true/);
+});
+
+Deno.test("getBoard — a stored done flag that disagrees with the column reads by the column, and isn't rewritten", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha", ["Backlog", "Now", "Shipped"]);
+  const card = await b.addCard("alpha", "Now", "x");
+  const path = `alpha/tickets/${card.id}/row.toml`;
+  const stale = (fs.files.get(path) as string).replace("done = false", "done = true");
+  fs.files.set(path, stale);
+  assert.equal((await b.getBoard("alpha")).cards[0].done, false);
+  assert.equal(fs.files.get(path), stale);
+  await b.moveCard("alpha", card.id, "Shipped"); // no "Done": the last column is
+  assert.equal((await b.getBoard("alpha")).cards[0].done, true);
 });

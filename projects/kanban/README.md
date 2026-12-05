@@ -68,6 +68,16 @@ riftpipe query board tickets --where column=Todo --sort position   # JSON lines
 ```
 See the planning & design docs in [`docs/`](docs/planned.md).
 
+### Done follows the column
+
+A card is done when it sits in the board's Done column: the column named
+"Done" (any case), else the last column. There is no done checkbox. Moving a
+card into that column (drag, `riftboard move`/`done`, `create --column`) writes
+`done = true` to its `row.toml`, and moving it out writes `done = false`, so
+older peers and row queries (`--where done=true`) agree; the app and
+`riftboard` read done from the column, so a card whose stored flag disagrees
+(written by an older version) shows by its column and isn't rewritten.
+
 ### Tags
 
 A tag is a row field: `tag-<name> = true` in `row.toml`; removing a tag deletes

@@ -64,6 +64,18 @@ export interface CardDetail extends Card {
 
 export const DEFAULT_COLUMNS = ["Todo", "Doing", "Done"];
 
+/** The board's Done column: the one named "Done" (any case), else the last; undefined when the
+ *  board has no columns. A card is done exactly when it sits there (`isDoneColumn`); the stored
+ *  `done` field follows each move (written so older peers and row queries agree) and is not read. */
+export function doneColumn(columns: string[]): string | undefined {
+  return columns.find((c) => c.toLowerCase() === "done") ?? columns[columns.length - 1];
+}
+
+/** Whether `column` is `columns`' Done column. */
+export function isDoneColumn(columns: string[], column: string): boolean {
+  return column === doneColumn(columns);
+}
+
 /** First markdown `# ` heading, trimmed; `null` if none. */
 export function firstHeading(text: string): string | null {
   for (const raw of text.split("\n")) {
@@ -172,15 +184,17 @@ function unquote(v: string): string {
   return out;
 }
 
-/** A card from its files' text (defaults for any missing/blank piece). */
-export function cardFromFiles(id: string, cardMdText: string, metaText: string, defaultColumn: string): Card {
+/** A card from its files' text on a board with `columns` (defaults for any missing/blank piece;
+ *  no column = the first). `done` comes from the column (`isDoneColumn`), not the stored flag. */
+export function cardFromFiles(id: string, cardMdText: string, metaText: string, columns: string[]): Card {
   const meta = parseMeta(metaText);
+  const column = meta.column ?? columns[0] ?? "Todo";
   return {
     id,
     title: firstHeading(cardMdText) ?? id,
-    column: meta.column ?? defaultColumn,
+    column,
     position: meta.position,
-    done: meta.done,
+    done: isDoneColumn(columns, column),
     tags: tagsFromRow(metaText),
   };
 }

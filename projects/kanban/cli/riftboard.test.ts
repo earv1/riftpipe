@@ -20,8 +20,7 @@ async function makeFixture(): Promise<Fixture> {
   await board.initBoard("beta", "Beta");
   const a1 = await board.addCard("alpha", "Todo", "a1", { tags: ["ungroomed"] });
   const a2 = await board.addCard("alpha", "Todo", "a2");
-  const a3 = await board.addCard("alpha", "Doing", "a3");
-  await board.patchCard("alpha", a3.id, { done: true });
+  const a3 = await board.addCard("alpha", "Done", "a3");
   const b1 = await board.addCard("beta", "Todo", "b1");
   return { dir, ids: { a1: a1.id, a2: a2.id, a3: a3.id, b1: b1.id } };
 }
@@ -194,16 +193,45 @@ Deno.test("riftboard move — row.toml column changes", async () => {
   });
 });
 
-Deno.test("riftboard done / reopen — row.toml done flag", async () => {
+Deno.test("riftboard done / reopen — move into the Done column and back to the first, the flag following", async () => {
   await withFixture(async ({ dir, ids }) => {
+    const rowOf = (id: string) => Deno.readTextFile(`${dir}/alpha/tickets/${id}/row.toml`);
     const { code } = await runCli(dir, ["done", "alpha", ids.a2, "--author", "agent-1"]);
     assert.equal(code, 0);
-    let row = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a2}/row.toml`);
-    assert.ok(row.includes("done = true"));
+    let row = await rowOf(ids.a2);
+    assert.ok(row.includes('column = "Done"') && row.includes("done = true"), row);
     const { code: code2 } = await runCli(dir, ["reopen", "alpha", ids.a2, "--author", "agent-1"]);
     assert.equal(code2, 0);
-    row = await Deno.readTextFile(`${dir}/alpha/tickets/${ids.a2}/row.toml`);
-    assert.ok(row.includes("done = false"));
+    row = await rowOf(ids.a2);
+    assert.ok(row.includes('column = "Todo"') && row.includes("done = false"), row);
+
+    // reopen leaves an open card where it is.
+    await runCli(dir, ["move", "alpha", ids.a2, "Doing", "--author", "agent-1"]);
+    await runCli(dir, ["reopen", "alpha", ids.a2, "--author", "agent-1"]);
+    assert.ok((await rowOf(ids.a2)).includes('column = "Doing"'));
+  });
+});
+
+Deno.test("riftboard move / create --column — the done flag follows the Done column", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const rowOf = (id: string) => Deno.readTextFile(`${dir}/alpha/tickets/${id}/row.toml`);
+    assert.equal((await runCli(dir, ["move", "alpha", ids.a1, "Done", "--author", "agent-1"])).code, 0);
+    assert.ok((await rowOf(ids.a1)).includes("done = true"));
+    assert.equal((await runCli(dir, ["list", "alpha", "--done", "--json"])).out.map((l) => JSON.parse(l).id).sort().join(), [ids.a1, ids.a3].sort().join());
+    assert.equal((await runCli(dir, ["move", "alpha", ids.a1, "Doing", "--author", "agent-1"])).code, 0);
+    assert.ok((await rowOf(ids.a1)).includes("done = false"));
+
+    const { out } = await runCli(dir, ["create", "alpha", "--title", "shipped", "--column", "Done", "--json", "--author", "agent-1"]);
+    const created = JSON.parse(out[0]);
+    assert.equal(created.done, true);
+    assert.ok((await rowOf(created.id)).includes("done = true"));
+
+    // A flag that disagrees with the column (an older peer's write) reads by column; nothing migrates.
+    const stale = (await rowOf(ids.a2)).replace("done = false", "done = true");
+    await Deno.writeTextFile(`${dir}/alpha/tickets/${ids.a2}/row.toml`, stale);
+    const shown = JSON.parse((await runCli(dir, ["show", "alpha", ids.a2, "--json"])).out[0]);
+    assert.equal(shown.done, false);
+    assert.equal(await rowOf(ids.a2), stale);
   });
 });
 
@@ -351,6 +379,7 @@ Deno.test("riftboard edit — a usage error or a bad tag writes nothing (no part
       [["--column", "Doing", "--title", "T", "--add-tag", "!!"], 1],
       [["--column", "Doing", "--add-tag", "x", "--remove-tag", "x"], 1],
       [["--title", "T", "--column", "Nope"], 1],
+      [["--title", "T", "--column", "Doing", "--done"], 1],
     ];
     for (const [flags, want] of cases) {
       const { code } = await runCli(dir, ["edit", "alpha", ids.a1, ...flags, "--author", "agent-1"]);

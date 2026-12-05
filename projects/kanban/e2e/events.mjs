@@ -1,5 +1,5 @@
 // End-to-end test of the library event log over the real sealed mesh:
-//   - the app's semantic events (card.create / card.check / comment.add) land;
+//   - the app's semantic events (card.create / card.move / comment.add) land;
 //   - the library's auto events (auth.claim/request/grant, mesh.merge) land;
 //   - per-device logs MERGE across peers — B's history includes A's events.
 import { chromium } from "playwright";
@@ -25,9 +25,9 @@ try {
   await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
   const ticket = await a.evaluate(() => location.hash.slice(1));
 
-  // App semantic events: create a card, check it, comment on it.
+  // App semantic events: create a card, move it into Done, comment on it.
   await addCard(a, "alpha");
-  await a.locator(".card", { hasText: "alpha" }).locator('input[type="checkbox"]').check();
+  await a.locator(".card", { hasText: "alpha" }).dragTo(a.locator(".column", { has: a.locator(".column-title", { hasText: "Done" }) }));
   await a.locator(".card .title-link", { hasText: "alpha" }).click();
   await a.waitForSelector(".drawer .add-comment textarea", { timeout: 8000 });
   await a.locator(".drawer .add-comment textarea").fill("first note");
@@ -38,7 +38,7 @@ try {
   await wait(300);
 
   let aEvents = await events(a);
-  for (const k of ["card.create", "card.check", "comment.add"]) {
+  for (const k of ["card.create", "card.move", "comment.add"]) {
     if (!aEvents.some((e) => e.kind === k)) fail(`A missing semantic event ${k}; have ${JSON.stringify(kinds(aEvents))}`);
   }
   const created = aEvents.find((e) => e.kind === "card.create");

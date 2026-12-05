@@ -116,12 +116,12 @@ try {
   if (!peer.who.includes(aShort) || peer.who.startsWith("You")) fail(`B should label A's row with ${aShort}, got ${JSON.stringify(peer.who)}`);
   console.log("✓ B sees A's event live, labelled", JSON.stringify(peer.who));
 
-  // 4. Check → "marked … done" on the peer.
-  await a.locator(".card", { hasText: "alpha" }).locator('input[type="checkbox"]').check();
-  if (!(await until(async () => (await rows(b, ".activity")).some((r) => r.what === "marked “alpha” done"), 15000))) {
-    fail(`B's Activity should show 'marked “alpha” done', got ${JSON.stringify(await rows(b, ".activity"))}`);
+  // 4. Move into Done (done follows the column) → "moved … to Done" on the peer.
+  await a.locator(".card", { hasText: "alpha" }).dragTo(a.locator(".column", { has: a.locator(".column-title", { hasText: "Done" }) }));
+  if (!(await until(async () => (await rows(b, ".activity")).some((r) => r.what === "moved “alpha” from Todo to Done"), 15000))) {
+    fail(`B's Activity should show 'moved “alpha” from Todo to Done', got ${JSON.stringify(await rows(b, ".activity"))}`);
   }
-  console.log("✓ B sees the check live");
+  console.log("✓ B sees the move into Done live");
 
   // 5. Rename via per-keystroke live saves → exactly one settled card.edit.
   const cardId = (await ev(a)).find((e) => e.kind === "card.create" && e.title === "alpha")?.id;
@@ -138,7 +138,7 @@ try {
   console.log("✓ 8 keystrokes coalesced into 1 card.edit (value alpha-renamed)");
 
   // 6. Per-card History in the drawer, newest first.
-  const expected = ["commented", "renamed to “alpha-renamed”", "marked done", "created in Todo"];
+  const expected = ["commented", "renamed to “alpha-renamed”", "moved from Todo to Done", "created in Todo"];
   await a.locator(".drawer .add-comment textarea").fill("hello history");
   await a.locator(".drawer .add-comment button").click();
   const aHist = await until(async () => {

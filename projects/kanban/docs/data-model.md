@@ -123,7 +123,7 @@ read, and is migrated to `row.toml` the first time the card is patched.
 ```toml
 column   = "doing"     # which column this card is in (a "move" edits this)
 position = "an"        # fractional index within the column (ordering)
-done     = false
+done     = false       # follows the column: written on every move (true in the Done column)
 tag-bug  = true        # tags are one bool field per tag: tag-<name> = true
 tag-p1   = true
 assignee = "ann"

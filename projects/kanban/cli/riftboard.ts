@@ -39,7 +39,7 @@ write (need --author / RIFTBOARD_AUTHOR):
          [--append TEXT | --append-file F | --append-stdin] [--section HEADING]
          [--add-tag T]… [--remove-tag T]… [--groomed | --ungroomed] [--column C] [--done | --open]
   move <board> <id> <column>
-  done <board> <id>     reopen <board> <id>
+  done <board> <id>     reopen <board> <id>   move into the Done column / from it to the first column
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
   comment <board> <id> (<text> | --file F | --stdin)
   attach <board> <id> <file> [--name N] [--no-link]   copy a file into the card's attachments; an image (png/jpg/gif/webp) is also shown at the end of the description
@@ -472,7 +472,9 @@ export async function run(argv: string[], io: Io): Promise<number> {
           await checkBoard(boardSlug);
           await card(boardSlug, id);
           await board.backfillBoardName(boardSlug);
-          const patched = await board.patchCard(boardSlug, id, { done: command === "done" });
+          // Done follows the column: `done` moves the card into the Done column, `reopen` moves it
+          // from there to the first column (a card already open stays where it is).
+          const patched = await board.editCard(boardSlug, id, { done: command === "done" });
           await printCard(boardSlug, patched);
           return 0;
         }

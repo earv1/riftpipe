@@ -27,12 +27,13 @@ try {
   if (!titles.includes("smoke card")) fail(`card not added, got ${JSON.stringify(titles)}`);
   console.log("✓ addCard wrote card.md + row.toml (card visible)");
 
-  // Toggle done via the checkbox (patchCard done=true).
-  await p.locator(".card", { hasText: "smoke card" }).locator('input[type="checkbox"]').check();
+  // Done follows the column: drag the card into Done (patchCard column=Done sets done = true).
+  await p.locator(".card", { hasText: "smoke card" }).dragTo(p.locator(".column", { has: p.locator(".column-title", { hasText: "Done" }) }));
   await wait(600);
   const doneClass = await p.locator(".card", { hasText: "smoke card" }).getAttribute("class");
   if (!doneClass?.includes("done")) fail(`card not marked done, class=${doneClass}`);
-  console.log("✓ patchCard done=true (card shows done)");
+  if (await p.locator(".card", { hasText: "smoke card" }).locator('input[type="checkbox"]').count()) fail("a tile has no done checkbox");
+  console.log("✓ moved into Done (card shows done, no checkbox)");
 
   // Open the detail drawer and add a comment (addComment).
   await p.locator(".card .title-link", { hasText: "smoke card" }).click();

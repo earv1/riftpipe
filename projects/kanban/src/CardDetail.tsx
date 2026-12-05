@@ -222,11 +222,6 @@ export function CardDetail(props: {
     saveDescription();
   };
 
-  const toggleDone = async (done: boolean) => {
-    if (ro()) return;
-    await patchCard(props.project, props.id, { done });
-  };
-
   const changeTags = async (add: string[], remove: string[]) => {
     if (ro()) return;
     try { await setTags(props.project, props.id, add, remove); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
@@ -329,15 +324,6 @@ export function CardDetail(props: {
               />
 
               <div class="detail-meta">
-                <label class="detail-done">
-                  <input
-                    type="checkbox"
-                    checked={detail()?.done ?? false}
-                    disabled={ro()}
-                    onChange={(e) => void toggleDone(e.currentTarget.checked)}
-                  />
-                  Done
-                </label>
                 <span class="detail-column">{detail()?.column}</span>
               </div>
             </header>

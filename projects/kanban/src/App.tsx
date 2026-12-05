@@ -688,12 +688,6 @@ export function App() {
       .filter((c) => c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)) && matchesTagFilter(c.tags, tagFilter()))
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
 
-  const toggleDone = async (card: ProjCard) => {
-    if (readOnly() || card.readonly) return;
-    // SSE round-trip (file write → watchFs → event) delivers the update.
-    await patchCard(card.project, card.id, { done: !card.done });
-  };
-
   // Drop a card into a column: move it (and append to the bottom of that column).
   const moveToColumn = async (key: string, col: string) => {
     if (readOnly()) return;
@@ -1121,15 +1115,6 @@ export function App() {
                         <div class="card-project">
                           <span class="project-tag" style={{ "--project-hue": String(projectHue(card.project)) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
-                      </Show>
-                      <Show when={!card.readonly}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Done: ${card.title}`}
-                          checked={card.done}
-                          disabled={readOnly()}
-                          onChange={() => toggleDone(card)}
-                        />
                       </Show>
                       <span
                         class="title title-link"

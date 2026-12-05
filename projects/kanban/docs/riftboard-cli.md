@@ -166,6 +166,13 @@ session).
 - create: `riftboard create <board> --title "…" --description-stdin < notes.md`
 - pick up a card: `riftboard move <board> <id> Doing`, then
   `riftboard comment <board> <id> "started"`, then `riftboard done <board> <id>`
+- done follows the column: a card is done when it sits in the board's Done
+  column (the column named "Done", any case, else the last column). `done`
+  moves the card there and `reopen` moves it from there back to the first
+  column (an open card stays put); `move`, `create --column` and `edit --column`
+  into or out of the Done column set or clear `done` the same way, and
+  `edit --done` / `--open` move the card like `done` / `reopen` (a `--column`
+  that contradicts them is an error)
 - attach a screenshot and show it in the card: `riftboard attach <board> <id> shot.png`
 - JSON for scripts: add `--json`, one object per line
 - the raw alternative: `riftpipe query ~/boards/<board> tickets --where tag-ungroomed=true`
@@ -176,7 +183,9 @@ riftboard uses the same files and formats as the web app:
 
 - `<board>/tickets/<id>/card.md` — title + description;
 - `<board>/tickets/<id>/row.toml` — column/position/done/tags, per-field merge
-  (tags are `tag-<name> = true`);
+  (tags are `tag-<name> = true`; `done` is written on every move to match the
+  column, and read from the column, so a stale flag from an older peer shows by
+  its column and is left as it is);
 - `<board>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;
 - `<board>/tickets/<id>/attachments/<name>` — written by `riftboard attach` (an image is also linked as `![name](attachments/name)` in `card.md`);
 - `<board>/riftpipe-board.toml` + `<board>/board.md` — written by `riftboard rename`
