@@ -69,7 +69,7 @@ periodic() {
   npm_deps
   for s in "$E2E"/run-*.sh; do
     name="$(basename "$s" .sh)"; name="${name#run-}"
-    case "$name" in repeat|shot-card-modal) continue ;; esac
+    case "$name" in repeat|shot-card-modal|suite) continue ;; esac
     t0=$SECONDS
     ( cd "$ROOT" && E2E_PREBUILT=1 timeout 900 bash "$s" ) >"$OUT/$name.log" 2>&1; rc=$?
     if [ "$rc" = 0 ]; then printf '%s\tpass\t%s\n' "$name" $((SECONDS - t0)) >>"$OUT/results.tsv"; echo "pass  $name"

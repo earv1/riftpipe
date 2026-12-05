@@ -20,7 +20,7 @@ echo "== starting coturn (TURN) + signaling =="
 NO_DTLS=""; case "$(turnserver --help 2>&1)" in *--no-dtls*) NO_DTLS="--no-dtls";; esac
 turnserver -n --lt-cred-mech --user "$TURN_USER:$TURN_PASS" --realm riftpipe \
   --listening-ip 127.0.0.1 --listening-port $TURNPORT --no-tls $NO_DTLS \
-  --allow-loopback-peers \
+  --allow-loopback-peers --no-cli \
   --min-port 49200 --max-port 49260 --log-file=/tmp/turn.log --simple-log --no-stdout-log >/dev/null 2>&1 &
 TURN=$!
 ./target/debug/riftpipe signal --port $SIGPORT >/tmp/relay-signal.log 2>&1 &
