@@ -1,5 +1,5 @@
-// The shared, live history store: the Activity panel and per-card History both
-// read this and nothing else — it never touches the board store, so event-log
+// The shared, live history store: the Activity panel, per-card History and the
+// tiles' staleness read this and nothing else — it never touches the board store, so event-log
 // changes (`events/` and every `<project>/events/`) never re-render the board
 // (`App.tsx`'s `watch` ignores them too).
 import { createSignal } from "solid-js";
@@ -36,10 +36,10 @@ function schedule(): void {
   }, REFRESH_DEBOUNCE_MS);
 }
 
-/** Start once, on first display (Activity panel or a card drawer): load the
- *  merged log and re-read (debounced) whenever it changes. Not started at app
- *  load — a peer nobody is looking at shouldn't re-read every log on every
- *  merge. */
+/** Start once: load the merged log and re-read (debounced) whenever it changes.
+ *  The board starts it after its first paint (the tiles' staleness reads it);
+ *  the Activity panel and a card drawer start it too. Not before a board is
+ *  live: reading the log would open a tree. */
 export function startHistory(): void {
   if (started) return;
   started = true;

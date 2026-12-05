@@ -281,6 +281,7 @@ export function App() {
     return next;
   };
   const [liveBoard, setLiveBoard] = createSignal<{ slug: string; topic: string } | null>(null);
+  let historyStarted = false;
   setBoards(liveBoard, (slug) => bySlug(boardList(), slug)?.topic ?? null);
   /** No board on this browser yet: the first-board form replaces the columns. */
   const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
@@ -330,6 +331,12 @@ export function App() {
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("loaded", true);
+      // The tiles' staleness reads the history store: start it once a board has painted (not
+      // before one is live: reading the log would open a tree).
+      if (!historyStarted) {
+        historyStarted = true;
+        requestAnimationFrame(() => setTimeout(startHistory, 0));
+      }
       if (open()) setDetailTick((x) => x + 1);
       const want = pendingCard;
       if (want !== null && !noAccess() && board.cards.some((c) => c.key === cardKey(want.project, want.id) && !c.readonly)) {
@@ -617,8 +624,6 @@ export function App() {
 
   onMount(() => {
     (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
-    // The tiles' staleness reads the history store: start it once the board has painted.
-    requestAnimationFrame(() => setTimeout(startHistory, 0));
 
     // One subscription for every change to the synced tree — our own edits, a
     // peer's merged edit, or another tab in this profile. All funnel through the
