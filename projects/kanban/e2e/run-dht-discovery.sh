@@ -18,9 +18,9 @@ export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-$(brew --prefix l
 export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-$(brew --prefix llvm)/bin/llvm-ar}"
 
 echo "== build wasm + bundle + native =="
-( cd projects/kanban/wasm && wasm-pack build --target web --out-dir pkg ) >"$LOGS/wasm.log" 2>&1 || { echo "wasm build failed"; tail -8 "$LOGS/wasm.log"; exit 1; }
-( cd projects/kanban && deno task build ) >"$LOGS/build.log" 2>&1 || { echo "bundle build failed"; tail -10 "$LOGS/build.log"; exit 1; }
-cargo build --quiet --bin riftpipe || exit 1
+[ -n "${E2E_PREBUILT:-}" ] || ( cd projects/kanban/wasm && wasm-pack build --target web --out-dir pkg ) >"$LOGS/wasm.log" 2>&1 || { echo "wasm build failed"; tail -8 "$LOGS/wasm.log"; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || ( cd projects/kanban && deno task build ) >"$LOGS/build.log" 2>&1 || { echo "bundle build failed"; tail -10 "$LOGS/build.log"; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || cargo build --quiet --bin riftpipe || exit 1
 
 echo "== serve dist on $PORT; pkarr relay on a free port (logs: $LOGS) =="
 ( cd projects/kanban && exec deno run -A npm:vite preview --port $PORT --strictPort ) >"$LOGS/preview.log" 2>&1 &

@@ -12,7 +12,7 @@ TURN_USER=testuser
 TURN_PASS=testpass
 ROOM="relay-$(openssl rand -hex 4)"
 
-cargo build --quiet --bin riftpipe || exit 1
+[ -n "${E2E_PREBUILT:-}" ] || cargo build --quiet --bin riftpipe || exit 1
 
 echo "== starting coturn (TURN) + signaling =="
 # Newer coturn (4.18) dropped --no-dtls (DTLS is off unless --dtls) and
