@@ -6,6 +6,7 @@ import { BOARD_NAME_FILE } from "../src/boardName.ts";
 import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
 import { appendSection, type Card } from "../src/boardFormat.ts";
 import { appendImageLink, isInlineImageName } from "../src/attachments.ts";
+import { addSubtask, findSubtask, parseSubtasks, setSubtaskDone } from "../src/subtasks.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
@@ -32,6 +33,7 @@ read:
        filters (all combine): --column C (repeat = any of)  --tag T / --no-tag T (repeat = all of)
                               --open | --done   --groomed (= --no-tag ungroomed) | --ungroomed
   show <board> <id>                       a card with its description and comments
+  subtask <board> <id>                    the card's subtasks (task items - [ ] / - [x]), numbered
 write (need --author / RIFTBOARD_AUTHOR):
   create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
          [--add-tag T]… [--groomed]       new card; tagged #ungroomed unless --groomed
@@ -42,6 +44,8 @@ write (need --author / RIFTBOARD_AUTHOR):
   done <board> <id>     reopen <board> <id>   move into the Done column / from it to the first column
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
   comment <board> <id> (<text> | --file F | --stdin)
+  subtask <board> <id> add <text>         add an open subtask at the end of the description's ## Subtasks (made if missing)
+  subtask <board> <id> done|undo <n|text> tick / untick subtask n (1-based) or the one whose text matches
   attach <board> <id> <file> [--name N] [--no-link]   copy a file into the card's attachments; an image (png/jpg/gif/webp) is also shown at the end of the description
   rename <board> --name N                 change a board's name (synced: every device sees it)
 
@@ -361,6 +365,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.out(`${boardSlug}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}`);
     io.out(`# ${detail.title}`);
     io.out(detail.tags.length ? `tags: ${detail.tags.map((t) => "#" + t).join(" ")}` : "tags: (none)");
+    io.out(detail.subtasks.total ? `subtasks: ${detail.subtasks.done}/${detail.subtasks.total}` : "subtasks: (none)");
     io.out(`updated: ${updated ?? "unknown"}`);
     io.out("");
     io.out(detail.description.trim() ? detail.description : "(no description)");
@@ -593,6 +598,43 @@ export async function run(argv: string[], io: Io): Promise<number> {
 
           await board.flushPendingEdits();
           await printShow(boardSlug, id);
+          return 0;
+        }
+        case "subtask": {
+          const [boardSlug, id, action, ...words] = rest;
+          if (!boardSlug || !id) throw new UsageError("subtask needs <board> <id> [add <text> | done <n|text> | undo <n|text>]");
+          const arg = words.join(" ").trim();
+          if (action !== undefined) {
+            if (!["add", "done", "undo"].includes(action)) throw new UsageError(`unknown subtask action "${action}" (add, done, undo)`);
+            if (!arg) throw new UsageError(action === "add" ? "subtask add needs <text>" : `subtask ${action} needs <n|text>`);
+            needAuthor();
+          }
+          await checkBoard(boardSlug);
+          const before = await card(boardSlug, id);
+          if (action !== undefined) {
+            // Checked against the card now (nothing written on a bad <n|text>), then applied to the
+            // description current when the edit runs, through the edit path a browser edit merges with.
+            if (action !== "add") findSubtask(parseSubtasks(before.description), arg);
+            const change = action === "add"
+              ? (cur: string) => addSubtask(cur, arg)
+              : (cur: string) => setSubtaskDone(cur, findSubtask(parseSubtasks(cur), arg), action === "done");
+            await board.backfillBoardName(boardSlug);
+            await board.editCard(boardSlug, id, { description: change });
+            await board.flushPendingEdits();
+          }
+          const items = parseSubtasks((await card(boardSlug, id)).description);
+          const done = items.filter((s) => s.done).length;
+          if (flags.json) {
+            io.out(JSON.stringify({
+              board: boardSlug,
+              id,
+              subtasks: { done, total: items.length },
+              items: items.map((s, i) => ({ n: i + 1, done: s.done, text: s.text })),
+            }));
+          } else {
+            io.out(`${boardSlug}/${id}  subtasks: ${items.length ? `${done}/${items.length}` : "(none)"}`);
+            items.forEach((s, i) => io.out(`${i + 1}. [${s.done ? "x" : " "}] ${s.text}`));
+          }
           return 0;
         }
         case "rename": {

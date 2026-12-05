@@ -76,12 +76,14 @@ export function sortCards(rows: CardRow[], by: SortBy, desc: boolean, columnOrde
   return out.reverse();
 }
 
-/** One line: `alpha/tk_1234abcd  [Todo]  ·  Fix login  #bug  #ungroomed` (✓ for done). */
+/** One line: `alpha/tk_1234abcd  [Todo]  ·  Fix login  [3/7]  #bug  #ungroomed` (✓ for done;
+ *  `[done/total]` only when the description has subtasks). */
 export function formatCardLine(r: CardRow): string {
-  return `${r.project}/${r.id}  [${r.column}]  ${r.done ? "✓" : "·"}  ${r.title}` + r.tags.map((t) => "  #" + t).join("");
+  const subtasks = r.subtasks.total > 0 ? `  [${r.subtasks.done}/${r.subtasks.total}]` : "";
+  return `${r.project}/${r.id}  [${r.column}]  ${r.done ? "✓" : "·"}  ${r.title}${subtasks}` + r.tags.map((t) => "  #" + t).join("");
 }
 
 /** The JSON shape of a card row. */
 export function cardJson(r: CardRow): Record<string, unknown> {
-  return { project: r.project, id: r.id, title: r.title, column: r.column, position: r.position, done: r.done, tags: r.tags, updated: r.updated };
+  return { project: r.project, id: r.id, title: r.title, column: r.column, position: r.position, done: r.done, tags: r.tags, subtasks: r.subtasks, updated: r.updated };
 }

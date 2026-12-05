@@ -173,6 +173,20 @@ session).
   into or out of the Done column set or clear `done` the same way, and
   `edit --done` / `--open` move the card like `done` / `reopen` (a `--column`
   that contradicts them is an error)
+- subtasks — the description's GitHub-style task items (`- [ ] item` /
+  `- [x] item`), usually under a `## Subtasks` heading; every task item counts:
+  - list them, numbered: `riftboard subtask <board> <id>`
+  - add one: `riftboard subtask <board> <id> add "write the parser"` (at the end
+    of the `## Subtasks` section, made at the end of the description if missing)
+  - tick / untick one: `riftboard subtask <board> <id> done 2` or
+    `riftboard subtask <board> <id> undo "parser"` — `<n>` is 1-based among the
+    task items; text matches an item's text exactly (any case), else the one item
+    containing it (two matches is an error: give the number)
+  - a change rewrites only that line of the description, through the same
+    edit path as `edit` (a browser edit made meanwhile survives), and logs a
+    `card.edit`, which also resets the card's staleness on the board
+  - progress: `show` prints `subtasks: 3/7`, `list` adds `[3/7]` after the
+    title, and `--json` carries `subtasks: {"done": 3, "total": 7}`
 - attach a screenshot and show it in the card: `riftboard attach <board> <id> shot.png`
 - JSON for scripts: add `--json`, one object per line
 - the raw alternative: `riftpipe query ~/boards/<board> tickets --where tag-ungroomed=true`

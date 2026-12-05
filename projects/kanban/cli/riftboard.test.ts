@@ -616,3 +616,125 @@ Deno.test("riftboard attach — --json output", async () => {
   });
 });
 
+
+/** The kinds of `author`'s events in board `slug`'s log, in order. */
+async function eventKinds(dir: string, slug: string, author: string): Promise<string[]> {
+  const device = await deviceIdFor(author, await installId({ HOME: dir }));
+  const log = await Deno.readTextFile(`${dir}/${slug}/events/${device}.jsonl`);
+  return log.trim().split("\n").map((l) => JSON.parse(l).kind);
+}
+
+Deno.test("riftboard subtask — add makes ## Subtasks, lists numbered, done/undo by number or text, logs card.edit", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const cardPath = `${dir}/alpha/tickets/${ids.a2}/card.md`;
+    await Deno.writeTextFile(cardPath, "# a2\n\nIntro.\n");
+    const author = ["--author", "agent-1"];
+    let r = await runCli(dir, ["subtask", "alpha", ids.a2, "add", "write", "the", "parser", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.deepEqual(r.out, [`alpha/${ids.a2}  subtasks: 0/1`, "1. [ ] write the parser"]);
+    assert.equal(await Deno.readTextFile(cardPath), "# a2\n\nIntro.\n\n## Subtasks\n\n- [ ] write the parser\n");
+    await runCli(dir, ["subtask", "alpha", ids.a2, "add", "render boxes", ...author]);
+    await runCli(dir, ["subtask", "alpha", ids.a2, "add", "ship", ...author]);
+
+    r = await runCli(dir, ["subtask", "alpha", ids.a2, "done", "2", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    r = await runCli(dir, ["subtask", "alpha", ids.a2, "done", "SHIP", ...author]);
+    assert.deepEqual(r.out, [`alpha/${ids.a2}  subtasks: 2/3`, "1. [ ] write the parser", "2. [x] render boxes", "3. [x] ship"]);
+    r = await runCli(dir, ["subtask", "alpha", ids.a2, "undo", "render", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.equal(
+      await Deno.readTextFile(cardPath),
+      "# a2\n\nIntro.\n\n## Subtasks\n\n- [ ] write the parser\n- [ ] render boxes\n- [x] ship\n",
+    );
+
+    // Listing needs no author and writes nothing; --json gives the items and the counts.
+    r = await runCli(dir, ["subtask", "alpha", ids.a2, "--json"]);
+    assert.equal(r.code, 0);
+    assert.deepEqual(JSON.parse(r.out[0]), {
+      board: "alpha",
+      id: ids.a2,
+      subtasks: { done: 1, total: 3 },
+      items: [
+        { n: 1, done: false, text: "write the parser" },
+        { n: 2, done: false, text: "render boxes" },
+        { n: 3, done: true, text: "ship" },
+      ],
+    });
+
+    // Agent progress resets staleness: every change is a card.edit in the author's log.
+    assert.deepEqual(await eventKinds(dir, "alpha", "agent-1"), ["card.edit", "card.edit", "card.edit", "card.edit", "card.edit", "card.edit"]);
+  });
+});
+
+Deno.test("riftboard subtask — changes only that item's line, so a browser edit elsewhere survives", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const cardPath = `${dir}/alpha/tickets/${ids.a1}/card.md`;
+    await Deno.writeTextFile(cardPath, "# a1\n\n## Subtasks\n\n- [ ] one\n- [ ] two\n");
+    const io: Io = {
+      env: { HOME: dir },
+      out: () => {},
+      err: () => {},
+      readStdin: () => Promise.resolve(""),
+      readFile: (p) => Deno.readTextFile(p),
+      readBytes: (p) => Deno.readFile(p),
+      readConfig: () => null,
+    };
+    // A browser edit synced in before the CLI runs: a new line and a ticked item.
+    await Deno.writeTextFile(cardPath, "# a1\n\nBrowser note.\n\n## Subtasks\n\n- [x] one\n- [ ] two\n");
+    assert.equal(await run(["--dir", dir, "subtask", "alpha", ids.a1, "done", "two", "--author", "agent-1"], io), 0);
+    assert.equal(await Deno.readTextFile(cardPath), "# a1\n\nBrowser note.\n\n## Subtasks\n\n- [x] one\n- [x] two\n");
+  });
+});
+
+Deno.test("riftboard subtask — errors: usage (code 2), a bad <n|text> (code 1, nothing written), no author", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const cardPath = `${dir}/alpha/tickets/${ids.a1}/card.md`;
+    await Deno.writeTextFile(cardPath, "# a1\n\n- [ ] write docs\n- [ ] write tests\n");
+    const before = await Deno.readTextFile(cardPath);
+    const author = ["--author", "agent-1"];
+    assert.equal((await runCli(dir, ["subtask", "alpha"])).code, 2);
+    assert.equal((await runCli(dir, ["subtask", "alpha", ids.a1, "frob", "x", ...author])).code, 2);
+    assert.equal((await runCli(dir, ["subtask", "alpha", ids.a1, "add", ...author])).code, 2);
+    assert.equal((await runCli(dir, ["subtask", "alpha", ids.a1, "done", ...author])).code, 2);
+    let r = await runCli(dir, ["subtask", "alpha", ids.a1, "done", "3", ...author]);
+    assert.equal(r.code, 1);
+    assert.match(r.err[0], /no subtask 3 \(there are 2\)/);
+    r = await runCli(dir, ["subtask", "alpha", ids.a1, "done", "write", ...author]);
+    assert.equal(r.code, 1);
+    assert.match(r.err[0], /matches subtasks 1, 2: give its number/);
+    r = await runCli(dir, ["subtask", "alpha", ids.a1, "done", "1"]);
+    assert.equal(r.code, 1);
+    assert.match(r.err.join("\n"), /author/);
+    assert.equal(await Deno.readTextFile(cardPath), before);
+    r = await runCli(dir, ["subtask", "alpha", "tk_nope", ...author]);
+    assert.equal(r.code, 1);
+  });
+});
+
+Deno.test("riftboard show / list / --json — subtask progress", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    await Deno.writeTextFile(`${dir}/alpha/tickets/${ids.a1}/card.md`, "# a1\n\n## Subtasks\n\n- [x] a\n- [x] b\n- [ ] c\n");
+    let r = await runCli(dir, ["show", "alpha", ids.a1]);
+    assert.ok(r.out.includes("subtasks: 2/3"), r.out.join("\n"));
+    r = await runCli(dir, ["show", "alpha", ids.a2]);
+    assert.ok(r.out.includes("subtasks: (none)"), r.out.join("\n"));
+    r = await runCli(dir, ["list", "alpha", "--column", "Todo"]);
+    assert.equal(r.out[0], `alpha/${ids.a1}  [Todo]  ·  a1  [2/3]  #ungroomed`);
+    assert.equal(r.out[1], `alpha/${ids.a2}  [Todo]  ·  a2`);
+    r = await runCli(dir, ["list", "alpha", "--column", "Todo", "--json"]);
+    assert.deepEqual(JSON.parse(r.out[0]).subtasks, { done: 2, total: 3 });
+    assert.deepEqual(JSON.parse(r.out[1]).subtasks, { done: 0, total: 0 });
+    r = await runCli(dir, ["show", "alpha", ids.a1, "--json"]);
+    assert.deepEqual(JSON.parse(r.out[0]).subtasks, { done: 2, total: 3 });
+  });
+});
+
+Deno.test("riftboard — edit, move and comment log events in the author's log (they reset staleness)", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const author = ["--author", "agent-2"];
+    await runCli(dir, ["edit", "alpha", ids.a1, "--title", "a1 renamed", ...author]);
+    await runCli(dir, ["move", "alpha", ids.a1, "Doing", ...author]);
+    await runCli(dir, ["comment", "alpha", ids.a1, "started", ...author]);
+    assert.deepEqual(await eventKinds(dir, "alpha", "agent-2"), ["card.edit", "card.move", "comment.add"]);
+  });
+});

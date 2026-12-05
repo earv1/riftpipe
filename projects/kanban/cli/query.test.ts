@@ -45,9 +45,10 @@ Deno.test("sortCards — updated: desc puts the newest first, asc the oldest fir
   assert.deepEqual(ids(asc), ["b1", "a1", "b2", "a2", "g1"]);
 });
 
-Deno.test("formatCardLine — exact string", () => {
+Deno.test("formatCardLine — exact string; [done/total] after the title only with subtasks", () => {
   assert.equal(formatCardLine(rows[0]), "alpha/a1  [Todo]  ·  Alpha One  #bug  #p1");
   assert.equal(formatCardLine(rows[2]), "beta/b1  [Doing]  ✓  Beta One  #bug");
+  assert.equal(formatCardLine({ ...rows[0], subtasks: { done: 3, total: 7 } }), "alpha/a1  [Todo]  ·  Alpha One  [3/7]  #bug  #p1");
 });
 
 Deno.test("cardJson — the card row's JSON shape", () => {
@@ -59,6 +60,7 @@ Deno.test("cardJson — the card row's JSON shape", () => {
     position: 0,
     done: false,
     tags: ["bug", "p1"],
+    subtasks: { done: 0, total: 0 },
     updated: "2024-01-02T00:00:00.000Z",
   });
 });

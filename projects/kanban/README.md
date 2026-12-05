@@ -78,6 +78,23 @@ older peers and row queries (`--where done=true`) agree; the app and
 `riftboard` read done from the column, so a card whose stored flag disagrees
 (written by an older version) shows by its column and isn't rewritten.
 
+### Subtasks and staleness
+
+Subtasks are GitHub-style task items in a card's description (`- [ ] item` /
+`- [x] item`), conventionally under a `## Subtasks` heading; every task item
+in the description counts (none inside code). The card view renders them as
+checkboxes: a writer ticks one and only that line of the description changes,
+through the same live-save path as typing, so a concurrent edit merges. A tile
+shows the progress (a thin bar and `3/7`), and so does the Subtasks heading in
+the card view. `riftboard subtask` lists, adds, ticks and unticks them
+([docs/riftboard-cli.md](docs/riftboard-cli.md)).
+
+A tile in any column but Done shows how long since the card last changed
+(`5d`) once that's more than 2 days, more strongly after 7. "Last changed" is
+the card's newest event in the board's synced history (create, edit, move,
+comment, tag, attachment; from any peer or `riftboard`); a card with no events
+shows none.
+
 ### Tags
 
 A tag is a row field: `tag-<name> = true` in `row.toml`; removing a tag deletes
