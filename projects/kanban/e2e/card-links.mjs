@@ -167,6 +167,35 @@ try {
     await noSecret(b, ticket);
   });
 
+  await step("7b a newer link for a board B joined, under another ?b=: it opens alpha and is stored", async () => {
+    // The same board on another address: its secret and host id, no relay address.
+    const other = ticket.slice(0, 128) + "00";
+    if (other === ticket) throw new Error("the test link should differ from the invite");
+    await b.goto(`${base}?b=elsewhere#${other}`, { waitUntil: "load" });
+    await b.waitForURL(/[?&]b=alpha(&|$)/, { timeout: TIMEOUT });
+    await hasTitle(b, "c1");
+    await noSecret(b, other);
+    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, other, { timeout: TIMEOUT });
+    const listed = await b.locator(".board-select option").evaluateAll((os) => os.map((o) => o.value).filter((v) => v.startsWith("b:")));
+    if (listed.join() !== "b:alpha") throw new Error(`expected only alpha on B's list, got ${listed.join()}`);
+    // Picking the same board keeps the link it is live on: no reconnect, no new entry.
+    const before = await b.evaluate(() => history.length);
+    await b.selectOption(".board-select", "b:alpha");
+    await b.waitForTimeout(1000);
+    if ((await boardLink(b)) !== other) throw new Error("picking alpha again reconnected on the old link");
+    if ((await b.evaluate(() => history.length)) !== before) throw new Error("picking the live board pushed an entry");
+    // A reload uses the stored (newer) link.
+    await b.reload({ waitUntil: "load" });
+    await hasTitle(b, "c2");
+    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, other, { timeout: TIMEOUT });
+    // The invite's link again: stored back, so B syncs with A on it.
+    await b.goto(`${base}?b=alpha#${ticket}`, { waitUntil: "load" });
+    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticket, { timeout: TIMEOUT });
+    await b.reload({ waitUntil: "load" });
+    await hasTitle(b, "c2");
+    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticket, { timeout: TIMEOUT });
+  });
+
   await step("8 the copied card link opens the card on a device that has the board", async () => {
     await b.goto(cardLink, { waitUntil: "load" });
     await drawerShows(b, "c1");

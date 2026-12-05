@@ -139,7 +139,8 @@ to the board:
 
 **The address bar never shows a board's link** (its secret). A link arriving in
 the hash — a first join, an invite from **Share** — is stored on the board list
-and then dropped from the URL (`history.replaceState`); the URL names the board by
+(a newer link for a board already listed replaces its stored one, unless this
+device hosts it) and then dropped from the URL (`history.replaceState`); the URL names the board by
 its slug, `?b=<slug>`, and a reload opens it from the list. **Share** still builds
 the full invite (`?b=<slug>#<link>`) from the stored link, keeping only the
 URL's `?discovery=` / `?pkarr=` (how to find the board's peers; card links keep

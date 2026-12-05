@@ -551,6 +551,9 @@ export function App() {
       } else {
         const known = byTopic(list, topic);
         if (known) {
+          // A joined board's newer link (another peer's address) replaces the stored one, so a
+          // reload and the switcher use it too. A board this device hosts keeps its own link.
+          if (!known.hosted && known.link !== hash) updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
           replaceRoute(known.slug);
           return { slug: known.slug, link: hash };
         }
