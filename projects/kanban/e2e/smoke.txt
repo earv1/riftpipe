@@ -1,0 +1,14 @@
+# The gate's smoke e2e (run-suite.sh smoke): single browser, no relays, no native binary. Specs quarantined in deploy/ci/quarantine.txt are skipped.
+crud-smoke
+card-modal
+card-markdown
+board-list
+multi-board
+tags
+board-isolation
+card-links
+artifact-links
+card-images
+subtasks
+themes
+quarantine

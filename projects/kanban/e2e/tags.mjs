@@ -2,7 +2,7 @@
 // view and the All view.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
-const PORT = process.env.PORT || "8165";
+const PORT = process.env.PORT || "8178";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
