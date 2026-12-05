@@ -967,14 +967,16 @@ impl Syncer {
         }
         let tag = crate::provenance::device_tag(&device);
         let mut held = BTreeMap::new();
+        let mut origins = BTreeMap::new();
         let tomb_docs = self.tombs.iter().filter_map(|(p, t)| t.doc.as_ref().map(|d| (p, d)));
         for (path, doc) in self.docs.iter().chain(tomb_docs) {
             let ends = doc.agent_seq_ends(&tag);
-            if !ends.is_empty() {
+            if let (false, Some((agent, seq))) = (ends.is_empty(), doc.origin()) {
                 held.insert(path.clone(), ends);
+                origins.insert(path.clone(), (agent, seq as u64));
             }
         }
-        self.late.marks.push(crate::provenance::LateMark { device, held, pending: Vec::new() });
+        self.late.marks.push(crate::provenance::LateMark { device, held, origins, pending: Vec::new() });
         self.late_dirty = true;
         true
     }
@@ -1914,17 +1916,27 @@ impl Syncer {
         applied
     }
 
+    /// `mark.held[path]` if it counts seqs in the doc of `origin` (see `LateMark::origins`).
+    fn held_for<'m>(
+        mark: &'m crate::provenance::LateMark,
+        path: &str,
+        origin: Option<&(String, u64)>,
+    ) -> Option<&'m BTreeMap<String, u64>> {
+        mark.held.get(path).filter(|_| origin.is_some() && mark.origins.get(path) == origin)
+    }
+
     /// One compensation pass over `path` (plan-provenance.md §2.3). `Some(delta)` when the doc changed.
     fn compensate(&mut self, path: &str) -> Option<SyncMsg> {
         if !self.compensator || self.late.marks.is_empty() {
             return None;
         }
         let doc = self.docs.get(path)?;
+        let origin = doc.origin().map(|(a, s)| (a, s as u64));
         let mut late = vec![false; doc.op_count()];
         let mut hit: Vec<(usize, BTreeMap<String, u64>)> = Vec::new();
         for (i, mark) in self.late.marks.iter().enumerate() {
             let tag = crate::provenance::device_tag(&mark.device);
-            if doc.flag_late(&tag, mark.held.get(path), &mut late) {
+            if doc.flag_late(&tag, Self::held_for(mark, path, origin.as_ref()), &mut late) {
                 hit.push((i, doc.agent_seq_ends(&tag)));
             }
         }
@@ -1938,7 +1950,7 @@ impl Syncer {
         let content = crate::provenance::content_fingerprint(&doc.content());
         for (i, ends) in hit {
             let mark = &mut self.late.marks[i];
-            let prev = mark.held.get(path).cloned().unwrap_or_default();
+            let prev = Self::held_for(mark, path, origin.as_ref()).cloned().unwrap_or_default();
             if changed {
                 mark.pending.push(crate::provenance::PendingComp {
                     path: path.to_string(),
@@ -1950,6 +1962,10 @@ impl Syncer {
                 });
             }
             mark.held.insert(path.to_string(), ends);
+            match &origin {
+                Some(o) => mark.origins.insert(path.to_string(), o.clone()),
+                None => mark.origins.remove(path),
+            };
         }
         self.late_dirty = true;
         if !changed {
@@ -6445,6 +6461,7 @@ mod provenance_tests {
             marks: vec![LateMark {
                 device: dev(3),
                 held: BTreeMap::from([(P.to_string(), BTreeMap::from([("y".to_string(), 5u64)]))]),
+                origins: BTreeMap::new(),
                 pending: vec![
                     PendingComp {
                         path: P.into(),
@@ -6491,6 +6508,29 @@ mod provenance_tests {
         r.late_record_saved(&r.durable(P).unwrap());
         assert!(r.late_marks().marks[0].pending.is_empty());
         assert!(r.take_late_dirty());
+    }
+
+    /// R holds C's own doc for P when it revokes C (the snapshot counts C's ops in it); then R
+    /// adopts B's independently created doc for P (an origin conflict), in which C — having adopted
+    /// it too — wrote late under the same agent, its seqs restarting at 0. The old doc's snapshot
+    /// must not hide them.
+    #[test]
+    fn an_adopted_doc_is_not_covered_by_the_replaced_docs_snapshot() {
+        let (mut r, mut b, mut c) = (peer(1, 1), peer(2, 2), peer(3, 3));
+        r.set_compensator(true);
+        give(&mut r, vec![c.local_text(P, "c\n").unwrap()]);
+        r.mark_revoked(dev(3));
+        assert_eq!(r.late_marks().marks[0].held[P].get(c.agent()).copied(), Some(2));
+        let doc_b = b.local_text(P, "b\n").unwrap();
+        c.set_defer_conflicts(true);
+        give(&mut c, vec![doc_b]);
+        assert_eq!(text(&c), "b\n");
+        c.local_text(P, "b\nevil\n").unwrap();
+        give(&mut b, full(&c));
+        assert_eq!(text(&b), "b\nevil\n");
+        r.set_defer_conflicts(true);
+        give(&mut r, full(&b));
+        assert_eq!(text(&r), "b\n");
     }
 
     fn has_text_delta(msgs: &[SyncMsg]) -> bool {

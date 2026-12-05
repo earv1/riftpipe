@@ -3520,6 +3520,7 @@ mod tests {
             marks: vec![riftpipe_core::provenance::LateMark {
                 device: [3; 32],
                 held: Default::default(),
+                origins: Default::default(),
                 pending: Vec::new(),
             }],
         };

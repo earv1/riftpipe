@@ -81,6 +81,10 @@ pub struct LateMark {
     /// Per text path: per agent of `device`, the seq END (exclusive) already accounted for.
     /// A missing path/agent means 0 (every op of that agent there is late).
     pub held: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Per path in `held`: the origin of the doc its seqs count in. A doc replaced at the path
+    /// (deleted then re-created, or an origin conflict adopting the other doc) restarts every
+    /// agent's seqs, so `held` for an older origin counts for nothing.
+    pub origins: BTreeMap<String, (String, u64)>,
     /// Oldest first.
     pub pending: Vec<PendingComp>,
 }
@@ -156,6 +160,7 @@ mod tests {
             marks: vec![LateMark {
                 device: id(3),
                 held,
+                origins: BTreeMap::from([("card.md".to_string(), ("n1".to_string(), 0u64))]),
                 pending: vec![PendingComp {
                     path: "card.md".into(),
                     prev: BTreeMap::from([("x".to_string(), 1u64)]),
@@ -174,7 +179,7 @@ mod tests {
     #[test]
     fn retain_revoked_drops_regranted_devices() {
         let (id3, id4) = (id(3), id(4));
-        let mark = |device| LateMark { device, held: BTreeMap::new(), pending: Vec::new() };
+        let mark = |device| LateMark { device, held: BTreeMap::new(), origins: BTreeMap::new(), pending: Vec::new() };
         let mut m = LateMarks { marks: vec![mark(id3), mark(id4)] };
         assert!(m.retain_revoked(|d| *d == id3));
         assert_eq!(m.marks.len(), 1);
