@@ -265,3 +265,44 @@ Port 53 plus `49.13.207.244:443` at a 16 s rhythm means the rejoin loop. 1900/53
    direct-path port mappings if it were disabled by default.
 3. *Everything else* (relay DNS at TTL, the 5 min full report and pkarr republish) is iroh's
    expected relay/NAT upkeep: ~25 sockets per board per 5 min. Leave it.
+
+## Step 3 follow-up — done: host backoff, peer-book pruning, joiner key, portmapper switch
+Owner call: make all four changes from "Possible changes" above.
+1. **A lonely host backs off.** `core::reconnect::Rejoin::with_max(HOST_REJOIN_MAX_MS)`: a CLI
+   host (`connect --accept`, `boards run` on a hosted board) with no neighbours re-dials its
+   book 2 s, 4 s, … doubling to 5 min. Any neighbour, or a change to the peer book (a new
+   peer, a prune), resets it. Joiners and browsers keep 1 s → 16 s: the host is their
+   bootstrap, and they are what makes a restarted host whole again.
+2. **The peer book ages out.** `.riftpipe-peers` now stores a last-seen time per id (v2;
+   a v1 file loads with every id "seen now", so nothing is dropped on upgrade). Ids not
+   seen for `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are pruned at session start and before
+   each re-dial. The board's founder (from `auth.state`) is never pruned.
+3. **A native joiner keeps its endpoint key** in `<dir>/.riftpipe-endpoint` (mode 0600,
+   sealed in a sealed dir; SECURITY.md), so its restarts add no new ids to the host's book.
+4. **`RIFTPIPE_PORTMAPPER=off`** disables iroh's portmapper on every endpoint riftpipe binds.
+   Default unchanged (on). The pod sets it (`deploy/riftboard.Dockerfile` comment; the chart
+   lives in the hal repo).
+
+**Measured** with the same `DYLD_INSERT_LIBRARIES` socket shim, release builds, 4 hosts side
+by side for 20 min, each `connect --accept` with a book of 16 never-online ids:
+A = before (`d83c4d6`), B = after, C = after + `RIFTPIPE_PORTMAPPER=off`, D = after with the
+16 ids last seen 8 days ago. Sockets per minute, minutes 9–19.5 (B and C at the 5 min cap):
+
+| host | total | DNS | HTTPS | portmapper | "re-joining" lines in 20 min |
+|---|---|---|---|---|---|
+| A before | 1021 | 1005 | 5.0 | 4.6 | 76 (every 16 s) |
+| B after | 172 | 157 | 10.3 | 4.4 | 11 |
+| C after, portmapper off | 203 | 189 | 13.0 | 0 | 11 |
+| D after, stale book | 15 | 6.2 | 3.8 | 4.6 | 0 (all 16 pruned at start) |
+
+(This Mac's resolver is Tailscale with an IPv4 and an IPv6 nameserver, so each `_iroh` TXT
+lookup is several UDP sockets; the counts are higher than hal's, the ratios are what matter.)
+HTTPS rises a little in B/C: with dials minutes apart, dns.iroh.link has closed the idle TLS
+connection, so each round opens a new one.
+
+**Not ours, left as is:** B still dials the dead ids about once a minute, between our 5 min
+rounds. That is iroh-gossip 0.103's own maintenance pass (`proto/hyparview.rs`
+`MAINTENANCE_INTERVAL` 5 s, `MAX_BACKOFF_PASSES` 12): a topic with no neighbours re-sends a
+Join to its last ≤ 8 join contacts once a minute, forever. Riftpipe can't tune it (the
+constants are private). Only pruning (D) removes those ids. A host whose book holds only
+live-but-offline devices pays that once-a-minute round until the ids age out after 7 days.
