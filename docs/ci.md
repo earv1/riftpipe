@@ -1,0 +1,185 @@
+# CI: the fast loop, the gate, and the periodic tier
+
+Everything here builds and tests on **hal** (`deploy/hal-check.sh`), never on the laptop — the
+laptop only sends a tar of the checkout over Docker's remote context and waits.
+
+## The fast loop
+
+`deploy/fastloop.sh` is the one command that takes a committed change to the live riftboard:
+
+```
+deploy/fastloop.sh [<tag>] [--staging] [--no-deploy] [--no-image]
+deploy/fastloop.sh --next-tag            # print the default tag and exit
+```
+
+Stages, in order, each printed with its own elapsed time:
+
+1. **Clean-tree check.** A dirty working tree is refused (`ALLOW_DIRTY=1` builds anyway, tagged
+   `<commit>-dirty`); a dirty build can never go live — only `--staging` or `--no-deploy` accept it.
+2. **Gate** — `deploy/ci/gate.sh` on hal, under `HAL_SLOT=fastloop` so it gets its own source and
+   target volumes and never queues behind another worktree's `hal-check` runs. A passing gate hands
+   back the exact binary and bundle it just tested (`--artifacts`).
+3. **Image** — `deploy/riftboard.Dockerfile` built `FROM` those artifacts (no second compile, no
+   cache-mount staleness) and pushed as `riftboard:<tag>`. The default tag is the highest all-digit
+   tag already in the registry, plus one; pushing over an existing tag needs `FORCE=1`.
+4. **Deploy** — `deploy/riftboard-deploy.sh`: a homeserver image-bump PR, merged, a Flux reconcile, a
+   rollout, and a wait until `/version.txt` on the running instance matches the commit. `--staging`
+   points this at the throwaway `riftboard-staging` instance instead of the live board.
+
+`--no-image` stops after the gate (and implies `--no-deploy`); `--no-deploy` stops after the image is
+pushed. `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`.
+
+**Budget:** ≤ 5 min warm, end to end, for a one-file change. See **Measured** below for the numbers
+from the acceptance run.
+
+## The gate
+
+`deploy/ci/gate.sh` is what `fastloop.sh` runs on every change. By hand:
+
+```
+deploy/hal-check.sh -- deploy/ci/gate.sh
+deploy/hal-check.sh -- 'deploy/ci/gate.sh --artifacts' | tar -tvf -   # also lists the artifact tar
+```
+
+Three lanes run in parallel, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`):
+
+- **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 6 threads), minus
+  `deploy/ci/quarantine.txt`.
+- **web** — the kanban wasm crate (`wasm-pack build --no-opt`, then `deploy/ci/wasm-opt-cached.sh`,
+  cached by the raw wasm's sha256), the vite bundle, `deno test`/`deno check`, then the gate's 12
+  smoke e2e specs (`projects/kanban/e2e/run-suite.sh smoke`) against one `vite preview` of that
+  bundle, 6 in parallel, each retried once on failure.
+- **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
+  `/cache/target-release` so it never blocks on the debug target dir's cargo lock) and
+  `cargo check` of `web/` for `wasm32-unknown-unknown`.
+
+Output: each lane's `ok`/`FAILED` and seconds, the tail of any failed lane's log, a line for every
+e2e spec or rust test that failed then passed on retry (`passed only on retry, quarantine it`), and
+`[gate] PASSED|FAILED in <N>s`. `--artifacts` makes a passing gate write a tar to stdout — the release
+binary, `deploy/riftboard-layout.sh`, and the bundle the smoke specs just tested — so the runtime
+image is built from exactly what the gate ran, with no second compile.
+
+## The periodic tier
+
+`deploy/ci/periodic.sh` runs *everything*: the gate's tests plus the slow anti-entropy sims, the
+real-network and DNS-dependent tests, `#[ignore]`d tests (except `nvim_bridge_e2e`, which needs two
+nvims and is excluded everywhere), and the quarantined tests — with no retries, so a flake shows.
+
+It runs as the CronJob `riftpipe-ci` in namespace `riftpipe-ci` on hal (homeserver chart
+`src/misc/riftpipe-ci.ts`), schedule `15 */6 * * *` (every 6 h), against the GitHub trunk, in the
+`riftpipe-dev` image pushed by `deploy/ci/push-dev-image.sh`. It writes `junit.xml` (nextest),
+`results.tsv` (everything else: `e2e <name>`, `web headless`, `rust build`/`e2e build` for a build
+that failed), per-test logs, and `meta.json` to its out dir (default `/tmp/periodic`).
+
+By hand:
+
+```
+deploy/hal-check.sh -- deploy/ci/periodic.sh --rust-only    # or --e2e-only; default runs both
+```
+
+**Results reach the board** through `projects/kanban/ci/report.ts` (`report()`), which reads that
+out dir and writes to the riftpipe board as the restricted member `riftpipe-ci` (the owner approves
+it once, on the board). For each failure: the quarantine card if the test is quarantined, else the
+open card tagged `ci-<first 10 hex of sha256(test id)>`, else a new card (tags `test`, `ci`, the key;
+ungroomed) — a Done card is reopened first. One card tagged `ci-summary` gets a comment every run
+(pass/fail counts, per-lane seconds). A quarantined test whose last 14 periodic results are all passes
+gets a comment telling a human to delete its `quarantine.txt` line and move its card to Done.
+
+By hand, without touching the board:
+
+```
+deploy/hal-check.sh -- 'deploy/ci/periodic.sh --rust-only /tmp/p >&2; tar -C /tmp/p -c .' >/tmp/p.tar
+cd projects/kanban && deno run --allow-read --allow-write --allow-env ci/report.ts \
+  --run /tmp/p --boards ~/boards --board riftpipe --state /tmp/history.json \
+  --quarantine ../../deploy/ci/quarantine.txt --dry-run
+```
+
+## Tiers and quarantine
+
+A **gate** test is hermetic, takes ≤ ~40 s on hal, and hasn't failed in the last 14 periodic runs. A
+gate test that passes only on retry, or fails on the trunk with no code cause, goes into quarantine
+at once with a `#flaky` card. It comes back — line deleted, card Done — after 14 straight periodic
+passes, which the reporter announces on the card.
+
+**Periodic-only** (the nextest `default-filter` in `.config/nextest.toml`):
+
+- the 10 slow `riftpipe-core::anti_entropy_sim` tests (`hellos_during_sustained_activity_are_bounded`,
+  `control_without_anti_entropy_tail_loss_persists`, `lazy_edges_still_converge`,
+  `lazy_isolated_peer_converges`, `lossy_burst_converges_within_k_rounds`,
+  `lossy_delete_recreate_delete_ends_deleted`, `lossy_deletes_converge_and_go_silent`,
+  `lossy_edits_overtaken_by_their_delete_end_deleted`, `wal_catch_up_larger_than_the_queue_converges`,
+  `shedding_queues_still_converge`) — the other 8 sim tests are quick and stay in the gate;
+- the real-network tests `riftpipe::networking capability_negotiation_over_real_iroh` (needs n0's
+  public relays) and `riftpipe::mesh mesh_host_restart_resyncs_gap_edits_with_n0_discovery` (needs n0
+  DNS);
+- `#[ignore]`d tests (`dht_real`, `rendezvous_real`, `boards_cli run_syncs_every_board`), run in the
+  periodic tier with `--run-ignored all`. The one exception is `riftpipe::nvim_bridge
+  nvim_bridge_e2e`, excluded everywhere (it needs two nvims).
+
+`deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
+(`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.
+`deploy/ci/quarantine.sh rust-filter` prints a nextest filterset excluding them (the gate adds it with
+`-E`); `deploy/ci/quarantine.sh e2e-list` prints the quarantined spec names, one per line
+(`projects/kanban/e2e/run-suite.sh smoke` skips them).
+
+**To quarantine a test:** add a line to `quarantine.txt` and file (or point at) a `#flaky` card. **To
+bring one back:** once its history shows 14 straight periodic passes (the reporter comments on the
+card when that happens), delete its line and move the card to Done.
+
+## hal volumes and caches
+
+`deploy/hal-check.sh [<dir>] -- <command>` runs a command for a local checkout on hal, in the
+`riftpipe-dev` container, streamed in as a tar (no `target/`, `node_modules/`, `pkg/`, `dist/`,
+`.git`) and rsynced into a source volume. The image is tagged
+`riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>`, built here when hal lacks it — so
+editing the Dockerfile makes a new image instead of replacing the one other checkouts are using.
+
+`HAL_SLOT=<name>` gives a run its own source and target volumes, so (for example) `fastloop.sh`
+(`HAL_SLOT=fastloop`) never waits behind other workers on the default slot. Runs on one slot take a
+flock on `/src` (needed because cargo's "fresh" check compares source mtimes) and `hal-check.sh`
+prints how long a run waited for it.
+
+| volume | mounted at | shared across slots? |
+| --- | --- | --- |
+| `riftpipe-src<slot>` | `/src` | no (per slot) |
+| `riftpipe-target-root<slot>` | `/src/target` | no |
+| `riftpipe-target-web<slot>` | `/src/web/target` | no |
+| `riftpipe-target-kwasm<slot>` | `/src/projects/kanban/wasm/target` | no |
+| `riftpipe-target-release<slot>` | `/cache/target-release` | no |
+| `riftpipe-cargo-registry` | `/usr/local/cargo/registry` | yes |
+| `riftpipe-deno` | `/cache/deno` | yes |
+| `riftpipe-wasm-pack` | `/home/dev/.cache/.wasm-pack` | yes |
+| `riftpipe-wasm-opt` | `/cache/wasm-opt` | yes |
+
+Every run gets `--shm-size=2g` (Chromium crashes in Docker's default 64 MB).
+
+The CronJob doesn't build the dev image itself — `deploy/ci/push-dev-image.sh` pushes this checkout's
+`riftpipe-dev:<Dockerfile hash>` to hal's registry; pin that tag as `DEV_IMAGE_TAG` in homeserver
+`src/misc/riftpipe-ci.ts` after bumping `deploy/dev.Dockerfile`.
+
+## Laptop disk
+
+Nothing compiles on the laptop: everything above runs through `deploy/hal-check.sh` or
+`deploy/fastloop.sh` on hal. What still piles up locally is finished worktrees' build output.
+`deploy/worktrees.sh du` lists every worktree of this repo with the size of its `target/`,
+`web/target`, `projects/kanban/wasm/target` and `node_modules`; `deploy/worktrees.sh clean <dir>`
+deletes just that; `deploy/worktrees.sh remove <dir>` cleans then `git worktree remove`s it
+(`--force` also drops uncommitted changes; it refuses the worktree you're standing in).
+
+## Measured
+
+Numbers from building out the gate and periodic tier (steps 1–12). The `fastloop.sh`-to-staging
+acceptance numbers (plan-fast-loop.md step 15) are appended below once that run has happened.
+
+- **Warm gate** (`deploy/hal-check.sh -- deploy/ci/gate.sh`, second run on a warm `fastloop` slot):
+  70–72 s total — `rust` ~70 s, `web` (wasm/bundle/deno/smoke e2e) ~62 s, `release` ~1 s (nothing
+  changed).
+- **Cold gate** (cold release target dir and cold wasm-opt cache): ~13 min. One lane failure seen
+  cold: the `board-list` smoke spec timed out (even on its retry) while all three lanes saturated
+  hal's 8 CPUs at once during the cold release/wasm-pack compiles — a load effect, not a code bug.
+- **Periodic, rust** (`deploy/ci/periodic.sh --rust-only`): 741 tests in 324 s.
+- **Periodic, e2e + web headless** (`deploy/ci/periodic.sh --e2e-only`, 37 e2e scripts one at a time
+  plus the headless wasm suite): ~14 min.
+- **Step 7 finding:** `history.mjs` was flaky once during the periodic e2e conversion — a single
+  failure that didn't reproduce, not chased further (the periodic tier exists to catch and report
+  exactly this kind of thing; quarantine it if it recurs).

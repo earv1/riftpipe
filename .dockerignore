@@ -1,4 +1,4 @@
-# Build context for deploy/*.Dockerfile — keep it small (it uploads from the Mac to hal's Docker).
+# Build context for docker builds from the repo root (none today: dev.Dockerfile builds from deploy/, riftboard.Dockerfile from the gate's artifacts).
 .git
 target
 **/target
