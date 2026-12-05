@@ -34,6 +34,9 @@ try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const requests = [];
   context.on("request", (req) => requests.push(req.url()));
+  // Playwright reports a CSP-blocked request too (then fails it with "csp"); it never leaves the page.
+  const cspBlocked = new Set();
+  context.on("requestfailed", (req) => { if (req.failure()?.errorText === "csp") cspBlocked.add(req.url()); });
   const p = await context.newPage();
   p.on("dialog", (d) => void d.accept());
 
@@ -96,7 +99,9 @@ try {
     if (!requests.some((u) => /\/assets\/highlight-[^/]*\.js/.test(u))) throw new Error("no request to /assets/highlight-*.js");
     const n = (sel) => view.locator(sel).count();
     if ((await n('a[href^="javascript"]')) !== 0) throw new Error("a javascript: link rendered");
-    if (!(await view.locator("a.md-link-inert").first().textContent())?.includes("evil")) throw new Error("evil link isn't inert");
+    // markdown-it's validateLink rejects javascript: outright, so it stays literal text, not a link.
+    if ((await view.locator("a", { hasText: "evil" }).count()) !== 0) throw new Error("the javascript: link became an <a>");
+    if (!(await view.textContent())?.includes("[evil](javascript:alert(1))")) throw new Error("the javascript: link isn't shown as text");
     if ((await n('a[href="https://example.invalid/page"][target="_blank"][rel~="noopener"]')) !== 1) throw new Error("the https link is missing or lacks target/rel");
     if ((await n("img")) !== 0) throw new Error("an <img> rendered");
     if ((await n(`a.md-remote-img[href="http://127.0.0.1:${T}/remote.png"]`)) !== 1) throw new Error("remote image isn't a plain link");
@@ -112,7 +117,8 @@ try {
     }, T);
     await p.waitForTimeout(1500);
     if (hits.length) throw new Error(`tracker got hits: ${hits.join(", ")}`);
-    const bad = requests.filter((u) => u.includes(`127.0.0.1:${T}`));
+    if (!cspBlocked.has(`http://127.0.0.1:${T}/csp.png`)) throw new Error("the CSP didn't block the probe image");
+    const bad = requests.filter((u) => u.includes(`127.0.0.1:${T}`) && !cspBlocked.has(u));
     if (bad.length) throw new Error(`requests went to the tracker: ${bad.join(", ")}`);
   });
 

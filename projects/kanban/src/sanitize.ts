@@ -51,6 +51,9 @@ export function sanitizeMarkdownHtml(html: string): string {
     ALLOWED_ATTR: MD_ATTR,
     ALLOW_DATA_ATTR: false,
     ALLOWED_URI_REGEXP: /^(?:https?:|mailto:)/i,
+    // DOMPurify tests every allowed attribute outside its URI-safe list against
+    // ALLOWED_URI_REGEXP, so these non-URL attributes would be dropped without this.
+    ADD_URI_SAFE_ATTR: ["target", "rel", "data-md", "data-lang", "data-attachment", "start"],
     FORBID_ATTR: ["src", "srcset", "style"],
   });
 }

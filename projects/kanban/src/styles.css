@@ -551,6 +551,14 @@ html:has(dialog.card-modal[open]) {
   color: #b04632;
 }
 
+.attachment-insert {
+  font-size: 11px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
 .attachment-delete {
   margin-left: auto;
   font-size: 11px;
@@ -1110,4 +1118,9 @@ html:has(dialog.card-modal[open]) {
 .hljs-params,
 .hljs-section {
   color: var(--hl-attr);
+}
+
+.markdown img.md-img-missing {
+  border: 1px dashed var(--border);
+  padding: 0.25rem;
 }

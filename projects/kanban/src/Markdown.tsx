@@ -1,9 +1,10 @@
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import { createRenderer, type HydrateContext, type MarkdownPlugin } from "./markdown.ts";
-import { codePlugin } from "./markdownPlugins.ts";
+import { readAttachment, watch } from "./api.ts";
+import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
 import { sanitizeMarkdownHtml } from "./sanitize.ts";
 
-export const CARD_PLUGINS: MarkdownPlugin[] = [codePlugin]; // step 7 prepends the attachment plugin
+export const CARD_PLUGINS: MarkdownPlugin[] = [attachmentImagePlugin({ read: readAttachment, watch }), codePlugin];
 const render = createRenderer(CARD_PLUGINS);
 
 export function Markdown(props: { text: string; project: string; cardId: string; class?: string }) {

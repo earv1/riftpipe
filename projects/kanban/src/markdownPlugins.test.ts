@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createRenderer } from "./markdown.ts";
-import { codePlugin } from "./markdownPlugins.ts";
+import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
 
 Deno.test("codePlugin.renderFence escapes code and includes data-lang only when non-empty", () => {
   assert.equal(
@@ -23,4 +23,23 @@ Deno.test("createRenderer([codePlugin]) routes fenced code blocks to codePlugin"
     out,
     '<pre class="md-code" data-md="code" data-lang="py"><code>print(1)\n</code></pre>\n',
   );
+});
+
+const stub = attachmentImagePlugin({ read: () => Promise.resolve(null), watch: () => () => {} });
+
+Deno.test("attachmentImagePlugin.resolveImage accepts only this card's inline images", () => {
+  assert.deepEqual(stub.resolveImage!("attachments/a.png"), { kind: "attachment", name: "a.png" });
+  assert.equal(stub.resolveImage!("https://x/a.png"), null);
+  assert.equal(stub.resolveImage!("attachments/a.svg"), null);
+});
+
+Deno.test("createRenderer with the attachment plugin renders src-less images and remote links", () => {
+  const render = createRenderer([stub, codePlugin]);
+  assert.ok(
+    render("![a](attachments/a.png)").includes(
+      '<img class="md-img" data-md="attachment" data-attachment="a.png" alt="a">',
+    ),
+  );
+  assert.equal(render("![a](attachments/a.png)").includes("src="), false);
+  assert.ok(render("![r](https://x/r.png)").includes('class="md-remote-img"'));
 });

@@ -12,6 +12,9 @@ import {
   addAttachment,
   deleteAttachment,
   readAttachment,
+  isInlineImageName,
+  mimeOf,
+  appendImageLink,
   attachmentTooLarge,
   notSyncedNote,
   sanitizeFileName,
@@ -31,20 +34,6 @@ import { EventRow } from "./ActivityPanel.tsx";
 import { Sketch } from "./Sketch.tsx";
 import { Markdown } from "./Markdown.tsx";
 
-const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
-
-function mimeOf(name: string): string {
-  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
-  const types: Record<string, string> = {
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    webp: "image/webp",
-  };
-  return types[ext] ?? "application/octet-stream";
-}
-
 /** One attachment: an image preview (for image types), a download link and a delete button.
  *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
  *  every board refresh, which would re-read every attachment per keystroke and flicker. */
@@ -53,6 +42,8 @@ function AttachmentView(props: {
   cardId: string;
   path: string;
   name: string;
+  canInsert: boolean;
+  onInsert: () => void;
   onDeleted: () => void;
 }) {
   const [url, setUrl] = createSignal<string | null>(null);
@@ -79,7 +70,7 @@ function AttachmentView(props: {
   });
   return (
     <div class="attachment">
-      <Show when={IMAGE_RE.test(props.name) && url()}>
+      <Show when={isInlineImageName(props.name) && url()}>
         {/* An undecodable image (kept locally, not synced) shows as just its name. */}
         <img class="attachment-img" src={url()!} alt={props.name} onError={(e) => (e.currentTarget.style.display = "none")} onLoad={(e) => (e.currentTarget.style.display = "")} />
       </Show>
@@ -87,6 +78,9 @@ function AttachmentView(props: {
         <a class="attachment-name" download={props.name} href={url() ?? undefined}>
           {props.name}
         </a>
+        <Show when={props.canInsert}>
+          <button class="attachment-insert" type="button" title="Show this image in the description" onClick={() => props.onInsert()}>Insert</button>
+        </Show>
         <button
           class="attachment-delete"
           type="button"
@@ -459,15 +453,20 @@ export function CardDetail(props: {
                   each={(detail()?.attachments ?? []).map((a) => a.path)}
                   fallback={<div class="attachments-empty">No attachments.</div>}
                 >
-                  {(path) => (
-                    <AttachmentView
-                      project={props.project}
-                      cardId={props.id}
-                      path={path}
-                      name={path.slice(path.lastIndexOf("/") + 1)}
-                      onDeleted={() => void load()}
-                    />
-                  )}
+                  {(path) => {
+                    const name = path.slice(path.lastIndexOf("/") + 1);
+                    return (
+                      <AttachmentView
+                        project={props.project}
+                        cardId={props.id}
+                        path={path}
+                        name={name}
+                        canInsert={!ro() && isInlineImageName(name)}
+                        onInsert={() => onDescInput(appendImageLink(description(), name))}
+                        onDeleted={() => void load()}
+                      />
+                    );
+                  }}
                 </For>
                 <input
                   class="attach-input"
