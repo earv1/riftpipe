@@ -302,6 +302,13 @@ Deno.test("columnForDone — done picks the Done column, open leaves it for the 
   assert.equal(columnForDone(cols, "Todo", "Done", true), "Done");
   assert.throws(() => columnForDone(cols, "Todo", "Doing", true), /Done column is “Done”/);
   assert.throws(() => columnForDone(cols, "Todo", "Done", false));
+  // Open goes to the first column that isn't Done, even when Done comes first.
+  assert.equal(columnForDone(["Done", "Todo", "Doing"], "Done", undefined, false), "Todo");
+  assert.equal(columnForDone(["Backlog", "Ship"], "Ship", undefined, false), "Backlog");
+  // A board whose only column is Done has nowhere to reopen a card to.
+  assert.throws(() => columnForDone(["Done"], "Done", undefined, false), /only column is its Done column “Done”/);
+  assert.throws(() => columnForDone(["Inbox"], "Inbox", undefined, false), /only column/);
+  assert.equal(columnForDone(["Done"], "Done", undefined, true), "Done");
 });
 
 Deno.test("patchCard / addCard — moving into the Done column sets the stored flag, out of it clears it; one card.move", async () => {

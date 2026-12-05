@@ -212,6 +212,27 @@ Deno.test("riftboard done / reopen — move into the Done column and back to the
   });
 });
 
+Deno.test("riftboard reopen — to the first column that isn't Done, even when Done comes first; an error on a Done-only board", async () => {
+  await withFixture(async ({ dir }) => {
+    const board = createBoard({ fsOf: (p) => denoFs(`${dir}/${p}`), boardId: () => "fixture", logEvent: async () => {} });
+    await board.initBoard("gamma", "Gamma", ["Done", "Todo", "Doing"]);
+    await board.initBoard("solo", "Solo", ["Done"]);
+    const g = await board.addCard("gamma", "Done", "g");
+    const s = await board.addCard("solo", "Done", "s");
+    const rowOf = (project: string, id: string) => Deno.readTextFile(`${dir}/${project}/tickets/${id}/row.toml`);
+
+    assert.equal((await runCli(dir, ["reopen", "gamma", g.id, "--author", "agent-1"])).code, 0);
+    const row = await rowOf("gamma", g.id);
+    assert.ok(row.includes('column = "Todo"') && row.includes("done = false"), row);
+
+    const before = await rowOf("solo", s.id);
+    const { code, err } = await runCli(dir, ["reopen", "solo", s.id, "--author", "agent-1"]);
+    assert.equal(code, 1);
+    assert.match(err.join("\n"), /only column is its Done column “Done”/);
+    assert.equal(await rowOf("solo", s.id), before);
+  });
+});
+
 Deno.test("riftboard move / create --column — the done flag follows the Done column", async () => {
   await withFixture(async ({ dir, ids }) => {
     const rowOf = (id: string) => Deno.readTextFile(`${dir}/alpha/tickets/${id}/row.toml`);
