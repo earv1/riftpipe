@@ -1,0 +1,307 @@
+# UX: the card pop-up
+
+The UX loops of `plan-card-view.md` Phase D. Scope: the card pop-up (`dialog.card-modal`,
+`src/CardDetail.tsx`, `src/Markdown.tsx`, the card rules in `src/styles.css`) and what it renders,
+nothing else on the board. One section per loop. Screenshots live outside the repo under
+`/tmp/riftpipe-ux/card-modal/<loop>/`; re-create them with `e2e/run-shot-card-modal.sh`
+(`OUT=<dir>`, optional `THEME=<id>` and `SCENES=card,board`).
+
+## Baseline
+
+### Scope
+- Users and primary task: a board member opens a card to read it, then edits the description,
+  comments or attaches a file. The action that counts: reading and acting on a card without losing
+  their place on the board. (Inferred from the plan; nobody has stated users.)
+- Template reviewed: the card pop-up, with a long card `tk_ux000001` (h1–h3, 6 paragraphs, a list, a
+  table, a quote, a `rust` and a `ts` fence with a 120-char line, a 200-char URL, an attached
+  `pic.png` shown inline, a remote image, tags `bug`/`ui`/`ungroomed`, 4 comments: one with code,
+  one 600 chars) and an empty card `tk_ux000002`.
+- Viewports: 1440×900 (desktop), 768×1024 (tablet), 390×844 (mobile). States shot: open, scroll
+  tiles, Edit mode, empty card, the inline image in view; keyboard walk at desktop. Light only
+  (dark arrives in Phase E). Writer (editor) role only.
+- Evidence: `/tmp/riftpipe-ux/card-modal/baseline/` (`summary.md`, `axe-<vp>.json`,
+  `targets-<vp>.json`, `overflow-<vp>.json`, `keyboard.json`, `<vp>-{open,tile-N,edit,empty,images}.png`,
+  `kbd-NN.png`, `kbd-esc.png`); F1's evidence in `/tmp/riftpipe-ux/card-modal/baseline-race/`.
+  Code at `fc478c3` (steps 1–8). Computed colours and sizes measured with Playwright on the same build.
+
+### Summary
+The pop-up reads well as a document: every markdown block renders, nothing overflows the dialog at
+any viewport, Esc/backdrop/Back close it and focus returns to the card. The worst problem is a data
+bug: closing a card while its description save is in flight and opening another card at once
+writes the first card's description into the second (F1, synced to everyone). For the primary task
+the layout is the next problem: an empty 728×455 sketch canvas sits between the description and the
+comments on every card (F3), Edit turns a long rendered description into a 160 px box that opens at
+its end (F4), and the mobile title is cut to its first 34 characters (F5). axe reports two
+violations on every viewport (unlabelled title and file input, a code scroller) (F2, F12).
+
+| Severity | Count |
+| --- | --- |
+| 4 catastrophe | 1 |
+| 3 major | 4 |
+| 2 minor | 9 |
+| 1 cosmetic | 3 |
+
+Primary task walkthrough (desktop, writer): board → click the card title (1 click) → read: the long
+card is 2 dialog-heights at 1440 (3 scroll tiles at 390) → **Edit** (1 click) → type in a 160 px box →
+**Done** (1 click) → scroll past the sketch to the comment box (the Comments heading is 1,775 px
+down the dialog) → type → **Comment** (1 click) → Esc. 4 clicks plus typing. It breaks at F4 (the
+editor loses the reader's place), F3 (comments hidden under an empty canvas) and, when the user
+moves on quickly, F1.
+
+Information load (desktop, long card): 7 blocks (header, Description, Sketch, Comments, Tags,
+Attachments, History), 30 Tab stops, one filled primary button (Comment) competing with a red
+outlined Delete card at the top, 5 different button looks (F14), and 4 of 5 History rows repeating
+the comments (F15).
+
+### Findings
+
+#### F1 [S4] A late description save lands in the next card that opens
+- Where: all viewports · `src/CardDetail.tsx:173` (`await patchCard(props.project, props.id, patch)`
+  in `liveSaver`) with `src/App.tsx:1166` (`<Show when={open()}>` passing `open()!.project` and
+  `open()!.id` as live getters)
+- Heuristic / standard: H5 Error prevention · data integrity
+- Problem: Done (and the textarea's blur) start a save loop that re-reads `props.project` and
+  `props.id` on every pass. After the modal closes these getters follow `open()`: `null` (the
+  `Cannot read properties of null (reading 'project')` page error, 3 per harness run) or the card
+  opened next, which then gets the old card's description. Repro: a card with a 3,300-char
+  description → Edit → Done → Esc → click another card at once; the other card's `card.md` became
+  `# Beta\n\nalpha text alpha text …` in 2 of 3 runs. It syncs to every member.
+- Evidence: `baseline-race/{desktop,tablet,mobile}-empty.png` (the first harness run opened the empty
+  card straight after Edit → Done → Esc: "An empty card" shows the long card's description),
+  `baseline-race/repro.mjs`; `baseline/summary.md` "console errors" (one per close after Edit).
+- Fix: bind each `CardDetail` to one card: `<Show when={open()} keyed>{(c) => <CardDetail project={c.project} id={c.id} … />}</Show>`
+  in `App.tsx`, so a closed or replaced instance keeps saving to its own card (and never reads
+  `null`). Add the repro to `e2e/card-modal.mjs`: Edit → Done → Esc → open another card at once →
+  its `card.md` is unchanged and no page error.
+- Affects: every card that is edited.
+
+#### F2 [S3] The title and the file picker have no accessible name; two fields are named only by placeholder
+- Where: all viewports · `.detail-title` (`CardDetail.tsx:291`), `.attach-input` (`:472`),
+  `.tag-input` (`:434`, placeholder "add tag…"), the add-comment textarea (`:407`, "Add a comment…")
+- Heuristic / standard: H6 · WCAG 4.1.2, 1.3.1, 3.3.2
+- Problem: axe `label` (critical) on `.detail-title` and `.attach-input` at every viewport; a screen
+  reader announces "edit text" for the card title. The tag and comment fields lose their only label
+  once the user types.
+- Evidence: `baseline/axe-desktop.json` (`label`, 2 nodes), same in `axe-tablet.json`, `axe-mobile.json`.
+- Fix: `aria-label="Card title"` on `.detail-title`; wrap `.attach-input` in a visible
+  `<label class="attach-label">Attach files …</label>`; `aria-label="Add a tag"` on `.tag-input` and
+  `aria-label="Add a comment"` on the comment textarea.
+- Affects: all cards.
+
+#### F3 [S3] An empty sketch canvas sits between the description and the comments on every card
+- Where: all viewports · `<Sketch>` at `CardDetail.tsx:368`; `.sketch-canvas` (`styles.css:505`,
+  `width: 100%; aspect-ratio: 16 / 10`)
+- Heuristic / standard: H8 Aesthetic and minimalist design · checklist Information load
+  (progressive disclosure)
+- Problem: the canvas is 728×455 px at 1440 and 358×224 at 390, plus a 7-control toolbar, whether or
+  not the card has a sketch. On the empty card the comment box starts at y = 802 of 900
+  (`desktop-empty.png`); on the long card the Comments heading is 1,775 px down the dialog
+  (`summary.md` layout; `desktop-tile-2.png`), 455 px of it blank canvas (`desktop-tile-1.png`).
+- Evidence: `baseline/desktop-empty.png`, `desktop-tile-1.png`, `desktop-tile-2.png`,
+  `mobile-empty.png`, `tablet-tile-1.png`.
+- Fix: in `CardDetail`, show Sketch as a disclosure: a `Sketch` button that mounts the toolbar and
+  canvas when clicked, and that starts open when the card already has strokes. (`e2e/sketch*.mjs`
+  then open it first.)
+- Affects: all cards, all viewports.
+
+#### F4 [S3] Edit turns a long description into a 160 px box that opens at its end
+- Where: all viewports · `.detail-description` (`styles.css:465`, `min-height: 160px`);
+  `startEdit` (`CardDetail.tsx:187`)
+- Heuristic / standard: H3 User control, H6 Recognition rather than recall · checklist "Rows are
+  sized to their content"
+- Problem: the rendered description is 1,079 px tall at 1440 (1,289 at 390); Edit replaces it with a 160 px
+  (7-line) textarea scrolled to the last lines ("![remote diagram](…)"), so the writer loses the
+  place they were reading and edits through a keyhole.
+- Evidence: `baseline/desktop-edit.png`, `tablet-edit.png`, `mobile-edit.png` vs `desktop-open.png`.
+- Fix: `.detail-description { field-sizing: content; min-height: 160px; max-height: 70dvh; }` (grows
+  with the text; browsers without `field-sizing` keep 160 px and the resize handle), and in
+  `startEdit` focus with `descEl.setSelectionRange(0, 0)` and `descEl.scrollTop = 0`.
+- Affects: every card with more than ~7 lines of description.
+
+#### F5 [S3] On a phone the card title is cut to its first 34 characters
+- Where: mobile 390 (wider viewports cut longer titles the same way) · `.detail-title` is a one-line `<input>`
+  (`CardDetail.tsx:291`, `styles.css:403`)
+- Heuristic / standard: content truth · H1 / H8
+- Problem: the 65-char fixture title shows as "Card pop-up review fixture: a long" with no ellipsis
+  (613 px of text in a 316 px field, `summary.md` layout); the rest is reachable only by focusing
+  the input and moving the caret.
+- Evidence: `baseline/mobile-open.png`, `mobile-edit.png`, `mobile-empty.png` (short title, fine).
+- Fix: make the title `<textarea class="detail-title" rows="1">` with
+  `field-sizing: content; resize: none; overflow: hidden` and Enter = blur (no newlines); the e2e
+  read `.detail-title` `.value`, which a textarea keeps.
+- Affects: cards with titles over ~34 chars on phones.
+
+#### F6 [S2] Muted text on the grey blocks is under 4.5:1
+- Where: all viewports · `--muted #6b778c` (`styles.css:7`) on `--bg #f4f5f7`: `.comment-ts` 12px,
+  `.comment-delete` 11px, `.attachment-insert` / `.attachment-delete` 11px, History `.event-when` 12px
+- Heuristic / standard: WCAG 1.4.3
+- Problem: 4.15:1 (needs 4.5:1). On white, `.detail-label` (12px bold), `.detail-done`,
+  `.drawer-close` and the blockquote are 4.52:1, just over. axe reported no `color-contrast`
+  violation (1 node "incomplete"), so this was measured from computed styles, not taken from axe.
+- Evidence: `baseline/desktop-tile-2.png` (comment heads), `desktop-open.png` (History, attachment
+  row); measured `rgb(107,119,140)` on `rgb(244,245,247)`.
+- Fix: `--muted: #56637a` in `:root` (6.07:1 on #fff, 5.56:1 on #f4f5f7, 5.14:1 on #ebecf0; the
+  value step 14 gives Classic).
+- Affects: all cards.
+
+#### F7 [S2] Description text runs 111 characters a line at 14 px
+- Where: desktop 1440 · `.detail-description-view` in `.card-main` (728 px); body `font-size: 14px`
+  (`styles.css:31`), `.markdown` line-height 1.5 (`styles.css:970`)
+- Heuristic / standard: checklist Type and layout (50–75, at most 80 characters; body ≥ 16px) ·
+  WCAG 1.4.8 (AAA) as the guide
+- Problem: measured 111 characters per line at 14 px in the description at 1440; the 600-char
+  comment wraps the same way.
+- Evidence: `baseline/desktop-open.png` (paragraph four), `desktop-tile-2.png` (long comment).
+- Fix: `.markdown { font-size: 15px; max-width: 75ch; }` (75ch at 15 px ≈ 600 px: about 75 characters;
+  code blocks and tables inside follow the same width).
+- Affects: desktop; tablet (664 px column) is about 100 characters.
+
+#### F8 [S2] A markdown h1 is as big as the card title
+- Where: all viewports · `.markdown h1` 1.25rem / 600 (`styles.css:1002`) = `.detail-title` 1.25rem /
+  600 (`styles.css:403`); section labels are `h3` (`CardDetail.tsx` "Description", "Comments", …)
+- Heuristic / standard: H8 (hierarchy) · WCAG 1.3.1 (heading order, best practice)
+- Problem: "What this card covers" (20 px) reads as a second card title right under the real one.
+  The description's `h1`/`h2` also sit under an `h3` section label.
+- Evidence: `baseline/desktop-open.png`, `tablet-open.png`, `mobile-open.png`.
+- Fix: scale the description's headings under the title: `.markdown h1 { font-size: 1.125rem }`,
+  `h2 1rem`, `h3 .9375rem`, `h4–h6 .875rem`; keep the title at 1.25rem.
+- Affects: any description with headings.
+
+#### F9 [S2] Two different "Done" controls, 42 px apart
+- Where: all viewports, Edit mode · the "Done" checkbox (`CardDetail.tsx:304`, marks the card done)
+  and the "Done" button that leaves Edit (`.detail-edit-done`, `:329`)
+- Heuristic / standard: H4 Consistency and standards · checklist "an action keeps its name"
+- Problem: in Edit mode the header's "Done" (card state) and the description's "Done" (stop editing)
+  are the same word for different actions (y = 102 and y = 144 at 1440).
+- Evidence: `baseline/desktop-edit.png`, `mobile-edit.png`.
+- Fix: label the edit button "Done editing" (class unchanged).
+- Affects: writers, in Edit mode.
+
+#### F10 [S2] "Delete card" is the loudest control in the header
+- Where: all viewports · `.card-delete` (`CardDetail.tsx:315`; `styles.css:446`, `#c9372c` border
+  and text) at the header's top right, 55 px under the close button
+- Heuristic / standard: H5 Error prevention · von Restorff, Fitts (destructive next to frequent)
+- Problem: the only coloured control in the header is the destructive one, next to ×; it draws the
+  eye before the title and Edit. A `confirm()` protects it.
+- Evidence: `baseline/desktop-open.png`, `tablet-open.png`, `mobile-open.png`.
+- Fix: move it to the end of `.card-side` (after History) as a quiet text button, `--danger`
+  colour on hover/focus only (class `.card-delete` kept for the e2e).
+- Affects: all cards.
+
+#### F11 [S2] On a phone the close button scrolls away
+- Where: mobile ≤ 640 px · `.drawer-close` is `position: absolute` in `.card-modal-body`
+  (`styles.css:380`); the full-screen dialog's content is 3,138 px (3.7 screens) on the long card
+- Heuristic / standard: H3 User control and freedom
+- Problem: after one scroll there is no visible way to close the card (no Esc key on a phone); the
+  user must scroll back up or use the browser's Back.
+- Evidence: `baseline/mobile-tile-1.png`, `mobile-tile-2.png`, `mobile-tile-3.png` (no ×).
+- Fix: at `max-width: 640px`, `.drawer-close { position: sticky; top: .5rem; float: right; z-index: 1;
+  background: var(--card); border-radius: 50%; }` (or a sticky `.card-head` row holding it).
+- Affects: phones, any card taller than the screen.
+
+#### F12 [S2] A wide code block is a scroll region with no keyboard stop of its own
+- Where: all viewports · `pre.md-code` from `codePlugin.renderFence` (`src/markdownPlugins.ts:9`),
+  `pre[data-lang="ts"]` 728/956 px at 1440, 358/956 at 390
+- Heuristic / standard: WCAG 2.1.1 Keyboard
+- Problem: axe `scrollable-region-focusable` (serious) at every viewport. Chromium makes the
+  scroller focusable on its own (Tab stop 7, `kbd-07.png`), Safari does not.
+- Evidence: `baseline/axe-desktop.json`, `overflow-desktop.json` (`innerScrollers`), `desktop-tile-1.png`.
+- Fix: in `codePlugin.hydrate` (`markdownPlugins.ts:11`, after the sanitiser), set
+  `el.tabIndex = 0`, `role="region"` and `aria-label` "Code" / "Code, <lang>"; it gets the focus ring
+  `pre.md-code:focus-visible { outline: 2px solid var(--accent); }`.
+- Affects: descriptions and comments with long code lines.
+
+#### F13 [S2] The same person is "anon" in Comments and "You" in History
+- Where: all viewports · `.comment-author` renders the stored author (`CardDetail.tsx:379`; the web
+  UI never passes one, so `boardCore.ts:314` stores "anon"); History uses `eventWho` → "You"
+- Heuristic / standard: H4 Consistency and standards
+- Problem: 4 comments by "anon" next to 4 History rows "You commented" from the same device.
+- Evidence: `baseline/tablet-tile-3.png`, `desktop-tile-2.png` with `desktop-open.png`.
+- Fix: in the comment head, show the History label of the device that logged the comment's
+  `comment.add` event (`eventWho` on the event whose `comment` equals the comment id), falling back
+  to the stored author.
+- Affects: every comment written in the web UI.
+
+#### F14 [S2] Secondary actions are 11–12 px text in 5 different looks
+- Where: all viewports · `.detail-edit` 12px, 33×16 (`styles.css:953`); `.comment-delete`,
+  `.attachment-insert`, `.attachment-delete` 11px, 40–44×14; `.tag-remove` "×" 7×15; native grey
+  buttons (Sketch toolbar, "Choose Files"); red outline (`.card-delete`); filled blue (Comment)
+- Heuristic / standard: H4 · Fitts · WCAG 2.5.8 passes (every small target meets the spacing
+  exception, `targets-desktop.json`)
+- Problem: Edit, the writer's main action on the description, is a 33×16 px 12 px link; the other
+  row actions are 14 px tall. Five button styles in one dialog.
+- Evidence: `baseline/targets-desktop.json` (25 targets under 24 px, 0 failing 2.5.8),
+  `desktop-open.png`, `desktop-tile-1.png`.
+- Fix: one shared secondary button rule for `.detail-edit`, `.detail-edit-done`, `.comment-delete`,
+  `.attachment-insert`, `.attachment-delete` and the Sketch toolbar: 13px, `min-height: 24px`,
+  `padding: 0 .5rem`, 1px `var(--border)` border, radius 4px, `var(--card)` background.
+- Affects: all cards.
+
+#### F15 [S1] History repeats every comment
+- Where: all viewports · `.card-history` (`CardDetail.tsx`, History section)
+- Heuristic / standard: H8 · checklist Information load
+- Problem: 4 of 5 History rows are "You commented", duplicating the Comments list right beside it.
+- Evidence: `baseline/desktop-open.png`, `tablet-tile-3.png`.
+- Fix: leave `comment.add` out of the card's History (the comment itself is shown), or fold
+  consecutive comment rows into one "commented 4×".
+- Affects: cards with comments.
+
+#### F16 [S1] The whole dialog wears a focus ring when it opens
+- Where: all viewports · `dialog.card-modal` (Chrome focuses the `<dialog>` itself on `showModal()`)
+- Heuristic / standard: cosmetic
+- Problem: a 2 px blue ring around the entire modal on open (`desktop-open.png` edge), until the
+  first Tab.
+- Fix: `dialog.card-modal:focus { outline: none; }` (the dialog is a container, not a control;
+  every control keeps its ring).
+- Affects: all cards.
+
+#### F17 [S1] A remote image doesn't say it isn't shown
+- Where: all viewports · `a.md-remote-img` ("🖼 remote diagram", `styles.css` `.md-remote-img::before`)
+- Heuristic / standard: H1 Visibility of system status
+- Problem: only the `title` tooltip says "Remote image (not loaded)"; the link looks like any link
+  and opens an external site in a new tab.
+- Evidence: `baseline/desktop-images.png`, `mobile-images.png`.
+- Fix: `.markdown .md-remote-img::after { content: " (remote image, not loaded)"; color: var(--muted); }`.
+- Affects: descriptions with remote images.
+
+### Automated results (`baseline/summary.md`)
+
+| viewport | tiles | axe critical / serious / moderate / minor (nodes) | targets < 24 px (failing 2.5.8) | h-overflow in dialog | inner h-scrollers |
+| --- | --- | --- | --- | --- | --- |
+| desktop 1440×900 | 2 | 1(2) / 1(1) / 0 / 0 | 25 (0) | 0 px, 0 elements | 1 |
+| tablet 768×1024 | 3 | 1(2) / 1(1) / 0 / 0 | 25 (0) | 0 px, 0 elements | 1 |
+| mobile 390×844 | 3 | 1(2) / 1(1) / 0 / 0 | 25 (0) | 0 px, 0 elements | 1 |
+
+- axe: critical `label` (`.detail-title`, `.attach-input`) → F2; serious
+  `scrollable-region-focusable` (`pre[data-lang="ts"]`) → F12. Both confirmed on screen. axe left
+  `color-contrast` (1 node) and `link-in-text-block` (1 node) "incomplete"; F6 is the measured result.
+- Keyboard (desktop): Enter on the board title opens the modal with focus on the dialog; 40 Tabs
+  stay in the dialog (one step on the browser chrome, then it wraps); 0 steps without a visible
+  focus (checked by pixel diff and by eye on `kbd-01`, `kbd-03`, `kbd-05`, `kbd-07`, `kbd-22`,
+  `kbd-28`); Esc returns focus to the card's title on the board (`kbd-esc.png`).
+- Console: 3 page errors `Cannot read properties of null (reading 'project')`, one per close after
+  Edit → Done, and one in the keyboard pass → F1.
+- Layout (long card, desktop / tablet / mobile): content 2,369 / 2,980 / 3,138 px; description
+  1,079 / 1,079 / 1,289 px; Comments heading at 1,775 / 1,735 / 1,773 px; sketch canvas 728×455 /
+  664×415 / 358×224; title clipped at mobile only; the close button scrolls away at all three.
+- Empty card: the empty state ("No description. Click Edit to add one.") shows at all three
+  viewports in the final run (`<vp>-empty.png`).
+
+### What works
+- Closing: Esc, backdrop, × and Back all close it, Esc in the textarea only leaves Edit, and focus
+  returns to the card on the board (`keyboard.json` `focusReturnedToCard: true`).
+- Every block of markdown renders, with code highlighted, and nothing overflows the dialog at
+  390 px (long URL wraps, code scrolls inside its block).
+- Every Tab stop shows a focus indicator.
+
+### Not checked
+- Screen reader (no VoiceOver/NVDA pass); 200 % zoom and 320 px reflow; dark themes (Phase E);
+  the loading and not-found states; the read-only (Viewer) card; browsers other than Chromium;
+  Core Web Vitals. Severities are one evaluator's, not an average of 3 passes.
+
+### Suggested order of work
+1. F1: key `CardDetail` to its card in `App.tsx` and add the regression e2e.
+2. F2 + F12: labels and the code region, to clear every axe violation.
+3. F3 + F4 + F5: Sketch behind a disclosure, the auto-sizing description editor and title.
+4. F6 + F7 + F8: the `--muted` token, the reading measure, the heading scale (all in `styles.css`).
+5. F9, F10, F11, F13, F14, then the S1s.
