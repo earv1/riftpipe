@@ -997,9 +997,10 @@ pub async fn run(
                 sync_state(peer, dir, &mut last_state);
             }
             // Total neighbor loss: re-dial the bootstrap + remembered peers with
-            // backoff (hyparview only refills from its passive view and never
-            // re-dials on its own; `on_online` isn't wired here — there's no
-            // native "online" event, so the tick alone drives it).
+            // backoff. iroh-gossip's own maintenance pass also re-Joins a topic's
+            // last ≤8 join contacts about once a minute, but it can't learn ids from
+            // the book after a restart. `on_online` isn't wired here — there's no
+            // native "online" event, so the tick alone drives it.
             _ = rejoin_tick.tick() => {
                 let now = now_ms();
                 if rejoin.due(now) {
