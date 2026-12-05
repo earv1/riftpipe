@@ -964,12 +964,89 @@ pub(crate) fn load_late(topic: &[u8; 32]) -> LateMarks {
     LateMarks::decode(&bytes).unwrap_or_default()
 }
 
-/// Persist the board's late marks.
-pub(crate) fn store_late(topic: &[u8; 32], marks: &LateMarks) {
-    if let Some(store) = local_storage() {
-        let hex: String = marks.encode().iter().map(|b| format!("{b:02x}")).collect();
-        let _ = store.set_item(&late_store_key(topic), &hex);
+/// Persist the board's late marks. `false` if localStorage refused (quota) or is missing.
+pub(crate) fn store_late(topic: &[u8; 32], marks: &LateMarks) -> bool {
+    let Some(store) = local_storage() else { return false };
+    let hex: String = marks.encode().iter().map(|b| format!("{b:02x}")).collect();
+    store.set_item(&late_store_key(topic), &hex).is_ok()
+}
+
+type SyncerCell = std::cell::RefCell<riftpipe_core::sync::Syncer>;
+
+thread_local! {
+    /// Boards whose syncer's late marks changed but couldn't be stored: until they are, the store
+    /// is stale — never reloaded over them — and what `receive_tracked` produced waits in
+    /// [`LATE_HELD`] (it could carry a compensation the stored marks don't cover).
+    static LATE_UNSAVED: std::cell::RefCell<std::collections::HashSet<[u8; 32]>> = Default::default();
+    /// Per board: receive results held back while its marks are unsaved, oldest first.
+    static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], Vec<Applied>>> = Default::default();
+}
+
+fn late_unsaved(topic: &[u8; 32]) -> bool {
+    LATE_UNSAVED.with(|u| u.borrow().contains(topic))
+}
+
+/// Store the syncer's late marks if they changed (or a past store failed). `false` while unsaved.
+fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
+    if sy.borrow_mut().take_late_dirty() {
+        LATE_UNSAVED.with(|u| u.borrow_mut().insert(topic));
     }
+    if !late_unsaved(&topic) {
+        return true;
+    }
+    if store_late(&topic, sy.borrow().late_marks()) {
+        LATE_UNSAVED.with(|u| u.borrow_mut().remove(&topic));
+        return true;
+    }
+    web_sys::console::warn_1(
+        &"riftpipe: couldn't store the late-edit marks — holding merged writes and replies until they store".into(),
+    );
+    false
+}
+
+/// Load the stored marks into the compensator's syncer — unless they're unsaved here (the
+/// in-memory marks are newer than the store then).
+fn reload_late(topic: [u8; 32], sy: &SyncerCell) {
+    if sy.borrow().is_compensator() && !late_unsaved(&topic) {
+        sy.borrow_mut().set_late_marks(load_late(&topic));
+    }
+}
+
+/// A pending (not yet durable) compensation of what `a` saves: its path. Its replies must wait
+/// until the record write lands ([`send_when_landed`]).
+fn compensation_pending(sy: &SyncerCell, a: &Applied) -> Option<String> {
+    let path = a.save.as_ref()?;
+    let s = sy.borrow();
+    s.late_marks().marks.iter().any(|m| m.pending.iter().any(|p| &p.path == path)).then(|| path.clone())
+}
+
+/// Once `path`'s queued file + record writes on board `topic` have landed: drop the pending
+/// compensations its record holds, store the marks, then queue `msgs` (if the write is still
+/// stuck, nothing is sent: anti-entropy carries the compensation later).
+fn send_when_landed(
+    topic: [u8; 32],
+    sy: std::rc::Rc<SyncerCell>,
+    out: Option<Out>,
+    path: String,
+    msgs: Vec<(Option<String>, MeshMsg)>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        crate::opfs::writes_settled(topic, Some(&path)).await;
+        if crate::opfs::write_queued(topic, &path) {
+            web_sys::console::warn_1(&format!("riftpipe: {path} is still being written — compensation not sent yet").into());
+            return;
+        }
+        let rec = sy.borrow().durable(&path);
+        if let Some(rec) = rec {
+            sy.borrow_mut().late_record_saved(&rec);
+        }
+        persist_late(topic, &sy);
+        if let Some(out) = out {
+            for (key, m) in &msgs {
+                out.push(Scope::Swarm, key.clone(), m);
+            }
+        }
+    });
 }
 
 thread_local! {
@@ -977,14 +1054,22 @@ thread_local! {
     static LATE_LOCKS: std::cell::RefCell<std::collections::HashMap<[u8; 32], bool>> = Default::default();
 }
 
+/// How this tab got board `topic`'s compensator lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LateLockGrant {
+    /// It was free when asked (no other tab of this device held it), or this tab holds it already.
+    Free,
+    /// Another tab held it; it passed to this live tab when that one closed.
+    AfterWait,
+}
+
 /// Wait until this tab is board `topic`'s compensator: the Web Lock `riftpipe-late-<hex topic>`,
-/// held until the tab closes, so only one tab per device ever compensates. `false` if the
+/// held until the tab closes, so only one tab per device ever compensates. `None` if the
 /// browser has no Web Locks API (this tab then never compensates).
-pub(crate) async fn acquire_late_lock(topic: [u8; 32]) -> bool {
-    use wasm_bindgen::JsCast;
+pub(crate) async fn acquire_late_lock(topic: [u8; 32]) -> Option<LateLockGrant> {
     loop {
         match LATE_LOCKS.with(|l| l.borrow().get(&topic).copied()) {
-            Some(true) => return true,
+            Some(true) => return Some(LateLockGrant::Free),
             Some(false) => gloo_timers::future::TimeoutFuture::new(50).await,
             None => {
                 LATE_LOCKS.with(|l| l.borrow_mut().insert(topic, false));
@@ -992,32 +1077,41 @@ pub(crate) async fn acquire_late_lock(topic: [u8; 32]) -> bool {
             }
         }
     }
-    let give_up = || {
-        LATE_LOCKS.with(|l| l.borrow_mut().remove(&topic));
-        false
+    let name = format!("riftpipe-late-{}", hex32(&topic));
+    let grant = match request_web_lock(&name, true).await {
+        Some(true) => Some(LateLockGrant::Free),
+        Some(false) => request_web_lock(&name, false).await.filter(|got| *got).map(|_| LateLockGrant::AfterWait),
+        None => None,
     };
-    let Some(window) = web_sys::window() else { return give_up() };
-    let locks = match js_sys::Reflect::get(&window.navigator(), &"locks".into()) {
-        Ok(l) if !l.is_undefined() && !l.is_null() => l,
-        _ => return give_up(),
-    };
-    let Ok(request) = js_sys::Reflect::get(&locks, &"request".into()).and_then(|r| r.dyn_into::<js_sys::Function>()) else {
-        return give_up();
-    };
-    let (tx, rx) = futures_channel::oneshot::channel::<()>();
-    let granted = wasm_bindgen::closure::Closure::once_into_js(move |_lock: wasm_bindgen::JsValue| -> js_sys::Promise {
-        let _ = tx.send(());
-        js_sys::Promise::new(&mut |_, _| {})
+    LATE_LOCKS.with(|l| match grant {
+        Some(_) => l.borrow_mut().insert(topic, true),
+        None => l.borrow_mut().remove(&topic),
     });
-    let name = wasm_bindgen::JsValue::from_str(&format!("riftpipe-late-{}", hex32(&topic)));
-    if request.call2(&locks, &name, &granted).is_err() {
-        return give_up();
-    }
-    if rx.await.is_err() {
-        return give_up();
-    }
-    LATE_LOCKS.with(|l| l.borrow_mut().insert(topic, true));
-    true
+    grant
+}
+
+/// `navigator.locks.request(name, {ifAvailable}, cb)`, held until the tab closes once granted.
+/// `Some(true)` once held; `Some(false)` if `if_available` and another context holds it; `None`
+/// without the Web Locks API.
+async fn request_web_lock(name: &str, if_available: bool) -> Option<bool> {
+    use wasm_bindgen::JsCast;
+    let window = web_sys::window()?;
+    let locks = js_sys::Reflect::get(&window.navigator(), &"locks".into()).ok().filter(|l| !l.is_undefined() && !l.is_null())?;
+    let request = js_sys::Reflect::get(&locks, &"request".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+    let (tx, rx) = futures_channel::oneshot::channel::<bool>();
+    let granted = wasm_bindgen::closure::Closure::once_into_js(move |lock: wasm_bindgen::JsValue| -> js_sys::Promise {
+        let held = !lock.is_null();
+        let _ = tx.send(held);
+        if held {
+            js_sys::Promise::new(&mut |_, _| {})
+        } else {
+            js_sys::Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED)
+        }
+    });
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"ifAvailable".into(), &if_available.into()).ok()?;
+    request.call3(&locks, &name.into(), &options, &granted).ok()?;
+    rx.await.ok()
 }
 
 fn epoch_store_key(topic: &[u8; 32]) -> String {
@@ -1257,30 +1351,78 @@ fn land(
 }
 
 /// `receive`, with the compensator's marks fresh from the store before and persisted after
-/// (before the change lands or anything is sent).
-fn receive_tracked(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, msg: SyncMsg) -> Applied {
-    if sy.borrow().is_compensator() {
-        sy.borrow_mut().set_late_marks(load_late(&topic));
-    }
+/// (before the change lands or anything is sent). What to land, in order: nothing while the
+/// marks can't be stored (held in [`LATE_HELD`]); once they are, the held results, then this one.
+fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applied> {
+    reload_late(topic, sy);
     let a = sy.borrow_mut().receive(msg);
-    if sy.borrow_mut().take_late_dirty() {
-        store_late(&topic, sy.borrow().late_marks());
+    if !persist_late(topic, sy) {
+        LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().push(a));
+        return Vec::new();
     }
-    a
+    let mut out = LATE_HELD.with(|h| h.borrow_mut().remove(&topic)).unwrap_or_default();
+    out.push(a);
+    out
 }
 
 /// A trust change may have re-granted a revoked device: drop its marks (store + compensator).
-fn retain_late_marks(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, au: &std::cell::RefCell<Auth>) {
+fn retain_late_marks(topic: [u8; 32], sy: &SyncerCell, au: &std::cell::RefCell<Auth>) {
+    if sy.borrow().is_compensator() && late_unsaved(&topic) {
+        let a = au.borrow();
+        sy.borrow_mut().retain_late(|d| a.trust.is_authorized(d));
+        drop(a);
+        persist_late(topic, sy);
+        return;
+    }
     let mut marks = load_late(&topic);
     let dropped = {
         let a = au.borrow();
         marks.retain_revoked(|d| a.trust.is_authorized(d))
     };
-    if dropped {
-        store_late(&topic, &marks);
+    if dropped && !store_late(&topic, &marks) {
+        web_sys::console::warn_1(&"riftpipe: couldn't store the late-edit marks after a re-grant".into());
     }
     if sy.borrow().is_compensator() {
         sy.borrow_mut().set_late_marks(marks);
+    }
+}
+
+/// We signed a revoke of `device`: snapshot what this tab holds of it into the board's marks
+/// (the store's, or — unsaved here — the compensator's own) and store them.
+fn mark_revoked_in_store(topic: [u8; 32], sy: &SyncerCell, device: [u8; 32]) {
+    if !(sy.borrow().is_compensator() && late_unsaved(&topic)) {
+        sy.borrow_mut().set_late_marks(load_late(&topic));
+    }
+    sy.borrow_mut().mark_revoked(device);
+    persist_late(topic, sy);
+}
+
+/// Land each receive result, then sign its replies and hand them to `send` — or, for a
+/// compensation not yet durable, queue them once its write lands ([`send_when_landed`]).
+fn land_all(
+    topic: [u8; 32],
+    sy: &std::rc::Rc<SyncerCell>,
+    au: &std::cell::RefCell<Auth>,
+    on_merged: &dyn Fn(Change),
+    out: &Out,
+    results: Vec<Applied>,
+    mut send: impl FnMut(Option<String>, MeshMsg),
+) {
+    for a in results {
+        let hold = compensation_pending(sy, &a);
+        let replies = land(topic, sy, on_merged, a);
+        let signed: Vec<(Option<String>, MeshMsg)> = {
+            let a = au.borrow();
+            replies.into_iter().filter_map(|r| { let key = coalesce_key(&r); a.sign(r).map(|m| (key, m)) }).collect()
+        };
+        match hold {
+            Some(path) => send_when_landed(topic, sy.clone(), Some(out.clone()), path, signed),
+            None => {
+                for (key, m) in signed {
+                    send(key, m);
+                }
+            }
+        }
     }
 }
 
@@ -1290,7 +1432,7 @@ fn retain_late_marks(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::syn
 fn apply_and_broadcast(
     topic: [u8; 32],
     acc: Accepted,
-    sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>,
+    sy: &std::rc::Rc<SyncerCell>,
     au: &std::cell::RefCell<Auth>,
     on_merged: &dyn Fn(Change),
     out: &Out,
@@ -1300,10 +1442,8 @@ fn apply_and_broadcast(
     let defer = au.borrow().view_only();
     sy.borrow_mut().set_defer_conflicts(defer);
     for msg in acc.apply {
-        let a = receive_tracked(topic, sy, msg);
-        let replies = land(topic, sy, on_merged, a);
-        let a = au.borrow();
-        msgs.extend(replies.into_iter().filter_map(|r| a.sign(r)));
+        let results = receive_tracked(topic, sy, msg);
+        land_all(topic, sy, au, on_merged, out, results, |_, m| msgs.push(m));
     }
     // A reader's request: answered, never trusted (see `Syncer::receive_untrusted_read`).
     for msg in acc.read_only {
@@ -1498,26 +1638,38 @@ impl GossipTreeSync {
         {
             let (sy, on_merged, topic) = (syncer.clone(), on_merged.clone(), topic);
             wasm_bindgen_futures::spawn_local(async move {
-                if !acquire_late_lock(topic).await {
-                    return;
-                }
+                let Some(grant) = acquire_late_lock(topic).await else { return };
                 let writes = {
                     let mut s = sy.borrow_mut();
                     s.set_compensator(true);
                     s.set_late_marks(load_late(&topic));
-                    s.settle_late();
+                    match grant {
+                        LateLockGrant::Free => s.settle_late(),
+                        // Another tab held it until now: its last records may not be in our docs.
+                        LateLockGrant::AfterWait => s.settle_late_live(),
+                    }
                     s.compensate_all()
                 };
-                if sy.borrow_mut().take_late_dirty() {
-                    store_late(&topic, sy.borrow().late_marks());
+                if !persist_late(topic, &sy) {
+                    // Land them after the next receive whose marks store (see `receive_tracked`).
+                    LATE_HELD.with(|h| {
+                        let mut h = h.borrow_mut();
+                        let held = h.entry(topic).or_default();
+                        for (path, bytes) in writes {
+                            let change = Some(Change::Write { path: path.clone(), bytes });
+                            held.push(Applied { change, replies: Vec::new(), save: Some(path) });
+                        }
+                    });
+                    return;
                 }
                 for (path, bytes) in writes {
                     let _ = land(
                         topic,
                         &sy,
                         &*on_merged,
-                        Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path) },
+                        Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path.clone()) },
                     );
+                    send_when_landed(topic, sy.clone(), None, path, Vec::new());
                 }
             });
         }
@@ -1759,17 +1911,12 @@ impl GossipTreeSync {
                                     // Every reply goes swarm-wide — a Hello's too (see
                                     // `SyncMsg::Hello`: a neighbors-only reply can miss
                                     // a requester gossip holds as lazy).
-                                    let a = receive_tracked(topic, &sy, msg);
-                                    let replies = land(topic, &sy, &*on_merged, a);
+                                    let results = receive_tracked(topic, &sy, msg);
                                     // A reply `Lww` is keyed: the same current-state
                                     // reply to several Hellos collapses while queued.
-                                    for r in replies {
-                                        let key = coalesce_key(&r);
-                                        let mm = au.borrow().sign(r);
-                                        if let Some(mm) = mm {
-                                            out.push(Scope::Swarm, key, &mm);
-                                        }
-                                    }
+                                    land_all(topic, &sy, &au, &*on_merged, &out, results, |key, mm| {
+                                        out.push(Scope::Swarm, key, &mm)
+                                    });
                                 }
                                 // A link-holder's read request on a Viewer board: answered
                                 // without trusting what it claims to hold. It still feeds
@@ -2057,14 +2204,7 @@ impl GossipTreeSync {
         let acc = self.auth.borrow_mut().make_revoke(device);
         match acc {
             Some(acc) => {
-                {
-                    let mut s = self.syncer.borrow_mut();
-                    s.set_late_marks(load_late(&self.topic));
-                    s.mark_revoked(device);
-                    if s.take_late_dirty() {
-                        store_late(&self.topic, s.late_marks());
-                    }
-                }
+                mark_revoked_in_store(self.topic, &self.syncer, device);
                 self.dispatch(acc);
                 true
             }
@@ -3532,12 +3672,163 @@ mod tests {
     #[wasm_bindgen_test]
     async fn the_late_lock_is_reentrant_within_a_tab() {
         let topic = riftpipe_core::crypto::generate_secret();
-        assert!(acquire_late_lock(topic).await);
+        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
         let again = Box::pin(acquire_late_lock(topic));
         let timeout = gloo_timers::future::TimeoutFuture::new(1000);
         match futures_util::future::select(again, timeout).await {
-            futures_util::future::Either::Left((held, _)) => assert!(held),
+            futures_util::future::Either::Left((held, _)) => assert_eq!(held, Some(LateLockGrant::Free)),
             futures_util::future::Either::Right(_) => panic!("a second acquire in the same tab timed out"),
         }
+    }
+
+    /// Another context (a second tab) asking for a held compensator lock is refused; a tab that
+    /// waited for it learns the lock passed to it (`AfterWait`) once the holder lets go.
+    #[wasm_bindgen_test]
+    async fn the_late_lock_excludes_another_tab_and_reports_a_handover() {
+        use wasm_bindgen::JsCast;
+        let topic = riftpipe_core::crypto::generate_secret();
+        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
+        let name = format!("riftpipe-late-{}", hex32(&topic));
+        assert_eq!(request_web_lock(&name, true).await, Some(false), "a second holder is refused");
+
+        let other = riftpipe_core::crypto::generate_secret();
+        let hold = js_sys::Function::new_with_args(
+            "name",
+            "let release; const held = new Promise(r => release = r); navigator.locks.request(name, () => held); return release;",
+        );
+        let release = hold
+            .call1(&wasm_bindgen::JsValue::NULL, &format!("riftpipe-late-{}", hex32(&other)).into())
+            .unwrap()
+            .dyn_into::<js_sys::Function>()
+            .unwrap();
+        sleep_ms(50).await;
+        let waiting = wasm_bindgen_futures::JsFuture::from(wasm_bindgen_futures::future_to_promise(async move {
+            Ok(wasm_bindgen::JsValue::from(acquire_late_lock(other).await == Some(LateLockGrant::AfterWait)))
+        }));
+        sleep_ms(100).await;
+        assert_eq!(LATE_LOCKS.with(|l| l.borrow().get(&other).copied()), Some(false), "still waiting");
+        release.call0(&wasm_bindgen::JsValue::NULL).unwrap();
+        assert_eq!(waiting.await.unwrap().as_bool(), Some(true));
+    }
+
+    const LP: &str = "card.md";
+
+    fn late_dev(n: u8) -> [u8; 32] {
+        DeviceKey::from_seed(&[n; 32]).id()
+    }
+
+    /// `s`'s full state of `LP`.
+    fn late_full(s: &riftpipe_core::sync::Syncer) -> Vec<SyncMsg> {
+        s.full_state().into_iter().filter(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == LP)).collect()
+    }
+
+    /// R (the compensator tab, seed 111), member B (112) and the revoked C (113): R revokes C
+    /// through `mark_revoked_in_store`, then C's late delete reaches B. Returns R and B's copy.
+    fn late_board(topic: [u8; 32]) -> (std::rc::Rc<SyncerCell>, Vec<SyncMsg>) {
+        use riftpipe_core::provenance::device_agent;
+        use riftpipe_core::sync::Syncer;
+        let mut r = Syncer::new(device_agent(&late_dev(111), 1));
+        let mut b = Syncer::new(device_agent(&late_dev(112), 2));
+        let mut c = Syncer::new(device_agent(&late_dev(113), 3));
+        r.set_compensator(true);
+        let seed = r.local_text(LP, "hello world\n").unwrap();
+        let bytes = postcard::to_allocvec(&seed).unwrap();
+        b.receive(postcard::from_bytes(&bytes).unwrap());
+        c.receive(seed);
+        let r = std::rc::Rc::new(std::cell::RefCell::new(r));
+        mark_revoked_in_store(topic, &r, late_dev(113));
+        let stored = load_late(&topic);
+        assert_eq!(stored.marks.len(), 1, "revoke_device's marks reach the store");
+        assert_eq!(stored.marks[0].device, late_dev(113));
+        assert!(stored.marks[0].held.get(LP).is_none(), "C wrote nothing R held");
+        let late = c.local_text(LP, "world\n").unwrap();
+        b.receive(late);
+        (r, late_full(&b))
+    }
+
+    fn forget_late(topic: &[u8; 32]) {
+        local_storage().unwrap().remove_item(&late_store_key(topic)).unwrap();
+        LATE_UNSAVED.with(|u| u.borrow_mut().remove(topic));
+        LATE_HELD.with(|h| h.borrow_mut().remove(topic));
+    }
+
+    #[wasm_bindgen_test]
+    fn receive_tracked_compensates_and_stores_the_marks_first() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, from_b) = late_board(topic);
+        let mut results = Vec::new();
+        for m in from_b {
+            results.extend(receive_tracked(topic, &r, m));
+        }
+        assert_eq!(results.len(), 1);
+        assert!(matches!(&results[0].change, Some(Change::Write { bytes, .. }) if bytes == b"hello world\n"));
+        assert!(results[0].replies.iter().any(|m| matches!(m, SyncMsg::TextDelta { .. })), "the compensation");
+        assert_eq!(compensation_pending(&r, &results[0]).as_deref(), Some(LP), "its replies wait for the write");
+        let stored = load_late(&topic);
+        assert_eq!(stored.marks[0].pending.len(), 1, "stored before anything lands");
+        assert_eq!(&stored, r.borrow().late_marks());
+        forget_late(&topic);
+    }
+
+    /// localStorage full: the compensating result is held (nothing lands or goes out) and the
+    /// stale store isn't reloaded over the newer in-memory marks; once it stores, it's released.
+    #[wasm_bindgen_test]
+    fn a_failed_marks_store_holds_the_compensation() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, from_b) = late_board(topic);
+        let store = local_storage().unwrap();
+        // Fill it to the last byte: chunks halve whenever one no longer fits.
+        let mut fill = Vec::new();
+        let mut size = 1usize << 20;
+        while size > 0 && fill.len() < 1000 {
+            let key = format!("riftpipe-test-fill-{}", fill.len());
+            if store.set_item(&key, &"x".repeat(size)).is_ok() {
+                fill.push(key);
+            } else {
+                size /= 2;
+            }
+        }
+        let mut results = Vec::new();
+        for m in from_b {
+            results.extend(receive_tracked(topic, &r, m));
+        }
+        let still_full = !store_late(&topic, r.borrow().late_marks());
+        for key in &fill {
+            store.remove_item(key).unwrap();
+        }
+        assert!(still_full, "the test filled localStorage");
+        assert!(results.is_empty(), "nothing lands while the marks can't be stored");
+        assert!(late_unsaved(&topic));
+        assert!(load_late(&topic).marks[0].pending.is_empty(), "the store is stale");
+        assert_eq!(r.borrow().late_marks().marks[0].pending.len(), 1);
+
+        let hello = r.borrow().hello();
+        let results = receive_tracked(topic, &r, hello);
+        assert!(!late_unsaved(&topic));
+        assert_eq!(results.len(), 2, "the held result, then this one");
+        assert!(results[0].replies.iter().any(|m| matches!(m, SyncMsg::TextDelta { .. })));
+        assert_eq!(load_late(&topic).marks[0].pending.len(), 1, "the in-memory marks were stored, not replaced");
+        forget_late(&topic);
+    }
+
+    /// A re-grant drops the device's mark from the store and from the compensator's syncer;
+    /// other devices' marks stay.
+    #[wasm_bindgen_test]
+    fn retain_late_marks_drops_a_regranted_device() {
+        use riftpipe_core::provenance::{LateMark, LateMarks};
+        let mut a = Auth::load(DeviceKey::from_seed(&[114; 32]), riftpipe_core::crypto::generate_secret());
+        let mut m = Auth::load(DeviceKey::from_seed(&[115; 32]), a.topic);
+        claim_and_grant(&mut a, &mut m, &mut []);
+        let topic = a.topic;
+        let mark = |device| LateMark { device, held: Default::default(), origins: Default::default(), pending: Vec::new() };
+        assert!(store_late(&topic, &LateMarks { marks: vec![mark(m.my_id()), mark(late_dev(116))] }));
+        let mut sy = riftpipe_core::sync::Syncer::new("t");
+        sy.set_compensator(true);
+        let sy = std::cell::RefCell::new(sy);
+        retain_late_marks(topic, &sy, &std::cell::RefCell::new(a));
+        let devices = |marks: &LateMarks| marks.marks.iter().map(|m| m.device).collect::<Vec<_>>();
+        assert_eq!(devices(&load_late(&topic)), vec![late_dev(116)]);
+        assert_eq!(devices(sy.borrow().late_marks()), vec![late_dev(116)]);
+        forget_late(&topic);
     }
 }
