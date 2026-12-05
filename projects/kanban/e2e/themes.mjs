@@ -84,6 +84,18 @@ try {
     if ((await themeAttr(q)) !== "system") throw new Error(`expected a fresh device at system, got ${await themeAttr(q)}`);
   });
 
+  await step("6 at 390×844 the topbar wraps: no sideways scroll, the theme select is on screen", async () => {
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.waitForTimeout(200);
+    await p.screenshot({ path: "/tmp/rc-themes-390.png" });
+    const m = await p.evaluate(() => {
+      const r = document.querySelector(".theme-select").getBoundingClientRect();
+      return { scrollWidth: document.documentElement.scrollWidth, left: Math.round(r.left), right: Math.round(r.right) };
+    });
+    if (m.scrollWidth > 390) throw new Error(`the page is ${m.scrollWidth} px wide at 390 (see /tmp/rc-themes-390.png)`);
+    if (m.left < 0 || m.right > 390) throw new Error(`the theme select is off screen at 390: ${m.left}..${m.right}`);
+  });
+
   console.log("OK themes");
 } finally {
   await browser.close();

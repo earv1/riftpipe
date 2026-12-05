@@ -13,6 +13,27 @@ body {
   font-size: 14px;
 }
 
+/* Links, focus rings and form fields take the theme's tokens, not the browser's defaults (whose
+   placeholder grey and link blue don't meet AA, or don't match, on every theme). */
+a {
+  color: var(--link);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), select, textarea) {
+  background-color: var(--card);
+  color: var(--text);
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
 .loading {
   padding: 2rem;
   color: var(--muted);
@@ -737,6 +758,14 @@ html:has(dialog.card-modal[open]) {
 .topbar-actions {
   display: flex;
   gap: 0.5rem;
+}
+
+/* On phones the title, switchers and buttons wrap instead of widening the page (WCAG 1.4.10). */
+@media (max-width: 640px) {
+  .topbar,
+  .topbar-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .topbar .activity-toggle {

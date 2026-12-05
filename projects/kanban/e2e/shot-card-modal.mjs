@@ -3,7 +3,10 @@
 // modal, scroll tiles, Edit mode, the Sketch toolbar, the empty card and the image, runs axe on the
 // dialog, and lists small targets and horizontal overflow; at desktop it walks the dialog by keyboard.
 // Run against a `vite preview` of the built app (run-shot-card-modal.sh does this):
-//   PORT=8172 OUT=/tmp/riftpipe-ux/card-modal/baseline [THEME=<id>] [SCENES=card,board] node shot-card-modal.mjs
+//   PORT=8172 OUT=/tmp/riftpipe-ux/card-modal/baseline [THEME=<id>] [SCENES=card,board]
+//   [VIEWPORTS=desktop,mobile] [COLOR_SCHEME=dark] node shot-card-modal.mjs
+// SCENES with "board" also shoots the board and runs axe on it (axe-board-<vp>.json); VIEWPORTS
+// picks a subset of desktop/tablet/mobile; COLOR_SCHEME emulates prefers-color-scheme.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { chromium } from "playwright";
@@ -17,11 +20,14 @@ const THEME = process.env.THEME || "";
 const SCENES = new Set((process.env.SCENES || "card").split(",").map((s) => s.trim()).filter(Boolean));
 const TIMEOUT = 20000;
 const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
-const VIEWPORTS = [
+const ALL_VIEWPORTS = [
   { name: "desktop", width: 1440, height: 900 },
   { name: "tablet", width: 768, height: 1024 },
   { name: "mobile", width: 390, height: 844 },
 ];
+const VIEWPORT_NAMES = (process.env.VIEWPORTS || "").split(",").map((s) => s.trim()).filter(Boolean);
+const VIEWPORTS = VIEWPORT_NAMES.length ? ALL_VIEWPORTS.filter((v) => VIEWPORT_NAMES.includes(v.name)) : ALL_VIEWPORTS;
+const COLOR_SCHEME = process.env.COLOR_SCHEME || "light";
 const LONG_ID = "tk_ux000001";
 const EMPTY_ID = "tk_ux000002";
 const LONG_TITLE = "Card pop-up review fixture: a long card with every markdown block";
@@ -206,7 +212,7 @@ const browser = await chromium.launch({ headless: true });
 const consoleErrors = [];
 let phase = "seed"; // where the run is, for console errors
 try {
-  const ctx = await browser.newContext({ viewport: { width: VIEWPORTS[0].width, height: VIEWPORTS[0].height } });
+  const ctx = await browser.newContext({ viewport: { width: VIEWPORTS[0].width, height: VIEWPORTS[0].height }, colorScheme: COLOR_SCHEME });
   if (THEME) await ctx.addInitScript((t) => localStorage.setItem("riftpipe-kanban-theme", t), THEME);
   const p = await ctx.newPage();
   p.on("dialog", (d) => void d.accept());
@@ -254,12 +260,25 @@ try {
   await closeCard();
 
   const summary = [];
+  const boardSummary = [];
+  /** axe over the whole page (no dialog open) into axe-<scene>-<vp>.json. */
+  const boardAxe = async (scene, vp) => {
+    const res = await new AxeBuilder({ page: p }).withTags(AXE_TAGS).analyze();
+    const violations = res.violations.map((v) => ({
+      id: v.id, impact: v.impact, help: v.help, tags: v.tags.filter((t) => t.startsWith("wcag")),
+      nodes: v.nodes.map((n) => ({ target: n.target.join(" "), summary: n.failureSummary })),
+    }));
+    writeFileSync(`${OUT}/axe-${scene}-${vp.name}.json`, JSON.stringify({ viewport: vp, violations }, null, 2));
+    const pageOverflow = await p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    boardSummary.push({ scene, vp, violations, pageOverflow });
+  };
   for (const vp of VIEWPORTS) {
     await p.setViewportSize({ width: vp.width, height: vp.height });
     await settle();
     if (SCENES.has("board")) {
       await p.screenshot({ path: `${OUT}/board-${vp.name}.png` });
       await p.screenshot({ path: `${OUT}/board-${vp.name}-full.png`, fullPage: true });
+      await boardAxe("board", vp);
     }
     if (!SCENES.has("card")) continue;
 
@@ -380,8 +399,50 @@ try {
     writeFileSync(`${OUT}/keyboard.json`, JSON.stringify(keyboard, null, 2));
   }
 
+  // the All view (board scene): a second board, so cards and the filter carry project chips, and
+  // the Activity panel colours each event's board name
+  if (SCENES.has("board")) {
+    phase = "all boards";
+    await p.locator(".new-board").click();
+    await p.locator(".new-board-dialog input[name=board-name]").fill("Beta");
+    await p.locator(".new-board-dialog button[type=submit]").click();
+    await p.waitForURL(/[?&]b=beta/, { timeout: TIMEOUT });
+    await p.waitForSelector(".new-board-dialog", { state: "detached", timeout: TIMEOUT });
+    const add = p.locator(".column", { has: p.locator(".column-title", { hasText: "Doing" }) }).locator(".add-card input");
+    await add.fill("A card on the Beta board");
+    await add.press("Enter");
+    await p.locator(".card .title", { hasText: "A card on the Beta board" }).waitFor({ timeout: TIMEOUT });
+    await p.selectOption(".board-select", "all");
+    await p.waitForURL(/[?&]view=all/, { timeout: TIMEOUT });
+    await p.locator(".card .project-tag").first().waitFor({ timeout: TIMEOUT });
+    for (const vp of VIEWPORTS) {
+      await p.setViewportSize({ width: vp.width, height: vp.height });
+      await settle();
+      await p.screenshot({ path: `${OUT}/board-all-${vp.name}.png` });
+      await boardAxe("board-all", vp);
+    }
+    const vp = VIEWPORTS[0];
+    await p.setViewportSize({ width: vp.width, height: vp.height });
+    await p.locator(".activity-toggle").click();
+    await p.locator(".activity .event-project").first().waitFor({ timeout: TIMEOUT });
+    await settle();
+    await p.screenshot({ path: `${OUT}/board-all-activity-${vp.name}.png` });
+    await boardAxe("board-all-activity", vp);
+  }
+
   // summary.md
-  const L = [`# card-modal shots: ${new Date().toISOString()}`, "", `- base: ${base} · theme: ${THEME || "(default)"} · scenes: ${[...SCENES].join(",")}`, ""];
+  const L = [`# card-modal shots: ${new Date().toISOString()}`, "", `- base: ${base} · theme: ${THEME || "(default)"} · colour scheme: ${COLOR_SCHEME} · scenes: ${[...SCENES].join(",")}`, ""];
+  const impacts = (vs) => ["critical", "serious", "moderate", "minor"].map((k) => {
+    const of = vs.filter((v) => v.impact === k);
+    return `${of.length}(${of.reduce((n, v) => n + v.nodes.length, 0)})`;
+  }).join(" / ");
+  if (boardSummary.length) {
+    L.push("## board axe", "", "| scene | viewport | axe critical/serious/moderate/minor (nodes) | page h-overflow |", "| --- | --- | --- | --- |");
+    for (const b of boardSummary) L.push(`| ${b.scene} | ${b.vp.name} ${b.vp.width}×${b.vp.height} | ${impacts(b.violations)} | ${b.pageOverflow}px |`);
+    L.push("");
+    for (const b of boardSummary) for (const v of b.violations) L.push(`- ${b.scene} ${b.vp.name}: **${v.impact}** \`${v.id}\` (${v.nodes.length} nodes): ${v.help}. e.g. \`${v.nodes[0]?.target}\``);
+    L.push("");
+  }
   if (summary.length) {
     L.push("| viewport | tiles | axe critical/serious/moderate/minor (nodes) | targets <24px (failing 2.5.8) | h-overflow in dialog | inner h-scrollers |", "| --- | --- | --- | --- | --- | --- |");
     for (const s of summary) {

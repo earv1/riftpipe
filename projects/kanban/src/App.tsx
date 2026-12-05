@@ -1125,6 +1125,7 @@ export function App() {
                       <Show when={!card.readonly}>
                         <input
                           type="checkbox"
+                          aria-label={`Done: ${card.title}`}
                           checked={card.done}
                           disabled={readOnly()}
                           onChange={() => toggleDone(card)}
@@ -1221,7 +1222,7 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
   return (
     <form class="add-card" onSubmit={submit}>
       <Show when={props.project === null}>
-        <select class="add-card-project" required value={target() ? `p:${target()}` : ""} onChange={(e) => setPick(e.currentTarget.value)}>
+        <select class="add-card-project" aria-label="Board for the new card" required value={target() ? `p:${target()}` : ""} onChange={(e) => setPick(e.currentTarget.value)}>
           <option value="" disabled>Project…</option>
           <For each={props.choices()}>{(pr) => <option value={`p:${pr.slug}`}>{pr.title}</option>}</For>
         </select>
