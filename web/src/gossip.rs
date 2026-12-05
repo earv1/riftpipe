@@ -248,6 +248,7 @@ use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthRese
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
+use riftpipe_core::provenance::LateMarks;
 use riftpipe_core::sync::{Applied, Change, SyncMsg};
 
 /// localStorage key prefix: `riftpipe:trust:v2:<hex topic>` = `hex(postcard(Vec<TrustEntry>))`.
@@ -944,6 +945,81 @@ fn trust_store_key(topic: &[u8; 32]) -> String {
     format!("{TRUST_STORE_PREFIX}{}", hex32(topic))
 }
 
+/// localStorage key prefix: `riftpipe:late:v1:<hex topic>` = `hex(LateMarks::encode())`, the
+/// revoker's late marks for the board (plan-provenance.md), shared by every tab of this device.
+const LATE_STORE_PREFIX: &str = "riftpipe:late:v1:";
+
+fn late_store_key(topic: &[u8; 32]) -> String {
+    format!("{LATE_STORE_PREFIX}{}", hex32(topic))
+}
+
+/// The board's stored late marks; the default if absent or undecodable.
+pub(crate) fn load_late(topic: &[u8; 32]) -> LateMarks {
+    let Some(hex) = local_storage().and_then(|s| s.get_item(&late_store_key(topic)).ok().flatten()) else {
+        return LateMarks::default();
+    };
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+        .collect();
+    LateMarks::decode(&bytes).unwrap_or_default()
+}
+
+/// Persist the board's late marks.
+pub(crate) fn store_late(topic: &[u8; 32], marks: &LateMarks) {
+    if let Some(store) = local_storage() {
+        let hex: String = marks.encode().iter().map(|b| format!("{b:02x}")).collect();
+        let _ = store.set_item(&late_store_key(topic), &hex);
+    }
+}
+
+thread_local! {
+    /// Per board: `false` = this tab asked for the compensator Web Lock, `true` = holds it.
+    static LATE_LOCKS: std::cell::RefCell<std::collections::HashMap<[u8; 32], bool>> = Default::default();
+}
+
+/// Wait until this tab is board `topic`'s compensator: the Web Lock `riftpipe-late-<hex topic>`,
+/// held until the tab closes, so only one tab per device ever compensates. `false` if the
+/// browser has no Web Locks API (this tab then never compensates).
+pub(crate) async fn acquire_late_lock(topic: [u8; 32]) -> bool {
+    use wasm_bindgen::JsCast;
+    loop {
+        match LATE_LOCKS.with(|l| l.borrow().get(&topic).copied()) {
+            Some(true) => return true,
+            Some(false) => gloo_timers::future::TimeoutFuture::new(50).await,
+            None => {
+                LATE_LOCKS.with(|l| l.borrow_mut().insert(topic, false));
+                break;
+            }
+        }
+    }
+    let give_up = || {
+        LATE_LOCKS.with(|l| l.borrow_mut().remove(&topic));
+        false
+    };
+    let Some(window) = web_sys::window() else { return give_up() };
+    let locks = match js_sys::Reflect::get(&window.navigator(), &"locks".into()) {
+        Ok(l) if !l.is_undefined() && !l.is_null() => l,
+        _ => return give_up(),
+    };
+    let Ok(request) = js_sys::Reflect::get(&locks, &"request".into()).and_then(|r| r.dyn_into::<js_sys::Function>()) else {
+        return give_up();
+    };
+    let (tx, rx) = futures_channel::oneshot::channel::<()>();
+    let granted = wasm_bindgen::closure::Closure::once_into_js(move |_lock: wasm_bindgen::JsValue| -> js_sys::Promise {
+        let _ = tx.send(());
+        js_sys::Promise::new(&mut |_, _| {})
+    });
+    let name = wasm_bindgen::JsValue::from_str(&format!("riftpipe-late-{}", hex32(&topic)));
+    if request.call2(&locks, &name, &granted).is_err() {
+        return give_up();
+    }
+    if rx.await.is_err() {
+        return give_up();
+    }
+    LATE_LOCKS.with(|l| l.borrow_mut().insert(topic, true));
+    true
+}
+
 fn epoch_store_key(topic: &[u8; 32]) -> String {
     format!("{EPOCH_STORE_PREFIX}{}", hex32(topic))
 }
@@ -1180,6 +1256,34 @@ fn land(
     a.replies
 }
 
+/// `receive`, with the compensator's marks fresh from the store before and persisted after
+/// (before the change lands or anything is sent).
+fn receive_tracked(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, msg: SyncMsg) -> Applied {
+    if sy.borrow().is_compensator() {
+        sy.borrow_mut().set_late_marks(load_late(&topic));
+    }
+    let a = sy.borrow_mut().receive(msg);
+    if sy.borrow_mut().take_late_dirty() {
+        store_late(&topic, sy.borrow().late_marks());
+    }
+    a
+}
+
+/// A trust change may have re-granted a revoked device: drop its marks (store + compensator).
+fn retain_late_marks(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, au: &std::cell::RefCell<Auth>) {
+    let mut marks = load_late(&topic);
+    let dropped = {
+        let a = au.borrow();
+        marks.retain_revoked(|d| a.trust.is_authorized(d))
+    };
+    if dropped {
+        store_late(&topic, &marks);
+    }
+    if sy.borrow().is_compensator() {
+        sy.borrow_mut().set_late_marks(marks);
+    }
+}
+
 /// Act on auth output produced outside the receive loop: apply its content
 /// (firing `on_merged`), then queue its messages, the replies, and (if asked)
 /// our full state — all signed/sealed, in order.
@@ -1191,11 +1295,12 @@ fn apply_and_broadcast(
     on_merged: &dyn Fn(Change),
     out: &Out,
 ) {
+    retain_late_marks(topic, sy, au);
     let mut msgs = acc.send;
     let defer = au.borrow().view_only();
     sy.borrow_mut().set_defer_conflicts(defer);
     for msg in acc.apply {
-        let a = sy.borrow_mut().receive(msg);
+        let a = receive_tracked(topic, sy, msg);
         let replies = land(topic, sy, on_merged, a);
         let a = au.borrow();
         msgs.extend(replies.into_iter().filter_map(|r| a.sign(r)));
@@ -1360,9 +1465,15 @@ fn emit_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, 
 
 /// A fresh per-session agent id for the eg-walker text CRDTs — unique per tab
 /// session so concurrent edits from the same device (e.g. two tabs) still get
-/// distinct origins. Used both for a fresh `Syncer` and when restoring one.
+/// distinct origins. Tests only: the app authors under [`device_gossip_agent`].
+#[cfg(test)]
 pub(crate) fn gossip_agent() -> String {
     format!("g{:016x}", crate::tree_sync::random_u64())
+}
+
+/// A device-bound per-session agent (plan-provenance.md): `d<tag>.<random 64-bit session>`.
+pub(crate) fn device_gossip_agent(device: &riftpipe_core::identity::DeviceKey) -> String {
+    riftpipe_core::provenance::device_agent(&device.id(), crate::tree_sync::random_u64())
 }
 
 impl GossipTreeSync {
@@ -1384,6 +1495,32 @@ impl GossipTreeSync {
         let topic = auth.topic;
         let on_merged_storage = on_merged.clone();
         let auth = Rc::new(RefCell::new(auth));
+        {
+            let (sy, on_merged, topic) = (syncer.clone(), on_merged.clone(), topic);
+            wasm_bindgen_futures::spawn_local(async move {
+                if !acquire_late_lock(topic).await {
+                    return;
+                }
+                let writes = {
+                    let mut s = sy.borrow_mut();
+                    s.set_compensator(true);
+                    s.set_late_marks(load_late(&topic));
+                    s.settle_late();
+                    s.compensate_all()
+                };
+                if sy.borrow_mut().take_late_dirty() {
+                    store_late(&topic, sy.borrow().late_marks());
+                }
+                for (path, bytes) in writes {
+                    let _ = land(
+                        topic,
+                        &sy,
+                        &*on_merged,
+                        Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path) },
+                    );
+                }
+            });
+        }
         mark_claimed_if_due(&auth, topic);
         let status = Rc::new(RefCell::new((LinkState::Waiting, 0usize)));
         let (net_tx, mut net_rx) = futures_channel::mpsc::unbounded::<bool>();
@@ -1597,8 +1734,12 @@ impl GossipTreeSync {
                             // signed (and sealed) on the way back out. Sends only
                             // queue (no `.await`), so no borrow spans one.
                             other => {
+                                let was_trust = matches!(other, MeshMsg::Trust(_));
                                 let acc = au.borrow_mut().accept(other);
                                 mark_claimed_if_due(&au, topic);
+                                if was_trust {
+                                    retain_late_marks(topic, &sy, &au);
+                                }
                                 for m in &acc.send {
                                     out.swarm(m);
                                 }
@@ -1618,7 +1759,7 @@ impl GossipTreeSync {
                                     // Every reply goes swarm-wide — a Hello's too (see
                                     // `SyncMsg::Hello`: a neighbors-only reply can miss
                                     // a requester gossip holds as lazy).
-                                    let a = sy.borrow_mut().receive(msg);
+                                    let a = receive_tracked(topic, &sy, msg);
                                     let replies = land(topic, &sy, &*on_merged, a);
                                     // A reply `Lww` is keyed: the same current-state
                                     // reply to several Hellos collapses while queued.
@@ -1916,6 +2057,14 @@ impl GossipTreeSync {
         let acc = self.auth.borrow_mut().make_revoke(device);
         match acc {
             Some(acc) => {
+                {
+                    let mut s = self.syncer.borrow_mut();
+                    s.set_late_marks(load_late(&self.topic));
+                    s.mark_revoked(device);
+                    if s.take_late_dirty() {
+                        store_late(&self.topic, s.late_marks());
+                    }
+                }
                 self.dispatch(acc);
                 true
             }
@@ -3361,5 +3510,33 @@ mod tests {
     fn status_json_shape() {
         assert_eq!(status_json(LinkState::Connected, 3), r#"{"state":"connected","peers":3}"#);
         assert_eq!(status_json(LinkState::Offline, 0), r#"{"state":"offline","peers":0}"#);
+    }
+
+    #[wasm_bindgen_test]
+    fn late_marks_round_trip_through_local_storage() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        assert_eq!(load_late(&topic), LateMarks::default());
+        let marks = LateMarks {
+            marks: vec![riftpipe_core::provenance::LateMark {
+                device: [3; 32],
+                held: Default::default(),
+                pending: Vec::new(),
+            }],
+        };
+        store_late(&topic, &marks);
+        assert_eq!(load_late(&topic), marks);
+        local_storage().unwrap().remove_item(&late_store_key(&topic)).unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn the_late_lock_is_reentrant_within_a_tab() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        assert!(acquire_late_lock(topic).await);
+        let again = Box::pin(acquire_late_lock(topic));
+        let timeout = gloo_timers::future::TimeoutFuture::new(1000);
+        match futures_util::future::select(again, timeout).await {
+            futures_util::future::Either::Left((held, _)) => assert!(held),
+            futures_util::future::Either::Right(_) => panic!("a second acquire in the same tab timed out"),
+        }
     }
 }

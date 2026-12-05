@@ -162,7 +162,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
     let on_merged = opfs_on_merged(on_change, topic);
-    let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::gossip_agent()).await;
+    let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::device_gossip_agent(&load_or_create_device())).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
     // bootstrap of its own — this is how it finds its joiners again).
@@ -1015,6 +1015,11 @@ mod tests {
             assert_eq!(a.len(), 17, "{a}");
             assert!(a.starts_with(prefix) && a[1..].bytes().all(|b| b.is_ascii_hexdigit()), "{a}");
         }
+        let device = load_or_create_device();
+        let a = crate::gossip::device_gossip_agent(&device);
+        assert_eq!(a.len(), 34, "{a}");
+        let tag = riftpipe_core::provenance::device_tag(&device.id());
+        assert_eq!(riftpipe_core::provenance::agent_tag(&a), Some(tag.as_str()), "{a}");
     }
 
     /// Offline (no mesh, no link) `walAppend` writes an escaped raw line to OPFS and resolves
