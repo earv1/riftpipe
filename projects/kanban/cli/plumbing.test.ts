@@ -179,3 +179,11 @@ Deno.test("resolveConfig — flags beat env beat config; defaults; ~ expansion",
   assert.equal(r5.dir, "/home/x/b");
   assert.equal(r5.author, "bot");
 });
+
+Deno.test("resolveConfig — webUrl: RIFTBOARD_WEB_URL beats the config's web_url beats the default", () => {
+  const file = (_p: string) => 'web_url = "https://file.example"\n';
+  assert.equal(resolveConfig({}, { HOME: "/h" }, () => null).webUrl, "https://riftboard.rat-catfish.ts.net");
+  assert.equal(resolveConfig({}, { HOME: "/h" }, file).webUrl, "https://file.example");
+  assert.equal(resolveConfig({}, { HOME: "/h", RIFTBOARD_WEB_URL: "https://env.example" }, file).webUrl, "https://env.example");
+  assert.equal(resolveConfig({}, { HOME: "/h", RIFTBOARD_WEB_URL: " " }, () => null).webUrl, "https://riftboard.rat-catfish.ts.net");
+});

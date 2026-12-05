@@ -738,3 +738,36 @@ Deno.test("riftboard — edit, move and comment log events in the author's log (
     assert.deepEqual(await eventKinds(dir, "alpha", "agent-2"), ["card.edit", "card.move", "comment.add"]);
   });
 });
+
+Deno.test("riftboard link — prints the card's web link (?b=<board>&card=<id>, no secret) on the default or configured app URL", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const def = await runCli(dir, ["link", "alpha", ids.a1]);
+    assert.equal(def.code, 0, def.err.join("\n"));
+    assert.deepEqual(def.out, [`https://riftboard.rat-catfish.ts.net/?b=alpha&card=${ids.a1}`]);
+    assert.equal(def.out[0].includes("#"), false);
+
+    const env = await runCli(dir, ["link", "beta", ids.b1], "", { RIFTBOARD_WEB_URL: "http://localhost:5173/app/" });
+    assert.deepEqual(env.out, [`http://localhost:5173/app/?b=beta&card=${ids.b1}`]);
+
+    await Deno.mkdir(`${dir}/.config/riftboard`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/.config/riftboard/config.toml`, 'web_url = "https://boards.example"\n');
+    const cfg = await runCli(dir, ["--json", "link", "alpha", ids.a2]);
+    assert.deepEqual(JSON.parse(cfg.out[0]), { board: "alpha", id: ids.a2, url: `https://boards.example/?b=alpha&card=${ids.a2}` });
+    // The env beats the config file.
+    const both = await runCli(dir, ["link", "alpha", ids.a2], "", { RIFTBOARD_WEB_URL: "https://env.example" });
+    assert.deepEqual(both.out, [`https://env.example/?b=alpha&card=${ids.a2}`]);
+  });
+});
+
+Deno.test("riftboard link — a missing card or board, a bad app URL, or missing args fail", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const missing = await runCli(dir, ["link", "alpha", "tk_00000000"]);
+    assert.equal(missing.code, 1);
+    assert.match(missing.err.join("\n"), /no card tk_00000000 in alpha/);
+    assert.equal((await runCli(dir, ["link", "nope", ids.a1])).code, 1);
+    const badUrl = await runCli(dir, ["link", "alpha", ids.a1], "", { RIFTBOARD_WEB_URL: "not a url" });
+    assert.equal(badUrl.code, 1);
+    assert.match(badUrl.err.join("\n"), /isn't a URL/);
+    assert.equal((await runCli(dir, ["link", "alpha"])).code, 2);
+  });
+});

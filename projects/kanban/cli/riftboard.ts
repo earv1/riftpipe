@@ -10,7 +10,8 @@ import { addSubtask, findSubtask, parseSubtasks, setSubtaskDone } from "../src/s
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
-import { resolveConfig } from "./config.ts";
+import { DEFAULT_WEB_URL, resolveConfig } from "./config.ts";
+import { cardShareLink } from "../src/projects.ts";
 import { boardListPath, parseBoardList } from "./boardList.ts";
 
 export interface Io {
@@ -34,6 +35,7 @@ read:
                               --open | --done   --groomed (= --no-tag ungroomed) | --ungroomed
   show <board> <id>                       a card with its description and comments
   subtask <board> <id>                    the card's subtasks (task items - [ ] / - [x]), numbered
+  link <board> <id>                       the card's link in the web app (opens on devices that have the board; holds no secret)
 write (need --author / RIFTBOARD_AUTHOR):
   create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
          [--add-tag T]… [--groomed]       new card; tagged #ungroomed unless --groomed
@@ -50,7 +52,8 @@ write (need --author / RIFTBOARD_AUTHOR):
   rename <board> --name N                 change a board's name (synced: every device sees it)
 
 dir:    the folder holding one folder per board: --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards. Boards on riftpipe's list (~/.config/riftpipe/boards.toml) are found wherever they live.
-author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file`;
+author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file
+web:    the web app links open on: $RIFTBOARD_WEB_URL, else \`web_url\` in the config file, else ${DEFAULT_WEB_URL}`;
 
 function printUsage(out: (s: string) => void): void {
   for (const line of USAGE.split("\n")) out(line);
@@ -431,6 +434,20 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (!boardSlug || !id) throw new UsageError("show needs <board> <id>");
           await checkBoard(boardSlug);
           await printShow(boardSlug, id);
+          return 0;
+        }
+        case "link": {
+          const [boardSlug, id] = rest;
+          if (!boardSlug || !id) throw new UsageError("link needs <board> <id>");
+          await checkBoard(boardSlug);
+          await card(boardSlug, id);
+          let url: string;
+          try {
+            url = cardShareLink(resolved.webUrl, boardSlug, id);
+          } catch {
+            throw new Error(`the web app URL "${resolved.webUrl}" isn't a URL (RIFTBOARD_WEB_URL / web_url)`);
+          }
+          io.out(flags.json ? JSON.stringify({ board: boardSlug, id, url }) : url);
           return 0;
         }
         case "create": {

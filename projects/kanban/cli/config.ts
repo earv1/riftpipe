@@ -5,8 +5,13 @@ import { parseRawRow } from "../../../npm/src/rows.ts";
 export interface Resolved {
   dir: string;
   author: string | null;
+  /** The Riftboard web app's URL (card links are made on it). */
+  webUrl: string;
   configPath: string;
 }
+
+/** The Riftboard web app card links open on when nothing else is set. */
+export const DEFAULT_WEB_URL = "https://riftboard.rat-catfish.ts.net";
 
 /** Strip one pair of surrounding `"` and unescape `\\`, `\"` (the config's only quoting rules). */
 export function unquote(raw: string): string {
@@ -23,7 +28,8 @@ function expandHome(p: string, home: string | undefined): string {
 
 /** Where riftboard works and as whom: --dir / --author flags, then RIFTBOARD_DIR /
  *  RIFTBOARD_AUTHOR, then the config file (`dir = "…"`, `author = "…"`), then dir = ~/boards
- *  (the folder holding one folder per board). */
+ *  (the folder holding one folder per board). The web app's URL: RIFTBOARD_WEB_URL, then the
+ *  config's `web_url = "…"`, then DEFAULT_WEB_URL. */
 export function resolveConfig(
   flags: { dir?: string; author?: string },
   env: Record<string, string | undefined>,
@@ -34,10 +40,13 @@ export function resolveConfig(
   const raw = text === null ? {} : parseRawRow(text);
   const fileDir = raw.dir !== undefined ? unquote(raw.dir) : undefined;
   const fileAuthor = raw.author !== undefined ? unquote(raw.author) : undefined;
+  const fileWebUrl = raw.web_url !== undefined ? unquote(raw.web_url) : undefined;
 
   const dir = flags.dir ?? env.RIFTBOARD_DIR ?? fileDir ?? "~/boards";
   const authorRaw = flags.author ?? env.RIFTBOARD_AUTHOR ?? fileAuthor ?? "";
   const author = authorRaw.trim() === "" ? null : authorRaw.trim();
 
-  return { dir: expandHome(dir, env.HOME), author, configPath };
+  const webUrl = (env.RIFTBOARD_WEB_URL ?? fileWebUrl ?? "").trim() || DEFAULT_WEB_URL;
+
+  return { dir: expandHome(dir, env.HOME), author, webUrl, configPath };
 }
