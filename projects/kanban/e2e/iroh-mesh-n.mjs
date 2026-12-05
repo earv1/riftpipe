@@ -68,8 +68,8 @@ try {
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   const pages = [["A", a]];
   const round1 = ["A-" + rnd()];
   await addCard(a, round1[0]);
@@ -107,7 +107,7 @@ try {
   solo.on("pageerror", (e) => console.log("SOLO pageerror:", e.message));
   await solo.goto(base, { waitUntil: "load" }); // no hash → it hosts its own board
   await openBoard(solo, { timeout: 20000 });
-  await solo.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
+  await solo.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
   await solo.waitForTimeout(1500); // established solo host
   // Simulate pasting A's link into the address bar of the open tab.
   await solo.evaluate((t) => { location.hash = t; }, ticket);

@@ -142,7 +142,7 @@ try {
   const a = wirePage(await (await browser.newContext({ viewport: { width: 1280, height: 1100 } })).newPage(), "A");
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
   const href = await a.evaluate(() => location.href);
   console.log("A hosting");
 

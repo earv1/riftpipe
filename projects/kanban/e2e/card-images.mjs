@@ -140,8 +140,8 @@ try {
     a = await newPage(browser, "A");
     await a.goto(base, { waitUntil: "load" });
     await openBoard(a, { timeout: 20000 });
-    await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 40000 });
-    ticket = await a.evaluate(() => location.hash.slice(1));
+    await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 40000 });
+    ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
     b = await newPage(browser, "B");
     await b.goto(base + "#" + ticket, { waitUntil: "load" });
     await openBoard(b, { timeout: 20000 });

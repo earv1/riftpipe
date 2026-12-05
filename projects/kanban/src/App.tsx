@@ -266,10 +266,12 @@ export function App() {
   let refreshCount = 0;
 
   // ── The board list (this browser's, never synced) and the one live board ──
-  // The live board is the one whose link is in `location.hash`: the wasm's active tree holds its
-  // files at the root. Every other board on the list is read from its local copy, read-only.
-  // The ws transport (native bridge) puts a signaling room in the hash, not a link: no list,
-  // one unlisted board.
+  // The live board is the one the page connected to (`liveLink`, from the list): the wasm's active
+  // tree holds its files at the root. Every other board on the list is read from its local copy,
+  // read-only. The address bar names a board by its slug (`?b=`) and never holds its link (the
+  // board's secret): a link arriving in the hash (a first join, an invite) is stored, then dropped
+  // from the URL. The ws transport (native bridge) puts a signaling room in the hash, not a link:
+  // no list, one unlisted board, and the hash stays.
   const wsMode = transport() === "ws";
   const [boardList, setBoardList] = createSignal<BoardList>(emptyList());
   /** Change the stored list: re-read first (another tab may have changed it), save, show. */
@@ -287,6 +289,8 @@ export function App() {
   const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
   /** Startup couldn't open this browser's own (pre-upgrade) board. */
   const [startError, setStartError] = createSignal("");
+  /** The URL named a board (`?b=`, e.g. a card link) this device doesn't have: its slug. */
+  const [missingBoard, setMissingBoard] = createSignal<string | null>(null);
   // Boards whose riftpipe-board.toml this session already backfilled (or found present).
   const backfilled = new Set<string>();
 
@@ -368,6 +372,7 @@ export function App() {
 
   const navigate = (next: View) => {
     void flushPendingEdits();
+    setMissingBoard(null);
     history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + location.hash);
     setView(next);
     setOpen(null);
@@ -384,39 +389,42 @@ export function App() {
     return run;
   };
 
-  // Connect P2P to the board whose link is in the URL hash. Merges arrive via `watch`.
-  let lastHash: string | null = null; // null => never connected (empty hash is valid)
+  // Connect P2P to the live board by its link. Merges arrive via `watch`.
+  /** The live board's link: the one it connected with, or the ticket this browser hosts it on.
+   *  Null before the first connect. The Share dialog's invite is built from it. */
+  const [liveLink, setLiveLink] = createSignal<string | null>(null);
   /** Connected, with the auth state read since: whether this device may write is known. */
   const [liveReady, setLiveReady] = createSignal(false);
-  const connect = async (): Promise<{ connected: boolean; hostTicket: string | null } | null> => {
-    const hash = location.hash;
-    if (hash === lastHash) return null; // the board is already live
-    lastHash = hash;
+  /** Connect to the board `link` names ("": this browser hosts — its own board, or a fresh one
+   *  after `startNewBoard`). Nothing reads the tree before the first connect: until it enters a
+   *  board, the wasm would look for a link in the URL, which no longer has one. */
+  const connect = async (link: string): Promise<{ connected: boolean; hostTicket: string | null } | null> => {
+    if (link === liveLink()) return null; // the board is already live
+    setLiveLink(link);
     setLiveReady(false);
     // A board switch is coming: settle pending card.edit events on the board
     // they were typed on (they're dropped if it has already switched).
     await flushPendingEdits();
     let res = { connected: false, hostTicket: null as string | null };
     try {
-      res = await connectPeer(hash);
+      res = await connectPeer(link);
     } catch (_e) {
       // no peer / signaling unavailable — runs fine solo
     }
-    // A host has just put its ticket in the hash; don't re-trigger. (Not any other hash change:
-    // that is a navigation that came in while this connected, and it still has to connect.)
-    if (res.hostTicket && location.hash === "#" + res.hostTicket) lastHash = location.hash;
+    // A host answers on its own ticket: that is the board's link now.
+    if (res.hostTicket && liveLink() === link) setLiveLink(res.hostTicket);
     refreshAuth();
     return res;
   };
 
-  /** Make listed board `slug` live (its link is already in the hash): connect, note what the
-   *  connect learned (a host's ticket), remember it as the last board, and show it. */
-  const goLive = async (slug: string) => {
+  /** Make listed board `slug` live over `link`: connect, note what the connect learned (a host's
+   *  ticket), remember it as the last board, and show it. */
+  const goLive = async (slug: string, link: string) => {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return;
     setNeedFirstBoard(false);
     setLiveBoard({ slug, topic: entry.topic });
-    const res = await connect();
+    const res = await connect(link);
     updateBoards((l) => {
       let next = setLast(l, slug);
       if (res?.hostTicket && (res.hostTicket !== entry.link || !entry.hosted)) {
@@ -430,11 +438,11 @@ export function App() {
     await refresh();
   };
 
-  /** `?b=<slug>` (or the All view, when the URL asks for it) and `#<link>`, replacing this entry
-   *  (a `card` param stays). */
-  const replaceRoute = (slug: string, link: string) => {
+  /** `?b=<slug>` (or the All view, when the URL asks for it), replacing this entry (a `card` param
+   *  stays; a link in the hash is dropped). */
+  const replaceRoute = (slug: string) => {
     const next: View = parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + viewSearch(location.search, next) + "#" + link);
+    history.replaceState(null, "", location.pathname + viewSearch(location.search, next));
     setView(next);
   };
 
@@ -444,12 +452,13 @@ export function App() {
   const switchBoard = (slug: string): Promise<void> => {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return Promise.resolve();
+    setMissingBoard(null);
     const next: View = { kind: "board", project: slug };
-    if (liveBoard()?.slug === slug && location.hash === "#" + entry.link) {
+    if (liveBoard()?.slug === slug && liveLink() === entry.link) {
       if (view().kind !== "board") navigate(next);
       return Promise.resolve();
     }
-    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + "#" + entry.link);
+    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null));
     setView(next);
     setOpen(null);
     return inBoardOrder(applyRoute);
@@ -498,16 +507,16 @@ export function App() {
     await flushPendingEdits();
     startNewBoard();
     setLiveBoard(null);
-    await connect(); // an empty hash: this browser hosts a fresh board; the hash becomes its ticket
-    const ticket = location.hash.slice(1);
+    const ticket = (await connect(""))?.hostTicket ?? ""; // this browser hosts a fresh board
     const topic = ticket ? await linkTopic(ticket) : null;
     if (topic === null) return "couldn't start a board here (offline?) — reload and try again";
     updateBoards((l) => setLast(addEntry(l, { slug, topic, link: ticket, hosted: true, name }), slug));
     setLiveBoard({ slug, topic });
     setNeedFirstBoard(false);
+    setMissingBoard(null);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     const next: View = { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + "#" + ticket);
+    history.replaceState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null));
     setView(next);
     setOpen(null);
     pendingCard = null;
@@ -518,10 +527,12 @@ export function App() {
     return null;
   });
 
-  /** The board the URL names, its link put in the hash and its slug in `?b=` — or "host" (a
-   *  pre-upgrade browser's own board: connect with no link), or null (no board yet). A link this
-   *  list doesn't know is added (asking for a label when its slug is taken). */
-  const resolveStart = async (): Promise<string | "host" | null> => {
+  /** The board the URL names, with the link to connect over — or "host" (a pre-upgrade browser's
+   *  own board: connect with no link), or null (no board yet). A link in the hash is stored (a
+   *  link this list doesn't know is added, asking for a label when its slug is taken) and then
+   *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` this list lacks shows a
+   *  message, and the last board opens instead (without the URL's card). */
+  const resolveStart = async (): Promise<{ slug: string; link: string } | "host" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
     setBoardList(list);
@@ -534,8 +545,8 @@ export function App() {
       } else {
         const known = byTopic(list, topic);
         if (known) {
-          replaceRoute(known.slug, hash);
-          return known.slug;
+          replaceRoute(known.slug);
+          return { slug: known.slug, link: hash };
         }
         let slug: string | null = proposedSlug(location.search, topic);
         if (bySlug(list, slug)) slug = await askAddBoard(hash, freeSlug(list, slug));
@@ -544,8 +555,8 @@ export function App() {
           if (err) slug = await askAddBoard(hash, freeSlug(loadList(kv), slug));
         }
         if (slug !== null) {
-          replaceRoute(slug, hash);
-          return slug;
+          replaceRoute(slug);
+          return { slug, link: hash };
         }
         history.replaceState(null, "", location.pathname + location.search); // cancelled: no link
       }
@@ -553,20 +564,25 @@ export function App() {
     const v = parseView(location.search);
     const fresh = loadList(kv);
     const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
+    if (v?.kind === "board" && named === null) {
+      setMissingBoard(v.project);
+      if (new URLSearchParams(location.search).has("card")) {
+        history.replaceState(null, "", location.pathname + cardSearch(location.search, null));
+      }
+    }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
     if (target) {
-      replaceRoute(target.slug, target.link);
-      return target.slug;
+      replaceRoute(target.slug);
+      return { slug: target.slug, link: target.link };
     }
     if (hostsOwnBoard()) return "host";
     return null;
   };
 
-  /** A pre-upgrade browser's own hosted board: connect as before (an empty hash hosts it), then
+  /** A pre-upgrade browser's own hosted board: connect as before (an empty link hosts it), then
    *  put it on the list. */
   const openOwnBoard = async () => {
-    await connect();
-    const ticket = location.hash.slice(1);
+    const ticket = (await connect(""))?.hostTicket ?? "";
     const topic = ticket ? await linkTopic(ticket) : null;
     if (topic === null) {
       setStartError("This browser's board couldn't be opened (offline?) — reload to try again.");
@@ -577,9 +593,9 @@ export function App() {
     const known = byTopic(loadList(kv), topic);
     const slug = known?.slug ?? freeSlug(loadList(kv), "my-board");
     if (!known) updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: true, name: null }));
-    replaceRoute(slug, ticket);
+    replaceRoute(slug);
     awaitUrlCard(slug);
-    await goLive(slug);
+    await goLive(slug, ticket);
   };
 
   /** Open the URL's card once live board `slug` lists it. A `card` naming another board, or
@@ -596,34 +612,37 @@ export function App() {
   const applyRoute = async () => {
     setOpen(null);
     pendingCard = null;
+    setMissingBoard(null);
     if (wsMode) {
       setView({ kind: "board", project: WS_BOARD });
       setLiveBoard({ slug: WS_BOARD, topic: boardId() });
       awaitUrlCard(WS_BOARD);
-      await connect();
+      await connect(location.hash.slice(1));
       setLiveReady(true);
       setMesh(meshStatus());
       void refreshQuarantine();
       await refresh();
       return;
     }
-    const slug = await resolveStart();
-    if (slug === "host") return openOwnBoard();
-    if (slug === null) {
+    const start = await resolveStart();
+    if (start === "host") return openOwnBoard();
+    if (start === null) {
       if (liveBoard() === null) {
         setNeedFirstBoard(true);
         setBoard("loaded", true);
       }
       return;
     }
-    awaitUrlCard(slug);
-    await goLive(slug);
+    awaitUrlCard(start.slug);
+    await goLive(start.slug, start.link);
   };
   // Popstate and hashchange can both fire for one navigation: the second finds the board live.
   const onRoute = () => void inBoardOrder(applyRoute).catch(() => {});
 
   onMount(() => {
     (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
+    // The live board's link, which the address bar no longer shows (console / e2e use).
+    (globalThis as any).riftpipe.boardLink = () => liveLink();
 
     // One subscription for every change to the synced tree — our own edits, a
     // peer's merged edit, or another tab in this profile. All funnel through the
@@ -745,9 +764,10 @@ export function App() {
     void refresh();
   };
 
-  /** The link to share the live board: its slug (a joiner's proposed label) and its ticket. */
+  /** The invite to the live board: its slug (a joiner's proposed label) and its link — the
+   *  board's secret, put in a URL on purpose (the address bar never shows it). */
   const shareLink = () =>
-    wsMode ? location.href : location.origin + location.pathname + "?b=" + (liveBoard()?.slug ?? "") + location.hash;
+    wsMode ? location.href : location.origin + location.pathname + "?b=" + (liveBoard()?.slug ?? "") + "#" + (liveLink() ?? "");
 
   return (
     <Show when={board.loaded} fallback={<div class="loading">loading…</div>}>
@@ -1047,6 +1067,16 @@ export function App() {
       <Show when={quarantineMsg()}><p class="quarantine-msg">{quarantineMsg()}</p></Show>
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
+      </Show>
+      <Show when={missingBoard()}>
+        {(slug) => (
+          <div class="missing-board" role="status">
+            <span>
+              You don't have board <b class="missing-board-slug">{slug()}</b> on this device. Ask its owner for an invite.
+            </span>
+            <button type="button" class="missing-board-dismiss" aria-label="Dismiss" title="Dismiss" onClick={() => setMissingBoard(null)}>×</button>
+          </div>
+        )}
       </Show>
       <Show when={needFirstBoard()}>
         <div class="first-board">

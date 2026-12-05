@@ -26,8 +26,8 @@ try {
   await page.goto(url, { waitUntil: "load" });
   await openBoard(page, { timeout: 20000 });
 
-  // The host publishes its ticket into the URL hash once it has a relay address.
-  await page.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
+  // The host has its ticket (its board link) once it has a relay address.
+  await page.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
   const href = await page.evaluate(() => location.href);
   console.log("share link:", href.slice(0, 60) + "...");
 

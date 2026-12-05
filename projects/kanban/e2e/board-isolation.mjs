@@ -29,8 +29,8 @@ try {
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticketA = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticketA = await a.evaluate(() => globalThis.riftpipe.boardLink());
   const titleA = "cardA-" + rnd();
   await addCard(a, titleA);
   console.log(`A hosts an open board + made ${titleA}`);
@@ -40,8 +40,8 @@ try {
   b.on("pageerror", (e) => console.log("B pageerror:", e.message));
   await b.goto(base, { waitUntil: "load" });
   await openBoard(b, { timeout: 20000 });
-  await b.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticketB = await b.evaluate(() => location.hash.slice(1));
+  await b.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticketB = await b.evaluate(() => globalThis.riftpipe.boardLink());
   const titleB = "cardB-" + rnd();
   await addCard(b, titleB);
   await b.locator(".lock-btn").click();
@@ -71,7 +71,8 @@ try {
     throw new Error(`B's switcher should list both boards and All, got ${JSON.stringify(options)}`);
   }
   await b.selectOption(".board-select", "b:my-board");
-  await b.waitForURL((u) => u.hash === "#" + ticketB, { timeout: 20000 });
+  await b.waitForURL(/[?&]b=my-board(&|$)/, { timeout: 20000 });
+  await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticketB, { timeout: 20000 });
   await b.waitForSelector(`text=${titleB}`, { timeout: 20000 });
   await wait(1500);
   if (await hasCard(b, titleA)) throw new Error("board A's card leaked into B's own board");

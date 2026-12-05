@@ -14,8 +14,8 @@ const browser = await chromium.launch({ headless: false, args: ["--window-size=9
 const host = await (await browser.newContext({ viewport: null })).newPage();
 await host.goto(base, { waitUntil: "load" });
 await openBoard(host, { timeout: 20000 });
-await host.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-const ticket = await host.evaluate(() => location.hash.slice(1));
+await host.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+const ticket = await host.evaluate(() => globalThis.riftpipe.boardLink());
 console.log(`window 1 hosting; sealed ticket ${ticket.length} chars`);
 
 const joiner = await (await browser.newContext({ viewport: null })).newPage();

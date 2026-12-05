@@ -16,14 +16,14 @@ const log = (...a) => console.log(...a);
 const browser = await chromium.launch();
 let code = 1;
 try {
-  // ── Window A: opens fresh → becomes the host; its sealed ticket lands in the hash.
+  // ── Window A: opens fresh → becomes the host; its sealed ticket is its board link.
   const a = await (await browser.newContext()).newPage();
   a.on("pageerror", (e) => log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
   log("A: loaded, hosting…");
-  await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   log(`A: sealed share ticket acquired (${ticket.length} hex chars = 32-byte secret + host addr)`);
 
   // Best-effort: probe the runtime security surface the lib exposes (wasm

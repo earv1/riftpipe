@@ -48,7 +48,7 @@ try {
   watchPage(a, "A", aLines);
   await a.goto(url, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
   const href = await a.evaluate(() => location.href);
   console.log("share link:", href.slice(0, 90) + "...");
 

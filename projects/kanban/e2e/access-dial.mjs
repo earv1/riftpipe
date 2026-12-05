@@ -133,7 +133,7 @@ try {
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
   await addCard(a, "pre-viewer");
   await a.waitForSelector("text=pre-viewer", { timeout: 10000 });
   await a.locator(".share-btn").click();

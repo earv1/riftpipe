@@ -1000,6 +1000,10 @@ html:has(dialog.card-modal[open]) {
 .topbar .rename-board { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .topbar .rename-board:hover { color: var(--link); border-color: var(--link); }
 .start-error { padding: 1rem 1.25rem; color: var(--danger); }
+.missing-board { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1.25rem; background: var(--warning-bg); color: var(--warning); border-bottom: 1px solid var(--warning-border); font-size: 0.9rem; }
+.missing-board span { flex: 1; }
+.missing-board-dismiss { flex: none; padding: 0 0.5rem; font-size: 1.1rem; line-height: 1.5; background: transparent; color: inherit; border: 1px solid transparent; border-radius: 4px; cursor: pointer; }
+.missing-board-dismiss:hover, .missing-board-dismiss:focus-visible { border-color: currentColor; }
 .first-board { max-width: 28rem; margin: 3rem auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; gap: 0.75rem; }
 .first-board h2 { margin: 0; font-size: 1.1rem; }
 .first-board p { margin: 0; color: var(--muted); font-size: 0.85rem; }

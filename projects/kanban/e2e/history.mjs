@@ -71,8 +71,8 @@ try {
   const a = await (await browser.newContext()).newPage();
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   const aId = await a.evaluate(() => window.riftpipe.deviceId());
   const aShort = aId.slice(0, 8);
   const b = await join(browser, ticket);
