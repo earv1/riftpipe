@@ -989,27 +989,43 @@ impl Syncer {
     }
 
     /// Startup, after every doc is restored and before any network message: resolve pending
-    /// compensations. A compensation is durable if the restored doc holds its first op, or if the
-    /// restored text is exactly the compensated text (the file landed but its record didn't, so
-    /// the restore took the file in as a fresh local edit). Otherwise neither landed: `held[path]`
-    /// rolls back to before it (and later pending entries for that path are dropped) and the next
-    /// pass compensates again.
+    /// compensations. A compensation is durable if the restored doc holds it
+    /// ([`PendingComp::landed_in`](crate::provenance::PendingComp::landed_in)): its entry goes.
+    /// Otherwise its record never landed, so `held[path]` rolls back to before it (and later
+    /// pending entries for that path are dropped) and the next pass compensates again.
     pub fn settle_late(&mut self) {
+        self.settle_late_with(true);
+    }
+
+    /// The compensator role passed to this live session (its docs weren't just restored, so they
+    /// may lack a record the previous holder wrote): entries its docs hold go, the rest stay
+    /// pending — never rolled back here — for the next start's [`settle_late`](Self::settle_late).
+    pub fn settle_late_live(&mut self) {
+        self.settle_late_with(false);
+    }
+
+    fn settle_late_with(&mut self, roll_back: bool) {
         let docs = &self.docs;
         let mut changed = false;
         for mark in &mut self.late.marks {
             let mut rolled: HashSet<String> = HashSet::new();
+            let mut kept = Vec::new();
             for p in std::mem::take(&mut mark.pending) {
-                changed = true;
                 if rolled.contains(&p.path) {
+                    changed = true;
                     continue;
                 }
-                let durable = docs.get(&p.path).is_some_and(|d| p.landed_in(d));
-                if !durable {
+                if docs.get(&p.path).is_some_and(|d| p.landed_in(d)) {
+                    changed = true;
+                } else if roll_back {
+                    changed = true;
                     mark.held.insert(p.path.clone(), p.prev);
                     rolled.insert(p.path);
+                } else {
+                    kept.push(p);
                 }
             }
+            mark.pending = kept;
         }
         if changed {
             self.late_dirty = true;
@@ -6531,6 +6547,32 @@ mod provenance_tests {
         r.set_defer_conflicts(true);
         give(&mut r, full(&b));
         assert_eq!(text(&r), "b\n");
+    }
+
+    /// A live session taking over the compensator role keeps another session's unproven pending
+    /// entry (its record may simply not have reached this session yet) instead of rolling back.
+    #[test]
+    fn settle_late_live_keeps_unproven_entries() {
+        let (mut r, mut b, mut c) = board();
+        r.mark_revoked(dev(3));
+        let late = c.local_text(P, "world\n").unwrap();
+        give(&mut b, vec![late]);
+        give(&mut r, full(&b));
+        let marks = r.late_marks().clone();
+        assert_eq!(marks.marks[0].pending.len(), 1);
+
+        let mut tab = peer(1, 60);
+        give(&mut tab, full(&b));
+        tab.set_late_marks(marks.clone());
+        tab.set_compensator(true);
+        tab.settle_late_live();
+        assert_eq!(tab.late_marks(), &marks, "kept, not rolled back");
+        assert!(tab.compensate_all().is_empty(), "the other session's compensation isn't redone");
+
+        give(&mut tab, full(&r));
+        tab.settle_late_live();
+        assert!(tab.late_marks().marks[0].pending.is_empty(), "proven once its record arrives");
+        assert_eq!(text(&tab), "hello world\n");
     }
 
     fn has_text_delta(msgs: &[SyncMsg]) -> bool {
