@@ -1,0 +1,7 @@
+# Tests quarantined from the gate (docs/ci.md → Quarantine). The gate skips them; the periodic tier still runs
+# them. A line goes back out (and its card to Done) after 14 straight periodic passes — the CI reporter
+# comments on the card when that happens.
+# Whitespace-separated: kind (rust|e2e), nextest binary id (rust) or - (e2e), test name or e2e spec, card.
+rust  riftpipe        sync::tree::tests::safety_net_rescan_runs_once_per_interval  tk_f9e2710e
+rust  riftpipe::mesh  mesh_rendezvous_joiner_finds_host_without_bootstrap          tk_55402343
+e2e   -               subtasks                                                     tk_678c1b35
