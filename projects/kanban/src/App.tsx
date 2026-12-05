@@ -35,7 +35,7 @@ import {
   cardSearch,
   cardKey,
   unionColumns,
-  projectColor,
+  projectHue,
   UNGROOMED,
   allTags,
   matchesTagFilter,
@@ -74,6 +74,7 @@ import {
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
 import { cleanBoardName } from "./boardName.ts";
+import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
 /** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
  *  key. `readonly`: another board's card, read from its local copy (only the live board is
@@ -88,6 +89,8 @@ const WS_BOARD = "board";
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
 export function App() {
+  const [theme, setThemeSig] = createSignal<ThemeChoice>(parseThemeChoice(localStorage.getItem(THEME_KEY)));
+  const setTheme = (c: ThemeChoice) => { setThemeSig(c); localStorage.setItem(THEME_KEY, c); applyTheme(c, document.documentElement); };
   const [board, setBoard] = createStore<{
     title: string;
     columns: string[];
@@ -98,6 +101,10 @@ export function App() {
   }>({ title: "", columns: [], colsOf: {}, cards: [], leftovers: [], loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
+  /** `open()`, changing only when another card (or none) is open: the key of the card view. */
+  const openCard = createMemo(() => open(), null, {
+    equals: (a, b) => a === b || (a !== null && b !== null && a.project === b.project && a.id === b.id),
+  });
   // The URL's `card`, waiting for the live board to list it (on a fresh tab its cards sync in
   // after the connect). Any card opened or closed, or a board switch, drops the wait.
   let pendingCard: CardRef | null = null;
@@ -807,6 +814,11 @@ export function App() {
               Add board
             </button>
           </Show>
+          <select class="theme-select" aria-label="Theme" title="Theme (this device only)"
+            onChange={(e) => setTheme(parseThemeChoice(e.currentTarget.value))}>
+            <option value="system" selected={theme() === "system"}>Theme: System</option>
+            <For each={THEMES}>{(t) => <option value={t.id} selected={theme() === t.id}>{t.label}</option>}</For>
+          </select>
         </div>
       </header>
       <Show when={showShare()}>
@@ -1040,7 +1052,7 @@ export function App() {
                   checked={!hiddenProjects().includes(pr.slug)}
                   onChange={(e) => setHiddenProjects(e.currentTarget.checked ? hiddenProjects().filter((s) => s !== pr.slug) : [...hiddenProjects(), pr.slug])}
                 />
-                <span class="project-tag" style={{ background: projectColor(pr.slug) }}>{pr.title}</span>
+                <span class="project-tag" style={{ "--project-hue": String(projectHue(pr.slug)) }}>{pr.title}</span>
               </label>
             )}
           </For>
@@ -1107,12 +1119,13 @@ export function App() {
                     >
                       <Show when={view().kind === "all"}>
                         <div class="card-project">
-                          <span class="project-tag" style={{ background: projectColor(card.project) }} title={card.project}>{projectTitle(card.project)}</span>
+                          <span class="project-tag" style={{ "--project-hue": String(projectHue(card.project)) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
                       </Show>
                       <Show when={!card.readonly}>
                         <input
                           type="checkbox"
+                          aria-label={`Done: ${card.title}`}
                           checked={card.done}
                           disabled={readOnly()}
                           onChange={() => toggleDone(card)}
@@ -1120,7 +1133,15 @@ export function App() {
                       </Show>
                       <span
                         class="title title-link"
+                        role="button"
+                        tabIndex={0}
                         onClick={() => { if (!card.readonly) showCard({ project: card.project, id: card.id }); }}
+                        onKeyDown={(e) => {
+                          if ((e.key === "Enter" || e.key === " ") && !card.readonly) {
+                            e.preventDefault();
+                            showCard({ project: card.project, id: card.id });
+                          }
+                        }}
                       >
                         {card.title}
                       </span>
@@ -1155,16 +1176,18 @@ export function App() {
           onClose={closeActivity}
         />
       </Show>
-      <Show when={open()}>
-        <CardDetail
-          project={open()!.project}
-          id={open()!.id}
+      {/* Keyed: each CardDetail belongs to one card for its whole life, so a save still in flight
+          when it closes (or another card opens) lands in its own card, never in the next one. */}
+      <Show when={openCard()} keyed>
+        {(c) => <CardDetail
+          project={c.project}
+          id={c.id}
           onClose={() => showCard(null)}
           refreshSignal={() => detailTick()}
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
-        />
+        />}
       </Show>
     </Show>
   );
@@ -1199,7 +1222,7 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
   return (
     <form class="add-card" onSubmit={submit}>
       <Show when={props.project === null}>
-        <select class="add-card-project" required value={target() ? `p:${target()}` : ""} onChange={(e) => setPick(e.currentTarget.value)}>
+        <select class="add-card-project" aria-label="Board for the new card" required value={target() ? `p:${target()}` : ""} onChange={(e) => setPick(e.currentTarget.value)}>
           <option value="" disabled>Project…</option>
           <For each={props.choices()}>{(pr) => <option value={`p:${pr.slug}`}>{pr.title}</option>}</For>
         </select>

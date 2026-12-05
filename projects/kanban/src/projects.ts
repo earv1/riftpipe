@@ -74,11 +74,11 @@ export function unionColumns(boards: { columns: string[] }[]): string[] {
   return out;
 }
 
-/** A stable chip colour per project. */
-export function projectColor(project: string): string {
+/** A stable chip hue (0–359) per project. */
+export function projectHue(project: string): number {
   let h = 0;
   for (const ch of project) h = (Math.imul(h, 31) + ch.codePointAt(0)!) >>> 0;
-  return `hsl(${h % 360} 60% 42%)`;
+  return h % 360;
 }
 
 /** A card's key across boards (ids are random per board, keys are unique). */

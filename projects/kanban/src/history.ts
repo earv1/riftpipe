@@ -51,6 +51,13 @@ export function eventWho(e: HistoryEvent, v: Viewer): string {
   return a ? `${a.slice(0, 40)} (via ${label})` : label;
 }
 
+/** Who wrote comment `commentId`, labelled as History labels it (`eventWho` of the
+ *  `comment.add` event naming it), or null when no such event is known. */
+export function commentWho(evs: HistoryEvent[], commentId: string, v: Viewer): string | null {
+  const e = evs.find((x) => x.kind === "comment.add" && x.comment === commentId);
+  return e ? eventWho(e, v) : null;
+}
+
 /** A relative rendering of an ISO timestamp against `nowMs`, coarsening as the
  *  gap grows; falls back to the raw string for unparseable timestamps. A stamp
  *  well in the future (a peer's skewed clock, a hand-named file) shows its date

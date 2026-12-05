@@ -9,7 +9,7 @@ import {
   parseCardParam,
   parseColumnList,
   parseView,
-  projectColor,
+  projectHue,
   retitleBoardMd,
   slugifyProjectName,
   unionColumns,
@@ -100,9 +100,9 @@ Deno.test("unionColumns", () => {
   );
 });
 
-Deno.test("projectColor", () => {
-  assert.equal(projectColor("alpha"), "hsl(38 60% 42%)");
-  assert.equal(projectColor("beta"), "hsl(232 60% 42%)");
+Deno.test("projectHue", () => {
+  assert.equal(projectHue("alpha"), 38);
+  assert.equal(projectHue("beta"), 232);
 });
 
 Deno.test("cardKey", () => {

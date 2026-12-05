@@ -451,6 +451,22 @@ synced (never a panic). An insider can still make peers spend CPU inflating
 and decoding up to one 64×64 tile per entry (a patch is bounded by the
 transport's message limit) — the same exposure as any large write.
 
+### Card markdown
+
+The kanban card view renders `card.md` and comments as markdown
+(markdown-it, `html: false`), then sanitises the output through a strict
+DOMPurify allowlist (no `src`/`srcset`/`style`, `ALLOWED_URI_REGEXP` for
+`http(s):`/`mailto:` only), so neither raw HTML nor a crafted link can
+execute. An image resolves **only** to `attachments/<name>` (or
+`./attachments/<name>`) in *this card's own* attachments, `<name>`
+percent-decoded, sanitised and `.png/.jpg/.jpeg/.gif/.webp` (no SVG, which can
+carry script); the bytes come from the board's own OPFS and are shown
+through a revocable `blob:` URL, capped at 16 MiB. Any other image source —
+`http(s):`, `data:`, absolute, `..`, another card — shows only as its alt
+text or (`http(s):`) a plain, never-fetched link. `index.html`'s CSP
+(`img-src 'self' blob: data:; object-src 'none'; base-uri 'self'`) backstops
+all of this: even a renderer bug can't fetch a remote image.
+
 ## Local state
 
 Live reconnection keeps a little state next to a board so a restart resumes the

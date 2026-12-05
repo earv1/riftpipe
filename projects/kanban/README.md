@@ -54,7 +54,7 @@ primitive (`logEvent`/`readEvents`, live `riftpipe:event`): the library records
 remote merges and auth transitions, and `board.ts` logs `card.create`/`move`/
 `check`/`edit` (one per settled edit) and `comment.add` via `src/events.ts`.
 It's rendered as the **Activity** panel (topbar button) and each card's
-**History** in the detail drawer (`ActivityPanel.tsx`, `historyStore.ts`,
+**History** in the card view (`ActivityPanel.tsx`, `historyStore.ts`,
 pure helpers in `history.ts`); on a claimed board it's sealed like content.
 
 Why split prose (`card.md`) from structure (`row.toml`): they sync differently
@@ -75,7 +75,7 @@ the field. Each tag is its own per-field register (riftpipe rows), so
 concurrent tag edits on one card never clobber each other unless they touch
 the very same tag, which resolves last-writer-wins. `ungroomed` is a reserved
 tag: `riftboard create` adds it unless you pass `--groomed`; cards made in the
-web UI start with none. Groom a card — remove `ungroomed` — from the drawer's
+web UI start with none. Groom a card — remove `ungroomed` — from the card view's
 **Mark groomed** button or `riftboard edit … --groomed`.
 
 ## Boards (one tree per board)
@@ -173,3 +173,9 @@ different tiles of a `.png` both survive), a collaborative per-card sketch
 (pen, colour, width, eraser, undo, live peer strokes, PNG export / save to the
 card) and a history view are in; drag-and-drop is next
 ([`docs/planned.md`](docs/planned.md)).
+
+**Card view**: the modal; markdown rendered (code highlighted); `![](attachments/<file>)`
+shows the card's own images; Edit is the plain textarea; `riftboard attach`.
+
+**Themes**: a topbar switcher (System, Classic + 6 palettes from unseen), saved per device,
+all passing WCAG 2.2 AA contrast (`themes.test.ts`).

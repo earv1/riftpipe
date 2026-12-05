@@ -124,6 +124,17 @@ async function pumpWrites(log: OwnLog): Promise<void> {
   void pumpWrites(log);
 }
 
+/** Whether `path` is one writer's stroke log on card `cardId`. */
+export function isSketchOf(path: string, project: string, cardId: string): boolean {
+  const dir = canvasDir(project, cardId) + "/";
+  return path.startsWith(dir) && path.endsWith(".md") && !path.slice(dir.length).startsWith(".");
+}
+
+/** Whether card `cardId` has a sketch: a stroke log from any writer. */
+export async function hasSketch(project: string, cardId: string): Promise<boolean> {
+  return (await list(canvasDir(project, cardId))).some((name) => isSketchOf(`${canvasDir(project, cardId)}/${name}`, project, cardId));
+}
+
 export function Sketch(props: { project: string; cardId: string }) {
   // Other writers' logs, by writer id. Replaced (never mutated) so the render effect re-runs.
   const [files, setFiles] = createSignal<Map<string, CanvasRec[]>>(new Map());

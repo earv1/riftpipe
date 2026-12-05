@@ -166,6 +166,7 @@ session).
 - create: `riftboard create <board> --title "…" --description-stdin < notes.md`
 - pick up a card: `riftboard move <board> <id> Doing`, then
   `riftboard comment <board> <id> "started"`, then `riftboard done <board> <id>`
+- attach a screenshot and show it in the card: `riftboard attach <board> <id> shot.png`
 - JSON for scripts: add `--json`, one object per line
 - the raw alternative: `riftpipe query ~/boards/<board> tickets --where tag-ungroomed=true`
 
@@ -177,6 +178,7 @@ riftboard uses the same files and formats as the web app:
 - `<board>/tickets/<id>/row.toml` — column/position/done/tags, per-field merge
   (tags are `tag-<name> = true`);
 - `<board>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;
+- `<board>/tickets/<id>/attachments/<name>` — written by `riftboard attach` (an image is also linked as `![name](attachments/name)` in `card.md`);
 - `<board>/riftpipe-board.toml` + `<board>/board.md` — written by `riftboard rename`
   (`board.md`'s `# Title` follows `riftpipe-board.toml`);
 - `<board>/events/<device>.jsonl` — the board's history, every line carrying

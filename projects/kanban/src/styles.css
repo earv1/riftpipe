@@ -1,13 +1,5 @@
-:root {
-  --bg: #f4f5f7;
-  --panel: #ebecf0;
-  --card: #ffffff;
-  --border: #dfe1e6;
-  --text: #172b4d;
-  --muted: #6b778c;
-  --accent: #0052cc;
-}
-
+/* Theme tokens (--bg, --panel, --card, …) come from themeCss() (src/themes.ts), installed as
+   <style id="theme-tokens"> in <head> by installThemes() before the app renders. */
 * {
   box-sizing: border-box;
 }
@@ -19,6 +11,27 @@ body {
   background: var(--bg);
   color: var(--text);
   font-size: 14px;
+}
+
+/* Links, focus rings and form fields take the theme's tokens, not the browser's defaults (whose
+   placeholder grey and link blue don't meet AA, or don't match, on every theme). */
+a {
+  color: var(--link);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), select, textarea) {
+  background-color: var(--card);
+  color: var(--text);
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 .loading {
@@ -55,23 +68,23 @@ body {
 
 .topbar .new-board:hover,
 .topbar .add-board:hover {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--link);
+  border-color: var(--link);
 }
 
 .storage-warning {
   padding: 0.5rem 1.25rem;
-  background: #fff4e5;
-  color: #7a4d00;
-  border-bottom: 1px solid #f0d9b5;
+  background: var(--warning-bg);
+  color: var(--warning);
+  border-bottom: 1px solid var(--warning-border);
   font-size: 0.85rem;
 }
 
 .version-warning {
   padding: 0.5rem 1.25rem;
-  background: #fdecea;
-  color: #8a1f11;
-  border-bottom: 1px solid #f5c6c0;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-bottom: 1px solid var(--danger-border);
   font-size: 0.85rem;
 }
 
@@ -79,21 +92,21 @@ body {
   font-size: 0.8rem;
   padding: 0.15rem 0.55rem;
   border-radius: 999px;
-  background: #eef1f6;
-  color: #3b4352;
+  background: var(--panel);
+  color: var(--text);
 }
 .mesh-status.connected {
-  background: #e6f4ea;
-  color: #1e6b34;
+  background: var(--success-bg);
+  color: var(--success);
 }
 .mesh-status.waiting,
 .mesh-status.reconnecting {
-  background: #fff4e5;
-  color: #7a4d00;
+  background: var(--warning-bg);
+  color: var(--warning);
 }
 .mesh-status.offline {
-  background: #fdecea;
-  color: #8a1f11;
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 
 .auth-bar {
@@ -102,8 +115,8 @@ body {
   gap: 0.6rem;
   flex-wrap: wrap;
   padding: 0.5rem 1.25rem;
-  background: #f7f8fa;
-  border-bottom: 1px solid #e6e8eb;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
   font-size: 0.85rem;
 }
 .auth-bar .lock-btn,
@@ -113,81 +126,81 @@ body {
 .auth-bar .passkey-add-btn,
 .auth-bar .passkey-link-btn {
   padding: 0.3rem 0.7rem;
-  border: 1px solid #c3c8ce;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
   cursor: pointer;
   font-size: 0.85rem;
 }
 .auth-bar .approve-btn {
-  border-color: #0b6b3a;
-  color: #0b6b3a;
+  border-color: var(--success);
+  color: var(--success);
 }
-.auth-bar .approve-btn:hover { background: #eaf6ef; }
+.auth-bar .approve-btn:hover { background: var(--success-bg); }
 .auth-bar .req {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
   padding: 0.15rem 0.3rem 0.15rem 0.5rem;
-  border: 1px solid #e6e8eb;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
 }
 .auth-bar .req-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.78rem;
-  color: #5a6069;
+  color: var(--muted);
 }
-.auth-bar .auth-hint { color: #8a9099; }
+.auth-bar .auth-hint { color: var(--muted); }
 .auth-bar .ask-name {
   width: 11rem;
   padding: 0.3rem 0.5rem;
-  border: 1px solid #c3c8ce;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   font: inherit;
   font-size: 0.85rem;
 }
-.auth-bar .request-waiting { color: #5a6069; }
+.auth-bar .request-waiting { color: var(--muted); }
 .auth-bar .my-safety {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.95rem;
-  color: #1f2328;
-  background: #fff;
-  border: 1px solid #c3c8ce;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
   padding: 0.05rem 0.35rem;
 }
 .auth-bar .auth-status { font-weight: 600; }
-.auth-bar .auth-status.owner { color: #0b6b3a; }
-.auth-bar .auth-status.editor { color: #0b57d0; }
-.auth-bar .auth-status.no-access { color: #8a4d00; }
-.auth-bar .auth-status.pending-key { color: #8a9099; }
-.auth-bar .passkey-on { color: #0b6b3a; }
+.auth-bar .auth-status.owner { color: var(--success); }
+.auth-bar .auth-status.editor { color: var(--info); }
+.auth-bar .auth-status.no-access { color: var(--warning); }
+.auth-bar .auth-status.pending-key { color: var(--muted); }
+.auth-bar .passkey-on { color: var(--success); }
 .auth-bar .member {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
   padding: 0.15rem 0.3rem 0.15rem 0.5rem;
-  border: 1px solid #e6e8eb;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
 }
 .auth-bar .revoke-btn {
   padding: 0.3rem 0.7rem;
-  border: 1px solid #b3261e;
+  border: 1px solid var(--danger);
   border-radius: 6px;
-  background: #fff;
-  color: #b3261e;
+  background: var(--card);
+  color: var(--danger);
   cursor: pointer;
   font-size: 0.85rem;
 }
-.auth-bar .revoke-btn:hover { background: #fbeceb; }
+.auth-bar .revoke-btn:hover { background: var(--danger-bg); }
 .auth-bar .device-id {
   margin-left: auto;
   padding: 0.3rem 0.6rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.78rem;
-  color: #8a9099;
+  color: var(--muted);
 }
 
 .columns {
@@ -230,7 +243,7 @@ body {
   background: var(--card);
   border-radius: 6px;
   padding: 0.5rem 0.6rem;
-  box-shadow: 0 1px 2px rgba(9, 30, 66, 0.15);
+  box-shadow: 0 1px 2px var(--shadow);
 }
 
 .card input[type="checkbox"] {
@@ -266,13 +279,13 @@ body {
 
 .add-card input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus);
 }
 
 .add-card button {
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border-radius: 4px;
   width: 30px;
   cursor: pointer;
@@ -280,48 +293,126 @@ body {
 }
 
 .add-card button:hover {
-  background: #0747a6;
+  background: var(--accent-hover);
 }
 
-/* Clickable card titles open the detail drawer. */
+/* Clickable card titles open the card view. */
 .title-link {
   cursor: pointer;
 }
 
 .title-link:hover {
-  color: var(--accent);
+  color: var(--link);
   text-decoration: underline;
 }
 
-/* ---- Card detail drawer ---- */
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(9, 30, 66, 0.5);
-  z-index: 50;
+/* ---- Card view (modal) ---- */
+dialog.card-modal {
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  width: min(1100px, calc(100vw - 3rem));
+  max-width: none;
+  max-height: calc(100dvh - 3rem);
+  overflow-y: auto;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 12px 40px var(--shadow-strong);
 }
 
-.drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  height: 100vh;
-  width: 420px;
-  max-width: 100vw;
-  background: var(--card);
-  box-shadow: -4px 0 16px rgba(9, 30, 66, 0.25);
-  z-index: 51;
-  overflow-y: auto;
-  padding: 1.5rem 1.5rem 2rem;
+dialog.card-modal::backdrop {
+  background: var(--backdrop);
+}
+
+html:has(dialog.card-modal[open]) {
+  overflow: hidden;
+}
+
+.card-modal-body {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 18rem;
+  grid-template-areas: "head head" "main side";
+  gap: 1rem 1.75rem;
+  padding: 1.5rem 1.75rem 2rem;
+}
+
+.card-head {
+  grid-area: head;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.card-main,
+.card-side {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  min-width: 0;
+}
+
+.card-main {
+  grid-area: main;
+}
+
+.card-side {
+  grid-area: side;
+}
+
+@media (max-width: 900px) {
+  .card-modal-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "head" "main" "side";
+  }
+}
+
+@media (max-width: 640px) {
+  dialog.card-modal {
+    width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+  }
+  .card-modal-body {
+    padding: 1rem 1rem 1.5rem;
+  }
+  /* The full-screen card scrolls for several screens and a phone has no Esc: × stays in view,
+     in a bar the content scrolls under (a floating × would cover the controls at the right). */
+  .card-modal .card-modal-bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    justify-content: flex-end;
+    padding: 0.25rem 0.5rem;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+  }
+  .card-modal .drawer-close {
+    position: static;
+    width: 2.5rem;
+    height: 2.5rem;
+  }
+  .card-modal-body {
+    padding-top: 0.75rem;
+  }
+  .card-modal .detail-title {
+    margin-right: 0;
+  }
+}
+
+/* Wider screens: no bar, × sits in the dialog's top corner (the dialog is its containing block). */
+.card-modal-bar {
+  display: contents;
 }
 
 .drawer-close {
   position: absolute;
   top: 0.75rem;
   right: 0.85rem;
+  z-index: 1; /* above .card-modal-body, which comes later and is positioned */
   border: none;
   background: transparent;
   font-size: 1.6rem;
@@ -344,6 +435,7 @@ body {
 .detail-title {
   font-size: 1.25rem;
   font-weight: 600;
+  line-height: 1.3;
   border: 1px solid transparent;
   border-radius: 6px;
   padding: 0.35rem 0.5rem;
@@ -351,6 +443,16 @@ body {
   font-family: inherit;
   color: var(--text);
   background: transparent;
+  /* One row that grows with the title, so a long one wraps rather than being cut off. */
+  field-sizing: content;
+  resize: none;
+  overflow: hidden;
+}
+
+@supports not (field-sizing: content) {
+  .detail-title {
+    white-space: nowrap;
+  }
 }
 
 .detail-title:hover {
@@ -359,7 +461,7 @@ body {
 
 .detail-title:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus);
   background: var(--card);
 }
 
@@ -384,14 +486,58 @@ body {
   letter-spacing: 0.04em;
 }
 
-.card-delete {
-  margin-left: auto;
-  color: #c9372c;
-  border: 1px solid #c9372c;
-  background: none;
+/* Last in the side column and quiet: it shows its danger only when hovered or focused. */
+/* The card view's secondary actions share one look: 13px text in a 24px-tall outlined button.
+   The one filled button is Comment; Delete card turns red only on hover or focus. */
+.detail-edit,
+.detail-edit-done,
+.sketch-toggle,
+.sketch-toolbar button,
+.comment-delete,
+.attachment-insert,
+.attachment-delete,
+.card-delete,
+.attach-input::file-selector-button {
+  font: inherit;
+  font-size: 13px;
+  min-height: 24px;
+  padding: 0 0.5rem;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--border);
   border-radius: 4px;
-  padding: 2px 8px;
   cursor: pointer;
+}
+
+.detail-edit:hover,
+.detail-edit-done:hover,
+.sketch-toggle:hover,
+.sketch-toolbar button:hover,
+.comment-delete:hover,
+.attachment-insert:hover,
+.attachment-delete:hover,
+.attach-input::file-selector-button:hover {
+  border-color: var(--muted);
+}
+
+.sketch-toolbar button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.attach-input::file-selector-button {
+  margin-right: 0.5rem;
+}
+
+.card-delete {
+  align-self: flex-start;
+  margin-top: 0.75rem;
+}
+
+.card-delete:hover,
+.card-delete:focus-visible {
+  color: var(--danger);
+  border-color: var(--danger);
 }
 
 .detail-label {
@@ -404,7 +550,11 @@ body {
 }
 
 .detail-description {
+  /* Grows with the text up to most of the screen (field-sizing), then scrolls; without
+     field-sizing it stays 160px with the resize handle. */
+  field-sizing: content;
   min-height: 160px;
+  max-height: 70dvh;
   resize: vertical;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -418,7 +568,7 @@ body {
 
 .detail-description:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus);
 }
 
 .sketch {
@@ -435,8 +585,8 @@ body {
 }
 
 .sketch-toolbar button.active {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--link);
+  color: var(--link);
 }
 
 .sketch-width {
@@ -449,7 +599,7 @@ body {
   touch-action: none;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--canvas);
   cursor: crosshair;
 }
 
@@ -487,18 +637,26 @@ body {
   word-break: break-all;
 }
 
+.attach-field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+}
+
+.attach-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 .attach-note {
   font-size: 0.8rem;
-  color: #b04632;
+  color: var(--danger);
 }
 
 .attachment-delete {
   margin-left: auto;
-  font-size: 11px;
-  color: var(--muted);
-  background: none;
-  border: none;
-  cursor: pointer;
 }
 
 .comments {
@@ -536,16 +694,10 @@ body {
 
 .comment-delete {
   margin-left: auto;
-  font-size: 11px;
-  color: var(--muted);
-  background: none;
-  border: none;
-  cursor: pointer;
 }
 
 .comment-text {
   line-height: 1.4;
-  white-space: pre-wrap;
   word-break: break-word;
 }
 
@@ -569,14 +721,14 @@ body {
 
 .add-comment textarea:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus);
 }
 
 .add-comment button {
   align-self: flex-end;
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border-radius: 4px;
   padding: 0.4rem 0.9rem;
   cursor: pointer;
@@ -584,7 +736,7 @@ body {
 }
 
 .add-comment button:hover {
-  background: #0747a6;
+  background: var(--accent-hover);
 }
 
 /* ---- Drag and drop ---- */
@@ -599,13 +751,21 @@ body {
 .column.drag-over {
   outline: 2px dashed var(--accent);
   outline-offset: -2px;
-  background: #e4ebf9;
+  background: var(--info-bg);
 }
 
 /* ---- Activity / history ---- */
 .topbar-actions {
   display: flex;
   gap: 0.5rem;
+}
+
+/* On phones the title, switchers and buttons wrap instead of widening the page (WCAG 1.4.10). */
+@media (max-width: 640px) {
+  .topbar,
+  .topbar-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .topbar .activity-toggle {
@@ -620,11 +780,11 @@ body {
 
 .topbar .activity-toggle:hover,
 .topbar .activity-toggle.active {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--link);
+  border-color: var(--link);
 }
 
-/* z-index 40 keeps the panel under the card drawer (50/51). */
+/* z-index 40; the card view is a modal <dialog> in the top layer, so it covers the panel. */
 .activity {
   position: fixed;
   top: 0;
@@ -635,7 +795,7 @@ body {
   box-sizing: border-box;
   background: var(--card);
   border-left: 1px solid var(--border);
-  box-shadow: -2px 0 8px rgba(9, 30, 66, 0.12);
+  box-shadow: -2px 0 8px var(--shadow);
   z-index: 40;
   overflow-y: auto;
   padding: 1rem 1rem 2rem;
@@ -714,7 +874,7 @@ body {
 
 .event-open:hover,
 .event-open:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
 
@@ -758,15 +918,15 @@ body {
 }
 
 .leftovers {
-  border-bottom: 1px solid #f0d9b5;
+  border-bottom: 1px solid var(--warning-border);
 }
 .leftover {
   display: flex;
   align-items: center;
   gap: 0.75rem;
   padding: 0.4rem 1.25rem;
-  background: #fff4e5;
-  color: #7a4d00;
+  background: var(--warning-bg);
+  color: var(--warning);
   font-size: 0.85rem;
 }
 .leftover-clean {
@@ -786,15 +946,15 @@ body {
 }
 .topbar .quarantine-toggle:hover,
 .topbar .quarantine-toggle.active {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--link);
+  border-color: var(--link);
 }
 .quarantine {
   padding: 0.5rem 1.25rem;
-  background: #fff4e5;
-  color: #7a4d00;
+  background: var(--warning-bg);
+  color: var(--warning);
   font-size: 0.85rem;
-  border-bottom: 1px solid #f0d9b5;
+  border-bottom: 1px solid var(--warning-border);
 }
 .quarantine-list { list-style: none; margin: 0.4rem 0; padding: 0; }
 .quarantine-item { display: flex; align-items: center; gap: 0.75rem; padding: 0.15rem 0; }
@@ -802,19 +962,19 @@ body {
 .quarantine-restore-all { font-size: 0.8rem; cursor: pointer; }
 .quarantine-msg { margin: 0.4rem 0 0; }
 
-/* Share dialog: the link + the general-access dial (above the drawer and Activity panel). */
+/* Share dialog: the link + the general-access dial (above the Activity panel). */
 .topbar .share-btn {
   padding: 0.3rem 0.7rem;
   font-size: 0.85rem;
   background: transparent;
-  color: var(--accent);
-  border: 1px solid var(--accent);
+  color: var(--link);
+  border: 1px solid var(--link);
   border-radius: 6px;
   cursor: pointer;
 }
 .share-backdrop,
 .new-board-backdrop,
-.add-board-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 60; }
+.add-board-backdrop { position: fixed; inset: 0; background: var(--backdrop); z-index: 60; }
 .share-dialog,
 .new-board-dialog,
 .add-board-dialog {
@@ -826,8 +986,8 @@ body {
   width: min(520px, 92vw);
   padding: 16px;
   border-radius: 8px;
-  background: var(--card, #fff);
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
+  background: var(--card);
+  box-shadow: 0 8px 30px var(--shadow-strong);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -839,18 +999,19 @@ body {
 .new-board-cancel { align-self: flex-end; }
 .add-board-dialog label { display: flex; flex-direction: column; gap: 4px; }
 .dialog-actions { display: flex; gap: 6px; justify-content: flex-end; }
-.form-error { flex-basis: 100%; margin: 0.25rem 0 0; color: #b3261e; font-size: 0.85rem; }
+.form-error { flex-basis: 100%; margin: 0.25rem 0 0; color: var(--danger); font-size: 0.85rem; }
 .share-link { display: flex; gap: 6px; }
 .share-link-input { flex: 1; }
 .share-access { display: flex; flex-direction: column; gap: 4px; }
 .share-close { align-self: flex-end; }
 .auth-bar .auth-status.view-only,
-.auth-bar .auth-status.link-editor { color: #0b57d0; }
-.no-access-note { margin: 0.75rem 1.25rem 0; color: #8a4d00; }
+.auth-bar .auth-status.link-editor { color: var(--info); }
+.no-access-note { margin: 0.75rem 1.25rem 0; color: var(--warning); }
 .topbar .board-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
+.topbar .theme-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
 .topbar .rename-board { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
-.topbar .rename-board:hover { color: var(--accent); border-color: var(--accent); }
-.start-error { padding: 1rem 1.25rem; color: #b3261e; }
+.topbar .rename-board:hover { color: var(--link); border-color: var(--link); }
+.start-error { padding: 1rem 1.25rem; color: var(--danger); }
 .first-board { max-width: 28rem; margin: 3rem auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; gap: 0.75rem; }
 .first-board h2 { margin: 0; font-size: 1.1rem; }
 .first-board p { margin: 0; color: var(--muted); font-size: 0.85rem; }
@@ -860,14 +1021,14 @@ body {
 .add-card-project { flex-basis: 100%; font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.2rem; }
 .project-filter { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.5rem 1.25rem; border-bottom: 1px solid var(--border); background: var(--card); }
 .project-filter-item { display: flex; align-items: center; gap: 0.25rem; font-size: 0.8rem; cursor: pointer; }
-.project-tag { display: inline-block; color: #fff; font-size: 0.7rem; font-weight: 600; padding: 0.05rem 0.4rem; border-radius: 4px; white-space: nowrap; max-width: 9rem; overflow: hidden; text-overflow: ellipsis; }
-.event-project { font-size: 0.75rem; font-weight: 600; margin-right: 0.35rem; }
-.tag-chip { display: inline-flex; align-items: center; gap: 0.15rem; font-size: 0.7rem; padding: 0.05rem 0.35rem; border-radius: 10px; background: #e4ebf9; color: #253858; white-space: nowrap; }
-.tag-chip.ungroomed { background: #fff4e5; color: #7a4d00; }
+.project-tag { display: inline-block; background: hsl(var(--project-hue) 60% var(--project-fill-l)); color: var(--on-project); font-size: 0.7rem; font-weight: 600; padding: 0.05rem 0.4rem; border-radius: 4px; white-space: nowrap; max-width: 9rem; overflow: hidden; text-overflow: ellipsis; }
+.event-project { font-size: 0.75rem; font-weight: 600; margin-right: 0.35rem; color: hsl(var(--project-hue) 60% var(--project-text-l)); }
+.tag-chip { display: inline-flex; align-items: center; gap: 0.15rem; font-size: 0.7rem; padding: 0.05rem 0.35rem; border-radius: 10px; background: var(--info-bg); color: var(--tag-text); white-space: nowrap; }
+.tag-chip.ungroomed { background: var(--warning-bg); color: var(--warning); }
 .tag-chip .tag-remove { border: none; background: transparent; cursor: pointer; padding: 0; font-size: 0.8rem; color: inherit; }
 .detail-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-bottom: 0.75rem; }
 .tag-input { font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.15rem 0.35rem; width: 8rem; }
-.groom-btn { font-size: 0.75rem; border: 1px solid #f0d9b5; background: #fff4e5; color: #7a4d00; border-radius: 4px; cursor: pointer; }
+.groom-btn { font-size: 0.75rem; border: 1px solid var(--warning-border); background: var(--warning-bg); color: var(--warning); border-radius: 4px; cursor: pointer; }
 .tag-filter-bar { padding: 0.4rem 1.25rem; font-size: 0.8rem; color: var(--muted); }
 .card { flex-wrap: wrap; }
 /* All view: another board's card (read from its local copy) — click to open that board. */
@@ -876,3 +1037,205 @@ body {
 .card-project { flex-basis: 100%; display: flex; }
 /* A card's tag chips: their own full-width row at the bottom, so the title keeps the top row. */
 .card-tags { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; }
+
+/* Description section head, Edit / Done, rendered markdown */
+.detail-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.detail-edit,
+.detail-edit-done,
+.sketch-toggle {
+  margin-left: auto;
+}
+
+.detail-description-empty {
+  color: var(--muted);
+  font-style: italic;
+  cursor: pointer;
+  margin: 0;
+}
+
+.markdown {
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Prose keeps a readable measure (about 75 characters); code, tables and images use the column. */
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote {
+  max-width: 36em;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown pre,
+.markdown table {
+  margin: 0 0 0.6rem;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-weight: 600;
+  margin: 0.9rem 0 0.4rem;
+}
+
+/* Under the card title (1.25rem): a description's h1 must not read as a second title. */
+.markdown h1 {
+  font-size: 1.125rem;
+}
+
+.markdown h2 {
+  font-size: 1rem;
+}
+
+.markdown h3 {
+  font-size: 0.9375rem;
+}
+
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-size: 0.875rem;
+}
+
+.markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--code-bg);
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+}
+
+.markdown pre {
+  background: var(--code-bg);
+  padding: 0.6rem 0.75rem;
+  border-radius: 6px;
+  overflow-x: auto;
+}
+
+.markdown pre.md-code:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.markdown pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.82rem;
+}
+
+.markdown blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 0.75rem;
+  color: var(--muted);
+}
+
+.markdown table {
+  border-collapse: collapse;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--border);
+  padding: 0.25rem 0.5rem;
+}
+
+.markdown img.md-img {
+  display: block;
+  max-width: 100%;
+  max-height: 480px;
+  border-radius: 4px;
+}
+
+.markdown a {
+  color: var(--link);
+}
+
+.markdown .md-link-inert {
+  color: inherit;
+  text-decoration: underline dotted;
+}
+
+.markdown .md-remote-img::before {
+  content: "🖼 ";
+}
+
+/* inline-block so the link's underline doesn't run under the note */
+.markdown .md-remote-img::after {
+  content: "(remote image, not loaded)";
+  display: inline-block;
+  margin-left: 0.3em;
+  color: var(--muted);
+  font-size: 0.875em;
+}
+
+.markdown .md-img-alt {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-built_in,
+.hljs-type,
+.hljs-literal,
+.hljs-selector-tag {
+  color: var(--hl-keyword);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-symbol {
+  color: var(--hl-string);
+}
+
+.hljs-number,
+.hljs-variable,
+.hljs-template-variable {
+  color: var(--hl-number);
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-title.class_ {
+  color: var(--hl-title);
+}
+
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: var(--hl-comment);
+  font-style: italic;
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-params,
+.hljs-section {
+  color: var(--hl-attr);
+}
+
+.markdown img.md-img-missing {
+  border: 1px dashed var(--border);
+  padding: 0.25rem;
+}

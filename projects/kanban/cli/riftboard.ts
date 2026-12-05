@@ -5,6 +5,7 @@ import { createBoard } from "../src/boardCore.ts";
 import { BOARD_NAME_FILE } from "../src/boardName.ts";
 import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
 import { appendSection, type Card } from "../src/boardFormat.ts";
+import { appendImageLink, isInlineImageName } from "../src/attachments.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
@@ -17,6 +18,7 @@ export interface Io {
   err(s: string): void;
   readStdin(): Promise<string>;
   readFile(path: string): Promise<string>;
+  readBytes(path: string): Promise<Uint8Array>;
   readConfig(path: string): string | null;
 }
 
@@ -40,6 +42,7 @@ write (need --author / RIFTBOARD_AUTHOR):
   done <board> <id>     reopen <board> <id>
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
   comment <board> <id> (<text> | --file F | --stdin)
+  attach <board> <id> <file> [--name N] [--no-link]   copy a file into the card's attachments; an image (png/jpg/gif/webp) is also shown at the end of the description
   rename <board> --name N                 change a board's name (synced: every device sees it)
 
 dir:    the folder holding one folder per board: --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards. Boards on riftpipe's list (~/.config/riftpipe/boards.toml) are found wherever they live.
@@ -78,6 +81,7 @@ interface Flags {
   descriptionStdin: boolean;
   appendStdin: boolean;
   stdin: boolean;
+  noLink: boolean;
   help: boolean;
 }
 
@@ -110,6 +114,7 @@ const FLAG_KEY: Record<string, keyof Flags> = {
   "description-stdin": "descriptionStdin",
   "append-stdin": "appendStdin",
   stdin: "stdin",
+  "no-link": "noLink",
   help: "help",
 };
 const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag"]);
@@ -144,6 +149,7 @@ const BOOL_FLAGS = new Set([
   "description-stdin",
   "append-stdin",
   "stdin",
+  "no-link",
   "help",
 ]);
 
@@ -164,6 +170,7 @@ function newFlags(): Flags {
     descriptionStdin: false,
     appendStdin: false,
     stdin: false,
+    noLink: false,
     help: false,
   };
 }
@@ -498,6 +505,22 @@ export async function run(argv: string[], io: Io): Promise<number> {
           io.out(`commented on ${boardSlug}/${id}`);
           return 0;
         }
+        case "attach": {
+          const [boardSlug, id, file] = rest;
+          if (!boardSlug || !id || !file) throw new UsageError("attach needs <board> <id> <file>");
+          needAuthor();
+          await checkBoard(boardSlug);
+          await card(boardSlug, id);
+          const bytes = await io.readBytes(file);
+          await board.backfillBoardName(boardSlug);
+          const { name } = await board.addAttachment(boardSlug, id, flags.name ?? file.slice(file.lastIndexOf("/") + 1), bytes);
+          const linked = !flags.noLink && isInlineImageName(name);
+          if (linked) await board.editCard(boardSlug, id, { description: (cur) => appendImageLink(cur, name) });
+          await board.flushPendingEdits();
+          if (flags.json) io.out(JSON.stringify({ board: boardSlug, id, attachment: name, linked }));
+          else io.out(`attached ${name} to ${boardSlug}/${id}${linked ? " and showed it in the description" : isInlineImageName(name) ? "" : " (not in the description: only png/jpg/gif/webp show inline)"}`);
+          return 0;
+        }
         case "edit": {
           const [boardSlug, id] = rest;
           if (!boardSlug || !id) throw new UsageError("edit needs <board> <id>");
@@ -606,6 +629,7 @@ if (import.meta.main) {
     err: (s) => console.error(s),
     readStdin: () => new Response(Deno.stdin.readable).text(),
     readFile: (p) => Deno.readTextFile(p),
+    readBytes: (p) => Deno.readFile(p),
     readConfig: (p) => {
       try {
         return Deno.readTextFileSync(p);
