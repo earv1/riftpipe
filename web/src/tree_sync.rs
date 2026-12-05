@@ -683,7 +683,9 @@ pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, Js
 /// should hold)`, or `None` if no sync is live for the board.
 pub(crate) fn observe_wal_live(topic: [u8; 32], path: &str, text: &str) -> Option<(bool, String)> {
     crate::gossip::try_observe_wal(topic, path, text).or_else(|| {
-        if topic != page_board_topic() {
+        // No link session: nothing to ask the page for (the page may have no board link in its
+        // URL, and asking would mint a hosted board's secret).
+        if !link_sync_up() || topic != page_board_topic() {
             return None;
         }
         SYNC.with(|c| c.borrow().as_ref().map(|s| s.observe_wal(path, text)))
@@ -784,10 +786,15 @@ pub(crate) fn is_tombstoned(path: &str) -> Option<bool> {
     if let Some(t) = crate::gossip::try_is_tombstoned(topic, path) {
         return Some(t);
     }
-    if topic != page_board_topic() {
+    if !link_sync_up() || topic != page_board_topic() {
         return None;
     }
     SYNC.with(|c| c.borrow().as_ref().map(|s| s.syncer.borrow().is_tombstoned(path)))
+}
+
+/// Whether a signaling-link session ([`connect_and_sync`]) is up.
+fn link_sync_up() -> bool {
+    SYNC.with(|c| c.borrow().is_some())
 }
 
 /// 64 random bits from two `Math.random` draws (32 bits each). Session agents use it: they
