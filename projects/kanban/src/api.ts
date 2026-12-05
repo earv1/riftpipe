@@ -65,6 +65,7 @@ export function onMeshStatus(cb: (s: MeshStatus) => void): void {
 // pure history helpers (labels, relative time, describe, filters) it's built on.
 export { events as historyEvents, now as historyNow, startHistory } from "./historyStore.ts";
 export * from "./history.ts";
+import { sanitizeMarkdownHtml } from "./sanitize.ts";
 
 // The auth surface, backed entirely by the lib (wasm). Also on window.riftpipe
 // for console use:
@@ -154,6 +155,8 @@ export const auth = {
   restoreQuarantine: (paths: string[]) => restoreQuarantine(paths),
   walAppend: (p: string, s: string) => walAppend(p, s),
   walEntries: (p: string) => walEntries(p),
+  // The card view's markdown sanitiser, for the e2e (card-markdown.mjs) to probe directly.
+  sanitizeMarkdownHtml: (html: string) => sanitizeMarkdownHtml(html),
 };
 
 // Build-time config (Vite env). Set these for a deployed/cross-network build:

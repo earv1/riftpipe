@@ -17,7 +17,9 @@ import {
   isWellFormedEvent,
   keepIdentity,
   knownTitles,
+  lastChangeByCard,
   relativeTime,
+  staleness,
   type Viewer,
   wellFormed,
 } from "./history.ts";
@@ -365,4 +367,29 @@ Deno.test("keepIdentity — unchanged events keep their objects across loads", (
   // Events that disappear (e.g. a board switch) drop out of the map.
   const r3 = keepIdentity(r2.byKey, [second[2]]);
   assert.deepEqual([...r3.byKey.values()], [second[2]]);
+});
+
+Deno.test("lastChangeByCard — the newest per-card event's ts per id; other events and bad stamps don't count", () => {
+  const evs: HistoryEvent[] = [
+    { ts: "2026-07-10T00:00:00Z", device: "d", kind: "card.create", id: "a" },
+    { ts: "2026-07-12T00:00:00Z", device: "d", kind: "card.edit", id: "a", field: "description" },
+    { ts: "2026-07-11T00:00:00Z", device: "e", kind: "comment.add", id: "a" }, // older, merged later
+    { ts: "2026-07-15T00:00:00Z", device: "d", kind: "auth.claim", id: "a" },
+    { ts: "nonsense", device: "d", kind: "card.move", id: "a" },
+    { ts: "2026-07-01T00:00:00Z", device: "d", kind: "card.create", id: "b" },
+  ];
+  assert.deepEqual([...lastChangeByCard(evs)], [["a", "2026-07-12T00:00:00Z"], ["b", "2026-07-01T00:00:00Z"]]);
+});
+
+Deno.test("staleness — shown after 2 days, strong after 7; none for a missing or bad ts", () => {
+  const ago = (days: number) => new Date(NOW - days * 86_400_000).toISOString();
+  assert.equal(staleness(ago(1), NOW), null);
+  assert.equal(staleness(ago(2), NOW), null);
+  assert.deepEqual(staleness(ago(2.5), NOW), { days: 2, very: false });
+  assert.deepEqual(staleness(ago(5), NOW), { days: 5, very: false });
+  assert.deepEqual(staleness(ago(7), NOW), { days: 7, very: false });
+  assert.deepEqual(staleness(ago(7.2), NOW), { days: 7, very: true });
+  assert.deepEqual(staleness(ago(40), NOW), { days: 40, very: true });
+  assert.equal(staleness(undefined, NOW), null);
+  assert.equal(staleness("junk", NOW), null);
 });

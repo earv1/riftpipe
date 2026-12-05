@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createRenderer, escapeHtml, fenceLang, type MarkdownPlugin } from "./markdown.ts";
+import { createRenderer, escapeHtml, fenceLang, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
 
 Deno.test("basic markdown formatting, line breaks, and GFM tables", () => {
   const r = createRenderer([]);
@@ -110,4 +110,41 @@ Deno.test("image plugins: attachment placeholder, first non-null wins, duplicate
   assert.match(rTwo("![a](x.png)"), /data-md="first" data-attachment="one\.png"/);
 
   assert.throws(() => createRenderer([att, { name: "attachment" }]));
+});
+
+Deno.test("task items render as disabled checkboxes numbered in order; code, empty boxes and plain items stay text", () => {
+  const r = createRenderer([]);
+  const out = r("- [ ] a **b**\n- [x] done\n  - [X] nested\n1. [ ] ordered\n\n```\n- [ ] fenced\n```\n\n- [ ]\n- plain\n- [ ] <b>x</b>");
+  const boxes = [...out.matchAll(/<input type="checkbox" class="md-task-box" data-task="(\d)"( checked)? disabled>/g)];
+  assert.deepEqual(boxes.map((m) => [m[1], m[2] === " checked"]), [["0", false], ["1", true], ["2", true], ["3", false], ["4", false]]);
+  assert.match(out, /<li class="md-task"><input [^>]*data-task="0" disabled> a <strong>b<\/strong><\/li>/);
+  assert.match(out, /<pre><code>- \[ \] fenced/);
+  assert.match(out, /<li>\[ \]<\/li>/);
+  assert.match(out, /<li>plain<\/li>/);
+  // The item's own text stays escaped.
+  assert.match(out, /data-task="4" disabled> &lt;b&gt;x&lt;\/b&gt;/);
+  assert.equal(r("no tasks [ ] here").includes("<input"), false);
+});
+
+Deno.test("the first Subtasks heading is marked; sourceLines marks blocks with their first line", () => {
+  const out = createRenderer([])("## Subtasks\n\n- [ ] a\n\n### subtasks");
+  assert.match(out, /<h2 class="md-subtasks-heading">Subtasks<\/h2>/);
+  assert.match(out, /<h3>subtasks<\/h3>/);
+  assert.equal(out.includes("data-line"), false);
+  const lines = createRenderer([], { sourceLines: true })("# T\n\npara\n\n- item");
+  assert.match(lines, /<h1 data-line="0">T<\/h1>/);
+  assert.match(lines, /<p data-line="2">para<\/p>/);
+  assert.match(lines, /<li data-line="4">item<\/li>/);
+});
+
+Deno.test("sourceCaret — after the text before the click, else before the text after it, else the block start", () => {
+  const src = "# Title\n\nSome **bold** text here\n\n- item one";
+  assert.equal(sourceCaret(src, 2, "So", "me "), src.indexOf("me "));
+  assert.equal(sourceCaret(src, 2, " te", "xt here"), src.indexOf("xt here"));
+  assert.equal(sourceCaret(src, 2, "", "bold"), src.indexOf("bold"));
+  assert.equal(sourceCaret(src, 4, "item", " one"), src.indexOf(" one"));
+  // Searched from the block's line, not from the top.
+  assert.equal(sourceCaret("a x\n\na x", 2, "a", " x"), 6);
+  assert.equal(sourceCaret(src, 2, "zzz", "qqq"), src.indexOf("Some"));
+  assert.equal(sourceCaret(src, 99, "a", ""), src.length);
 });

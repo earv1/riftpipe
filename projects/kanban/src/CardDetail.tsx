@@ -33,7 +33,8 @@ import {
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
 import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
-import { Markdown } from "./Markdown.tsx";
+import { caretFromClick, Markdown } from "./Markdown.tsx";
+import { setSubtaskDone } from "./subtasks.ts";
 
 /** One attachment: an image preview (for image types), a download link and a delete button.
  *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
@@ -187,21 +188,45 @@ export function CardDetail(props: {
 
   const [editing, setEditing] = createSignal(false);
   let descEl: HTMLTextAreaElement | undefined;
-  const startEdit = () => {
+  /** Open the editor. With no `caret`, at the top, where the reader was, not scrolled to the end;
+   *  with one (a click in the rendered text), there. */
+  const startEdit = (caret?: number) => {
     if (ro()) return;
     setEditing(true);
-    // Open the editor at the top, where the reader was, not scrolled to the end.
     requestAnimationFrame(() => {
       if (!descEl) return;
-      descEl.focus({ preventScroll: true });
-      descEl.setSelectionRange(0, 0);
-      descEl.scrollTop = 0;
+      if (caret === undefined) {
+        descEl.focus({ preventScroll: true });
+        descEl.setSelectionRange(0, 0);
+        descEl.scrollTop = 0;
+        return;
+      }
+      // Selected before focus, so focusing scrolls the textarea to the caret.
+      descEl.setSelectionRange(caret, caret);
+      descEl.focus();
     });
   };
+
+  /** A click in the rendered description edits it, unless the click is on something that acts
+   *  (a link, an image, a button, a task checkbox) or ends a drag that selected text. */
+  const onDescriptionClick = (e: MouseEvent) => {
+    if (ro() || e.button !== 0) return;
+    const target = e.target as Element;
+    if (target.closest("a, button, input, img, label, select, textarea, summary, [role=button]")) return;
+    const view = e.currentTarget as HTMLElement;
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && view.contains(sel.anchorNode)) return;
+    startEdit(caretFromClick(e, view, description()));
+  };
+  let descBox: HTMLDivElement | undefined;
   const stopEdit = () => {
     setEditing(false);
     void saveDescription();
+    // Keyboard users land back on the text they were editing.
+    requestAnimationFrame(() => descBox?.focus({ preventScroll: true }));
   };
+
+  const toggleSubtask = (index: number, done: boolean) => onDescInput(setSubtaskDone(description(), index, done));
 
   // The sketch canvas is shown on demand; it starts shown when the card has a sketch (a stroke
   // log from any writer), and opens when one arrives.
@@ -332,7 +357,7 @@ export function CardDetail(props: {
               <div class="detail-section-head">
                 <h3 class="detail-label">Description</h3>
                 <Show when={!ro() && !editing()}>
-                  <button type="button" class="detail-edit" onClick={startEdit}>Edit</button>
+                  <button type="button" class="detail-edit" onClick={() => startEdit()}>Edit</button>
                 </Show>
                 <Show when={editing()}>
                   <button type="button" class="detail-edit-done" onClick={stopEdit}>Done editing</button>
@@ -344,12 +369,37 @@ export function CardDetail(props: {
                   <Show
                     when={description().trim() !== ""}
                     fallback={
-                      <p class="detail-description-empty" onClick={startEdit}>
-                        {ro() ? "No description." : "No description. Click Edit to add one."}
-                      </p>
+                      <Show when={!ro()} fallback={<p class="detail-description-empty">No description.</p>}>
+                        <button type="button" class="detail-description-empty detail-description-add" onClick={() => startEdit()}>
+                          Add a description…
+                        </button>
+                      </Show>
                     }
                   >
-                    <Markdown class="detail-description-view" text={description()} project={props.project} cardId={props.id} />
+                    {/* A writer edits by clicking the text (or Enter on it): see onDescriptionClick. */}
+                    <div
+                      ref={descBox}
+                      class="detail-description-box"
+                      classList={{ editable: !ro() }}
+                      role={ro() ? undefined : "group"}
+                      aria-label={ro() ? undefined : "Description: press Enter to edit"}
+                      tabIndex={ro() ? undefined : 0}
+                      onClick={onDescriptionClick}
+                      onKeyDown={(e) => {
+                        if (ro() || e.key !== "Enter" || e.target !== e.currentTarget) return;
+                        e.preventDefault();
+                        startEdit(description().length);
+                      }}
+                    >
+                      <Markdown
+                        class="detail-description-view"
+                        description
+                        text={description()}
+                        project={props.project}
+                        cardId={props.id}
+                        onToggleTask={ro() ? undefined : toggleSubtask}
+                      />
+                    </div>
                   </Show>
                 }
               >

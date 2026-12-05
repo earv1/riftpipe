@@ -1,4 +1,5 @@
 import MarkdownIt from "markdown-it";
+import { taskTokens } from "./subtasks.ts";
 
 export type ImageTarget =
   | { kind: "attachment"; name: string } // this card's attachments/<name>, shown from local bytes
@@ -49,7 +50,13 @@ export function defaultResolveImage(src: string): ImageTarget {
   return /^https?:/i.test(trimmed) ? { kind: "link", href: trimmed } : { kind: "text" };
 }
 
-export function createRenderer(plugins: MarkdownPlugin[]): (src: string) => string {
+export interface RendererOptions {
+  /** Mark each block with `data-line` (its first source line, 0-based), so a click in the
+   *  rendered text can find its place in the source (the card view's click-to-edit). */
+  sourceLines?: boolean;
+}
+
+export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions = {}): (src: string) => string {
   const seen = new Set<string>();
   const byFence = new Map<string, MarkdownPlugin>();
 
@@ -81,6 +88,38 @@ export function createRenderer(plugins: MarkdownPlugin[]): (src: string) => stri
   md.validateLink = (url: string) => {
     const u = url.trim();
     return /^(https?:|mailto:)/i.test(u) || !/^[a-z][a-z0-9+.-]*:/i.test(u);
+  };
+
+  // Task-list items (`- [ ] x` / `- [x] x`, the same items subtasks.ts counts) render as a
+  // disabled checkbox numbered by its order among them; the card view enables a writer's.
+  md.core.ruler.push("task_list", (state) => {
+    const tokens = state.tokens;
+    taskTokens(tokens, state.src.split("\n")).forEach((task, index) => {
+      const inline = tokens[task.tokenIndex];
+      const first = inline.children?.[0];
+      if (!first || first.type !== "text") return;
+      first.content = first.content.replace(/^\[[ xX]\][ \t]+/, "");
+      const box = new state.Token("task_checkbox", "input", 0);
+      box.meta = { index, done: task.done };
+      inline.children!.unshift(box);
+      tokens[task.tokenIndex - 2].attrJoin("class", "md-task");
+    });
+  });
+  // The first "Subtasks" heading, where the card view shows the progress (subtasks.ts finds the
+  // same one), and the source lines of blocks when asked.
+  md.core.ruler.push("block_marks", (state) => {
+    let marked = false;
+    state.tokens.forEach((t, i) => {
+      if (opts.sourceLines && t.nesting === 1 && t.block && t.map) t.attrSet("data-line", String(t.map[0]));
+      if (!marked && t.type === "heading_open" && state.tokens[i + 1]?.content.trim().toLowerCase() === "subtasks") {
+        t.attrJoin("class", "md-subtasks-heading");
+        marked = true;
+      }
+    });
+  });
+  md.renderer.rules.task_checkbox = (tokens, idx) => {
+    const { index, done } = tokens[idx].meta as { index: number; done: boolean };
+    return `<input type="checkbox" class="md-task-box" data-task="${index}"${done ? " checked" : ""} disabled> `;
   };
 
   md.renderer.rules.fence = (tokens, idx) => {
@@ -132,4 +171,28 @@ export function createRenderer(plugins: MarkdownPlugin[]): (src: string) => stri
   };
 
   return (src: string) => md.render(src);
+}
+
+/** Where in `src` a click in rendered text lands: in the block starting at source line `line`,
+ *  just after `before` (the clicked text node's text up to the click) or else just before
+ *  `after` (its text from the click), else the block's start. Approximate by design: markup
+ *  between the two (escapes, emphasis) can make it miss, and then the block start is close. */
+export function sourceCaret(src: string, line: number, before: string, after: string): number {
+  let start = 0;
+  for (let i = 0; i < line; i++) {
+    const nl = src.indexOf("\n", start);
+    if (nl < 0) return src.length;
+    start = nl + 1;
+  }
+  const b = before.slice(-32);
+  if (b) {
+    const at = src.indexOf(b, start);
+    if (at >= 0) return at + b.length;
+  }
+  const a = after.slice(0, 32);
+  if (a) {
+    const at = src.indexOf(a, start);
+    if (at >= 0) return at;
+  }
+  return start;
 }

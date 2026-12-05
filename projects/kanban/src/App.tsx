@@ -15,7 +15,12 @@ import {
   meshStatus,
   onMeshStatus,
   historyEvents,
+  historyNow,
+  startHistory,
   knownTitles,
+  lastChangeByCard,
+  staleness,
+  absoluteTime,
   listQuarantine,
   restoreQuarantine,
   boardId,
@@ -55,6 +60,7 @@ import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
 import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
+import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
 import {
   addEntry,
   BOARD_LIST_KEY,
@@ -611,6 +617,8 @@ export function App() {
 
   onMount(() => {
     (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
+    // The tiles' staleness reads the history store: start it once the board has painted.
+    requestAnimationFrame(() => setTimeout(startHistory, 0));
 
     // One subscription for every change to the synced tree — our own edits, a
     // peer's merged edit, or another tab in this profile. All funnel through the
@@ -680,6 +688,14 @@ export function App() {
   // History: titles of cards that no longer exist (or were renamed) come from
   // the log itself; live cards use their current title.
   const pastTitles = createMemo(() => knownTitles(historyEvents()));
+  // When each card last changed (its newest event, on any peer): the tiles' staleness.
+  const lastChange = createMemo(() => lastChangeByCard(historyEvents()));
+  const staleOf = (card: ProjCard) => {
+    if (card.done || card.readonly) return null;
+    const ts = lastChange().get(card.id);
+    const s = staleness(ts, historyNow());
+    return s && ts ? { ...s, ts } : null;
+  };
   const titleOf = (id: string) => board.cards.find((c) => c.id === id)?.title ?? pastTitles().get(id) ?? id;
   const viewer = (): Viewer => ({ me: myId(), owner: authState().author });
 
@@ -1130,6 +1146,24 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <Show when={card.subtasks.total > 0 || staleOf(card)}>
+                        <div class="card-meta">
+                          <Show when={card.subtasks.total > 0}>
+                            <SubtaskProgressBar progress={card.subtasks} />
+                          </Show>
+                          <Show when={staleOf(card)}>
+                            {(s) => (
+                              <span
+                                classList={{ stale: true, very: s().very }}
+                                title={`No change for ${s().days} days (last: ${absoluteTime(s().ts)})`}
+                              >
+                                <span aria-hidden="true">{s().days}d</span>
+                                <span class="visually-hidden">no change for {s().days} days</span>
+                              </span>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
                       <Show when={card.tags.length > 0}>
                         <div class="card-tags">
                           <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>

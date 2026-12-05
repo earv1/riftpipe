@@ -1,20 +1,67 @@
 import { createEffect, createMemo, onCleanup } from "solid-js";
-import { createRenderer, type HydrateContext, type MarkdownPlugin } from "./markdown.ts";
+import { render as mount } from "solid-js/web";
+import { createRenderer, type HydrateContext, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
 import { readAttachment, watch } from "./api.ts";
 import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
 import { sanitizeMarkdownHtml } from "./sanitize.ts";
+import { subtaskProgress } from "./subtasks.ts";
+import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
 
 export const CARD_PLUGINS: MarkdownPlugin[] = [attachmentImagePlugin({ read: readAttachment, watch }), codePlugin];
 const render = createRenderer(CARD_PLUGINS);
+const renderWithLines = createRenderer(CARD_PLUGINS, { sourceLines: true });
 
-export function Markdown(props: { text: string; project: string; cardId: string; class?: string }) {
+/** A task item's text, for its checkbox's name: the item without its nested lists. */
+function taskText(box: HTMLInputElement): string {
+  const li = box.closest("li");
+  if (!li) return "";
+  const copy = li.cloneNode(true) as HTMLElement;
+  for (const nested of copy.querySelectorAll("ul, ol")) nested.remove();
+  return (copy.textContent ?? "").trim();
+}
+
+/** The text position under a viewport point, where the browser can tell. */
+function caretAt(x: number, y: number): { node: Node; offset: number } | null {
+  const doc = document as Document & {
+    caretPositionFromPoint?(x: number, y: number): { offsetNode: Node; offset: number } | null;
+  };
+  const pos = doc.caretPositionFromPoint?.(x, y);
+  if (pos) return { node: pos.offsetNode, offset: pos.offset };
+  const range = document.caretRangeFromPoint?.(x, y);
+  return range ? { node: range.startContainer, offset: range.startOffset } : null;
+}
+
+/** Where in `src` a click in its rendered `view` (a `description` Markdown) points: near the
+ *  clicked text in the clicked block's source, else the end of `src`. */
+export function caretFromClick(e: MouseEvent, view: HTMLElement, src: string): number {
+  const pos = caretAt(e.clientX, e.clientY);
+  if (!pos || !view.contains(pos.node)) return src.length;
+  const at = pos.node instanceof Element ? pos.node : pos.node.parentElement;
+  const block = at?.closest<HTMLElement>("[data-line]");
+  if (!block || !view.contains(block)) return src.length;
+  const text = pos.node instanceof Text ? pos.node.data : "";
+  return sourceCaret(src, Number(block.dataset.line), text.slice(0, pos.offset), text.slice(pos.offset));
+}
+
+export function Markdown(props: {
+  text: string;
+  project: string;
+  cardId: string;
+  class?: string;
+  /** The description's view: blocks carry `data-line`, the Subtasks heading shows progress. */
+  description?: boolean;
+  /** Given (to a writer), task checkboxes are enabled and a tick or untick calls this with the
+   *  item's index among the text's task items. */
+  onToggleTask?: (index: number, done: boolean) => void;
+}) {
   let el!: HTMLDivElement;
   const text = createMemo(() => props.text); // a refresh with the same text doesn't re-render
   createEffect(() => {
     const src = text();
     const project = props.project;
     const cardId = props.cardId;
-    el.innerHTML = sanitizeMarkdownHtml(render(src));
+    const tasksEnabled = props.onToggleTask !== undefined;
+    el.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src));
     const ac = new AbortController();
     const cleanups: (() => void)[] = [];
     const ctx: HydrateContext = {
@@ -29,10 +76,30 @@ export function Markdown(props: { text: string; project: string; cardId: string;
         void Promise.resolve(p.hydrate(node, ctx)).catch((e) => console.warn(`markdown plugin ${p.name}:`, e));
       }
     }
+    // Set here because the sanitiser keeps no aria attributes.
+    for (const box of el.querySelectorAll<HTMLInputElement>("input.md-task-box")) {
+      box.setAttribute("aria-label", taskText(box));
+      box.disabled = !tasksEnabled;
+    }
+    const heading = props.description ? el.querySelector<HTMLElement>(".md-subtasks-heading") : null;
+    const progress = subtaskProgress(src);
+    if (heading && progress.total > 0) {
+      const slot = document.createElement("span");
+      slot.className = "md-subtasks-progress";
+      heading.append(" ", slot);
+      cleanups.push(mount(() => <SubtaskProgressBar progress={progress} />, slot));
+    }
     onCleanup(() => {
       ac.abort();
       for (const f of cleanups.splice(0)) f();
     });
   });
-  return <div ref={el} class={props.class ? `markdown ${props.class}` : "markdown"} />;
+  const onChange = (e: Event) => {
+    const box = e.target;
+    if (!(box instanceof HTMLInputElement) || !box.classList.contains("md-task-box")) return;
+    const index = Number(box.dataset.task);
+    if (!props.onToggleTask || !Number.isInteger(index)) return;
+    props.onToggleTask(index, box.checked);
+  };
+  return <div ref={el} class={props.class ? `markdown ${props.class}` : "markdown"} onChange={onChange} />;
 }

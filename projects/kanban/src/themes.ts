@@ -395,6 +395,8 @@ export function contrastChecks(t: Theme): ContrastCheck[] {
     for (const bg of GROUNDS) push(`${fg} on ${bg}`, T[fg], T[bg], 3);
   }
   push("accent on bg", T.accent, T.bg, 3);
+  // Subtask progress (SubtaskProgress.tsx): the bar's fill on its track.
+  push("success on border (subtask bar fill on its track)", T.success, T.border, 3);
 
   return out;
 }

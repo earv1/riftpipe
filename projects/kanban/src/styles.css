@@ -1023,6 +1023,12 @@ html:has(dialog.card-modal[open]) {
 .card.readonly { cursor: pointer; opacity: .85; }
 /* All view: the card's project chip on its own row above the title. */
 .card-project { flex-basis: 100%; display: flex; }
+/* A card's subtask progress and staleness: a full-width row under the title. */
+.card-meta { flex-basis: 100%; display: flex; align-items: center; gap: 0.5rem; }
+/* How long since the card last changed (non-Done columns, after 2 days); stronger after 7. */
+.stale { margin-left: auto; font-size: 0.75rem; font-variant-numeric: tabular-nums; color: var(--muted); }
+.stale.very { color: var(--warning); background: var(--warning-bg); border: 1px solid var(--warning-border); border-radius: 10px; padding: 0 0.4rem; font-weight: 600; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 /* A card's tag chips: their own full-width row at the bottom, so the title keeps the top row. */
 .card-tags { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; }
 
@@ -1042,8 +1048,100 @@ html:has(dialog.card-modal[open]) {
 .detail-description-empty {
   color: var(--muted);
   font-style: italic;
-  cursor: pointer;
   margin: 0;
+}
+
+/* A writer's empty description: a full-width placeholder that opens the editor. */
+.detail-description-add {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 0.6rem 0.75rem;
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  cursor: text;
+}
+
+.detail-description-add:hover {
+  background: var(--panel);
+}
+
+/* A writer's rendered description: click (or Enter) to edit; a quiet hover shows it's editable. */
+.detail-description-box.editable {
+  margin: 0 -0.5rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 6px;
+  cursor: text;
+}
+
+.detail-description-box.editable:hover {
+  background: var(--panel);
+}
+
+.detail-description-box.editable a,
+.detail-description-box.editable img,
+.detail-description-box.editable input {
+  cursor: pointer;
+}
+
+/* Task items: the checkbox stands in for the bullet. */
+.markdown li.md-task {
+  list-style: none;
+}
+
+.markdown li.md-task > .md-task-box {
+  margin: 0 0.4em 0 -1.4em;
+  vertical-align: -0.1em;
+  width: 1em;
+  height: 1em;
+  accent-color: var(--success);
+}
+
+.markdown li.md-task > .md-task-box:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.markdown .md-subtasks-progress {
+  margin-left: 0.5rem;
+  font-size: 0.8rem;
+  font-weight: 400;
+  vertical-align: middle;
+}
+
+/* Subtask progress (tile and card view): a thin bar and "3/7". The fill (--success) on the
+   track (--border) and the count (--muted) on the card are pairs themes.ts checks. */
+.subtask-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.subtask-bar {
+  display: inline-block;
+  width: 3.5rem;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.subtask-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--success);
+}
+
+.subtask-progress.complete .subtask-count {
+  color: var(--success);
+  font-weight: 600;
 }
 
 .markdown {
