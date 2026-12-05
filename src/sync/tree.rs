@@ -292,6 +292,11 @@ pub struct TreePeer {
     late_lock: Option<std::fs::File>,
     /// `ensure_late` already ran.
     late_loaded: bool,
+    /// The syncer's late marks changed but `late.bin` couldn't be written: until it is, no merged
+    /// file, record or reply goes out (it could carry a compensation the marks don't cover).
+    late_unsaved: bool,
+    /// Replies held back while `late_unsaved`, sent once the marks save.
+    late_held_replies: Vec<SyncMsg>,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -367,6 +372,8 @@ impl TreePeer {
             undecodable: HashSet::new(),
             late_lock: None,
             late_loaded: false,
+            late_unsaved: false,
+            late_held_replies: Vec::new(),
         }
     }
 
@@ -949,9 +956,7 @@ impl TreePeer {
     fn after_trust_change(&mut self, dir: &Path, was_held: bool) -> Vec<MeshMsg> {
         let trust = &self.trust;
         self.syncer.retain_late(|d| trust.is_authorized(d));
-        if self.syncer.take_late_dirty() {
-            self.save_late(dir);
-        }
+        self.persist_late(dir);
         let changed = self.note_mode_change();
         let mut out = match self.epochs.as_mut() {
             Some(book) => {
@@ -1069,9 +1074,7 @@ impl TreePeer {
         self.add_trust(entry.clone());
         if self.ensure_late(dir) {
             self.syncer.mark_revoked(id);
-            if self.syncer.take_late_dirty() {
-                self.save_late(dir);
-            }
+            self.persist_late(dir);
         } else {
             eprintln!(
                 "[provenance] this process isn't the compensator — {}'s late text edits won't be removed by it",
@@ -1392,15 +1395,27 @@ impl TreePeer {
         true
     }
 
-    /// Persist the late marks (`late.bin`, tmp + rename).
-    fn save_late(&mut self, dir: &Path) {
+    /// Persist the late marks if they changed (`late.bin`, tmp + rename); a failed save is retried
+    /// on every later call. `false` while they're unsaved.
+    fn persist_late(&mut self, dir: &Path) -> bool {
+        if self.syncer.take_late_dirty() {
+            self.late_unsaved = true;
+        }
+        if !self.late_unsaved {
+            return true;
+        }
         let records = self.records_dir(dir);
         let tmp = records.join("late.bin.tmp");
         let path = records.join(LATE_FILE);
         let res = std::fs::write(&tmp, self.syncer.late_marks().encode()).and_then(|()| std::fs::rename(&tmp, &path));
-        if let Err(e) = res {
-            eprintln!("[provenance] saving {}: {e}", path.display());
+        match res {
+            Ok(()) => self.late_unsaved = false,
+            Err(e) => eprintln!(
+                "[provenance] saving {}: {e} — holding merged writes and replies until it saves",
+                path.display()
+            ),
         }
+        !self.late_unsaved
     }
 
     /// Startup (end of `seed`): drop re-granted marks, settle pending compensations, then
@@ -1413,16 +1428,12 @@ impl TreePeer {
         self.syncer.retain_late(|d| trust.is_authorized(d));
         self.syncer.settle_late();
         let writes = self.syncer.compensate_all();
-        if self.syncer.take_late_dirty() {
-            self.save_late(dir);
-        }
+        self.persist_late(dir);
         for (path, bytes) in writes {
             eprintln!("[provenance] {path}: removed a revoked device's late edits");
             self.write_merged(dir, path, bytes);
         }
-        if self.syncer.take_late_dirty() {
-            self.save_late(dir);
-        }
+        self.persist_late(dir);
     }
 
     /// Write `rel`'s durable sync record under [`records_dir`](Self::records_dir), replacing any
@@ -1432,6 +1443,9 @@ impl TreePeer {
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
     fn save_record(&mut self, dir: &Path, rel: &str) {
+        if !self.persist_late(dir) {
+            return; // see `late_unsaved`; the path's next change saves it
+        }
         let records = self.records_dir(dir);
         let path = record_path(&records, rel);
         let Some(rec) = self.syncer.durable(rel) else {
@@ -1500,10 +1514,12 @@ impl TreePeer {
             }
         }
         let Applied { change, replies: merged, save } = self.syncer.receive(msg);
-        if self.syncer.take_late_dirty() {
-            self.save_late(dir);
+        if self.persist_late(dir) {
+            replies.append(&mut self.late_held_replies);
+            replies.extend(merged);
+        } else {
+            self.late_held_replies.extend(merged);
         }
-        replies.extend(merged);
         self.report_parked();
         let mut saved_by_change = None;
         match change {
@@ -1532,17 +1548,20 @@ impl TreePeer {
         if let Some(p) = save.filter(|p| !escapes(p) && !hidden(p) && saved_by_change.as_ref() != Some(p)) {
             self.save_record(dir, &p);
         }
-        if self.syncer.take_late_dirty() {
-            self.save_late(dir); // pending compensations whose record just landed are gone
-        }
+        self.persist_late(dir); // pending compensations whose record just landed are gone
         replies
     }
 
     /// Write merged bytes to disk, then their record. On failure the file keeps
     /// its old bytes, so neither `seen` (the poll would push the old bytes back
     /// as a local edit) nor the record (a restart would restore a state the
-    /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry.
+    /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry — as they do
+    /// while the late marks are unsaved (`late_unsaved`).
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
+        if !self.persist_late(dir) {
+            self.failed_writes.insert(path, bytes);
+            return;
+        }
         let full = dir.join(&path);
         if let Some(parent) = full.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -4944,6 +4963,43 @@ mod tests {
         assert_eq!(marks.marks.len(), 1);
         assert_eq!(marks.marks[0].device, c_id);
         assert!(founder.late_lock.is_some());
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// `late.bin` can't be written (a directory sits at its path): the compensating merge lands
+    /// nowhere and its reply isn't sent until the marks save; then both go out.
+    #[test]
+    fn an_unsaved_late_mark_holds_the_compensation_back() {
+        let copy = |m: &MeshMsg| -> MeshMsg { postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap() };
+        let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board("late-unsaved");
+        let c_id = DeviceKey::from_seed(&[3u8; 32]).id();
+        let seed = founder.syncer.local_text("card.md", "hello world\n").unwrap();
+        let s = founder.sign_mesh(seed).unwrap();
+        member.authorize_and_apply(copy(&s), &dm);
+        revokee.authorize_and_apply(s, &dc);
+        let late = revokee.syncer.local_text("card.md", "world\n").unwrap();
+        member.authorize_and_apply(revokee.sign_mesh(late).unwrap(), &dm);
+        for m in founder.revoke_device(c_id, &df) {
+            member.authorize_and_apply(m, &dm);
+        }
+        let late_bin = df.join(SYNC_DIR).join(LATE_FILE);
+        std::fs::remove_file(&late_bin).unwrap();
+        std::fs::create_dir_all(late_bin.join("blocker")).unwrap();
+        let record = record_path(&df.join(SYNC_DIR), "card.md");
+        let record_before = std::fs::read(&record).ok();
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert!(founder.late_unsaved);
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "world\n", "no compensation sent");
+        assert_eq!(std::fs::read(&record).ok(), record_before, "no record written");
+
+        std::fs::remove_dir_all(&late_bin).unwrap();
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert!(!founder.late_unsaved);
+        assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello world\n");
+        assert_eq!(late_file(&df).marks.len(), 1);
         for d in [&df, &dm, &dc] {
             std::fs::remove_dir_all(d).ok();
         }
