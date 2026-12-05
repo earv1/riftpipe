@@ -987,9 +987,11 @@ impl Syncer {
     }
 
     /// Startup, after every doc is restored and before any network message: resolve pending
-    /// compensations. A compensation whose first op the restored doc holds is durable; otherwise
-    /// its record never landed, so `held[path]` rolls back to before it (and later pending entries
-    /// for that path are dropped) and the next pass compensates again.
+    /// compensations. A compensation is durable if the restored doc holds its first op, or if the
+    /// restored text is exactly the compensated text (the file landed but its record didn't, so
+    /// the restore took the file in as a fresh local edit). Otherwise neither landed: `held[path]`
+    /// rolls back to before it (and later pending entries for that path are dropped) and the next
+    /// pass compensates again.
     pub fn settle_late(&mut self) {
         let docs = &self.docs;
         let mut changed = false;
@@ -1000,7 +1002,10 @@ impl Syncer {
                 if rolled.contains(&p.path) {
                     continue;
                 }
-                let durable = docs.get(&p.path).is_some_and(|d| d.knows(&p.agent, p.seq as usize));
+                let durable = docs.get(&p.path).is_some_and(|d| {
+                    d.knows(&p.agent, p.seq as usize)
+                        || crate::provenance::content_fingerprint(&d.content()) == p.content
+                });
                 if !durable {
                     mark.held.insert(p.path.clone(), p.prev);
                     rolled.insert(p.path);
@@ -1906,6 +1911,7 @@ impl Syncer {
         let agent = doc.agent_name();
         let first = doc.next_seq(&agent);
         let changed = doc.undo_late(&late)?;
+        let content = crate::provenance::content_fingerprint(&doc.content());
         for (i, ends) in hit {
             let mark = &mut self.late.marks[i];
             let prev = mark.held.get(path).cloned().unwrap_or_default();
@@ -1915,6 +1921,7 @@ impl Syncer {
                     prev,
                     agent: agent.clone(),
                     seq: first,
+                    content,
                 });
             }
             mark.held.insert(path.to_string(), ends);
@@ -6414,12 +6421,19 @@ mod provenance_tests {
                 device: dev(3),
                 held: BTreeMap::from([(P.to_string(), BTreeMap::from([("y".to_string(), 5u64)]))]),
                 pending: vec![
-                    PendingComp { path: P.into(), prev: BTreeMap::new(), agent: agent.clone(), seq: 0 },
+                    PendingComp {
+                        path: P.into(),
+                        prev: BTreeMap::new(),
+                        agent: agent.clone(),
+                        seq: 0,
+                        content: [0; 32],
+                    },
                     PendingComp {
                         path: P.into(),
                         prev: BTreeMap::from([("x".to_string(), 1u64)]),
                         agent,
                         seq: 999,
+                        content: [0; 32],
                     },
                 ],
             }],
@@ -6628,7 +6642,7 @@ mod provenance_tests {
 
         // The record was lost: the restored doc lacks the compensation, so it runs again.
         let mut r2 = peer(1, 20);
-        r2.restore(rec_before, Some(&bytes_before), 0);
+        r2.restore(rec_before.clone(), Some(&bytes_before), 0);
         r2.set_late_marks(marks_after.clone());
         r2.set_compensator(true);
         r2.settle_late();
@@ -6644,6 +6658,20 @@ mod provenance_tests {
         assert!(r3.compensate_all().is_empty());
         assert_eq!(text(&r3), "hello world\n");
         let mark = &r3.late_marks().marks[0];
+        assert!(mark.pending.is_empty());
+        assert_eq!(mark.held[P], marks_after.marks[0].held[P]);
+
+        // The file landed but the record didn't: the restore takes the compensated file in as a
+        // fresh local edit (a new agent), which the fingerprint recognizes — no second restore.
+        let mut r4 = peer(1, 40);
+        r4.restore(rec_before, Some(text(&r).as_bytes()), 0);
+        assert_eq!(text(&r4), "hello world\n");
+        r4.set_late_marks(marks_after.clone());
+        r4.set_compensator(true);
+        r4.settle_late();
+        assert!(r4.compensate_all().is_empty());
+        assert_eq!(text(&r4), "hello world\n");
+        let mark = &r4.late_marks().marks[0];
         assert!(mark.pending.is_empty());
         assert_eq!(mark.held[P], marks_after.marks[0].held[P]);
     }

@@ -51,6 +51,14 @@ pub struct PendingComp {
     /// The compensating doc's agent and the seq of its first compensating op.
     pub agent: String,
     pub seq: u64,
+    /// [`content_fingerprint`] of the text right after the compensation: a restore that took the
+    /// compensated FILE in as a fresh local edit (the record write was lost) still matches it.
+    pub content: [u8; 32],
+}
+
+/// The fingerprint a [`PendingComp`] keeps of a text (blake3 of its UTF-8 bytes).
+pub fn content_fingerprint(text: &str) -> [u8; 32] {
+    *blake3::hash(text.as_bytes()).as_bytes()
 }
 
 /// The revoker's view of one revoked device.
@@ -140,6 +148,7 @@ mod tests {
                     prev: BTreeMap::from([("x".to_string(), 1u64)]),
                     agent: device_agent(&id(1), 9),
                     seq: 12,
+                    content: content_fingerprint("hi"),
                 }],
             }],
         };
