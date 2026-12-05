@@ -25,10 +25,21 @@
   `src/<entrypoint>.rs` via Read/Edit tools, never in Bash command strings,
   and use `HEAD~N` style git refs.
 - Work lands on feature branches; the user pushes and merges PRs.
-- `tests/networking.rs::capability_negotiation_over_real_iroh` is flaky (real
-  n0-relay dependency); a failure there alone is not a regression — rerun it.
+- `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
 - `web/` is a separate wasm crate excluded from the workspace; verify it with
   `web/test-headless.sh`, not `cargo test`.
+- **Ship with `deploy/fastloop.sh`** (docs/ci.md): gate → image → live in ≤ 5 min warm. `--staging` deploys
+  the throwaway riftboard-staging instead, `--no-deploy` stops after the push, `--no-image` runs the gate only.
+  `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`. Don't bump homeserver's image tag by hand.
+- **Test tiers** (docs/ci.md): the gate (`deploy/ci/gate.sh`) holds hermetic tests that take ≤ ~40 s on hal;
+  slow and real-network tests are periodic-only (`.config/nextest.toml` default-filter), and the periodic tier
+  (`deploy/ci/periodic.sh`, every 6 h on hal against the trunk) files failures as cards tagged `ci-…`. A gate
+  test that passes only on retry (the gate prints "passed only on retry"), or fails on the trunk with no code
+  cause, goes into `deploy/ci/quarantine.txt` at once with a #flaky card; it comes back after 14 straight
+  periodic passes (the reporter comments on the card).
+- **Build on hal, not the laptop**: `deploy/hal-check.sh -- '<cmd>'` for ad-hoc builds and tests. Finished
+  worktrees go with `deploy/worktrees.sh remove <dir>` (it deletes target/ and node_modules first);
+  `deploy/worktrees.sh du` shows what each holds.
 - Status/tracking docs to keep current when work lands:
   `docs/planned/roadmap.md` (core roadmap), `PROJECT.md` (resume notes + TODO),
   `projects/kanban/docs/planned.md` (kanban app plans),
