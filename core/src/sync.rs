@@ -882,6 +882,12 @@ pub struct Syncer {
     image_answered: HashSet<(String, [u8; 16])>,
     /// Per record path ([`is_record_path`]): its per-field LWW state.
     records: HashMap<String, Fields>,
+    /// Revoked devices whose late text ops this device compensates (plan-provenance.md).
+    late: crate::provenance::LateMarks,
+    /// Holds the board's compensator lock (set by the driver): only then does it compensate.
+    compensator: bool,
+    /// `late` changed since the driver last persisted it ([`take_late_dirty`](Self::take_late_dirty)).
+    late_dirty: bool,
 }
 
 /// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
@@ -916,11 +922,94 @@ impl Syncer {
             images: HashMap::new(),
             image_answered: HashSet::new(),
             records: HashMap::new(),
+            late: crate::provenance::LateMarks::default(),
+            compensator: false,
+            late_dirty: false,
         }
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Author future docs under `agent` (drivers: `provenance::device_agent`). Call before any doc
+    /// exists (before seeding/restoring); docs already held keep authoring under their own agent.
+    pub fn set_agent(&mut self, agent: impl Into<String>) {
+        self.agent = agent.into();
+    }
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+    pub fn set_compensator(&mut self, on: bool) {
+        self.compensator = on;
+    }
+    pub fn is_compensator(&self) -> bool {
+        self.compensator
+    }
+    /// Replace the marks (a driver loading its store). Doesn't count as a change.
+    pub fn set_late_marks(&mut self, marks: crate::provenance::LateMarks) {
+        self.late = marks;
+    }
+    pub fn late_marks(&self) -> &crate::provenance::LateMarks {
+        &self.late
+    }
+    /// Whether the marks changed since the last call — the driver persists them when `true`,
+    /// BEFORE writing any file/record or sending anything.
+    pub fn take_late_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.late_dirty)
+    }
+
+    /// We signed a revoke of `device`: snapshot, per text doc (live and tombstoned), the seq end of
+    /// its ops we hold. `false` (no change) if a mark for it already exists.
+    pub fn mark_revoked(&mut self, device: crate::identity::DeviceId) -> bool {
+        if self.late.marks.iter().any(|m| m.device == device) {
+            return false;
+        }
+        let tag = crate::provenance::device_tag(&device);
+        let mut held = BTreeMap::new();
+        let tomb_docs = self.tombs.iter().filter_map(|(p, t)| t.doc.as_ref().map(|d| (p, d)));
+        for (path, doc) in self.docs.iter().chain(tomb_docs) {
+            let ends = doc.agent_seq_ends(&tag);
+            if !ends.is_empty() {
+                held.insert(path.clone(), ends);
+            }
+        }
+        self.late.marks.push(crate::provenance::LateMark { device, held, pending: Vec::new() });
+        self.late_dirty = true;
+        true
+    }
+
+    /// Drop marks of devices authorized again (re-granted).
+    pub fn retain_late(&mut self, authorized: impl Fn(&crate::identity::DeviceId) -> bool) {
+        if self.late.retain_revoked(authorized) {
+            self.late_dirty = true;
+        }
+    }
+
+    /// Startup, after every doc is restored and before any network message: resolve pending
+    /// compensations. A compensation whose first op the restored doc holds is durable; otherwise
+    /// its record never landed, so `held[path]` rolls back to before it (and later pending entries
+    /// for that path are dropped) and the next pass compensates again.
+    pub fn settle_late(&mut self) {
+        let docs = &self.docs;
+        let mut changed = false;
+        for mark in &mut self.late.marks {
+            let mut rolled: HashSet<String> = HashSet::new();
+            for p in std::mem::take(&mut mark.pending) {
+                changed = true;
+                if rolled.contains(&p.path) {
+                    continue;
+                }
+                let durable = docs.get(&p.path).is_some_and(|d| d.knows(&p.agent, p.seq as usize));
+                if !durable {
+                    mark.held.insert(p.path.clone(), p.prev);
+                    rolled.insert(p.path);
+                }
+            }
+        }
+        if changed {
+            self.late_dirty = true;
+        }
     }
 
     fn doc(&mut self, path: &str) -> &mut EgWalkerText {
@@ -6158,5 +6247,88 @@ mod record_sync {
         assert!(matches!(r.replies.as_slice(), [SyncMsg::Delete { .. }]));
         assert!(a.is_tombstoned(ROW));
         assert!(a.full_state().iter().any(|m| matches!(m, SyncMsg::Delete { path, .. } if path == ROW)));
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use crate::identity::DeviceKey;
+    use crate::provenance::device_agent;
+
+    const P: &str = "card.md";
+    fn dev(n: u8) -> [u8; 32] {
+        DeviceKey::from_seed(&[n; 32]).id()
+    }
+    fn peer(n: u8, session: u64) -> Syncer {
+        Syncer::new(device_agent(&dev(n), session))
+    }
+    /// `SyncMsg` isn't `Clone`: a postcard round-trip copies one (what the wire does anyway).
+    fn copy(m: &SyncMsg) -> SyncMsg {
+        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
+    }
+    /// Deliver every message to `to`; returns all replies.
+    fn give(to: &mut Syncer, msgs: Vec<SyncMsg>) -> Vec<SyncMsg> {
+        msgs.into_iter().flat_map(|m| to.receive(m).replies).collect()
+    }
+    /// R (seed 1, the compensator), B (seed 2), C (seed 3), all holding P = "hello world\n".
+    fn board() -> (Syncer, Syncer, Syncer) {
+        let (mut r, mut b, mut c) = (peer(1, 1), peer(2, 2), peer(3, 3));
+        r.set_compensator(true);
+        let seed = r.local_text(P, "hello world\n").unwrap();
+        give(&mut b, vec![copy(&seed)]);
+        give(&mut c, vec![seed]);
+        (r, b, c)
+    }
+
+    #[test]
+    fn mark_revoked_snapshots_held_ops() {
+        let (mut r, _, mut c) = board();
+        let edit = c.local_text(P, "hello there world\n").unwrap();
+        give(&mut r, vec![edit]);
+        assert!(r.mark_revoked(dev(3)));
+        assert!(!r.mark_revoked(dev(3)));
+        let held = &r.late_marks().marks[0].held[P];
+        assert_eq!(held.len(), 1);
+        assert_eq!(held.get(c.agent()).copied(), Some(c.docs[P].next_seq(c.agent())));
+        assert!(r.take_late_dirty());
+        assert!(!r.take_late_dirty());
+    }
+
+    #[test]
+    fn retain_late_drops_regranted() {
+        let (mut r, _, _) = board();
+        r.mark_revoked(dev(3));
+        r.take_late_dirty();
+        r.retain_late(|d| *d == dev(3));
+        assert!(r.late_marks().marks.is_empty());
+        assert!(r.take_late_dirty());
+    }
+
+    #[test]
+    fn settle_late_keeps_durable_and_rolls_back_lost() {
+        use crate::provenance::{LateMark, LateMarks, PendingComp};
+        let (mut r, _, _) = board();
+        let agent = r.docs[P].agent_name();
+        let marks = LateMarks {
+            marks: vec![LateMark {
+                device: dev(3),
+                held: BTreeMap::from([(P.to_string(), BTreeMap::from([("y".to_string(), 5u64)]))]),
+                pending: vec![
+                    PendingComp { path: P.into(), prev: BTreeMap::new(), agent: agent.clone(), seq: 0 },
+                    PendingComp {
+                        path: P.into(),
+                        prev: BTreeMap::from([("x".to_string(), 1u64)]),
+                        agent,
+                        seq: 999,
+                    },
+                ],
+            }],
+        };
+        r.set_late_marks(marks);
+        r.settle_late();
+        let mark = &r.late_marks().marks[0];
+        assert!(mark.pending.is_empty());
+        assert_eq!(mark.held[P], BTreeMap::from([("x".to_string(), 1u64)]));
     }
 }
