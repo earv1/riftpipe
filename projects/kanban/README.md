@@ -149,8 +149,9 @@ bridge mode keeps its signaling room in the hash: it has no list.)
 
 **Card links:** the open card is in the URL too, so the address bar is a link
 straight to it — `?b=<slug>&card=<card id>`, the id as the CLI shows it
-(`tk_` + 8 hex; a new card's id is drawn again if the board has, or had, one
-with it), e.g. `?b=riftpipe&card=tk_3f9a01c2`. The card pop-up's **Copy link**
+(`tk_` + 8 hex; a new card's id is drawn again if the board has a card with it
+— in the web app, also if it had one that was deleted; the CLI doesn't see
+deleted cards, so it could reuse one's id, a 1-in-2³² chance), e.g. `?b=riftpipe&card=tk_3f9a01c2`. The card pop-up's **Copy link**
 copies that link; `riftboard link <board> <id>` prints it. It holds no secret:
 it opens the card on a device that already has the board (under that slug), and
 on one without it says "You don't have board <slug> on this device. Ask its

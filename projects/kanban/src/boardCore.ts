@@ -106,9 +106,9 @@ export function createBoard(deps: BoardDeps) {
     return "tk_" + Math.floor(Math.random() * 4_294_967_296).toString(16).padStart(8, "0");
   }
 
-  /** A fresh card id for `project`: `newId()`, drawn again while it names a card the board has or
-   *  had (a `tickets/<id>/` dir, or a deleted card's tombstoned `card.md`), so two cards made here
-   *  never share an id. */
+  /** A fresh card id for `project`: `newId()`, drawn again while it names a card the board has (a
+   *  `tickets/<id>/` dir) or, where the file API keeps tombstones (the web app; the CLI's
+   *  `isDeleted` is always false), had (a deleted card's tombstoned `card.md`). */
   async function unusedId(project: string): Promise<string> {
     const bfs = deps.fsOf(project);
     const taken = new Set(await bfs.list("tickets"));
