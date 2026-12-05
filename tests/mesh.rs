@@ -502,10 +502,13 @@ async fn mesh_host_restart_resyncs_gap_edits() {
     .expect("host never noted the joiner in its PeerBook");
 
     // Stop host 1 WITHOUT tearing down the joiner — a real restart, not a
-    // clean shutdown the joiner also sees.
+    // clean shutdown the joiner also sees. Wait for its session to end (not a
+    // fixed sleep): a slow-to-drop session would still hold the peer lock when
+    // host 2 starts on the same dir.
     let _ = stop1.send(());
+    host_task1.await.expect("host 1 stopped");
     ep1.close().await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!riftpipe::sync::control::peer_running(&dh), "host 1's session released the peer lock");
 
     // Gap edits on the joiner while the host is down: one existing text file,
     // one existing LWW file, and one brand-new file.
@@ -557,7 +560,6 @@ async fn mesh_host_restart_resyncs_gap_edits() {
     assert_eq!(std::fs::read(dj.join("a.md")).unwrap(), b"# v1\ngap line\n", "joiner not regressed");
     assert_eq!(std::fs::read(dj.join("m.toml")).unwrap(), b"col = 2\n", "joiner not regressed");
 
-    host_task1.abort();
     host_task2.abort();
     joiner_task.abort();
     std::fs::remove_dir_all(&dh).ok();
@@ -631,6 +633,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
     cli.kill().unwrap();
     let _ = cli.wait();
     let _ = std::fs::remove_file(&ticket_file);
+    assert!(!riftpipe::sync::control::peer_running(&dh), "the killed CLI host left no peer lock held");
 
     std::fs::write(dj.join("a.md"), "# v1\ngap line\n").unwrap();
     tx_j.send(dj.join("a.md")).unwrap();
