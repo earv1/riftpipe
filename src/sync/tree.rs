@@ -114,6 +114,10 @@ pub(crate) const DELETE_CHECK: Duration = Duration::from_secs(1);
 /// Default interval of the safety-net full rescan. The watcher is the change source; the rescan
 /// only catches what it missed, and costs a read of every file, so it's rare.
 const SAFETY_SCAN_SECS: u64 = 120;
+/// Under [`TreePeer::records_dir`]: the revoker's late marks (`LateMarks::encode`).
+const LATE_FILE: &str = "late.bin";
+/// Under [`TreePeer::records_dir`]: the compensator lock (one process per board compensates).
+const LATE_LOCK_FILE: &str = "late.lock";
 /// The safety-net interval: `RIFTPIPE_SAFETY_SCAN_SECS` (at least 5), default [`SAFETY_SCAN_SECS`].
 fn safety_scan_interval() -> Duration {
     let secs = std::env::var("RIFTPIPE_SAFETY_SCAN_SECS")
@@ -284,6 +288,10 @@ pub struct TreePeer {
     /// image, a renamed JPEG, …): not synced, and merged images are NOT written over them
     /// until a decodable version is saved again. Warned once per transition.
     undecodable: HashSet<String>,
+    /// The board's compensator lock (`<records>/late.lock`, flock), held for the process's life.
+    late_lock: Option<std::fs::File>,
+    /// `ensure_late` already ran.
+    late_loaded: bool,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -357,6 +365,8 @@ impl TreePeer {
             auth_resend: AuthResend::new(),
             access_resend: AccessResend::new(),
             undecodable: HashSet::new(),
+            late_lock: None,
+            late_loaded: false,
         }
     }
 
@@ -368,6 +378,7 @@ impl TreePeer {
         self.claimed_hint = restricted;
         self.epochs = Some(EpochBook::new(&key));
         self.my_request = Some(JoinRequest::create(&key, "cli"));
+        self.syncer.set_agent(riftpipe_core::provenance::device_agent(&key.id(), rand::random::<u64>()));
         self.identity = Some(key);
     }
 
@@ -936,6 +947,11 @@ impl TreePeer {
     /// access dial may have moved.
     /// `was_held`: writes were held ([`writes_held`](Self::writes_held)) before the change.
     fn after_trust_change(&mut self, dir: &Path, was_held: bool) -> Vec<MeshMsg> {
+        let trust = &self.trust;
+        self.syncer.retain_late(|d| trust.is_authorized(d));
+        if self.syncer.take_late_dirty() {
+            self.save_late(dir);
+        }
         let changed = self.note_mode_change();
         let mut out = match self.epochs.as_mut() {
             Some(book) => {
@@ -1051,6 +1067,17 @@ impl TreePeer {
         }
         let was_held = self.writes_held();
         self.add_trust(entry.clone());
+        if self.ensure_late(dir) {
+            self.syncer.mark_revoked(id);
+            if self.syncer.take_late_dirty() {
+                self.save_late(dir);
+            }
+        } else {
+            eprintln!(
+                "[provenance] this process isn't the compensator — {}'s late text edits won't be removed by it",
+                hex32(&id)
+            );
+        }
         eprintln!("[auth] revoked device {}", hex32(&id));
         let mut out = vec![MeshMsg::Trust(entry)];
         out.extend(self.after_trust_change(dir, was_held));
@@ -1314,6 +1341,87 @@ impl TreePeer {
         }
     }
 
+    /// Take the compensator lock and load `late.bin`, once per process. `true` iff this peer
+    /// compensates.
+    fn ensure_late(&mut self, dir: &Path) -> bool {
+        if self.late_loaded {
+            return self.late_lock.is_some();
+        }
+        if self.identity.is_none() {
+            return false;
+        }
+        self.late_loaded = true;
+        let records = self.records_dir(dir);
+        if let Err(e) = std::fs::create_dir_all(&records) {
+            eprintln!("[provenance] {}: {e} — not compensating late edits", records.display());
+            return false;
+        }
+        let lock_path = records.join(LATE_LOCK_FILE);
+        let file = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[provenance] {}: {e} — not compensating late edits", lock_path.display());
+                return false;
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "[provenance] another riftpipe process holds {} — this one won't compensate a revoked device's late edits",
+                    lock_path.display()
+                );
+                return false;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                eprintln!("[provenance] {}: {e} — not compensating late edits", lock_path.display());
+                return false;
+            }
+        }
+        self.late_lock = Some(file);
+        self.syncer.set_compensator(true);
+        let path = records.join(LATE_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => match riftpipe_core::provenance::LateMarks::decode(&bytes) {
+                Some(m) => self.syncer.set_late_marks(m),
+                None => eprintln!("[provenance] {}: unreadable — starting with no late marks", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("[provenance] reading {}: {e}", path.display()),
+        }
+        true
+    }
+
+    /// Persist the late marks (`late.bin`, tmp + rename).
+    fn save_late(&mut self, dir: &Path) {
+        let records = self.records_dir(dir);
+        let tmp = records.join("late.bin.tmp");
+        let path = records.join(LATE_FILE);
+        let res = std::fs::write(&tmp, self.syncer.late_marks().encode()).and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(e) = res {
+            eprintln!("[provenance] saving {}: {e}", path.display());
+        }
+    }
+
+    /// Startup (end of `seed`): drop re-granted marks, settle pending compensations, then
+    /// compensate every doc and land the results.
+    fn settle_and_compensate(&mut self, dir: &Path) {
+        if self.late_lock.is_none() {
+            return;
+        }
+        let trust = &self.trust;
+        self.syncer.retain_late(|d| trust.is_authorized(d));
+        self.syncer.settle_late();
+        let writes = self.syncer.compensate_all();
+        if self.syncer.take_late_dirty() {
+            self.save_late(dir);
+        }
+        for (path, bytes) in writes {
+            eprintln!("[provenance] {path}: removed a revoked device's late edits");
+            self.write_merged(dir, path, bytes);
+        }
+    }
+
     /// Write `rel`'s durable sync record under [`records_dir`](Self::records_dir), replacing any
     /// existing one for that path (tmp file + rename, so a crash never leaves a
     /// half-written record), or remove it when `rel` no longer has durable state (a
@@ -1387,6 +1495,9 @@ impl TreePeer {
             }
         }
         let Applied { change, replies: merged, save } = self.syncer.receive(msg);
+        if self.syncer.take_late_dirty() {
+            self.save_late(dir);
+        }
         replies.extend(merged);
         self.report_parked();
         let mut saved_by_change = None;
@@ -1672,6 +1783,7 @@ impl TreePeer {
     /// produced messages are discarded — the handshake (link) or the
     /// `NeighborUp` catch-up (mesh) does the actual transfer.
     pub(crate) fn seed(&mut self, dir: &Path) {
+        self.ensure_late(dir);
         self.last_full = std::time::Instant::now(); // the startup full scan
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
@@ -1725,6 +1837,7 @@ impl TreePeer {
                 }
             }
         }
+        self.settle_and_compensate(dir);
     }
 
     /// Core is no-I/O, so IT records parked paths and WE print them: eprintln
@@ -4761,5 +4874,114 @@ mod tests {
         founder.save_auth(&df);
         assert!(stored_trust(&df).contains(&auth_store::trust_id(&e)));
         std::fs::remove_dir_all(&df).ok();
+    }
+
+    #[test]
+    fn identity_makes_the_syncer_agent_device_bound() {
+        let mut p = restricted_peer(5);
+        let Some(SyncMsg::WalFrames { frames, .. }) = p.syncer.local_wal("x.wal", &["a"]) else {
+            panic!("expected WalFrames")
+        };
+        let w = &frames[0].writer;
+        let tag = riftpipe_core::provenance::device_tag(&DeviceKey::from_seed(&[5; 32]).id());
+        assert!(w.starts_with(&tag), "{w}");
+        assert_eq!(w.len(), 34, "{w}");
+    }
+
+    /// The decoded `late.bin` under `d`'s (unbound) records dir.
+    fn late_file(d: &Path) -> riftpipe_core::provenance::LateMarks {
+        let bytes = std::fs::read(d.join(SYNC_DIR).join(LATE_FILE)).expect("late.bin");
+        riftpipe_core::provenance::LateMarks::decode(&bytes).expect("decodes")
+    }
+
+    /// Steps 1–5 of `a_revoked_devices_late_text_is_compensated_by_the_revoker`: the revokee's
+    /// late edit reaches the member before the revoke, the founder revokes, then a Hello round
+    /// brings the member's copy to the founder, whose compensation goes back to the member.
+    fn late_edit_then_revoke(tag: &str) -> (TreePeer, PathBuf, TreePeer, PathBuf, TreePeer, PathBuf, [u8; 32]) {
+        let copy = |m: &MeshMsg| -> MeshMsg { postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap() };
+        let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board(tag);
+        let c_id = DeviceKey::from_seed(&[3u8; 32]).id();
+        let seed = founder.syncer.local_text("card.md", "hello world\n").unwrap();
+        let s = founder.sign_mesh(seed).unwrap();
+        member.authorize_and_apply(copy(&s), &dm);
+        revokee.authorize_and_apply(s, &dc);
+        let late = revokee.syncer.local_text("card.md", "hello evil world\n").unwrap();
+        let lm = revokee.sign_mesh(late).unwrap();
+        member.authorize_and_apply(lm, &dm);
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello evil world\n");
+        for m in founder.revoke_device(c_id, &df) {
+            member.authorize_and_apply(m, &dm);
+        }
+        hello_round(&mut founder, &df, &mut member, &dm);
+        (founder, df, member, dm, revokee, dc, c_id)
+    }
+
+    /// The founder's Hello to the member; the member's answers to the founder; the founder's
+    /// answers back to the member.
+    fn hello_round(founder: &mut TreePeer, df: &Path, member: &mut TreePeer, dm: &Path) {
+        let hello = founder.sign_mesh(founder.syncer.hello()).unwrap();
+        for m in member.authorize_and_apply(hello, dm).swarm {
+            for back in founder.authorize_and_apply(m, df).swarm {
+                member.authorize_and_apply(back, dm);
+            }
+        }
+    }
+
+    #[test]
+    fn a_revoked_devices_late_text_is_compensated_by_the_revoker() {
+        let (founder, df, _member, dm, _revokee, dc, c_id) = late_edit_then_revoke("prov");
+        assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello world\n");
+        let marks = late_file(&df);
+        assert_eq!(marks.marks.len(), 1);
+        assert_eq!(marks.marks[0].device, c_id);
+        assert!(founder.late_lock.is_some());
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[test]
+    fn regranting_clears_the_mark_and_new_writes_are_untouched() {
+        let (mut founder, df, mut member, dm, mut revokee, dc, c_id) = late_edit_then_revoke("regrant-late");
+        for m in founder.grant_device(c_id, &df) {
+            member.authorize_and_apply(m, &dm);
+        }
+        assert!(late_file(&df).marks.is_empty(), "the re-grant dropped the mark");
+        let more = revokee.syncer.local_text("card.md", "hello evil world\nmore\n").unwrap();
+        let more = revokee.sign_mesh(more).unwrap();
+        member.authorize_and_apply(more, &dm);
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\nmore\n");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[test]
+    fn only_one_process_per_dir_compensates() {
+        let d = dir("late-lock");
+        let mut a = restricted_peer(1);
+        let mut b = restricted_peer(1);
+        assert!(a.ensure_late(&d));
+        assert!(!b.ensure_late(&d));
+        assert!(!b.syncer.is_compensator());
+        drop(a);
+        let mut c = restricted_peer(1);
+        assert!(c.ensure_late(&d), "the kernel released the dropped peer's lock");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn late_marks_survive_a_restart() {
+        let (founder, df, _member, dm, _revokee, dc, _) = late_edit_then_revoke("late-restart");
+        drop(founder);
+        let mut f2 = restricted_peer(1);
+        f2.seed(&df);
+        assert_eq!(f2.syncer.late_marks().marks.len(), 1);
+        assert!(f2.syncer.is_compensator());
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
     }
 }
