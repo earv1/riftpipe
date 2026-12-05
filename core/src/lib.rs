@@ -13,6 +13,7 @@ pub mod keywrap;
 pub mod onboard;
 pub mod outqueue;
 pub mod passkey;
+pub mod provenance;
 pub mod reconnect;
 pub mod record;
 pub mod rendezvous;
