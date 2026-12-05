@@ -1014,6 +1014,33 @@ impl Syncer {
         }
     }
 
+    /// The driver saved `rec` (its write landed): every pending compensation of `rec.path` that
+    /// `rec` holds ([`PendingComp::landed_in`](crate::provenance::PendingComp::landed_in)) is
+    /// durable now, so its entry goes (marks dirty). Without this, entries pile up until the
+    /// next start.
+    pub fn late_record_saved(&mut self, rec: &DurablePath) {
+        if !self.late.marks.iter().any(|m| m.pending.iter().any(|p| p.path == rec.path)) {
+            return;
+        }
+        let ops = match &rec.kind {
+            DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } => ops,
+            _ => return,
+        };
+        let mut saved = EgWalkerText::new("riftpipe-late-check");
+        if !saved.merge(ops) {
+            return;
+        }
+        let mut dropped = false;
+        for mark in &mut self.late.marks {
+            let before = mark.pending.len();
+            mark.pending.retain(|p| p.path != rec.path || !p.landed_in(&saved));
+            dropped |= mark.pending.len() != before;
+        }
+        if dropped {
+            self.late_dirty = true;
+        }
+    }
+
     fn doc(&mut self, path: &str) -> &mut EgWalkerText {
         let agent = &self.agent;
         self.docs
@@ -6443,6 +6470,27 @@ mod provenance_tests {
         let mark = &r.late_marks().marks[0];
         assert!(mark.pending.is_empty());
         assert_eq!(mark.held[P], BTreeMap::from([("x".to_string(), 1u64)]));
+    }
+
+    #[test]
+    fn a_saved_record_holding_the_compensation_drops_its_pending_entry() {
+        let (mut r, mut b, mut c) = board();
+        r.set_compensator(false);
+        r.mark_revoked(dev(3));
+        let late = c.local_text(P, "world\n").unwrap();
+        give(&mut b, vec![late]);
+        give(&mut r, full(&b));
+        let rec_before = r.durable(P).unwrap();
+        r.set_compensator(true);
+        assert_eq!(r.compensate_all().len(), 1);
+        assert_eq!(r.late_marks().marks[0].pending.len(), 1);
+        r.take_late_dirty();
+        r.late_record_saved(&rec_before);
+        assert_eq!(r.late_marks().marks[0].pending.len(), 1, "an older record doesn't hold it");
+        assert!(!r.take_late_dirty());
+        r.late_record_saved(&r.durable(P).unwrap());
+        assert!(r.late_marks().marks[0].pending.is_empty());
+        assert!(r.take_late_dirty());
     }
 
     fn has_text_delta(msgs: &[SyncMsg]) -> bool {

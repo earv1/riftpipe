@@ -1420,6 +1420,9 @@ impl TreePeer {
             eprintln!("[provenance] {path}: removed a revoked device's late edits");
             self.write_merged(dir, path, bytes);
         }
+        if self.syncer.take_late_dirty() {
+            self.save_late(dir);
+        }
     }
 
     /// Write `rel`'s durable sync record under [`records_dir`](Self::records_dir), replacing any
@@ -1428,7 +1431,7 @@ impl TreePeer {
     /// `Deleted` record with no tombstone doc is still a record — only a dropped
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
-    fn save_record(&self, dir: &Path, rel: &str) {
+    fn save_record(&mut self, dir: &Path, rel: &str) {
         let records = self.records_dir(dir);
         let path = record_path(&records, rel);
         let Some(rec) = self.syncer.durable(rel) else {
@@ -1437,8 +1440,10 @@ impl TreePeer {
         };
         let _ = std::fs::create_dir_all(&records);
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-        if std::fs::write(&tmp, postcard::to_allocvec(&rec).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if std::fs::write(&tmp, postcard::to_allocvec(&rec).unwrap_or_default()).is_ok()
+            && std::fs::rename(&tmp, &path).is_ok()
+        {
+            self.syncer.late_record_saved(&rec);
         }
     }
 
@@ -1526,6 +1531,9 @@ impl TreePeer {
         }
         if let Some(p) = save.filter(|p| !escapes(p) && !hidden(p) && saved_by_change.as_ref() != Some(p)) {
             self.save_record(dir, &p);
+        }
+        if self.syncer.take_late_dirty() {
+            self.save_late(dir); // pending compensations whose record just landed are gone
         }
         replies
     }
@@ -4936,6 +4944,16 @@ mod tests {
         assert_eq!(marks.marks.len(), 1);
         assert_eq!(marks.marks[0].device, c_id);
         assert!(founder.late_lock.is_some());
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[test]
+    fn a_landed_compensation_leaves_no_pending_entry() {
+        let (founder, df, _member, dm, _revokee, dc, _) = late_edit_then_revoke("late-landed");
+        assert!(founder.syncer.late_marks().marks[0].pending.is_empty());
+        assert!(late_file(&df).marks[0].pending.is_empty(), "late.bin dropped it too");
         for d in [&df, &dm, &dc] {
             std::fs::remove_dir_all(d).ok();
         }
