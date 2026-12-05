@@ -63,12 +63,14 @@ impl DiscoveryConfig {
 /// The endpoint builder for `cfg.mode`: `n0`/`both` = `presets::N0` (publish +
 /// resolve via n0 DNS); `dht` = no address lookup service at all, but still the
 /// default (n0) relays for NAT traversal.
+/// `RIFTPIPE_PORTMAPPER=off` turns iroh's portmapper off ([`super::transport::portmapper_config`]).
 pub fn endpoint_builder(cfg: &DiscoveryConfig) -> iroh::endpoint::Builder {
-    if cfg.mode.uses_n0() {
+    let b = if cfg.mode.uses_n0() {
         Endpoint::builder(presets::N0)
     } else {
         Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
-    }
+    };
+    b.portmapper_config(super::transport::portmapper_config())
 }
 
 /// The key the board record is signed and stored under (derived from the board

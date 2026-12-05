@@ -2,7 +2,9 @@
 # riftboard — the riftpipe kanban board as the homeserver (hal) runs it; the chart is the homeserver
 # repo's kubernetes/yaml/apps/src/misc/riftboard.ts. One image, four uses:
 #   riftpipe boards run                          the always-on board host (container `peer`, env
-#                                                RIFTPIPE_CONFIG_DIR=/data/config RIFTPIPE_BOARDS_DIR=/data/boards RIFTPIPE_KEYSTORE=file)
+#                                                RIFTPIPE_CONFIG_DIR=/data/config RIFTPIPE_BOARDS_DIR=/data/boards RIFTPIPE_KEYSTORE=file
+#                                                RIFTPIPE_PORTMAPPER=off — a pod has no UPnP/PCP gateway to probe; the
+#                                                chart sets the env, see ticket-peer-idle.md step 3)
 #   riftboard-layout /data riftpipe              init container: moves a one-tree volume to a folder per board
 #   /srv/riftboard/web                           the built kanban bundle, copied out by an init container
 #   riftpipe requests|approve|members|access <board>   admin commands, via kubectl exec into `peer`
