@@ -242,10 +242,17 @@ rotates.
   in, but not the keys. Every content message sealed under the new epoch fails
   to open (native logs `[epoch] no key for epoch N — this device is not
   wrapped in`; the browser reports `canRead: false`), and every peer that has
-  seen the revoke rejects its writes. A write it made before a peer saw the
-  revoke can survive: that peer accepts it, and later re-sends it under its own
-  signature (content isn't tagged with its original author), so it reaches
-  peers that had already revoked it. It keeps whatever it already decrypted. During the
+  seen the revoke rejects its writes. A **text** edit it made after the revoke,
+  but that reached a member before the member saw the revoke, is accepted there
+  and re-sent under the member's signature. Each text op still names its author
+  device: the CRDT agent is `d<device tag>.<session>`. The Admin device that
+  signed the revoke took a snapshot of the revoked device's ops it already
+  held, so it removes every later op from that device when it receives it,
+  using an ordinary edit (late insertions deleted, late deletions restored).
+  That edit then reaches everyone. Until the revoker next syncs, those edits
+  stay visible on the peers that took them in. Not covered yet: LWW files,
+  `row.toml` records, `.wal` logs, images and file deletes, which a member can
+  still re-send without the author. It keeps whatever it already decrypted. During the
   propagation window, a remaining member that hasn't yet seen the revoke
   still seals under the old epoch, which the revoked device can still read —
   inherent to eventual consistency, not a bug. A member that has seen the
@@ -258,6 +265,26 @@ rotates.
   removed (or never-granted) device's delete is rejected everywhere, and its
   removal stays local to that device (`e2e/delete-claimed.mjs`,
   `run-restricted-mesh.sh`).
+
+### Late edits from a revoked device (provenance, phase 1)
+
+- **Stops:** an honest-but-revoked device, meaning a removed member or a lost
+  device that keeps editing offline through the normal app.
+- **Does not stop:** a malicious holder of the revoked key. Agent names aren't
+  signed per op, so during the propagation window it can label ops with
+  another device's agent name, and those survive. A revoked device running a
+  build older than this change uses random agent names and isn't covered.
+- **Who compensates:** only the device that signed the revoke, and within it
+  one session: an flock on `.riftpipe-sync/<board>/late.lock` natively, a Web
+  Lock per board in the browser. Its snapshot lives in
+  `.riftpipe-sync/<board>/late.bin` natively and in localStorage
+  `riftpipe:late:v1:<topic>` in the browser. Re-granting the device drops the
+  snapshot.
+- **If that device is gone for good:** another Admin re-revokes from a CLI
+  device, `riftpipe revoke <dir> <device id>`. That device takes over from its
+  own current view: late edits it already holds stay. Don't re-revoke while
+  the original revoker is still in use, because both would then restore late
+  deletions (duplicated text).
 
 ## General access (protocol v7)
 

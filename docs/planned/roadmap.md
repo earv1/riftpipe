@@ -694,6 +694,9 @@ over riftpipe's wasm file API). What remains:
   `run-request-approve-browser.sh` / `request-approve.mjs` (browser owner ←
   CLI joiner and CLI owner ← browser joiner). The npm wrapper exposes
   `requests`/`approve`/`members` and `TreeSession.onAccessRequest`.
+- **Revoked-device provenance, phase 1 — done (text).** Device-bound text agents; the revoker
+  snapshots and compensates a revoked device's late text edits (plan-provenance.md). Phase 2
+  (per-op device signatures, all content kinds, wire v8) is a follow-up card.
 - **Passkey device-linking — done (`PROTOCOL_VERSION` 5).** The owner claims
   with a passkey ("🔑 Claim with passkey", or "🔑 Add passkey" after a plain
   claim): an Admin-signed `TrustEntry::Passkey` registers the WebAuthn
