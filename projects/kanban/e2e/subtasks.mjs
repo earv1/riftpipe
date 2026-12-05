@@ -99,6 +99,39 @@ try {
     if (await editing()) fail("unticking a box entered edit mode");
   });
 
+  await step("3b a tick racing a synced edit not yet loaded keeps both; two quick ticks both land", async () => {
+    // A peer's edit lands in card.md (a new paragraph above the list, so the items move down a
+    // line) and the reader ticks "three" before the view has reloaded it.
+    const remote = (await cardMd(id)).replace("## Subtasks", "Remote line.\n\n## Subtasks");
+    await p.evaluate(async ({ id, remote }) => {
+      await window.riftpipe.writeFile(`tickets/${id}/card.md`, remote);
+      document.querySelectorAll(".detail-description-view input.md-task-box")[2].click();
+    }, { id, remote });
+    await until("three ticked with the remote line kept", async () => {
+      const md = await cardMd(id);
+      return md?.includes("Remote line.") && md.includes("- [x] three");
+    });
+    const md = await cardMd(id);
+    if (md !== remote.replace("- [ ] three", "- [x] three")) fail(`card.md is ${JSON.stringify(md)}`);
+    await view.locator("p", { hasText: "Remote line." }).waitFor({ timeout: TIMEOUT });
+    // Two ticks in a row, the second before the first is written: neither undoes the other.
+    await p.evaluate(() => {
+      const box = (i) => document.querySelectorAll(".detail-description-view input.md-task-box")[i];
+      box(1).click(); // tick "two" (the view re-renders at once)
+      box(2).click(); // untick "three"
+    });
+    await until("two ticked and three unticked", async () => {
+      const md = await cardMd(id);
+      return md?.includes("- [x] two") && md.includes("- [ ] three");
+    });
+    await p.waitForTimeout(500); // a reload of older text would show here
+    const after = await cardMd(id);
+    if (after !== remote.replace("- [ ] two", "- [x] two")) fail(`card.md is ${JSON.stringify(after)}`);
+    const checked = await view.locator("input.md-task-box").evaluateAll((bs) => bs.map((b) => b.checked));
+    if (JSON.stringify(checked) !== "[true,true,false]") fail(`boxes show ${JSON.stringify(checked)}`);
+    if (await editing()) fail("ticking entered edit mode");
+  });
+
   await step("4 a link click follows the link and doesn't edit", async () => {
     const popup = context.waitForEvent("page", { timeout: TIMEOUT });
     await view.locator("a", { hasText: "link" }).click();

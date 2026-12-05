@@ -2,6 +2,7 @@ import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid
 import {
   getCardDetail,
   patchCard,
+  editCard,
   setTags,
   normalizeTag,
   isValidTag,
@@ -34,7 +35,7 @@ import {
 import { EventRow } from "./ActivityPanel.tsx";
 import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
 import { caretFromClick, Markdown } from "./Markdown.tsx";
-import { setSubtaskDone } from "./subtasks.ts";
+import { setSubtaskDone, setSubtaskDoneMatching } from "./subtasks.ts";
 
 /** One attachment: an image preview (for image types), a download link and a delete button.
  *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
@@ -132,7 +133,25 @@ export function CardDetail(props: {
   // The History section reads the shared history store; start it on first use.
   onMount(() => startHistory());
 
+  // Description writes (typed text, ticks) run one at a time, in order. While any is queued or
+  // running, or one started after a load began, that load's stored text is older than what's
+  // being written: it doesn't replace the local text (that could undo a tick, and a save made
+  // after it would store the old text). The last write to finish reloads.
+  let descWrites = 0;
+  let descWritesStarted = 0;
+  let descChain: Promise<unknown> = Promise.resolve();
+  function writeDescription<T>(write: () => Promise<T>): Promise<T> {
+    descWrites++;
+    descWritesStarted++;
+    const run = descChain.then(write);
+    descChain = run.catch(() => {});
+    return run.finally(() => {
+      if (--descWrites === 0) void load();
+    });
+  }
+
   const load = async () => {
+    const writesBefore = descWritesStarted;
     const d = await getCardDetail(props.project, props.id);
     setLoading(false);
     if (!d) {
@@ -144,7 +163,7 @@ export function CardDetail(props: {
     setDetail(d);
     // Only seed local fields if the user isn't actively editing them.
     if (!titleFocused) setTitle(d.title);
-    if (!descFocused) setDescription(d.description);
+    if (!descFocused && descWrites === 0 && descWritesStarted === writesBefore) setDescription(d.description);
   };
 
   // Initial load + re-fetch whenever the id or the refresh tick changes.
@@ -171,10 +190,8 @@ export function CardDetail(props: {
       try {
         do {
           dirty = false;
-          const patch = key === "title"
-            ? { title: value() }
-            : { description: value() };
-          await patchCard(props.project, props.id, patch);
+          if (key === "title") await patchCard(props.project, props.id, { title: value() });
+          else await writeDescription(() => patchCard(props.project, props.id, { description: value() }));
         } while (dirty);
       } finally {
         inFlight = false;
@@ -226,7 +243,17 @@ export function CardDetail(props: {
     requestAnimationFrame(() => descBox?.focus({ preventScroll: true }));
   };
 
-  const toggleSubtask = (index: number, done: boolean) => onDescInput(setSubtaskDone(description(), index, done));
+  /** A tick shows at once, and is written by applying it to the description stored when the
+   *  write runs (the item found by its index and text in the text the reader saw), through the
+   *  edit path: an edit synced in but not yet loaded, or a tick still being written, is kept. */
+  const toggleSubtask = (index: number, done: boolean) => {
+    if (ro()) return;
+    const seen = description();
+    setDescription(setSubtaskDone(seen, index, done));
+    void writeDescription(() =>
+      editCard(props.project, props.id, { description: (stored) => setSubtaskDoneMatching(stored, seen, index, done) })
+    ).catch((e) => alert(e instanceof Error ? e.message : String(e)));
+  };
 
   // The sketch canvas is shown on demand; it starts shown when the card has a sketch (a stroke
   // log from any writer), and opens when one arrives.

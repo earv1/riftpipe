@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { addSubtask, findSubtask, parseSubtasks, progressLabel, setSubtaskDone, subtaskProgress } from "./subtasks.ts";
+import { addSubtask, findSubtask, parseSubtasks, progressLabel, setSubtaskDone, setSubtaskDoneMatching, subtaskProgress } from "./subtasks.ts";
 
 const DESC = [
   "Intro with a [ ] that isn't a task.",
@@ -58,6 +58,26 @@ Deno.test("setSubtaskDone — changes only that item's box character", () => {
   assert.equal(setSubtaskDone(DESC, 6, true), DESC);
   // A box inside the text stays put.
   assert.equal(setSubtaskDone("- [ ] keep [ ] this", 0, true), "- [x] keep [ ] this");
+});
+
+Deno.test("setSubtaskDoneMatching — a tick made in an older copy lands on its item in the text stored now, keeping what changed meanwhile", () => {
+  const seen = "## Subtasks\n\n- [ ] one\n- [ ] two\n- [ ] three";
+  // Unchanged text: the item at that index.
+  assert.equal(setSubtaskDoneMatching(seen, seen, 1, true), setSubtaskDone(seen, 1, true));
+  // A peer added an item above and edited another line: "two" is now item 2; both changes kept.
+  const remote = "## Subtasks\n\n- [ ] zero\n- [ ] one\n- [ ] two\n- [ ] three (edited)";
+  assert.equal(setSubtaskDoneMatching(remote, seen, 1, true), "## Subtasks\n\n- [ ] zero\n- [ ] one\n- [x] two\n- [ ] three (edited)");
+  // A second tick made before the first one was stored: applied to the stored text, both stay.
+  const stored = setSubtaskDoneMatching(seen, seen, 0, true);
+  const seenAfterFirst = setSubtaskDone(seen, 0, true);
+  assert.equal(setSubtaskDoneMatching(stored, seenAfterFirst, 2, true), "## Subtasks\n\n- [x] one\n- [ ] two\n- [x] three");
+  // The same text twice: the one that comes as often before it.
+  const twice = "- [ ] a\n- [ ] dup\n- [ ] b\n- [ ] dup";
+  assert.equal(setSubtaskDoneMatching("- [ ] new\n" + twice, twice, 3, true), "- [ ] new\n- [ ] a\n- [ ] dup\n- [ ] b\n- [x] dup");
+  assert.equal(setSubtaskDoneMatching("- [ ] new\n" + twice, twice, 1, true), "- [ ] new\n- [ ] a\n- [x] dup\n- [ ] b\n- [ ] dup");
+  // An item edited away, or an index past the end: nothing changes.
+  assert.equal(setSubtaskDoneMatching(remote, seen.replace("two", "gone"), 1, true), remote);
+  assert.equal(setSubtaskDoneMatching(remote, seen, 9, true), remote);
 });
 
 Deno.test("addSubtask — a new section when there's none, else after the section's last item", () => {

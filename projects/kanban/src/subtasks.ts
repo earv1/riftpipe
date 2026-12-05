@@ -106,6 +106,23 @@ export function setSubtaskDone(description: string, index: number, done: boolean
   return text.join();
 }
 
+/** `description` with the task item ticked or unticked that was item `index` of `seen`, an
+ *  older copy of it (what a reader ticked in): that item if it still has the same text, else the
+ *  item with that text that comes as often before it (lines added or removed since moved it),
+ *  else unchanged (it was edited away). So a tick applied to the text stored now keeps what
+ *  changed meanwhile. */
+export function setSubtaskDoneMatching(description: string, seen: string, index: number, done: boolean): string {
+  const before = parseSubtasks(seen);
+  const item = before[index];
+  if (!item) return description;
+  const items = parseSubtasks(description);
+  if (items[index]?.text === item.text) return setSubtaskDone(description, index, done);
+  const occurrence = before.slice(0, index).filter((s) => s.text === item.text).length;
+  const hits = items.flatMap((s, i) => (s.text === item.text ? [i] : []));
+  if (hits.length === 0) return description;
+  return setSubtaskDone(description, hits[Math.min(occurrence, hits.length - 1)], done);
+}
+
 /** The `## Subtasks` heading (any level, any case) outside code: its line, the line its section
  *  ends at (the next heading of the same or a higher level, else the end), or null. */
 function subtasksSection(tokens: BlockToken[], lineCount: number): { heading: number; end: number } | null {
