@@ -31,6 +31,7 @@ import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 import { retitleBoardMd } from "./projects.ts";
 import { cleanTags, tagChanges, tagRowFields } from "./tags.ts";
+import { subtaskProgress } from "./subtasks.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 
 export interface BoardFs extends FileApi {
@@ -192,7 +193,7 @@ export function createBoard(deps: BoardDeps) {
     const done = isDoneColumn(columns, col);
     await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done, ...tagRowFields(tags) });
     await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}) }, project);
-    return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags };
+    return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags, subtasks: subtaskProgress(opts.description ?? "") };
   }
 
   /** Edit settlers, one per project: live saves fire per keystroke; history records ONE
@@ -235,7 +236,10 @@ export function createBoard(deps: BoardDeps) {
     if (moved) card.done = isDoneColumn(columns, card.column);
     if (patch.title !== undefined) card.title = patch.title === "" ? id : patch.title;
     const touchedText = patch.title !== undefined || patch.description !== undefined;
-    if (patch.description !== undefined) description = patch.description;
+    if (patch.description !== undefined) {
+      description = patch.description;
+      card.subtasks = subtaskProgress(description);
+    }
 
     // Write only the structural fields this patch names (one read + one write of row.toml; other
     // fields — a peer's concurrent edit, extra fields a CLI user added — are left untouched); only
@@ -311,6 +315,7 @@ export function createBoard(deps: BoardDeps) {
       position: position ?? before.position,
       done: done ?? before.done,
       tags: [...before.tags.filter((t) => !tags.removed.includes(t)), ...tags.added].sort(),
+      subtasks: subtaskProgress(newDescription),
     };
   };
 

@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { type CardRow, cardJson, filterCards, formatCardLine, sortCards } from "./query.ts";
 
 const rows: CardRow[] = [
-  { project: "alpha", id: "a1", title: "Alpha One", column: "Todo", position: 0, done: false, tags: ["bug", "p1"], updated: "2024-01-02T00:00:00.000Z" },
-  { project: "alpha", id: "a2", title: "Alpha Two", column: "Todo", position: 1, done: false, tags: [], updated: null },
-  { project: "beta", id: "b1", title: "Beta One", column: "Doing", position: 0, done: true, tags: ["bug"], updated: "2024-01-01T00:00:00.000Z" },
-  { project: "beta", id: "b2", title: "Beta Two", column: "Backlog", position: 0, done: false, tags: [], updated: "2024-01-03T00:00:00.000Z" },
-  { project: "gamma", id: "g1", title: "Gamma One", column: "Todo", position: 0, done: false, tags: ["ungroomed"], updated: null },
+  { project: "alpha", id: "a1", title: "Alpha One", column: "Todo", position: 0, done: false, tags: ["bug", "p1"], subtasks: { done: 0, total: 0 }, updated: "2024-01-02T00:00:00.000Z" },
+  { project: "alpha", id: "a2", title: "Alpha Two", column: "Todo", position: 1, done: false, tags: [], subtasks: { done: 0, total: 0 }, updated: null },
+  { project: "beta", id: "b1", title: "Beta One", column: "Doing", position: 0, done: true, tags: ["bug"], subtasks: { done: 0, total: 0 }, updated: "2024-01-01T00:00:00.000Z" },
+  { project: "beta", id: "b2", title: "Beta Two", column: "Backlog", position: 0, done: false, tags: [], subtasks: { done: 0, total: 0 }, updated: "2024-01-03T00:00:00.000Z" },
+  { project: "gamma", id: "g1", title: "Gamma One", column: "Todo", position: 0, done: false, tags: ["ungroomed"], subtasks: { done: 0, total: 0 }, updated: null },
 ];
 
 const columnOrder: Record<string, string[]> = {

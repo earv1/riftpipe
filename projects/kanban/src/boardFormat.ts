@@ -17,9 +17,10 @@
 //
 // Pure format helpers — parse/serialize the on-disk text (no I/O), a faithful
 // port of the old Rust `format` module. Kept exported so they're unit-testable.
-// No I/O, only pure imports from other no-I/O modules (tags.ts): boardCore.ts (the ops over an
+// No I/O, only pure imports from other no-I/O modules (tags.ts, subtasks.ts): boardCore.ts (the ops over an
 // injected file API) and board.ts (the browser wiring) both build on this.
 import { tagsFromRow } from "./tags.ts";
+import { subtaskProgress, type SubtaskProgress } from "./subtasks.ts";
 
 export interface Card {
   id: string;
@@ -28,6 +29,8 @@ export interface Card {
   position: number;
   done: boolean;
   tags: string[];
+  /** The description's task items (`- [ ]` / `- [x]`): how many are ticked, of how many. */
+  subtasks: SubtaskProgress;
 }
 export interface Comment {
   id: string;
@@ -196,6 +199,7 @@ export function cardFromFiles(id: string, cardMdText: string, metaText: string, 
     position: meta.position,
     done: isDoneColumn(columns, column),
     tags: tagsFromRow(metaText),
+    subtasks: subtaskProgress(splitCardMd(cardMdText).description),
   };
 }
 

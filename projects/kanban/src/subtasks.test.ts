@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { addSubtask, findSubtask, parseSubtasks, progressLabel, setSubtaskDone, subtaskProgress } from "./subtasks.ts";
+
+const DESC = [
+  "Intro with a [ ] that isn't a task.",
+  "",
+  "## Subtasks",
+  "",
+  "- [ ] write the parser",
+  "- [x] render boxes",
+  "  - [X] nested, counted",
+  "* [ ] other bullet",
+  "1. [ ] ordered",
+  "> - [x] quoted",
+  "",
+  "```",
+  "- [ ] in a fence: not a task",
+  "```",
+  "",
+  "    - [ ] indented code: not a task",
+  "",
+  "- [ ]",
+  "- [] no space",
+  "- plain item",
+].join("\n");
+
+Deno.test("parseSubtasks — every task item, with its line, state and text; code, empty boxes and plain items aren't", () => {
+  assert.deepEqual(parseSubtasks(DESC), [
+    { line: 4, done: false, text: "write the parser" },
+    { line: 5, done: true, text: "render boxes" },
+    { line: 6, done: true, text: "nested, counted" },
+    { line: 7, done: false, text: "other bullet" },
+    { line: 8, done: false, text: "ordered" },
+    { line: 9, done: true, text: "quoted" },
+  ]);
+  assert.deepEqual(parseSubtasks("no tasks here"), []);
+  assert.deepEqual(parseSubtasks(""), []);
+});
+
+Deno.test("subtaskProgress / progressLabel — done of total", () => {
+  assert.deepEqual(subtaskProgress(DESC), { done: 3, total: 6 });
+  assert.deepEqual(subtaskProgress("text"), { done: 0, total: 0 });
+  assert.equal(progressLabel({ done: 3, total: 7 }), "3 of 7 subtasks done");
+  assert.equal(progressLabel({ done: 1, total: 1 }), "1 of 1 subtask done");
+});
+
+Deno.test("setSubtaskDone — changes only that item's box character", () => {
+  const ticked = setSubtaskDone(DESC, 0, true);
+  const before = DESC.split("\n");
+  const after = ticked.split("\n");
+  assert.equal(after[4], "- [x] write the parser");
+  assert.deepEqual(after.filter((_, i) => i !== 4), before.filter((_, i) => i !== 4));
+  assert.equal(setSubtaskDone(DESC, 2, false).split("\n")[6], "  - [ ] nested, counted");
+  assert.equal(setSubtaskDone(DESC, 5, false).split("\n")[9], "> - [ ] quoted");
+  assert.equal(setSubtaskDone(DESC, 4, true).split("\n")[8], "1. [x] ordered");
+  // Ticking a ticked item is a no-op; an index past the end changes nothing.
+  assert.equal(setSubtaskDone(DESC, 1, true), DESC);
+  assert.equal(setSubtaskDone(DESC, 6, true), DESC);
+  // A box inside the text stays put.
+  assert.equal(setSubtaskDone("- [ ] keep [ ] this", 0, true), "- [x] keep [ ] this");
+});
+
+Deno.test("addSubtask — a new section when there's none, else after the section's last item", () => {
+  assert.equal(addSubtask("", "first"), "## Subtasks\n\n- [ ] first");
+  assert.equal(addSubtask("Some text.\n", "first"), "Some text.\n\n## Subtasks\n\n- [ ] first");
+  assert.equal(
+    addSubtask("## Subtasks\n\n- [ ] a\n- [x] b\n\n## Notes\n\nn", "c"),
+    "## Subtasks\n\n- [ ] a\n- [x] b\n- [ ] c\n\n## Notes\n\nn",
+  );
+  // Nested items and continuation lines stay with their item; the top-level marker is reused.
+  assert.equal(addSubtask("### subtasks\n* [ ] a\n  * [ ] a1\n  more of a", "b"), "### subtasks\n* [ ] a\n  * [ ] a1\n  more of a\n* [ ] b");
+  // An ordered list counts on.
+  assert.equal(addSubtask("## Subtasks\n1. [ ] a\n2. [ ] b", "c"), "## Subtasks\n1. [ ] a\n2. [ ] b\n3. [ ] c");
+  // A section with no items yet: after its last line, before the next section.
+  assert.equal(addSubtask("## Subtasks\n\nTo do:\n\n## Next\nx", "a"), "## Subtasks\n\nTo do:\n\n- [ ] a\n\n## Next\nx");
+  // Task items outside the section don't decide where it goes.
+  assert.equal(addSubtask("- [ ] elsewhere\n\n## Subtasks\n", "a"), "- [ ] elsewhere\n\n## Subtasks\n\n- [ ] a");
+  // One line of text; never empty.
+  assert.equal(addSubtask("", "two\nlines"), "## Subtasks\n\n- [ ] two lines");
+  assert.throws(() => addSubtask("", "  "));
+});
+
+Deno.test("findSubtask — a 1-based number, an exact text, else a unique substring", () => {
+  const items = parseSubtasks("- [ ] write docs\n- [ ] write tests\n- [x] Ship");
+  assert.equal(findSubtask(items, "2"), 1);
+  assert.equal(findSubtask(items, "ship"), 2);
+  assert.equal(findSubtask(items, "docs"), 0);
+  assert.throws(() => findSubtask(items, "4"), /no subtask 4 \(there are 3\)/);
+  assert.throws(() => findSubtask(items, "0"), /no subtask 0/);
+  assert.throws(() => findSubtask(items, "write"), /matches subtasks 1, 2/);
+  assert.throws(() => findSubtask(items, "nope"), /no subtask matches/);
+});

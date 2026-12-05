@@ -338,3 +338,18 @@ Deno.test("getBoard — a stored done flag that disagrees with the column reads 
   await b.moveCard("alpha", card.id, "Shipped"); // no "Done": the last column is
   assert.equal((await b.getBoard("alpha")).cards[0].done, true);
 });
+
+Deno.test("Card.subtasks — counted from the description by getBoard, addCard, patchCard and editCard", async () => {
+  const { b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const card = await b.addCard("alpha", "Todo", "x", { description: "## Subtasks\n\n- [x] a\n- [ ] b" });
+  assert.deepEqual(card.subtasks, { done: 1, total: 2 });
+  assert.deepEqual((await b.getBoard("alpha")).cards[0].subtasks, { done: 1, total: 2 });
+  const patched = await b.patchCard("alpha", card.id, { description: "- [x] a\n- [x] b\n- [ ] c" });
+  assert.deepEqual(patched.subtasks, { done: 2, total: 3 });
+  const edited = await b.editCard("alpha", card.id, { description: (d) => d.replace("- [ ] c", "- [x] c") });
+  assert.deepEqual(edited.subtasks, { done: 3, total: 3 });
+  assert.deepEqual((await b.getBoard("alpha")).cards[0].subtasks, { done: 3, total: 3 });
+  const plain = await b.addCard("alpha", "Todo", "y");
+  assert.deepEqual(plain.subtasks, { done: 0, total: 0 });
+});
