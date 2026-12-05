@@ -141,7 +141,9 @@ to the board:
 the hash — a first join, an invite from **Share** — is stored on the board list
 and then dropped from the URL (`history.replaceState`); the URL names the board by
 its slug, `?b=<slug>`, and a reload opens it from the list. **Share** still builds
-the full invite (`?b=<slug>#<link>`) from the stored link. (The `?transport=ws`
+the full invite (`?b=<slug>#<link>`) from the stored link, keeping only the
+URL's `?discovery=` / `?pkarr=` (how to find the board's peers; card links keep
+them too). (The `?transport=ws`
 bridge mode keeps its signaling room in the hash: it has no list.)
 
 **Card links:** the open card is in the URL too, so the address bar is a link

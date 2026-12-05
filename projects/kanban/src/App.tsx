@@ -38,6 +38,7 @@ import {
   viewSearch,
   parseCardParam,
   cardSearch,
+  boardInviteLink,
   cardShareLink,
   cardKey,
   unionColumns,
@@ -774,7 +775,7 @@ export function App() {
   /** The invite to the live board: its slug (a joiner's proposed label) and its link — the
    *  board's secret, put in a URL on purpose (the address bar never shows it). */
   const shareLink = () =>
-    wsMode ? location.href : location.origin + location.pathname + "?b=" + (liveBoard()?.slug ?? "") + "#" + (liveLink() ?? "");
+    wsMode ? location.href : boardInviteLink(location.href, liveBoard()?.slug ?? "", liveLink() ?? "");
 
   return (
     <Show when={board.loaded} fallback={<div class="loading">loading…</div>}>
@@ -1253,7 +1254,7 @@ export function App() {
             cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + location.hash,
             openCard: (id) => showCard({ project: c.project, id }),
           }}
-          shareLink={wsMode ? undefined : cardShareLink(location.origin + location.pathname, c.project, c.id)}
+          shareLink={wsMode ? undefined : cardShareLink(location.href, c.project, c.id)}
         />}
       </Show>
     </Show>

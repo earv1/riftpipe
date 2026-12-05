@@ -117,13 +117,33 @@ export function cardSearch(search: string, card: CardRef | null): string {
   return s ? `?${s}` : "";
 }
 
-/** Card `id`'s share link on board `project`: `<app>?b=<board>&card=<id>`, where `app` is the
- *  app's URL (its query and fragment dropped). It names the board by its slug and never carries
- *  the board's link (its secret): it opens the card on a device that already has the board. */
+/** The query params a shared link keeps from the app's URL: how to find the board's peers
+ *  (`?discovery=dht&pkarr=<relay>`), which the person opening it needs and which aren't secret.
+ *  Everything else (the view, the open card, a transport) is dropped. */
+export const SHARED_URL_PARAMS = ["discovery", "pkarr"];
+
+/** The app's URL `app` with only its SHARED_URL_PARAMS, no fragment. */
+function sharedAppUrl(app: string): URL {
+  const from = new URL(app);
+  const u = new URL(from.origin + from.pathname);
+  for (const k of SHARED_URL_PARAMS) for (const v of from.searchParams.getAll(k)) u.searchParams.append(k, v);
+  return u;
+}
+
+/** The invite to board `slug`: `<app>?b=<slug>#<link>` on the app's URL `app` (its
+ *  SHARED_URL_PARAMS kept). It carries the board's link — its secret — on purpose. */
+export function boardInviteLink(app: string, slug: string, link: string): string {
+  const u = sharedAppUrl(app);
+  u.searchParams.set("b", slug);
+  return u.href + "#" + link;
+}
+
+/** Card `id`'s share link on board `project`: `<app>?b=<board>&card=<id>` on the app's URL `app`
+ *  (its SHARED_URL_PARAMS kept, everything else and the fragment dropped). It names the board by
+ *  its slug and never carries the board's link (its secret): it opens the card on a device that
+ *  already has the board. */
 export function cardShareLink(app: string, project: string, id: string): string {
-  const u = new URL(app);
-  u.search = "";
-  u.hash = "";
+  const u = sharedAppUrl(app);
   u.searchParams.set("b", project);
   u.searchParams.set("card", id);
   return u.href;

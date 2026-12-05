@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   cardKey,
   cardSearch,
+  boardInviteLink,
   cardShareLink,
   eventInCardScope,
   eventInView,
@@ -167,4 +168,16 @@ Deno.test("cardShareLink — ?b=<board>&card=<id> on the app's URL; its query an
   const link = new URL(cardShareLink("https://x.example/", "riftpipe", "tk_1b2c3d4e"));
   assert.deepEqual(parseCardParam(link.search), { project: "riftpipe", id: "tk_1b2c3d4e" });
   assert.equal(link.hash, "");
+});
+
+Deno.test("boardInviteLink / cardShareLink — keep only ?discovery= and ?pkarr= from the app's URL", () => {
+  const app = "http://127.0.0.1:8150/?view=all&discovery=dht&card=x%2Ftk_00000001&pkarr=http%3A%2F%2F127.0.0.1%3A9%2F&transport=ws#old";
+  assert.equal(boardInviteLink(app, "alpha", "LINK"), "http://127.0.0.1:8150/?discovery=dht&pkarr=http%3A%2F%2F127.0.0.1%3A9%2F&b=alpha#LINK");
+  assert.equal(cardShareLink(app, "alpha", "tk_1b2c3d4e"), "http://127.0.0.1:8150/?discovery=dht&pkarr=http%3A%2F%2F127.0.0.1%3A9%2F&b=alpha&card=tk_1b2c3d4e");
+  // Without them: the plain forms.
+  assert.equal(boardInviteLink("https://x.example/app/?b=old&card=tk_00000002#secret", "new", "L"), "https://x.example/app/?b=new#L");
+  const u = new URL(boardInviteLink(app, "alpha", "LINK"));
+  assert.equal(u.searchParams.get("discovery"), "dht");
+  assert.equal(u.searchParams.get("pkarr"), "http://127.0.0.1:9/");
+  for (const k of ["view", "card", "transport"]) assert.equal(u.searchParams.has(k), false, k);
 });
