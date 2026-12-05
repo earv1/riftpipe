@@ -1,7 +1,7 @@
 // Card pop-up evidence for the UX loops (plan-card-view Phase D): seeds a long card (every markdown
 // block, tags, an attached image, 4 comments) and an empty one, then per viewport shoots the open
-// modal, scroll tiles, Edit mode, the empty card and the image, runs axe on the dialog, and lists
-// small targets and horizontal overflow; at desktop it walks the dialog by keyboard.
+// modal, scroll tiles, Edit mode, the Sketch toolbar, the empty card and the image, runs axe on the
+// dialog, and lists small targets and horizontal overflow; at desktop it walks the dialog by keyboard.
 // Run against a `vite preview` of the built app (run-shot-card-modal.sh does this):
 //   PORT=8172 OUT=/tmp/riftpipe-ux/card-modal/baseline [THEME=<id>] [SCENES=card,board] node shot-card-modal.mjs
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -315,7 +315,7 @@ try {
     await settle();
     await p.screenshot({ path: `${OUT}/${vp.name}-images.png` });
 
-    phase = `${vp.name} Edit, Done, close`;
+    phase = `${vp.name} Edit, Done, Sketch, close`;
     // Edit mode
     await scrollDialog(0);
     await p.locator(".detail-edit").click();
@@ -324,6 +324,11 @@ try {
     await p.screenshot({ path: `${OUT}/${vp.name}-edit.png` });
     await p.locator(".detail-edit-done").click();
     await p.locator(".detail-description-view").waitFor({ timeout: TIMEOUT });
+    // the Sketch toolbar (its buttons share the card's secondary button look)
+    await p.locator(".sketch-toggle").click();
+    await p.locator(".sketch-toolbar").evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await settle();
+    await p.screenshot({ path: `${OUT}/${vp.name}-sketch.png` });
     await closeCard();
 
     summary.push({ vp, tiles, violations, targets, overflow, layout, empty });

@@ -20,6 +20,7 @@ import {
   sanitizeFileName,
   watch,
   cardHistory,
+  commentWho,
   eventInCardScope,
   historyEvents,
   startHistory,
@@ -109,6 +110,8 @@ export function CardDetail(props: {
   readOnly?: () => boolean;
 }) {
   const ro = () => props.readOnly?.() ?? false;
+  /** The history events that can concern this card (its own board's). */
+  const scopedEvents = () => historyEvents().filter((e) => eventInCardScope(e, props.project));
   const [detail, setDetail] = createSignal<CardDetailT | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [notFound, setNotFound] = createSignal(false);
@@ -411,7 +414,8 @@ export function CardDetail(props: {
                   {(c) => (
                     <div class="comment">
                       <div class="comment-head">
-                        <span class="comment-author">{c.author}</span>
+                        {/* Named as History names its comment.add (stored authors are "anon" from the web UI). */}
+                        <span class="comment-author">{commentWho(scopedEvents(), c.id, props.viewer()) ?? c.author}</span>
                         <time class="comment-ts" datetime={isoFromFileStamp(c.ts)} title={absoluteTime(isoFromFileStamp(c.ts))}>
                           {relativeTime(isoFromFileStamp(c.ts), historyNow())}
                         </time>
@@ -547,7 +551,7 @@ export function CardDetail(props: {
               <h3 class="detail-label">History</h3>
               <ol class="card-history">
                 <For
-                  each={cardHistory(historyEvents().filter((e) => eventInCardScope(e, props.project)), props.id)}
+                  each={cardHistory(scopedEvents(), props.id)}
                   fallback={<li class="event-empty">No history yet.</li>}
                 >
                   {(ev) => <EventRow event={ev} viewer={props.viewer()} titleOf={props.titleOf} inCard={true} />}

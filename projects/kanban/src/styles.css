@@ -485,15 +485,51 @@ html:has(dialog.card-modal[open]) {
 }
 
 /* Last in the side column and quiet: it shows its danger only when hovered or focused. */
+/* The card view's secondary actions share one look: 13px text in a 24px-tall outlined button.
+   The one filled button is Comment; Delete card turns red only on hover or focus. */
+.detail-edit,
+.detail-edit-done,
+.sketch-toggle,
+.sketch-toolbar button,
+.comment-delete,
+.attachment-insert,
+.attachment-delete,
+.card-delete,
+.attach-input::file-selector-button {
+  font: inherit;
+  font-size: 13px;
+  min-height: 24px;
+  padding: 0 0.5rem;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.detail-edit:hover,
+.detail-edit-done:hover,
+.sketch-toggle:hover,
+.sketch-toolbar button:hover,
+.comment-delete:hover,
+.attachment-insert:hover,
+.attachment-delete:hover,
+.attach-input::file-selector-button:hover {
+  border-color: var(--muted);
+}
+
+.sketch-toolbar button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.attach-input::file-selector-button {
+  margin-right: 0.5rem;
+}
+
 .card-delete {
   align-self: flex-start;
   margin-top: 0.75rem;
-  color: var(--muted);
-  border: 1px solid var(--border);
-  background: none;
-  border-radius: 4px;
-  padding: 2px 8px;
-  cursor: pointer;
 }
 
 .card-delete:hover,
@@ -617,21 +653,8 @@ html:has(dialog.card-modal[open]) {
   color: #b04632;
 }
 
-.attachment-insert {
-  font-size: 11px;
-  color: var(--muted);
-  background: none;
-  border: none;
-  cursor: pointer;
-}
-
 .attachment-delete {
   margin-left: auto;
-  font-size: 11px;
-  color: var(--muted);
-  background: none;
-  border: none;
-  cursor: pointer;
 }
 
 .comments {
@@ -669,11 +692,6 @@ html:has(dialog.card-modal[open]) {
 
 .comment-delete {
   margin-left: auto;
-  font-size: 11px;
-  color: var(--muted);
-  background: none;
-  border: none;
-  cursor: pointer;
 }
 
 .comment-text {
@@ -1020,11 +1038,6 @@ html:has(dialog.card-modal[open]) {
 .detail-edit-done,
 .sketch-toggle {
   margin-left: auto;
-  font-size: 12px;
-  color: var(--link);
-  background: none;
-  border: none;
-  cursor: pointer;
 }
 
 .detail-description-empty {
@@ -1154,6 +1167,15 @@ html:has(dialog.card-modal[open]) {
 
 .markdown .md-remote-img::before {
   content: "🖼 ";
+}
+
+/* inline-block so the link's underline doesn't run under the note */
+.markdown .md-remote-img::after {
+  content: "(remote image, not loaded)";
+  display: inline-block;
+  margin-left: 0.3em;
+  color: var(--muted);
+  font-size: 0.875em;
 }
 
 .markdown .md-img-alt {

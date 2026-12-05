@@ -8,6 +8,7 @@ import {
   describe as describeEvent,
   deviceHandle,
   deviceLabel,
+  commentWho,
   eventWho,
   type HistoryEvent,
   isCardEvent,
@@ -222,6 +223,19 @@ Deno.test("describe — tags and projects", () => {
   assert.equal(eventWho({ ts: "t", device: "me", kind: "k" }, v), "You");
 
   assert.ok(isCardEvent(e("card.tag", { id: "tk_1", added: [], removed: [] })));
+});
+
+Deno.test("commentWho — the comment.add event's author label, else null", () => {
+  const v = { me: "me", owner: "own" };
+  const evs: HistoryEvent[] = [
+    { ts: "1", device: "me", kind: "comment.add", id: "tk_1", comment: "c1" },
+    { ts: "2", device: "dev-b", kind: "comment.add", id: "tk_1", comment: "c2", author: "agent-1" },
+    { ts: "3", device: "dev-c", kind: "comment.delete", id: "tk_1", comment: "c3" },
+  ];
+  assert.equal(commentWho(evs, "c1", v), "You");
+  assert.equal(commentWho(evs, "c2", v), `agent-1 (via ${deviceLabel("dev-b", v)})`);
+  assert.equal(commentWho(evs, "c3", v), null);
+  assert.equal(commentWho([], "c1", v), null);
 });
 
 Deno.test("cardHistory — filters, drops non-card events, newest first, no mutation", () => {

@@ -461,3 +461,70 @@ Shots compared side by side:
 
 ### Still open (≥ 2)
 F13, F14 (S2).
+
+## Loop 3
+
+The last two S2s (F13, F14) and F17 (S1). Before = `loop-2/after` (copied to
+`/tmp/riftpipe-ux/card-modal/loop-3/before/`), after = `/tmp/riftpipe-ux/card-modal/loop-3/after/`.
+The harness now also shoots the open Sketch toolbar (`<viewport>-sketch.png`, `shot-card-modal.mjs`),
+since F14 restyles it and no earlier shot showed it.
+
+### Fixed
+- **F13 [S2]** → the comment head shows the label History uses for the device that logged the
+  comment's `comment.add` event, falling back to the stored author when no event is known (an old
+  comment, a log not yet synced): new pure `commentWho(evs, commentId, viewer)` in `history.ts`
+  (unit test `commentWho — the comment.add event's author label, else null`), used at
+  `CardDetail.tsx:418`. The card's board-scoped event list is now one `scopedEvents()` shared by
+  Comments and History (`CardDetail.tsx:114`). `desktop-tile-1.png`: the four comments read "You",
+  as History does.
+- **F14 [S2]** → one secondary-button rule (`styles.css:488`): Edit, Done editing, Show/Hide,
+  the Sketch toolbar, comment and attachment Delete, Insert, Delete card and the native "Choose
+  Files" (`::file-selector-button`) are 13 px text, `min-height: 24px`, `padding: 0 .5rem`, 1 px
+  `--border` outline, radius 4, `--card` background, `--muted` border on hover. Comment stays the
+  one filled button; Delete card keeps its red hover/focus; the Pen/Eraser `.active` state keeps its
+  accent outline. The overrides those buttons carried (`color: var(--link)`, `font-size: 11px|12px`,
+  `border: none`) are gone. Tag "×" and "Mark groomed" are tag-chip controls, not row actions, and
+  stay as they are.
+- **F17 [S1]** → `.md-remote-img::after` adds "(remote image, not loaded)" in `--muted` at 0.875em,
+  `inline-block` so the link underline stops at the link text (`styles.css:1173`).
+
+### Before → after
+| | before (`loop-2/after/summary.md`) | after (`loop-3/after/summary.md`) |
+| --- | --- | --- |
+| axe critical / serious, each viewport | 0 / 0 | 0 / 0 |
+| targets < 24 px (failing 2.5.8), desktop / tablet / mobile | 20 / 20 / 19 (0) | 10 / 10 / 9 (0) |
+| h-overflow in the dialog | 0 | 0 |
+| keyboard: steps without visible focus | 0 | 0 |
+| console errors | 0 | 0 |
+| content height desktop / tablet / mobile | 2,101 / 2,795 / 3,098 px | 2,135 / 2,842 / 3,145 px |
+| comment author on a web-UI comment | "anon" | "You" (History's label) |
+| button looks in the dialog | 5 | 2 (outlined secondary, filled Comment) |
+
+Shots compared side by side:
+- `desktop-open.png`: Edit is an outlined 41×24 button (was a 33×16 blue link); attachment Insert
+  and Delete are 24 px tall outlined buttons; "Choose Files" matches them instead of the grey
+  native button; Delete card matches too.
+- `desktop-tile-1.png`, `mobile-tile-2.png`: comment heads read "You · just now · [Delete]", the
+  Delete a 57×24 button.
+- `desktop-sketch.png`, `mobile-sketch.png`: Pen (active, blue outline), Eraser, Undo (disabled,
+  muted), Export PNG, Save to card share the look; at 390 px the toolbar wraps to two rows.
+- `desktop-images.png`: "🖼 remote diagram (remote image, not loaded)".
+- The 10 remaining sub-24 px targets are the × (15×26), the Done checkbox, inline links, tag ×,
+  Mark groomed, the tag input and the attachment name; all pass 2.5.8 by spacing or as inline.
+
+### Regressed
+- Content is 34 / 47 / 47 px taller (24 px rows instead of 14–16 px). Accepted for H4 and Fitts.
+
+### New findings
+- none of severity ≥ 2.
+
+### Checks
+`deno test src/` (128 passed, 127 before plus `commentWho`), `deno check src/index.tsx`; `run-card-modal.sh`,
+`run-card-markdown.sh`, `run-card-images.sh`, `run-card-links.sh`, `run-sketch.sh` (its toolbar is
+restyled), `run-history.sh` (Comments and History now share one event list) and
+`run-crud-smoke.sh` all exit 0; card-markdown and card-images re-ran on the final CSS.
+
+### Still open
+No finding of severity ≥ 2 remains, so the loops stop here. Open S1s: F15 (History repeats every
+comment; its fix changes what `history.mjs` asserts for the card History, so it is left for the
+owner) and N2 (static code blocks are Tab stops). F16 was fixed in loop 2, F17 here.
