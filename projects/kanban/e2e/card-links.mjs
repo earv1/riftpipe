@@ -213,14 +213,14 @@ try {
     await c.waitForTimeout(1000);
     if (await c.locator(".drawer").count()) throw new Error("a drawer opened without the board");
     if (await c.locator(".add-card").count()) throw new Error("a board was opened without the board");
-    const list = await c.evaluate(() => localStorage.getItem("riftboard:boards"));
-    const entries = list ? JSON.parse(list).boards ?? [] : [];
-    if (entries.length) throw new Error(`a board was created: ${list}`);
-    // No board secret minted either (this browser hosts nothing).
+    // No board secret minted (this browser hosts nothing).
     if (await c.evaluate(() => globalThis.riftpipe.hostsOwnBoard())) throw new Error("a board secret was minted");
     if (params(c).has("card")) throw new Error(`card param kept for a missing board: ${c.url()}`);
     await c.locator(".missing-board-dismiss").click();
     await c.waitForSelector(".missing-board", { state: "detached", timeout: TIMEOUT });
+    // No board was added either: the app's plain URL still asks for a first board.
+    await c.goto(base, { waitUntil: "load" });
+    await c.waitForSelector(".first-board", { timeout: TIMEOUT });
   });
 
   await step("10 a card the board doesn't have: the board shows, no dialog", async () => {
