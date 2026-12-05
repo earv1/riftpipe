@@ -265,6 +265,11 @@ kanban board uses in the browser.
   device/iroh/board secrets and the browser's board list). Kanban uses a
   board switcher (`?b=<slug>`), New board / Add board, one live board per tab,
   and an All view (`?view=all`, other boards' OPFS copies read-only).
+- **Kanban card view** (branch `pi/card-view`): the card opens as a wide
+  centred modal with sanitised markdown rendering (markdown-it + DOMPurify,
+  code highlighted by a lazy-loaded highlight.js) for the description and
+  comments, inline images from the card's own `attachments/` (blob URLs), and
+  `riftboard attach`. Details: `projects/kanban/docs/planned.md` Status.
 
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is

@@ -30,8 +30,14 @@ Companion design docs (co-located here):
 A working vertical slice over a board *directory* (no SQLite, no new sync engine):
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
-- **Ticket detail drawer:** live (debounce-free) title + description editing with
-  clobber-safety; comments (one file each under `comments/`, conflict-free), shown
+- **Card view:** the card opens as a wide centred modal (`<dialog>`; Esc,
+  backdrop click or Back closes it, focus returns to the card). Description
+  and comments render as sanitised markdown (GFM, code blocks highlighted by a
+  lazy-loaded highlight.js); `![alt](attachments/<name>)` shows the card's own
+  attachment images (blob URLs, revoked on close), and `riftboard attach`
+  copies a file in and links it. Edit shows the same plain, live-saving
+  textarea (debounce-free, clobber-safe) and Done returns to the rendered
+  view. Comments stay one file each under `comments/` (conflict-free), shown
   with relative times (local date-time on hover).
 - **Per-device append-only event log** (`events/<device-id>.jsonl`, one file
   per device → merges with zero conflicts) — a generic riftpipe-web primitive
@@ -60,7 +66,7 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   link (with Copy link) and a **General access** dropdown — Restricted /
   Anyone with the link — Viewer / Anyone with the link — Editor — that an owner
   (Admin) changes live (`setBoardAccess`; protocol v7). On a Viewer board a
-  non-member gets a read-only board and card drawer ("👁 View only", no add-card,
+  non-member gets a read-only board and card view ("👁 View only", no add-card,
   drag, checkbox, delete or comment controls) with **Ask to edit**; once
   approved it edits. Switching to Restricted rotates the read key
   (`e2e/access-dial.mjs`).
@@ -141,9 +147,18 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
 - **Drag-to-reorder within a column** — set the moved card's `position`
   (fractional index in `row.toml`); reorder touches only that one card. The
   cross-column drag already exists; this is the within-column case.
-- **Markdown rendering** for descriptions and comments (render the stored
-  markdown; editing still happens over the raw file — see the principle, this is
-  *render*, not a homegrown editor).
+- ~~**Markdown rendering** for descriptions and comments~~ *(done — a pure,
+  extensible markdown-it + DOMPurify pipeline (`src/markdown.ts`), fenced code
+  highlighted by a lazy-loaded highlight.js, images from the card's own
+  attachments; editing still happens over the raw file — see the principle,
+  this is *render*, not a homegrown editor)*.
+- **Markdown plugins, later**: mermaid fenced diagrams as a lazy plugin — its
+  `renderFence` shows the raw source until a dynamic `import("mermaid")`
+  renders an SVG shown as `<img src="blob:...">` (never put in `innerHTML`, so
+  it can't run script or fetch), revoked on cleanup; KaTeX math (fence `math`)
+  would follow the same shape. Also deferred, per the open owner questions
+  (3-4 in the card-view plan): card-to-card links in markdown, and comment
+  editing (today comments render but can only be added and deleted).
 - **Editor integrations** (the sanctioned path for "better editing"):
   - **Neovim bridge** — open a card's `card.md` through riftpipe's `--pipe` for
     live, char-level editing, reusing [`nvim/riftpipe.lua`](../../../nvim/riftpipe.lua)
@@ -166,7 +181,7 @@ Roughly priority order. Most of this is *wiring and UI*, not new sync code.
   dialog on an unclaimed board should claim it first (today the dropdown is
   disabled there, with a Claim button beside it).
 - ~~**Attachments UI**~~ *(done — upload/preview/download/delete in the card
-  drawer, `attachments/`; a `.png` merges per 64×64 tile, other binaries LWW)*.
+  view, `attachments/`; a `.png` merges per 64×64 tile, other binaries LWW)*.
 - ~~**Sketch canvas**~~ *(done — a collaborative per-card sketch,
   `canvas/<writer>.md` per-writer stroke logs: pen, colour, width, whole-stroke
   eraser, session undo, live in-progress strokes, PNG export / save to the card)*.

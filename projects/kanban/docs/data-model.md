@@ -20,6 +20,7 @@ code. (For why not SQLite/cr-sqlite, see
       comments/
         <ts>__<author>.md         # one file per comment
       attachments/
+        # shown inline in card.md via ![alt](attachments/<name>) (png/jpg/gif/webp ≤ 16 MiB)
         <whatever>                # arbitrary attached files (a .png tile-merges)
       canvas/
         <writer>.md               # one sketch stroke log per writer (page session)
@@ -151,7 +152,7 @@ whole list: a concurrent add on one peer and any edit to the list on another
 would drop a tag. Tag names are `[a-z0-9-]`, 1–32 chars. `ungroomed` is a
 reserved tag: `riftboard create` adds it unless `--groomed` is passed; cards
 made in the web UI get none. Grooming a card removes `ungroomed`, via the
-drawer's "Mark groomed" button or `riftboard edit … --groomed`.
+card view's "Mark groomed" button or `riftboard edit … --groomed`.
 
 ## Card membership lives on the card, not the board
 

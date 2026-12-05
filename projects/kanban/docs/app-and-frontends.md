@@ -77,6 +77,11 @@ whole `card.md`** (with clobber-safety) — deliberately *not* a homegrown
 collaborative editor. See the principle below: better prose editing comes from
 bridging a *real* editor, never from growing a CRDT textarea in the browser.
 
+In the shipped SolidJS app the detail panel is now a wide centred modal
+(`<dialog>`); description and comments render as sanitised markdown by
+default, and Edit shows the same plain textarea — the principle above is
+unchanged.
+
 ## Editor integrations (not a homegrown editor)
 
 > **Principle: we will NEVER build our own text editor.** Description/comment
