@@ -35,7 +35,7 @@ import {
   cardSearch,
   cardKey,
   unionColumns,
-  projectColor,
+  projectHue,
   UNGROOMED,
   allTags,
   matchesTagFilter,
@@ -1044,7 +1044,7 @@ export function App() {
                   checked={!hiddenProjects().includes(pr.slug)}
                   onChange={(e) => setHiddenProjects(e.currentTarget.checked ? hiddenProjects().filter((s) => s !== pr.slug) : [...hiddenProjects(), pr.slug])}
                 />
-                <span class="project-tag" style={{ background: projectColor(pr.slug) }}>{pr.title}</span>
+                <span class="project-tag" style={{ "--project-hue": String(projectHue(pr.slug)) }}>{pr.title}</span>
               </label>
             )}
           </For>
@@ -1111,7 +1111,7 @@ export function App() {
                     >
                       <Show when={view().kind === "all"}>
                         <div class="card-project">
-                          <span class="project-tag" style={{ background: projectColor(card.project) }} title={card.project}>{projectTitle(card.project)}</span>
+                          <span class="project-tag" style={{ "--project-hue": String(projectHue(card.project)) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
                       </Show>
                       <Show when={!card.readonly}>

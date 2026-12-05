@@ -12,7 +12,7 @@ import {
   historyEvents,
   historyNow,
   isCardEvent,
-  projectColor,
+  projectHue,
   relativeTime,
   startHistory,
   type HistoryEvent,
@@ -40,7 +40,7 @@ export function EventRow(props: {
     <>
       <span class="event-who" title={`device ${e.device}`}>{eventWho(e, props.viewer)}</span>
       <Show when={props.projectTitle && eventProject(e) !== ""}>
-        <span class="event-project" style={{ color: projectColor(eventProject(e)) }}>{props.projectTitle!(eventProject(e))}</span>
+        <span class="event-project" style={{ "--project-hue": String(projectHue(eventProject(e))) }}>{props.projectTitle!(eventProject(e))}</span>
       </Show>
       <time class="event-when" datetime={e.ts} title={absoluteTime(e.ts)}>
         {relativeTime(e.ts, historyNow())}
