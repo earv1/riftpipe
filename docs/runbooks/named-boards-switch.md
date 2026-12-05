@@ -108,6 +108,12 @@ curl -s https://riftboard.rat-catfish.ts.net/version.txt                        
 - `.riftpipe-host` starts with `rpsealed1:`, and `/data/config/keys/master` exists with mode `-rw-------`.
 - Uptime Kuma: `riftboard` and `riftboard-peer` stay green. The heartbeat now watches
   `/data/boards/riftpipe/.riftpipe-auth.json`.
+  From the build with riftpipe/tk_d089f7cd (peer idle) on, that file is rewritten only when the auth state changes,
+  so its mtime no longer moves on an idle board. The peer probes and the heartbeat sidecar must then use the lock
+  check instead of the mtime check, in the same deploy as the image:
+  `riftpipe boards alive /data/boards/riftpipe` exits 0 iff the board's peer is running (it holds
+  `.riftpipe-peer.lock`); `RIFTPIPE_CONFIG_DIR=/data/config riftpipe boards alive` exits 0 iff `boards run` is.
+  Both are silent, need no network and only open the lock file. See `ticket-peer-idle.md`, step 2.
 - Run a backup on the new layout. The job refuses a volume without the master key, so success means the key is
   in the snapshot:
   `kubectl -n riftboard create job --from=cronjob/riftboard-backup backup-after-v7`.

@@ -14,6 +14,9 @@ use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
 use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE};
 
 pub const RUN_STATUS_FILE: &str = "boards-run.json";
+/// Locked by `boards run` for its whole life (`control::hold_lock`), next to [`RUN_STATUS_FILE`]:
+/// the single-instance guard, and how `boards status` tells a live run from a leftover file.
+pub const RUN_LOCK_FILE: &str = "boards-run.lock";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct BoardRunState {
@@ -25,8 +28,35 @@ pub struct BoardRunState {
 #[derive(Serialize, Deserialize, Default)]
 pub struct RunStatus {
     pub pid: u32,
+    /// When the status last changed (unix seconds).
     pub ts: u64,
     pub boards: BTreeMap<String, BoardRunState>,
+}
+
+/// Write `status` to `path` (`.tmp` + rename), stamped with `pid` and `ts = now_secs`, but only
+/// when it differs from `last_written` (the previous write's unstamped bytes): an idle
+/// `boards run` writes nothing. Returns whether it wrote.
+pub fn write_run_status(
+    path: &Path,
+    status: &mut RunStatus,
+    last_written: &mut Vec<u8>,
+    now_secs: u64,
+) -> std::io::Result<bool> {
+    status.pid = std::process::id();
+    status.ts = 0;
+    let unstamped = serde_json::to_vec(&*status).map_err(std::io::Error::other)?;
+    if unstamped == *last_written {
+        return Ok(false);
+    }
+    status.ts = now_secs;
+    let bytes = serde_json::to_vec_pretty(&*status).map_err(std::io::Error::other)?;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    *last_written = unstamped;
+    Ok(true)
 }
 
 #[derive(Default)]
@@ -55,6 +85,7 @@ fn allowed_flags(verb: &str) -> &'static [&'static str] {
         "remove" => &[],
         "link" => &["--web"],
         "status" => &[],
+        "alive" => &[],
         "reset-auth-mark" => &[],
         _ => &[],
     }
@@ -123,6 +154,8 @@ fn print_usage() {
     eprintln!("  link <slug> [--web <origin>]                          print a board's ticket or web link");
     eprintln!("  run                                                   keep every board on the list in sync");
     eprintln!("  status                                                show running board sync status");
+    eprintln!("  alive [<dir|slug>]                                    exit 0 iff `boards run` (or the peer on <dir>) is");
+    eprintln!("                                                        running; silent, for liveness probes");
     eprintln!("  reset-auth-mark <slug>                                drop a stopped host's auth mark, to resume a restored");
     eprintln!("                                                        older trust log");
 }
@@ -698,10 +731,9 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let updated_ago = now.saturating_sub(status.ts);
-    println!("boards run pid {}, updated {}s ago", status.pid, updated_ago);
-    if updated_ago > 30 {
-        eprintln!("stale — is it still running?");
+    println!("boards run pid {}, last change {}s ago", status.pid, now.saturating_sub(status.ts));
+    if !crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE)) {
+        eprintln!("stale — boards run isn't running (pid {} exited)", status.pid);
     }
     for (slug, b) in &status.boards {
         let since_ago = now.saturating_sub(b.since);
@@ -713,18 +745,35 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
     0
 }
 
-/// Why `dir`'s peer counts as running: a peer past its auth check rewrites
-/// `control::STATE_FILE` every few seconds, so a fresh (or unstamped) one means it is live.
-/// A stale one is a dead peer's leftover (a crash, or a restored backup).
-fn running_peer(dir: &Path, now_secs: u64) -> Option<String> {
-    use crate::sync::control::{read_state, STATE_FILE, STATE_STALE_SECS};
-    let state = read_state(dir)?;
-    let pid = state.get("pid").and_then(|v| v.as_u64()).map(|p| format!("pid {p}, ")).unwrap_or_default();
-    match state.get("updatedAt").and_then(|v| v.as_u64()) {
-        Some(updated) if now_secs.saturating_sub(updated) > STATE_STALE_SECS => None,
-        Some(updated) => Some(format!("{pid}{STATE_FILE} updated {}s ago", now_secs.saturating_sub(updated))),
-        None => Some(format!("{pid}{STATE_FILE} present")),
+/// `alive [<dir|slug>]`: exit 0 iff a live process holds the lock — `boards run`'s
+/// [`RUN_LOCK_FILE`], or with an argument the peer lock of that board dir
+/// (`control::PEER_LOCK_FILE`). Silent, no network, and only touches the lock file (a slug also
+/// reads the board list): cheap enough for a k8s exec probe every few seconds, and it works from
+/// any process sharing the filesystem, e.g. a sidecar container on the same volume.
+fn cmd_alive(pos: Vec<String>) -> i32 {
+    let alive = match pos.as_slice() {
+        [] => crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE)),
+        [dir] => crate::sync::control::peer_running(&crate::boards::list::resolve_dir(dir)),
+        _ => {
+            print_usage();
+            return 2;
+        }
+    };
+    if alive { 0 } else { 1 }
+}
+
+/// Why `dir`'s peer counts as running: it holds `dir`'s `control::PEER_LOCK_FILE` for its whole
+/// session. A state file with no holder is a dead peer's leftover (a crash, or a restored backup).
+fn running_peer(dir: &Path) -> Option<String> {
+    use crate::sync::control::{peer_running, read_state, PEER_LOCK_FILE};
+    if !peer_running(dir) {
+        return None;
     }
+    let pid = read_state(dir)
+        .and_then(|s| s.get("pid").and_then(|v| v.as_u64()))
+        .map(|p| format!("pid {p}, "))
+        .unwrap_or_default();
+    Some(format!("{pid}holding {PEER_LOCK_FILE}"))
 }
 
 /// `reset-auth-mark <slug>`: drop the auth.state high-water mark from a hosted board's
@@ -748,7 +797,7 @@ fn cmd_reset_auth_mark(flags: Flags, pos: Vec<String>) -> i32 {
         return 1;
     };
     let host_file = entry.dir.join(crate::sync::mesh::HOST_FILE);
-    if let Some(why) = running_peer(&entry.dir, crate::sync::control::unix_now_secs()) {
+    if let Some(why) = running_peer(&entry.dir) {
         eprintln!(
             "“{slug}”'s peer is running ({why}) — stop it first: a running host records the mark again on its next save"
         );
@@ -780,7 +829,7 @@ pub fn run(args: &[String]) -> i32 {
         print_usage();
         return 2;
     };
-    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status" | "reset-auth-mark") {
+    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status" | "alive" | "reset-auth-mark") {
         print_usage();
         return 2;
     }
@@ -799,6 +848,7 @@ pub fn run(args: &[String]) -> i32 {
         "remove" => cmd_remove(flags, pos),
         "link" => cmd_link(flags, pos),
         "status" => cmd_status(flags, pos),
+        "alive" => cmd_alive(pos),
         "reset-auth-mark" => cmd_reset_auth_mark(flags, pos),
         _ => unreachable!(),
     }
@@ -874,25 +924,48 @@ mod tests {
         }
     }
 
-    /// A fresh or unstamped `.riftpipe-auth.json` is a running peer; a stale or absent one isn't.
+    /// `boards-run.json` is rewritten only when a board's state changes, not on every tick.
     #[test]
-    fn running_peer_follows_the_auth_state_heartbeat() {
-        use crate::sync::control::{STATE_FILE, STATE_STALE_SECS};
+    fn write_run_status_writes_only_on_change() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-run-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RUN_STATUS_FILE);
+        let mut status = RunStatus::default();
+        let mut last = Vec::new();
+        assert!(write_run_status(&path, &mut status, &mut last, 100).unwrap(), "first write");
+        assert!(!write_run_status(&path, &mut status, &mut last, 105).unwrap(), "same state, later tick");
+        let read = |p: &Path| serde_json::from_str::<RunStatus>(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(read(&path).ts, 100);
+
+        let running = BoardRunState { state: "running".into(), since: 103, error: None };
+        status.boards.insert("a".into(), running);
+        assert!(write_run_status(&path, &mut status, &mut last, 110).unwrap(), "a board started");
+        assert!(!write_run_status(&path, &mut status, &mut last, 115).unwrap());
+        let on_disk = read(&path);
+        assert_eq!((on_disk.ts, on_disk.pid, on_disk.boards["a"].since), (110, std::process::id(), 103));
+        assert!(!dir.join(format!("{RUN_STATUS_FILE}.tmp")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer holding the dir's lock is running, with or without a state file; a state file
+    /// with no holder isn't.
+    #[test]
+    fn running_peer_follows_the_peer_lock() {
+        use crate::sync::control::{lock_peer, STATE_FILE};
         let dir = std::env::temp_dir().join(format!("riftpipe-running-peer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let now = 1_000_000;
-        assert_eq!(running_peer(&dir, now), None, "no state file");
-        let state = |json: &str| std::fs::write(dir.join(STATE_FILE), json).unwrap();
-        state(&format!(r#"{{"pid":42,"updatedAt":{}}}"#, now - 3));
-        let why = running_peer(&dir, now).expect("fresh heartbeat");
-        assert!(why.contains("pid 42") && why.contains("3s ago"), "{why}");
-        state(&format!(r#"{{"pid":42,"updatedAt":{}}}"#, now - STATE_STALE_SECS));
-        assert!(running_peer(&dir, now).is_some(), "at the stale limit");
-        state(&format!(r#"{{"pid":42,"updatedAt":{}}}"#, now - STATE_STALE_SECS - 1));
-        assert_eq!(running_peer(&dir, now), None, "a dead peer's leftover");
-        state(r#"{"members":[]}"#);
-        assert!(running_peer(&dir, now).is_some(), "unstamped counts as running");
+        assert_eq!(running_peer(&dir), None, "nothing there");
+        std::fs::write(dir.join(STATE_FILE), r#"{"pid":42,"updatedAt":1}"#).unwrap();
+        assert_eq!(running_peer(&dir), None, "a dead peer's leftover");
+        let held = lock_peer(&dir).unwrap();
+        let why = running_peer(&dir).expect("lock held");
+        assert!(why.contains("pid 42"), "{why}");
+        std::fs::remove_file(dir.join(STATE_FILE)).unwrap();
+        assert!(running_peer(&dir).is_some(), "an open board's peer writes no state file");
+        drop(held);
+        assert_eq!(running_peer(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

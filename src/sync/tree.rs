@@ -147,6 +147,12 @@ fn load_records(records: &Path) -> HashMap<String, DurablePath> {
     out
 }
 
+/// Whether `path` is a dot path below `root` (see [`hidden`]).
+fn hidden_under(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
+}
+
 fn rel_of(full: &Path, dir: &Path) -> Option<String> {
     let rel = full.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
     if rel.is_empty() || hidden(&rel) {
@@ -1776,7 +1782,9 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
                 if !is_change(&ev.kind) {
                     return;
                 }
-                for p in ev.paths {
+                // Dot paths never sync: riftpipe's own control and state files (`.riftpipe-*`,
+                // their `.tmp` siblings, `.riftpipe-sync/`) must not even wake the loop.
+                for p in ev.paths.into_iter().filter(|p| !hidden_under(p, &root)) {
                     let _ = tx.send(p);
                 }
             }
@@ -2140,6 +2148,31 @@ mod tests {
         })
         .await;
         assert!(matches!(got, Ok(Some(_))), "write must produce an event");
+    }
+
+    /// riftpipe's own dot files (the auth snapshot and its `.tmp` + rename, the peer lock, the
+    /// durable records) don't even reach the loop; a real file still does.
+    #[tokio::test]
+    async fn watch_drops_dot_paths() {
+        let d = dir("watch-dots");
+        let (w, mut rx) = watch(&d);
+        let _w = w.expect("watcher starts");
+        sleep(Duration::from_millis(300)).await;
+        while rx.try_recv().is_ok() {}
+
+        crate::sync::control::write_state(&d, "{}").unwrap();
+        crate::sync::control::write_state(&d, "{\"a\":1}").unwrap();
+        let _lock = crate::sync::control::lock_peer(&d).unwrap();
+        std::fs::create_dir_all(d.join(SYNC_DIR)).unwrap();
+        std::fs::write(d.join(SYNC_DIR).join("x.rec"), "r").unwrap();
+        std::fs::write(d.join("a.md"), "a\n").unwrap();
+        let first = timeout(Duration::from_secs(5), rx.recv()).await.expect("an event").unwrap();
+        assert_eq!(first, d.join("a.md"), "no dot path came first");
+        sleep(Duration::from_millis(300)).await;
+        while let Ok(p) = rx.try_recv() {
+            assert_eq!(p, d.join("a.md"), "only a.md's events");
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 
     use riftpipe_core::identity::DeviceKey;
@@ -3528,6 +3561,9 @@ mod tests {
         std::fs::create_dir_all(da.join("tickets")).unwrap();
         std::fs::write(da.join(".site"), "site-a\n").unwrap();
         std::fs::write(da.join("tickets/.hidden"), "shh\n").unwrap();
+        // riftpipe's own machine-local files, e.g. the peer lock and the auth state snapshot.
+        let lock = crate::sync::control::lock_peer(&da).expect("free lock");
+        std::fs::write(da.join(crate::sync::control::STATE_FILE), "{}\n").unwrap();
         // A normal sentinel file: once it lands on B, A's whole batch (which
         // included the dot-paths) has been processed.
         std::fs::write(da.join("board.md"), "# Board\n\n- Todo\n").unwrap();
@@ -3538,7 +3574,7 @@ mod tests {
             converge(
                 &da,
                 &db,
-                &[".site", "tickets/.hidden", "board.md"],
+                &[".site", "tickets/.hidden", ".riftpipe-peer.lock", ".riftpipe-auth.json", "board.md"],
                 || sentinel.is_file(),
             ),
         )
@@ -3547,6 +3583,9 @@ mod tests {
 
         assert!(!db.join(".site").exists(), "top-level .site must never sync");
         assert!(!db.join("tickets/.hidden").exists(), "nested dotfile must never sync");
+        assert!(!db.join(".riftpipe-peer.lock").exists(), "the peer lock must never sync");
+        assert!(!db.join(".riftpipe-auth.json").exists(), "the auth snapshot must never sync");
+        drop(lock);
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();
     }

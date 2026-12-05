@@ -276,9 +276,84 @@ fn run_syncs_every_board() {
     let (out, err, code) = boards(&cfg, &root, &["status"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(out.contains("a") && out.contains("b"), "stdout: {out:?}");
+    assert_eq!(boards(&cfg, &root, &["alive", "a"]).2, Some(0), "a's peer holds its lock");
+    assert_eq!(boards(&cfg, &root, &["alive", "b"]).2, Some(0), "b's peer holds its lock");
 
     let _ = child.kill();
     let _ = child.wait();
+    assert_eq!(boards(&cfg, &root, &["alive", "a"]).2, Some(1), "killed: a's lock is released");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `boards alive` (the k8s probe): exit 0 while `boards run` holds its lock, 1 once it's killed;
+/// `boards status` calls the leftover status file stale, and a second run is refused meanwhile.
+/// The status file is written once at start and not again while idle.
+#[test]
+fn alive_follows_the_boards_run_lock() {
+    let base = temp_dir("alive-run");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    assert_eq!(boards(&cfg, &root, &["alive"]).2, Some(1), "never ran");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "run"])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", &root)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !status_path.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let written = std::fs::metadata(&status_path).and_then(|m| m.modified());
+    assert!(written.is_ok(), "boards run wrote no status");
+
+    let (out, err, code) = boards(&cfg, &root, &["alive"]);
+    assert_eq!((out.as_str(), err.as_str(), code), ("", "", Some(0)), "alive and silent");
+    let (_, err, code) = boards(&cfg, &root, &["status"]);
+    assert_eq!(code, Some(0));
+    assert!(!err.contains("stale"), "stderr: {err}");
+    let (_, err, code) = boards(&cfg, &root, &["run"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("already running"), "stderr: {err}");
+    // Two 5 s ticks with nothing changed: no rewrite.
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    assert_eq!(std::fs::metadata(&status_path).and_then(|m| m.modified()).ok(), written.ok(), "idle: not rewritten");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let (out, err, code) = boards(&cfg, &root, &["alive"]);
+    assert_eq!((out.as_str(), err.as_str(), code), ("", "", Some(1)), "killed: not alive, silent");
+    let (_, err, _) = boards(&cfg, &root, &["status"]);
+    assert!(err.contains("stale"), "a killed run's leftover status: {err}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `boards alive <dir|slug>`: exit 0 iff a process holds that board dir's peer lock.
+#[test]
+fn alive_follows_a_board_dirs_peer_lock() {
+    let base = temp_dir("alive-peer");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let (_, err, code) = boards(&cfg, &root, &["host", "a"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let dir = root.join("a");
+    let dir_arg = dir.to_str().unwrap();
+    assert_eq!(boards(&cfg, &root, &["alive", "a"]).2, Some(1));
+
+    let lock = riftpipe::sync::control::lock_peer(&dir).expect("free lock");
+    assert_eq!(boards(&cfg, &root, &["alive", "a"]).2, Some(0), "by slug");
+    assert_eq!(boards(&cfg, &root, &["alive", dir_arg]).2, Some(0), "by dir");
+    drop(lock);
+    assert_eq!(boards(&cfg, &root, &["alive", dir_arg]).2, Some(1), "released");
+    assert_eq!(boards(&cfg, &root, &["alive", "a", "b"]).2, Some(2), "usage");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -521,7 +596,7 @@ fn run_refuses_a_sealed_host_file_that_wont_open() {
 
 /// `boards reset-auth-mark <slug>` drops the auth mark from a sealed host file (the restore
 /// case: a trust log older than the mark), reports it, keeps the file sealed and the board
-/// the same, and refuses while the board's peer is running (a fresh `.riftpipe-auth.json`).
+/// the same, and refuses while the board's peer is running (it holds `.riftpipe-peer.lock`).
 #[test]
 fn reset_auth_mark_drops_the_mark_from_a_sealed_host_file() {
     let base = temp_dir("reset-auth-mark");
@@ -543,17 +618,19 @@ fn reset_auth_mark_drops_the_mark_from_a_sealed_host_file() {
     assert_eq!(code, Some(1));
     assert!(err.contains("no board “nope”"), "stderr: {err}");
 
-    // A running peer (fresh heartbeat): refused, the file untouched.
+    // A running peer (it holds the peer lock), with an hour-old state file: refused, the file
+    // untouched.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let state = dir.join(".riftpipe-auth.json");
-    std::fs::write(&state, format!(r#"{{"pid":4242,"updatedAt":{now}}}"#)).unwrap();
+    std::fs::write(&state, format!(r#"{{"pid":4242,"updatedAt":{}}}"#, now - 3600)).unwrap();
+    let peer_lock = riftpipe::sync::control::lock_peer(&dir).expect("free lock");
     let (out, err, code) = boards(&cfg, &root, &["reset-auth-mark", "riftpipe"]);
     assert_eq!(code, Some(1), "stdout: {out}");
     assert!(err.contains("peer is running") && err.contains("pid 4242"), "stderr: {err}");
     assert_eq!(std::fs::read_to_string(&host).unwrap(), sealed, "untouched while running");
 
-    // A dead peer's leftover (stale heartbeat, e.g. from the restored backup): the mark goes.
-    std::fs::write(&state, format!(r#"{{"pid":4242,"updatedAt":{}}}"#, now - 3600)).unwrap();
+    // A dead peer's leftover (no lock holder, e.g. the restored backup's state file): the mark goes.
+    drop(peer_lock);
     let (out, err, code) = boards(&cfg, &root, &["reset-auth-mark", "riftpipe"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(out.contains("removed the auth mark (7 items)"), "stdout: {out}");

@@ -13,18 +13,60 @@ use std::path::{Path, PathBuf};
 pub const CONTROL_FILE: &str = ".riftpipe-control";
 
 /// Machine-local snapshot of a running restricted peer's auth state (device ids,
-/// names, roles and safety codes — never keys, never synced). Rewritten by the
-/// mesh loop when something changed and at least every [`STATE_HEARTBEAT_SECS`],
-/// stamped with the writer's `pid` and `updatedAt` (unix seconds); removed when
-/// the loop ends. Read by the `requests`/`members`/`approve` CLI verbs.
+/// names, roles and safety codes — never keys, never synced). Written by the
+/// mesh loop only when it changed, stamped with the writer's `pid` and
+/// `updatedAt` (unix seconds, the last change); removed when the loop ends.
+/// Read by the `requests`/`members`/`approve` CLI verbs; whether its writer is
+/// still running is [`peer_running`], not the file's age.
 pub const STATE_FILE: &str = ".riftpipe-auth.json";
 
-/// The running peer rewrites [`STATE_FILE`] at least this often (a heartbeat).
-pub const STATE_HEARTBEAT_SECS: u64 = 5;
+/// Locked by a running mesh peer for its whole session ([`lock_peer`]), so the CLI can tell a
+/// live peer's [`STATE_FILE`] from a crashed one's leftover without the peer rewriting
+/// anything on a timer. A dot-file: never synced.
+pub const PEER_LOCK_FILE: &str = ".riftpipe-peer.lock";
 
-/// A [`STATE_FILE`] whose `updatedAt` is older than this (three missed
-/// heartbeats) probably belongs to a peer that crashed or was killed.
-pub const STATE_STALE_SECS: u64 = 15;
+/// Take an exclusive OS advisory lock on `path` (created if absent) and keep it for as long as
+/// the returned file lives; the kernel releases it however the process ends. `Ok(None)` when
+/// another process holds it.
+pub fn hold_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Whether some process holds the [`hold_lock`] lock on `path` (false when it doesn't exist).
+/// Probes with a shared lock, so concurrent probes never see each other as a holder.
+pub fn lock_held(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// The running peer's [`PEER_LOCK_FILE`] lock on `dir`, for the session's lifetime. `None` (with
+/// a warning) when it can't be taken — then `requests`/`members` call the peer stale. A
+/// [`peer_running`] probe holds the lock for an instant, so a busy lock is retried for a second.
+pub fn lock_peer(dir: &Path) -> Option<std::fs::File> {
+    let path = dir.join(PEER_LOCK_FILE);
+    for _ in 0..10 {
+        match hold_lock(&path) {
+            Ok(Some(f)) => return Some(f),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => {
+                eprintln!("[auth] can't lock {}: {e}", path.display());
+                return None;
+            }
+        }
+    }
+    eprintln!("[auth] {} is held by another process — is a second peer running on this dir?", path.display());
+    None
+}
+
+/// Whether a mesh peer is running on `dir` (it holds `dir`'s [`PEER_LOCK_FILE`]).
+pub fn peer_running(dir: &Path) -> bool {
+    lock_held(&dir.join(PEER_LOCK_FILE))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -152,17 +194,15 @@ pub fn unix_now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// A warning when `state` looks like a dead peer's: its `updatedAt` is more than
-/// [`STATE_STALE_SECS`] before `now_secs`. `None` when it's fresh or unstamped.
-pub fn stale_warning(state: &serde_json::Value, now_secs: u64) -> Option<String> {
-    let updated = state.get("updatedAt")?.as_u64()?;
-    let age = now_secs.saturating_sub(updated);
-    if age <= STATE_STALE_SECS {
+/// A warning when `dir`'s `state` is a dead peer's leftover: no peer holds `dir`'s lock
+/// ([`peer_running`]). `None` while the peer runs.
+pub fn stale_warning(dir: &Path, state: &serde_json::Value) -> Option<String> {
+    if peer_running(dir) {
         return None;
     }
-    let pid = state.get("pid").and_then(|v| v.as_u64()).map(|p| format!(" by pid {p}")).unwrap_or_default();
+    let pid = state.get("pid").and_then(|v| v.as_u64()).map(|p| format!(" (pid {p})")).unwrap_or_default();
     Some(format!(
-        "[riftpipe] warning: {STATE_FILE} was last updated {age}s ago{pid} — the peer may not be running, so this \
+        "[riftpipe] warning: {STATE_FILE} was written by a peer{pid} that isn't running any more, so this \
          is out of date, and an `approve` queued now is only seen by a peer that is running on this dir"
     ))
 }
@@ -453,15 +493,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A peer is running while it holds its lock, however old its state file; once the holder
+    /// is gone (dropped here; killed in `tests/boards_cli.rs`) the state reads as stale.
     #[test]
-    fn stale_warning_after_three_missed_heartbeats() {
-        let state = json!({"pid": 4242, "updatedAt": 1_000});
-        assert_eq!(stale_warning(&state, 1_000), None);
-        assert_eq!(stale_warning(&state, 1_000 + STATE_STALE_SECS), None);
-        let w = stale_warning(&state, 1_100).unwrap();
-        assert!(w.contains("100s ago") && w.contains("pid 4242"), "{w}");
-        assert_eq!(stale_warning(&json!({"requests": []}), 1_100), None, "unstamped: no claim either way");
-        assert_eq!(stale_warning(&state, 0), None, "a clock behind the writer's isn't stale");
+    fn stale_warning_follows_the_peer_lock() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-peer-lock-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = json!({"pid": 4242, "updatedAt": 1});
+        assert!(!peer_running(&dir), "no lock file: not running");
+        assert!(stale_warning(&dir, &state).unwrap().contains("pid 4242"));
+        let held = lock_peer(&dir).expect("free lock");
+        assert!(peer_running(&dir));
+        assert_eq!(stale_warning(&dir, &state), None, "an old updatedAt alone isn't stale");
+        assert!(hold_lock(&dir.join(PEER_LOCK_FILE)).unwrap().is_none(), "a second holder is refused");
+        drop(held);
+        assert!(!peer_running(&dir));
+        assert!(stale_warning(&dir, &state).is_some());
+        assert!(lock_peer(&dir).is_some(), "free again");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

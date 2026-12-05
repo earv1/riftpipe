@@ -280,7 +280,7 @@ async fn main() {
                 eprintln!("[riftpipe] no auth state in {} — run `riftpipe connect … --restricted` on it first", path.display());
                 std::process::exit(1);
             };
-            if let Some(w) = riftpipe::sync::control::stale_warning(&state, riftpipe::sync::control::unix_now_secs()) {
+            if let Some(w) = riftpipe::sync::control::stale_warning(&path, &state) {
                 eprintln!("{w}");
             }
             if json {
@@ -316,7 +316,7 @@ async fn main() {
             match args.get(3) {
                 None => match riftpipe::sync::control::read_state(&path) {
                     Some(s) => {
-                        if let Some(w) = riftpipe::sync::control::stale_warning(&s, riftpipe::sync::control::unix_now_secs()) {
+                        if let Some(w) = riftpipe::sync::control::stale_warning(&path, &s) {
                             eprintln!("{w}");
                         }
                         println!("{}", s.get("access").and_then(|v| v.as_str()).unwrap_or("unknown"));
@@ -360,10 +360,7 @@ async fn main() {
             let path = riftpipe::boards::list::resolve_dir(&args[2]);
             let target = args[3..].concat();
             let state = riftpipe::sync::control::read_state(&path);
-            if let Some(w) = state
-                .as_ref()
-                .and_then(|s| riftpipe::sync::control::stale_warning(s, riftpipe::sync::control::unix_now_secs()))
-            {
+            if let Some(w) = state.as_ref().and_then(|s| riftpipe::sync::control::stale_warning(&path, s)) {
                 eprintln!("{w}");
             }
             match riftpipe::sync::control::resolve_approve_target(state.as_ref(), &target) {
@@ -965,7 +962,7 @@ fn prepare_managed_board(
 }
 
 async fn boards_run(args: &[String]) {
-    use riftpipe::boards::cmd::{seal_list_links, BoardRunState, RunStatus, RUN_STATUS_FILE};
+    use riftpipe::boards::cmd::{seal_list_links, write_run_status, BoardRunState, RunStatus, RUN_LOCK_FILE, RUN_STATUS_FILE};
     use riftpipe::boards::list::{config_dir, list_path, BoardEntry, BoardList};
     use riftpipe::secrets::SEALED_PREFIX;
     use std::collections::HashMap;
@@ -979,15 +976,28 @@ async fn boards_run(args: &[String]) {
     }
 
     let status_path = config_dir().join(RUN_STATUS_FILE);
-    if let Ok(text) = std::fs::read_to_string(&status_path) {
-        if let Ok(existing) = serde_json::from_str::<RunStatus>(&text) {
-            let now = unix_now_secs();
-            if existing.pid != std::process::id() && now.saturating_sub(existing.ts) < 15 {
-                eprintln!("riftpipe boards run is already running (pid {})", existing.pid);
-                std::process::exit(1);
-            }
-        }
+    if let Some(parent) = status_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
     }
+    // Held for the whole run (the kernel drops it however we exit): one `boards run` per config
+    // dir, and `boards status` reads a live run from it — no heartbeat rewrites.
+    let _run_lock = match riftpipe::sync::control::hold_lock(&config_dir().join(RUN_LOCK_FILE)) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            let pid = std::fs::read_to_string(&status_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<RunStatus>(&t).ok())
+                .map(|s| format!(" (pid {})", s.pid))
+                .unwrap_or_default();
+            eprintln!("riftpipe boards run is already running{pid}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("[boards] can't lock {}: {e}", config_dir().join(RUN_LOCK_FILE).display());
+            std::process::exit(1);
+        }
+    };
+    let mut last_status = Vec::new();
 
     let status = Arc::new(Mutex::new(RunStatus::default()));
     let mut running: HashMap<String, (BoardEntry, tokio::sync::oneshot::Sender<()>)> =
@@ -1122,23 +1132,9 @@ async fn boards_run(args: &[String]) {
             }
         }
 
-        if let Some(parent) = status_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let snapshot = {
-            let mut st = status.lock().unwrap();
-            st.pid = std::process::id();
-            st.ts = unix_now_secs();
-            serde_json::to_vec_pretty(&*st)
-        };
-        if let Ok(bytes) = snapshot {
-            let mut tmp_os = status_path.as_os_str().to_os_string();
-            tmp_os.push(".tmp");
-            let tmp_path = std::path::PathBuf::from(tmp_os);
-            if std::fs::write(&tmp_path, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp_path, &status_path);
-            }
-        }
+        // Only when a board's state changed: an idle run writes nothing. A failed write is
+        // retried on the next tick.
+        let _ = write_run_status(&status_path, &mut status.lock().unwrap(), &mut last_status, unix_now_secs());
     }
 }
 

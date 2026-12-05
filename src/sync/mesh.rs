@@ -534,11 +534,27 @@ pub async fn join_and_run_with(
     run(conn, dir, peer, rx, poll).await
 }
 
-/// The last `.riftpipe-auth.json` write: the unstamped snapshot text, and when.
-#[derive(Default)]
-struct StateWrite {
-    text: String,
-    at: Option<std::time::Instant>,
+/// Write `.riftpipe-auth.json` (stamped with `pid` + `updatedAt`, unix seconds) when the
+/// snapshot differs from `last` (the previous write's unstamped text); no-op otherwise, and for
+/// a peer with no identity. Returns whether it wrote.
+fn sync_state(peer: &TreePeer, dir: &Path, last: &mut String) -> bool {
+    let Some(mut json) = peer.auth_state_json() else { return false };
+    let text = json.to_string();
+    if text == *last {
+        return false;
+    }
+    json["pid"] = std::process::id().into();
+    json["updatedAt"] = crate::sync::control::unix_now_secs().into();
+    match crate::sync::control::write_state(dir, &serde_json::to_string_pretty(&json).unwrap_or_default()) {
+        Ok(()) => {
+            *last = text;
+            true
+        }
+        Err(e) => {
+            eprintln!("[auth] writing .riftpipe-auth.json failed: {e}");
+            false
+        }
+    }
 }
 
 /// Removes `<dir>/.riftpipe-auth.json` when the mesh loop ends, however it ends.
@@ -715,12 +731,14 @@ pub async fn run(
     let mut delete_tick = interval(crate::sync::tree::DELETE_CHECK);
     delete_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rx_open = true;
-    // Last-written `.riftpipe-auth.json` snapshot (unstamped text + when), so we
-    // rewrite the file only when it changed or the heartbeat is due.
-    let mut last_state = StateWrite::default();
+    // Last-written `.riftpipe-auth.json` snapshot (unstamped), so we rewrite the
+    // file only when it changed.
+    let mut last_state = String::new();
     // The snapshot describes THIS session: remove it however the loop ends
     // (signal, gossip stream end, error), so `riftpipe requests|members|approve`
-    // don't read a dead peer's state.
+    // don't read a dead peer's state. A crash leaves it behind, but also drops the
+    // peer lock, which is how the CLI tells the leftover from a live peer.
+    let _peer_lock = crate::sync::control::lock_peer(dir); // dropped after the guard
     let _state_guard = StateFileGuard(dir.to_path_buf());
 
     // Files that predate the session must be in the syncer BEFORE any
@@ -806,26 +824,6 @@ pub async fn run(
     let mut request_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + REQUEST_REANNOUNCE, REQUEST_REANNOUNCE);
     request_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-    /// Rewrite `.riftpipe-auth.json` when the snapshot changed, or every
-    /// `STATE_HEARTBEAT_SECS` so its `updatedAt` shows the peer is alive. Each
-    /// write is stamped with `pid` + `updatedAt` (unix seconds).
-    fn sync_state(peer: &TreePeer, dir: &Path, last: &mut StateWrite) {
-        use crate::sync::control::{write_state, STATE_HEARTBEAT_SECS};
-        let Some(mut json) = peer.auth_state_json() else { return };
-        let text = json.to_string();
-        let heartbeat_due =
-            last.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(STATE_HEARTBEAT_SECS));
-        if text == last.text && !heartbeat_due {
-            return;
-        }
-        json["pid"] = std::process::id().into();
-        json["updatedAt"] = (now_ms() / 1000).into();
-        match write_state(dir, &serde_json::to_string_pretty(&json).unwrap_or_default()) {
-            Ok(()) => *last = StateWrite { text, at: Some(std::time::Instant::now()) },
-            Err(e) => eprintln!("[auth] writing .riftpipe-auth.json failed: {e}"),
-        }
-    }
 
     // A clean stop on Ctrl-C / SIGTERM (not the default kill), so the state
     // file guard runs.
@@ -1117,6 +1115,34 @@ fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32]) -> Vec<(Scope, Option<S
 mod tests {
     use super::*;
     use riftpipe_core::sync::SyncMsg;
+
+    /// `.riftpipe-auth.json` is written once, then only when the snapshot changes: an idle peer
+    /// (the mesh loop calls this on every tick and message) never rewrites it.
+    #[test]
+    fn sync_state_writes_only_on_change() {
+        let d = dir("sync-state");
+        let state = d.join(crate::sync::control::STATE_FILE);
+        let mut last = String::new();
+        assert!(!sync_state(&TreePeer::new(), &d, &mut last), "no identity: no file");
+        assert!(!state.exists());
+
+        let mut peer = TreePeer::new();
+        peer.set_identity(riftpipe_core::identity::DeviceKey::from_seed(&[5; 32]), true);
+        assert!(sync_state(&peer, &d, &mut last), "first snapshot");
+        let first = std::fs::read_to_string(&state).unwrap();
+        for _ in 0..100 {
+            assert!(!sync_state(&peer, &d, &mut last), "unchanged: no write");
+        }
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), first);
+
+        peer.set_request_name("Bob");
+        assert!(sync_state(&peer, &d, &mut last), "a real change writes once");
+        assert!(!sync_state(&peer, &d, &mut last));
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(after["myRequest"]["name"], "Bob");
+        assert_eq!(after["pid"], std::process::id());
+        std::fs::remove_dir_all(&d).ok();
+    }
 
     /// The loggable board name is 8 hex chars of the topic, shares nothing with the
     /// ticket's secret hex, and matches the fallback slug a join without `?b=` gets.
