@@ -524,7 +524,9 @@ same board. None of it ever syncs (dot-paths are machine-local):
   - Not wire-visible; `PROTOCOL_VERSION` is unchanged.
 - **`<dir>/.riftpipe-peers`** and the browser's `riftpipe:peers:<topic>`
   localStorage key hold a per-board list of recently seen peer EndpointIds —
-  public ids only, no secrets.
+  public ids only, no secrets. The native file also keeps each id's last-seen
+  time (unix seconds, so it shows roughly when each peer was last around); ids
+  unseen for `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are dropped.
 - **`.riftpipe-sync/`** (natively `<dir>/.riftpipe-sync/<hex topic>/`, in OPFS per board) holds each
   path's CRDT history / LWW version in plaintext, next to the plaintext files it
   materializes — no more sensitive than the tree itself (though history can retain

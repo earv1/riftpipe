@@ -22,7 +22,8 @@
 //! - local delete (missing on two 1 s checks) → `Delete` tombstone, swarm-wide like any local
 //!   edit; a lost one is repaired by anti-entropy (the holder's `Hello` draws the `Delete`)
 //! - every neighbor seen is noted in a per-board `PeerBook`, persisted to
-//!   `<dir>/.riftpipe-peers` so a restart can re-dial them
+//!   `<dir>/.riftpipe-peers` so a restart can re-dial them; ids unseen for
+//!   `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are pruned
 //!
 //! - periodic anti-entropy: a jittered, backing-off `Hello` to direct neighbors
 //!   (`core::antientropy`) repairs any dropped broadcast; gossip `Lagged`, a
@@ -346,12 +347,42 @@ pub fn found_restricted_host(dir: &Path, access: riftpipe_core::epoch::AccessMod
     check_restricted_resume(dir, true, &restore, resumed.founder(), resumed.device_id(), read_auth_mark(dir))
 }
 
+/// Default for `RIFTPIPE_PEER_MAX_AGE_DAYS`: a remembered peer not seen for this long is
+/// dropped from the book (it's no longer re-dialed).
+pub const PEER_MAX_AGE_DAYS: u64 = 7;
+
+/// How long a peer may go unseen before it leaves the book: `RIFTPIPE_PEER_MAX_AGE_DAYS`
+/// (default [`PEER_MAX_AGE_DAYS`]; `0` = never prune), in seconds.
+pub fn peer_max_age_s() -> Option<u64> {
+    parse_peer_max_age(std::env::var("RIFTPIPE_PEER_MAX_AGE_DAYS").ok().as_deref())
+}
+
+fn parse_peer_max_age(v: Option<&str>) -> Option<u64> {
+    let days = v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(PEER_MAX_AGE_DAYS);
+    (days > 0).then(|| days.saturating_mul(86_400))
+}
+
 /// This board's remembered peers (`<dir>/.riftpipe-peers`), or an empty book
-/// if the file is absent, corrupt, or for a different topic.
+/// if the file is absent, corrupt, or for a different topic. Ids not seen for
+/// [`peer_max_age_s`] are pruned (and the file rewritten) before anyone dials them.
 pub fn load_peer_book(dir: &Path, topic: [u8; 32]) -> PeerBook {
-    match std::fs::read(dir.join(PEERS_FILE)) {
+    let mut book = match std::fs::read(dir.join(PEERS_FILE)) {
         Ok(bytes) => PeerBook::decode(topic, &bytes),
         Err(_) => PeerBook::new(topic),
+    };
+    prune_peer_book(dir, &mut book, crate::sync::control::unix_now_secs(), peer_max_age_s());
+    book
+}
+
+/// Prune `book` to ids seen within `max_age_s` of `now_s` (`None` = keep all) and save it
+/// if that changed it. The board's founder/admins are device ids in the trust log, not
+/// endpoint ids here, so nothing in the book is exempt; a pruned peer that comes back
+/// dials us (or its host) itself and is noted again.
+fn prune_peer_book(dir: &Path, book: &mut PeerBook, now_s: u64, max_age_s: Option<u64>) {
+    if let Some(age) = max_age_s {
+        if book.prune(now_s, age) {
+            save_peer_book(dir, book);
+        }
     }
 }
 
@@ -770,6 +801,7 @@ pub async fn run(
     // Backoff re-dial of the bootstrap + remembered peers on total neighbor
     // loss, and the `[mesh] status=...` breadcrumb the npm wrapper/CLI prints.
     let mut rejoin = rejoin_policy(bootstrap.is_some());
+    let peer_max_age = peer_max_age_s();
     let mut ever = false;
     let mut last_status: Option<(LinkState, usize)> = None;
     let mut rejoin_tick = interval(Duration::from_secs(1));
@@ -842,6 +874,11 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown => {
                 eprintln!("[mesh] shutting down");
+                let seen_now = crate::sync::control::unix_now_secs();
+                let touched = receiver.neighbors().fold(false, |t, n| book.touch(*n.as_bytes(), seen_now) | t);
+                if touched {
+                    save_peer_book(dir, &book);
+                }
                 if !out.flush(SHUTDOWN_FLUSH).await {
                     eprintln!("[mesh] shutdown: queued messages not all sent within {SHUTDOWN_FLUSH:?}");
                 }
@@ -936,6 +973,7 @@ pub async fn run(
             _ = rejoin_tick.tick() => {
                 let now = now_ms();
                 if rejoin.due(now) {
+                    prune_peer_book(dir, &mut book, crate::sync::control::unix_now_secs(), peer_max_age);
                     if let Some(r) = &rendezvous {
                         r.want_peers();
                     }
@@ -1004,7 +1042,7 @@ pub async fn run(
                                     if let Some(p) = versions.on_presence(id, now_ms()) {
                                         report_mismatch(&p);
                                     }
-                                    if book.note(id, my_id_bytes) {
+                                    if book.note_at(id, my_id_bytes, crate::sync::control::unix_now_secs()) {
                                         save_peer_book(dir, &book);
                                         rejoin.on_book_change(now_ms());
                                     }
@@ -1057,7 +1095,7 @@ pub async fn run(
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());
                         out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
-                        if book.note(*id.as_bytes(), my_id_bytes) {
+                        if book.note_at(*id.as_bytes(), my_id_bytes, crate::sync::control::unix_now_secs()) {
                             save_peer_book(dir, &book);
                             rejoin.on_book_change(now_ms());
                         }
@@ -1067,6 +1105,10 @@ pub async fn run(
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
+                        // Its last-seen time is now (the book prunes by it).
+                        if book.touch(*id.as_bytes(), crate::sync::control::unix_now_secs()) {
+                            save_peer_book(dir, &book);
+                        }
                         let list: Vec<[u8; 32]> =
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());
@@ -1526,6 +1568,44 @@ mod tests {
         assert_eq!(gaps(rejoin_policy(false)), REJOIN_LONELY_HOST_MAX_MS);
     }
 
+    #[test]
+    fn peer_max_age_defaults_to_seven_days_and_zero_disables() {
+        assert_eq!(parse_peer_max_age(None), Some(7 * 86_400));
+        assert_eq!(parse_peer_max_age(Some("30")), Some(30 * 86_400));
+        assert_eq!(parse_peer_max_age(Some(" 1 ")), Some(86_400));
+        assert_eq!(parse_peer_max_age(Some("0")), None, "0 = never prune");
+        assert_eq!(parse_peer_max_age(Some("soon")), Some(7 * 86_400), "unparseable = default");
+    }
+
+    /// A host's book full of ids that stopped connecting (fresh-key joiner sessions) loses the
+    /// ones unseen for over 7 days on load, before anything dials them; the file is rewritten.
+    #[test]
+    fn load_peer_book_prunes_ids_unseen_for_seven_days() {
+        let d = dir("peer-book-prune");
+        let topic = [1u8; 32];
+        let now = crate::sync::control::unix_now_secs();
+        let mut book = PeerBook::new(topic);
+        for i in 0..10u8 {
+            book.note_at([10 + i; 32], [0u8; 32], now - 8 * 86_400);
+        }
+        book.note_at([2u8; 32], [0u8; 32], now - 6 * 86_400);
+        save_peer_book(&d, &book);
+        let loaded = load_peer_book(&d, topic);
+        assert_eq!(loaded.ids(), &[[2u8; 32]], "only the id seen within 7 days is kept");
+        let on_disk = PeerBook::decode(topic, &std::fs::read(d.join(PEERS_FILE)).unwrap());
+        assert_eq!(on_disk, loaded, "the pruned book was saved");
+
+        // Nothing to prune: the file isn't rewritten.
+        let before = std::fs::metadata(d.join(PEERS_FILE)).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let mut again = load_peer_book(&d, topic);
+        assert_eq!(std::fs::metadata(d.join(PEERS_FILE)).unwrap().modified().unwrap(), before);
+        // `None` (RIFTPIPE_PEER_MAX_AGE_DAYS=0) keeps everything.
+        prune_peer_book(&d, &mut again, now + 365 * 86_400, None);
+        assert_eq!(again.ids().len(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// `save_peer_book`/`load_peer_book` roundtrip, and a book saved for one
     /// topic is invisible to a different one (treated as absent).
     #[test]
@@ -1541,7 +1621,7 @@ mod tests {
         save_peer_book(&d, &book);
 
         let loaded = load_peer_book(&d, topic_a);
-        assert_eq!(loaded, book);
+        assert_eq!(loaded.ids(), book.ids());
 
         let other = load_peer_book(&d, topic_b);
         assert!(other.ids().is_empty(), "a different topic's book is empty");

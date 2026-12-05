@@ -50,24 +50,98 @@ impl Rejoin {
 
 /// Peers recently seen on ONE board (topic), most-recent first, capped — persisted so a
 /// restarted peer can re-dial them (the host has no bootstrap of its own).
+///
+/// `seen` holds each id's last-seen time (unix seconds, 0 = unknown), so ids that stopped
+/// connecting can be pruned ([`PeerBook::prune`]). It is not part of the serde shape (the
+/// browser stores the plain book); [`PeerBook::encode`] appends it after the book, which
+/// older readers ignore (postcard skips trailing bytes).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-pub struct PeerBook { topic: [u8; 32], ids: Vec<[u8; 32]> }
+pub struct PeerBook {
+    topic: [u8; 32],
+    ids: Vec<[u8; 32]>,
+    #[serde(skip)]
+    seen: Vec<u64>,
+}
+/// A last-seen time is rewritten (and so the book re-saved) at most this often per id.
+pub const PEER_SEEN_REFRESH_S: u64 = 3_600;
 impl PeerBook {
-    pub fn new(topic: [u8; 32]) -> Self { PeerBook { topic, ids: Vec::new() } }
+    pub fn new(topic: [u8; 32]) -> Self { PeerBook { topic, ids: Vec::new(), seen: Vec::new() } }
     pub fn topic(&self) -> [u8; 32] { self.topic }
     pub fn ids(&self) -> &[[u8; 32]] { &self.ids }
+    /// Each id's last-seen time (unix seconds, 0 = unknown), aligned with [`PeerBook::ids`].
+    pub fn seen(&self) -> Vec<u64> {
+        let mut seen = self.seen.clone();
+        seen.resize(self.ids.len(), 0);
+        seen
+    }
+    fn align(&mut self) { self.seen.resize(self.ids.len(), 0); }
     /// Record `id` as most recent; `false` if nothing changed (it's `me`, or already first).
-    pub fn note(&mut self, id: [u8; 32], me: [u8; 32]) -> bool {
-        if id == me || self.ids.first() == Some(&id) { return false; }
-        self.ids.retain(|x| *x != id);
+    pub fn note(&mut self, id: [u8; 32], me: [u8; 32]) -> bool { self.note_at(id, me, 0) }
+    /// [`PeerBook::note`], seen at `now_s` (unix seconds). Also `true` when `id` was already
+    /// first but its seen time is over [`PEER_SEEN_REFRESH_S`] old (refreshed).
+    pub fn note_at(&mut self, id: [u8; 32], me: [u8; 32], now_s: u64) -> bool {
+        if id == me { return false; }
+        self.align();
+        if self.ids.first() == Some(&id) { return self.touch(id, now_s); }
+        if let Some(i) = self.ids.iter().position(|x| *x == id) {
+            self.ids.remove(i);
+            self.seen.remove(i);
+        }
         self.ids.insert(0, id);
+        self.seen.insert(0, now_s);
         self.ids.truncate(PEER_BOOK_CAP);
+        self.seen.truncate(PEER_BOOK_CAP);
         true
     }
-    pub fn encode(&self) -> Vec<u8> { postcard::to_allocvec(self).unwrap_or_default() }
-    /// Decode; an empty book for `topic` if corrupt or for another board.
+    /// `id` (if in the book) was seen at `now_s`; keeps the order. `true` if its stored time
+    /// moved (it was over [`PEER_SEEN_REFRESH_S`] old).
+    pub fn touch(&mut self, id: [u8; 32], now_s: u64) -> bool {
+        self.align();
+        match self.ids.iter().position(|x| *x == id) {
+            Some(i) if now_s > self.seen[i].saturating_add(PEER_SEEN_REFRESH_S) => {
+                self.seen[i] = now_s;
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Drop ids last seen more than `max_age_s` before `now_s`. An id with no known time
+    /// (from an older book) starts its clock now instead. `true` if the book changed.
+    pub fn prune(&mut self, now_s: u64, max_age_s: u64) -> bool {
+        self.align();
+        let mut changed = false;
+        for s in self.seen.iter_mut().filter(|s| **s == 0) {
+            *s = now_s;
+            changed = true;
+        }
+        let before = self.ids.len();
+        let keep: Vec<bool> = self.seen.iter().map(|s| now_s.saturating_sub(*s) <= max_age_s).collect();
+        let mut k = keep.iter();
+        self.ids.retain(|_| *k.next().unwrap_or(&true));
+        let mut k = keep.iter();
+        self.seen.retain(|_| *k.next().unwrap_or(&true));
+        changed || self.ids.len() != before
+    }
+    /// postcard(book) followed by postcard(seen times).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = postcard::to_allocvec(self).unwrap_or_default();
+        out.extend(postcard::to_allocvec(&self.seen()).unwrap_or_default());
+        out
+    }
+    /// Decode; an empty book for `topic` if corrupt or for another board. Seen times are
+    /// unknown (0) when absent (a book written before they existed) or mismatched.
     pub fn decode(topic: [u8; 32], bytes: &[u8]) -> PeerBook {
-        match postcard::from_bytes::<PeerBook>(bytes) { Ok(b) if b.topic == topic => b, _ => PeerBook::new(topic) }
+        match postcard::take_from_bytes::<PeerBook>(bytes) {
+            Ok((mut b, rest)) if b.topic == topic => {
+                b.seen = postcard::from_bytes::<Vec<u64>>(rest)
+                    .ok()
+                    .filter(|s| s.len() == b.ids.len())
+                    .unwrap_or_default();
+                b.align();
+                b
+            }
+            _ => PeerBook::new(topic),
+        }
     }
 }
 
@@ -205,6 +279,62 @@ mod tests {
 
         let roundtrip = PeerBook::decode(topic, &book.encode());
         assert_eq!(roundtrip, book);
+    }
+
+    #[test]
+    fn peer_book_prunes_ids_not_seen_for_max_age() {
+        const DAY: u64 = 86_400;
+        let (topic, me) = ([1u8; 32], [0u8; 32]);
+        let (old, fresh, idle) = ([7u8; 32], [8u8; 32], [9u8; 32]);
+        let t0 = 1_000 * DAY;
+        let mut book = PeerBook::new(topic);
+        book.note_at(old, me, t0);
+        book.note_at(idle, me, t0 + DAY);
+        book.note_at(fresh, me, t0 + 6 * DAY);
+        assert_eq!(book.ids(), &[fresh, idle, old]);
+        assert!(!book.prune(t0 + 7 * DAY, 7 * DAY), "nothing is over 7 days old yet");
+        assert!(book.prune(t0 + 7 * DAY + 1, 7 * DAY));
+        assert_eq!(book.ids(), &[fresh, idle], "only the id unseen for > 7 days goes");
+        // A neighbor going down refreshes its time without reordering; a recent one is a no-op.
+        assert!(book.touch(idle, t0 + 7 * DAY + 2));
+        assert!(!book.touch(idle, t0 + 7 * DAY + 3), "refreshed at most hourly");
+        assert!(!book.touch(old, t0 + 7 * DAY + 2), "an id not in the book is ignored");
+        assert_eq!(book.ids(), &[fresh, idle]);
+        assert!(!book.prune(t0 + 14 * DAY, 7 * DAY + DAY), "idle's clock restarted at the touch");
+        // Seen times survive encode/decode.
+        let back = PeerBook::decode(topic, &book.encode());
+        assert_eq!(back, book);
+        assert_eq!(back.seen(), vec![t0 + 6 * DAY, t0 + 7 * DAY + 2]);
+    }
+
+    #[test]
+    fn peer_book_note_refreshes_a_stale_first_id_hourly() {
+        let (topic, me, a) = ([1u8; 32], [0u8; 32], [5u8; 32]);
+        let mut book = PeerBook::new(topic);
+        assert!(book.note_at(a, me, 10_000));
+        assert!(!book.note_at(a, me, 10_000 + PEER_SEEN_REFRESH_S), "fresh: no rewrite");
+        assert!(book.note_at(a, me, 10_001 + PEER_SEEN_REFRESH_S), "stale: refreshed (and re-saved)");
+        assert_eq!(book.seen(), vec![10_001 + PEER_SEEN_REFRESH_S]);
+    }
+
+    /// A book written before seen times existed (plain postcard, as old natives and the browser
+    /// store it) decodes with unknown times; the first prune starts their clocks instead of
+    /// dropping them. An old reader decodes a new file too (the times trail the book).
+    #[test]
+    fn peer_book_seen_times_are_backward_and_forward_compatible() {
+        let (topic, me) = ([1u8; 32], [0u8; 32]);
+        let mut book = PeerBook::new(topic);
+        book.note([3u8; 32], me);
+        book.note([4u8; 32], me);
+        let legacy = postcard::to_allocvec(&book).unwrap();
+        let mut loaded = PeerBook::decode(topic, &legacy);
+        assert_eq!(loaded.ids(), book.ids());
+        assert_eq!(loaded.seen(), vec![0, 0]);
+        assert!(loaded.prune(5_000_000, 7 * 86_400), "unknown times get stamped");
+        assert_eq!(loaded.ids().len(), 2, "nothing dropped on the first prune");
+        assert_eq!(loaded.seen(), vec![5_000_000, 5_000_000]);
+        let old_reader: PeerBook = postcard::from_bytes(&loaded.encode()).unwrap();
+        assert_eq!(old_reader.ids(), loaded.ids());
     }
 
     #[test]
