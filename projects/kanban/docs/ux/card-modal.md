@@ -305,3 +305,87 @@ the comments (F15).
 3. F3 + F4 + F5: Sketch behind a disclosure, the auto-sizing description editor and title.
 4. F6 + F7 + F8: the `--muted` token, the reading measure, the heading scale (all in `styles.css`).
 5. F9, F10, F11, F13, F14, then the S1s.
+
+## Loop 1
+
+Fixes for the S4 and every S3 (F1–F5), plus F12 so the dialog has no serious or critical axe
+violation. Before = `baseline/` (copied to `/tmp/riftpipe-ux/card-modal/loop-1/before/`), after =
+`/tmp/riftpipe-ux/card-modal/loop-1/after/`.
+
+### Fixed
+- **F1 [S4]** → the card view is keyed to one card: `App.tsx:102` `openCard` (a memo of `open()`
+  that changes only when another card, or none, is open) and `App.tsx:1172`
+  `<Show when={openCard()} keyed>{(c) => <CardDetail project={c.project} id={c.id} …/>}`. A closed or
+  replaced `CardDetail` keeps saving to its own card and never reads `null`. The now-dead
+  "leave Edit when the id changes" effect is gone (`CardDetail.tsx`). Regression e2e:
+  `e2e/card-modal.mjs:136` step 7 (a 3,300-char description, Edit → Done → Esc → open another card
+  at once: its `card.md` is unchanged, it shows no description, no page error).
+- **F2 [S3]** → `aria-label="Card title"` (`CardDetail.tsx:309`), a visible
+  `<label class="attach-label" for="card-attach-input">Attach files</label>` (`:511`, in
+  `.attach-field`, `styles.css:564`), `aria-label="Add a comment"` (`:444`), `aria-label="Add a tag"`
+  (`:474`).
+- **F3 [S3]** → Sketch is a disclosure: a `.sketch-toggle` button ("Show"/"Hide",
+  `aria-expanded`, `CardDetail.tsx:393`) mounts the toolbar and canvas. It starts shown when the card
+  has a stroke log from any writer and opens when one arrives (`hasSketch`/`isSketchOf`,
+  `Sketch.tsx:128`, `:134`; `CardDetail.tsx:206`). **E2e changed:** `sketch-two-browser.mjs:102`
+  `openCard` clicks the toggle when it is collapsed.
+- **F4 [S3]** → `.detail-description` has `field-sizing: content; max-height: 70dvh`
+  (`styles.css:479`), and `startEdit` focuses without scrolling and puts the caret and scroll at the
+  top (`CardDetail.tsx:194`).
+- **F5 [S3]** → the title is a one-row `<textarea class="detail-title" rows=1>` with
+  `field-sizing: content; resize: none; overflow: hidden` (`styles.css:415`; without field-sizing it
+  stays one line, `:420`). Enter blurs it (ends the edit) and a pasted newline becomes a space
+  (`CardDetail.tsx:306`). The e2e read `.value`/`inputValue()`, which a textarea keeps.
+- **F12 [S2]** → `codePlugin.hydrate` makes every code block `tabindex=0`, `role="region"`,
+  `aria-label="Code, <lang>"` (`markdownPlugins.ts:15`), with a focus ring
+  `pre.md-code:focus-visible` (`styles.css:1064`). Unit test: `markdownPlugins.test.ts`
+  "codePlugin.hydrate makes the block a named keyboard-focusable region".
+
+### Before → after
+| | before (`baseline/summary.md`) | after (`loop-1/after/summary.md`) |
+| --- | --- | --- |
+| axe critical / serious (nodes), each viewport | 1(2) / 1(1) | 0 / 0 |
+| targets < 24 px (failing 2.5.8), desktop | 25 (0) | 20 (0) |
+| h-overflow in the dialog | 0 | 0 |
+| keyboard: steps without visible focus | 0 | 0 |
+| Tab stops in the dialog (long card) | 30 | 27 |
+| console errors | 3 (`reading 'project'`) | 0 |
+| content height desktop / tablet / mobile | 2,369 / 2,980 / 3,138 px | 1,873 / 2,542 / 2,891 px |
+| Comments heading from the top, desktop / tablet / mobile | 1,775 / 1,735 / 1,773 px | 1,279 / 1,279 / 1,507 px |
+| mobile title | clipped (613 px of text in 316) | fits (2 lines) |
+
+Shots compared side by side:
+- `desktop-edit.png`: before, a 160 px box showing the last 4 lines; after, the editor opens at
+  `# What this card covers` and fills to 630 px (70dvh), the rest scrolls inside it.
+- `mobile-open.png`: the whole title wraps onto 2 lines ("…a long / card with every markdown block").
+- `desktop-tile-1.png`: the 455 px blank canvas and 7-control toolbar are replaced by one
+  "SKETCH · Show" row; Comments follow straight after the images.
+- `desktop-empty.png`: the empty card is 414 px tall instead of filling the screen; the comment box
+  is at y = 524 (was 802).
+- `kbd-08.png`: the wide `ts` block is a Tab stop with a 2 px ring; `kbd-02.png` the title is
+  announced as "Card title".
+- `<vp>-empty.png` after Edit → Done → close on the long card: "No description" (F1's race no
+  longer happens: its `card.md` stays 16 bytes in every viewport).
+
+### Regressed
+- Nothing visible. Every code block is now a Tab stop, also the ones that don't scroll (3 on the
+  fixture), see N2.
+
+### New findings
+- **N1 [S2] A viewer is offered "Attach files".** All viewports, view-only (Viewer) card ·
+  `CardDetail.tsx:511` (`.attach-field` is not inside `<Show when={!ro()}>`, unlike Edit, Insert,
+  Delete and the comment form) · H5 Error prevention. A file picked there can't sync. Fix: render
+  `.attach-field` only when `!ro()`. (Found in the code; the harness shoots the writer role only.)
+- **N2 [S1] Code blocks that don't scroll are Tab stops too.** Desktop, `kbd-07.png` (the `rust`
+  block, 728 px wide, no overflow) · H7. Cosmetic: 2 extra stops on the fixture; the role and name
+  still help screen-reader navigation.
+
+### Checks
+`deno test src/` (128 passed), `deno check src/index.tsx`; `run-card-modal.sh`,
+`run-card-markdown.sh`, `run-card-images.sh`, `run-card-links.sh` (first run failed at step 3 on the
+ticket in the hash changing relay after the reload, a network flake; passed on the retry),
+`run-crud-smoke.sh`, plus `run-sketch.sh` (its e2e changed) and `run-history.sh` (it types into the
+title) all exit 0.
+
+### Still open (≥ 2)
+F6, F7, F8, F9, F10, F11, F13, F14 (all S2), N1 (S2).

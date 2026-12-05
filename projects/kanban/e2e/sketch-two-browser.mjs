@@ -98,6 +98,12 @@ async function addCard(pg, title) {
 }
 async function openCard(pg, title) {
   await pg.locator(".card .title-link", { hasText: title }).click();
+  // The canvas shows on demand (it starts shown when the card has a sketch).
+  await pg.waitForSelector(".drawer .sketch-toggle", { timeout: 10000 });
+  await pg.evaluate(() => {
+    const b = document.querySelector(".drawer .sketch-toggle");
+    if (b.getAttribute("aria-expanded") === "false") b.click();
+  });
   await pg.waitForSelector(".drawer .sketch-canvas", { timeout: 10000 });
 }
 

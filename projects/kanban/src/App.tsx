@@ -98,6 +98,10 @@ export function App() {
   }>({ title: "", columns: [], colsOf: {}, cards: [], leftovers: [], loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
+  /** `open()`, changing only when another card (or none) is open: the key of the card view. */
+  const openCard = createMemo(() => open(), null, {
+    equals: (a, b) => a === b || (a !== null && b !== null && a.project === b.project && a.id === b.id),
+  });
   // The URL's `card`, waiting for the live board to list it (on a fresh tab its cards sync in
   // after the connect). Any card opened or closed, or a board switch, drops the wait.
   let pendingCard: CardRef | null = null;
@@ -1163,16 +1167,18 @@ export function App() {
           onClose={closeActivity}
         />
       </Show>
-      <Show when={open()}>
-        <CardDetail
-          project={open()!.project}
-          id={open()!.id}
+      {/* Keyed: each CardDetail belongs to one card for its whole life, so a save still in flight
+          when it closes (or another card opens) lands in its own card, never in the next one. */}
+      <Show when={openCard()} keyed>
+        {(c) => <CardDetail
+          project={c.project}
+          id={c.id}
           onClose={() => showCard(null)}
           refreshSignal={() => detailTick()}
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
-        />
+        />}
       </Show>
     </Show>
   );

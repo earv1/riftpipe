@@ -10,6 +10,11 @@ export const codePlugin: MarkdownPlugin = {
     `<pre class="md-code" data-md="code"${lang ? ` data-lang="${escapeHtml(lang)}"` : ""}><code>${escapeHtml(code)}</code></pre>\n`,
   async hydrate(el, ctx) {
     const lang = el.dataset.lang;
+    // A long line scrolls inside the block: make it a keyboard stop (WCAG 2.1.1), named for the
+    // region list. Set here because the sanitiser keeps no tabindex/role/aria attributes.
+    el.tabIndex = 0;
+    el.setAttribute("role", "region");
+    el.setAttribute("aria-label", lang ? `Code, ${lang}` : "Code");
     const code = el.querySelector("code");
     if (!lang || !code) return;
     const { highlightCode } = await import("./highlight.ts");

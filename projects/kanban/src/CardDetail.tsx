@@ -1,4 +1,4 @@
-import { createSignal, createEffect, on, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import {
   getCardDetail,
   patchCard,
@@ -31,7 +31,7 @@ import {
   type Viewer,
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
-import { Sketch } from "./Sketch.tsx";
+import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
 import { Markdown } from "./Markdown.tsx";
 
 /** One attachment: an image preview (for image types), a download link and a delete button.
@@ -187,15 +187,29 @@ export function CardDetail(props: {
   const startEdit = () => {
     if (ro()) return;
     setEditing(true);
-    requestAnimationFrame(() => descEl?.focus());
+    // Open the editor at the top, where the reader was, not scrolled to the end.
+    requestAnimationFrame(() => {
+      if (!descEl) return;
+      descEl.focus({ preventScroll: true });
+      descEl.setSelectionRange(0, 0);
+      descEl.scrollTop = 0;
+    });
   };
   const stopEdit = () => {
     setEditing(false);
     void saveDescription();
   };
-  createEffect(on(() => props.id, () => setEditing(false), { defer: true }));
 
-  const onTitleInput = (v: string) => {
+  // The sketch canvas is shown on demand; it starts shown when the card has a sketch (a stroke
+  // log from any writer), and opens when one arrives.
+  const [sketchShown, setSketchShown] = createSignal(false);
+  onMount(() => void hasSketch(props.project, props.id).then((has) => { if (has) setSketchShown(true); }));
+  onCleanup(watch((p) => { if (isSketchOf(p, props.project, props.id)) setSketchShown(true); }));
+
+  const onTitleInput = (el: HTMLTextAreaElement) => {
+    // A title is one line: a pasted newline becomes a space.
+    if (/[\r\n]/.test(el.value)) el.value = el.value.replace(/\r?\n|\r/g, " ");
+    const v = el.value;
     setTitle(v);
     saveTitle();
   };
@@ -287,9 +301,12 @@ export function CardDetail(props: {
               <button class="drawer-close" type="button" onClick={() => props.onClose()}>
                 ×
               </button>
-              <input
+              {/* A one-row textarea that grows with the title (field-sizing), so a long title wraps
+                  instead of being cut off; Enter ends the edit. */}
+              <textarea
                 class="detail-title"
-                type="text"
+                rows={1}
+                aria-label="Card title"
                 value={title()}
                 readOnly={ro()}
                 onFocus={() => (titleFocused = true)}
@@ -297,7 +314,12 @@ export function CardDetail(props: {
                   titleFocused = false;
                   void saveTitle();
                 }}
-                onInput={(e) => onTitleInput(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return;
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                }}
+                onInput={(e) => onTitleInput(e.currentTarget)}
               />
 
               <div class="detail-meta">
@@ -364,8 +386,23 @@ export function CardDetail(props: {
                 />
               </Show>
 
-              <h3 class="detail-label">Sketch</h3>
-              <Sketch project={props.project} cardId={props.id} />
+              <div class="detail-section-head">
+                <h3 class="detail-label" id="sketch-label">Sketch</h3>
+                <button
+                  type="button"
+                  class="sketch-toggle"
+                  aria-expanded={sketchShown()}
+                  aria-controls="card-sketch"
+                  onClick={() => setSketchShown(!sketchShown())}
+                >
+                  {sketchShown() ? "Hide" : "Show"}
+                </button>
+              </div>
+              <Show when={sketchShown()}>
+                <div id="card-sketch" role="group" aria-labelledby="sketch-label">
+                  <Sketch project={props.project} cardId={props.id} />
+                </div>
+              </Show>
 
               <h3 class="detail-label">Comments</h3>
               <div class="comments">
@@ -404,6 +441,7 @@ export function CardDetail(props: {
               <Show when={!ro()}>
                 <form class="add-comment" onSubmit={submitComment}>
                   <textarea
+                    aria-label="Add a comment"
                     placeholder="Add a comment…"
                     value={comment()}
                     onInput={(e) => setComment(e.currentTarget.value)}
@@ -433,6 +471,7 @@ export function CardDetail(props: {
                   <input
                     class="tag-input"
                     type="text"
+                    aria-label="Add a tag"
                     placeholder="add tag…"
                     onKeyDown={(e) => {
                       if (e.key !== "Enter") return;
@@ -468,35 +507,39 @@ export function CardDetail(props: {
                     );
                   }}
                 </For>
-                <input
-                  class="attach-input"
-                  type="file"
-                  multiple
-                  onChange={(e) => {
-                    const input = e.currentTarget;
-                    const files = [...(input.files ?? [])];
-                    void (async () => {
-                      const notes: string[] = [];
-                      for (const f of files) {
-                        // Refuse before reading a file that can't sync anyway.
-                        const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
-                        if (tooLarge) {
-                          notes.push(tooLarge);
-                          continue;
+                <div class="attach-field">
+                  <label class="attach-label" for="card-attach-input">Attach files</label>
+                  <input
+                    id="card-attach-input"
+                    class="attach-input"
+                    type="file"
+                    multiple
+                    onChange={(e) => {
+                      const input = e.currentTarget;
+                      const files = [...(input.files ?? [])];
+                      void (async () => {
+                        const notes: string[] = [];
+                        for (const f of files) {
+                          // Refuse before reading a file that can't sync anyway.
+                          const tooLarge = attachmentTooLarge(sanitizeFileName(f.name), f.size);
+                          if (tooLarge) {
+                            notes.push(tooLarge);
+                            continue;
+                          }
+                          try {
+                            const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
+                            if (!r.synced) notes.push(notSyncedNote(r.name));
+                          } catch (err) {
+                            notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
+                          }
                         }
-                        try {
-                          const r = await addAttachment(props.project, props.id, f.name, new Uint8Array(await f.arrayBuffer()));
-                          if (!r.synced) notes.push(notSyncedNote(r.name));
-                        } catch (err) {
-                          notes.push(`${f.name}: couldn't be stored (${err instanceof Error ? err.message : String(err)})`);
-                        }
-                      }
-                      setAttachNotes(notes);
-                      input.value = "";
-                      void load();
-                    })();
-                  }}
-                />
+                        setAttachNotes(notes);
+                        input.value = "";
+                        void load();
+                      })();
+                    }}
+                  />
+                </div>
                 <For each={attachNotes()}>{(n) => <div class="attach-note">{n}</div>}</For>
               </div>
 

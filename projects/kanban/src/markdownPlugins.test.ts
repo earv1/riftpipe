@@ -25,6 +25,27 @@ Deno.test("createRenderer([codePlugin]) routes fenced code blocks to codePlugin"
   );
 });
 
+Deno.test("codePlugin.hydrate makes the block a named keyboard-focusable region", async () => {
+  const block = (lang?: string) => {
+    const attrs = new Map<string, string>();
+    return {
+      dataset: lang ? { lang } : {},
+      tabIndex: -1,
+      setAttribute: (k: string, v: string) => void attrs.set(k, v),
+      querySelector: () => null, // no <code>: hydrate stops before highlighting
+      attrs,
+    };
+  };
+  const ctx = { project: "p", cardId: "tk_1", signal: new AbortController().signal, onCleanup: () => {} };
+  for (const [lang, label] of [["rust", "Code, rust"], [undefined, "Code"]] as const) {
+    const el = block(lang);
+    await codePlugin.hydrate!(el as unknown as HTMLElement, ctx);
+    assert.equal(el.tabIndex, 0);
+    assert.equal(el.attrs.get("role"), "region");
+    assert.equal(el.attrs.get("aria-label"), label);
+  }
+});
+
 const stub = attachmentImagePlugin({ read: () => Promise.resolve(null), watch: () => () => {} });
 
 Deno.test("attachmentImagePlugin.resolveImage accepts only this card's inline images", () => {

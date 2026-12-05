@@ -1,6 +1,6 @@
 // Card modal e2e: a card opens as a wide centred <dialog> (:modal, focus kept inside), Esc,
 // a backdrop click or Back closes it, a drag out of it doesn't, focus returns to the card's
-// title, and at phone width it takes the full screen.
+// title, at phone width it takes the full screen, and a save in flight on close stays in its card.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
 
@@ -53,6 +53,8 @@ try {
 
   const p = await (await browser.newContext({ viewport: { width: 1280, height: 800 } })).newPage();
   p.on("dialog", (d) => void d.accept());
+  const pageErrors = [];
+  p.on("pageerror", (e) => pageErrors.push(e.message));
 
   await step("1 Enter on a focused card title opens a modal <dialog>", async () => {
     await p.goto(base, { waitUntil: "load" });
@@ -129,6 +131,31 @@ try {
     await openByClick(m, "m1");
     const r = await rect(m);
     if (r.width < 388 || r.left > 1) throw new Error(`expected full width, got ${JSON.stringify(r)}`);
+  });
+
+  await step("7 a description save still in flight on close stays in its own card", async () => {
+    const long = "alpha text ".repeat(300).trim();
+    await p.evaluate(async (text) => {
+      await window.riftpipe.writeFile("tickets/tk_race0001/row.toml", 'column = "Todo"\ndone = false\nposition = 10\n');
+      await window.riftpipe.writeFile("tickets/tk_race0001/card.md", `# race-a\n\n${text}\n`);
+      await window.riftpipe.writeFile("tickets/tk_race0002/row.toml", 'column = "Todo"\ndone = false\nposition = 11\n');
+      await window.riftpipe.writeFile("tickets/tk_race0002/card.md", "# race-b\n");
+    }, long);
+    await hasTitle(p, "race-b");
+    await openByClick(p, "race-a");
+    await p.locator(".detail-edit").click();
+    await p.locator(".detail-description").waitFor({ timeout: TIMEOUT });
+    await p.locator(".detail-edit-done").click();
+    await p.keyboard.press("Escape");
+    await modalClosed(p);
+    await openByClick(p, "race-b");
+    await p.waitForTimeout(1500);
+    const b = await p.evaluate(() => window.riftpipe.readFile("tickets/tk_race0002/card.md"));
+    if (b !== "# race-b\n") throw new Error(`race-b's card.md changed: ${JSON.stringify(b.slice(0, 80))}`);
+    if (await p.locator(".detail-description-view").count()) throw new Error("race-b shows a description");
+    if (pageErrors.length) throw new Error(`page errors: ${pageErrors.join("; ")}`);
+    await p.keyboard.press("Escape");
+    await modalClosed(p);
   });
 
   console.log("OK card-modal");
