@@ -307,6 +307,136 @@ impl EgWalkerText {
     pub fn merge(&mut self, bytes: &[u8]) -> bool {
         self.oplog.decode_and_add(bytes).is_ok()
     }
+
+    /// Number of ops in the history (local versions `0..op_count()`).
+    pub fn op_count(&self) -> usize {
+        self.oplog.len()
+    }
+
+    /// The agent this doc authors local edits under.
+    pub fn agent_name(&self) -> String {
+        self.oplog.get_agent_name(self.agent).to_string()
+    }
+
+    /// Next seq `agent` would use here: the largest seq end over its ops, 0 if it has none.
+    pub fn next_seq(&self, agent: &str) -> u64 {
+        self.oplog
+            .iter_mappings()
+            .filter(|s| self.oplog.get_agent_name(s.agent) == agent)
+            .map(|s| s.seq_range.end as u64)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Per agent whose [`crate::provenance::agent_tag`] is `tag`: the seq end of its ops here.
+    pub fn agent_seq_ends(&self, tag: &str) -> std::collections::BTreeMap<String, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for s in self.oplog.iter_mappings() {
+            let name = self.oplog.get_agent_name(s.agent);
+            if crate::provenance::agent_tag(name) == Some(tag) {
+                let e = out.entry(name.to_string()).or_insert(0u64);
+                *e = (*e).max(s.seq_range.end as u64);
+            }
+        }
+        out
+    }
+
+    /// Flag in `late` (indexed by local version, `late.len() == op_count()`) every op of an agent
+    /// tagged `tag` whose seq is ≥ `held[agent]` (missing = 0). `true` if any op was flagged.
+    pub fn flag_late(
+        &self,
+        tag: &str,
+        held: Option<&std::collections::BTreeMap<String, u64>>,
+        late: &mut [bool],
+    ) -> bool {
+        let mut lv = 0usize;
+        let mut any = false;
+        for s in self.oplog.iter_mappings() {
+            let len = s.seq_range.end - s.seq_range.start;
+            let name = self.oplog.get_agent_name(s.agent);
+            if crate::provenance::agent_tag(name) == Some(tag) {
+                let from = held.and_then(|h| h.get(name)).copied().unwrap_or(0) as usize;
+                for k in 0..len {
+                    if s.seq_range.start + k >= from {
+                        if let Some(slot) = late.get_mut(lv + k) {
+                            *slot = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            lv += len;
+        }
+        any
+    }
+
+    /// The text as if every op flagged in `late` never happened: late inserts are absent, chars
+    /// that late ops deleted are present. Replays the transformed history (`iter_xf_operations`)
+    /// over cells tracking "visible in the real doc" and "visible in the target". `None` if the
+    /// replay doesn't reproduce `content()` (never expected; callers then skip). A char that a
+    /// late op deleted and a non-late op deleted afterwards (a no-op delete in the history) comes back.
+    pub fn content_without(&self, late: &[bool]) -> Option<String> {
+        use diamond_types::list::operation::OpKind;
+        struct Cell {
+            ch: char,
+            real: bool,
+            keep: bool,
+        }
+        // Index of the `n`-th cell visible in the real doc; `cells.len()` past the end.
+        fn nth_real(cells: &[Cell], n: usize) -> usize {
+            let mut seen = 0;
+            for (i, c) in cells.iter().enumerate() {
+                if c.real {
+                    if seen == n {
+                        return i;
+                    }
+                    seen += 1;
+                }
+            }
+            cells.len()
+        }
+        let is_late = |lv: usize| late.get(lv).copied().unwrap_or(false);
+        let mut cells: Vec<Cell> = Vec::new();
+        for (lvs, op) in self.oplog.iter_xf_operations() {
+            let Some(op) = op else { continue };
+            let (start, end) = (op.loc.span.start, op.loc.span.end);
+            match op.kind {
+                OpKind::Ins => {
+                    let text = op.content.as_deref()?;
+                    let at = nth_real(&cells, start);
+                    for (i, ch) in text.chars().enumerate() {
+                        cells.insert(at + i, Cell { ch, real: true, keep: !is_late(lvs.start + i) });
+                    }
+                }
+                OpKind::Del => {
+                    let len = end - start;
+                    let mut idx = Vec::with_capacity(len);
+                    let mut i = nth_real(&cells, start);
+                    while idx.len() < len && i < cells.len() {
+                        if cells[i].real {
+                            idx.push(i);
+                        }
+                        i += 1;
+                    }
+                    if idx.len() != len {
+                        return None;
+                    }
+                    for k in 0..len {
+                        let cell = if op.loc.fwd { idx[k] } else { idx[len - 1 - k] };
+                        cells[cell].real = false;
+                        if !is_late(lvs.start + k) {
+                            cells[cell].keep = false;
+                        }
+                    }
+                }
+            }
+        }
+        let real: String = cells.iter().filter(|c| c.real).map(|c| c.ch).collect();
+        if real != self.content() {
+            return None;
+        }
+        Some(cells.iter().filter(|c| c.keep).map(|c| c.ch).collect())
+    }
 }
 
 #[cfg(test)]
@@ -546,5 +676,99 @@ mod tests {
                 .collect();
             assert_eq!(all.frontier_of(&theirs), pairwise, "subset starting at {start}");
         }
+    }
+
+    fn revokee() -> (crate::identity::DeviceId, String) {
+        let c = crate::identity::DeviceKey::from_seed(&[3; 32]).id();
+        let ca = crate::provenance::device_agent(&c, 1);
+        (c, ca)
+    }
+
+    /// Steps 1–4 of `flag_late_matches_each_ops_remote_id`: `a` (legacy agent) and `cd` (the
+    /// revokee's device agent) interleave edits and end with `a` holding everything.
+    fn interleaved() -> (EgWalkerText, EgWalkerText) {
+        let (_, ca) = revokee();
+        let mut a = EgWalkerText::new("n00000000000000aa");
+        a.edit_to("one\n");
+        let mut cd = EgWalkerText::new(&ca);
+        assert!(cd.merge(&a.encode_full()));
+        cd.edit_to("one\ntwo\n");
+        assert!(a.merge(&cd.encode_full()));
+        a.edit_to("zero\none\ntwo\n");
+        assert!(cd.merge(&a.encode_full()));
+        cd.edit_to("zero\none\ntwo\nthree\n");
+        assert!(a.merge(&cd.encode_full()));
+        (a, cd)
+    }
+
+    #[test]
+    fn flag_late_matches_each_ops_remote_id() {
+        let (c, ca) = revokee();
+        let (a, _) = interleaved();
+        let held = std::collections::BTreeMap::from([(ca.clone(), 2u64)]);
+        let mut late = vec![false; a.op_count()];
+        assert!(a.flag_late(&crate::provenance::device_tag(&c), Some(&held), &mut late));
+        for lv in 0..a.op_count() {
+            let r = a.oplog.local_to_remote_time(lv);
+            assert_eq!(late[lv], r.agent.as_str() == ca && r.seq >= 2, "lv {lv}");
+        }
+    }
+
+    /// A base doc `"hello world\n"` by `n1`, then the revokee's `cd` edits it to `edited` and the
+    /// base merges that back.
+    fn late_edit(edited: &str) -> EgWalkerText {
+        let (_, ca) = revokee();
+        let mut base = EgWalkerText::new("n1");
+        base.edit_to("hello world\n");
+        let mut cd = EgWalkerText::new(&ca);
+        assert!(cd.merge(&base.encode_full()));
+        cd.edit_to(edited);
+        assert!(base.merge(&cd.encode_full()));
+        base
+    }
+
+    fn all_late(doc: &EgWalkerText) -> Vec<bool> {
+        let (c, _) = revokee();
+        let mut late = vec![false; doc.op_count()];
+        doc.flag_late(&crate::provenance::device_tag(&c), None, &mut late);
+        late
+    }
+
+    #[test]
+    fn content_without_removes_late_inserts() {
+        let base = late_edit("hello evil world\n");
+        assert_eq!(base.content(), "hello evil world\n");
+        assert_eq!(base.content_without(&all_late(&base)), Some("hello world\n".into()));
+    }
+
+    #[test]
+    fn content_without_restores_late_deletes() {
+        let base = late_edit("world\n");
+        assert_eq!(base.content(), "world\n");
+        assert_eq!(base.content_without(&all_late(&base)), Some("hello world\n".into()));
+    }
+
+    #[test]
+    fn content_without_keeps_edits_made_on_top_of_late_text() {
+        let mut base = late_edit("hello evil world\n");
+        base.edit_to("hello evil world\nmine\n");
+        assert_eq!(base.content_without(&all_late(&base)), Some("hello world\nmine\n".into()));
+    }
+
+    #[test]
+    fn content_without_is_identity_without_late_ops() {
+        let base = late_edit("hello evil world\n");
+        let late = vec![false; base.op_count()];
+        assert_eq!(base.content_without(&late), Some(base.content()));
+    }
+
+    #[test]
+    fn agent_seq_ends_and_next_seq() {
+        let (c, ca) = revokee();
+        let (a, cd) = interleaved();
+        let ends = a.agent_seq_ends(&crate::provenance::device_tag(&c));
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends.get(&ca).copied(), Some(cd.next_seq(&ca)));
+        assert_eq!(a.next_seq("nope"), 0);
     }
 }
