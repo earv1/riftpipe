@@ -101,6 +101,18 @@ export function createBoard(deps: BoardDeps) {
     return "tk_" + Math.floor(Math.random() * 4_294_967_296).toString(16).padStart(8, "0");
   }
 
+  /** A fresh card id for `project`: `newId()`, drawn again while it names a card the board has or
+   *  had (a `tickets/<id>/` dir, or a deleted card's tombstoned `card.md`), so two cards made here
+   *  never share an id. */
+  async function unusedId(project: string): Promise<string> {
+    const bfs = deps.fsOf(project);
+    const taken = new Set(await bfs.list("tickets"));
+    for (;;) {
+      const id = newId();
+      if (!taken.has(id) && !(await bfs.isDeleted(tp(id, "card.md")))) return id;
+    }
+  }
+
   /** `project`'s board.md text, or (absent — not created, or still syncing) the default board
    *  titled by its slug. Never writes: only initBoard writes a board.md. */
   const boardText = async (project: string): Promise<string> =>
@@ -182,7 +194,7 @@ export function createBoard(deps: BoardDeps) {
     const col = column && column.length ? column : (columns[0] ?? "Todo");
     // A card in a column its board lacks would be on no column: invisible.
     if (!columns.includes(col)) throw new Error(`no column “${col}” on ${project} (columns: ${columns.join(", ")})`);
-    const id = newId();
+    const id = await unusedId(project);
     const existing = (await allCards(project, columns)).cards;
     const maxPos = existing
       .filter((c) => c.column === col)

@@ -46,6 +46,25 @@ Deno.test("addCard — writes card.md/row.toml, positions in order, logs card.cr
   assert.equal(second.position, 1);
 });
 
+Deno.test("addCard — an id the board has (a card, or a deleted card's tombstone) is drawn again", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  await fs.write("alpha/tickets/tk_00000001/card.md", "# taken\n");
+  await fs.write("alpha/tickets/tk_00000002/card.md", "# deleted\n");
+  await fs.remove("alpha/tickets/tk_00000002/card.md");
+  const draws = [1, 2, 1, 3].map((n) => (n + 0.5) / 4_294_967_296);
+  const random = Math.random;
+  Math.random = () => draws.shift() ?? random();
+  try {
+    const card = await b.addCard("alpha", "Todo", "fresh");
+    assert.equal(card.id, "tk_00000003");
+    assert.equal(draws.length, 0);
+  } finally {
+    Math.random = random;
+  }
+  assert.equal(fs.files.get("alpha/tickets/tk_00000001/card.md"), "# taken\n");
+});
+
 Deno.test("addCard — tags: cleaned, as row fields, in the returned Card", async () => {
   const { fs, b } = mk();
   await b.initBoard("alpha", "Alpha");
