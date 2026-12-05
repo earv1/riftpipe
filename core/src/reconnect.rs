@@ -4,15 +4,22 @@ use serde::{Deserialize, Serialize};
 
 pub const REJOIN_MIN_MS: u64 = 1_000;
 pub const REJOIN_MAX_MS: u64 = 16_000;
+/// The cap for a host with nobody connected: it has no bootstrap, and its joiners dial it
+/// themselves (it's their bootstrap), so re-dialing its book is the slow path and backs off
+/// to minutes. Each dial of a dead id costs a DNS query and an HTTPS address lookup.
+pub const REJOIN_LONELY_HOST_MAX_MS: u64 = 300_000;
 pub const PEER_BOOK_CAP: usize = 16;
 
 /// When to re-dial after losing every neighbor: first attempt REJOIN_MIN_MS after the
-/// loss, then doubling to REJOIN_MAX_MS; reset on any neighbor; `on_online` = retry now.
+/// loss, then doubling to the cap (REJOIN_MAX_MS, or [`Rejoin::with_max`]); reset on any
+/// neighbor or a peer-book change; `on_online` = retry now.
 #[derive(Debug, Clone)]
-pub struct Rejoin { backoff: u64, next_at: Option<u64> }
+pub struct Rejoin { backoff: u64, next_at: Option<u64>, max: u64 }
 impl Default for Rejoin { fn default() -> Self { Self::new() } }
 impl Rejoin {
-    pub fn new() -> Self { Rejoin { backoff: REJOIN_MIN_MS, next_at: None } }
+    pub fn new() -> Self { Self::with_max(REJOIN_MAX_MS) }
+    /// Backoff capped at `max_ms` (at least REJOIN_MIN_MS).
+    pub fn with_max(max_ms: u64) -> Self { Rejoin { backoff: REJOIN_MIN_MS, next_at: None, max: max_ms.max(REJOIN_MIN_MS) } }
     pub fn on_neighbors(&mut self, count: usize, now: u64) {
         if count > 0 { self.next_at = None; self.backoff = REJOIN_MIN_MS; }
         else if self.next_at.is_none() { self.next_at = Some(now + self.backoff); }
@@ -21,11 +28,17 @@ impl Rejoin {
         self.backoff = REJOIN_MIN_MS;
         if self.next_at.is_some() { self.next_at = Some(now); }
     }
+    /// The peer book changed (a new or newly-first id): start the backoff over, so a
+    /// pending attempt comes no later than REJOIN_MIN_MS from now.
+    pub fn on_book_change(&mut self, now: u64) {
+        self.backoff = REJOIN_MIN_MS;
+        if let Some(t) = self.next_at { self.next_at = Some(t.min(now + REJOIN_MIN_MS)); }
+    }
     /// `true` if an attempt is due now; schedules the next one (doubled backoff).
     pub fn due(&mut self, now: u64) -> bool {
         match self.next_at {
             Some(t) if now >= t => {
-                self.backoff = (self.backoff * 2).min(REJOIN_MAX_MS);
+                self.backoff = (self.backoff * 2).min(self.max);
                 self.next_at = Some(now + self.backoff);
                 true
             }
@@ -99,6 +112,45 @@ mod tests {
         assert_eq!(r.next_at(), None);
         r.on_neighbors(0, 50_000);
         assert_eq!(r.next_at(), Some(51_000));
+    }
+
+    #[test]
+    fn lonely_host_rejoin_backs_off_to_five_minutes_and_resets() {
+        let mut r = Rejoin::with_max(REJOIN_LONELY_HOST_MAX_MS);
+        r.on_neighbors(0, 0);
+        let mut fired = Vec::new();
+        for now in (0..=1_200_000u64).step_by(1000) {
+            if r.due(now) { fired.push(now); }
+        }
+        let gaps: Vec<u64> = fired.windows(2).map(|w| (w[1] - w[0]) / 1000).collect();
+        assert_eq!(fired[0], 1000);
+        assert_eq!(gaps, vec![2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+        // A peer connects (e.g. a joiner re-dials the host): the next loss starts at 1 s again.
+        r.on_neighbors(1, 1_200_500);
+        assert_eq!(r.next_at(), None);
+        r.on_neighbors(0, 1_300_000);
+        assert_eq!(r.next_at(), Some(1_301_000));
+        assert!(r.due(1_301_000));
+        assert_eq!(r.next_at(), Some(1_303_000));
+    }
+
+    #[test]
+    fn rejoin_book_change_resets_the_backoff() {
+        let mut r = Rejoin::with_max(REJOIN_LONELY_HOST_MAX_MS);
+        r.on_neighbors(0, 0);
+        let mut now = 0;
+        while r.next_at().unwrap() - now < 300_000 {
+            now = r.next_at().unwrap();
+            assert!(r.due(now));
+        }
+        r.on_book_change(now + 10);
+        assert_eq!(r.next_at(), Some(now + 1010), "a pending attempt is pulled in to 1 s");
+        assert!(r.due(now + 1010));
+        assert_eq!(r.next_at(), Some(now + 3010), "then the doubling starts over");
+        // Connected (no pending attempt): a book change schedules nothing.
+        r.on_neighbors(2, now + 4000);
+        r.on_book_change(now + 4001);
+        assert_eq!(r.next_at(), None);
     }
 
     #[test]

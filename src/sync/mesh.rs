@@ -14,7 +14,8 @@
 //! - a `Hello`'s replies go to the whole swarm: iroh-gossip's neighbors scope
 //!   misses a peer plumtree holds as lazy — see `tree::Outbound`
 //! - `NeighborDown` → drop the neighbor + re-broadcast `Presence`; total neighbor
-//!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`)
+//!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`;
+//!   every ≤16 s for a joiner, backing off to 5 min for a host nobody is connected to)
 //! - board record (`--discovery dht|both`, `net::rendezvous`): published every
 //!   ~5 min; resolved at start and on total neighbor loss
 //! - local file change → `.md` as text CRDT, else LWW with a ms timestamp
@@ -53,7 +54,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
 use riftpipe_core::crypto::{topic_from_secret, MeshCipher};
 use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
-use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin};
+use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
 
 use crate::net::rendezvous::{self, DiscoveryConfig, Rendezvous};
@@ -691,6 +692,13 @@ where
     }))
 }
 
+/// The rejoin schedule for a session: a joiner re-dials its host (bootstrap) every
+/// ≤16 s, so a host restart is healed quickly from the joiner side; a host with nobody
+/// connected backs off to [`REJOIN_LONELY_HOST_MAX_MS`], since its joiners dial it.
+fn rejoin_policy(has_bootstrap: bool) -> Rejoin {
+    if has_bootstrap { Rejoin::new() } else { Rejoin::with_max(REJOIN_LONELY_HOST_MAX_MS) }
+}
+
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
 pub async fn run(
     conn: MeshConn,
@@ -761,7 +769,7 @@ pub async fn run(
 
     // Backoff re-dial of the bootstrap + remembered peers on total neighbor
     // loss, and the `[mesh] status=...` breadcrumb the npm wrapper/CLI prints.
-    let mut rejoin = Rejoin::new();
+    let mut rejoin = rejoin_policy(bootstrap.is_some());
     let mut ever = false;
     let mut last_status: Option<(LinkState, usize)> = None;
     let mut rejoin_tick = interval(Duration::from_secs(1));
@@ -926,14 +934,16 @@ pub async fn run(
             // re-dials on its own; `on_online` isn't wired here — there's no
             // native "online" event, so the tick alone drives it).
             _ = rejoin_tick.tick() => {
-                if rejoin.due(now_ms()) {
+                let now = now_ms();
+                if rejoin.due(now) {
                     if let Some(r) = &rendezvous {
                         r.want_peers();
                     }
                     let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
                         .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
                     if !targets.is_empty() {
-                        eprintln!("[mesh] no neighbors — re-joining {} peer(s)", targets.len());
+                        let next_s = rejoin.next_at().map_or(0, |t| t.saturating_sub(now) / 1000);
+                        eprintln!("[mesh] no neighbors — re-joining {} peer(s); next try in {next_s}s", targets.len());
                         if let Err(e) = sender.join_peers(targets).await {
                             eprintln!("[mesh] re-join failed: {e}");
                         }
@@ -996,6 +1006,7 @@ pub async fn run(
                                     }
                                     if book.note(id, my_id_bytes) {
                                         save_peer_book(dir, &book);
+                                        rejoin.on_book_change(now_ms());
                                     }
                                 }
                                 routing.insert(id, neighbors);
@@ -1048,6 +1059,7 @@ pub async fn run(
                         out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
                         if book.note(*id.as_bytes(), my_id_bytes) {
                             save_peer_book(dir, &book);
+                            rejoin.on_book_change(now_ms());
                         }
                         ever = true;
                         rejoin.on_neighbors(list.len(), now_ms());
@@ -1492,6 +1504,26 @@ mod tests {
         }
         reset_cache();
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A joiner keeps re-dialing its host every ≤16 s (fast heal after a host restart); a
+    /// host with nobody connected backs off to 5 min.
+    #[test]
+    fn rejoin_policy_backs_off_only_a_lonely_host() {
+        let gaps = |mut r: Rejoin| {
+            r.on_neighbors(0, 0);
+            let mut last = 0;
+            let mut max_gap = 0;
+            for now in (0..=3_600_000u64).step_by(500) {
+                if r.due(now) {
+                    max_gap = max_gap.max(now - last);
+                    last = now;
+                }
+            }
+            max_gap
+        };
+        assert_eq!(gaps(rejoin_policy(true)), 16_000);
+        assert_eq!(gaps(rejoin_policy(false)), REJOIN_LONELY_HOST_MAX_MS);
     }
 
     /// `save_peer_book`/`load_peer_book` roundtrip, and a book saved for one
