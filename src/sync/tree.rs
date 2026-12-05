@@ -107,9 +107,21 @@ fn hidden(rel: &str) -> bool {
 /// directly inside it for link sync, under `<hex topic>/` for a mesh board (see
 /// [`TreePeer::set_board`]).
 pub(crate) const SYNC_DIR: &str = ".riftpipe-sync";
-/// How often [`TreePeer::detect_missing`] checks for local deletes. A delete needs two checks in
-/// a row, so this is also the grace window that protects an editor's atomic save.
+/// How often the drivers check for local deletes ([`TreePeer::periodic`], or
+/// [`TreePeer::detect_missing`] without a watcher). A delete needs two checks in a row, so this is
+/// also the grace window that protects an editor's atomic save.
 pub(crate) const DELETE_CHECK: Duration = Duration::from_secs(1);
+/// Default interval of the safety-net full rescan. The watcher is the change source; the rescan
+/// only catches what it missed, and costs a read of every file, so it's rare.
+const SAFETY_SCAN_SECS: u64 = 120;
+/// The safety-net interval: `RIFTPIPE_SAFETY_SCAN_SECS` (at least 5), default [`SAFETY_SCAN_SECS`].
+fn safety_scan_interval() -> Duration {
+    let secs = std::env::var("RIFTPIPE_SAFETY_SCAN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(SAFETY_SCAN_SECS, |n| n.max(5));
+    Duration::from_secs(secs)
+}
 fn record_path(records: &Path, rel: &str) -> PathBuf {
     records.join(format!("{}.rec", record_name(rel)))
 }
@@ -188,6 +200,19 @@ pub struct TreePeer {
     /// Paths found missing on the previous `detect_missing` check (a delete needs two in a row, so
     /// an editor's atomic save — which briefly removes the file — isn't mistaken for a delete).
     missing: HashSet<String>,
+    /// Rel paths a watcher event named since the last delete check: the only paths (besides
+    /// `missing`) the idle check stats. A directory path here covers everything under it.
+    touched: HashSet<String>,
+    /// When the last full rescan ran (`seed` counts as one).
+    last_full: std::time::Instant,
+    /// The watcher lost events (queue overflow, watch error): rescan everything on the next tick.
+    rescan_requested: bool,
+    /// How often the safety-net full rescan runs.
+    safety_scan: Duration,
+    /// Counters the idle-cost tests read: per-path `exists()` stats done by delete checks, and
+    /// files read by rescans.
+    stat_checks: u64,
+    scanned_files: u64,
     // --- device-linking auth (protocol v3) ---
     /// This device's signing identity. `None` = open mode (writes unsigned).
     identity: Option<DeviceKey>,
@@ -296,6 +321,12 @@ impl TreePeer {
             failed_writes: HashMap::new(),
             failed_removes: HashSet::new(),
             missing: HashSet::new(),
+            touched: HashSet::new(),
+            last_full: std::time::Instant::now(),
+            rescan_requested: false,
+            safety_scan: safety_scan_interval(),
+            stat_checks: 0,
+            scanned_files: 0,
             identity: None,
             trust: TrustLog::new(),
             trust_entries: Vec::new(),
@@ -1508,10 +1539,100 @@ impl TreePeer {
         self.syncer.generation()
     }
 
-    /// Local deletes: memo paths missing on disk on TWO consecutive calls (an editor's atomic save
-    /// briefly removes a file) become tombstones; returns the `Delete`s to send. Call once a second.
+    /// Local deletes, full check: every memo path is stat'ed. The poll fallback (no watcher) calls
+    /// this once a second; with a watcher, [`periodic`](Self::periodic) stats only what changed.
     pub(crate) fn detect_missing(&mut self, dir: &Path) -> Vec<SyncMsg> {
-        let now: HashSet<String> = self.seen.keys().filter(|r| !dir.join(r).exists()).cloned().collect();
+        self.detect_missing_in(dir, true)
+    }
+
+    /// One path from the watcher: what to push for it, and remember it so the next
+    /// [`periodic`](Self::periodic) delete check stats it. A file is diffed as before. A directory
+    /// (created, or moved in) has its files diffed too: inotify adds the new dir's watch only after
+    /// the event, so files written into it first are never reported. The watch root itself means
+    /// "events were lost" ([`watch`] sends it for an overflow or a watch error) and asks for a
+    /// full rescan.
+    pub(crate) fn watch_event(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
+        if path == dir {
+            self.request_rescan();
+            return Vec::new();
+        }
+        let Some(rel) = rel_of(path, dir) else { return Vec::new() };
+        self.touched.insert(rel);
+        if !path.is_dir() {
+            return self.local_changes(path, dir);
+        }
+        let mut files = Vec::new();
+        scan_files(path, &mut files);
+        self.scanned_files += files.len() as u64;
+        files.iter().flat_map(|f| self.local_changes(f, dir)).collect()
+    }
+
+    /// Make the next [`periodic`](Self::periodic) a full rescan.
+    pub(crate) fn request_rescan(&mut self) {
+        self.rescan_requested = true;
+    }
+
+    /// Per-file stats done by delete checks so far.
+    #[cfg(test)]
+    pub(crate) fn stat_checks(&self) -> u64 {
+        self.stat_checks
+    }
+
+    /// Files read by rescans (full, or of a directory the watcher named) so far.
+    #[cfg(test)]
+    pub(crate) fn scanned_files(&self) -> u64 {
+        self.scanned_files
+    }
+
+    /// The once-a-second housekeeping tick when a watcher feeds [`watch_event`](Self::watch_event).
+    /// Idle, it touches the disk not at all: the delete check stats only paths a watcher event
+    /// named since the last tick, plus last tick's missing ones (a delete needs two misses). A full
+    /// rescan — every file's content against `seen`, then every memo path's existence — runs when
+    /// [`request_rescan`](Self::request_rescan) asked for one (lost events) and every
+    /// `safety_scan` as a safety net. Returns the messages to send: edits, then deletes.
+    pub(crate) fn periodic(&mut self, dir: &Path) -> Vec<SyncMsg> {
+        let full = self.rescan_requested || self.last_full.elapsed() >= self.safety_scan;
+        let mut out = Vec::new();
+        if full {
+            self.rescan_requested = false;
+            self.last_full = std::time::Instant::now();
+            let mut files = Vec::new();
+            scan_files(dir, &mut files);
+            self.scanned_files += files.len() as u64;
+            for p in files {
+                out.extend(self.local_changes(&p, dir));
+            }
+            if !out.is_empty() {
+                eprintln!("[tree] rescan: {} change(s) the watcher didn't report", out.len());
+            }
+        }
+        out.extend(self.detect_missing_in(dir, full));
+        out
+    }
+
+    /// Local deletes: memo paths missing on disk on TWO consecutive calls (an editor's atomic save
+    /// briefly removes a file) become tombstones; returns the `Delete`s to send. With `full` every
+    /// memo path is checked; otherwise only last call's missing ones and the `touched` ones (a
+    /// touched directory covers every memo path under it).
+    fn detect_missing_in(&mut self, dir: &Path, full: bool) -> Vec<SyncMsg> {
+        let touched = std::mem::take(&mut self.touched);
+        let candidates: HashSet<String> = if full {
+            self.seen.keys().cloned().collect()
+        } else {
+            let mut c: HashSet<String> =
+                self.missing.iter().filter(|r| self.seen.contains_key(*r)).cloned().collect();
+            for t in touched {
+                if self.seen.contains_key(&t) {
+                    c.insert(t);
+                } else {
+                    let under = format!("{t}/");
+                    c.extend(self.seen.keys().filter(|r| r.starts_with(&under)).cloned());
+                }
+            }
+            c
+        };
+        self.stat_checks += candidates.len() as u64;
+        let now: HashSet<String> = candidates.into_iter().filter(|r| !dir.join(r).exists()).collect();
         let mut confirmed: Vec<String> = now.intersection(&self.missing).cloned().collect();
         confirmed.sort();
         self.missing = now.difference(&confirmed.iter().cloned().collect()).cloned().collect();
@@ -1545,6 +1666,7 @@ impl TreePeer {
     /// produced messages are discarded — the handshake (link) or the
     /// `NeighborUp` catch-up (mesh) does the actual transfer.
     pub(crate) fn seed(&mut self, dir: &Path) {
+        self.last_full = std::time::Instant::now(); // the startup full scan
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
         let mut files = Vec::new();
@@ -1642,13 +1764,25 @@ pub(crate) fn is_change(kind: &notify::EventKind) -> bool {
 /// to the fallback poll instead of aborting (folder mode does the same).
 pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathBuf>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let root = dir.to_path_buf();
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            if !is_change(&ev.kind) {
-                return;
+        match res {
+            Ok(ev) => {
+                // Lost events (inotify IN_Q_OVERFLOW, FSEvents MustScanSubDirs) ask for a full
+                // rescan, sent as the watch root itself (see `TreePeer::watch_event`).
+                if ev.need_rescan() {
+                    let _ = tx.send(root.clone());
+                }
+                if !is_change(&ev.kind) {
+                    return;
+                }
+                for p in ev.paths {
+                    let _ = tx.send(p);
+                }
             }
-            for p in ev.paths {
-                let _ = tx.send(p);
+            // A watch error (a watch that couldn't be added or was lost): rescan everything.
+            Err(_) => {
+                let _ = tx.send(root.clone());
             }
         }
     }) {
@@ -1665,15 +1799,9 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
     (Some(watcher), rx)
 }
 
-/// Push one local file if its content changed since we last saw it. No-ops on
-/// dot-paths, non-files, and unchanged content; records the hash on push.
-async fn push_local(
-    peer: &mut TreePeer,
-    path: &Path,
-    dir: &Path,
-    sink: &mut dyn Sink,
-) -> Result<()> {
-    for msg in peer.local_changes(path, dir) {
+/// Send `msgs` over the link, in order.
+async fn send_all(msgs: Vec<SyncMsg>, sink: &mut dyn Sink) -> Result<()> {
+    for msg in msgs {
         if let Ok(b) = postcard::to_allocvec(&msg) {
             sink.send(b).await?;
         }
@@ -1699,13 +1827,13 @@ pub(crate) fn scan_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Sync the tree at `dir` both ways over an established link: one `select!`
-/// loop over watcher events (`rx`), incoming messages, and — when `poll` is set
-/// because the watcher failed — a slow rescan. Returns when the link closes
-/// (`source.recv()` yields `Ok(None)` or an error is unrecoverable).
+/// loop over watcher events (`rx`), incoming messages, a once-a-second delete check, and — when
+/// `poll` is set because the watcher failed, or once its channel closes — a slow rescan. Returns
+/// when the link closes (`source.recv()` yields `Ok(None)` or an error is unrecoverable).
 pub async fn run(
     peer: &mut TreePeer,
     rx: &mut UnboundedReceiver<PathBuf>,
-    poll: bool,
+    mut poll: bool,
     sink: &mut dyn Sink,
     source: &mut dyn Source,
     dir: &Path,
@@ -1736,9 +1864,10 @@ pub async fn run(
             // Native local edits → push (the watcher feeds paths into `rx`).
             ev = rx.recv(), if rx_open => {
                 let Some(first) = ev else {
-                    // Watcher gone (e.g. it failed after creation); the poll arm
-                    // is the safety net — never abort the session over it.
+                    // Watcher gone (e.g. it failed after creation): fall back to the poll —
+                    // never abort the session over it.
                     rx_open = false;
+                    poll = true;
                     continue;
                 };
                 // Coalesce a burst of events into a de-duplicated batch.
@@ -1748,7 +1877,8 @@ pub async fn run(
                     batch.insert(p);
                 }
                 for p in batch {
-                    push_local(peer, &p, dir, sink).await?;
+                    let msgs = peer.watch_event(&p, dir);
+                    send_all(msgs, sink).await?;
                 }
             }
             // Fallback poll: rescan for files whose content drifted from `seen`.
@@ -1756,16 +1886,15 @@ pub async fn run(
                 let mut files = Vec::new();
                 scan_files(dir, &mut files);
                 for p in files {
-                    push_local(peer, &p, dir, sink).await?;
+                    let msgs = peer.local_changes(&p, dir);
+                    send_all(msgs, sink).await?;
                 }
             }
-            // Local deletes: a path missing on disk on two consecutive checks.
+            // Local deletes (a path missing on two consecutive checks), and with a watcher the
+            // rare full rescan.
             _ = delete_tick.tick() => {
-                for msg in peer.detect_missing(dir) {
-                    if let Ok(b) = postcard::to_allocvec(&msg) {
-                        sink.send(b).await?;
-                    }
-                }
+                let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
+                send_all(msgs, sink).await?;
             }
             // Remote edits → disk (+ any handshake replies go back out).
             msg = source.recv() => {
@@ -1846,6 +1975,136 @@ mod tests {
         assert!(is_change(&EventKind::Remove(RemoveKind::File)));
         assert!(is_change(&EventKind::Any));
         assert!(is_change(&EventKind::Other));
+    }
+
+    /// A board of `tickets` tickets, each `tickets/tk_<i>/{row.toml,card.md,comments/<ts>__a.md}`.
+    fn ticket_board(tag: &str, tickets: usize) -> PathBuf {
+        let d = dir(tag);
+        for i in 0..tickets {
+            let t = d.join(format!("tickets/tk_{i}"));
+            std::fs::create_dir_all(t.join("comments")).unwrap();
+            std::fs::write(t.join("row.toml"), format!("column = \"Todo\"\nposition = {i}\n")).unwrap();
+            std::fs::write(t.join("card.md"), format!("# card {i}\n")).unwrap();
+            std::fs::write(t.join("comments/1700000000000__a.md"), "looks good\n").unwrap();
+        }
+        d
+    }
+
+    /// tk_d089f7cd step 1: an idle board costs nothing between safety-net rescans. 30 one-second
+    /// ticks (30 s idle) stat no file and read no file, at 10 or 1,000 tickets; only the full
+    /// check — what every tick did before — stats one path per file.
+    #[test]
+    fn idle_board_ticks_dont_scale_with_tickets() {
+        for n in [10usize, 1000] {
+            let d = ticket_board(&format!("idle-scale-{n}"), n);
+            let mut p = TreePeer::new();
+            p.seed(&d);
+            for _ in 0..30 {
+                assert!(p.periodic(&d).is_empty());
+            }
+            assert_eq!((p.stat_checks(), p.scanned_files()), (0, 0), "{n} tickets, 30 idle ticks");
+            assert!(p.detect_missing(&d).is_empty());
+            assert_eq!(p.stat_checks(), 3 * n as u64, "the full check stats every file");
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    /// A safety-net rescan is one burst of about the file count, then quiet again.
+    #[test]
+    fn safety_net_rescan_runs_once_per_interval() {
+        let d = ticket_board("safety-net", 50);
+        let mut p = TreePeer::new();
+        p.seed(&d);
+        p.safety_scan = Duration::from_millis(150);
+        assert!(p.periodic(&d).is_empty());
+        assert_eq!(p.scanned_files(), 0);
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::write(d.join("tickets/tk_0/card.md"), "# missed by the watcher\n").unwrap();
+        let found = p.periodic(&d);
+        assert!(text_origin(&found, "tickets/tk_0/card.md").is_some(), "the rescan finds the edit");
+        assert_eq!((p.scanned_files(), p.stat_checks()), (150, 150), "one read and one stat per file");
+        assert!(p.periodic(&d).is_empty());
+        assert_eq!((p.scanned_files(), p.stat_checks()), (150, 150), "not again until the next interval");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A delete is found (on the second tick) by stat'ing only the paths the watcher named; a
+    /// removed directory covers the files that were under it.
+    #[test]
+    fn watched_delete_stats_only_the_named_paths() {
+        let d = ticket_board("watched-delete", 100);
+        let mut p = TreePeer::new();
+        p.seed(&d);
+        std::fs::remove_file(d.join("tickets/tk_7/card.md")).unwrap();
+        std::fs::remove_dir_all(d.join("tickets/tk_8")).unwrap();
+        assert!(p.watch_event(&d.join("tickets/tk_7/card.md"), &d).is_empty());
+        assert!(p.watch_event(&d.join("tickets/tk_8"), &d).is_empty());
+        assert!(p.periodic(&d).is_empty(), "the first miss only notes it");
+        let mut deleted: Vec<String> = p
+            .periodic(&d)
+            .into_iter()
+            .filter_map(|m| match m {
+                SyncMsg::Delete { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            ["tickets/tk_7/card.md", "tickets/tk_8/card.md", "tickets/tk_8/comments/1700000000000__a.md", "tickets/tk_8/row.toml"]
+        );
+        assert!(p.periodic(&d).is_empty());
+        assert_eq!(p.stat_checks(), 4 + 4, "4 paths on each of the two checks, then none");
+        assert_eq!(p.scanned_files(), 0);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A directory moved (or created) into the tree is reported as the directory alone — its files
+    /// were never watched — so `watch_event` reads the files under it. The rename's old path
+    /// becomes a delete.
+    #[test]
+    fn watched_directory_rename_pushes_its_files_and_deletes_the_old_ones() {
+        let d = ticket_board("watched-rename", 20);
+        let mut p = TreePeer::new();
+        p.seed(&d);
+        std::fs::rename(d.join("tickets/tk_3"), d.join("tickets/tk_99")).unwrap();
+        assert!(p.watch_event(&d.join("tickets/tk_3"), &d).is_empty());
+        let pushed = p.watch_event(&d.join("tickets/tk_99"), &d);
+        assert!(text_origin(&pushed, "tickets/tk_99/card.md").is_some());
+        assert!(text_origin(&pushed, "tickets/tk_99/comments/1700000000000__a.md").is_some());
+        assert_eq!(pushed.len(), 3, "card.md, the comment and row.toml");
+        assert_eq!(p.scanned_files(), 3, "only the moved directory is read");
+        assert!(p.periodic(&d).is_empty());
+        let deletes = p.periodic(&d).into_iter().filter(|m| matches!(m, SyncMsg::Delete { .. })).count();
+        assert_eq!(deletes, 3, "tk_3's three files");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Lost events (an overflow, sent by `watch` as the watch root) force a full rescan that
+    /// finds the edit, create and delete the watcher never reported.
+    #[test]
+    fn lost_events_force_a_full_rescan_and_nothing_is_missed() {
+        let d = dir("overflow");
+        std::fs::write(d.join("edit.md"), "one\n").unwrap();
+        std::fs::write(d.join("gone.md"), "bye\n").unwrap();
+        let mut p = TreePeer::new();
+        p.seed(&d);
+        assert!(p.periodic(&d).is_empty());
+        // No events for any of these: the queue overflowed.
+        std::fs::write(d.join("edit.md"), "two\n").unwrap();
+        std::fs::write(d.join("new.md"), "new\n").unwrap();
+        std::fs::remove_file(d.join("gone.md")).unwrap();
+        assert!(p.periodic(&d).is_empty(), "invisible without a rescan");
+        assert!(p.watch_event(&d, &d).is_empty());
+        let first = p.periodic(&d);
+        assert!(text_origin(&first, "edit.md").is_some() && text_origin(&first, "new.md").is_some());
+        let second = p.periodic(&d);
+        assert!(
+            second.iter().any(|m| matches!(m, SyncMsg::Delete { path, .. } if path == "gone.md")),
+            "the delete is confirmed on the next tick"
+        );
+        assert_eq!(p.scanned_files(), 2);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[tokio::test]
@@ -3089,8 +3348,9 @@ mod tests {
         std::fs::remove_dir_all(&db).ok();
     }
 
-    /// A local delete detected by `detect_missing` (the 1 s tick in `run`) propagates over the
-    /// link: the file is removed, the emptied directory pruned, and nothing comes back.
+    /// A local delete detected by the 1 s tick in `run` (stat'ing the path the watcher named)
+    /// propagates over the link: the file is removed, the emptied directory pruned, and nothing
+    /// comes back.
     #[tokio::test]
     async fn delete_propagates_over_a_link() {
         let da = dir("delete-link-a");
@@ -3135,6 +3395,7 @@ mod tests {
                 }
             }
             std::fs::remove_dir_all(da.join("tickets/tk_1")).unwrap();
+            tx_a.send(da.join("tickets/tk_1")).unwrap(); // what the watcher reports for a removed dir
             loop {
                 assert!(tokio::time::Instant::now() < deadline, "the delete never synced");
                 tokio::select! {
@@ -3158,6 +3419,78 @@ mod tests {
         assert!(kb.exists(), "an unrelated file is untouched");
         assert!(!db.join("tickets/tk_1").exists(), "the emptied directory is pruned");
         assert!(!da.join("tickets/tk_1/card.md").exists(), "nothing came back to A");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// tk_d089f7cd step 1, end to end with the real watcher and no rescan in the window (the safety
+    /// net is minutes away): a new ticket, an edited card, a renamed ticket directory and a deleted
+    /// comment on A each reach B, reading only what changed.
+    #[tokio::test]
+    async fn watcher_driven_create_edit_rename_delete_sync_without_a_rescan() {
+        let da = ticket_board("watched-run-a", 5);
+        let db = dir("watched-run-b");
+        let (watcher, mut rx_a) = watch(&da);
+        let _watcher = watcher.expect("watcher starts");
+        let (la, lb) = mock_pair();
+        let (mut sink_a, mut source_a) = la.into_halves();
+        let (mut sink_b, mut source_b) = lb.into_halves();
+        let (_tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let db_owned = db.to_path_buf();
+        let b_task = tokio::spawn(async move {
+            let mut pb = TreePeer::new();
+            run(&mut pb, &mut rx_b, false, &mut sink_b, &mut source_b, &db_owned)
+                .await
+                .expect("B's session ends cleanly when A hangs up");
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let comment = "comments/1700000000000__a.md";
+        let mut pa = TreePeer::new();
+        {
+            let run_a = run(&mut pa, &mut rx_a, false, &mut sink_a, &mut source_a, &da);
+            tokio::pin!(run_a);
+            macro_rules! pump_until {
+                ($what:expr, $done:expr) => {
+                    loop {
+                        assert!(tokio::time::Instant::now() < deadline, "{} never synced", $what);
+                        tokio::select! {
+                            r = &mut run_a => panic!("A's session ended early: {r:?}"),
+                            _ = sleep(Duration::from_millis(20)) => if $done { break },
+                        }
+                    }
+                };
+            }
+            pump_until!("the seed", db.join("tickets/tk_4/card.md").is_file());
+
+            std::fs::create_dir_all(da.join("tickets/tk_new/comments")).unwrap();
+            std::fs::write(da.join("tickets/tk_new/card.md"), "# new\n").unwrap();
+            std::fs::write(da.join("tickets/tk_new/row.toml"), "column = \"Todo\"\n").unwrap();
+            pump_until!(
+                "the new ticket",
+                std::fs::read(db.join("tickets/tk_new/card.md")).ok().as_deref() == Some(b"# new\n".as_slice())
+                    && db.join("tickets/tk_new/row.toml").is_file()
+            );
+
+            std::fs::write(da.join("tickets/tk_0/card.md"), "# card 0 edited\n").unwrap();
+            pump_until!(
+                "the edit",
+                std::fs::read_to_string(db.join("tickets/tk_0/card.md")).ok().as_deref() == Some("# card 0 edited\n")
+            );
+
+            std::fs::rename(da.join("tickets/tk_1"), da.join("tickets/tk_moved")).unwrap();
+            pump_until!(
+                "the rename",
+                db.join("tickets/tk_moved").join(comment).is_file() && !db.join("tickets/tk_1").exists()
+            );
+
+            std::fs::remove_file(da.join("tickets/tk_2").join(comment)).unwrap();
+            pump_until!("the delete", !db.join("tickets/tk_2").join(comment).exists());
+        }
+        drop(sink_a);
+        b_task.await.unwrap();
+        assert!(db.join("tickets/tk_2/card.md").is_file(), "the rest of tk_2 stays");
+        assert!(pa.scanned_files() < 15, "no full rescan ({} files read)", pa.scanned_files());
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();
     }

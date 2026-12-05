@@ -997,8 +997,8 @@ async fn wait_gone(paths: &[PathBuf], what: &str) {
 /// Deletes over the REAL mesh reach a live peer and a peer that was offline when the
 /// delete happened — three peers: host A, joiner B (stays up throughout), joiner C
 /// (taken down for the delete, then restarted). A's local `remove_dir_all` deletes a
-/// card (two files, detected by `detect_missing`'s two-tick grace and synced live to
-/// B); a file removed from C's own disk while it's down is a tombstone C re-asserts
+/// card (two files, found by the delete check's two-tick grace on the path the watcher
+/// reports, and synced live to B); a file removed from C's own disk while it's down is a tombstone C re-asserts
 /// once it rejoins, same as a live delete. On restart, C's offline delete (the
 /// records at `.riftpipe-sync/`) catches the other two peers up on the card.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1022,6 +1022,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
         tx_a.send(da.join(rel)).unwrap();
     }
     let da_task = da.clone();
+    let a_events = tx_a.clone();
     let a_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         let _ = riftpipe::sync::mesh::run(host, &da_task, &mut peer, &mut rx_a, false).await;
@@ -1067,6 +1068,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
 
     // Phase 2: A deletes the card WHILE C is down; B (live) must follow along.
     std::fs::remove_dir_all(da.join("tickets/tk_1")).unwrap();
+    a_events.send(da.join("tickets/tk_1")).unwrap(); // what A's watcher reports
     wait_gone(
         &[db.join("tickets/tk_1/card.md"), db.join("tickets/tk_1/meta.toml")],
         "B loses the card A deleted",
@@ -1250,7 +1252,7 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
         drop(tx_a);
     });
 
-    let (_tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let (db_task, addr) = (db.clone(), host_addr.clone());
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
@@ -1263,7 +1265,8 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
 
     blackout.store(true, std::sync::atomic::Ordering::Relaxed);
     std::fs::remove_file(db.join("doomed.md")).unwrap();
-    // Two detect_missing ticks (1 s each) plus the queue drain, while A hears nothing.
+    tx_b.send(db.join("doomed.md")).unwrap(); // what B's watcher reports
+    // Two delete-check ticks (1 s each) plus the queue drain, while A hears nothing.
     tokio::time::sleep(Duration::from_secs(4)).await;
     let dst = da.join("doomed.md");
     assert!(dst.is_file(), "the host lost the joiner's Delete during the blackout");

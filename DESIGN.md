@@ -820,7 +820,12 @@ concurrent edits to different parts of a picture.
   anti-entropy: a `Hello` naming a tombstoned path draws its `Delete`
   (replies go swarm-wide; the catch-up goes to neighbours). Native peers
   detect a delete after two consecutive 1 s checks (an editor's atomic save
-  isn't a delete) and print `DELETED:<path>`; the browser file API has
+  isn't a delete) and print `DELETED:<path>`. A check stats only the paths the
+  watcher named since the last one (a directory covers what was under it), so
+  an idle board costs no I/O; a full rescan (every file's content and
+  existence) runs at start, after lost watcher events (inotify overflow, a
+  watch error) and every 120 s as a safety net (`RIFTPIPE_SAFETY_SCAN_SECS`).
+  Without a watcher every check is full. The browser file API has
   `deleteFile`. A delete is ordinary content: signed, sealed and trust-gated
   like a write.
   Repeated rounds (delete → re-create → delete) are guarded three ways. A

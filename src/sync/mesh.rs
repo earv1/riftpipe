@@ -681,7 +681,7 @@ pub async fn run(
     dir: &Path,
     peer: &mut TreePeer,
     rx: &mut UnboundedReceiver<PathBuf>,
-    poll: bool,
+    mut poll: bool,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -844,8 +844,9 @@ pub async fn run(
             // Local edits → broadcast (the watcher feeds paths into `rx`).
             ev = rx.recv(), if rx_open => {
                 let Some(first) = ev else {
-                    // Watcher gone; the poll arm is the safety net.
+                    // Watcher gone: fall back to the poll.
                     rx_open = false;
+                    poll = true;
                     continue;
                 };
                 // Coalesce a burst of events into a de-duplicated batch.
@@ -855,7 +856,7 @@ pub async fn run(
                     batch.insert(p);
                 }
                 for p in batch {
-                    for msg in peer.local_changes(&p, dir) {
+                    for msg in peer.watch_event(&p, dir) {
                         // A queued, unsent LWW update for this path is
                         // superseded by this one (`coalesce_key`).
                         let key = coalesce_key(&msg);
@@ -880,9 +881,11 @@ pub async fn run(
                     }
                 }
             }
-            // Local deletes: a path missing on disk on two consecutive checks.
+            // Local deletes (a path missing on two consecutive checks), and with a watcher the
+            // rare full rescan.
             _ = delete_tick.tick() => {
-                for msg in peer.detect_missing(dir) {
+                let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
+                for msg in msgs {
                     let key = coalesce_key(&msg);
                     if let Some(mm) = peer.sign_local(msg) {
                         out.push(Scope::Swarm, key, &mm);
