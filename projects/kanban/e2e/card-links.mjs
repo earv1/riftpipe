@@ -159,6 +159,8 @@ try {
     if (params(b).get("card") !== cardId || params(b).get("b") !== "alpha") throw new Error(`card or board lost: ${b.url()}`);
     await noSecret(b, ticket);
     if ((await boardLink(b)) !== ticket) throw new Error("b isn't live on the invite's board");
+    // Joining minted no board secret of B's own.
+    if (await b.evaluate(() => globalThis.riftpipe.hostsOwnBoard())) throw new Error("B minted a board secret");
     await b.locator(".drawer-close").click();
     await drawerClosed(b);
     // A reload (no link in the URL now) opens the board from the stored link.
@@ -279,6 +281,39 @@ try {
     await noSecret(a, pasted);
     const listed = await a.locator(".board-select option").evaluateAll((os) => os.map((o) => o.value).filter((v) => v.startsWith("b:")));
     if (listed.join() !== "b:alpha") throw new Error(`a cancelled link was added: ${listed.join()}`);
+  });
+
+  await step("14 Back to an entry whose URL still holds a board link: the board opens, the link is dropped", async () => {
+    await a.goto(`${base}?b=alpha`, { waitUntil: "load" });
+    await hasTitle(a, "c1");
+    // An entry an older version left (it kept the link in the URL), then one without it.
+    await a.evaluate((t) => { history.pushState(null, "", `?b=alpha#${t}`); history.pushState(null, "", "?b=alpha"); }, ticket);
+    await a.evaluate(() => { globalThis.__urlsSet.length = 0; });
+    await a.goBack({ waitUntil: "commit" });
+    await a.waitForFunction(() => location.hash === "", null, { timeout: TIMEOUT });
+    if (params(a).get("b") !== "alpha") throw new Error(`board lost: ${a.url()}`);
+    await hasTitle(a, "c1");
+    await noSecret(a, ticket);
+    if ((await boardLink(a)) !== ticket) throw new Error("a isn't live on alpha");
+  });
+
+  await step("15 ws mode (the native bridge): the room stays in the hash, and there is no Copy link", async () => {
+    const w = await (await browser.newContext()).newPage();
+    w.on("pageerror", (e) => errors.push(e.message));
+    const room = "room" + Math.random().toString(16).slice(2, 8);
+    await w.goto(`${base}?transport=ws#${room}`, { waitUntil: "load" });
+    await w.waitForSelector(".add-card input", { timeout: TIMEOUT });
+    await addIn(w, "Todo", "w1");
+    await w.locator(".card .title-link", { hasText: "w1" }).click();
+    await drawerShows(w, "w1");
+    await w.waitForFunction(() => new URLSearchParams(location.search).has("card"), null, { timeout: TIMEOUT })
+      .catch(async () => { throw new Error(`no card= in ${await w.evaluate(() => location.href)}`); });
+    if (new URL(w.url()).hash !== `#${room}`) throw new Error(`the room left the URL: ${w.url()}`);
+    if (await w.locator(".drawer .copy-card-link").count()) throw new Error("ws mode shows Copy link");
+    await w.locator(".drawer-close").click();
+    await drawerClosed(w);
+    if (new URL(w.url()).hash !== `#${room}`) throw new Error(`the room left the URL after closing: ${w.url()}`);
+    await w.context().close();
   });
 
   if (dialogs.length) throw new Error(`unexpected dialogs: ${dialogs.join(" | ")}`);

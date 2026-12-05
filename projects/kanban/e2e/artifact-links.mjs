@@ -142,6 +142,35 @@ try {
     await close();
   });
 
+  await step("5 a card link to a missing or a deleted card opens the not-found drawer", async () => {
+    await addIn("Todo", "doomed");
+    const doomedId = await idOf("doomed");
+    await open("doomed");
+    await p.locator(".card-delete").click(); // the confirm is accepted
+    await p.waitForSelector(".drawer", { state: "detached", timeout: TIMEOUT });
+    await p.waitForFunction(
+      () => ![...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === "doomed"),
+      null,
+      { timeout: TIMEOUT },
+    );
+    const missingId = "tk_00000000";
+    await open("source");
+    await p.locator(".detail-edit").click();
+    await p.locator(".detail-description").fill(`Was ${doomedId}; never was ${missingId}.`);
+    await p.locator(".detail-edit-done").click();
+    await view().waitFor({ timeout: TIMEOUT });
+    for (const id of [doomedId, missingId]) {
+      await view().locator(`a.md-card-link[data-card="${id}"]`).click();
+      await p.waitForSelector(".drawer .drawer-notfound", { timeout: TIMEOUT });
+      if (new URL(p.url()).searchParams.get("card") !== id) throw new Error(`card= isn't ${id}: ${p.url()}`);
+      await p.locator(".drawer-notfound button").click();
+      await p.waitForSelector(".drawer", { state: "detached", timeout: TIMEOUT });
+      await open("source");
+      await view().waitFor({ timeout: TIMEOUT });
+    }
+    await close();
+  });
+
   if (errors.length) throw new Error(`page errors: ${errors.join(" | ")}`);
   console.log("OK artifact-links");
 } finally {
