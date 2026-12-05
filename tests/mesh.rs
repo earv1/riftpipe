@@ -1526,6 +1526,12 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
     });
 
     wait_for(&[db.join("v1.bin"), dc.join("v1.bin")], "both members read").await;
+    // Anyone with the link reads a Viewer board, so reading v1.bin doesn't mean the founder has
+    // wrapped epoch 1 to a member yet. The revoke rotates only away from an epoch C holds, so
+    // wait until both hold it (on a loaded machine C's wrap can trail its first read).
+    for (d, what) in [(&db, "B holds epoch 1"), (&dc, "C holds epoch 1")] {
+        wait_state(d, what, |s| s["epoch"].as_u64() >= Some(1)).await;
+    }
 
     riftpipe::sync::control::append(&df, "revoke", &hex(&c_id)).unwrap();
     wait_state(&df, "the revoke rotated (viewer mode too)", |s| s["epoch"].as_u64() >= Some(2)).await;
