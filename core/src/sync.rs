@@ -1863,7 +1863,99 @@ impl Syncer {
     /// seen (else our edit wins: we answer with our full state); a tombstoned path answers stale
     /// copies, `Resync`s and `Hello`s naming it with its `Delete`, and revives on genuinely newer
     /// content. `generation` moves once per tombstone change (`save` set), never on a re-assert.
+    /// On the compensator, a text merge that brings a revoked device's late ops is followed by a
+    /// compensating edit (its delta is in `replies`, `change` carries the compensated text).
     pub fn receive(&mut self, msg: SyncMsg) -> Applied {
+        let text_path = match &msg {
+            SyncMsg::TextDelta { path, .. } => Some(path.clone()),
+            _ => None,
+        };
+        let mut applied = self.receive_inner(msg);
+        if let Some(path) = text_path {
+            let wrote = matches!(&applied.change, Some(Change::Write { path: p, .. }) if *p == path);
+            if wrote {
+                if let Some(delta) = self.compensate(&path) {
+                    let bytes = self.docs.get(&path).map(|d| d.content().into_bytes()).unwrap_or_default();
+                    applied.change = Some(Change::Write { path: path.clone(), bytes });
+                    applied.save = Some(path);
+                    applied.replies.push(delta);
+                }
+            }
+        }
+        applied
+    }
+
+    /// One compensation pass over `path` (plan-provenance.md §2.3). `Some(delta)` when the doc changed.
+    fn compensate(&mut self, path: &str) -> Option<SyncMsg> {
+        if !self.compensator || self.late.marks.is_empty() {
+            return None;
+        }
+        let doc = self.docs.get(path)?;
+        let mut late = vec![false; doc.op_count()];
+        let mut hit: Vec<(usize, BTreeMap<String, u64>)> = Vec::new();
+        for (i, mark) in self.late.marks.iter().enumerate() {
+            let tag = crate::provenance::device_tag(&mark.device);
+            if doc.flag_late(&tag, mark.held.get(path), &mut late) {
+                hit.push((i, doc.agent_seq_ends(&tag)));
+            }
+        }
+        if hit.is_empty() {
+            return None;
+        }
+        let target = doc.content_without(&late)?;
+        let doc = self.docs.get_mut(path)?;
+        let agent = doc.agent_name();
+        let first = doc.next_seq(&agent);
+        let before = doc.version();
+        doc.edit_to(&target);
+        let changed = doc.version() != before;
+        for (i, ends) in hit {
+            let mark = &mut self.late.marks[i];
+            let prev = mark.held.get(path).cloned().unwrap_or_default();
+            if changed {
+                mark.pending.push(crate::provenance::PendingComp {
+                    path: path.to_string(),
+                    prev,
+                    agent: agent.clone(),
+                    seq: first,
+                });
+            }
+            mark.held.insert(path.to_string(), ends);
+        }
+        self.late_dirty = true;
+        if !changed {
+            return None;
+        }
+        self.generation += 1;
+        let doc = self.docs.get(path)?;
+        let peer = self.peer_vv.get(path).cloned().unwrap_or_default();
+        let ops = doc.ops_since(&peer)?;
+        let vv = doc.version_vector();
+        let origin = doc.origin();
+        self.advance_peer_vv(path, &vv);
+        Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
+    }
+
+    /// Startup pass (after [`settle_late`](Self::settle_late)): compensate every doc. Returns
+    /// `(path, new text)` for the driver to write and save. No messages: peers fetch the new ops
+    /// through anti-entropy.
+    pub fn compensate_all(&mut self) -> Vec<(String, Vec<u8>)> {
+        if !self.compensator || self.late.marks.is_empty() {
+            return Vec::new();
+        }
+        let mut paths: Vec<String> = self.docs.keys().cloned().collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for p in paths {
+            if self.compensate(&p).is_some() {
+                let bytes = self.docs[&p].content().into_bytes();
+                out.push((p, bytes));
+            }
+        }
+        out
+    }
+
+    fn receive_inner(&mut self, msg: SyncMsg) -> Applied {
         if names_wal_path(&msg) {
             return Applied::default(); // a `.wal` path is append-only: never a text/LWW doc, never deleted
         }
@@ -6267,6 +6359,16 @@ mod provenance_tests {
     fn copy(m: &SyncMsg) -> SyncMsg {
         postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
     }
+    fn copies(ms: &[SyncMsg]) -> Vec<SyncMsg> {
+        ms.iter().map(copy).collect()
+    }
+    fn text(s: &Syncer) -> String {
+        s.docs.get(P).map(|d| d.content()).unwrap_or_default()
+    }
+    /// `s`'s full state of `P` (what a relaying member re-sends).
+    fn full(s: &Syncer) -> Vec<SyncMsg> {
+        s.full_state().into_iter().filter(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == P)).collect()
+    }
     /// Deliver every message to `to`; returns all replies.
     fn give(to: &mut Syncer, msgs: Vec<SyncMsg>) -> Vec<SyncMsg> {
         msgs.into_iter().flat_map(|m| to.receive(m).replies).collect()
@@ -6330,5 +6432,222 @@ mod provenance_tests {
         let mark = &r.late_marks().marks[0];
         assert!(mark.pending.is_empty());
         assert_eq!(mark.held[P], BTreeMap::from([("x".to_string(), 1u64)]));
+    }
+
+    fn has_text_delta(msgs: &[SyncMsg]) -> bool {
+        msgs.iter().any(|m| matches!(m, SyncMsg::TextDelta { .. }))
+    }
+
+    /// Every message any peer sends reaches every other peer, replies included, until quiet.
+    fn flood(peers: &mut [&mut Syncer], from: usize, msgs: Vec<SyncMsg>) {
+        let mut queue: Vec<(usize, SyncMsg)> = msgs.into_iter().map(|m| (from, m)).collect();
+        let mut rounds = 0;
+        while let Some((src, m)) = queue.pop() {
+            rounds += 1;
+            assert!(rounds < 10_000, "flood never went quiet");
+            for (i, p) in peers.iter_mut().enumerate() {
+                if i != src {
+                    queue.extend(p.receive(copy(&m)).replies.into_iter().map(|r| (i, r)));
+                }
+            }
+        }
+    }
+
+    /// The first test's steps 1–5: C's late insert reaches B and D (via B) before R revokes; R
+    /// then gets it relayed by B, compensates, and B and D take the compensation.
+    fn first_wave() -> (Syncer, Syncer, Syncer, Syncer, Vec<SyncMsg>) {
+        let (mut r, mut b, mut c) = board();
+        let mut d = peer(4, 4);
+        give(&mut d, full(&r));
+        let late = c.local_text(P, "hello evil world\n").unwrap();
+        give(&mut b, vec![late]);
+        give(&mut d, full(&b));
+        assert_eq!(text(&d), "hello evil world\n");
+        r.mark_revoked(dev(3));
+        let comp = give(&mut r, full(&b));
+        assert_eq!(text(&r), "hello world\n");
+        assert!(has_text_delta(&comp));
+        give(&mut b, copies(&comp));
+        give(&mut d, copies(&comp));
+        assert_eq!(text(&b), "hello world\n");
+        assert_eq!(text(&d), "hello world\n");
+        (r, b, c, d, comp)
+    }
+
+    #[test]
+    fn late_insert_relayed_by_a_member_is_compensated_everywhere() {
+        let (mut r, ..) = first_wave();
+        assert!(r.take_late_dirty());
+        assert_eq!(r.late_marks().marks[0].pending.len(), 1);
+    }
+
+    #[test]
+    fn late_delete_is_restored_exactly_once() {
+        let (mut r, mut b, mut c) = board();
+        r.mark_revoked(dev(3));
+        let late = c.local_text(P, "world\n").unwrap();
+        give(&mut b, vec![late]);
+        let comp = give(&mut r, full(&b));
+        assert_eq!(text(&r), "hello world\n");
+        let again = give(&mut r, full(&b));
+        assert!(!has_text_delta(&again));
+        assert_eq!(text(&r), "hello world\n");
+        assert_eq!(text(&r).matches("hello").count(), 1);
+        give(&mut b, comp);
+        assert_eq!(text(&b), "hello world\n");
+    }
+
+    #[test]
+    fn ops_the_revoker_held_are_kept() {
+        let (mut r, mut b, mut c) = board();
+        let kept = c.local_text(P, "hello kept world\n").unwrap();
+        give(&mut r, vec![copy(&kept)]);
+        give(&mut b, vec![kept]);
+        r.mark_revoked(dev(3));
+        let replies = give(&mut r, full(&b));
+        assert!(!has_text_delta(&replies));
+        assert_eq!(text(&r), "hello kept world\n");
+    }
+
+    #[test]
+    fn a_second_wave_of_late_ops_is_compensated_too() {
+        let (mut r, mut b, mut c, _, _) = first_wave();
+        let again = c.local_text(P, "hello evil world again\n").unwrap();
+        give(&mut b, vec![again]);
+        let comp = give(&mut r, full(&b));
+        assert_eq!(text(&r), "hello world\n");
+        give(&mut b, comp);
+        assert_eq!(text(&b), "hello world\n");
+        assert!(!text(&r).contains("evil") && !text(&r).contains("again"));
+    }
+
+    #[test]
+    fn the_revoker_offline_compensates_when_it_next_syncs() {
+        let (mut r, mut b, mut c) = board();
+        let mut d = peer(4, 4);
+        give(&mut d, full(&r));
+        let late = c.local_text(P, "hello evil world\n").unwrap();
+        give(&mut b, vec![late]);
+        give(&mut d, full(&b));
+        r.mark_revoked(dev(3));
+        let rep = give(&mut b, vec![r.hello()]);
+        let comp = give(&mut r, rep);
+        give(&mut b, copies(&comp));
+        give(&mut d, comp);
+        assert_eq!(text(&r), "hello world\n");
+        assert_eq!(text(&b), "hello world\n");
+        assert_eq!(text(&d), "hello world\n");
+    }
+
+    #[test]
+    fn a_non_compensator_never_compensates() {
+        let (mut r, mut b, mut c) = board();
+        let mut d = peer(4, 4);
+        give(&mut d, full(&r));
+        let late = c.local_text(P, "hello evil world\n").unwrap();
+        give(&mut b, vec![late]);
+        give(&mut d, full(&b));
+        r.mark_revoked(dev(3));
+        r.set_compensator(false);
+        let comp = give(&mut r, full(&b));
+        give(&mut b, copies(&comp));
+        give(&mut d, comp);
+        for s in [&r, &b, &d] {
+            assert!(text(s).contains("evil"));
+        }
+        assert!(r.late_marks().marks.iter().all(|m| m.pending.is_empty()));
+    }
+
+    #[test]
+    fn two_sessions_of_the_revoker_restore_once() {
+        let (mut r1, mut r2, mut b, mut c) = (peer(1, 10), peer(1, 11), peer(2, 2), peer(3, 3));
+        r1.set_compensator(true);
+        let seed = r1.local_text(P, "hello world\n").unwrap();
+        give(&mut r2, vec![copy(&seed)]);
+        give(&mut b, vec![copy(&seed)]);
+        give(&mut c, vec![seed]);
+        r1.mark_revoked(dev(3));
+        r2.set_late_marks(r1.late_marks().clone());
+        let late = c.local_text(P, "world\n").unwrap();
+        give(&mut b, vec![late]);
+        let to_r1 = give(&mut r1, full(&b));
+        let to_r2 = give(&mut r2, full(&b));
+        let mut peers = [&mut r1, &mut r2, &mut b];
+        flood(&mut peers, 0, to_r1);
+        flood(&mut peers, 1, to_r2);
+        for s in [&r1, &r2, &b] {
+            assert_eq!(text(s), "hello world\n");
+            assert_eq!(text(s).matches("hello").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_regranted_devices_new_writes_are_untouched() {
+        let (mut r, mut b, mut c) = board();
+        r.mark_revoked(dev(3));
+        r.retain_late(|d| *d == dev(3));
+        let new = c.local_text(P, "hello new world\n").unwrap();
+        give(&mut b, vec![new]);
+        give(&mut r, full(&b));
+        assert_eq!(text(&r), "hello new world\n");
+    }
+
+    #[test]
+    fn legacy_agents_are_never_compensated() {
+        let (mut r, mut b, _) = board();
+        let mut c = Syncer::new("n00000000000000cc");
+        give(&mut c, full(&r));
+        let late = c.local_text(P, "hello evil world\n").unwrap();
+        give(&mut b, vec![late]);
+        r.mark_revoked(dev(3));
+        let replies = give(&mut r, full(&b));
+        assert_eq!(text(&r), "hello evil world\n");
+        let mut peers = [&mut r, &mut b, &mut c];
+        flood(&mut peers, 0, replies);
+        let hello = peers[0].hello();
+        flood(&mut peers, 0, vec![hello]);
+        assert_eq!(text(&r), "hello evil world\n");
+        assert_eq!(text(&b), text(&r));
+        assert_eq!(text(&c), text(&r));
+    }
+
+    #[test]
+    fn a_crash_before_the_record_landed_recompensates_without_duplicates() {
+        let (mut r, mut b, mut c) = board();
+        r.set_compensator(false);
+        r.mark_revoked(dev(3));
+        let late = c.local_text(P, "world\n").unwrap();
+        give(&mut b, vec![late]);
+        give(&mut r, full(&b));
+        assert_eq!(text(&r), "world\n");
+        let rec_before = r.durable(P).unwrap();
+        let bytes_before = text(&r).into_bytes();
+
+        r.set_compensator(true);
+        let writes = r.compensate_all();
+        assert_eq!(writes.len(), 1);
+        let marks_after = r.late_marks().clone();
+        assert_eq!(marks_after.marks[0].pending.len(), 1);
+
+        // The record was lost: the restored doc lacks the compensation, so it runs again.
+        let mut r2 = peer(1, 20);
+        r2.restore(rec_before, Some(&bytes_before), 0);
+        r2.set_late_marks(marks_after.clone());
+        r2.set_compensator(true);
+        r2.settle_late();
+        assert_eq!(r2.compensate_all().len(), 1);
+        assert_eq!(text(&r2), "hello world\n");
+
+        // The record landed: the compensation is durable and nothing runs again.
+        let mut r3 = peer(1, 30);
+        r3.restore(r.durable(P).unwrap(), Some(text(&r).as_bytes()), 0);
+        r3.set_late_marks(marks_after.clone());
+        r3.set_compensator(true);
+        r3.settle_late();
+        assert!(r3.compensate_all().is_empty());
+        assert_eq!(text(&r3), "hello world\n");
+        let mark = &r3.late_marks().marks[0];
+        assert!(mark.pending.is_empty());
+        assert_eq!(mark.held[P], marks_after.marks[0].held[P]);
     }
 }
