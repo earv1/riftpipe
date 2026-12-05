@@ -66,6 +66,18 @@ export const CARD_ID_RE = /^tk_[0-9a-f]{8}$/;
  *  "defaced" isn't one). */
 const ARTIFACT_RE = /\b(tk_[0-9a-f]{8})\b|\b(PR ?)(#(\d+))\b|\b([0-9a-f]{7,40})\b/g;
 
+/** The source of the first code span at or after `from` in `src` whose delimiter is `markup` and
+ *  whose content (line breaks as spaces, one padding space trimmed) is `content`. */
+function codeSpanSource(src: string, from: number, markup: string, content: string): { text: string; end: number } | null {
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const ws = "(?: |\\r\\n?|\\n)";
+  const body = [...content].map((ch) => (ch === " " ? ws : esc(ch))).join("");
+  const re = new RegExp(`${esc(markup)}${ws}?${body}${ws}?${esc(markup)}`, "g");
+  re.lastIndex = from;
+  const m = re.exec(src);
+  return m ? { text: m[0], end: m.index + m[0].length } : null;
+}
+
 export interface RendererOptions {
   /** Mark each block with `data-line` (its first source line, 0-based), so a click in the
    *  rendered text can find its place in the source (the card view's click-to-edit). */
@@ -139,8 +151,13 @@ export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions 
     const repo = typeof state.env?.repo === "string" && isValidRepo(state.env.repo) ? state.env.repo : null;
     for (const inline of state.tokens) {
       if (inline.type !== "inline" || !inline.children) continue;
-      const lines = inline.content.split(LINE_BREAK);
+      const src = inline.content;
+      const lines = src.split(LINE_BREAK);
+      // Each line's offset in `src`, to find a code span's source from the line it starts on.
+      const lineBreaks = new RegExp(LINE_BREAK.source, "g");
+      const lineStart = [0, ...[...src.matchAll(lineBreaks)].map((m) => m.index + m[0].length)];
       let line = 0;
+      let searchFrom = 0;
       const isCodeLine = () => /^\s*Code:/.test(lines[line] ?? "");
       let codeLine = isCodeLine();
       let inLink = 0;
@@ -148,7 +165,21 @@ export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions 
       for (const t of inline.children) {
         if (t.type === "softbreak" || t.type === "hardbreak") {
           line++;
+          searchFrom = Math.max(searchFrom, lineStart[line] ?? src.length);
           codeLine = isCodeLine();
+        }
+        // A code span's line breaks are spaces in its content and make no break token: count
+        // them in its source, so the lines after it stay in step.
+        if (t.type === "code_inline") {
+          const span = codeSpanSource(src, searchFrom, t.markup, t.content);
+          if (span) {
+            const breaks = span.text.match(lineBreaks)?.length ?? 0;
+            searchFrom = span.end;
+            if (breaks) {
+              line += breaks;
+              codeLine = isCodeLine();
+            }
+          }
         }
         if (t.type === "link_open") inLink++;
         if (t.type === "link_close") inLink--;

@@ -190,6 +190,16 @@ Deno.test("artifact links — with the board's repo, PR #n and a Code: line's co
   const lines = r("Code: abc1234\nNotes: def5678", env);
   assert.match(lines, /commit\/abc1234/);
   assert.equal(lines.includes("commit/def5678"), false);
+  // A code span across lines makes no break token: the lines after it still count right.
+  for (const [src, yes, no] of [
+    ["Notes: `a\nb` x\nCode: abc1234\nDoc: def5678", "abc1234", "def5678"],
+    ["Notes: `a\nb` `c\nd` x\nCode: abc1234\nDoc: def5678", "abc1234", "def5678"],
+    ["Notes: ``a\n`b`` x\r\nCode: abc1234\r\nDoc: def5678", "abc1234", "def5678"],
+  ]) {
+    const out = r(src, env);
+    assert.match(out, new RegExp(`commit/${yes}`), src);
+    assert.equal(out.includes(`commit/${no}`), false, src);
+  }
   // An all-letter hex word, too short or too long a run, or code: not a commit.
   for (const no of ["Code: defaced", "Code: abc123", "Code: " + "a1".repeat(21), "Code: `abc1234`"]) {
     assert.equal(r(no, env).includes("/commit/"), false, no);
