@@ -96,8 +96,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   kanban code.
 - **Card links:** the open card is in the URL (`?b=<slug>&card=<id>`, in the
   All view `card=<slug>/<id>`), so the address bar links straight to it; a
-  reload or a fresh tab opens it once the board lists it, Back closes it
-  (`e2e/run-card-links.sh`). See the
+  reload or a fresh tab opens it once the board lists it, Back closes it. The
+  address bar never holds the board's link (stored on the list, then dropped);
+  **Copy link** in the card pop-up and `riftboard link` give the secret-free
+  card link, which says so on a device without the board
+  (`e2e/run-card-links.sh`). Card ids, `PR #n` and `Code:` commit hashes in card
+  markdown link (`repo:` in `board.md`; `e2e/run-artifact-links.sh`). See the
   [README](../README.md#boards-one-tree-per-board).
 - **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
   merge, so concurrent tag edits never clobber unless they touch the same

@@ -12,7 +12,7 @@ code. (For why not SQLite/cr-sqlite, see
 <board>/                          # one synced tree = one board (e.g. ~/boards/<slug>/)
   riftpipe.toml                   # optional manifest (globs -> algorithm; native folder mode only)
   riftpipe-board.toml             # synced board name (`name = "..."`; generic riftpipe, LWW)
-  board.md                        # columns: names + order, board title (follows riftpipe-board.toml)
+  board.md                        # columns: names + order, board title (follows riftpipe-board.toml), optional `repo: owner/name`
   tickets/
     <ticket-id>/                  # one folder per ticket (card)
       card.md                     # title + markdown description (prose)
@@ -156,7 +156,10 @@ card view's "Mark groomed" button or `riftboard edit … --groomed`.
 
 ## Card membership lives on the card, not the board
 
-`board.md` only defines the **columns** (names + order); it does *not* list which
+`board.md` defines the **columns** (one per `- ` line, in order), the title (`# `),
+and optionally the board's GitHub repo (a `repo: owner/name` line: card markdown
+links `PR #n` and `Code:` commit hashes to it). Every other line is ignored, so
+older versions skip `repo:`. It does *not* list which
 cards are in each column. A column's cards = "every ticket whose `row.toml`
 `column ==` this one, ordered by `position`." This keeps moves isolated to one
 small file and keeps `board.md` quiet (low-conflict).

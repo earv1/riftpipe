@@ -110,7 +110,7 @@ web UI start with none. Groom a card — remove `ungroomed` — from the card vi
 ```
 <board>/                # one synced tree = one board (e.g. ~/boards/<slug>/)
   riftpipe-board.toml   # synced board name (`name = "..."`)
-  board.md              # columns + board title (follows riftpipe-board.toml)
+  board.md              # columns + board title (follows riftpipe-board.toml), optional `repo: owner/name`
   tickets/              # cards (card.md, row.toml, comments/, attachments/, canvas/)
   events/               # board history (<device>.jsonl)
 ```
@@ -134,15 +134,34 @@ to the board:
   keychain or `<config>/keys/master`. `riftpipe boards run` syncs every listed
   board in one process (one OS thread per board).
 
+**The address bar never shows a board's link** (its secret). A link arriving in
+the hash — a first join, an invite from **Share** — is stored on the board list
+and then dropped from the URL (`history.replaceState`); the URL names the board by
+its slug, `?b=<slug>`, and a reload opens it from the list. **Share** still builds
+the full invite (`?b=<slug>#<link>`) from the stored link. (The `?transport=ws`
+bridge mode keeps its signaling room in the hash: it has no list.)
+
 **Card links:** the open card is in the URL too, so the address bar is a link
-straight to it — `?b=<slug>&card=<card id>#<link>`, the id as the CLI shows
-it (`tk_…`), e.g. `?b=riftpipe&card=tk_3f9a01c2#<link>`. In the All view,
-which names no board, the card carries its board: `?view=all&card=<slug>/<card
-id>` (written `%2F`). Opening a card is a new history entry, so **Back** closes
-it; closing it, or switching to another card, rewrites the entry. A
-link opens its card once the board lists it — on a fresh tab, after the cards
-sync in. A card the board doesn't have (deleted, or not synced) just leaves the
-board showing; a `card` naming another board is dropped from the URL.
+straight to it — `?b=<slug>&card=<card id>`, the id as the CLI shows it
+(`tk_` + 8 hex; a new card's id is drawn again if the board has, or had, one
+with it), e.g. `?b=riftpipe&card=tk_3f9a01c2`. The card pop-up's **Copy link**
+copies that link; `riftboard link <board> <id>` prints it. It holds no secret:
+it opens the card on a device that already has the board (under that slug), and
+on one without it says "You don't have board <slug> on this device. Ask its
+owner for an invite." — creating nothing. In the All view, which names no board,
+the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
+Opening a card is a new history entry, so **Back** closes it; closing it, or
+switching to another card, rewrites the entry. A link opens its card once the
+board lists it — on a fresh tab, after the cards sync in. A card the board
+doesn't have (deleted, or not synced) just leaves the board showing; a `card`
+naming another board is dropped from the URL.
+
+**Artifact links:** in a card's rendered description and comments, a card id
+(`tk_` + 8 hex) links to that card on the same board, opening it in place (same
+tab, no reload). When `board.md` names the board's GitHub repo with a
+`repo: owner/name` line, `PR #123` and commit hashes (7–40 hex) on a line
+starting `Code:` link to GitHub. None of these link inside code spans or
+blocks. Older versions ignore the `repo:` line (only `- ` lines are columns).
 
 Cards have no 👍 vote button any more (the Activity log covers it): a board's
 `votes.wal` from an older version stays in the tree, still syncs, and nothing
