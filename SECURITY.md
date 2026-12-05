@@ -299,12 +299,17 @@ rotates.
   prove a sync round has finished, and the snapshot isn't delayed until one
   has (that needs the revoke to wait on anti-entropy state it doesn't see).
 - **Crash safety.** A compensation is recorded as pending in the marks, which
-  are stored before its file, record or message goes anywhere; while they
-  can't be stored (disk error, browser storage quota) nothing it produced is
-  written or sent. A start after a crash keeps it if the restored doc holds
-  it — its first op, or (the file landed, its record didn't) exactly its text
-  over every late op it covered — and otherwise undoes it again. In the
-  browser its message waits until the record write has landed; a tab that
+  are stored before its own file, record or reply goes anywhere; while they
+  can't be stored (disk error, browser storage quota) its own write and reply
+  wait. That is not airtight: its ops are already in the in-memory doc, so a
+  full-state broadcast (a new neighbour, a trust change) or a Hello reply can
+  carry them before they are saved, and a crash in that window restores the
+  late text twice. A start after a crash keeps a compensation if the restored
+  doc holds it — its first op, or (the file landed, its record didn't) exactly
+  its text over every late op it covered — and otherwise undoes it again; a
+  file that also holds another edit made in the same write doesn't match
+  exactly, so its compensation is undone and redone too. In the browser its
+  own reply waits until the record write has landed; a tab that
   takes the role over from another live tab never rolls the other's pending
   compensations back (only the next page load settles them). A pending entry
   goes once a saved record holds it. Browser file and record write errors
