@@ -1,6 +1,6 @@
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import { render as mount } from "solid-js/web";
-import { createRenderer, type HydrateContext, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
+import { CARD_ID_RE, createRenderer, type HydrateContext, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
 import { readAttachment, watch } from "./api.ts";
 import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
 import { sanitizeMarkdownHtml } from "./sanitize.ts";
@@ -43,11 +43,23 @@ export function caretFromClick(e: MouseEvent, view: HTMLElement, src: string): n
   return sourceCaret(src, Number(block.dataset.line), text.slice(0, pos.offset), text.slice(pos.offset));
 }
 
+/** Links in a card's text: where its board's cards and code live. */
+export interface CardLinks {
+  /** The board's GitHub repo (`owner/name`), or null: PRs and commits link to it. */
+  repo: string | null;
+  /** The URL of card `id` on this board, opened in this tab (a link's href). */
+  cardHref(id: string): string;
+  /** Open card `id` on this board, in place (a plain click on its link). */
+  openCard(id: string): void;
+}
+
 export function Markdown(props: {
   text: string;
   project: string;
   cardId: string;
   class?: string;
+  /** Given, card ids open their card; without it they stay inert. */
+  links?: CardLinks;
   /** The description's view: blocks carry `data-line`, the Subtasks heading shows progress. */
   description?: boolean;
   /** Given (to a writer), task checkboxes are enabled and a tick or untick calls this with the
@@ -61,7 +73,15 @@ export function Markdown(props: {
     const project = props.project;
     const cardId = props.cardId;
     const tasksEnabled = props.onToggleTask !== undefined;
-    el.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src));
+    const links = props.links;
+    el.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src, { repo: links?.repo ?? null }));
+    // A card link's href is set here, after the sanitiser (which keeps only http(s)/mailto hrefs):
+    // the app's own URL for a well-formed id.
+    for (const a of el.querySelectorAll<HTMLAnchorElement>("a.md-card-link")) {
+      const id = a.dataset.card ?? "";
+      if (links && CARD_ID_RE.test(id)) a.href = links.cardHref(id);
+      else a.classList.replace("md-card-link", "md-link-inert");
+    }
     const ac = new AbortController();
     const cleanups: (() => void)[] = [];
     const ctx: HydrateContext = {
@@ -94,6 +114,16 @@ export function Markdown(props: {
       for (const f of cleanups.splice(0)) f();
     });
   });
+  /** A plain click on a card link opens the card in place; a modified one (new tab) is the
+   *  browser's. */
+  const onClick = (e: MouseEvent) => {
+    const a = (e.target as Element).closest?.<HTMLAnchorElement>("a.md-card-link");
+    const id = a?.dataset.card ?? "";
+    if (!a || !props.links || !CARD_ID_RE.test(id)) return;
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    props.links.openCard(id);
+  };
   const onChange = (e: Event) => {
     const box = e.target;
     if (!(box instanceof HTMLInputElement) || !box.classList.contains("md-task-box")) return;
@@ -101,5 +131,5 @@ export function Markdown(props: {
     if (!props.onToggleTask || !Number.isInteger(index)) return;
     props.onToggleTask(index, box.checked);
   };
-  return <div ref={el} class={props.class ? `markdown ${props.class}` : "markdown"} onChange={onChange} />;
+  return <div ref={el} class={props.class ? `markdown ${props.class}` : "markdown"} onChange={onChange} onClick={onClick} />;
 }

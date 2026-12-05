@@ -148,3 +148,50 @@ Deno.test("sourceCaret — after the text before the click, else before the text
   assert.equal(sourceCaret(src, 2, "zzz", "qqq"), src.indexOf("Some"));
   assert.equal(sourceCaret(src, 99, "a", ""), src.length);
 });
+
+Deno.test("artifact links — a card id becomes a card link anywhere in text, never in code or inside a link", () => {
+  const r = createRenderer([]);
+  assert.equal(r("see tk_1b2c3d4e."), '<p>see <a class="md-card-link" data-card="tk_1b2c3d4e">tk_1b2c3d4e</a>.</p>\n');
+  assert.match(r("- Ticket: tk_91ba9229 (links)"), /<li>Ticket: <a class="md-card-link" data-card="tk_91ba9229">tk_91ba9229<\/a> \(links\)<\/li>/);
+  assert.match(r("# Blocked by tk_00000001"), /<h1>Blocked by <a class="md-card-link" data-card="tk_00000001">/);
+  // Not an id: wrong length, upper case, part of a word.
+  for (const no of ["tk_1234567", "tk_123456789", "tk_ABCDEF12", "xtk_12345678", "tk_12345678x"]) {
+    assert.equal(r(no).includes("md-card-link"), false, no);
+  }
+  // Code spans and blocks stay code.
+  assert.equal(r("`tk_1b2c3d4e`"), "<p><code>tk_1b2c3d4e</code></p>\n");
+  assert.equal(r("```\ntk_1b2c3d4e\n```").includes("md-card-link"), false);
+  assert.equal(r("    tk_1b2c3d4e").includes("md-card-link"), false);
+  // Inside a link's text it stays that link's text.
+  assert.equal(r("[tk_1b2c3d4e](https://example.com)").includes("md-card-link"), false);
+});
+
+Deno.test("artifact links — with the board's repo, PR #n and a Code: line's commit hashes link to GitHub", () => {
+  const r = createRenderer([]);
+  const env = { repo: "earv1/riftpipe" };
+  const pr = r("Fixed in PR #123, see PR#7.", env);
+  assert.match(pr, /PR <a href="https:\/\/github\.com\/earv1\/riftpipe\/pull\/123" target="_blank" rel="noopener noreferrer nofollow">#123<\/a>/);
+  assert.match(pr, /PR<a href="https:\/\/github\.com\/earv1\/riftpipe\/pull\/7"/);
+  // A bare #123 (no PR before it) is left alone.
+  assert.equal(r("issue #123", env).includes("<a"), false);
+
+  const code = r("## Artifacts\n- Code: src/App.tsx (2b83f78, c21a11b4f00d)\n- Doc: deadbee 1234abc\n", env);
+  assert.match(code, /<a href="https:\/\/github\.com\/earv1\/riftpipe\/commit\/2b83f78"[^>]*>2b83f78<\/a>/);
+  assert.match(code, /<a href="https:\/\/github\.com\/earv1\/riftpipe\/commit\/c21a11b4f00d"/);
+  // Not on a Code: line, so not a commit.
+  assert.equal(code.includes("commit/1234abc"), false);
+  // A Code: line inside a paragraph's soft break counts per line.
+  const lines = r("Code: abc1234\nNotes: def5678", env);
+  assert.match(lines, /commit\/abc1234/);
+  assert.equal(lines.includes("commit/def5678"), false);
+  // An all-letter hex word, too short or too long a run, or code: not a commit.
+  for (const no of ["Code: defaced", "Code: abc123", "Code: " + "a1".repeat(21), "Code: `abc1234`"]) {
+    assert.equal(r(no, env).includes("/commit/"), false, no);
+  }
+  // Without a (valid) repo nothing links to GitHub; card ids still link.
+  for (const bad of [{}, { repo: null }, { repo: "not a repo" }, { repo: "javascript:alert(1)//x" }]) {
+    const out = r("PR #1\n\nCode: abc1234 tk_1b2c3d4e", bad);
+    assert.equal(out.includes("github.com"), false);
+    assert.match(out, /md-card-link/);
+  }
+});

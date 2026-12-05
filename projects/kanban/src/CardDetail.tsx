@@ -33,7 +33,7 @@ import {
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
 import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
-import { caretFromClick, Markdown } from "./Markdown.tsx";
+import { caretFromClick, type CardLinks, Markdown } from "./Markdown.tsx";
 import { setSubtaskDone } from "./subtasks.ts";
 
 /** One attachment: an image preview (for image types), a download link and a delete button.
@@ -109,6 +109,8 @@ export function CardDetail(props: {
   titleOf: (id: string) => string;
   /** View-only (a link-holder on a Viewer board): nothing here may write. */
   readOnly?: () => boolean;
+  /** Where the text's card ids, PRs and commits lead. */
+  links?: CardLinks;
   /** This card's share link (no board secret in it): the "Copy link" button copies it. */
   shareLink?: string;
 }) {
@@ -429,6 +431,7 @@ export function CardDetail(props: {
                         text={description()}
                         project={props.project}
                         cardId={props.id}
+                        links={props.links}
                         onToggleTask={ro() ? undefined : toggleSubtask}
                       />
                     </div>
@@ -502,7 +505,7 @@ export function CardDetail(props: {
                           </button>
                         </Show>
                       </div>
-                      <Markdown class="comment-text" text={c.text} project={props.project} cardId={props.id} />
+                      <Markdown class="comment-text" text={c.text} project={props.project} cardId={props.id} links={props.links} />
                     </div>
                   )}
                 </For>

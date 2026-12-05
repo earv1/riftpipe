@@ -102,10 +102,12 @@ export function App() {
     title: string;
     columns: string[];
     colsOf: Record<string, string[]>;
+    /** Each shown board's GitHub repo (board.md's `repo:`), or null. */
+    repoOf: Record<string, string | null>;
     cards: ProjCard[];
     leftovers: { project: string; id: string }[];
     loaded: boolean;
-  }>({ title: "", columns: [], colsOf: {}, cards: [], leftovers: [], loaded: false });
+  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
   /** `open()`, changing only when another card (or none) is open: the key of the card view. */
@@ -327,6 +329,7 @@ export function App() {
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
+      setBoard("repoOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.repo]))));
       setBoard(
         "cards",
         reconcile(
@@ -364,6 +367,7 @@ export function App() {
         setBoard("title", "");
         setBoard("columns", reconcile([]));
         setBoard("colsOf", {});
+        setBoard("repoOf", {});
         setBoard("cards", reconcile([], { key: "key" }));
         setBoard("loaded", true);
         setStorageBroken(true);
@@ -1242,6 +1246,11 @@ export function App() {
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
+          links={{
+            repo: board.repoOf[c.project] ?? null,
+            cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + location.hash,
+            openCard: (id) => showCard({ project: c.project, id }),
+          }}
           shareLink={wsMode ? undefined : cardShareLink(location.origin + location.pathname, c.project, c.id)}
         />}
       </Show>

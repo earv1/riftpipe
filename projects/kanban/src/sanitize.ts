@@ -49,6 +49,7 @@ const MD_ATTR = [
   "disabled",
   "data-task",
   "data-line",
+  "data-card",
 ];
 
 /** The only `<input>` markdown renders is a task item's disabled checkbox (markdown.ts): any
@@ -79,7 +80,7 @@ export function sanitizeMarkdownHtml(html: string): string {
     ALLOWED_URI_REGEXP: /^(?:https?:|mailto:)/i,
     // DOMPurify tests every allowed attribute outside its URI-safe list against
     // ALLOWED_URI_REGEXP, so these non-URL attributes would be dropped without this.
-    ADD_URI_SAFE_ATTR: ["target", "rel", "data-md", "data-lang", "data-attachment", "start", "type", "checked", "disabled", "data-task", "data-line"],
+    ADD_URI_SAFE_ATTR: ["target", "rel", "data-md", "data-lang", "data-attachment", "start", "type", "checked", "disabled", "data-task", "data-line", "data-card"],
     FORBID_ATTR: ["src", "srcset", "style"],
   });
 }

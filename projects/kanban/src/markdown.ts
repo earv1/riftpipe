@@ -1,5 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { taskTokens } from "./subtasks.ts";
+import { isValidRepo } from "./boardFormat.ts";
 
 export type ImageTarget =
   | { kind: "attachment"; name: string } // this card's attachments/<name>, shown from local bytes
@@ -50,13 +51,28 @@ export function defaultResolveImage(src: string): ImageTarget {
   return /^https?:/i.test(trimmed) ? { kind: "link", href: trimmed } : { kind: "text" };
 }
 
+/** What one rendering knows about the card's board. */
+export interface RenderEnv {
+  /** The board's GitHub repo (`owner/name`): `PR #123`, and commit hashes on a `Code:` line,
+   *  link to it. */
+  repo?: string | null;
+}
+
+/** A card id as the board writes it: `tk_` + 8 hex. */
+export const CARD_ID_RE = /^tk_[0-9a-f]{8}$/;
+
+/** In text (not code, not already a link): a card id; `PR #123`'s number; and, on a line that
+ *  starts with `Code:`, a commit hash (7–40 hex with a digit in it, so an all-letter word like
+ *  "defaced" isn't one). */
+const ARTIFACT_RE = /\b(tk_[0-9a-f]{8})\b|\b(PR ?)(#(\d+))\b|\b([0-9a-f]{7,40})\b/g;
+
 export interface RendererOptions {
   /** Mark each block with `data-line` (its first source line, 0-based), so a click in the
    *  rendered text can find its place in the source (the card view's click-to-edit). */
   sourceLines?: boolean;
 }
 
-export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions = {}): (src: string) => string {
+export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions = {}): (src: string, env?: RenderEnv) => string {
   const seen = new Set<string>();
   const byFence = new Map<string, MarkdownPlugin>();
 
@@ -117,6 +133,65 @@ export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions 
       }
     });
   });
+  // Artifact links: a card id opens that card (the card view wires `a.md-card-link`); with the
+  // board's repo, `PR #123` and a `Code:` line's commit hashes link to GitHub.
+  md.core.ruler.push("artifact_links", (state) => {
+    const repo = typeof state.env?.repo === "string" && isValidRepo(state.env.repo) ? state.env.repo : null;
+    for (const inline of state.tokens) {
+      if (inline.type !== "inline" || !inline.children) continue;
+      const lines = inline.content.split("\n");
+      let line = 0;
+      const isCodeLine = () => /^\s*Code:/.test(lines[line] ?? "");
+      let codeLine = isCodeLine();
+      let inLink = 0;
+      const out: typeof inline.children = [];
+      for (const t of inline.children) {
+        if (t.type === "softbreak" || t.type === "hardbreak") {
+          line++;
+          codeLine = isCodeLine();
+        }
+        if (t.type === "link_open") inLink++;
+        if (t.type === "link_close") inLink--;
+        if (t.type !== "text" || inLink > 0) {
+          out.push(t);
+          continue;
+        }
+        let last = 0;
+        const text = (s: string) => {
+          if (!s) return;
+          const tok = new state.Token("text", "", 0);
+          tok.content = s;
+          out.push(tok);
+        };
+        const link = (label: string, attrs: [string, string][], meta?: { card: string }) => {
+          const open = new state.Token("link_open", "a", 1);
+          open.attrs = attrs;
+          if (meta) open.meta = meta;
+          out.push(open);
+          text(label);
+          out.push(new state.Token("link_close", "a", -1));
+        };
+        for (const m of t.content.matchAll(ARTIFACT_RE)) {
+          const [whole, card, prWord, prRef, prNum, sha] = m;
+          const at = m.index;
+          if (card) {
+            text(t.content.slice(last, at));
+            link(card, [], { card });
+          } else if (prRef && repo) {
+            text(t.content.slice(last, at) + prWord);
+            link(prRef, [["href", `https://github.com/${repo}/pull/${prNum}`]]);
+          } else if (sha && repo && codeLine && /\d/.test(sha)) {
+            text(t.content.slice(last, at));
+            link(sha, [["href", `https://github.com/${repo}/commit/${sha}`]]);
+          } else continue;
+          last = at + whole.length;
+        }
+        if (last === 0) out.push(t);
+        else text(t.content.slice(last));
+      }
+      inline.children = out;
+    }
+  });
   md.renderer.rules.task_checkbox = (tokens, idx) => {
     const { index, done } = tokens[idx].meta as { index: number; done: boolean };
     return `<input type="checkbox" class="md-task-box" data-task="${index}"${done ? " checked" : ""} disabled> `;
@@ -163,6 +238,8 @@ export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions 
 
   md.renderer.rules.link_open = (tokens, idx) => {
     const t = tokens[idx];
+    const card = (t.meta as { card?: string } | null)?.card;
+    if (card && CARD_ID_RE.test(card)) return `<a class="md-card-link" data-card="${card}">`;
     const href = String(t.attrGet("href") ?? "");
     if (/^(https?:|mailto:)/i.test(href)) {
       return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer nofollow">`;
@@ -170,7 +247,7 @@ export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions 
     return `<a class="md-link-inert">`;
   };
 
-  return (src: string) => md.render(src);
+  return (src: string, env: RenderEnv = {}) => md.render(src, { ...env });
 }
 
 /** Where in `src` a click in rendered text lands: in the block starting at source line `line`,
