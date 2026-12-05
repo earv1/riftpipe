@@ -25,6 +25,14 @@ Deno.test("getBoard — a project with no board.md yet is the default board, tit
   assert.equal(fs.files.size, 0);
 });
 
+Deno.test("getBoard — the repo board.md names (null without one); a rename keeps the repo line", async () => {
+  const { fs, b } = mk({ "alpha/board.md": "# Alpha\n\nrepo: earv1/riftpipe\n\n- Todo\n" });
+  assert.equal((await b.getBoard("alpha")).repo, "earv1/riftpipe");
+  await b.renameBoard("alpha", "Alpha 2");
+  assert.equal(fs.files.get("alpha/board.md"), "# Alpha 2\n\nrepo: earv1/riftpipe\n\n- Todo\n");
+  assert.equal((await b.getBoard("beta")).repo, null);
+});
+
 Deno.test("getAllBoards — every project, loaded, with its project set", async () => {
   const { b } = mk();
   await b.initBoard("alpha", "Alpha App");

@@ -148,9 +148,9 @@ export function createBoard(deps: BoardDeps) {
   }
 
   async function getBoard(project: string): Promise<Board> {
-    const { title, columns } = parseBoardMd(await boardText(project));
+    const { title, columns, repo } = parseBoardMd(await boardText(project));
     const { cards, leftovers } = await allCards(project, columns);
-    return { title, columns, cards, leftovers };
+    return { title, columns, repo, cards, leftovers };
   }
 
   async function getCard(project: string, id: string): Promise<Card | null> {

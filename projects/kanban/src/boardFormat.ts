@@ -41,6 +41,8 @@ export interface Comment {
 export interface Board {
   title: string;
   columns: string[];
+  /** The board's GitHub repo (`owner/name`, from board.md's `repo:` line), or null. */
+  repo: string | null;
   cards: Card[];
   /** Ids of `tickets/<id>/` dirs that hold files but whose `card.md` is DELETED (tombstoned): a
    *  deleted card whose other files a concurrent edit kept (edit beats delete, per file). Shown
@@ -91,18 +93,28 @@ export function firstHeading(text: string): string | null {
   return null;
 }
 
-/** Parse `board.md` → title + ordered columns. Robust to a missing/blank file. */
-export function parseBoardMd(text: string): { title: string; columns: string[] } {
+/** A GitHub repository, `owner/name`, as GitHub allows them. */
+export function isValidRepo(s: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/.test(s) && !/\/\.{1,2}$/.test(s);
+}
+
+/** Parse `board.md` → title, ordered columns, and the board's GitHub repo: an optional
+ *  `repo: owner/name` line (null when absent or not a valid repo). Robust to a missing/blank file.
+ *  Every other line is ignored, so older versions skip the `repo:` line. */
+export function parseBoardMd(text: string): { title: string; columns: string[]; repo: string | null } {
   const title = firstHeading(text) ?? "Board";
   const columns: string[] = [];
+  let repo: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.replace(/\s+$/, "");
     if (line.startsWith("- ")) {
       const c = line.slice(2).trim();
       if (c) columns.push(c);
     }
+    const r = /^repo:\s*(\S+)$/.exec(line);
+    if (repo === null && r && isValidRepo(r[1])) repo = r[1];
   }
-  return { title, columns };
+  return { title, columns, repo };
 }
 
 /** Serialize title + columns → `board.md` text. */
