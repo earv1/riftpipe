@@ -2017,17 +2017,19 @@ mod tests {
         }
     }
 
-    /// A safety-net rescan is one burst of about the file count, then quiet again.
+    /// A safety-net rescan is one burst of about the file count, then quiet again. The interval
+    /// passing is simulated by backdating `last_full`, not slept: on a loaded machine seeding the
+    /// 150 files alone can outlast a short real interval.
     #[test]
     fn safety_net_rescan_runs_once_per_interval() {
         let d = ticket_board("safety-net", 50);
         let mut p = TreePeer::new();
         p.seed(&d);
-        p.safety_scan = Duration::from_millis(150);
+        p.safety_scan = Duration::from_secs(SAFETY_SCAN_SECS);
         assert!(p.periodic(&d).is_empty());
         assert_eq!(p.scanned_files(), 0);
-        std::thread::sleep(Duration::from_millis(200));
         std::fs::write(d.join("tickets/tk_0/card.md"), "# missed by the watcher\n").unwrap();
+        p.last_full = std::time::Instant::now().checked_sub(p.safety_scan).expect("two minutes of uptime");
         let found = p.periodic(&d);
         assert!(text_origin(&found, "tickets/tk_0/card.md").is_some(), "the rescan finds the edit");
         assert_eq!((p.scanned_files(), p.stat_checks()), (150, 150), "one read and one stat per file");
