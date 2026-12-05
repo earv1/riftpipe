@@ -1,43 +1,5 @@
-:root {
-  --bg: #f4f5f7;
-  --panel: #ebecf0;
-  --card: #ffffff;
-  --border: #dfe1e6;
-  --border-strong: #c3c8ce;
-  --text: #172b4d;
-  --muted: #56637a;
-  --accent: #0052cc;
-  --accent-hover: #0747a6;
-  --on-accent: #ffffff;
-  --link: #0052cc;
-  --focus: #0052cc;
-  --success: #0b6b3a;
-  --success-bg: #e6f4ea;
-  --warning: #7a4d00;
-  --warning-bg: #fff4e5;
-  --warning-border: #f0d9b5;
-  --danger: #b3261e;
-  --danger-bg: #fdecea;
-  --danger-border: #f5c6c0;
-  --info: #0b57d0;
-  --info-bg: #e4ebf9;
-  --tag-text: #253858;
-  --code-bg: #ebecf0;
-  --hl-keyword: #cf222e;
-  --hl-string: #0a3069;
-  --hl-number: #0550ae;
-  --hl-title: #6f42c1;
-  --hl-comment: #57606a;
-  --hl-attr: #953800;
-  --shadow: rgba(9, 30, 66, 0.15);
-  --shadow-strong: rgba(9, 30, 66, 0.25);
-  --backdrop: rgba(9, 30, 66, 0.5);
-  --canvas: #ffffff;
-  --project-fill-l: 42%;
-  --project-text-l: 42%;
-  --on-project: #ffffff;
-}
-
+/* Theme tokens (--bg, --panel, --card, …) come from themeCss() (src/themes.ts), installed as
+   <style id="theme-tokens"> in <head> by installThemes() before the app renders. */
 * {
   box-sizing: border-box;
 }
