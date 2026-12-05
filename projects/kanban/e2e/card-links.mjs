@@ -258,6 +258,29 @@ try {
     await noSecret(a, ticket);
   });
 
+  await step("13 a card opened while a pasted link waits (Add-board dialog): its URL doesn't copy the link", async () => {
+    // A board this device doesn't have, proposed as alpha (taken): the dialog asks for a label.
+    const rand = [...crypto.getRandomValues(new Uint8Array(32))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    const pasted = rand + ticket.slice(64, 128) + "00";
+    await a.goto(`${base}?b=alpha`, { waitUntil: "load" });
+    await hasTitle(a, "c1");
+    await a.evaluate((t) => { location.hash = t; }, pasted);
+    await a.waitForSelector(".add-board-dialog", { timeout: TIMEOUT });
+    // The board behind the dialog (keyboard users reach it): open a card from it.
+    await a.locator(".card .title-link", { hasText: "c1" }).dispatchEvent("click");
+    await a.waitForFunction(() => new URLSearchParams(location.search).has("card"), null, { timeout: TIMEOUT });
+    const set = await a.evaluate(() => globalThis.__urlsSet);
+    const bad = set.filter((u) => u.includes(pasted));
+    if (bad.length) throw new Error(`opening a card copied the pasted link into the URL: ${bad.join(" | ")}`);
+    await a.locator(".drawer-close").click();
+    await drawerClosed(a);
+    await a.locator(".add-board-cancel").click();
+    await a.waitForSelector(".add-board-dialog", { state: "detached", timeout: TIMEOUT });
+    await noSecret(a, pasted);
+    const listed = await a.locator(".board-select option").evaluateAll((os) => os.map((o) => o.value).filter((v) => v.startsWith("b:")));
+    if (listed.join() !== "b:alpha") throw new Error(`a cancelled link was added: ${listed.join()}`);
+  });
+
   if (dialogs.length) throw new Error(`unexpected dialogs: ${dialogs.join(" | ")}`);
   if (errors.length) throw new Error(`page errors: ${errors.join(" | ")}`);
   console.log("OK card-links");

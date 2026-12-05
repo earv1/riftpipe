@@ -97,6 +97,11 @@ const WS_BOARD = "board";
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
 export function App() {
+  // The ws transport (native bridge) puts a signaling room in the hash, and every URL the app
+  // writes keeps it. In iroh mode a hash is a board link (its secret) on its way out of the
+  // address bar: a URL the app writes never copies it.
+  const wsMode = transport() === "ws";
+  const keptHash = () => (wsMode ? location.hash : "");
   const [theme, setThemeSig] = createSignal<ThemeChoice>(parseThemeChoice(localStorage.getItem(THEME_KEY)));
   const setTheme = (c: ThemeChoice) => { setThemeSig(c); localStorage.setItem(THEME_KEY, c); applyTheme(c, document.documentElement); };
   const [board, setBoard] = createStore<{
@@ -127,7 +132,7 @@ export function App() {
     setOpen(c);
     const search = cardSearch(location.search, c);
     if (search === location.search) return;
-    const url = location.pathname + search + location.hash;
+    const url = location.pathname + search + keptHash();
     if (c !== null && !wasOpen && !replace) history.pushState(null, "", url);
     else history.replaceState(null, "", url);
   };
@@ -276,7 +281,6 @@ export function App() {
   // board's secret): a link arriving in the hash (a first join, an invite) is stored, then dropped
   // from the URL. The ws transport (native bridge) puts a signaling room in the hash, not a link:
   // no list, one unlisted board, and the hash stays.
-  const wsMode = transport() === "ws";
   const [boardList, setBoardList] = createSignal<BoardList>(emptyList());
   /** Change the stored list: re-read first (another tab may have changed it), save, show. */
   const updateBoards = (f: (l: BoardList) => BoardList): BoardList => {
@@ -379,7 +383,7 @@ export function App() {
   const navigate = (next: View) => {
     void flushPendingEdits();
     setMissingBoard(null);
-    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + location.hash);
+    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + keptHash());
     setView(next);
     setOpen(null);
     pendingCard = null;
@@ -613,7 +617,7 @@ export function App() {
     const c = parseCardParam(location.search);
     pendingCard = c !== null && c.project === slug ? c : null;
     if (pendingCard === null && new URLSearchParams(location.search).has("card")) {
-      history.replaceState(null, "", location.pathname + cardSearch(location.search, null) + location.hash);
+      history.replaceState(null, "", location.pathname + cardSearch(location.search, null) + keptHash());
     }
   };
 
@@ -1254,7 +1258,7 @@ export function App() {
           readOnly={readOnly}
           links={{
             repo: board.repoOf[c.project] ?? null,
-            cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + location.hash,
+            cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + keptHash(),
             openCard: (id) => showCard({ project: c.project, id }),
           }}
           shareLink={wsMode ? undefined : cardShareLink(location.href, c.project, c.id)}
