@@ -80,6 +80,27 @@ Deno.test("addSubtask — a new section when there's none, else after the sectio
   assert.throws(() => addSubtask("", "  "));
 });
 
+Deno.test("subtasks in CRLF and lone-CR text — lines counted as markdown-it counts them, separators kept on edit", () => {
+  for (const eol of ["\r\n", "\r"]) {
+    const name = JSON.stringify(eol);
+    const desc = ["Intro", "", "## Subtasks", "", "- [ ] one", "- [x] two", "", "## Notes", "", "n"].join(eol);
+    assert.deepEqual(parseSubtasks(desc), [
+      { line: 4, done: false, text: "one" },
+      { line: 5, done: true, text: "two" },
+    ], name);
+    assert.deepEqual(subtaskProgress(desc), { done: 1, total: 2 }, name);
+    assert.equal(setSubtaskDone(desc, 0, true), desc.replace("- [ ] one", "- [x] one"), name);
+    assert.equal(setSubtaskDone(desc, 1, false), desc.replace("- [x] two", "- [ ] two"), name);
+    assert.equal(addSubtask(desc, "three"), desc.replace(`- [x] two${eol}`, `- [x] two${eol}- [ ] three${eol}`), name);
+    assert.equal(addSubtask(`Text${eol}`, "a"), `Text${eol}${eol}## Subtasks${eol}${eol}- [ ] a`, name);
+    assert.equal(addSubtask(`## Subtasks${eol}${eol}To do:${eol}${eol}## Next`, "a"), `## Subtasks${eol}${eol}To do:${eol}${eol}- [ ] a${eol}${eol}## Next`, name);
+  }
+  // Mixed separators: each kept where it was; the item after a lone CR is still found.
+  const mixed = "a\r\n- [ ] one\r- [ ] two\nend";
+  assert.equal(parseSubtasks(mixed).length, 2);
+  assert.equal(setSubtaskDone(mixed, 1, true), "a\r\n- [ ] one\r- [x] two\nend");
+});
+
 Deno.test("findSubtask — a 1-based number, an exact text, else a unique substring", () => {
   const items = parseSubtasks("- [ ] write docs\n- [ ] write tests\n- [x] Ship");
   assert.equal(findSubtask(items, "2"), 1);

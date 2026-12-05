@@ -1,5 +1,5 @@
 import MarkdownIt from "markdown-it";
-import { taskTokens } from "./subtasks.ts";
+import { LINE_BREAK, taskTokens } from "./subtasks.ts";
 
 export type ImageTarget =
   | { kind: "attachment"; name: string } // this card's attachments/<name>, shown from local bytes
@@ -178,11 +178,13 @@ export function createRenderer(plugins: MarkdownPlugin[], opts: RendererOptions 
  *  `after` (its text from the click), else the block's start. Approximate by design: markup
  *  between the two (escapes, emphasis) can make it miss, and then the block start is close. */
 export function sourceCaret(src: string, line: number, before: string, after: string): number {
+  // Lines counted as markdown-it counts them (`\r\n`, a lone `\r`, `\n`), like `data-line`.
+  const breaks = new RegExp(LINE_BREAK.source, "g");
   let start = 0;
   for (let i = 0; i < line; i++) {
-    const nl = src.indexOf("\n", start);
-    if (nl < 0) return src.length;
-    start = nl + 1;
+    const m = breaks.exec(src);
+    if (!m) return src.length;
+    start = m.index + m[0].length;
   }
   const b = before.slice(-32);
   if (b) {
