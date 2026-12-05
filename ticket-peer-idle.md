@@ -206,3 +206,62 @@ Probe semantics: the per-board lock is held only while that board's mesh session
 window in which the old file existed. `boards run` restarts a failed session after 10 s. Keep
 `periodSeconds × failureThreshold` ≥ ~30 s on the per-board probe, or use the `boards run` form
 for liveness, which stays held across session restarts.
+
+## Step 3 — explained: the socket churn is iroh's own traffic plus our rejoin loop (no code change)
+**How measured.** There is no strace on macOS, so a `DYLD_INSERT_LIBRARIES` shim around
+`socket`/`connect`/`sendto` logged every call of a debug `riftpipe boards run`, decoding the
+query name of each :53 packet. Scenario 1: a restricted host alone for 150 s with an empty peer
+book. Scenario 2: a host whose joiner synced and was then `kill -9`'d, so the host has a
+2-entry peer book and no neighbours, observed for 120 s. riftpipe opens no HTTP client of its
+own in the default `--discovery n0` mode (the board-record task only runs in `dht|both`), so
+every socket below comes from the iroh endpoint. Each board in `boards run` has its own
+endpoint, so hal pays all of this twice.
+
+| Source | Cadence | New sockets each time | Ours? |
+|---|---|---|---|
+| iroh re-STUN (`socket.rs` `new_re_stun_timer`): the portmapper probe = netdev's default-interface UDP `connect` to 10.254.254.254:1, a UPnP SSDP socket (3 `sendto` to 239.255.255.250:1900), on Linux also PCP/NAT-PMP to the gateway (:5351) | every 20–26 s | 2 (macOS) to ~4 (Linux) | no |
+| relay hostname A/AAAA lookups (`use1-1/usw1-1/euc1-1/aps1-1.relay.n0.iroh.link.`, FQDNs so no k8s search expansion; TTL ~300 s) | ~5 min per name | 1 UDP per query | no |
+| full net_report (`FULL_REPORT_INTERVAL` 5 min, or after a link change): HTTPS latency probes, 3 TCP connects per relay per family, plus the captive-portal check on :80 | 5 min | ~20 TCP | no |
+| pkarr republish of our address to `dns.iroh.link` (`DEFAULT_REPUBLISH_INTERVAL`) | 5 min | 1 TCP | no |
+| **mesh rejoin** (`mesh::run` `rejoin_tick` → `Rejoin`, backoff 1→16 s, `REJOIN_MAX_MS`): while the board has **no neighbours**, re-dial the bootstrap + every id in `.riftpipe-peers` (cap 16). Each dial runs iroh's address lookup: a UDP DNS TXT query for `_iroh.<z32>.dns.iroh.link.` (TTL 30 s; NXDOMAIN isn't cached because n0's resolver sets no `negative_max_ttl`) and an HTTPS pkarr resolve to dns.iroh.link (49.13.207.244:443, a new TCP connection once the server has closed the idle one) | every 16 s, only while alone | ~1 TCP + up to 1 UDP per remembered peer | **yes** |
+
+Scenario 2 per 15 s: about 9 sockets while re-joining (5 DNS, 2 TCP to :443, the 2 portmapper
+sockets), against 2–3 in the same windows of scenario 1. The 14 DNS queries in 120 s were all
+the two dead peers' `_iroh` names. Scenario 1 also showed one ~400-socket burst a minute
+(macOS interface enumeration plus a full report after netwatch saw route-socket churn, likely
+Tailscale). That burst didn't occur in scenario 2 on the same machine and doesn't apply to a
+pod.
+
+**What hal is most likely seeing.** A native joiner binds a fresh endpoint key every session
+(`JoinOpts::secret_key: None`), so each restart of a joining `boards run` (the Mac's launch
+agent, or any 10 s session restart) leaves one more dead id in the host's `.riftpipe-peers`,
+up to 16. Browsers keep their key (`load_or_create_secret_key`). With nobody connected, the
+host re-dials all 16 every 16 s: ~16 DNS sockets per ~32 s (TXT TTL 30 s, NXDOMAIN uncached)
+plus a TCP+TLS connect per rejoin, per board. On Linux, `sendto`/`recvfrom` also count the TLS
+writes and reads on those connections (std's `send`/`recv`). That fits 44 `socket()` in one
+30 s sample, and nothing in the 15 s sample taken while a device was connected (rejoin stops
+at the first neighbour). Not caused by: per-request HTTP clients, or a DNS lookup per
+heartbeat in riftpipe code (it has neither).
+
+**To confirm on hal:**
+```
+P=$(pgrep -x riftpipe)
+for d in /data/boards/*/; do echo "$d $(( ($(stat -c %s $d.riftpipe-peers 2>/dev/null || echo 33) - 33) / 32 )) remembered peers"; done
+kubectl -n riftboard logs deploy/riftboard -c peer --since=2m | grep -c 're-joining'   # >0 = the rejoin loop is running
+sudo timeout 60 strace -f -e trace=socket,connect,sendto -p $P 2>&1 | grep -oE 'sin_port=htons\([0-9]+\), sin_addr=inet_addr\("[^"]+"\)' | sort | uniq -c | sort -rn
+```
+Port 53 plus `49.13.207.244:443` at a 16 s rhythm means the rejoin loop. 1900/5351 plus
+10.254.254.254 every 20–26 s is the portmapper.
+
+**Possible changes, not made (each needs a product call):**
+1. *Rejoin (ours, the big one).* Have a host back off to minutes after a few failed rounds,
+   or not re-dial book peers at all, since joiners re-dial the host themselves (it's their
+   bootstrap). Alternatively, give native joiners a persisted endpoint key, as browsers have,
+   so the book holds a handful of real devices instead of 16 dead session ids. The trade-off
+   is reconnect latency after a host restart while joiners stay up.
+2. *Portmapper.* `Endpoint::builder(..).portmapper_config(PortmapperConfig::Disabled)` behind a
+   setting for server installs: a pod network has no UPnP/PCP gateway, so the probe is pure
+   cost there (2–4 sockets per board every 20–26 s). Home hosts behind a UPnP router would lose
+   direct-path port mappings if it were disabled by default.
+3. *Everything else* (relay DNS at TTL, the 5 min full report and pkarr republish) is iroh's
+   expected relay/NAT upkeep: ~25 sockets per board per 5 min. Leave it.
