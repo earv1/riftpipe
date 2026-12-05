@@ -108,6 +108,10 @@ pub fn board_fingerprint(secret: &[u8; 32]) -> String {
 pub const HOST_FILE: &str = ".riftpipe-host";
 /// `<dir>/.riftpipe-peers`: postcard `PeerBook` (peers seen on this board).
 pub const PEERS_FILE: &str = ".riftpipe-peers";
+/// `<dir>/.riftpipe-endpoint`: a joiner's iroh secret key (hex), so every session on this
+/// dir dials out as the same EndpointId — as a browser keeps `riftpipe:iroh_sk`. Without it
+/// each restart is a new id, and the host's peer book fills with dead ones.
+pub const ENDPOINT_KEY_FILE: &str = ".riftpipe-endpoint";
 
 fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -309,6 +313,23 @@ pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::ident
     Ok(key)
 }
 
+/// A joiner's persisted iroh identity for `dir` (`<dir>/`[`ENDPOINT_KEY_FILE`]), or a freshly
+/// minted one stored there: owner-only, sealed when `dir` holds the `secrets::MARKER_FILE`
+/// (like `.device`). A dot-file, so it never syncs. A file that exists but can't be read (a
+/// sealed one that won't open) is an error, never minted over.
+pub fn load_or_create_endpoint_key(dir: &Path) -> std::io::Result<SecretKey> {
+    use crate::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
+    let path = dir.join(ENDPOINT_KEY_FILE);
+    if let Some(bytes) = read_secret_file(&path)? {
+        if let Some(k) = std::str::from_utf8(&bytes).ok().and_then(|hex| parse_hex32(hex.trim())) {
+            return Ok(SecretKey::from_bytes(&k));
+        }
+    }
+    let sk = SecretKey::generate();
+    write_secret_file(&path, hex32(&sk.to_bytes()).as_bytes(), is_sealed_dir(dir))?;
+    Ok(sk)
+}
+
 /// `boards host --access <mode>`: found the board whose `<dir>/.riftpipe-host` was just
 /// minted — persist what a first `connect --accept --access <mode>` start persists: this
 /// `.device` as founder (Admin), the access setting, epoch 1, and the auth mark. The first
@@ -396,7 +417,7 @@ pub fn save_peer_book(dir: &Path, book: &PeerBook) {
     }
 }
 
-/// A joined gossip mesh for one shared tree: our endpoint (fresh identity),
+/// A joined gossip mesh for one shared tree: our endpoint (persisted or fresh identity),
 /// the spawned router, the split topic handles, and the frame cipher.
 pub struct MeshConn {
     endpoint: Endpoint,
@@ -554,10 +575,19 @@ pub async fn join_and_run_with(
 ) -> Result<()> {
     let host_id = host_addr.id;
     let topic = topic_from_secret(&secret);
+    // The same EndpointId every session, so the host's book keeps one live id for us.
+    // Unreadable (e.g. a sealed key whose keystore is unavailable): a one-off key, file kept.
+    let secret_key = match load_or_create_endpoint_key(dir) {
+        Ok(sk) => sk,
+        Err(e) => {
+            eprintln!("[mesh] {}/{ENDPOINT_KEY_FILE}: {e} — joining with a one-off endpoint id", dir.display());
+            SecretKey::generate()
+        }
+    };
     let conn = MeshConn::join_with(JoinOpts {
         secret,
         bootstrap: Some(host_addr),
-        secret_key: None,
+        secret_key: Some(secret_key),
         peers: load_peer_book(dir, topic),
         discovery,
     })
@@ -1537,6 +1567,68 @@ mod tests {
         assert!(raise_auth_mark(&board, 9).is_err());
         assert!(drop_auth_mark(&board).is_err(), "a host file that won't open is an error");
         assert_eq!(std::fs::read(&host).unwrap(), before, "never minted over");
+
+        for (k, v) in prev {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        reset_cache();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A joiner's endpoint key persists per dir: the same id every session, owner-only, sealed
+    /// in a sealed dir (like `.device`), and a sealed key that won't open is an error, never
+    /// minted over.
+    #[test]
+    fn a_joiners_endpoint_key_persists_per_dir_with_the_secrets_rules() {
+        use crate::secrets::{reset_cache, seal_dir, SEALED_PREFIX};
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev: Vec<_> = ["RIFTPIPE_KEYSTORE", "RIFTPIPE_CONFIG_DIR"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        let d = dir("endpoint-key");
+        std::env::set_var("RIFTPIPE_KEYSTORE", "file");
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("cfg"));
+        reset_cache();
+
+        // Plain dir: hex, 0600, stable.
+        let plain = d.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let k1 = load_or_create_endpoint_key(&plain).unwrap();
+        let k2 = load_or_create_endpoint_key(&plain).unwrap();
+        assert_eq!(k1.public(), k2.public(), "a rejoin reuses the endpoint id");
+        let path = plain.join(ENDPOINT_KEY_FILE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), hex32(&k1.to_bytes()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let other = d.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_ne!(load_or_create_endpoint_key(&other).unwrap().public(), k1.public(), "one key per board dir");
+
+        // Sealing an existing dir seals the key in place; it still opens to the same id.
+        seal_dir(&plain).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with(SEALED_PREFIX));
+        assert_eq!(load_or_create_endpoint_key(&plain).unwrap().public(), k1.public());
+        // A sealed dir mints it sealed.
+        let sealed = d.join("sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        seal_dir(&sealed).unwrap();
+        let ks = load_or_create_endpoint_key(&sealed).unwrap();
+        let sealed_path = sealed.join(ENDPOINT_KEY_FILE);
+        assert!(std::fs::read_to_string(&sealed_path).unwrap().starts_with(SEALED_PREFIX), "minted sealed");
+        assert_eq!(load_or_create_endpoint_key(&sealed).unwrap().public(), ks.public());
+        // Another master key: an error, and the file is left as it was.
+        let before = std::fs::read(&sealed_path).unwrap();
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("other-cfg"));
+        reset_cache();
+        assert!(load_or_create_endpoint_key(&sealed).is_err());
+        assert_eq!(std::fs::read(&sealed_path).unwrap(), before, "never minted over");
 
         for (k, v) in prev {
             match v {

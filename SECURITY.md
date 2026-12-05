@@ -490,6 +490,15 @@ same board. None of it ever syncs (dot-paths are machine-local):
   `boards run` resumes it like any restart. It founds only a host file it just
   minted, never one already in the dir: an existing board without a trust log
   stays refused.
+- **`<dir>/.riftpipe-endpoint`** (CLI joiner: `connect <link> <dir>`, `boards join`)
+  holds the joiner's iroh secret key, so every session on that dir dials out as
+  the same EndpointId, as a browser keeps `riftpipe:iroh_sk`. It is not a board
+  secret and grants no access to the board (the link does; on a restricted board
+  the `.device` key does), but whoever reads it can impersonate this device's
+  endpoint address to peers. It is handled like `.device`: mode `0600`, sealed in
+  a sealed dir (`boards`-managed), and a sealed copy that won't open is an error,
+  never minted over (that session joins with a one-off id). Deleting it just
+  gives the next session a new id.
 - **`<dir>/.riftpipe-sync/<hex topic>/auth.state`** (restricted CLI host or joiner):
   - It holds the trust log and the epoch announces this peer accepted, **never
     a raw epoch key**. Wraps are ciphertext to each recipient, and this device

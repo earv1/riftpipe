@@ -429,13 +429,14 @@ fn ticket_sidecar(dir: &Path) -> Option<PathBuf> {
     Some(dir.with_file_name(sidecar))
 }
 
-/// Make `dir` sealed: for each of `.riftpipe-host`, `.device` in `dir` and the `<dir>.ticket`
+/// Make `dir` sealed: for each of `.riftpipe-host`, `.device`, `.riftpipe-endpoint` in `dir` and the `<dir>.ticket`
 /// sidecar that exists in plaintext, write the sealed copy to `<file>.sealed-tmp`, read it back,
 /// unseal, compare, rename over the file; then create MARKER_FILE. Idempotent.
 pub fn seal_dir(dir: &Path) -> io::Result<()> {
     let files = [
         Some(dir.join(crate::sync::mesh::HOST_FILE)),
         Some(dir.join(DEVICE_FILE)),
+        Some(dir.join(crate::sync::mesh::ENDPOINT_KEY_FILE)),
         ticket_sidecar(dir),
     ];
     for path in files.into_iter().flatten() {
@@ -635,6 +636,8 @@ mod tests {
         std::fs::write(&host, &host_text).unwrap();
         let ticket = env.root.join("alpha.ticket");
         std::fs::write(&ticket, "0123abcd").unwrap();
+        let endpoint = dir.join(crate::sync::mesh::ENDPOINT_KEY_FILE);
+        std::fs::write(&endpoint, "ef".repeat(32)).unwrap();
         assert!(!is_sealed_dir(&dir));
 
         seal_dir(&dir).unwrap();
@@ -642,6 +645,8 @@ mod tests {
         assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX));
         assert_eq!(read_secret_file(&host).unwrap().unwrap(), host_text.as_bytes());
         assert_eq!(read_secret_file(&ticket).unwrap().unwrap(), b"0123abcd");
+        assert!(std::fs::read_to_string(&endpoint).unwrap().starts_with(SEALED_PREFIX));
+        assert_eq!(read_secret_file(&endpoint).unwrap().unwrap(), "ef".repeat(32).as_bytes());
         assert!(!dir.join(DEVICE_FILE).exists(), "a missing file stays missing");
         assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         #[cfg(unix)]

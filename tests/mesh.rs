@@ -1843,3 +1843,68 @@ fn cli_host_and_joiner_never_log_the_ticket() {
         std::fs::remove_file(l).ok();
     }
 }
+
+/// A native joiner keeps its endpoint key in `<dir>/.riftpipe-endpoint`, so a rejoin (a
+/// restarted `connect` / `boards run` session) dials out as the SAME EndpointId: the host's
+/// peer book keeps one live id for it instead of one dead id per session, and the rejoined
+/// session still catches up on what changed while it was away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
+    use riftpipe::sync::mesh::ENDPOINT_KEY_FILE;
+    let dh = dir("rejoin-id-host");
+    let dj = dir("rejoin-id-joiner");
+    std::fs::write(dh.join("a.md"), "# a\n").unwrap();
+    let secret = riftpipe_core::crypto::generate_secret();
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let host = MeshConn::join(secret, None).await.expect("host join");
+    let addr = dialable_addr(&host).await;
+    let (tx_h, mut rx_h) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    tx_h.send(dh.join("a.md")).unwrap();
+    let dh_task = dh.clone();
+    let host_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(host, &dh_task, &mut peer, &mut rx_h, false).await;
+    });
+
+    let session = |n: u8| {
+        let (dj, addr) = (dj.clone(), addr.clone());
+        tokio::spawn(async move {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+            let mut peer = TreePeer::new();
+            let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dj, &mut peer, &mut rx, false).await;
+            n
+        })
+    };
+    let host_book = || load_peer_book(&dh, topic).ids().to_vec();
+
+    let s1 = session(1);
+    wait_for(&[dj.join("a.md")], "first session syncs").await;
+    let key_file = dj.join(ENDPOINT_KEY_FILE);
+    let key1 = std::fs::read(&key_file).expect("the joiner persisted its endpoint key");
+    tokio::time::timeout(BUDGET, async {
+        while host_book().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("host never noted the joiner");
+    let first_id = host_book();
+    assert_eq!(first_id.len(), 1);
+    s1.abort();
+    let _ = s1.await;
+
+    // A change while the joiner is away, then the joiner comes back on the same dir.
+    std::fs::write(dh.join("gap.md"), "# made while away\n").unwrap();
+    tx_h.send(dh.join("gap.md")).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let s2 = session(2);
+    wait_for(&[dj.join("gap.md")], "the rejoined session catches up").await;
+    assert_eq!(std::fs::read(&key_file).unwrap(), key1, "the key file isn't re-minted");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host_book(), first_id, "one id for the joiner across sessions, not one per session");
+
+    s2.abort();
+    host_task.abort();
+    std::fs::remove_dir_all(&dh).ok();
+    std::fs::remove_dir_all(&dj).ok();
+}
