@@ -114,8 +114,10 @@ sense to do it, not strict priority.
     `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7); a native joiner keeps its endpoint
     key in `<dir>/.riftpipe-endpoint`, so its id survives restarts.
   - *Host finds its joiners (D3):* a restarted host dials its PeerBook at subscribe
-    time, and every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided
-    reconnect still pulls the other side's gap edits.
+    time — natively at each joiner's last-known address (relay + up to 3 IPs, kept in
+    the book and seeded into the address lookup), so no n0 DNS lookup is needed — and
+    every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided reconnect still
+    pulls the other side's gap edits.
   - *Swapped-connection re-Join (removed):* up to iroh-gossip 0.101 a peer that
     restarted under the same key and re-dialed within the QUIC idle timeout never
     got a NeighborUp: gossip swapped the connection in silently, and a stale

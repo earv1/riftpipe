@@ -410,14 +410,10 @@ fn prune_peer_book(dir: &Path, book: &mut PeerBook, now_s: u64, max_age_s: Optio
     }
 }
 
-/// Persist `book` (tmp + rename), ignoring errors — a missed save just means
-/// fewer remembered peers to re-dial next time.
+/// Persist `book` owner-only ([`write_owner_only`]: it holds peers' IP addresses),
+/// ignoring errors — a missed save just means fewer remembered peers to re-dial next time.
 pub fn save_peer_book(dir: &Path, book: &PeerBook) {
-    let path = dir.join(PEERS_FILE);
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    if std::fs::write(&tmp, book.encode()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_owner_only(&dir.join(PEERS_FILE), &book.encode());
 }
 
 /// Add every book peer's last-known address to `lookup`, so dialing it needs no
@@ -1754,6 +1750,12 @@ mod tests {
         let loaded = load_peer_book(&d, topic_a);
         assert_eq!(loaded.ids(), book.ids());
         assert_eq!(loaded.addr([9u8; 32]), Some(&[1u8, 2, 3][..]), "the address is kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join(PEERS_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the book (peer IPs) is owner-only");
+        }
 
         let other = load_peer_book(&d, topic_b);
         assert!(other.ids().is_empty(), "a different topic's book is empty");

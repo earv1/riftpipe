@@ -260,7 +260,10 @@ silently by iroh-gossip (no NeighborDown/Up on our side); the restarted side's
 `Join` is answered (iroh-gossip ≥ 0.102), so it gets its NeighborUp and sends
 that `Hello`. A host nobody is connected to backs off its re-dials to 5 min (its
 joiners re-dial it every ≤16 s), and the native peer book drops ids unseen for 7
-days. Policy (backoff, peer book, link state) lives in `core::reconnect`;
+days. The native book also keeps each direct neighbor's last-known address (relay
++ up to 3 IPs) and seeds the endpoint's address lookup from it on start and on
+each re-dial: a restarted host binds a new port, so its joiners' memory of it is
+stale, but it reaches them at their remembered addresses without n0 DNS. Policy (backoff, peer book, link state) lives in `core::reconnect`;
 both drivers (`src/sync/mesh.rs`, `web/src/gossip.rs`) apply it.
 
 **Anti-entropy.** Between reconnects, any broadcast gossip drops is repaired
@@ -282,7 +285,7 @@ sequenceDiagram
     Note over J,H: synced on the board's topic · each side's PeerBook notes the other
     Note over H: H reloads / restarts — J keeps editing (gap edits)
     Note over H: restore the Syncer from .riftpipe-sync records<br/>(same CRDT history + LWW versions) · same key ⇒ same EndpointId · same secret ⇒ same topic
-    H->>J: subscribe with its PeerBook ⇒ dial J by id
+    H->>J: subscribe with its PeerBook ⇒ dial J at its remembered address
     Note over J: gossip silently swaps in H's new connection<br/>(no NeighborDown/Up on J)
     J->>H: Neighbor (reply to H's Join) ⇒ NeighborUp on H
     H->>J: Hello, swarm-wide (version vectors + LWW inventory) + full_state
