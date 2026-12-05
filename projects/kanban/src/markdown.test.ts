@@ -147,6 +147,12 @@ Deno.test("sourceCaret — after the text before the click, else before the text
   assert.equal(sourceCaret("a x\n\na x", 2, "a", " x"), 6);
   assert.equal(sourceCaret(src, 2, "zzz", "qqq"), src.indexOf("Some"));
   assert.equal(sourceCaret(src, 99, "a", ""), src.length);
+  // Lines end at CRLF, a lone CR or LF, as markdown-it's line numbers count them.
+  for (const eol of ["\r\n", "\r"]) {
+    const text = ["# Title", "", "Some text", "", "- item one"].join(eol);
+    assert.equal(sourceCaret(text, 4, "item", " one"), text.indexOf(" one"), JSON.stringify(eol));
+    assert.equal(sourceCaret(text, 2, "zzz", "qqq"), text.indexOf("Some"), JSON.stringify(eol));
+  }
 });
 
 Deno.test("artifact links — a card id becomes a card link anywhere in text, never in code or inside a link", () => {

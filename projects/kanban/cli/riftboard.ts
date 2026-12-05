@@ -43,7 +43,7 @@ write (need --author / RIFTBOARD_AUTHOR):
          [--append TEXT | --append-file F | --append-stdin] [--section HEADING]
          [--add-tag T]… [--remove-tag T]… [--groomed | --ungroomed] [--column C] [--done | --open]
   move <board> <id> <column>
-  done <board> <id>     reopen <board> <id>   move into the Done column / from it to the first column
+  done <board> <id>     reopen <board> <id>   move into the Done column / from it to the first other column
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
   comment <board> <id> (<text> | --file F | --stdin)
   subtask <board> <id> add <text>         add an open subtask at the end of the description's ## Subtasks (made if missing)
@@ -495,7 +495,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           await card(boardSlug, id);
           await board.backfillBoardName(boardSlug);
           // Done follows the column: `done` moves the card into the Done column, `reopen` moves it
-          // from there to the first column (a card already open stays where it is).
+          // from there to the first column that isn't Done (a card already open stays where it is).
           const patched = await board.editCard(boardSlug, id, { done: command === "done" });
           await printCard(boardSlug, patched);
           return 0;

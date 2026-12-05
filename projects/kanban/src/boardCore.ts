@@ -63,15 +63,20 @@ export interface CardEdit {
 }
 
 /** Where an edit puts a card now in `current`: `column` if given, else the Done column for
- *  `done: true`, the first column for `done: false` from the Done column, else where it is.
- *  Throws when `column` and `done` disagree. */
+ *  `done: true`, the first column that isn't Done for `done: false` from the Done column, else
+ *  where it is. Throws when `column` and `done` disagree, or when an open card has no column to
+ *  go to (the board's only column is Done). */
 export function columnForDone(columns: string[], current: string, column?: string, done?: boolean): string {
   if (column !== undefined && done !== undefined && isDoneColumn(columns, column) !== done) {
     throw new Error(`a card in “${column}” is ${done ? "open" : "done"}: the Done column is “${doneColumn(columns) ?? "none"}”`);
   }
   if (column !== undefined) return column;
   if (done === true) return doneColumn(columns) ?? current;
-  if (done === false && isDoneColumn(columns, current)) return columns[0] ?? current;
+  if (done === false && isDoneColumn(columns, current)) {
+    const open = columns.find((c) => !isDoneColumn(columns, c));
+    if (open === undefined) throw new Error(`the board's only column is its Done column “${current}”: there's no column to reopen the card in`);
+    return open;
+  }
   return current;
 }
 

@@ -83,8 +83,11 @@ older peers and row queries (`--where done=true`) agree; the app and
 Subtasks are GitHub-style task items in a card's description (`- [ ] item` /
 `- [x] item`), conventionally under a `## Subtasks` heading; every task item
 in the description counts (none inside code). The card view renders them as
-checkboxes: a writer ticks one and only that line of the description changes,
-through the same live-save path as typing, so a concurrent edit merges. A tile
+checkboxes: a writer ticks one and only that line of the description changes.
+The tick is applied to the description as stored when it's written (the item
+found by its number and text in the text the writer saw), the way
+`riftboard subtask done` applies one, so an edit that synced in meanwhile, or
+a tick still being written, is kept. A tile
 shows the progress (a thin bar and `3/7`), and so does the Subtasks heading in
 the card view. `riftboard subtask` lists, adds, ticks and unticks them
 ([docs/riftboard-cli.md](docs/riftboard-cli.md)).

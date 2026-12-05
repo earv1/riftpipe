@@ -171,7 +171,8 @@ session).
 - done follows the column: a card is done when it sits in the board's Done
   column (the column named "Done", any case, else the last column). `done`
   moves the card there and `reopen` moves it from there back to the first
-  column (an open card stays put); `move`, `create --column` and `edit --column`
+  column that isn't Done (an open card stays put; on a board whose only column
+  is Done, `reopen` is an error); `move`, `create --column` and `edit --column`
   into or out of the Done column set or clear `done` the same way, and
   `edit --done` / `--open` move the card like `done` / `reopen` (a `--column`
   that contradicts them is an error)

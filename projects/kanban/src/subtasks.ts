@@ -32,6 +32,34 @@ const TASK_CONTENT = /^\[([ xX])\][ \t]+(\S.*)?/;
 /** One parser for block structure: task detection doesn't depend on inline options. */
 const md = new MarkdownIt({ html: false });
 
+/** A line break as markdown-it counts one: `\r\n`, a lone `\r` or `\n`. Token line numbers
+ *  count these, so splitting on `\n` alone would put a CR-only text's items on the wrong line. */
+export const LINE_BREAK = /\r\n?|\n/;
+
+/** `text` as lines plus the break after each (one fewer), so an edit keeps the text's own
+ *  separators: `join` puts them back. */
+class Lines {
+  lines: string[];
+  breaks: string[];
+  constructor(text: string) {
+    const parts = text.split(new RegExp(`(${LINE_BREAK.source})`));
+    this.lines = parts.filter((_, i) => i % 2 === 0);
+    this.breaks = parts.filter((_, i) => i % 2 === 1);
+  }
+  /** The break new lines get: the text's first, else `\n`. */
+  get eol(): string {
+    return this.breaks[0] ?? "\n";
+  }
+  /** Insert `added` before line `at` (`lines.length` = after the last). */
+  insert(at: number, ...added: string[]) {
+    this.lines.splice(at, 0, ...added);
+    this.breaks.splice(Math.min(at, this.breaks.length), 0, ...added.map(() => this.eol));
+  }
+  join(): string {
+    return this.lines.map((l, i) => l + (this.breaks[i] ?? "")).join("");
+  }
+}
+
 /** The task items of a parsed description: `list_item_open` tokens whose first paragraph starts
  *  with a box AND whose source line has the box right after the list marker (so a caret move in
  *  the source always lands on the same box). `tokenIndex` is the inline token's index. */
@@ -53,7 +81,7 @@ export function taskTokens(tokens: BlockToken[], lines: string[]): (Subtask & { 
 /** Every task item in `description`, in order. */
 export function parseSubtasks(description: string): Subtask[] {
   if (!/\[[ xX]\]/.test(description)) return []; // most cards: skip the parse
-  return taskTokens(md.parse(description, {}) as BlockToken[], description.split("\n"))
+  return taskTokens(md.parse(description, {}) as BlockToken[], description.split(LINE_BREAK))
     .map(({ line, done, text }) => ({ line, done, text }));
 }
 
@@ -73,9 +101,26 @@ export function progressLabel(p: SubtaskProgress): string {
 export function setSubtaskDone(description: string, index: number, done: boolean): string {
   const item = parseSubtasks(description)[index];
   if (!item) return description;
-  const lines = description.split("\n");
-  lines[item.line] = lines[item.line].replace(TASK_LINE, (_all, lead: string) => `${lead}[${done ? "x" : " "}]`);
-  return lines.join("\n");
+  const text = new Lines(description);
+  text.lines[item.line] = text.lines[item.line].replace(TASK_LINE, (_all, lead: string) => `${lead}[${done ? "x" : " "}]`);
+  return text.join();
+}
+
+/** `description` with the task item ticked or unticked that was item `index` of `seen`, an
+ *  older copy of it (what a reader ticked in): that item if it still has the same text, else the
+ *  item with that text that comes as often before it (lines added or removed since moved it),
+ *  else unchanged (it was edited away). So a tick applied to the text stored now keeps what
+ *  changed meanwhile. */
+export function setSubtaskDoneMatching(description: string, seen: string, index: number, done: boolean): string {
+  const before = parseSubtasks(seen);
+  const item = before[index];
+  if (!item) return description;
+  const items = parseSubtasks(description);
+  if (items[index]?.text === item.text) return setSubtaskDone(description, index, done);
+  const occurrence = before.slice(0, index).filter((s) => s.text === item.text).length;
+  const hits = items.flatMap((s, i) => (s.text === item.text ? [i] : []));
+  if (hits.length === 0) return description;
+  return setSubtaskDone(description, hits[Math.min(occurrence, hits.length - 1)], done);
 }
 
 /** The `## Subtasks` heading (any level, any case) outside code: its line, the line its section
@@ -106,11 +151,13 @@ export function addSubtask(description: string, text: string): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) throw new Error("a subtask needs some text");
   const tokens = md.parse(description, {}) as BlockToken[];
-  const lines = description.split("\n");
+  const src = new Lines(description);
+  const lines = src.lines;
   const section = subtasksSection(tokens, lines.length);
   if (!section) {
     const base = description.replace(/\s+$/, "");
-    return `${base ? base + "\n\n" : ""}## Subtasks\n\n- [ ] ${clean}`;
+    const eol = src.eol;
+    return `${base ? base + eol + eol : ""}## Subtasks${eol}${eol}- [ ] ${clean}`;
   }
   const items = taskTokens(tokens, lines).filter((s) => s.line > section.heading && s.line < section.end);
   if (items.length > 0) {
@@ -125,14 +172,14 @@ export function addSubtask(description: string, text: string): string {
     const lead = leads.filter((l) => indent(l) === minIndent).pop()!;
     const ordered = /^(.*?)(\d+)([.)][ \t]+)$/.exec(lead);
     const marker = ordered ? `${ordered[1]}${Number(ordered[2]) + 1}${ordered[3]}` : lead;
-    lines.splice(at, 0, `${marker}[ ] ${clean}`);
-    return lines.join("\n");
+    src.insert(at, `${marker}[ ] ${clean}`);
+    return src.join();
   }
   let at = section.end;
   while (at > section.heading + 1 && lines[at - 1].trim() === "") at--;
   const after = at < lines.length && lines[at].trim() !== "" ? [""] : [];
-  lines.splice(at, 0, "", `- [ ] ${clean}`, ...after);
-  return lines.join("\n").replace(/\s+$/, "");
+  src.insert(at, "", `- [ ] ${clean}`, ...after);
+  return src.join().replace(/\s+$/, "");
 }
 
 /** Which task item `ref` names: a 1-based number, else the item whose text equals `ref`

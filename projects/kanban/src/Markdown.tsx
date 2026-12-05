@@ -74,6 +74,12 @@ export function Markdown(props: {
     const cardId = props.cardId;
     const tasksEnabled = props.onToggleTask !== undefined;
     const links = props.links;
+    // Rebuilding the HTML (after a tick, say) drops the focus: a keyboard user's focused box is
+    // focused again, by its index among the task items.
+    const active = document.activeElement;
+    const focusedTask = active instanceof HTMLInputElement && active.classList.contains("md-task-box") && el.contains(active)
+      ? active.dataset.task
+      : undefined;
     el.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src, { repo: links?.repo ?? null }));
     // A card link's href is set here, after the sanitiser (which keeps only http(s)/mailto hrefs):
     // the app's own URL for a well-formed id.
@@ -100,6 +106,7 @@ export function Markdown(props: {
     for (const box of el.querySelectorAll<HTMLInputElement>("input.md-task-box")) {
       box.setAttribute("aria-label", taskText(box));
       box.disabled = !tasksEnabled;
+      if (box.dataset.task === focusedTask) box.focus({ preventScroll: true });
     }
     const heading = props.description ? el.querySelector<HTMLElement>(".md-subtasks-heading") : null;
     const progress = subtaskProgress(src);
