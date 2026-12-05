@@ -152,6 +152,17 @@ open it in a second browser/machine — both converge over the gossip mesh, no
 server anywhere. Scripted versions live in [`e2e/`](e2e/)
 (`run-iroh.sh`, `run-iroh-mesh.sh` for three browsers).
 
+## Removing a device
+
+An Admin removes a device with "Remove" next to it in the board's member list. Card
+text the removed device wrote after that — and that still reached a member — is
+undone everywhere by the removing device. "After" is measured against what the
+removing device holds, so **let the board sync before you remove a device**: its
+card edits the removing device hasn't received yet are undone too, even ones
+made before the removal. The member list warns while the browser isn't
+connected to any peer. Details and caveats: SECURITY.md, "Late edits from a
+revoked device".
+
 ## Bring it to disk (vim, scripts, native tools)
 
 ```sh

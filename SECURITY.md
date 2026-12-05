@@ -247,10 +247,14 @@ rotates.
   and re-sent under the member's signature. Each text op still names its author
   device: the CRDT agent is `d<device tag>.<session>`. The Admin device that
   signed the revoke took a snapshot of the revoked device's ops it already
-  held, so it removes every later op from that device when it receives it,
-  using an ordinary edit (late insertions deleted, late deletions restored).
-  That edit then reaches everyone. Until the revoker next syncs, those edits
-  stay visible on the peers that took them in. Not covered yet: LWW files,
+  held. When a later op from that device reaches it, it normally undoes it
+  with an ordinary edit (late insertions deleted, late deletions restored),
+  and that edit then reaches everyone; the caveats under "Late edits from a
+  revoked device" below list where it falls short. "Later" means later than
+  the revoker's own view, not later than the revoke: an edit the revoked
+  device made *before* the revoke, but that the revoker hadn't received yet,
+  is undone too. Until the revoker next syncs, late edits stay visible on the
+  peers that took them in. Not covered yet: LWW files,
   `row.toml` records, `.wal` logs, images and file deletes, which a member can
   still re-send without the author. It keeps whatever it already decrypted. During the
   propagation window, a remaining member that hasn't yet seen the revoke
@@ -285,6 +289,48 @@ rotates.
   own current view: late edits it already holds stay. Don't re-revoke while
   the original revoker is still in use, because both would then restore late
   deletions (duplicated text).
+- **Sync before you revoke.** The snapshot is the revoking device's view at
+  the moment of the revoke. Every op of the revoked device it doesn't hold yet
+  counts as late — including edits made well before the revoke that every
+  other member already has. Revoking from a device (or tab) that was offline
+  for a week undoes everything the revoked device wrote that week, on every
+  member. Open the board and let it sync first. The kanban member list warns
+  while the browser isn't connected to any peer; being connected doesn't
+  prove a sync round has finished, and the snapshot isn't delayed until one
+  has (that needs the revoke to wait on anti-entropy state it doesn't see).
+- **Crash safety.** A compensation is recorded as pending in the marks, which
+  are stored before its file, record or message goes anywhere; while they
+  can't be stored (disk error, browser storage quota) nothing it produced is
+  written or sent. A start after a crash keeps it if the restored doc holds
+  it — its first op, or (the file landed, its record didn't) exactly its text
+  over every late op it covered — and otherwise undoes it again. In the
+  browser its message waits until the record write has landed; a tab that
+  takes the role over from another live tab never rolls the other's pending
+  compensations back (only the next page load settles them). A pending entry
+  goes once a saved record holds it. Browser file and record write errors
+  aren't reported back, so a write that fails (rather than never finishing)
+  still releases the message.
+
+#### Caveats (phase 1)
+
+- **A concurrent honest delete can be undone.** If an honest member and the
+  revoked device delete the same characters concurrently, the revoker treats
+  whichever delete comes first in its own history as the real one. When that
+  is the revoked device's, the text comes back although the honest member
+  deleted it too; the member has to delete it again.
+- **A re-grant by another Admin can arrive too late.** The revoker drops its
+  snapshot only when its own trust log shows the device authorized again. If
+  another Admin re-grants the device while the revoker is offline, and the
+  device's new writes reach the revoker (relayed by a member) before the
+  `Grant` entry does, those writes are undone everywhere, and dropping the
+  snapshot afterwards doesn't bring them back.
+- **A revoke from another browser tab waits.** When a tab that isn't the
+  compensating one signs the revoke, the compensating tab only picks up the
+  new snapshot. Late ops it already holds are undone the next time that card
+  gets a write, or when the page reloads.
+- **Equal characters.** The compensating edit is built from the characters
+  themselves (not a text diff), so of two equal adjacent characters it removes
+  the late one.
 
 ## General access (protocol v7)
 

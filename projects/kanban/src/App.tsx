@@ -935,12 +935,15 @@ export function App() {
             </Show>
             <Show when={members().some((m) => !m.me)}>
               <span class="auth-hint">members:</span>
+              <Show when={mesh().state !== "connected" || mesh().peers === 0}>
+                <span class="auth-hint">not connected — sync before removing a device: its card edits this device hasn't received yet get undone too</span>
+              </Show>
               <For each={members().filter((m) => !m.me)}>
                 {(m) => (
                   <span class="member">
                     <span class="req-id" title={`device ${m.device}`}>{m.device.slice(0, 8)}… · {m.role}</span>
                     <Show when={!m.founder}>
-                      <button class="revoke-btn" title="Remove this device — it can't read anything new" onClick={() => revoke(m.device)}>Remove</button>
+                      <button class="revoke-btn" title="Remove this device — it can't read anything new. Its card edits this device hasn't received yet are undone, so sync first" onClick={() => revoke(m.device)}>Remove</button>
                     </Show>
                   </span>
                 )}
