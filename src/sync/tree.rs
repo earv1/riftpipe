@@ -3566,6 +3566,7 @@ mod tests {
         // riftpipe's own machine-local files, e.g. the peer lock and the auth state snapshot.
         let lock = crate::sync::control::lock_peer(&da).expect("free lock");
         std::fs::write(da.join(crate::sync::control::STATE_FILE), "{}\n").unwrap();
+        std::fs::write(da.join(crate::sync::mesh::ENDPOINT_KEY_FILE), "00".repeat(32)).unwrap();
         // A normal sentinel file: once it lands on B, A's whole batch (which
         // included the dot-paths) has been processed.
         std::fs::write(da.join("board.md"), "# Board\n\n- Todo\n").unwrap();
@@ -3576,7 +3577,7 @@ mod tests {
             converge(
                 &da,
                 &db,
-                &[".site", "tickets/.hidden", ".riftpipe-peer.lock", ".riftpipe-auth.json", "board.md"],
+                &[".site", "tickets/.hidden", ".riftpipe-peer.lock", ".riftpipe-auth.json", ".riftpipe-endpoint", "board.md"],
                 || sentinel.is_file(),
             ),
         )
@@ -3587,6 +3588,7 @@ mod tests {
         assert!(!db.join("tickets/.hidden").exists(), "nested dotfile must never sync");
         assert!(!db.join(".riftpipe-peer.lock").exists(), "the peer lock must never sync");
         assert!(!db.join(".riftpipe-auth.json").exists(), "the auth snapshot must never sync");
+        assert!(!db.join(".riftpipe-endpoint").exists(), "a joiner's endpoint key must never sync");
         drop(lock);
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();

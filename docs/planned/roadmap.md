@@ -106,9 +106,13 @@ sense to do it, not strict priority.
     switch drops the old `GossipTreeSync` (stop channel → topic left) and
     re-subscribes on the same `Node`, so the key is never rebound in-tab.
   - *Backoff rejoin (D2):* `core::reconnect::Rejoin` (1 s doubling to 16 s, reset on
-    any neighbor, `online` ⇒ retry now) re-dials the bootstrap plus a persisted
+    any neighbor or a peer-book change, `online` ⇒ retry now) re-dials the bootstrap plus a persisted
     **PeerBook** (≤16 recently seen ids per board: `<dir>/.riftpipe-peers`,
-    localStorage `riftpipe:peers:<topic>`).
+    localStorage `riftpipe:peers:<topic>`). A native host nobody is connected to
+    backs off to 5 min (its joiners dial it; `ticket-peer-idle.md` step 3); the
+    native book records last-seen times and drops ids unseen for
+    `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7); a native joiner keeps its endpoint
+    key in `<dir>/.riftpipe-endpoint`, so its id survives restarts.
   - *Host finds its joiners (D3):* a restarted host dials its PeerBook at subscribe
     time, and every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided
     reconnect still pulls the other side's gap edits.

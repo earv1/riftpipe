@@ -14,14 +14,16 @@
 //! - a `Hello`'s replies go to the whole swarm: iroh-gossip's neighbors scope
 //!   misses a peer plumtree holds as lazy — see `tree::Outbound`
 //! - `NeighborDown` → drop the neighbor + re-broadcast `Presence`; total neighbor
-//!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`)
+//!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`;
+//!   every ≤16 s for a joiner, backing off to 5 min for a host nobody is connected to)
 //! - board record (`--discovery dht|both`, `net::rendezvous`): published every
 //!   ~5 min; resolved at start and on total neighbor loss
 //! - local file change → `.md` as text CRDT, else LWW with a ms timestamp
 //! - local delete (missing on two 1 s checks) → `Delete` tombstone, swarm-wide like any local
 //!   edit; a lost one is repaired by anti-entropy (the holder's `Hello` draws the `Delete`)
 //! - every neighbor seen is noted in a per-board `PeerBook`, persisted to
-//!   `<dir>/.riftpipe-peers` so a restart can re-dial them
+//!   `<dir>/.riftpipe-peers` so a restart can re-dial them; ids unseen for
+//!   `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are pruned
 //!
 //! - periodic anti-entropy: a jittered, backing-off `Hello` to direct neighbors
 //!   (`core::antientropy`) repairs any dropped broadcast; gossip `Lagged`, a
@@ -53,7 +55,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
 use riftpipe_core::crypto::{topic_from_secret, MeshCipher};
 use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
-use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin};
+use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
 
 use crate::net::rendezvous::{self, DiscoveryConfig, Rendezvous};
@@ -106,6 +108,10 @@ pub fn board_fingerprint(secret: &[u8; 32]) -> String {
 pub const HOST_FILE: &str = ".riftpipe-host";
 /// `<dir>/.riftpipe-peers`: postcard `PeerBook` (peers seen on this board).
 pub const PEERS_FILE: &str = ".riftpipe-peers";
+/// `<dir>/.riftpipe-endpoint`: a joiner's iroh secret key (hex), so every session on this
+/// dir dials out as the same EndpointId — as a browser keeps `riftpipe:iroh_sk`. Without it
+/// each restart is a new id, and the host's peer book fills with dead ones.
+pub const ENDPOINT_KEY_FILE: &str = ".riftpipe-endpoint";
 
 fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -307,6 +313,23 @@ pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::ident
     Ok(key)
 }
 
+/// A joiner's persisted iroh identity for `dir` (`<dir>/`[`ENDPOINT_KEY_FILE`]), or a freshly
+/// minted one stored there: owner-only, sealed when `dir` holds the `secrets::MARKER_FILE`
+/// (like `.device`). A dot-file, so it never syncs. A file that exists but can't be read (a
+/// sealed one that won't open) is an error, never minted over.
+pub fn load_or_create_endpoint_key(dir: &Path) -> std::io::Result<SecretKey> {
+    use crate::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
+    let path = dir.join(ENDPOINT_KEY_FILE);
+    if let Some(bytes) = read_secret_file(&path)? {
+        if let Some(k) = std::str::from_utf8(&bytes).ok().and_then(|hex| parse_hex32(hex.trim())) {
+            return Ok(SecretKey::from_bytes(&k));
+        }
+    }
+    let sk = SecretKey::generate();
+    write_secret_file(&path, hex32(&sk.to_bytes()).as_bytes(), is_sealed_dir(dir))?;
+    Ok(sk)
+}
+
 /// `boards host --access <mode>`: found the board whose `<dir>/.riftpipe-host` was just
 /// minted — persist what a first `connect --accept --access <mode>` start persists: this
 /// `.device` as founder (Admin), the access setting, epoch 1, and the auth mark. The first
@@ -345,12 +368,42 @@ pub fn found_restricted_host(dir: &Path, access: riftpipe_core::epoch::AccessMod
     check_restricted_resume(dir, true, &restore, resumed.founder(), resumed.device_id(), read_auth_mark(dir))
 }
 
+/// Default for `RIFTPIPE_PEER_MAX_AGE_DAYS`: a remembered peer not seen for this long is
+/// dropped from the book (it's no longer re-dialed).
+pub const PEER_MAX_AGE_DAYS: u64 = 7;
+
+/// How long a peer may go unseen before it leaves the book: `RIFTPIPE_PEER_MAX_AGE_DAYS`
+/// (default [`PEER_MAX_AGE_DAYS`]; `0` = never prune), in seconds.
+pub fn peer_max_age_s() -> Option<u64> {
+    parse_peer_max_age(std::env::var("RIFTPIPE_PEER_MAX_AGE_DAYS").ok().as_deref())
+}
+
+fn parse_peer_max_age(v: Option<&str>) -> Option<u64> {
+    let days = v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(PEER_MAX_AGE_DAYS);
+    (days > 0).then(|| days.saturating_mul(86_400))
+}
+
 /// This board's remembered peers (`<dir>/.riftpipe-peers`), or an empty book
-/// if the file is absent, corrupt, or for a different topic.
+/// if the file is absent, corrupt, or for a different topic. Ids not seen for
+/// [`peer_max_age_s`] are pruned (and the file rewritten) before anyone dials them.
 pub fn load_peer_book(dir: &Path, topic: [u8; 32]) -> PeerBook {
-    match std::fs::read(dir.join(PEERS_FILE)) {
+    let mut book = match std::fs::read(dir.join(PEERS_FILE)) {
         Ok(bytes) => PeerBook::decode(topic, &bytes),
         Err(_) => PeerBook::new(topic),
+    };
+    prune_peer_book(dir, &mut book, crate::sync::control::unix_now_secs(), peer_max_age_s());
+    book
+}
+
+/// Prune `book` to ids seen within `max_age_s` of `now_s` (`None` = keep all) and save it
+/// if that changed it. The board's founder/admins are device ids in the trust log, not
+/// endpoint ids here, so nothing in the book is exempt; a pruned peer that comes back
+/// dials us (or its host) itself and is noted again.
+fn prune_peer_book(dir: &Path, book: &mut PeerBook, now_s: u64, max_age_s: Option<u64>) {
+    if let Some(age) = max_age_s {
+        if book.prune(now_s, age) {
+            save_peer_book(dir, book);
+        }
     }
 }
 
@@ -364,7 +417,7 @@ pub fn save_peer_book(dir: &Path, book: &PeerBook) {
     }
 }
 
-/// A joined gossip mesh for one shared tree: our endpoint (fresh identity),
+/// A joined gossip mesh for one shared tree: our endpoint (persisted or fresh identity),
 /// the spawned router, the split topic handles, and the frame cipher.
 pub struct MeshConn {
     endpoint: Endpoint,
@@ -522,10 +575,19 @@ pub async fn join_and_run_with(
 ) -> Result<()> {
     let host_id = host_addr.id;
     let topic = topic_from_secret(&secret);
+    // The same EndpointId every session, so the host's book keeps one live id for us.
+    // Unreadable (e.g. a sealed key whose keystore is unavailable): a one-off key, file kept.
+    let secret_key = match load_or_create_endpoint_key(dir) {
+        Ok(sk) => sk,
+        Err(e) => {
+            eprintln!("[mesh] {}/{ENDPOINT_KEY_FILE}: {e} — joining with a one-off endpoint id", dir.display());
+            SecretKey::generate()
+        }
+    };
     let conn = MeshConn::join_with(JoinOpts {
         secret,
         bootstrap: Some(host_addr),
-        secret_key: None,
+        secret_key: Some(secret_key),
         peers: load_peer_book(dir, topic),
         discovery,
     })
@@ -691,6 +753,13 @@ where
     }))
 }
 
+/// The rejoin schedule for a session: a joiner re-dials its host (bootstrap) every
+/// ≤16 s, so a host restart is healed quickly from the joiner side; a host with nobody
+/// connected backs off to [`REJOIN_LONELY_HOST_MAX_MS`], since its joiners dial it.
+fn rejoin_policy(has_bootstrap: bool) -> Rejoin {
+    if has_bootstrap { Rejoin::new() } else { Rejoin::with_max(REJOIN_LONELY_HOST_MAX_MS) }
+}
+
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
 pub async fn run(
     conn: MeshConn,
@@ -761,7 +830,8 @@ pub async fn run(
 
     // Backoff re-dial of the bootstrap + remembered peers on total neighbor
     // loss, and the `[mesh] status=...` breadcrumb the npm wrapper/CLI prints.
-    let mut rejoin = Rejoin::new();
+    let mut rejoin = rejoin_policy(bootstrap.is_some());
+    let peer_max_age = peer_max_age_s();
     let mut ever = false;
     let mut last_status: Option<(LinkState, usize)> = None;
     let mut rejoin_tick = interval(Duration::from_secs(1));
@@ -834,6 +904,11 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown => {
                 eprintln!("[mesh] shutting down");
+                let seen_now = crate::sync::control::unix_now_secs();
+                let touched = receiver.neighbors().fold(false, |t, n| book.touch(*n.as_bytes(), seen_now) | t);
+                if touched {
+                    save_peer_book(dir, &book);
+                }
                 if !out.flush(SHUTDOWN_FLUSH).await {
                     eprintln!("[mesh] shutdown: queued messages not all sent within {SHUTDOWN_FLUSH:?}");
                 }
@@ -922,18 +997,22 @@ pub async fn run(
                 sync_state(peer, dir, &mut last_state);
             }
             // Total neighbor loss: re-dial the bootstrap + remembered peers with
-            // backoff (hyparview only refills from its passive view and never
-            // re-dials on its own; `on_online` isn't wired here — there's no
-            // native "online" event, so the tick alone drives it).
+            // backoff. iroh-gossip's own maintenance pass also re-Joins a topic's
+            // last ≤8 join contacts about once a minute, but it can't learn ids from
+            // the book after a restart. `on_online` isn't wired here — there's no
+            // native "online" event, so the tick alone drives it.
             _ = rejoin_tick.tick() => {
-                if rejoin.due(now_ms()) {
+                let now = now_ms();
+                if rejoin.due(now) {
+                    prune_peer_book(dir, &mut book, crate::sync::control::unix_now_secs(), peer_max_age);
                     if let Some(r) = &rendezvous {
                         r.want_peers();
                     }
                     let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
                         .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
                     if !targets.is_empty() {
-                        eprintln!("[mesh] no neighbors — re-joining {} peer(s)", targets.len());
+                        let next_s = rejoin.next_at().map_or(0, |t| t.saturating_sub(now) / 1000);
+                        eprintln!("[mesh] no neighbors — re-joining {} peer(s); next try in {next_s}s", targets.len());
                         if let Err(e) = sender.join_peers(targets).await {
                             eprintln!("[mesh] re-join failed: {e}");
                         }
@@ -994,8 +1073,9 @@ pub async fn run(
                                     if let Some(p) = versions.on_presence(id, now_ms()) {
                                         report_mismatch(&p);
                                     }
-                                    if book.note(id, my_id_bytes) {
+                                    if book.note_at(id, my_id_bytes, crate::sync::control::unix_now_secs()) {
                                         save_peer_book(dir, &book);
+                                        rejoin.on_book_change(now_ms());
                                     }
                                 }
                                 routing.insert(id, neighbors);
@@ -1046,8 +1126,9 @@ pub async fn run(
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());
                         out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
-                        if book.note(*id.as_bytes(), my_id_bytes) {
+                        if book.note_at(*id.as_bytes(), my_id_bytes, crate::sync::control::unix_now_secs()) {
                             save_peer_book(dir, &book);
+                            rejoin.on_book_change(now_ms());
                         }
                         ever = true;
                         rejoin.on_neighbors(list.len(), now_ms());
@@ -1055,6 +1136,10 @@ pub async fn run(
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
+                        // Its last-seen time is now (the book prunes by it).
+                        if book.touch(*id.as_bytes(), crate::sync::control::unix_now_secs()) {
+                            save_peer_book(dir, &book);
+                        }
                         let list: Vec<[u8; 32]> =
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());
@@ -1494,6 +1579,126 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// A joiner's endpoint key persists per dir: the same id every session, owner-only, sealed
+    /// in a sealed dir (like `.device`), and a sealed key that won't open is an error, never
+    /// minted over.
+    #[test]
+    fn a_joiners_endpoint_key_persists_per_dir_with_the_secrets_rules() {
+        use crate::secrets::{reset_cache, seal_dir, SEALED_PREFIX};
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev: Vec<_> = ["RIFTPIPE_KEYSTORE", "RIFTPIPE_CONFIG_DIR"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        let d = dir("endpoint-key");
+        std::env::set_var("RIFTPIPE_KEYSTORE", "file");
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("cfg"));
+        reset_cache();
+
+        // Plain dir: hex, 0600, stable.
+        let plain = d.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let k1 = load_or_create_endpoint_key(&plain).unwrap();
+        let k2 = load_or_create_endpoint_key(&plain).unwrap();
+        assert_eq!(k1.public(), k2.public(), "a rejoin reuses the endpoint id");
+        let path = plain.join(ENDPOINT_KEY_FILE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), hex32(&k1.to_bytes()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let other = d.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_ne!(load_or_create_endpoint_key(&other).unwrap().public(), k1.public(), "one key per board dir");
+
+        // Sealing an existing dir seals the key in place; it still opens to the same id.
+        seal_dir(&plain).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with(SEALED_PREFIX));
+        assert_eq!(load_or_create_endpoint_key(&plain).unwrap().public(), k1.public());
+        // A sealed dir mints it sealed.
+        let sealed = d.join("sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        seal_dir(&sealed).unwrap();
+        let ks = load_or_create_endpoint_key(&sealed).unwrap();
+        let sealed_path = sealed.join(ENDPOINT_KEY_FILE);
+        assert!(std::fs::read_to_string(&sealed_path).unwrap().starts_with(SEALED_PREFIX), "minted sealed");
+        assert_eq!(load_or_create_endpoint_key(&sealed).unwrap().public(), ks.public());
+        // Another master key: an error, and the file is left as it was.
+        let before = std::fs::read(&sealed_path).unwrap();
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", d.join("other-cfg"));
+        reset_cache();
+        assert!(load_or_create_endpoint_key(&sealed).is_err());
+        assert_eq!(std::fs::read(&sealed_path).unwrap(), before, "never minted over");
+
+        for (k, v) in prev {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        reset_cache();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A joiner keeps re-dialing its host every ≤16 s (fast heal after a host restart); a
+    /// host with nobody connected backs off to 5 min.
+    #[test]
+    fn rejoin_policy_backs_off_only_a_lonely_host() {
+        let gaps = |mut r: Rejoin| {
+            r.on_neighbors(0, 0);
+            let mut last = 0;
+            let mut max_gap = 0;
+            for now in (0..=3_600_000u64).step_by(500) {
+                if r.due(now) {
+                    max_gap = max_gap.max(now - last);
+                    last = now;
+                }
+            }
+            max_gap
+        };
+        assert_eq!(gaps(rejoin_policy(true)), 16_000);
+        assert_eq!(gaps(rejoin_policy(false)), REJOIN_LONELY_HOST_MAX_MS);
+    }
+
+    #[test]
+    fn peer_max_age_defaults_to_seven_days_and_zero_disables() {
+        assert_eq!(parse_peer_max_age(None), Some(7 * 86_400));
+        assert_eq!(parse_peer_max_age(Some("30")), Some(30 * 86_400));
+        assert_eq!(parse_peer_max_age(Some(" 1 ")), Some(86_400));
+        assert_eq!(parse_peer_max_age(Some("0")), None, "0 = never prune");
+        assert_eq!(parse_peer_max_age(Some("soon")), Some(7 * 86_400), "unparseable = default");
+    }
+
+    /// A host's book full of ids that stopped connecting (fresh-key joiner sessions) loses the
+    /// ones unseen for over 7 days on load, before anything dials them; the file is rewritten.
+    #[test]
+    fn load_peer_book_prunes_ids_unseen_for_seven_days() {
+        let d = dir("peer-book-prune");
+        let topic = [1u8; 32];
+        let now = crate::sync::control::unix_now_secs();
+        let mut book = PeerBook::new(topic);
+        for i in 0..10u8 {
+            book.note_at([10 + i; 32], [0u8; 32], now - 8 * 86_400);
+        }
+        book.note_at([2u8; 32], [0u8; 32], now - 6 * 86_400);
+        save_peer_book(&d, &book);
+        let loaded = load_peer_book(&d, topic);
+        assert_eq!(loaded.ids(), &[[2u8; 32]], "only the id seen within 7 days is kept");
+        let on_disk = PeerBook::decode(topic, &std::fs::read(d.join(PEERS_FILE)).unwrap());
+        assert_eq!(on_disk, loaded, "the pruned book was saved");
+
+        // Nothing to prune: the file isn't rewritten.
+        let before = std::fs::metadata(d.join(PEERS_FILE)).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let mut again = load_peer_book(&d, topic);
+        assert_eq!(std::fs::metadata(d.join(PEERS_FILE)).unwrap().modified().unwrap(), before);
+        // `None` (RIFTPIPE_PEER_MAX_AGE_DAYS=0) keeps everything.
+        prune_peer_book(&d, &mut again, now + 365 * 86_400, None);
+        assert_eq!(again.ids().len(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// `save_peer_book`/`load_peer_book` roundtrip, and a book saved for one
     /// topic is invisible to a different one (treated as absent).
     #[test]
@@ -1509,7 +1714,7 @@ mod tests {
         save_peer_book(&d, &book);
 
         let loaded = load_peer_book(&d, topic_a);
-        assert_eq!(loaded, book);
+        assert_eq!(loaded.ids(), book.ids());
 
         let other = load_peer_book(&d, topic_b);
         assert!(other.ids().is_empty(), "a different topic's book is empty");

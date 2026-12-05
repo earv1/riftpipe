@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{Buf, BytesMut};
-use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::io::AsyncWriteExt;
 
@@ -33,9 +33,26 @@ fn quic_config() -> QuicTransportConfig {
         .build()
 }
 
+/// iroh's portmapper (UPnP / PCP / NAT-PMP probes of the gateway every ~20–26 s, 2–4 sockets
+/// each time) for every endpoint riftpipe binds: on by default, off with
+/// `RIFTPIPE_PORTMAPPER=off` (or `0`/`false`/`no`/`disabled`). A server install (a pod) has no
+/// UPnP/PCP gateway, so the probes are pure cost there; a home host behind a UPnP router keeps
+/// the default to get direct-path port mappings.
+pub fn portmapper_config() -> PortmapperConfig {
+    portmapper_from(std::env::var("RIFTPIPE_PORTMAPPER").ok().as_deref())
+}
+
+fn portmapper_from(v: Option<&str>) -> PortmapperConfig {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "false" | "no" | "disabled") => PortmapperConfig::Disabled,
+        _ => PortmapperConfig::default(),
+    }
+}
+
 /// Bind an endpoint that accepts incoming riftpipe connections.
 pub async fn bind_accept() -> Result<Endpoint> {
     Endpoint::builder(presets::N0)
+        .portmapper_config(portmapper_config())
         .alpns(vec![ALPN.to_vec()])
         .transport_config(quic_config())
         .bind()
@@ -46,6 +63,7 @@ pub async fn bind_accept() -> Result<Endpoint> {
 /// Bind an endpoint used to dial out.
 pub async fn bind_connect() -> Result<Endpoint> {
     Endpoint::builder(presets::N0)
+        .portmapper_config(portmapper_config())
         .transport_config(quic_config())
         .bind()
         .await
@@ -243,6 +261,18 @@ impl Link for IrohLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RIFTPIPE_PORTMAPPER`: unset or anything else keeps iroh's default (on); `off` and its
+    /// spellings turn it off.
+    #[test]
+    fn portmapper_is_on_unless_switched_off() {
+        for v in [None, Some(""), Some("on"), Some("1"), Some("yes")] {
+            assert!(matches!(portmapper_from(v), PortmapperConfig::Enabled { .. }), "{v:?}");
+        }
+        for v in ["off", "OFF", " 0 ", "false", "no", "disabled"] {
+            assert!(matches!(portmapper_from(Some(v)), PortmapperConfig::Disabled), "{v:?}");
+        }
+    }
 
     /// Frames reassemble across arbitrary chunk boundaries — including a split
     /// inside the length prefix — and nothing is consumed until a frame is
