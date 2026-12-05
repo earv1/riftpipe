@@ -1902,13 +1902,10 @@ impl Syncer {
         if hit.is_empty() {
             return None;
         }
-        let target = doc.content_without(&late)?;
         let doc = self.docs.get_mut(path)?;
         let agent = doc.agent_name();
         let first = doc.next_seq(&agent);
-        let before = doc.version();
-        doc.edit_to(&target);
-        let changed = doc.version() != before;
+        let changed = doc.undo_late(&late)?;
         for (i, ends) in hit {
             let mark = &mut self.late.marks[i];
             let prev = mark.held.get(path).cloned().unwrap_or_default();

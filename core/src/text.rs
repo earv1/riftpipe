@@ -371,19 +371,63 @@ impl EgWalkerText {
     }
 
     /// The text as if every op flagged in `late` never happened: late inserts are absent, chars
-    /// that late ops deleted are present. Replays the transformed history (`iter_xf_operations`)
-    /// over cells tracking "visible in the real doc" and "visible in the target". `None` if the
-    /// replay doesn't reproduce `content()` (never expected; callers then skip). A char that a
-    /// late op deleted and a non-late op deleted afterwards (a no-op delete in the history) comes back.
+    /// that late ops deleted are present. `None` if the replay doesn't reproduce `content()`.
     pub fn content_without(&self, late: &[bool]) -> Option<String> {
-        use diamond_types::list::operation::OpKind;
-        struct Cell {
-            ch: char,
-            real: bool,
-            keep: bool,
+        Some(self.late_cells(late)?.iter().filter(|c| c.keep).map(|c| c.ch).collect())
+    }
+
+    /// Edit the doc (as its own agent) to [`content_without`](Self::content_without), built from
+    /// the cells rather than a text diff: it deletes exactly the visible chars late ops inserted
+    /// and re-inserts the chars late ops deleted at their own positions — so of two equal
+    /// adjacent chars, the late one is the one removed. `Some(true)` if the doc changed, `None`
+    /// if the replay doesn't reproduce `content()` (then nothing is edited).
+    pub fn undo_late(&mut self, late: &[bool]) -> Option<bool> {
+        let cells = self.late_cells(late)?;
+        let mut pos = 0usize;
+        let mut changed = false;
+        let mut i = 0;
+        while i < cells.len() {
+            let c = &cells[i];
+            match (c.real, c.keep) {
+                (true, true) => {
+                    pos += 1;
+                    i += 1;
+                }
+                (false, false) => i += 1,
+                (true, false) => {
+                    let mut n = 0;
+                    while i < cells.len() && cells[i].real && !cells[i].keep {
+                        n += 1;
+                        i += 1;
+                    }
+                    self.oplog.add_delete_without_content(self.agent, pos..pos + n);
+                    changed = true;
+                }
+                (false, true) => {
+                    let mut s = String::new();
+                    while i < cells.len() && !cells[i].real && cells[i].keep {
+                        s.push(cells[i].ch);
+                        i += 1;
+                    }
+                    let n = s.chars().count();
+                    self.oplog.add_insert(self.agent, pos, &s);
+                    pos += n;
+                    changed = true;
+                }
+            }
         }
+        Some(changed)
+    }
+
+    /// Replay the transformed history (`iter_xf_operations`) into cells tracking "visible in the
+    /// real doc" (`real`) and "visible were the `late` ops never made" (`keep`), in document
+    /// order. `None` if the replay doesn't reproduce `content()` (never expected; callers then
+    /// skip). A char that a late op deleted and a non-late op deleted afterwards (a no-op delete
+    /// in the history) comes back.
+    fn late_cells(&self, late: &[bool]) -> Option<Vec<LateCell>> {
+        use diamond_types::list::operation::OpKind;
         // Index of the `n`-th cell visible in the real doc; `cells.len()` past the end.
-        fn nth_real(cells: &[Cell], n: usize) -> usize {
+        fn nth_real(cells: &[LateCell], n: usize) -> usize {
             let mut seen = 0;
             for (i, c) in cells.iter().enumerate() {
                 if c.real {
@@ -396,7 +440,7 @@ impl EgWalkerText {
             cells.len()
         }
         let is_late = |lv: usize| late.get(lv).copied().unwrap_or(false);
-        let mut cells: Vec<Cell> = Vec::new();
+        let mut cells: Vec<LateCell> = Vec::new();
         for (lvs, op) in self.oplog.iter_xf_operations() {
             let Some(op) = op else { continue };
             let (start, end) = (op.loc.span.start, op.loc.span.end);
@@ -405,7 +449,7 @@ impl EgWalkerText {
                     let text = op.content.as_deref()?;
                     let at = nth_real(&cells, start);
                     for (i, ch) in text.chars().enumerate() {
-                        cells.insert(at + i, Cell { ch, real: true, keep: !is_late(lvs.start + i) });
+                        cells.insert(at + i, LateCell { ch, real: true, keep: !is_late(lvs.start + i) });
                     }
                 }
                 OpKind::Del => {
@@ -435,8 +479,15 @@ impl EgWalkerText {
         if real != self.content() {
             return None;
         }
-        Some(cells.iter().filter(|c| c.keep).map(|c| c.ch).collect())
+        Some(cells)
     }
+}
+
+/// One char ever inserted, for [`EgWalkerText::late_cells`].
+struct LateCell {
+    ch: char,
+    real: bool,
+    keep: bool,
 }
 
 #[cfg(test)]
@@ -760,6 +811,42 @@ mod tests {
         let base = late_edit("hello evil world\n");
         let late = vec![false; base.op_count()];
         assert_eq!(base.content_without(&late), Some(base.content()));
+    }
+
+    /// "hello" by `n1`, then the revokee inserts an "h" at 0 ("hhello"). The undo must remove
+    /// the revokee's "h": a member that concurrently deletes the late "h" too then converges on
+    /// "hello", not "ello" (a text diff would keep the late "h" and delete the honest one).
+    #[test]
+    fn undo_late_removes_the_late_copy_of_a_repeated_char() {
+        let (_, ca) = revokee();
+        let mut base = EgWalkerText::new("n1");
+        base.edit_to("hello");
+        let mut cd = EgWalkerText::new(&ca);
+        assert!(cd.merge(&base.encode_full()));
+        cd.insert_at(0, "h");
+        assert!(base.merge(&cd.encode_full()));
+        let mut member = EgWalkerText::new("n2");
+        assert!(member.merge(&base.encode_full()));
+        assert_eq!(base.content(), "hhello");
+        assert_eq!(base.undo_late(&all_late(&base)), Some(true));
+        assert_eq!(base.content(), "hello");
+        member.delete_at(0, 1); // the late "h" (cd's insert sits before n1's)
+        assert_eq!(member.content(), "hello");
+        assert!(base.merge(&member.encode_full()));
+        assert!(member.merge(&base.encode_full()));
+        assert_eq!(base.content(), "hello");
+        assert_eq!(member.content(), "hello");
+    }
+
+    #[test]
+    fn undo_late_restores_deletes_in_place_and_is_a_no_op_without_late_ops() {
+        let mut base = late_edit("world\n");
+        assert_eq!(base.undo_late(&all_late(&base)), Some(true));
+        assert_eq!(base.content(), "hello world\n");
+        let mut clean = late_edit("hello evil world\n");
+        let late = vec![false; clean.op_count()];
+        assert_eq!(clean.undo_late(&late), Some(false));
+        assert_eq!(clean.content(), "hello evil world\n");
     }
 
     #[test]
