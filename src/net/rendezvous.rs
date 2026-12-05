@@ -79,19 +79,32 @@ pub fn board_key(secret: &[u8; 32]) -> SecretKey {
     SecretKey::from_bytes(&signing_seed(secret))
 }
 
-/// Our record entry: the first relay URL, then up to 3 IP addresses (custom
-/// transports never enter the record), trimmed from the end (IPs first, then
-/// the relay) until the encoding fits `MAX_ENTRY_ADDR_LEN`.
+/// Our record entry: `addr`'s addresses as [`encode_addrs`] trims them.
 pub fn entry_of(addr: &EndpointAddr, now_ms: u64) -> Entry {
-    let relay = addr.addrs.iter().filter(|a| a.is_relay()).take(1);
-    let ips = addr.addrs.iter().filter(|a| a.is_ip()).take(3);
+    Entry { id: *addr.id.as_bytes(), addr: encode_addrs(addr.addrs.iter()), seen_ms: now_ms }
+}
+
+/// postcard of the first relay URL and the first 3 IP addresses in `addrs` (custom
+/// transports are left out), trimmed from the end (IPs first, then the relay) until the
+/// encoding fits `MAX_ENTRY_ADDR_LEN`. The board record's entries and the peer book
+/// (`PeerBook::addr`) both store this.
+pub fn encode_addrs<'a>(addrs: impl Iterator<Item = &'a TransportAddr> + Clone) -> Vec<u8> {
+    let relay = addrs.clone().filter(|a| a.is_relay()).take(1);
+    let ips = addrs.filter(|a| a.is_ip()).take(3);
     let mut addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
     let mut bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
     while bytes.len() > MAX_ENTRY_ADDR_LEN {
         addrs.pop();
         bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
     }
-    Entry { id: *addr.id.as_bytes(), addr: bytes, seen_ms: now_ms }
+    bytes
+}
+
+/// The dialable address of `id` at [`encode_addrs`] bytes (`None` if malformed or empty).
+pub fn decode_addrs(id: &[u8; 32], bytes: &[u8]) -> Option<EndpointAddr> {
+    let id = EndpointId::from_bytes(id).ok()?;
+    let addrs: Vec<TransportAddr> = postcard::from_bytes(bytes).ok()?;
+    (!addrs.is_empty()).then(|| EndpointAddr::from_parts(id, addrs))
 }
 
 /// The dialable address an entry describes (`None` if malformed).
@@ -551,6 +564,29 @@ mod tests {
         let short: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh-canary.iroh.link./".parse().unwrap();
         let addr = EndpointAddr::from_parts(id, [TransportAddr::Relay(short), ip]);
         assert_eq!(addr_of(&entry_of(&addr, 1)), Some(addr));
+    }
+
+    /// `encode_addrs` keeps the first relay and the first 3 IPs in the order given (the peer
+    /// book passes the addresses in active use first), and `decode_addrs` reads them back.
+    #[test]
+    fn encode_addrs_keeps_one_relay_and_the_first_three_ips() {
+        let id = SecretKey::generate().public();
+        let relays: Vec<TransportAddr> = ["https://a.example.com/", "https://b.example.com/"]
+            .iter()
+            .map(|u| TransportAddr::Relay(u.parse().unwrap()))
+            .collect();
+        let ips: Vec<TransportAddr> =
+            (1..=5).map(|i| TransportAddr::Ip(format!("10.0.0.{i}:1000").parse().unwrap())).collect();
+        let given: Vec<TransportAddr> = [ips[4].clone(), relays[1].clone()]
+            .into_iter()
+            .chain(relays[..1].iter().cloned())
+            .chain(ips[..4].iter().cloned())
+            .collect();
+        let back = decode_addrs(id.as_bytes(), &encode_addrs(given.iter())).expect("decodes");
+        let want = [relays[1].clone(), ips[4].clone(), ips[0].clone(), ips[1].clone()];
+        assert_eq!(back, EndpointAddr::from_parts(id, want));
+        assert_eq!(decode_addrs(id.as_bytes(), &encode_addrs([].iter())), None, "no addresses");
+        assert_eq!(decode_addrs(id.as_bytes(), &[0xff, 0xff]), None, "malformed");
     }
 
     /// A full record (6 members, realistic relay + 3 IPv4/IPv6 addresses each)

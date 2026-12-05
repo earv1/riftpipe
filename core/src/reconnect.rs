@@ -9,6 +9,9 @@ pub const REJOIN_MAX_MS: u64 = 16_000;
 /// to minutes. Each dial of a dead id costs a DNS query and an HTTPS address lookup.
 pub const REJOIN_LONELY_HOST_MAX_MS: u64 = 300_000;
 pub const PEER_BOOK_CAP: usize = 16;
+/// The most bytes a [`PeerBook`] keeps for one id's address (the board record's per-entry
+/// cap, which the transport layer already trims to: one relay URL and up to 3 IPs).
+pub const PEER_ADDR_MAX_LEN: usize = crate::rendezvous::MAX_ENTRY_ADDR_LEN;
 
 /// When to re-dial after losing every neighbor: first attempt REJOIN_MIN_MS after the
 /// loss, then doubling to the cap (REJOIN_MAX_MS, or [`Rejoin::with_max`]); reset on any
@@ -52,20 +55,24 @@ impl Rejoin {
 /// restarted peer can re-dial them (the host has no bootstrap of its own).
 ///
 /// `seen` holds each id's last-seen time (unix seconds, 0 = unknown), so ids that stopped
-/// connecting can be pruned ([`PeerBook::prune`]). It is not part of the serde shape (the
-/// browser stores the plain book); [`PeerBook::encode`] appends it after the book, which
-/// older readers ignore (postcard skips trailing bytes).
+/// connecting can be pruned ([`PeerBook::prune`]). `addrs` holds each id's last-known
+/// address (see [`PeerBook::addr`]), so a restarted peer dials it without asking a
+/// discovery service. Neither is part of the serde shape (the browser stores the plain
+/// book); [`PeerBook::encode`] appends them after the book, seen times first, and a reader
+/// ignores what trails the parts it knows (postcard skips trailing bytes).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct PeerBook {
     topic: [u8; 32],
     ids: Vec<[u8; 32]>,
     #[serde(skip)]
     seen: Vec<u64>,
+    #[serde(skip)]
+    addrs: Vec<Vec<u8>>,
 }
 /// A last-seen time is rewritten (and so the book re-saved) at most this often per id.
 pub const PEER_SEEN_REFRESH_S: u64 = 3_600;
 impl PeerBook {
-    pub fn new(topic: [u8; 32]) -> Self { PeerBook { topic, ids: Vec::new(), seen: Vec::new() } }
+    pub fn new(topic: [u8; 32]) -> Self { PeerBook { topic, ids: Vec::new(), seen: Vec::new(), addrs: Vec::new() } }
     pub fn topic(&self) -> [u8; 32] { self.topic }
     pub fn ids(&self) -> &[[u8; 32]] { &self.ids }
     /// Each id's last-seen time (unix seconds, 0 = unknown), aligned with [`PeerBook::ids`].
@@ -74,7 +81,33 @@ impl PeerBook {
         seen.resize(self.ids.len(), 0);
         seen
     }
-    fn align(&mut self) { self.seen.resize(self.ids.len(), 0); }
+    fn align(&mut self) {
+        self.seen.resize(self.ids.len(), 0);
+        self.addrs.resize(self.ids.len(), Vec::new());
+    }
+    /// `id`'s last-known address: an opaque postcard-encoded address list (the transport
+    /// layer owns the type, as with [`crate::rendezvous::Entry::addr`]), at most
+    /// [`PEER_ADDR_MAX_LEN`] bytes. `None` if `id` isn't in the book or has none recorded.
+    pub fn addr(&self, id: [u8; 32]) -> Option<&[u8]> {
+        let i = self.ids.iter().position(|x| *x == id)?;
+        self.addrs.get(i).map(Vec::as_slice).filter(|a| !a.is_empty())
+    }
+    /// Record `addr` as `id`'s last-known address (see [`PeerBook::addr`]). `true` if it
+    /// changed; `false` (and nothing stored) when `id` isn't in the book, `addr` is empty or
+    /// over [`PEER_ADDR_MAX_LEN`], or it is already the stored one.
+    pub fn set_addr(&mut self, id: [u8; 32], addr: Vec<u8>) -> bool {
+        self.align();
+        if addr.is_empty() || addr.len() > PEER_ADDR_MAX_LEN {
+            return false;
+        }
+        match self.ids.iter().position(|x| *x == id) {
+            Some(i) if self.addrs[i] != addr => {
+                self.addrs[i] = addr;
+                true
+            }
+            _ => false,
+        }
+    }
     /// Record `id` as most recent; `false` if nothing changed (it's `me`, or already first).
     pub fn note(&mut self, id: [u8; 32], me: [u8; 32]) -> bool { self.note_at(id, me, 0) }
     /// [`PeerBook::note`], seen at `now_s` (unix seconds). Also `true` when `id` was already
@@ -83,14 +116,20 @@ impl PeerBook {
         if id == me { return false; }
         self.align();
         if self.ids.first() == Some(&id) { return self.touch(id, now_s); }
-        if let Some(i) = self.ids.iter().position(|x| *x == id) {
-            self.ids.remove(i);
-            self.seen.remove(i);
-        }
+        let addr = match self.ids.iter().position(|x| *x == id) {
+            Some(i) => {
+                self.ids.remove(i);
+                self.seen.remove(i);
+                self.addrs.remove(i)
+            }
+            None => Vec::new(),
+        };
         self.ids.insert(0, id);
         self.seen.insert(0, now_s);
+        self.addrs.insert(0, addr);
         self.ids.truncate(PEER_BOOK_CAP);
         self.seen.truncate(PEER_BOOK_CAP);
+        self.addrs.truncate(PEER_BOOK_CAP);
         true
     }
     /// `id` (if in the book) was seen at `now_s`; keeps the order. `true` if its stored time
@@ -120,23 +159,38 @@ impl PeerBook {
         self.ids.retain(|_| *k.next().unwrap_or(&true));
         let mut k = keep.iter();
         self.seen.retain(|_| *k.next().unwrap_or(&true));
+        let mut k = keep.iter();
+        self.addrs.retain(|_| *k.next().unwrap_or(&true));
         changed || self.ids.len() != before
     }
-    /// postcard(book) followed by postcard(seen times).
+    /// postcard(book), then postcard(seen times), then postcard(addresses).
     pub fn encode(&self) -> Vec<u8> {
+        let mut addrs = self.addrs.clone();
+        addrs.resize(self.ids.len(), Vec::new());
         let mut out = postcard::to_allocvec(self).unwrap_or_default();
         out.extend(postcard::to_allocvec(&self.seen()).unwrap_or_default());
+        out.extend(postcard::to_allocvec(&addrs).unwrap_or_default());
         out
     }
     /// Decode; an empty book for `topic` if corrupt or for another board. Seen times are
-    /// unknown (0) when absent (a book written before they existed) or mismatched.
+    /// unknown (0) and addresses unknown (none) when absent (a book written before they
+    /// existed) or mismatched; an address over [`PEER_ADDR_MAX_LEN`] is dropped.
     pub fn decode(topic: [u8; 32], bytes: &[u8]) -> PeerBook {
         match postcard::take_from_bytes::<PeerBook>(bytes) {
             Ok((mut b, rest)) if b.topic == topic => {
-                b.seen = postcard::from_bytes::<Vec<u64>>(rest)
+                let n = b.ids.len();
+                let (seen, rest) = match postcard::take_from_bytes::<Vec<u64>>(rest) {
+                    Ok((s, rest)) if s.len() == n => (s, rest),
+                    _ => (Vec::new(), &[][..]),
+                };
+                b.seen = seen;
+                b.addrs = postcard::from_bytes::<Vec<Vec<u8>>>(rest)
                     .ok()
-                    .filter(|s| s.len() == b.ids.len())
+                    .filter(|a| a.len() == n)
                     .unwrap_or_default();
+                for a in b.addrs.iter_mut().filter(|a| a.len() > PEER_ADDR_MAX_LEN) {
+                    a.clear();
+                }
                 b.align();
                 b
             }
@@ -335,6 +389,75 @@ mod tests {
         assert_eq!(loaded.seen(), vec![5_000_000, 5_000_000]);
         let old_reader: PeerBook = postcard::from_bytes(&loaded.encode()).unwrap();
         assert_eq!(old_reader.ids(), loaded.ids());
+    }
+
+    /// Addresses trail the seen times: a v1 file (plain postcard, as old natives and the
+    /// browser store it) or a v2 file (book, then seen times) decodes with none, and a v1 or
+    /// v2 reader still decodes a file that has them.
+    #[test]
+    fn peer_book_addrs_are_backward_and_forward_compatible() {
+        let (topic, me, a, b) = ([1u8; 32], [0u8; 32], [3u8; 32], [4u8; 32]);
+        let mut book = PeerBook::new(topic);
+        book.note_at(a, me, 100);
+        book.note_at(b, me, 200);
+        let v1 = postcard::to_allocvec(&book).unwrap();
+        let mut v2 = v1.clone();
+        v2.extend(postcard::to_allocvec(&book.seen()).unwrap());
+        for old in [&v1, &v2] {
+            let loaded = PeerBook::decode(topic, old);
+            assert_eq!(loaded.ids(), &[b, a]);
+            assert_eq!((loaded.addr(a), loaded.addr(b)), (None, None));
+        }
+        assert_eq!(PeerBook::decode(topic, &v2).seen(), vec![200, 100]);
+
+        assert!(book.set_addr(a, vec![7; 10]));
+        assert!(!book.set_addr(a, vec![7; 10]), "unchanged");
+        assert!(!book.set_addr([9u8; 32], vec![1]), "an id not in the book");
+        assert!(!book.set_addr(b, Vec::new()), "empty");
+        assert!(!book.set_addr(b, vec![1; PEER_ADDR_MAX_LEN + 1]), "over the cap");
+        let v3 = book.encode();
+        let back = PeerBook::decode(topic, &v3);
+        assert_eq!(back, book);
+        assert_eq!((back.addr(a), back.addr(b)), (Some(&[7u8; 10][..]), None));
+        assert_eq!(back.seen(), vec![200, 100]);
+        let v1_reader: PeerBook = postcard::from_bytes(&v3).unwrap();
+        assert_eq!(v1_reader.ids(), book.ids());
+        let (_, rest) = postcard::take_from_bytes::<PeerBook>(&v3).unwrap();
+        assert_eq!(postcard::from_bytes::<Vec<u64>>(rest).unwrap(), vec![200, 100], "v2 reader");
+
+        // An oversized address in a file is dropped; the rest of the book stays.
+        let mut big = v2.clone();
+        big.extend(postcard::to_allocvec(&vec![vec![0u8; PEER_ADDR_MAX_LEN + 1], vec![5u8; 3]]).unwrap());
+        let loaded = PeerBook::decode(topic, &big);
+        assert_eq!((loaded.addr(b), loaded.addr(a)), (None, Some(&[5u8; 3][..])));
+    }
+
+    /// An address moves with its id when the id is noted again, and goes with it when
+    /// the id is pruned or pushed past the cap.
+    #[test]
+    fn peer_book_addr_follows_its_id() {
+        let (topic, me, a, b) = ([1u8; 32], [0u8; 32], [3u8; 32], [4u8; 32]);
+        let mut book = PeerBook::new(topic);
+        book.note_at(a, me, 100);
+        book.note_at(b, me, 200);
+        book.set_addr(a, vec![1; 4]);
+        book.set_addr(b, vec![2; 4]);
+        assert!(book.note_at(a, me, 300));
+        assert_eq!(book.ids(), &[a, b]);
+        assert_eq!((book.addr(a), book.addr(b)), (Some(&[1u8; 4][..]), Some(&[2u8; 4][..])));
+
+        assert!(book.prune(350, 100), "b, last seen at 200, goes");
+        assert_eq!(book.ids(), &[a]);
+        book.note_at(b, me, 360);
+        assert_eq!(book.addr(b), None, "a pruned id's address went with it");
+        assert_eq!(book.addr(a), Some(&[1u8; 4][..]));
+
+        for i in 0..PEER_BOOK_CAP as u8 {
+            book.note_at([100 + i; 32], me, 400);
+        }
+        assert!(!book.ids().contains(&a));
+        book.note_at(a, me, 500);
+        assert_eq!(book.addr(a), None, "an id pushed past the cap lost its address");
     }
 
     #[test]

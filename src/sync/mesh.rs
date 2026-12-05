@@ -23,7 +23,9 @@
 //!   edit; a lost one is repaired by anti-entropy (the holder's `Hello` draws the `Delete`)
 //! - every neighbor seen is noted in a per-board `PeerBook`, persisted to
 //!   `<dir>/.riftpipe-peers` so a restart can re-dial them; ids unseen for
-//!   `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are pruned
+//!   `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are pruned. A direct neighbor's last-known
+//!   address (relay + up to 3 IPs) is kept with its id and seeds the address lookup on
+//!   join and on each re-dial, so a restarted host reaches its joiners without n0 DNS
 //!
 //! - periodic anti-entropy: a jittered, backing-off `Hello` to direct neighbors
 //!   (`core::antientropy`) repairs any dropped broadcast; gossip `Lagged`, a
@@ -106,7 +108,8 @@ pub fn board_fingerprint(secret: &[u8; 32]) -> String {
 /// [`raise_auth_mark`]). Same key ⇒ same EndpointId, same secret ⇒ same topic: a restarted
 /// host is the SAME board.
 pub const HOST_FILE: &str = ".riftpipe-host";
-/// `<dir>/.riftpipe-peers`: postcard `PeerBook` (peers seen on this board).
+/// `<dir>/.riftpipe-peers`: postcard `PeerBook` (peers seen on this board, with their
+/// last-seen times and last-known addresses). Machine-local: dot-paths never sync.
 pub const PEERS_FILE: &str = ".riftpipe-peers";
 /// `<dir>/.riftpipe-endpoint`: a joiner's iroh secret key (hex), so every session on this
 /// dir dials out as the same EndpointId — as a browser keeps `riftpipe:iroh_sk`. Without it
@@ -417,6 +420,28 @@ pub fn save_peer_book(dir: &Path, book: &PeerBook) {
     }
 }
 
+/// Add every book peer's last-known address to `lookup`, so dialing it needs no
+/// discovery service (a restarted host has no bootstrap, and a new port on the far
+/// side leaves only our record of where the peer was). `lookup` merges direct
+/// addresses and keeps the newest relay.
+fn seed_lookup(lookup: &MemoryLookup, book: &PeerBook, me: [u8; 32]) {
+    for id in book.ids().iter().filter(|id| **id != me) {
+        if let Some(addr) = book.addr(*id).and_then(|a| rendezvous::decode_addrs(id, a)) {
+            lookup.add_endpoint_info(addr);
+        }
+    }
+}
+
+/// Record the addresses `endpoint` knows for neighbor `id` in the book, the ones in
+/// active use first (trimmed by [`rendezvous::encode_addrs`]). `true` if they changed.
+async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: EndpointId) -> bool {
+    let Some(info) = endpoint.remote_info(id).await else { return false };
+    let mut addrs: Vec<_> = info.into_addrs().collect();
+    addrs.sort_by_key(|a| !matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active));
+    let addrs: Vec<iroh::TransportAddr> = addrs.into_iter().map(|a| a.into_addr()).collect();
+    book.set_addr(*id.as_bytes(), rendezvous::encode_addrs(addrs.iter()))
+}
+
 /// A joined gossip mesh for one shared tree: our endpoint (persisted or fresh identity),
 /// the spawned router, the split topic handles, and the frame cipher.
 pub struct MeshConn {
@@ -444,6 +469,9 @@ pub struct MeshConn {
     blackout: Arc<std::sync::atomic::AtomicBool>,
     /// The board-record publish/resolve task (`dht`/`both` discovery only).
     rendezvous: Option<Rendezvous>,
+    /// The endpoint's in-memory address lookup: the bootstrap's address, the book's
+    /// last-known addresses ([`seed_lookup`]), and the board record's entries.
+    lookup: MemoryLookup,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -480,6 +508,7 @@ impl MeshConn {
         }
         let endpoint = b.bind().await.map_err(anyerr)?;
         let my_id = endpoint.id();
+        seed_lookup(&lookup, &peers, *my_id.as_bytes());
         // Re-dial every peer we've seen on this board before (a restarted host
         // has no bootstrap of its own; a reconnecting joiner may need more
         // than just the host).
@@ -502,7 +531,7 @@ impl MeshConn {
             .await
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
-        let rendezvous = Rendezvous::spawn(endpoint.clone(), lookup, sender.clone(), secret, &discovery);
+        let rendezvous = Rendezvous::spawn(endpoint.clone(), lookup.clone(), sender.clone(), secret, &discovery);
         let cipher = MeshCipher::from_secret(&secret);
         Ok(MeshConn {
             endpoint,
@@ -517,6 +546,7 @@ impl MeshConn {
             board: topic_from_secret(&secret),
             blackout: Arc::default(),
             rendezvous,
+            lookup,
         })
     }
 
@@ -772,7 +802,7 @@ pub async fn run(
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
     // drop them here). Underscore-named bindings live to end of scope.
     let MeshConn {
-        endpoint: _endpoint,
+        endpoint,
         _router,
         _gossip,
         sender,
@@ -784,6 +814,7 @@ pub async fn run(
         board,
         blackout,
         rendezvous,
+        lookup,
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
@@ -1008,6 +1039,7 @@ pub async fn run(
                     if let Some(r) = &rendezvous {
                         r.want_peers();
                     }
+                    seed_lookup(&lookup, &book, my_id_bytes);
                     let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
                         .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
                     if !targets.is_empty() {
@@ -1126,8 +1158,11 @@ pub async fn run(
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
                         routing.insert(my_id_bytes, list.clone());
                         out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
-                        if book.note_at(*id.as_bytes(), my_id_bytes, crate::sync::control::unix_now_secs()) {
+                        let noted = book.note_at(*id.as_bytes(), my_id_bytes, crate::sync::control::unix_now_secs());
+                        if note_addr(&endpoint, &mut book, id).await || noted {
                             save_peer_book(dir, &book);
+                        }
+                        if noted {
                             rejoin.on_book_change(now_ms());
                         }
                         ever = true;
@@ -1136,8 +1171,10 @@ pub async fn run(
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
-                        // Its last-seen time is now (the book prunes by it).
-                        if book.touch(*id.as_bytes(), crate::sync::control::unix_now_secs()) {
+                        // Its last-seen time is now (the book prunes by it), and its address
+                        // what the connection last used.
+                        let touched = book.touch(*id.as_bytes(), crate::sync::control::unix_now_secs());
+                        if note_addr(&endpoint, &mut book, id).await || touched {
                             save_peer_book(dir, &book);
                         }
                         let list: Vec<[u8; 32]> =
@@ -1711,10 +1748,12 @@ mod tests {
 
         let mut book = PeerBook::new(topic_a);
         book.note([9u8; 32], [0u8; 32]);
+        book.set_addr([9u8; 32], vec![1, 2, 3]);
         save_peer_book(&d, &book);
 
         let loaded = load_peer_book(&d, topic_a);
         assert_eq!(loaded.ids(), book.ids());
+        assert_eq!(loaded.addr([9u8; 32]), Some(&[1u8, 2, 3][..]), "the address is kept");
 
         let other = load_peer_book(&d, topic_b);
         assert!(other.ids().is_empty(), "a different topic's book is empty");

@@ -15,6 +15,7 @@ use riftpipe::net::pkarr_relay::LocalPkarrRelay;
 use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, DiscoveryMode};
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
 use riftpipe::sync::tree::TreePeer;
+use riftpipe_core::reconnect::PeerBook;
 
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -444,17 +445,52 @@ async fn restricted_mesh_request_then_approve_via_control_file() {
     std::fs::remove_dir_all(&df).ok();
     std::fs::remove_dir_all(&dj).ok();
 }
+/// No address lookup beyond our own: no n0 DNS, no board record. Peers reach each
+/// other only through the bootstrap (ticket) address and the peer book's addresses.
+fn no_discovery() -> DiscoveryConfig {
+    DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), direct_dht: false }
+}
+
+/// Wait until the host's `.riftpipe-peers` in `dh` holds an address for its newest
+/// peer (the only joiner), which the restarted host dials.
+async fn wait_book_addr(dh: &std::path::Path, topic: [u8; 32], what: &str) {
+    let peers_file = dh.join(".riftpipe-peers");
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let book = PeerBook::decode(topic, &std::fs::read(&peers_file).unwrap_or_default());
+            if book.ids().first().is_some_and(|id| book.addr(*id).is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect(what);
+}
+
 /// RESTART end-to-end over the real mesh: a native host's persisted identity +
 /// board secret (`load_or_create_host`) make a restart the SAME board; durable
 /// sync records (`TreePeer::seed`) resume its history instead of re-priming;
 /// and the restarted host's `NeighborUp` Hello pulls back the joiner's gap
 /// edits — made to existing AND brand-new files while the host was down.
+/// With discovery off: the restarted host (on a new port) reaches the joiner
+/// through the address its peer book kept, not n0 DNS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_host_restart_resyncs_gap_edits() {
+    host_restart_resyncs_gap_edits("rs", no_discovery()).await;
+}
+
+/// [`mesh_host_restart_resyncs_gap_edits`] with the default n0 discovery on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_host_restart_resyncs_gap_edits_with_n0_discovery() {
+    host_restart_resyncs_gap_edits("rs-n0", DiscoveryConfig::default()).await;
+}
+
+async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
     const RESTART_BUDGET: Duration = Duration::from_secs(90);
 
-    let dh = dir("rs-host");
-    let dj = dir("rs-joiner");
+    let dh = dir(&format!("{tag}-host"));
+    let dj = dir(&format!("{tag}-joiner"));
     std::fs::write(dh.join("a.md"), "# v1\n").unwrap();
     std::fs::write(dh.join("m.toml"), "col = 1\n").unwrap();
 
@@ -466,7 +502,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk.clone()),
         peers: load_peer_book(&dh, topic),
-        discovery: Default::default(),
+        discovery: discovery.clone(),
     })
     .await
     .expect("host join");
@@ -485,21 +521,15 @@ async fn mesh_host_restart_resyncs_gap_edits() {
     });
 
     let (tx_j, mut rx_j) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
-    let (dj_task, addr_j) = (dj.clone(), addr.clone());
+    let (dj_task, addr_j, discovery_j) = (dj.clone(), addr.clone(), discovery.clone());
     let joiner_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_j, &dj_task, &mut peer, &mut rx_j, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr_j, discovery_j, &dj_task, &mut peer, &mut rx_j, false)
+            .await;
     });
 
     wait_for(&[dj.join("a.md"), dj.join("m.toml")], "joiner gets the host's tree").await;
-    let peers_file = dh.join(".riftpipe-peers");
-    tokio::time::timeout(BUDGET, async {
-        while !peers_file.is_file() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("host never noted the joiner in its PeerBook");
+    wait_book_addr(&dh, topic, "host never noted the joiner's address in its PeerBook").await;
 
     // Stop host 1 WITHOUT tearing down the joiner — a real restart, not a
     // clean shutdown the joiner also sees. Wait for its session to end (not a
@@ -529,7 +559,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk2),
         peers: load_peer_book(&dh, topic),
-        discovery: Default::default(),
+        discovery,
     })
     .await
     .expect("host restart join");
@@ -573,7 +603,8 @@ async fn mesh_host_restart_resyncs_gap_edits() {
 /// hyparview's stale `pending_neighbor_requests` entry then suppressed the
 /// joiner's `Neighbor` reply, so the host never got a NeighborUp and needed our
 /// `SwapRejoin` workaround; since 0.102 the `Join` is answered, the host gets its
-/// NeighborUp, and its `Hello` pulls the gap edits.
+/// NeighborUp, and its `Hello` pulls the gap edits. The joiner and the restarted
+/// host run with discovery off: the host reaches the joiner through its peer book.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_host_crash_restart_resyncs_gap_edits() {
     const RESTART_BUDGET: Duration = Duration::from_secs(90);
@@ -617,17 +648,11 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
     let dj_task = dj.clone();
     let joiner_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dj_task, &mut peer, &mut rx_j, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr, no_discovery(), &dj_task, &mut peer, &mut rx_j, false)
+            .await;
     });
     wait_for(&[dj.join("a.md")], "joiner gets the CLI host's tree").await;
-    let peers_file = dh.join(".riftpipe-peers");
-    tokio::time::timeout(BUDGET, async {
-        while !peers_file.is_file() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("CLI host never noted the joiner in its PeerBook");
+    wait_book_addr(&dh, topic, "CLI host never noted the joiner's address in its PeerBook").await;
 
     // Crash: SIGKILL, no graceful close — the joiner keeps the dead connection.
     cli.kill().unwrap();
@@ -647,7 +672,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk),
         peers: load_peer_book(&dh, topic),
-        discovery: Default::default(),
+        discovery: no_discovery(),
     })
     .await
     .expect("host restart join");
