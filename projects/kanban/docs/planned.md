@@ -39,6 +39,8 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   textarea (debounce-free, clobber-safe) and Done returns to the rendered
   view. Comments stay one file each under `comments/` (conflict-free), shown
   with relative times (local date-time on hover).
+- **Themes**: a topbar switcher (System, Classic + 6 palettes from unseen),
+  saved per device, all passing WCAG 2.2 AA contrast (`themes.test.ts`).
 - **Per-device append-only event log** (`events/<device-id>.jsonl`, one file
   per device → merges with zero conflicts) — a generic riftpipe-web primitive
   (`logEvent`/`readEvents`); `board.ts` logs card/comment events through

@@ -74,6 +74,7 @@ import {
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
 import { cleanBoardName } from "./boardName.ts";
+import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
 /** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
  *  key. `readonly`: another board's card, read from its local copy (only the live board is
@@ -88,6 +89,8 @@ const WS_BOARD = "board";
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
 export function App() {
+  const [theme, setThemeSig] = createSignal<ThemeChoice>(parseThemeChoice(localStorage.getItem(THEME_KEY)));
+  const setTheme = (c: ThemeChoice) => { setThemeSig(c); localStorage.setItem(THEME_KEY, c); applyTheme(c, document.documentElement); };
   const [board, setBoard] = createStore<{
     title: string;
     columns: string[];
@@ -811,6 +814,11 @@ export function App() {
               Add board
             </button>
           </Show>
+          <select class="theme-select" aria-label="Theme" title="Theme (this device only)"
+            onChange={(e) => setTheme(parseThemeChoice(e.currentTarget.value))}>
+            <option value="system" selected={theme() === "system"}>Theme: System</option>
+            <For each={THEMES}>{(t) => <option value={t.id} selected={theme() === t.id}>{t.label}</option>}</For>
+          </select>
         </div>
       </header>
       <Show when={showShare()}>

@@ -979,6 +979,7 @@ html:has(dialog.card-modal[open]) {
 .auth-bar .auth-status.link-editor { color: var(--info); }
 .no-access-note { margin: 0.75rem 1.25rem 0; color: var(--warning); }
 .topbar .board-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
+.topbar .theme-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
 .topbar .rename-board { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .topbar .rename-board:hover { color: var(--link); border-color: var(--link); }
 .start-error { padding: 1rem 1.25rem; color: var(--danger); }

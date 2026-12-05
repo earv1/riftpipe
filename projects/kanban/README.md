@@ -176,3 +176,6 @@ card) and a history view are in; drag-and-drop is next
 
 **Card view**: the modal; markdown rendered (code highlighted); `![](attachments/<file>)`
 shows the card's own images; Edit is the plain textarea; `riftboard attach`.
+
+**Themes**: a topbar switcher (System, Classic + 6 palettes from unseen), saved per device,
+all passing WCAG 2.2 AA contrast (`themes.test.ts`).
