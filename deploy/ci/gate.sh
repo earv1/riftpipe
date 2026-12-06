@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # deploy/ci/gate.sh [--artifacts] — the gate (docs/ci.md). Runs in the riftpipe-dev container from the checkout
 # root, normally through hal-check (deploy/fastloop.sh does: HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh --artifacts).
-# Three lanes in parallel, each logging to $GATE_LOGS/<lane>.log (default /tmp/gate):
-#   rust     cargo nextest, profile gate (1 retry, 6 threads), minus deploy/ci/quarantine.txt
-#   web      kanban wasm (--no-opt + cached wasm-opt) → vite bundle → deno tests + check → smoke e2e (run-suite.sh smoke)
+# Four lanes, each logging to $GATE_LOGS/<lane>.log (default /tmp/gate), timings in $GATE_LOGS/timeline:
+#   rust     cargo nextest, profile gate (1 retry, 6 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run)
+#   web      kanban wasm (--no-opt + cached wasm-opt) → vite bundle → deno tests + check
 #   release  the native release binary (own target dir, /cache/target-release) and `cargo check` of web/ for wasm32
+#   smoke    the smoke e2e specs (run-suite.sh smoke) against the web lane's bundle
+# rust, web and release run in parallel; smoke starts once web has passed and release is done, so the browsers
+# don't share the CPU with the release compile (it timed specs out). Measurement knobs, for the A/B still to be
+# rerun on a quiet hal: GATE_SMOKE_AFTER=web|release (default)|rust-built|rust picks what smoke also waits for;
+# GATE_NICE=1 runs the cargo compiles under `nice -n 10`; SMOKE_JOBS (run-suite.sh, default 6) sets spec parallelism.
 # Progress and results go to stderr. With --artifacts, a passing gate writes a tar of what the runtime image needs to
 # stdout: riftpipe, riftboard-layout.sh, web/ (the bundle the smoke specs just tested). Exit 0 = every lane passed.
 set -uo pipefail
@@ -19,6 +24,8 @@ lane_rust() {
   local filter args=(--workspace --profile gate)
   filter="$(deploy/ci/quarantine.sh rust-filter)"
   [ -n "$filter" ] && args+=(-E "$filter")
+  $NICE cargo nextest run --no-run "${args[@]}"
+  mark rust-built
   cargo nextest run "${args[@]}"
 }
 lane_web() {
@@ -30,27 +37,44 @@ lane_web() {
   deno test -q src/
   deno test -q --allow-read --allow-write --allow-env cli/
   deno check src/index.tsx cli/riftboard.ts
-  e2e/run-suite.sh smoke "$LOGS/smoke"
 }
 lane_release() {
-  CARGO_TARGET_DIR="$RELEASE_TARGET" cargo build --release --bin riftpipe
-  ( cd web && cargo check --target wasm32-unknown-unknown --tests )
+  CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo build --release --bin riftpipe
+  ( cd web && $NICE cargo check --target wasm32-unknown-unknown --tests )
 }
+lane_smoke() {
+  projects/kanban/e2e/run-suite.sh smoke "$LOGS/smoke"
+}
+NICE="${GATE_NICE:+nice -n 10}"
+mark() { echo "$1 $((SECONDS - T0))" >>"$LOGS/timeline"; }
 # run_lane <name>: lane_<name> under set -e, output to its log; records "<rc> <seconds>".
 run_lane() {
   local name=$1 t0=$SECONDS rc
   echo "[gate] $name: started"
+  mark "$name-start"
   ( set -e; "lane_$name" ) >"$LOGS/$name.log" 2>&1; rc=$?
   echo "$rc $((SECONDS - t0))" >"$LOGS/$name.status"
+  mark "$name-end"
   echo "[gate] $name: $([ "$rc" = 0 ] && echo ok || echo FAILED) in $((SECONDS - t0))s"
 }
 T0=$SECONDS
-run_lane rust & run_lane web & run_lane release &
+run_lane rust & RUST=$!
+run_lane web & WEB=$!
+run_lane release & RELEASE=$!
+wait "$WEB"
+case "${GATE_SMOKE_AFTER:-release}" in
+  release) wait "$RELEASE" ;;
+  rust-built) wait "$RELEASE"; while ! grep -q '^rust-\(built\|end\) ' "$LOGS/timeline"; do sleep 1; done ;;
+  rust) wait "$RELEASE" "$RUST" ;;
+esac
+rc=1; [ -f "$LOGS/web.status" ] && read -r rc _ <"$LOGS/web.status"
+if [ "$rc" = 0 ]; then run_lane smoke; else echo "skip 0" >"$LOGS/smoke.status"; echo "[gate] smoke: skipped (the web lane failed)"; fi
 wait
 
 FAIL=0
-for name in rust web release; do
+for name in rust web release smoke; do
   rc=1; secs='?'; [ -f "$LOGS/$name.status" ] && read -r rc secs <"$LOGS/$name.status"
+  if [ "$rc" = skip ]; then printf '[gate] %-8s skipped (the web lane failed)\n' "$name"; continue; fi
   printf '[gate] %-8s %-6s %ss\n' "$name" "$([ "$rc" = 0 ] && echo ok || echo FAILED)" "$secs"
   if [ "$rc" != 0 ]; then FAIL=1; echo "----- $name.log (last 60 lines) -----"; tail -n 60 "$LOGS/$name.log"; fi
 done
