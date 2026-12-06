@@ -39,7 +39,7 @@ if [ -z "$FROM" ]; then
     dirs=$(ls -1 | grep -E "^[0-9]{8}T[0-9]{6}Z$" | sort); last=""; files=""; seen=""
     for d in $dirs; do [ -f "$d/meta.json" ] && last=$d; done
     for d in $dirs; do
-      for f in meta.json results.tsv junit.xml e2e/results.tsv; do [ -f "$d/$f" ] && files="$files $d/$f"; done
+      for f in meta.json results.tsv junit.xml e2e/results.tsv KILLED; do [ -f "$d/$f" ] && files="$files $d/$f"; done
       [ "$d" = "$last" ] && seen=1
       if [ -z "$last" ] || [ -n "$seen" ]; then files="$files $(ls "$d"/*.log "$d"/e2e/*.log 2>/dev/null)"; fi
     done
@@ -101,7 +101,8 @@ def load(stamp):
     nfail = sum(1 for v in results.values() if v == "fail")
     state = ("FAILED" if nfail else "PASSED") if meta else "unfinished"
     when = meta["started"] if meta else re.sub(r"(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z", r"\1-\2-\3T\4:\5:\6Z", stamp)
-    return {"run": stamp, "started": when, "commit": meta.get("commit") if meta else None, "state": state,
+    killed = (read(os.path.join(d, "KILLED")) or "").strip() or None  # the CronJob's SIGTERM marker
+    return {"run": stamp, "started": when, "commit": meta.get("commit") if meta else None, "state": state, "killed": killed,
             "passed": len(results) - nfail, "failed": nfail, "seconds": secs, "results": results, "failures": failures}
 
 stamps = sorted(s for s in os.listdir(root) if re.fullmatch(r"\d{8}T\d{6}Z", s)) if os.path.isdir(root) else []
@@ -145,7 +146,8 @@ if not runs:
 else:
     print(f"periodic tier: {len(runs)} run(s) kept, {len(finished)} finished")
     for r in newer:
-        what = "running now" if r["state"] == "running" else "unfinished: no meta.json (killed or crashed)"
+        what = "running now" if r["state"] == "running" else ("KILLED, " + r["killed"] if r.get("killed")
+                                                               else "unfinished: no meta.json (killed or crashed)")
         print(f"newer run {r['run']}: {what}; {r['passed'] + r['failed']} results so far, {r['failed']} failed")
         show_failures(r)
     label = "latest run" if latest["state"] != "unfinished" else "latest run (none finished yet)"
