@@ -5,3 +5,4 @@
 rust  riftpipe        sync::tree::tests::safety_net_rescan_runs_once_per_interval  tk_f9e2710e
 rust  riftpipe::mesh  mesh_rendezvous_joiner_finds_host_without_bootstrap          tk_55402343
 e2e   -               subtasks                                                     tk_678c1b35
+rust  riftpipe::networking  native_peers_bridge_via_signaling_server               tk_16d1e086
