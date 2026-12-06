@@ -2,16 +2,9 @@ name: Deploy kanban to GitHub Pages
 
 # Builds the in-browser kanban (wasm core + SolidJS bundle) and publishes it to
 # GitHub Pages. Configure the signaling server (and optional STUN/TURN) via repo
-# variables — see docs/deploy-pages.md.
+# variables — see docs/deploy-pages.md. Runs by hand only (Actions → "Deploy kanban to
+# GitHub Pages" → Run workflow): pushing the trunk doesn't deploy.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "web/**"
-      - "core/**"
-      - "projects/kanban/**" # includes projects/kanban/wasm (the app's wasm crate)
-      - "src/**"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
