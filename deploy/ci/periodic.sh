@@ -5,7 +5,7 @@
 # 6 h; by hand:  deploy/hal-check.sh -- deploy/ci/periodic.sh --rust-only
 # Writes to <out dir> (default /tmp/periodic): junit.xml (nextest) + nextest.log, results.tsv (id<TAB>pass|fail<TAB>seconds
 # for everything not in the JUnit: "e2e <name>", "web headless", "rust build"), e2e/<name>.log, web-headless.log,
-# meta.json. projects/kanban/ci/report.ts turns it into board cards. Exit 0 = everything passed.
+# meta.json. deploy/ci/periodic-status.sh reads the CronJob's runs. Exit 0 = everything passed.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 RUST=1 E2E=1

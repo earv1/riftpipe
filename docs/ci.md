@@ -77,29 +77,39 @@ By hand:
 deploy/hal-check.sh -- deploy/ci/periodic.sh --rust-only    # or --e2e-only; default runs both
 ```
 
-**Results reach the board** through `projects/kanban/ci/report.ts` (`report()`), which reads that
-out dir and writes to the riftpipe board as the restricted member `riftpipe-ci` (the owner approves
-it once, on the board). For each failure: the quarantine card if the test is quarantined, else the
-open card tagged `ci-<first 10 hex of sha256(test id)>`, else a new card (tags `test`, `ci`, the key;
-ungroomed) — a Done card is reopened first. One card tagged `ci-summary` gets a comment every run
-(pass/fail counts, per-lane seconds). A quarantined test whose last 14 periodic results are all passes
-gets a comment telling a human to delete its `quarantine.txt` line and move its card to Done.
-
-By hand, without touching the board:
+The periodic tier **only records results**; it writes to no board. The CronJob keeps the last 20 runs on
+its PVC (`riftpipe-ci-cache`, `work/runs/<UTC stamp>/`), and `deploy/ci/periodic-status.sh` reads them over
+kubectl (a short-lived busybox pod that mounts the PVC read-only and is deleted on exit):
 
 ```
-deploy/hal-check.sh -- 'deploy/ci/periodic.sh --rust-only /tmp/p >&2; tar -C /tmp/p -c .' >/tmp/p.tar
-cd projects/kanban && deno run --allow-read --allow-write --allow-env ci/report.ts \
-  --run /tmp/p --boards ~/boards --board riftpipe --state /tmp/history.json \
-  --quarantine ../../deploy/ci/quarantine.txt --dry-run
+deploy/ci/periodic-status.sh             # latest run + quarantine streaks
+deploy/ci/periodic-status.sh --runs 10   # also one line per run for the last 10
+deploy/ci/periodic-status.sh --json      # the same as JSON
 ```
+
+It prints the latest finished run (date, commit, PASSED/FAILED, stage seconds, and each failing test —
+nextest binary + test name, or the `results.tsv` id such as `e2e <script>` — with the tail of its
+output), any newer run that is still running or was killed before writing `meta.json` (with its failures
+so far), and each `quarantine.txt` entry's streak of straight periodic passes, `READY` at 14. A run with
+no result for a test (killed before reaching it) neither extends nor breaks its streak. `--from <dir>`
+reads `<UTC stamp>/` run dirs from a local directory instead; for a run by hand:
+
+```
+d=/tmp/runs/$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$d"
+deploy/hal-check.sh -- 'deploy/ci/periodic.sh --rust-only /tmp/p >&2; tar -C /tmp/p -c .' | tar -xf - -C "$d"
+deploy/ci/periodic-status.sh --from /tmp/runs
+```
+
+**Agents act on it**: run `periodic-status.sh` before starting riftpipe work and before any release. A
+failing periodic test with no card gets a full ticket, written by the agent: what failed, the failure
+output, the commit, the agent's diagnosis, tagged `test` and/or `flaky` as fits.
 
 ## Tiers and quarantine
 
 A **gate** test is hermetic, takes ≤ ~40 s on hal, and hasn't failed in the last 14 periodic runs. A
 gate test that passes only on retry, or fails on the trunk with no code cause, goes into quarantine
 at once with a `#flaky` card. It comes back — line deleted, card Done — after 14 straight periodic
-passes, which the reporter announces on the card.
+passes, which `deploy/ci/periodic-status.sh` marks `READY`.
 
 **Periodic-only** (the nextest `default-filter` in `.config/nextest.toml`):
 
@@ -123,8 +133,8 @@ passes, which the reporter announces on the card.
 (`projects/kanban/e2e/run-suite.sh smoke` skips them).
 
 **To quarantine a test:** add a line to `quarantine.txt` and file (or point at) a `#flaky` card. **To
-bring one back:** once its history shows 14 straight periodic passes (the reporter comments on the
-card when that happens), delete its line and move the card to Done.
+bring one back:** once `deploy/ci/periodic-status.sh` shows it `READY` (14 straight periodic passes),
+delete its line and move the card to Done.
 
 ## hal volumes and caches
 
@@ -204,8 +214,6 @@ acceptance numbers (plan-fast-loop.md step 15) are appended below once that run 
 - **Broken periodic-only test** (`core/tests/anti_entropy_sim.rs::lazy_edges_still_converge`, a bare
   `panic!` as its first statement): `fastloop.sh --no-image` still passed the gate clean (82 s) — the
   test is periodic-only, so the gate never runs it. `deploy/ci/periodic.sh --rust-only` then failed
-  (741 tests, 740 passed; rust 299 s) with that test's failure in `junit.xml`; `ci/report.ts --dry-run`
-  printed `create "CI: riftpipe-core::anti_entropy_sim lazy_edges_still_converge fails on the trunk"`
-  and a summary `comment` line, and `riftboard list riftpipe --tag ci` showed no new card (dry run
-  wrote nothing). Both deliberate-failure commits lived only on the scratch branch, which was never
-  merged into `pi/fast-loop`.
+  (741 tests, 740 passed; rust 299 s) with that test's failure in `junit.xml` (the board reporter of the
+  time, since removed, printed the card it would have filed). Both deliberate-failure commits lived only
+  on the scratch branch, which was never merged into `pi/fast-loop`.

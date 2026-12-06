@@ -33,10 +33,14 @@
   `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`. Don't bump homeserver's image tag by hand.
 - **Test tiers** (docs/ci.md): the gate (`deploy/ci/gate.sh`) holds hermetic tests that take ≤ ~40 s on hal;
   slow and real-network tests are periodic-only (`.config/nextest.toml` default-filter), and the periodic tier
-  (`deploy/ci/periodic.sh`, every 6 h on hal against the trunk) files failures as cards tagged `ci-…`. A gate
-  test that passes only on retry (the gate prints "passed only on retry"), or fails on the trunk with no code
-  cause, goes into `deploy/ci/quarantine.txt` at once with a #flaky card; it comes back after 14 straight
-  periodic passes (the reporter comments on the card).
+  (`deploy/ci/periodic.sh`, every 6 h on hal against the trunk) only records results; it writes to no board.
+  A gate test that passes only on retry (the gate prints "passed only on retry"), or fails on the trunk with no
+  code cause, goes into `deploy/ci/quarantine.txt` at once with a #flaky card.
+- **Check the periodic tier first**: run `deploy/ci/periodic-status.sh` before starting riftpipe work and before
+  any release. A failing periodic test with no card gets a full ticket, written by you: what failed, the failure
+  output, the commit, your diagnosis, tagged `test` and/or `flaky` as fits. Quarantine and un-quarantine by the
+  streaks it prints: a quarantined test marked READY (14 straight periodic passes) loses its `quarantine.txt`
+  line and its card goes to Done.
 - **Build on hal, not the laptop**: `deploy/hal-check.sh -- '<cmd>'` for ad-hoc builds and tests. Finished
   worktrees go with `deploy/worktrees.sh remove <dir>` (it deletes target/ and node_modules first);
   `deploy/worktrees.sh du` shows what each holds.

@@ -15,7 +15,7 @@ retries = 1
 test-threads = 6
 slow-timeout = { period = "60s", terminate-after = 4 }
 
-# The periodic tier (deploy/ci/periodic.sh): no retries (a flake must show), JUnit for the reporter.
+# The periodic tier (deploy/ci/periodic.sh): no retries (a flake must show), JUnit for deploy/ci/periodic-status.sh.
 [profile.periodic]
 retries = 0
 test-threads = "num-cpus"

@@ -331,8 +331,8 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
     `setDiscovery`) default from `n0` to `dht` (or `both` first) after a
     real-network soak of the board record; then the `share`/`join` and legacy
     browser bind sites, unpublish on clean shutdown (roadmap item 3 *Remaining*).
-12. **Fast loop + periodic tier** (docs/ci.md): ship with `deploy/fastloop.sh`; periodic failures
-    arrive as `ci-…` cards.
+12. **Fast loop + periodic tier** (docs/ci.md): ship with `deploy/fastloop.sh`; check
+    `deploy/ci/periodic-status.sh` before starting, and file a card for a periodic failure that has none.
 Older/parallel: file-mirror reconnection;
 verify connect-anywhere on real networks (§14.1); verify reconnection on real
 networks (see roadmap, "Live reconnection — done"); domain + landing page —

@@ -28,8 +28,8 @@ lane_web() {
   deno install -q
   deno task build
   deno test -q src/
-  deno test -q --allow-read --allow-write --allow-env cli/ $( [ -d ci ] && echo ci/ )
-  deno check src/index.tsx cli/riftboard.ts $( [ -f ci/report.ts ] && echo ci/report.ts )
+  deno test -q --allow-read --allow-write --allow-env cli/
+  deno check src/index.tsx cli/riftboard.ts
   e2e/run-suite.sh smoke "$LOGS/smoke"
 }
 lane_release() {
