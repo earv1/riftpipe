@@ -183,3 +183,29 @@ acceptance numbers (plan-fast-loop.md step 15) are appended below once that run 
 - **Step 7 finding:** `history.mjs` was flaky once during the periodic e2e conversion — a single
   failure that didn't reproduce, not chased further (the periodic tier exists to catch and report
   exactly this kind of thing; quarantine it if it recurs).
+
+### Acceptance run, 2026-12-06 (plan-fast-loop.md step 15, scratch branch `pi/fast-loop-accept`, staging)
+
+- **Warm-up** (`deploy/fastloop.sh --no-image`): gate-only, 94 s total.
+- **Web change** (`<meta name="fastloop-accept">` in `projects/kanban/index.html`,
+  `fastloop.sh fastloop-accept-1 --staging`): gate 74 s, image 11 s, deploy 85 s, **total 170 s**.
+  `riftboard-staging`'s page served the new meta tag.
+- **Rust change** (one comment line above `cmd_alive` in `src/boards/cmd.rs`,
+  `fastloop.sh fastloop-accept-2 --staging`): gate 77 s, image 12 s, deploy 86 s, **total 175 s**.
+  `riftboard-staging`'s `/version.txt` matched the commit. (First attempt on this change failed the
+  web lane's smoke e2e — `board-isolation` and `card-links` timed out even on retry — while the
+  heavier rust/release recompile the comment triggered left less CPU for the browser lane, the same
+  hal-saturation effect the cold-gate run below hits harder; an unmodified retry passed clean at the
+  numbers above.)
+- **Broken gate test** (`tests/query_cli.rs::fastloop_accept_deliberate_gate_failure`, a bare
+  `panic!`): `fastloop.sh fastloop-accept-broken --staging` printed `[gate] rust FAILED` and
+  `[fastloop] gate FAILED after 73s: nothing built or deployed`; the tag was never pushed
+  (`docker manifest inspect riftboard:fastloop-accept-broken` failed). Reverted immediately after.
+- **Broken periodic-only test** (`core/tests/anti_entropy_sim.rs::lazy_edges_still_converge`, a bare
+  `panic!` as its first statement): `fastloop.sh --no-image` still passed the gate clean (82 s) — the
+  test is periodic-only, so the gate never runs it. `deploy/ci/periodic.sh --rust-only` then failed
+  (741 tests, 740 passed; rust 299 s) with that test's failure in `junit.xml`; `ci/report.ts --dry-run`
+  printed `create "CI: riftpipe-core::anti_entropy_sim lazy_edges_still_converge fails on the trunk"`
+  and a summary `comment` line, and `riftboard list riftpipe --tag ci` showed no new card (dry run
+  wrote nothing). Both deliberate-failure commits lived only on the scratch branch, which was never
+  merged into `pi/fast-loop`.
