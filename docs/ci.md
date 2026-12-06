@@ -41,17 +41,27 @@ deploy/hal-check.sh -- deploy/ci/gate.sh
 deploy/hal-check.sh -- 'deploy/ci/gate.sh --artifacts' | tar -tvf -   # also lists the artifact tar
 ```
 
-Three lanes run in parallel, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`):
+Four lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with start/end times in
+`$GATE_LOGS/timeline`. rust, web and release run in parallel; smoke starts once web has passed and release is
+done, so the browsers don't share the CPU with the release compile (that timed specs out):
 
 - **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 6 threads), minus
-  `deploy/ci/quarantine.txt`.
+  `deploy/ci/quarantine.txt`; it compiles first (`--no-run`, marked `rust-built` in the timeline).
 - **web** — the kanban wasm crate (`wasm-pack build --no-opt`, then `deploy/ci/wasm-opt-cached.sh`,
-  cached by the raw wasm's sha256), the vite bundle, `deno test`/`deno check`, then the gate's 12
-  smoke e2e specs (`projects/kanban/e2e/run-suite.sh smoke`) against one `vite preview` of that
-  bundle, 6 in parallel, each retried once on failure.
+  cached by the raw wasm's sha256), the vite bundle, `deno test`/`deno check`.
 - **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
   `/cache/target-release` so it never blocks on the debug target dir's cargo lock) and
   `cargo check` of `web/` for `wasm32-unknown-unknown`.
+- **smoke** — the gate's 12 smoke e2e specs (`projects/kanban/e2e/run-suite.sh smoke`) against one
+  `vite preview` of the web lane's bundle, 6 in parallel, each retried once on failure.
+
+Measurement knobs (for the A/B below, still to be rerun on a quiet hal): `GATE_SMOKE_AFTER=web|release|rust-built|rust`
+(what smoke also waits for; default `release`), `GATE_NICE=1` (the cargo compiles under `nice -n 10`),
+`SMOKE_JOBS` (spec parallelism, default 6).
+
+The gate's container gets **4 CPUs**, not hal's 8: hal-check's containers run inside the in-cluster docker pod
+(namespace `docker`), which has `limits.cpu: 4` (cgroup `cpu.max` 400000/100000; `nproc` still says 8) and
+`requests.cpu: 100m`, so when hal is busy the gate gets a small share of even those.
 
 Output: each lane's `ok`/`FAILED` and seconds, the tail of any failed lane's log, a line for every
 e2e spec or rust test that failed then passed on retry (`passed only on retry, quarantine it`), and
@@ -217,3 +227,20 @@ acceptance numbers (plan-fast-loop.md step 15) are appended below once that run 
   (741 tests, 740 passed; rust 299 s) with that test's failure in `junit.xml` (the board reporter of the
   time, since removed, printed the card it would have filed). Both deliberate-failure commits lived only
   on the scratch branch, which was never merged into `pi/fast-loop`.
+
+### Gate serialization, 2026-12-06 (branch `pi/gate-serialize`; smoke moved out of the web lane)
+
+Through `HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh`. The Rust change was a scratch
+`const GATE_SCRATCH: u32 = N` in `src/boards/cmd.rs`, its value bumped before each run so the release build
+recompiled the riftpipe crate (a bare touch doesn't: hal-check's rsync compares checksums).
+
+- **Quiet-ish hal (node load not recorded):** new gate, warm: 98 s (rust 98, web 14, release 1, smoke 68 from
+  +14 s), all specs passed first time. New gate, Rust change: 150 s and 149 s (release 114/106, rust 120/113,
+  smoke 36/43 from +114/+106 s), all specs passed first time.
+- **hal at 99–102 % node CPU** (frigate ~2 cores, ARC runners, a periodic run, another worker's hal-check
+  containers): every run took 5–15× longer and both gates flaked, so these numbers are noise. Old gate, warm:
+  480 s, 7 specs only on retry. New gate, warm: 569 s, 10 specs only on retry. Old gate, Rust change: ~510 s,
+  FAILED (crud-smoke failed its retry, 10 specs only on retry). New gate, Rust change: 1097 s gate time, FAILED
+  (crud-smoke failed its retry, 2 specs only on retry).
+
+The fair old-vs-new A/B is to be rerun once heavy hal runs no longer overlap (the run queue, `pi/run-queue`).

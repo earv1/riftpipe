@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # projects/kanban/e2e/run-suite.sh smoke <out dir>
 #   smoke     the gate's browser tier (docs/ci.md): the specs in smoke.txt, minus the e2e entries of
-#             deploy/ci/quarantine.txt, 6 at a time against one `vite preview` of the ALREADY BUILT
+#             deploy/ci/quarantine.txt, $SMOKE_JOBS (default 6) at a time against one `vite preview` of the ALREADY BUILT
 #             projects/kanban/dist (deploy/ci/gate.sh builds it). A failed spec is retried once; passing then
 #             makes it "flaky" (the gate passes and prints it: quarantine it).
 #   periodic  every run-*.sh test script (not run-repeat.sh, run-shot-card-modal.sh), one at a time, no retries; builds the native binary, the wasm and the bundle once and runs the scripts with E2E_PREBUILT=1 (timeout 900 s each). A failed build is the row "build fail".
@@ -42,7 +42,7 @@ smoke() {
     specs+=("$s")
   done <"$E2E/smoke.txt"
   export -f run_spec; export E2E OUT SMOKE_PORT
-  printf '%s\n' "${specs[@]}" | xargs -P 6 -I{} bash -c 'secs=$(run_spec "$1" "$OUT/$1.log"); printf "%s\t%s\n" "$?" "$secs" >"$OUT/$1.first"' _ {}
+  printf '%s\n' "${specs[@]}" | xargs -P "${SMOKE_JOBS:-6}" -I{} bash -c 'secs=$(run_spec "$1" "$OUT/$1.log"); printf "%s\t%s\n" "$?" "$secs" >"$OUT/$1.first"' _ {}
   local fail=0 rc secs
   for s in "${specs[@]}"; do
     read -r rc secs <"$OUT/$s.first"
