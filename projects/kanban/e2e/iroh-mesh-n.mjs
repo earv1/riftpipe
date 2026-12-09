@@ -57,11 +57,15 @@ async function seen(name, pg, title, timeout, since) {
   }
 }
 
-// Board titles as the page's wasm handler sees them (OPFS truth, not DOM).
+// Card titles in the page's synced tree (OPFS truth, not DOM): each tickets/<id>/card.md's `# title`.
 async function opfsTitles(pg) {
   return await pg.evaluate(async () => {
-    const r = await globalThis.riftpipe.kanbanHandle("GET", "/api/board", "");
-    return JSON.parse(r.body ?? r).cards.map((c) => c.title);
+    const titles = [];
+    for (const id of await globalThis.riftpipe.listDir("tickets")) {
+      const md = await globalThis.riftpipe.readFile(`tickets/${id}/card.md`);
+      if (md !== null) titles.push(md.split("\n")[0].replace(/^#\s*/, "").trim());
+    }
+    return titles;
   }).catch(() => null);
 }
 
