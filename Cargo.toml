@@ -35,7 +35,7 @@ tokio-tungstenite = "0.30.0"
 toml = "1.2"
 # Parsing --pkarr-relay URLs for net::rendezvous.
 url = "2"
-webrtc = "0.17.3"
+webrtc = "0.21.3"
 # Real integrations to wire next — kept out of the scaffold so it builds offline.
 # See DESIGN.md §11 (stack):
 #   iroh           — QUIC transport, NAT hole-punching, tickets (1.0, Jun 2026)
