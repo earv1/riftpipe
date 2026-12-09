@@ -202,10 +202,9 @@ export function createBoard(deps: BoardDeps) {
     const { columns } = parseBoardMd(await boardText(project));
     const card = await readLiveCard(project, id, columns);
     if (!card) return null;
-    const { description } = splitCardMd((await deps.fsOf(project).read(tp(id, "card.md"))) ?? "");
     const comments = await readComments(project, id);
     const attachments = await listAttachments(project, id);
-    return { ...card, description, comments, attachments };
+    return { ...card, comments, attachments };
   }
 
   async function readCommentsIn(project: string, base: string): Promise<Comment[]> {
@@ -247,7 +246,8 @@ export function createBoard(deps: BoardDeps) {
     const done = isDoneColumn(columns, col);
     await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done, ...tagRowFields(tags), ...(assignee === null ? {} : { [ASSIGNEE_FIELD]: assignee }) });
     await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}), ...(assignee === null ? {} : { assignee }) }, project);
-    return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags, assignee, subtasks: subtaskProgress(opts.description ?? "") };
+    const description = opts.description ?? "";
+    return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags, assignee, description, subtasks: subtaskProgress(description) };
   }
 
   /** Edit settlers, one per project: live saves fire per keystroke; history records ONE
@@ -296,6 +296,7 @@ export function createBoard(deps: BoardDeps) {
     if (patch.title !== undefined) card.title = patch.title === "" ? id : patch.title;
     if (patch.description !== undefined) {
       description = patch.description;
+      card.description = description;
       card.subtasks = subtaskProgress(description);
     }
 
@@ -382,6 +383,7 @@ export function createBoard(deps: BoardDeps) {
       done: done ?? before.done,
       tags: [...before.tags.filter((t) => !tags.removed.includes(t)), ...tags.added].sort(),
       assignee,
+      description: newDescription,
       subtasks: subtaskProgress(newDescription),
     };
   };
@@ -515,16 +517,12 @@ export function createBoard(deps: BoardDeps) {
     const { columns } = parseBoardMd(await boardText(project));
     const card = await readArchivedCard(project, id, columns);
     if (!card) return null;
-    const bfs = deps.fsOf(project);
-    const liveMd = tp(id, "card.md");
-    const { description } = splitCardMd((await bfs.read((await bfs.isFile(liveMd)) ? liveMd : ap(id, "card.md"))) ?? "");
     const comments = new Map<string, Comment>();
     for (const c of [...(await readCommentsIn(project, ap(id))), ...(await readCommentsIn(project, tp(id)))]) comments.set(c.id, c);
     const attachments = new Map<string, Attachment>();
     for (const a of [...(await listAttachmentsIn(project, ap(id))), ...(await listAttachmentsIn(project, tp(id)))]) attachments.set(a.name, a);
     return {
       ...card,
-      description,
       comments: [...comments.values()].sort((a, b) => a.ts.localeCompare(b.ts)),
       attachments: [...attachments.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
     };

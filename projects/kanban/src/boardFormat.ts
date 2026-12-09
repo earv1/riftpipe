@@ -33,6 +33,8 @@ export interface Card {
   tags: string[];
   /** Who the card is assigned to (`assignee.ts`): a board name, `everyone`, a session name; null = nobody. */
   assignee: string | null;
+  /** card.md below the title heading (`splitCardMd`): what the board's search matches. */
+  description: string;
   /** The description's task items (`- [ ]` / `- [x]`): how many are ticked, of how many. */
   subtasks: SubtaskProgress;
 }
@@ -70,7 +72,6 @@ export interface Attachment {
   path: string;
 }
 export interface CardDetail extends Card {
-  description: string;
   comments: Comment[];
   attachments: Attachment[];
 }
@@ -217,6 +218,7 @@ function unquote(v: string): string {
 export function cardFromFiles(id: string, cardMdText: string, metaText: string, columns: string[]): Card {
   const meta = parseMeta(metaText);
   const column = meta.column ?? columns[0] ?? "Todo";
+  const { description } = splitCardMd(cardMdText);
   return {
     id,
     title: firstHeading(cardMdText) ?? id,
@@ -225,7 +227,8 @@ export function cardFromFiles(id: string, cardMdText: string, metaText: string, 
     done: isDoneColumn(columns, column),
     tags: tagsFromRow(metaText),
     assignee: meta.assignee,
-    subtasks: subtaskProgress(splitCardMd(cardMdText).description),
+    description,
+    subtasks: subtaskProgress(description),
   };
 }
 

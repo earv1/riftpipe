@@ -62,6 +62,7 @@ import {
   isArchived,
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
+import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
@@ -334,6 +335,9 @@ export function App() {
   const [hiddenProjects, setHiddenProjects] = createSignal<string[]>([]);
   // The tag filter (both views): "" = any, "<tag>" = has it, "!<tag>" = doesn't.
   const [tagFilter, setTagFilter] = createSignal("");
+  // The board search (both views, `boardSearch.ts`): "" = every card. `/` focuses its box, Esc clears it.
+  const [boardQuery, setBoardQuery] = createSignal("");
+  let boardSearchInput: HTMLInputElement | undefined;
 
   // Reload the whole board (cheap — it's local OPFS) and nudge an open card. Nothing is read
   // before a board is live: reading the tree with no link would mint a board secret.
@@ -747,6 +751,17 @@ export function App() {
       }
       if (showActivity() && !open()) closeActivity();
     });
+
+    // `/` focuses the board search — not while typing in a field, or with a dialog or a card open.
+    window.addEventListener("keydown", (e) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      const t = e.target;
+      if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select"))) return;
+      if (open() || showShare() || showNewBoard() || addBoardReq() || !boardSearchInput?.isConnected) return;
+      e.preventDefault();
+      boardSearchInput.focus();
+      boardSearchInput.select();
+    });
   });
 
   // Closing the panel hands focus back to its toggle.
@@ -772,8 +787,17 @@ export function App() {
 
   const cardsIn = (col: string): ProjCard[] =>
     board.cards
-      .filter((c) => c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)) && matchesTagFilter(c.tags, tagFilter()))
+      .filter((c) =>
+        c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)) &&
+        matchesTagFilter(c.tags, tagFilter()) && matchesBoardSearch(c, boardQuery())
+      )
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
+  /** The cards the filters leave on the board, every column: what the board search's status counts. */
+  const shownCount = createMemo(() => board.columns.reduce((n, col) => n + cardsIn(col).length, 0));
+  /** The archive page is shown in place of the columns (it has its own search). */
+  const archiveShown = () => archiveOpen() && view().kind === "board" && liveBoard() !== null && !noAccess();
+  /** The board search is there whenever the columns show cards. */
+  const boardSearchShown = () => liveBoard() !== null && !noAccess() && !archiveShown();
 
   // Drop a card into a column: move it (and append to the bottom of that column).
   const moveToColumn = async (key: string, col: string) => {
@@ -1170,19 +1194,56 @@ export function App() {
           </For>
         </div>
       </Show>
-      <Show when={liveBoard() !== null && (allTags(board.cards).length > 0 || tagFilter() !== "")}>
-        <div class="tag-filter-bar">
-          <label>Tag{" "}
-            <select class="tag-filter" value={tagFilter()} onChange={(e) => setTagFilter(e.currentTarget.value)}>
-              <option value="">any</option>
-              <option value={`!${UNGROOMED}`}>groomed only (no #{UNGROOMED})</option>
-              <For each={allTags(board.cards)}>{(t) => <option value={t}>#{t}</option>}</For>
-            </select>
-          </label>
+      <Show when={boardSearchShown() || (liveBoard() !== null && (allTags(board.cards).length > 0 || tagFilter() !== ""))}>
+        <div class="filter-bar">
+          <Show when={boardSearchShown()}>
+            <div class="board-search-box" role="search">
+              <input
+                ref={boardSearchInput}
+                class="board-search"
+                type="search"
+                placeholder="Search cards"
+                aria-label="Search cards by title, description or tag"
+                aria-keyshortcuts="/"
+                title="Search cards by title, description or tag (press / to focus, Esc to clear)"
+                value={boardQuery()}
+                onInput={(e) => setBoardQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  if (boardQuery() === "") return void e.currentTarget.blur();
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setBoardQuery("");
+                }}
+              />
+              <kbd class="board-search-key" aria-hidden="true">/</kbd>
+            </div>
+          </Show>
+          <Show when={allTags(board.cards).length > 0 || tagFilter() !== ""}>
+            <label>Tag{" "}
+              <select class="tag-filter" value={tagFilter()} onChange={(e) => setTagFilter(e.currentTarget.value)}>
+                <option value="">any</option>
+                <option value={`!${UNGROOMED}`}>groomed only (no #{UNGROOMED})</option>
+                <For each={allTags(board.cards)}>{(t) => <option value={t}>#{t}</option>}</For>
+              </select>
+            </label>
+          </Show>
+          <span classList={{ "board-search-status": true, nomatch: shownCount() === 0 }} role="status">
+            {boardSearchShown() ? boardFilterStatus(shownCount(), boardQuery(), tagFilter()) : ""}
+          </span>
+          <Show when={boardSearchShown() && shownCount() === 0 && boardQuery().trim() !== ""}>
+            <button
+              type="button"
+              class="board-search-clear"
+              onClick={() => { setBoardQuery(""); boardSearchInput?.focus(); }}
+            >
+              Clear search
+            </button>
+          </Show>
         </div>
       </Show>
       <Show
-        when={archiveOpen() && view().kind === "board" && liveBoard() !== null && !noAccess()}
+        when={archiveShown()}
         fallback={
       <main classList={{ columns: true, "with-activity": showActivity() }}>
         <For each={board.columns}>
