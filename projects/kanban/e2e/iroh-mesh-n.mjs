@@ -6,8 +6,8 @@
 //      must see everything WITHOUT any reload. (The reported bug: a third
 //      peer needed a refresh to sync.)
 // On failure, each missing card is diagnosed: present in the page's OPFS
-// (via kanbanHandle) but not the DOM = stale-UI bug; absent from OPFS = sync
-// bug. Routing map + connected peers are dumped either way.
+// (tickets/<id>/card.md) but not the DOM = stale-UI bug; absent from OPFS = sync
+// bug (for a page's own add: the add never wrote it). Routing map + connected peers are dumped either way.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
 
@@ -19,6 +19,11 @@ const names = Array.from({ length: N }, (_, i) => String.fromCharCode(65 + i));
 
 // ms each addCard took to show the page its own new card (printed at the end).
 const ownAddMs = [];
+// How long a page gets to show its own new card. Measured on hal (tk_b244c31b): idle max 1.9 s
+// (140 adds); next to a busy cargo build at host load 32-46, max 10.9 s among the adds that showed
+// and seven past the old 15 s (the periodic failures of 12-06 and 12-09 were exactly that); with a
+// 60 s cap, 128 more loaded adds all showed within 6.9 s. 60 s is 5.5x the worst add measured and
+// the same as this test's other convergence waits.
 const OWN_ADD_TIMEOUT_MS = 60000;
 
 // Add a card on `pg` and wait for the page to show it; a timeout is diagnosed, then thrown.
