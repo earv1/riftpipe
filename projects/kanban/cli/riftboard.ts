@@ -4,6 +4,7 @@
 import { createBoard } from "../src/boardCore.ts";
 import { BOARD_NAME_FILE } from "../src/boardName.ts";
 import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
+import { cleanAssignee, EVERYONE } from "../src/assignee.ts";
 import { appendSection, type Card } from "../src/boardFormat.ts";
 import { appendImageLink, isInlineImageName } from "../src/attachments.ts";
 import { addSubtask, findSubtask, parseSubtasks, setSubtaskDone } from "../src/subtasks.ts";
@@ -33,15 +34,18 @@ read:
   list [<board>…|--all] [filters] [--sort board|position|updated|title] [--desc] [--limit N]
        filters (all combine): --column C (repeat = any of)  --tag T / --no-tag T (repeat = all of)
                               --open | --done (--done adds archived cards)   --groomed (= --no-tag ungroomed) | --ungroomed
+                              --assignee NAME (repeat = any of; exact name, e.g. a board name or ${EVERYONE})
   show <board> <id>                       a card with its description and comments (an archived one too)
   subtask <board> <id>                    the card's subtasks (task items - [ ] / - [x]), numbered
   link <board> <id>                       the card's link in the web app (opens on devices that have the board; holds no secret)
 write (need --author / RIFTBOARD_AUTHOR):
   create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
-         [--add-tag T]… [--groomed]       new card; tagged #ungroomed unless --groomed
+         [--add-tag T]… [--groomed] [--assign NAME]   new card; tagged #ungroomed unless --groomed
   edit <board> <id> [--title T] [--description D | --description-file F | --description-stdin]
          [--append TEXT | --append-file F | --append-stdin] [--section HEADING]
          [--add-tag T]… [--remove-tag T]… [--groomed | --ungroomed] [--column C] [--done | --open]
+         [--assign NAME | --unassign]
+       assign: one assignee per card, any name — a board on this device (the project), ${EVERYONE}, or a session name
   move <board> <id> <column>
   done <board> <id>     reopen <board> <id>   move into the Done column / from it (or from the archive) to the first other column
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
@@ -79,6 +83,9 @@ interface Flags {
   noTag: string[];
   addTag: string[];
   removeTag: string[];
+  assign?: string;
+  assignee: string[];
+  unassign: boolean;
   json: boolean;
   all: boolean;
   done: boolean;
@@ -111,6 +118,9 @@ const FLAG_KEY: Record<string, keyof Flags> = {
   section: "section",
   "add-tag": "addTag",
   "remove-tag": "removeTag",
+  assign: "assign",
+  assignee: "assignee",
+  unassign: "unassign",
   file: "file",
   json: "json",
   all: "all",
@@ -125,7 +135,7 @@ const FLAG_KEY: Record<string, keyof Flags> = {
   "no-link": "noLink",
   help: "help",
 };
-const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag"]);
+const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag", "assignee"]);
 const VALUE_FLAGS = new Set([
   "dir",
   "author",
@@ -144,6 +154,8 @@ const VALUE_FLAGS = new Set([
   "section",
   "add-tag",
   "remove-tag",
+  "assign",
+  "assignee",
   "file",
 ]);
 const BOOL_FLAGS = new Set([
@@ -153,6 +165,7 @@ const BOOL_FLAGS = new Set([
   "open",
   "groomed",
   "ungroomed",
+  "unassign",
   "desc",
   "description-stdin",
   "append-stdin",
@@ -168,6 +181,8 @@ function newFlags(): Flags {
     noTag: [],
     addTag: [],
     removeTag: [],
+    assignee: [],
+    unassign: false,
     json: false,
     all: false,
     done: false,
@@ -334,6 +349,17 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return name;
   };
 
+  /** The assignee `--assign` / `--unassign` ask for: a cleaned name, null (`--unassign`), or
+   *  undefined (neither). Throws on both, an empty `--assign` or a bad name. */
+  const assignFlag = (): string | null | undefined => {
+    if (flags.assign !== undefined && flags.unassign) throw new UsageError("--assign and --unassign can't both be given");
+    if (flags.unassign) return null;
+    if (flags.assign === undefined) return undefined;
+    const name = cleanAssignee(flags.assign);
+    if (name === null) throw new UsageError("--assign needs a name (--unassign clears the assignee)");
+    return name;
+  };
+
   /** Every card of `boards`, as `CardRow`s, plus each board's column order. `includeArchived` adds
    *  each board's archived cards too (`archived: true`, `updated` from `archive/<id>/`). */
   const loadRows = async (boards: string[], includeArchived: boolean): Promise<{ rows: CardRow[]; columnOrder: Record<string, string[]> }> => {
@@ -391,6 +417,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.out(`${boardSlug}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}` + (archived ? `  archived${archived.archivedAt ? " " + archived.archivedAt : ""}` : ""));
     io.out(`# ${detail.title}`);
     io.out(detail.tags.length ? `tags: ${detail.tags.map((t) => "#" + t).join(" ")}` : "tags: (none)");
+    io.out(`assignee: ${detail.assignee ?? "(none)"}`);
     io.out(detail.subtasks.total ? `subtasks: ${detail.subtasks.done}/${detail.subtasks.total}` : "subtasks: (none)");
     io.out(`updated: ${updated ?? "unknown"}`);
     io.out("");
@@ -430,6 +457,11 @@ export async function run(argv: string[], io: Io): Promise<number> {
             limit = Number(flags.limit);
             if (!Number.isInteger(limit) || limit < 0) throw new UsageError(`invalid --limit "${flags.limit}"`);
           }
+          const assignees = flags.assignee.map((a) => {
+            const name = cleanAssignee(a);
+            if (name === null) throw new UsageError("--assignee needs a name");
+            return name;
+          });
 
           let chosen: string[];
           if (flags.all || rest.length === 0) chosen = (await knownBoards()).map((b) => b.slug);
@@ -445,6 +477,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
             tags: [...flags.tag, ...(flags.ungroomed ? ["ungroomed"] : [])].map(normalizeTag),
             noTags: [...flags.noTag, ...(flags.groomed ? ["ungroomed"] : [])].map(normalizeTag),
             done: flags.done ? true : flags.open ? false : null,
+            assignees,
           };
           let out = filterCards(rows, filter);
           out = sortCards(out, sortBy as SortBy, flags.desc, columnOrder);
@@ -477,6 +510,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
           const [boardSlug] = rest;
           if (!boardSlug) throw new UsageError("create needs <board>");
           needAuthor();
+          const assignee = assignFlag();
+          if (assignee === null) throw new UsageError("create takes --assign, not --unassign");
           await checkBoard(boardSlug);
           if (flags.title === undefined) throw new UsageError("create needs --title");
           const descSources = [flags.description !== undefined, flags.descriptionFile !== undefined, flags.descriptionStdin].filter(Boolean).length;
@@ -495,7 +530,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           }
           const tags = flags.groomed ? flags.addTag : [...flags.addTag, UNGROOMED];
           await board.backfillBoardName(boardSlug);
-          const created = await board.addCard(boardSlug, column ?? b.columns[0], flags.title, { tags, description });
+          const created = await board.addCard(boardSlug, column ?? b.columns[0], flags.title, { tags, description, assignee });
           await printCard(boardSlug, created);
           return 0;
         }
@@ -583,7 +618,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
             flags.descriptionFile !== undefined || flags.descriptionStdin || flags.append !== undefined ||
             flags.appendFile !== undefined || flags.appendStdin || flags.addTag.length > 0 ||
             flags.removeTag.length > 0 || flags.groomed || flags.ungroomed || column !== undefined ||
-            flags.done || flags.open;
+            flags.done || flags.open || flags.assign !== undefined || flags.unassign;
           if (!hasChange) throw new UsageError("edit needs at least one change flag");
           // Every check before any write (and before reading slow input).
           if (flags.title !== undefined && flags.title.trim() === "") throw new UsageError("--title can't be empty");
@@ -605,6 +640,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           const removeTags = [...flags.removeTag, ...(flags.groomed ? [UNGROOMED] : [])];
           cleanTags(addTags);
           cleanTags(removeTags);
+          const assignee = assignFlag();
           needAuthor();
           await checkBoard(boardSlug);
           const b = await board.getBoard(boardSlug);
@@ -641,6 +677,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
             done: flags.done ? true : flags.open ? false : undefined,
             addTags,
             removeTags,
+            assignee,
           });
 
           await board.flushPendingEdits();

@@ -179,6 +179,16 @@ Deno.test("describe — in card (inCard=true)", () => {
   assert.ok(isCardEvent(e("card.unarchive", { id: "tk_1" })));
 });
 
+Deno.test("describe — card.assign, in and out of the card; a card event", () => {
+  const v: Viewer = { me: "me", owner: "me" };
+  const e = (kind: string, rest: Record<string, unknown> = {}): HistoryEvent =>
+    ({ ts: "t", device: "me", kind, ...rest } as HistoryEvent);
+  assert.equal(describeEvent(e("card.assign", { id: "tk_1", assignee: "unseen" }), titleOf, v, false), "assigned “alpha” to “unseen”");
+  assert.equal(describeEvent(e("card.assign", { id: "tk_1", assignee: "unseen" }), titleOf, v, true), "assigned to “unseen”");
+  assert.equal(describeEvent(e("card.assign", { id: "tk_1", assignee: null }), titleOf, v, false), "unassigned “alpha”");
+  assert.equal(describeEvent(e("card.assign", { id: "tk_1", assignee: null }), titleOf, v, true), "unassigned the card");
+  assert.ok(isCardEvent(e("card.assign", { id: "tk_1" })));
+});
 Deno.test("describe — attachments, in and out of the card", () => {
   const v: Viewer = { me: "me", owner: "me" };
   const e = (kind: string, rest: Record<string, unknown> = {}): HistoryEvent =>

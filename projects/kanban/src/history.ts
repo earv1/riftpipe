@@ -11,7 +11,7 @@ export type Viewer = { me: string; owner: string };
 
 /** Event kinds that belong to a single card (have a card `id` field). */
 export const CARD_KINDS = ["card.create", "card.move", "card.check", "card.edit", "comment.add",
-  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag", "card.archive", "card.unarchive"];
+  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag", "card.assign", "card.archive", "card.unarchive"];
 
 export const ADJECTIVES = [
   "amber", "brisk", "calm", "dusky", "eager", "fern", "gilded", "hazy",
@@ -226,6 +226,11 @@ export function describe(
     case "card.delete": {
       if (inCard) return "deleted the card";
       return `deleted ${q(typeof e.title === "string" ? e.title : titleOf(id))}`;
+    }
+    case "card.assign": {
+      if (typeof e.assignee !== "string") return inCard ? "unassigned the card" : `unassigned ${T}`;
+      const to = q(e.assignee);
+      return inCard ? `assigned to ${to}` : `assigned ${T} to ${to}`;
     }
     case "card.archive": {
       if (inCard) return "archived the card";

@@ -5,7 +5,7 @@
 //
 //   board.md                 "# Title", then "- Column" per column (ordered)
 //   tickets/<id>/card.md      "# Card Title\n\n<markdown description>"
-//   tickets/<id>/row.toml     column (str), position (int), done (bool) — per-field merge
+//   tickets/<id>/row.toml     column (str), position (int), done (bool), tag-<name>, assignee (str) — per-field merge
 //                             (riftpipe rows); legacy meta.toml still read
 //   tickets/<id>/comments/<ts>__<author>.md
 //   tickets/<id>/attachments/<name>    binary uploads (a `.png` tile-merges)
@@ -21,6 +21,7 @@
 // No I/O, only pure imports from other no-I/O modules (tags.ts, subtasks.ts): boardCore.ts (the ops over an
 // injected file API) and board.ts (the browser wiring) both build on this.
 import { tagsFromRow } from "./tags.ts";
+import { ASSIGNEE_FIELD } from "./assignee.ts";
 import { subtaskProgress, type SubtaskProgress } from "./subtasks.ts";
 
 export interface Card {
@@ -30,6 +31,8 @@ export interface Card {
   position: number;
   done: boolean;
   tags: string[];
+  /** Who the card is assigned to (`assignee.ts`): a board name, `everyone`, a session name; null = nobody. */
+  assignee: string | null;
   /** The description's task items (`- [ ]` / `- [x]`): how many are ticked, of how many. */
   subtasks: SubtaskProgress;
 }
@@ -163,11 +166,13 @@ export function appendSection(description: string, text: string, heading?: strin
   return base ? `${base}\n\n${block}` : block;
 }
 
-/** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, three scalar fields. */
-export function parseMeta(text: string): { column: string | null; position: number; done: boolean } {
+/** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, four scalar
+ *  fields (an empty `assignee` reads as null). */
+export function parseMeta(text: string): { column: string | null; position: number; done: boolean; assignee: string | null } {
   let column: string | null = null;
   let position = 0;
   let done = false;
+  let assignee: string | null = null;
   for (const line of text.split("\n")) {
     const idx = line.indexOf("=");
     if (idx < 0) continue;
@@ -181,9 +186,12 @@ export function parseMeta(text: string): { column: string | null; position: numb
       position = Number.isNaN(n) ? 0 : n;
     } else if (k === "done") {
       done = v === "true";
+    } else if (k === ASSIGNEE_FIELD) {
+      const s = unquote(v);
+      assignee = s === "" ? null : s;
     }
   }
-  return { column, position, done };
+  return { column, position, done, assignee };
 }
 
 /** Strip surrounding quotes from a TOML basic string and unescape `\\` / `\"`. */
@@ -216,6 +224,7 @@ export function cardFromFiles(id: string, cardMdText: string, metaText: string, 
     position: meta.position,
     done: isDoneColumn(columns, column),
     tags: tagsFromRow(metaText),
+    assignee: meta.assignee,
     subtasks: subtaskProgress(splitCardMd(cardMdText).description),
   };
 }

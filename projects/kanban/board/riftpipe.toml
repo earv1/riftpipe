@@ -48,6 +48,6 @@ algo = "text-crdt"
 [[table]]
 name = "tickets"
 dir = "riftpipe-kanban/tickets"
-fields = { column = "string", position = "int", done = "bool" }
+fields = { column = "string", position = "int", done = "bool", assignee = "string" }
 text = ["card"]
 index = ["column"]

@@ -108,6 +108,70 @@ Deno.test("setTags — adds/removes row fields and a card.tag event; no-op chang
   await assert.rejects(() => b.setTags("alpha", "tk_missing", ["a"], []), /no card/);
 });
 
+Deno.test("addCard — assignee: cleaned, the row's assignee field, in card.create and the Card; none = no field", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  events.length = 0;
+  const card = await b.addCard("alpha", "Todo", "t", { assignee: "  unseen " });
+  assert.equal(card.assignee, "unseen");
+  assert.equal(fs.files.get(`alpha/tickets/${card.id}/row.toml`), 'assignee = "unseen"\ncolumn = "Todo"\ndone = false\nposition = 0\n');
+  assert.deepEqual(events, [{ kind: "card.create", data: { id: card.id, column: "Todo", title: "t", assignee: "unseen" }, project: "alpha" }]);
+  assert.equal((await b.getBoard("alpha")).cards[0].assignee, "unseen");
+
+  const none = await b.addCard("alpha", "Todo", "u", { assignee: " " });
+  assert.equal(none.assignee, null);
+  assert.ok(!(fs.files.get(`alpha/tickets/${none.id}/row.toml`) as string).includes("assignee"));
+  await assert.rejects(() => b.addCard("alpha", "Todo", "v", { assignee: "x".repeat(65) }), /invalid assignee/);
+});
+
+Deno.test("editCard — assignee: patches only that field (a peer's other fields stay), logs card.assign; same name = no-op; null deletes it", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const card = await b.addCard("alpha", "Todo", "t", { tags: ["p1"] });
+  const rowPath = `alpha/tickets/${card.id}/row.toml`;
+  // A peer's edits merged in meanwhile (per-field LWW): another column, a field this app doesn't know.
+  await fs.write(rowPath, (fs.files.get(rowPath) as string).replace('column = "Todo"', 'column = "Doing"') + 'x-reviewer = "ann"\n');
+  events.length = 0;
+
+  const after = await b.editCard("alpha", card.id, { assignee: "everyone" });
+  assert.equal(after.assignee, "everyone");
+  assert.equal(after.column, "Doing");
+  assert.equal(fs.files.get(rowPath), 'assignee = "everyone"\ncolumn = "Doing"\ndone = false\nposition = 0\ntag-p1 = true\nx-reviewer = "ann"\n');
+  assert.deepEqual(events, [{ kind: "card.assign", data: { id: card.id, assignee: "everyone" }, project: "alpha" }]);
+
+  events.length = 0;
+  await b.editCard("alpha", card.id, { assignee: " everyone" });
+  await b.editCard("alpha", card.id, { title: "t2" });
+  assert.equal((await b.getCard("alpha", card.id))?.assignee, "everyone", "an edit without assignee keeps it");
+  assert.deepEqual(events.filter((e) => e.kind === "card.assign"), []);
+
+  const cleared = await b.editCard("alpha", card.id, { assignee: null });
+  assert.equal(cleared.assignee, null);
+  assert.ok(!(fs.files.get(rowPath) as string).includes("assignee"));
+  assert.deepEqual(events[events.length - 1], { kind: "card.assign", data: { id: card.id, assignee: null }, project: "alpha" });
+
+  const rowBefore = fs.files.get(rowPath);
+  await assert.rejects(() => b.editCard("alpha", card.id, { column: "Done", assignee: "a\u0000b" }), /invalid assignee/);
+  assert.equal(fs.files.get(rowPath), rowBefore, "a bad assignee writes nothing");
+});
+
+Deno.test("archiveCard / unarchiveCard — the assignee goes with the card; a late tickets/<id>/row.toml's assignee wins on the archived card", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { assignee: "unseen" });
+  await b.archiveCard("alpha", c.id, "2026-12-09T10:00:00.000Z");
+  assert.ok((fs.files.get(`alpha/archive/${c.id}/row.toml`) as string).includes('assignee = "unseen"'));
+  assert.equal((await b.listArchive("alpha"))[0].assignee, "unseen");
+
+  await fs.write(`alpha/tickets/${c.id}/row.toml`, 'assignee = "everyone"\n');
+  assert.equal((await b.getArchivedCardDetail("alpha", c.id))?.assignee, "everyone");
+  await fs.remove(`alpha/tickets/${c.id}/row.toml`);
+  assert.equal((await b.getArchivedCardDetail("alpha", c.id))?.assignee, "unseen");
+
+  const back = await b.unarchiveCard("alpha", c.id);
+  assert.equal(back.assignee, "unseen");
+  assert.equal((await b.getCard("alpha", c.id))?.assignee, "unseen");
+});
 Deno.test("moveCard — rejects an unknown column; moves a card to the bottom of a column", async () => {
   const { fs, b } = mk();
   await b.initBoard("alpha", "Alpha");

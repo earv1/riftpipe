@@ -21,6 +21,7 @@ import {
   isoNow,
   parseBoardMd,
   parseCommentName,
+  parseMeta,
   sanitizeAuthor,
   sanitizeFileName,
   splitCardMd,
@@ -34,6 +35,7 @@ import { ARCHIVE_DIR, ARCHIVED_AT, sortArchived, type ArchivedCard, type Archive
 import { cleanTags, tagChanges, tagRowFields, tagsFromRow } from "./tags.ts";
 import { subtaskProgress } from "./subtasks.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
+import { ASSIGNEE_FIELD, cleanAssignee } from "./assignee.ts";
 
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
@@ -61,6 +63,8 @@ export interface CardEdit {
   done?: boolean;
   addTags?: string[];
   removeTags?: string[];
+  /** The new assignee (`cleanAssignee`: trimmed; "" or null = unassign). */
+  assignee?: string | null;
 }
 
 /** Where an edit puts a card now in `current`: `column` if given, else the Done column for
@@ -225,7 +229,7 @@ export function createBoard(deps: BoardDeps) {
     project: string,
     column: string,
     title: string,
-    opts: { tags?: string[]; description?: string } = {},
+    opts: { tags?: string[]; description?: string; assignee?: string } = {},
   ): Promise<Card> {
     const { columns } = parseBoardMd(await boardText(project));
     const col = column && column.length ? column : (columns[0] ?? "Todo");
@@ -238,11 +242,12 @@ export function createBoard(deps: BoardDeps) {
       .reduce((m, c) => Math.max(m, c.position), -1);
     const finalTitle = title && title.length ? title : id;
     const tags = cleanTags(opts.tags ?? []);
+    const assignee = cleanAssignee(opts.assignee ?? "");
     await deps.fsOf(project).write(tp(id, "card.md"), cardMd(finalTitle, opts.description ?? ""));
     const done = isDoneColumn(columns, col);
-    await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done, ...tagRowFields(tags) });
-    await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}) }, project);
-    return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags, subtasks: subtaskProgress(opts.description ?? "") };
+    await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done, ...tagRowFields(tags), ...(assignee === null ? {} : { [ASSIGNEE_FIELD]: assignee }) });
+    await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}), ...(assignee === null ? {} : { assignee }) }, project);
+    return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags, assignee, subtasks: subtaskProgress(opts.description ?? "") };
   }
 
   /** Edit settlers, one per project: live saves fire per keystroke; history records ONE
@@ -324,11 +329,12 @@ export function createBoard(deps: BoardDeps) {
   };
 
   /** Several changes to card `id` at once (the CLI's `edit`), checked before anything is written,
-   *  then one row.toml patch (column, position, done and tags together) and at most one card.md
-   *  write. The card is read when the edit runs, so `description` as a function is applied to
-   *  the description current then (e.g. append a section without reverting a concurrent edit).
-   *  A new column puts the card at its bottom. Throws on an absent card, an unknown column or a
-   *  bad tag, with nothing written. Logs what changed, like `patchCard` and `setTags`. */
+   *  then one row.toml patch (column, position, done, tags and assignee together) and at most one
+   *  card.md write. The card is read when the edit runs, so `description` as a function is applied
+   *  to the description current then (e.g. append a section without reverting a concurrent edit).
+   *  A new column puts the card at its bottom. Throws on an absent card, an unknown column, a bad
+   *  tag or a bad assignee, with nothing written. Logs what changed, like `patchCard` and `setTags`
+   *  (an assignee change as card.assign, `assignee` null when unassigned). */
   const editCard = async (project: string, id: string, edit: CardEdit): Promise<Card> => {
     const b = await getBoard(project);
     if (edit.column !== undefined && !b.columns.includes(edit.column)) {
@@ -339,6 +345,8 @@ export function createBoard(deps: BoardDeps) {
     const target = columnForDone(b.columns, before.column, edit.column, edit.done);
     const tags = tagChanges(before.tags, edit.addTags ?? [], edit.removeTags ?? []);
     const title = edit.title === undefined ? undefined : edit.title === "" ? id : edit.title;
+    const assignee = edit.assignee === undefined ? before.assignee : cleanAssignee(edit.assignee ?? "");
+    const reassigned = assignee !== before.assignee;
 
     await migrateLegacyMeta(project, id);
     const bfs = deps.fsOf(project);
@@ -349,7 +357,11 @@ export function createBoard(deps: BoardDeps) {
       ? b.cards.filter((c) => c.column === target && c.id !== id).reduce((m, c) => Math.max(m, c.position), 0) + 1
       : undefined;
     const done = moved ? isDoneColumn(b.columns, target) : undefined;
-    const rowChanges = { ...structuralChanges({ column: moved ? target : undefined, position, done }), ...tags.changes };
+    const rowChanges = {
+      ...structuralChanges({ column: moved ? target : undefined, position, done }),
+      ...tags.changes,
+      ...(reassigned ? { [ASSIGNEE_FIELD]: assignee } : {}),
+    };
     if (Object.keys(rowChanges).length) await ticketsOf(project).patch(id, rowChanges);
     const newTitle = title ?? before.title;
     const newDescription = description ?? oldDescription;
@@ -359,6 +371,7 @@ export function createBoard(deps: BoardDeps) {
 
     if (moved) await deps.logEvent("card.move", { id, from: before.column, to: target }, project);
     if (tags.added.length || tags.removed.length) await deps.logEvent("card.tag", { id, added: tags.added, removed: tags.removed }, project);
+    if (reassigned) await deps.logEvent("card.assign", { id, assignee }, project);
     if (newTitle !== before.title) settlerOf(project).queue(id, "title", before.title, newTitle);
     if (newDescription !== oldDescription) settlerOf(project).queue(id, "description", oldDescription, newDescription);
     return {
@@ -368,6 +381,7 @@ export function createBoard(deps: BoardDeps) {
       position: position ?? before.position,
       done: done ?? before.done,
       tags: [...before.tags.filter((t) => !tags.removed.includes(t)), ...tags.added].sort(),
+      assignee,
       subtasks: subtaskProgress(newDescription),
     };
   };
@@ -461,8 +475,8 @@ export function createBoard(deps: BoardDeps) {
   }
 
   /** Archived card `id` (null if not archived), read through its late files: tickets/<id>/card.md
-   *  wins over archive/<id>/card.md, tags come from tickets/<id>/row.toml when it exists; column,
-   *  position and archived-at from the archive row; always done. */
+   *  wins over archive/<id>/card.md, tags and assignee come from tickets/<id>/row.toml when it
+   *  exists; column, position and archived-at from the archive row; always done. */
   async function readArchivedCard(project: string, id: string, columns: string[]): Promise<ArchivedCard | null> {
     const bfs = deps.fsOf(project);
     const archivedMd = ap(id, "card.md");
@@ -473,7 +487,13 @@ export function createBoard(deps: BoardDeps) {
     const card = cardFromFiles(id, text, rowText, columns);
     const lateRow = await bfs.read(ticketsOf(project).rowPath(id));
     const at = parseRow(rowText, TICKETS)[ARCHIVED_AT];
-    return { ...card, done: true, tags: lateRow === null ? card.tags : tagsFromRow(lateRow), archivedAt: typeof at === "string" ? at : null };
+    return {
+      ...card,
+      done: true,
+      tags: lateRow === null ? card.tags : tagsFromRow(lateRow),
+      assignee: lateRow === null ? card.assignee : parseMeta(lateRow).assignee,
+      archivedAt: typeof at === "string" ? at : null,
+    };
   }
 
   /** Every archived card of `project`, newest first (`sortArchived`). Reads each one: only the

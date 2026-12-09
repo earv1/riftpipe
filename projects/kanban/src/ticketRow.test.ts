@@ -15,5 +15,5 @@ Deno.test("structuralChanges — a title/description-only patch writes no row fi
 });
 
 Deno.test("TICKETS — every structural field is typed", () => {
-  assert.deepEqual(Object.keys(TICKETS.fields ?? {}).sort(), ["column", "done", "position"]);
+  assert.deepEqual(Object.keys(TICKETS.fields ?? {}).sort(), ["assignee", "column", "done", "position"]);
 });

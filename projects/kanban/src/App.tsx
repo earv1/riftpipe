@@ -46,6 +46,7 @@ import {
   UNGROOMED,
   allTags,
   matchesTagFilter,
+  assigneeChoices,
   type View,
   type CardRef,
   type ProjectInfo,
@@ -1292,8 +1293,11 @@ export function App() {
                           </Show>
                         </div>
                       </Show>
-                      <Show when={card.tags.length > 0}>
+                      <Show when={card.tags.length > 0 || card.assignee !== null}>
                         <div class="card-tags">
+                          <Show when={card.assignee}>
+                            {(a) => <span class="assignee-chip" title={`Assigned to ${a()}`}>@{a()}</span>}
+                          </Show>
                           <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>
                         </div>
                       </Show>
@@ -1353,6 +1357,7 @@ export function App() {
             openCard: (id) => showCard({ project: c.project, id }),
           }}
           shareLink={wsMode ? undefined : cardShareLink(location.href, c.project, c.id)}
+          assigneeChoices={() => assigneeChoices(projects().map((p) => p.title))}
         />}
       </Show>
     </Show>

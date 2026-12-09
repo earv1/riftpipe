@@ -16,6 +16,7 @@ Deno.test("sortArchived — archived-at descending (null last), then position de
     position,
     done: true,
     tags: [],
+    assignee: null,
     subtasks: { done: 0, total: 0 },
     archivedAt,
   });
@@ -38,6 +39,7 @@ Deno.test("matchesArchiveSearch — every term, any case, in title, id or #tags"
     position: 0,
     done: true,
     tags: ["p1"],
+    assignee: null,
     subtasks: { done: 0, total: 0 },
   };
   assert.equal(matchesArchiveSearch(card, ""), true);

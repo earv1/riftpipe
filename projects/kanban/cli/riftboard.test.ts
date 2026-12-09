@@ -894,3 +894,84 @@ Deno.test("riftboard show / list --done — an archived card's updated counts a 
     assert.equal(list.updated, late.toISOString());
   });
 });
+
+Deno.test("riftboard create --assign / edit --assign / --unassign — the row's assignee field, card.assign events, show and --json", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const author = ["--author", "agent-1"];
+    let r = await runCli(dir, ["create", "alpha", "--title", "for unseen", "--assign", "  unseen ", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.match(r.out[0], /  ·  for unseen  @unseen  #ungroomed$/);
+    const id = r.out[0].match(/^alpha\/(\S+)/)?.[1];
+    assert.ok(id);
+    assert.ok((await Deno.readTextFile(`${dir}/alpha/tickets/${id}/row.toml`)).includes(`assignee = "unseen"`));
+
+    const rowPath = `${dir}/alpha/tickets/${ids.a1}/row.toml`;
+    r = await runCli(dir, ["edit", "alpha", ids.a1, "--assign", "pi riftpipe 2", "--json", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.equal(JSON.parse(r.out[0]).assignee, "pi riftpipe 2");
+    assert.ok((await Deno.readTextFile(rowPath)).includes(`assignee = "pi riftpipe 2"`));
+
+    r = await runCli(dir, ["show", "alpha", ids.a1]);
+    assert.ok(r.out.includes("assignee: pi riftpipe 2"), r.out.join("\n"));
+
+    // Re-assigning to the same name changes nothing and logs nothing.
+    r = await runCli(dir, ["edit", "alpha", ids.a1, "--assign", "pi riftpipe 2", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+
+    r = await runCli(dir, ["edit", "alpha", ids.a1, "--unassign", "--json", ...author]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.equal(JSON.parse(r.out[0]).assignee, null);
+    assert.ok(!(await Deno.readTextFile(rowPath)).includes("assignee"));
+    r = await runCli(dir, ["show", "alpha", ids.a1]);
+    assert.ok(r.out.includes("assignee: (none)"), r.out.join("\n"));
+
+    const device = await deviceIdFor("agent-1", await installId({ HOME: dir }));
+    const lines = (await Deno.readTextFile(`${dir}/alpha/events/${device}.jsonl`)).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.find((l) => l.kind === "card.create").assignee, "unseen");
+    assert.deepEqual(
+      lines.filter((l) => l.kind === "card.assign").map((l) => [l.id, l.assignee]),
+      [[ids.a1, "pi riftpipe 2"], [ids.a1, null]],
+    );
+  });
+});
+
+Deno.test("riftboard list --assignee — any of the names given, exact; the field in every --json row", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const author = ["--author", "agent-1"];
+    assert.equal((await runCli(dir, ["edit", "alpha", ids.a1, "--assign", "everyone", ...author])).code, 0);
+    assert.equal((await runCli(dir, ["edit", "beta", ids.b1, "--assign", "alpha", ...author])).code, 0);
+
+    let r = await runCli(dir, ["list", "--assignee", "everyone", "--json"]);
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.deepEqual(r.out.map((l) => JSON.parse(l).id), [ids.a1]);
+    r = await runCli(dir, ["list", "--assignee", "everyone", "--assignee", "alpha"]);
+    assert.deepEqual(r.out.map((l) => l.split(/\s+/)[0]), [`alpha/${ids.a1}`, `beta/${ids.b1}`]);
+    r = await runCli(dir, ["list", "--assignee", "Everyone"]);
+    assert.deepEqual(r.out, []);
+
+    r = await runCli(dir, ["list", "alpha", "--json"]);
+    assert.deepEqual(r.out.map((l) => JSON.parse(l).assignee), ["everyone", null, null]);
+  });
+});
+
+Deno.test("riftboard --assign errors — usage (code 2) or a bad name (code 1), nothing written", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const author = ["--author", "agent-1"];
+    const rowPath = `${dir}/alpha/tickets/${ids.a1}/row.toml`;
+    const before = await Deno.readTextFile(rowPath);
+    const cases: [string[], number][] = [
+      [["edit", "alpha", ids.a1, "--assign", "x", "--unassign"], 2],
+      [["edit", "alpha", ids.a1, "--assign", "  "], 2],
+      [["edit", "alpha", ids.a1, "--title", "T", "--assign", "x".repeat(65)], 1],
+      [["edit", "alpha", ids.a1, "--title", "T", "--assign", "a\u0007b"], 1],
+      [["create", "alpha", "--title", "c", "--unassign"], 2],
+      [["list", "--assignee", ""], 2],
+    ];
+    for (const [args, want] of cases) {
+      const { code } = await runCli(dir, [...args, ...author]);
+      assert.equal(code, want, args.join(" "));
+    }
+    assert.equal(await Deno.readTextFile(rowPath), before);
+    assert.equal((await runCli(dir, ["list", "alpha"])).out.length, 3, "a failed create made a card");
+  });
+});

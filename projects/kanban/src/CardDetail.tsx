@@ -120,6 +120,8 @@ export function CardDetail(props: {
   onReopened?: () => void;
   /** Where the text's card ids, PRs and commits lead. */
   links?: CardLinks;
+  /** The names the assignee picker offers (`assigneeChoices`: everyone + this device's boards); free text is allowed too. */
+  assigneeChoices?: () => string[];
   /** This card's share link (no board secret in it): the "Copy link" button copies it. */
   shareLink?: string;
 }) {
@@ -331,6 +333,13 @@ export function CardDetail(props: {
   const changeTags = async (add: string[], remove: string[]) => {
     if (ro()) return;
     try { await setTags(props.project, props.id, add, remove); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
+    void load();
+  };
+
+  /** Assign the card to `name` (cleaned by `editCard`), or unassign it (null). */
+  const changeAssignee = async (name: string | null) => {
+    if (ro()) return;
+    try { await editCard(props.project, props.id, { assignee: name }); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
     void load();
   };
 
@@ -616,6 +625,48 @@ export function CardDetail(props: {
             </div>
 
             <aside class="card-side">
+              <h3 class="detail-label">Assignee</h3>
+              <div class="detail-assignee">
+                <Show when={detail()?.assignee} fallback={<Show when={ro()}><span class="assignee-none">Nobody</span></Show>}>
+                  {(a) => (
+                    <span class="assignee-chip">
+                      @{a()}
+                      <Show when={!ro()}>
+                        <button type="button" class="assignee-remove" title={`Unassign ${a()}`} onClick={() => void changeAssignee(null)}>×</button>
+                      </Show>
+                    </span>
+                  )}
+                </Show>
+                <Show when={!ro()}>
+                  <input
+                    class="assignee-input"
+                    type="text"
+                    list={`assignee-choices-${props.id}`}
+                    aria-label="Assign to"
+                    placeholder={detail()?.assignee ? "reassign…" : "assign to…"}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter") return;
+                      e.preventDefault();
+                      const v = e.currentTarget.value;
+                      if (v.trim() === "") return;
+                      e.currentTarget.value = "";
+                      void changeAssignee(v);
+                    }}
+                    onInput={(e) => {
+                      // A name picked from the list (not typed) assigns at once.
+                      const v = e.currentTarget.value;
+                      if ((e as InputEvent).inputType !== "insertReplacementText" && (e as InputEvent).inputType !== undefined) return;
+                      if (!(props.assigneeChoices?.() ?? []).includes(v)) return;
+                      e.currentTarget.value = "";
+                      void changeAssignee(v);
+                    }}
+                  />
+                  <datalist id={`assignee-choices-${props.id}`}>
+                    <For each={props.assigneeChoices?.() ?? []}>{(n) => <option value={n} />}</For>
+                  </datalist>
+                </Show>
+              </div>
+
               <h3 class="detail-label">Tags</h3>
               <div class="detail-tags">
                 <For each={detail()?.tags ?? []}>

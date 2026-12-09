@@ -39,6 +39,7 @@ import { logEvent, readEvents } from "./events.ts";
 export * from "./board.ts";
 export * from "./projects.ts";
 export * from "./tags.ts";
+export * from "./assignee.ts";
 // The file-tree change subscription: fires on local writes, remote merges, and
 // sibling-tab edits. The app calls `watch(() => refresh())` once.
 export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile, linkTopic, ready } from "./fs.ts";
