@@ -6,10 +6,12 @@
 #   web      kanban wasm (--no-opt + cached wasm-opt) → vite bundle → deno tests + check
 #   release  the native release binary (own target dir, /cache/target-release) and `cargo check` of web/ for wasm32
 #   smoke    the smoke e2e specs (run-suite.sh smoke) against the web lane's bundle, under deploy/ci/hermetic-net.sh
-# rust, web and release run in parallel; smoke starts once web has passed and release is done, so the browsers
-# don't share the CPU with the release compile (it timed specs out). Measurement knobs, for the A/B still to be
-# rerun on a quiet hal: GATE_SMOKE_AFTER=release (default)|rust-built|rust picks what smoke also waits for (always release at least: its local pkarr relay is the release binary);
-# GATE_NICE=1 runs the cargo compiles under `nice -n 10`; SMOKE_JOBS (run-suite.sh, default 6) sets spec parallelism.
+# rust, web and release run in parallel; smoke starts once web has passed and release and rust are done, so the browsers
+# don't share the container's CPUs with the release compile or the rust lane's 6-thread test run (both timed specs out
+# on their first try: docs/ci.md). Measurement knobs: GATE_SMOKE_AFTER=release|rust-built|rust (default) picks what
+# smoke also waits for (always release at least: its local pkarr relay is the release binary); GATE_NICE=1 runs the
+# cargo compiles under `nice -n 10`; SMOKE_JOBS (run-suite.sh, default 6) sets spec parallelism. A smoke spec that
+# passed only on retry is printed with its first try's exit code and the first lines of its first-try log.
 # GATE_NETLOG=1 also lists the container's off-machine TCP connections for the whole run (deploy/ci/netlog.py) at the end.
 # Progress and results go to stderr. With --artifacts, a passing gate writes a tar of what the runtime image needs to
 # stdout: riftpipe, riftboard-layout.sh, web/ (the bundle the smoke specs just tested). Exit 0 = every lane passed.
@@ -48,6 +50,14 @@ lane_smoke() {
 }
 NICE="${GATE_NICE:+nice -n 10}"
 mark() { echo "$1 $((SECONDS - T0))" >>"$LOGS/timeline"; }
+# first_try_report <smoke out dir> <spec>: why a flaky spec's first try failed: its exit code and seconds, and the
+# first lines of its first-try log that aren't a passed step (✓).
+first_try_report() {
+  local rc secs
+  read -r rc secs <"$1/$2.first"
+  echo "[gate]   first try: exit $rc after ${secs}s$([ "$rc" = 124 ] && echo ' (killed by the spec timeout in run-suite.sh)')"
+  grep -v -e '^✓' -e '^[[:space:]]*$' "$1/$2.log" | head -n 6 | sed 's/^/[gate]   | /'
+}
 # run_lane <name>: lane_<name> under set -e, output to its log; records "<rc> <seconds>".
 run_lane() {
   local name=$1 t0=$SECONDS rc
@@ -64,7 +74,7 @@ run_lane rust & RUST=$!
 run_lane web & WEB=$!
 run_lane release & RELEASE=$!
 wait "$WEB"
-case "${GATE_SMOKE_AFTER:-release}" in
+case "${GATE_SMOKE_AFTER:-rust}" in
   rust-built) wait "$RELEASE"; while ! grep -q '^rust-\(built\|end\) ' "$LOGS/timeline"; do sleep 1; done ;;
   rust) wait "$RELEASE" "$RUST" ;;
   *) wait "$RELEASE" ;;
@@ -85,7 +95,13 @@ for name in rust web release smoke; do
   if [ "$rc" != 0 ]; then FAIL=1; echo "----- $name.log (last 60 lines) -----"; tail -n 60 "$LOGS/$name.log"; fi
 done
 grep -hE '^[[:space:]]*FLAKY ' "$LOGS/rust.log" | sed 's/^[[:space:]]*/[gate] passed only on retry, quarantine it (docs\/ci.md): /'
-[ -f "$LOGS/smoke/results.tsv" ] && awk -F'\t' '$2 == "flaky" { print "[gate] e2e passed only on retry, quarantine it (docs/ci.md): " $1 }' "$LOGS/smoke/results.tsv"
+if [ -f "$LOGS/smoke/results.tsv" ]; then
+  while IFS=$'\t' read -r spec result _; do
+    [ "$result" = flaky ] || continue
+    echo "[gate] e2e passed only on retry, quarantine it (docs/ci.md): $spec"
+    first_try_report "$LOGS/smoke" "$spec"
+  done <"$LOGS/smoke/results.tsv"
+fi
 echo "[gate] $([ "$FAIL" = 0 ] && echo PASSED || echo FAILED) in $((SECONDS - T0))s"
 [ "$FAIL" = 0 ] || exit 1
 
