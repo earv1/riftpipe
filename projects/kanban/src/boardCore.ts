@@ -37,6 +37,10 @@ import { subtaskProgress } from "./subtasks.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 import { ASSIGNEE_FIELD, cleanAssignee } from "./assignee.ts";
 import { measured } from "./perfTrace.ts";
+import { mapLimited } from "./mapLimited.ts";
+
+/** How many cards a board reload reads at once (`mapLimited`). */
+const READS_AT_ONCE = 16;
 
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
@@ -142,9 +146,9 @@ export function createBoard(deps: BoardDeps) {
   /** `readCard`, or `null` when `card.md` is absent — being deleted (card.md goes first) — or
    *  not a card. */
   async function readCardIfPresent(project: string, id: string, columns: string[]): Promise<Card | null> {
-    const cardMdText = await deps.fsOf(project).read(tp(id, "card.md"));
+    const [cardMdText, meta] = await Promise.all([deps.fsOf(project).read(tp(id, "card.md")), metaText(project, id)]);
     if (cardMdText === null) return null;
-    return cardFromFiles(id, cardMdText, await metaText(project, id), columns);
+    return cardFromFiles(id, cardMdText, meta, columns);
   }
 
   /** Whether card `id` is archived: `archive/<id>/card.md` is a file (written last by archiveCard). */
@@ -155,12 +159,9 @@ export function createBoard(deps: BoardDeps) {
   /** The ids `project`'s archive holds (an `archive/<id>/card.md` file), sorted. */
   async function archivedIds(project: string): Promise<string[]> {
     const bfs = deps.fsOf(project);
-    const out: string[] = [];
-    for (const id of await bfs.list(ARCHIVE_DIR)) {
-      if (id.startsWith(".") || !isValidId(id)) continue;
-      if (await bfs.isFile(ap(id, "card.md"))) out.push(id);
-    }
-    return out.sort();
+    const ids = (await bfs.list(ARCHIVE_DIR)).filter((id) => !id.startsWith(".") && isValidId(id));
+    const archived = await mapLimited(ids, READS_AT_ONCE, (id) => bfs.isFile(ap(id, "card.md")));
+    return ids.filter((_, i) => archived[i]).sort();
   }
 
   /** `readCardIfPresent` for a live card: `null` for an archived one. A tickets/<id>/card.md next
@@ -174,16 +175,17 @@ export function createBoard(deps: BoardDeps) {
   async function allCards(project: string, columns: string[]): Promise<{ cards: Card[]; leftovers: string[]; archived: number }> {
     const archived = new Set(await archivedIds(project));
     const bfs = deps.fsOf(project);
-    const ids = await bfs.list("tickets");
+    const ids = (await bfs.list("tickets")).filter((id) => !id.startsWith(".") && !archived.has(id));
     const cards: Card[] = [];
     const leftovers: string[] = [];
-    for (const id of ids) {
-      if (id.startsWith(".") || archived.has(id)) continue;
+    const read = await mapLimited(ids, READS_AT_ONCE, async (id) => {
       const card = await readCardIfPresent(project, id, columns);
+      const leftover = !card && (await bfs.isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0;
+      return { id, card, leftover };
+    });
+    for (const { id, card, leftover } of read) {
       if (card) cards.push(card);
-      else if ((await bfs.isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0) {
-        leftovers.push(id);
-      }
+      else if (leftover) leftovers.push(id);
     }
     return { cards, leftovers: leftovers.sort(), archived: archived.size };
   }
