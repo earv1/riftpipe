@@ -89,6 +89,7 @@ import {
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
 import { measured, measureSince } from "./perfTrace.ts";
+import { singleFlight } from "./singleFlight.ts";
 import { cleanBoardName } from "./boardName.ts";
 import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
@@ -340,13 +341,18 @@ export function App() {
   const [boardQuery, setBoardQuery] = createSignal("");
   let boardSearchInput: HTMLInputElement | undefined;
 
-  // Reload the whole board (cheap — it's local OPFS) and nudge an open card. Nothing is read
-  // before a board is live: reading the tree with no link would mint a board secret.
-  let refreshSeq = 0;
-  const refresh = async () => {
-    const n = ++refreshSeq;
+  // Reload the whole board and nudge an open card. Nothing is read before a board is live: reading
+  // the tree with no link would mint a board secret.
+  // One reload runs at a time; every change that lands while it runs asks for ONE more after it.
+  // A finished reload always paints (it is as new as the change that asked for it), unless the
+  // board or view changed while it read. Under CPU load a reload takes seconds (each OPFS read
+  // can take 100+ ms) and changes land faster than that (a sibling tab's, a peer's, our own
+  // card.md then row.toml), so a reload a newer one replaced, without painting, could repeat
+  // until the changes paused: a card a tab added took up to 42 s to show (tk_4d7772ed).
+  /** One reload; `true` when it didn't paint because the board or view changed while it read. */
+  const refreshPass = async (): Promise<boolean> => {
     const lv = liveBoard();
-    if (lv === null) return;
+    if (lv === null) return false;
     const t0 = performance.now();
     try {
       refreshCount++;
@@ -355,9 +361,9 @@ export function App() {
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
       const name = await boardName(lv.slug);
-      if (n !== refreshSeq) { // a newer refresh (or a view switch) superseded this one
-        measureSince("refresh:superseded", t0);
-        return;
+      if (liveBoard() !== lv || view() !== v) {
+        measureSince("refresh:stale", t0);
+        return true;
       }
       measureSince("refresh:read", t0);
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
@@ -417,7 +423,9 @@ export function App() {
         setStorageBroken(true);
       }
     }
+    return false;
   };
+  const refresh = singleFlight(refreshPass);
 
   const navigate = (next: View) => {
     void flushPendingEdits();
