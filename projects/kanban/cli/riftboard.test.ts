@@ -878,3 +878,19 @@ Deno.test("riftboard on an archived card — writes say it is archived", async (
     assert.ok(linked.out[0].endsWith(`?b=alpha&card=${a3}`));
   });
 });
+
+Deno.test("riftboard show / list --done — an archived card's updated counts a late tickets/<id>/ edit", async () => {
+  await withFixture(async ({ dir, ids: { a3 } }) => {
+    assert.equal((await runCli(dir, ["archive", "alpha", a3, "--author", "agent-1"])).code, 0);
+    const old = new Date("2020-01-01T00:00:00.000Z");
+    for (const f of ["card.md", "row.toml"]) await Deno.utime(`${dir}/alpha/archive/${a3}/${f}`, old, old);
+    const late = new Date("2030-01-01T00:00:00.000Z");
+    await Deno.mkdir(`${dir}/alpha/tickets/${a3}`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/alpha/tickets/${a3}/card.md`, "# a3 late\n");
+    await Deno.utime(`${dir}/alpha/tickets/${a3}/card.md`, late, late);
+    const show = JSON.parse((await runCli(dir, ["--json", "show", "alpha", a3])).out[0]);
+    assert.equal(show.updated, late.toISOString());
+    const list = JSON.parse((await runCli(dir, ["list", "alpha", "--done", "--json"])).out[0]);
+    assert.equal(list.updated, late.toISOString());
+  });
+});

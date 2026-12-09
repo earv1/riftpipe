@@ -214,11 +214,17 @@ class UsageError extends Error {}
 type Board = ReturnType<typeof createBoard>;
 type Fs = ReturnType<typeof denoFs>;
 
-/** `slug`'s mtime-derived `updated` (ISO), or `null` if neither file has one. */
+/** Card `id`'s mtime-derived `updated` (ISO): the newest of its card.md and row.toml, or `null` if
+ *  neither has one. An archived card (`dir` "archive") counts its late tickets/<id>/ files too. */
 async function cardUpdated(bfs: Fs, id: string, dir: "tickets" | "archive" = "tickets"): Promise<string | null> {
-  const a = await bfs.mtime(`${dir}/${id}/card.md`);
-  const b = await bfs.mtime(`${dir}/${id}/row.toml`);
-  const vals = [a, b].filter((v): v is number => v !== null);
+  const dirs = dir === "archive" ? ["archive", "tickets"] : ["tickets"];
+  const vals: number[] = [];
+  for (const d of dirs) {
+    for (const f of ["card.md", "row.toml"]) {
+      const t = await bfs.mtime(`${d}/${id}/${f}`);
+      if (t !== null) vals.push(t);
+    }
+  }
   return vals.length === 0 ? null : new Date(Math.max(...vals)).toISOString();
 }
 
