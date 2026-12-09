@@ -251,6 +251,13 @@ export function CardDetail(props: {
   const saveDescription = liveSaver("description", description);
 
   const [editing, setEditing] = createSignal(false);
+  // A card that turns read-only mid-edit (archived on another device) ends the edit: the editor
+  // goes (it unmounts without a blur), and loads show the stored text again.
+  createEffect(() => {
+    if (!ro()) return;
+    setEditing(false);
+    descFocused = false;
+  });
   let descEl: HTMLTextAreaElement | undefined;
   /** Open the editor. With no `caret`, at the top, where the reader was, not scrolled to the end;
    *  with one (a click in the rendered text), there. */
@@ -470,12 +477,12 @@ export function CardDetail(props: {
                 <Show when={!ro() && !editing()}>
                   <button type="button" class="detail-edit" onClick={() => startEdit()}>Edit</button>
                 </Show>
-                <Show when={editing()}>
+                <Show when={!ro() && editing()}>
                   <button type="button" class="detail-edit-done" onClick={stopEdit}>Done editing</button>
                 </Show>
               </div>
               <Show
-                when={editing()}
+                when={!ro() && editing()}
                 fallback={
                   <Show
                     when={description().trim() !== ""}
