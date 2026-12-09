@@ -17,11 +17,38 @@ const base = `http://127.0.0.1:${PORT}/`;
 const rnd = () => Math.random().toString(16).slice(2, 7);
 const names = Array.from({ length: N }, (_, i) => String.fromCharCode(65 + i));
 
+// ms each addCard took to show the page its own new card (printed at the end).
+const ownAddMs = [];
+
 async function addCard(pg, title) {
+  const t0 = Date.now();
   const inp = pg.locator(".add-card input").first();
   await inp.fill(title);
   await inp.press("Enter");
   await pg.waitForSelector(`text=${title}`, { timeout: 15000 });
+  ownAddMs.push(Date.now() - t0);
+}
+
+// addCard, diagnosed instead of thrown: the ms it took, or null after diagnose() on a timeout.
+async function addCardSeen(name, pg, title) {
+  try {
+    await addCard(pg, title);
+    return ownAddMs[ownAddMs.length - 1];
+  } catch {
+    await diagnose(`${name}(own add)`, pg, title, { ownAdd: true });
+    return null;
+  }
+}
+
+// Wait for `title` in pg's DOM: the ms since `since`, or null after diagnose() on a timeout.
+async function seen(name, pg, title, timeout, since) {
+  try {
+    await pg.waitForSelector(`text=${title}`, { timeout });
+    return Date.now() - since;
+  } catch {
+    await diagnose(name, pg, title);
+    return null;
+  }
 }
 
 // Board titles as the page's wasm handler sees them (OPFS truth, not DOM).
@@ -32,14 +59,19 @@ async function opfsTitles(pg) {
   }).catch(() => null);
 }
 
-async function diagnose(name, pg, missing) {
+// ownAdd: `missing` is the page's own new card — not in OPFS means its add never wrote it, and an
+// add input still holding the title means the add's submit hasn't returned.
+async function diagnose(name, pg, missing, { ownAdd = false } = {}) {
   const opfs = await opfsTitles(pg);
   const inOpfs = opfs ? opfs.includes(missing) : "unknown";
   const peers = await pg.evaluate(() => globalThis.riftpipe.connectedPeers()).catch(() => "n/a");
   const stats = await pg.evaluate(() => globalThis.riftpipe.meshStats()).catch(() => "n/a");
+  const verdict = inOpfs === true ? "STALE-UI BUG" : inOpfs === false ? (ownAdd ? "ADD NOT WRITTEN" : "SYNC BUG") : "?";
+  const pending = ownAdd
+    ? ` · add input still holds it: ${await pg.locator(".add-card input").first().inputValue().then((v) => v === missing).catch(() => "n/a")}`
+    : "";
   console.log(
-    `DIAG ${name}: missing "${missing}" in DOM · in OPFS: ${inOpfs} ` +
-    `(${inOpfs === true ? "STALE-UI BUG" : inOpfs === false ? "SYNC BUG" : "?"}) · ` +
+    `DIAG ${name}: missing "${missing}" in DOM · in OPFS: ${inOpfs} (${verdict})${pending} · ` +
     `connectedPeers: ${JSON.stringify(peers)} · meshStats: ${JSON.stringify(stats)}`,
   );
 }
@@ -147,27 +179,25 @@ try {
   await a2.goto(base, { waitUntil: "load" });
   await openBoard(a2, { timeout: 20000 });
   const tTab = "A2-tab-" + rnd();
-  await addCard(a2, tTab);
   let tabFailures = 0;
-  try {
-    await a.waitForSelector(`text=${tTab}`, { timeout: 15000 }); // no reload!
-    console.log("tab A1 saw sibling tab A2's card without a refresh");
-  } catch {
-    tabFailures++;
-    await diagnose("A1(sibling)", a, tTab);
-  }
+  let since = Date.now();
+  const tabAddMs = await addCardSeen("A2", a2, tTab);
+  if (tabAddMs === null) tabFailures++;
+  const siblingMs = await seen("A1(sibling)", a, tTab, 15000, since); // no reload!
+  if (siblingMs === null) tabFailures++;
+  else console.log(`tab A1 saw sibling tab A2's card without a refresh (ms from the add: A2 ${tabAddMs}, A1 ${siblingMs})`);
   // And the reverse: a REMOTE peer's edit must reach BOTH same-profile tabs.
   const tRemote = "B-to-tabs-" + rnd();
-  await addCard(pages[1][1], tRemote);
+  since = Date.now();
+  const remoteAddMs = await addCardSeen("B", pages[1][1], tRemote);
+  if (remoteAddMs === null) tabFailures++;
+  const remoteMs = [`B ${remoteAddMs}`];
   for (const [nm, pg] of [["A1", a], ["A2", a2]]) {
-    try {
-      await pg.waitForSelector(`text=${tRemote}`, { timeout: 60000 });
-    } catch {
-      tabFailures++;
-      await diagnose(`${nm}(remote→tabs)`, pg, tRemote);
-    }
+    const ms = await seen(`${nm}(remote→tabs)`, pg, tRemote, 60000, since);
+    if (ms === null) tabFailures++;
+    remoteMs.push(`${nm} ${ms}`);
   }
-  if (!tabFailures) console.log("remote edit reached both same-profile tabs");
+  console.log(`${tabFailures ? "phase 4 sightings" : "remote edit reached both same-profile tabs"} (ms from B's add: ${remoteMs.join(", ")})`);
   failures += tabFailures;
 
   const rm = await a.evaluate(() => globalThis.riftpipe.routingMap()).catch(() => null);
@@ -176,6 +206,7 @@ try {
     const stats = await pg.evaluate(() => globalThis.riftpipe.meshStats()).catch(() => "n/a");
     console.log(`meshStats ${nm}: ${JSON.stringify(stats)}`);
   }
+  console.log(`own-add render ms (every addCard): ${JSON.stringify(ownAddMs)}`);
 
   if (failures === 0) {
     console.log(`PASS: ${N}-peer mesh — staged joins AND live edits all converge, zero reloads`);
