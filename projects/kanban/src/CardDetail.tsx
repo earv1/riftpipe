@@ -38,6 +38,7 @@ import { EventRow } from "./ActivityPanel.tsx";
 import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
 import { caretFromClick, type CardLinks, Markdown } from "./Markdown.tsx";
 import { setSubtaskDone, setSubtaskDoneMatching } from "./subtasks.ts";
+import { cardAccess } from "./archive.ts";
 
 /** One attachment: an image preview (for image types), a download link and (for a writer) a delete
  *  button. The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not
@@ -129,7 +130,7 @@ export function CardDetail(props: {
   const [archivedAt, setArchivedAt] = createSignal<string | null>(null);
   /** Nothing here may write: Viewer mode, or an archived card. The one read-only switch every
    *  control below checks. */
-  const ro = () => viewerOnly() || archived();
+  const ro = () => cardAccess(viewerOnly(), archived()).readOnly;
   /** "Copied" shows for a moment after a copy. */
   const [copied, setCopied] = createSignal(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -335,7 +336,7 @@ export function CardDetail(props: {
   const [reopening, setReopening] = createSignal(false);
   /** Reopen this archived card (to the first column that isn't Done); it turns editable here. */
   const reopen = async () => {
-    if (viewerOnly() || !archived() || reopening()) return;
+    if (!cardAccess(viewerOnly(), archived()).reopen || reopening()) return;
     setReopening(true);
     try {
       await unarchiveCard(props.project, props.id);
@@ -442,7 +443,7 @@ export function CardDetail(props: {
                   <span class="detail-archived" title={archivedAt() ? `Archived ${absoluteTime(archivedAt()!)}` : "Archived"}>
                     Archived · read-only
                   </span>
-                  <Show when={!viewerOnly()}>
+                  <Show when={cardAccess(viewerOnly(), archived()).reopen}>
                     <button type="button" class="detail-reopen" disabled={reopening()} onClick={() => void reopen()}>
                       Reopen
                     </button>

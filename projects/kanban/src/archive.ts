@@ -33,6 +33,13 @@ export function matchesArchiveSearch(card: Card, query: string): boolean {
   return terms.every((t) => hay.includes(t));
 }
 
+/** What the card pop-up (and the archive page) allow on a card: `readOnly` hides every write
+ *  control, for a link-holder on a Viewer board (`viewerOnly`) or an archived card; `reopen` shows
+ *  Reopen, on an archived card for someone who can write (never for a viewer). */
+export function cardAccess(viewerOnly: boolean, archived: boolean): { readOnly: boolean; reopen: boolean } {
+  return { readOnly: viewerOnly || archived, reopen: archived && !viewerOnly };
+}
+
 /** Whether a URL query string opens the archive page (`archive` param present). */
 export function parseArchiveParam(search: string): boolean {
   return new URLSearchParams(search).has("archive");

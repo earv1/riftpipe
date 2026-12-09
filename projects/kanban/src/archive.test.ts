@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   archiveSearch,
   type ArchivedCard,
+  cardAccess,
   matchesArchiveSearch,
   parseArchiveParam,
   sortArchived,
@@ -56,4 +57,11 @@ Deno.test("parseArchiveParam / archiveSearch", () => {
   assert.equal(archiveSearch("?b=a&archive=1&card=tk_1", false), "?b=a&card=tk_1");
   assert.equal(archiveSearch("?archive=1", false), "");
   assert.equal(archiveSearch("?b=a&archive=1", true), "?b=a&archive=1");
+});
+
+Deno.test("cardAccess — an archived card is read-only with Reopen for a writer; a viewer never gets Reopen", () => {
+  assert.deepEqual(cardAccess(false, false), { readOnly: false, reopen: false });
+  assert.deepEqual(cardAccess(false, true), { readOnly: true, reopen: true });
+  assert.deepEqual(cardAccess(true, true), { readOnly: true, reopen: false });
+  assert.deepEqual(cardAccess(true, false), { readOnly: true, reopen: false });
 });

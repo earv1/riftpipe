@@ -3,7 +3,7 @@
 // reads just the archive's count).
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { absoluteTime, listArchive, unarchiveCard } from "./api.ts";
-import { matchesArchiveSearch, type ArchivedCard } from "./archive.ts";
+import { cardAccess, matchesArchiveSearch, type ArchivedCard } from "./archive.ts";
 
 export function ArchivePage(props: {
   project: string;
@@ -34,7 +34,7 @@ export function ArchivePage(props: {
   });
   const shown = createMemo(() => (cards() ?? []).filter((c) => matchesArchiveSearch(c, query())));
   const reopen = async (c: ArchivedCard) => {
-    if (props.readOnly() || busy()) return;
+    if (!cardAccess(props.readOnly(), true).reopen || busy()) return;
     setBusy(true);
     try {
       await unarchiveCard(props.project, c.id);
@@ -84,7 +84,7 @@ export function ArchivePage(props: {
                     <Show when={c.archivedAt}>
                       {(at) => <span class="archive-date" title={absoluteTime(at())}>archived {new Date(at()).toLocaleDateString()}</span>}
                     </Show>
-                    <Show when={!props.readOnly()}>
+                    <Show when={cardAccess(props.readOnly(), true).reopen}>
                       <button type="button" class="archive-reopen" disabled={busy()} onClick={() => void reopen(c)}>Reopen</button>
                     </Show>
                   </li>

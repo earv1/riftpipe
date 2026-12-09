@@ -13,6 +13,12 @@ const KEEP = `keep-${rnd}`;
 const A = `alpha-${rnd}`;
 const B = `bravo-${rnd}`;
 const NOTE = `note-${rnd}`;
+// Bravo's tag and image, so the read-only check covers the tag and attachment controls: ungroomed
+// also brings "Mark groomed", a .png also Insert.
+const TAG = "ungroomed";
+const PIC = "pic.png";
+// A valid 1×1 PNG.
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const fail = (m) => { throw new Error(m); };
 const column = (p, name) => p.locator(".column", { has: p.locator(".column-title", { hasText: name }) });
 const idOf = (p, title) => p.evaluate(async (t) => {
@@ -27,13 +33,16 @@ const archiveTitles = (p) => p.$$eval(".archive-item .archive-title", (els) => e
 // Every control the read-only pop-up must not show.
 const WRITE_CONTROLS = [".detail-edit", ".detail-description-add", ".add-comment", ".comment-delete", ".tag-input",
   ".tag-remove", ".groom-btn", ".attach-input", ".attachment-delete", ".attachment-insert", ".card-delete", ".sketch-toggle"];
-/** The open pop-up is archived card `title`, read-only: label, Reopen, NOTE's comment, no write control. */
+/** The open pop-up is archived card `title`, read-only: label, Reopen, NOTE's comment, TAG and PIC,
+ *  no write control. */
 const expectReadOnly = async (dlg, title) => {
   await dlg.locator(".detail-archived").waitFor({ timeout: 20000 });
   await dlg.locator(".detail-reopen").waitFor({ timeout: 5000 });
   if ((await dlg.locator(".detail-title").inputValue()) !== title) fail(`the pop-up shows ${await dlg.locator(".detail-title").inputValue()}, not ${title}`);
   if ((await dlg.locator(".detail-title").getAttribute("readonly")) === null) fail("an archived card's title is editable");
   await dlg.locator(".comment-text", { hasText: NOTE }).waitFor({ timeout: 10000 });
+  await dlg.locator(".detail-tags .tag-chip", { hasText: `#${TAG}` }).waitFor({ timeout: 10000 });
+  await dlg.locator(".attachment-name", { hasText: PIC }).waitFor({ timeout: 10000 });
   for (const sel of WRITE_CONTROLS) if (await dlg.locator(sel).count()) fail(`the archived card shows ${sel}`);
 };
 
@@ -52,11 +61,20 @@ try {
     await input.press("Enter");
     await p.locator(".card .title", { hasText: t }).waitFor({ timeout: 10000 });
   }
-  // A comment on bravo, to see in its archived pop-up.
+  // A comment, a tag and an image on bravo, to see in its archived pop-up.
   await p.locator(".card .title-link", { hasText: B }).click();
   await p.locator(".drawer .add-comment textarea").fill(NOTE);
   await p.locator(".drawer .add-comment button[type=submit]").click();
   await p.locator(".drawer .comment-text", { hasText: NOTE }).waitFor({ timeout: 10000 });
+  await p.locator(".drawer .tag-input").fill(TAG);
+  await p.locator(".drawer .tag-input").press("Enter");
+  await p.locator(".drawer .tag-chip", { hasText: `#${TAG}` }).waitFor({ timeout: 10000 });
+  await p.setInputFiles(".drawer .attach-input", { name: PIC, mimeType: "image/png", buffer: PNG });
+  await p.locator(".drawer .attachment-name", { hasText: PIC }).waitFor({ timeout: 10000 });
+  // The live card shows the controls the archived one must hide (the selectors are right).
+  for (const sel of [".tag-remove", ".groom-btn", ".attachment-delete", ".attachment-insert"]) {
+    if (!(await p.locator(`.drawer ${sel}`).count())) fail(`the live card shows no ${sel}`);
+  }
   await p.keyboard.press("Escape");
   await p.locator("dialog.drawer").waitFor({ state: "detached", timeout: 5000 });
   const done = column(p, "Done");

@@ -668,3 +668,114 @@ Deno.test("patchCard — a title or description edit on a card whose card.md is 
   assert.deepEqual(fs.files, before);
   assert.equal((await b.getArchivedCardDetail("alpha", archived.id))!.description, "body");
 });
+
+Deno.test("archiveCard interrupted before the archive's card.md: the live card is intact, nothing archived; a retry completes", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { description: "body" });
+  await b.addComment("alpha", c.id, "hi", "me");
+  const write = fs.write.bind(fs);
+  fs.write = async (p: string, text: string) => {
+    if (p === `alpha/archive/${c.id}/card.md`) throw new Error("tab closed");
+    return await write(p, text);
+  };
+  await assert.rejects(() => b.archiveCard("alpha", c.id), /tab closed/);
+  assert.ok(fs.files.has(`alpha/archive/${c.id}/row.toml`));
+  assert.equal(await b.isArchived("alpha", c.id), false);
+  const board = await b.getBoard("alpha");
+  assert.deepEqual(board.cards.map((x) => [x.id, x.column]), [[c.id, "Done"]]);
+  assert.equal(board.archived, 0);
+  const live = await b.getCardDetail("alpha", c.id);
+  assert.equal(live!.description, "body");
+  assert.deepEqual(live!.comments.map((x) => x.text), ["hi"]);
+
+  fs.write = write;
+  await b.archiveCard("alpha", c.id);
+  assert.ok(await b.isArchived("alpha", c.id));
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith(`alpha/tickets/${c.id}/`)));
+  const detail = await b.getArchivedCardDetail("alpha", c.id);
+  assert.equal(detail!.description, "body");
+  assert.deepEqual(detail!.comments.map((x) => x.text), ["hi"]);
+});
+
+Deno.test("archiveCard interrupted while deleting tickets/<id>/: archived, off the board, no leftovers; the rest reads through and Reopen keeps it", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { description: "body" });
+  await b.addComment("alpha", c.id, "hi", "me");
+  await b.addAttachment("alpha", c.id, "a.bin", new Uint8Array([1, 2, 3]));
+  const remove = fs.remove.bind(fs);
+  fs.remove = async (p: string) => {
+    if (p.startsWith(`alpha/tickets/${c.id}/`) && !p.endsWith("/card.md")) throw new Error("tab closed");
+    return await remove(p);
+  };
+  await assert.rejects(() => b.archiveCard("alpha", c.id), /tab closed/);
+  fs.remove = remove;
+  assert.equal(fs.files.has(`alpha/tickets/${c.id}/card.md`), false);
+  assert.ok(fs.files.has(`alpha/tickets/${c.id}/row.toml`));
+  assert.ok(await b.isArchived("alpha", c.id));
+  const board = await b.getBoard("alpha");
+  assert.deepEqual(board.cards, []);
+  assert.deepEqual(board.leftovers, []);
+  assert.equal(board.archived, 1);
+  const detail = await b.getArchivedCardDetail("alpha", c.id);
+  assert.equal(detail!.title, "fin");
+  assert.deepEqual(detail!.comments.map((x) => x.text), ["hi"]);
+  await assert.rejects(() => b.archiveCard("alpha", c.id), /already archived/);
+
+  await b.unarchiveCard("alpha", c.id);
+  const back = await b.getCardDetail("alpha", c.id);
+  assert.equal(back!.description, "body");
+  assert.deepEqual(back!.comments.map((x) => x.text), ["hi"]);
+  assert.deepEqual(back!.attachments.map((a) => a.name), ["a.bin"]);
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith(`alpha/archive/${c.id}/`)));
+});
+
+Deno.test("a late comment alone next to the archived card's deleted card.md: no leftovers, no half card; the archived card shows it", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { description: "body" });
+  await b.archiveCard("alpha", c.id);
+  await fs.write(`alpha/tickets/${c.id}/comments/2099-01-01T00-00-00.000Z__peer.md`, "late");
+  assert.ok(fs.deleted.has(`alpha/tickets/${c.id}/card.md`));
+  const board = await b.getBoard("alpha");
+  assert.deepEqual(board.cards, []);
+  assert.deepEqual(board.leftovers, []);
+  const detail = await b.getArchivedCardDetail("alpha", c.id);
+  assert.equal(detail!.title, "fin");
+  assert.equal(detail!.description, "body");
+  assert.deepEqual(detail!.comments.map((x) => x.text), ["late"]);
+});
+
+Deno.test("a late attachment in tickets/<id>/ wins over the archive's copy of the same name, and Reopen keeps it", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin");
+  await b.addAttachment("alpha", c.id, "a.bin", new Uint8Array([1, 2, 3]));
+  await b.archiveCard("alpha", c.id);
+  await fs.writeBytes(`alpha/tickets/${c.id}/attachments/a.bin`, new Uint8Array([7]));
+  const detail = await b.getArchivedCardDetail("alpha", c.id);
+  assert.deepEqual(detail!.attachments, [{ name: "a.bin", path: `tickets/${c.id}/attachments/a.bin` }]);
+  assert.deepEqual(await b.readAttachment("alpha", detail!.attachments[0].path), new Uint8Array([7]));
+  await b.unarchiveCard("alpha", c.id);
+  assert.deepEqual(fs.files.get(`alpha/tickets/${c.id}/attachments/a.bin`), new Uint8Array([7]));
+  assert.equal(fs.files.has(`alpha/archive/${c.id}/attachments/a.bin`), false);
+});
+
+Deno.test("archiveCard / unarchiveCard — the card's sketch (canvas/<writer>.md) moves with it, as text", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin");
+  const stroke = 'riftpipe-canvas v1\n{"seq":0,"points":[[0,0],[1,1]]}\n';
+  await fs.write(`alpha/tickets/${c.id}/canvas/w1.md`, stroke);
+  const writes: string[] = [];
+  const write = fs.write.bind(fs);
+  fs.write = async (p: string, text: string) => { writes.push(p); return await write(p, text); };
+  await b.archiveCard("alpha", c.id);
+  assert.equal(fs.files.get(`alpha/archive/${c.id}/canvas/w1.md`), stroke);
+  assert.ok(writes.includes(`alpha/archive/${c.id}/canvas/w1.md`));
+  assert.equal(fs.files.has(`alpha/tickets/${c.id}/canvas/w1.md`), false);
+  await b.unarchiveCard("alpha", c.id);
+  assert.equal(fs.files.get(`alpha/tickets/${c.id}/canvas/w1.md`), stroke);
+  assert.equal(fs.files.has(`alpha/archive/${c.id}/canvas/w1.md`), false);
+});
