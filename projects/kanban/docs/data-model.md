@@ -24,6 +24,9 @@ code. (For why not SQLite/cr-sqlite, see
         <whatever>                # arbitrary attached files (a .png tile-merges)
       canvas/
         <writer>.md               # one sketch stroke log per writer (page session)
+  archive/
+    <ticket-id>/                  # an archived card: its tickets/<id>/ folder moved whole
+      card.md, row.toml, …        # row.toml also has archived-at = "<ISO 8601>"
   events/
     <device-id>.jsonl             # the board's history, one log per device
 ```
@@ -185,7 +188,23 @@ still arriving (its other files synced first) and is never listed. Nothing is
 swept automatically: an automatic cascade would undo the concurrent edit that
 just won. Deleting a card or
 a comment asks for confirmation first.
-There is no archive lane or undo.
+There is no undo; to get finished cards off the board, archive them (below).
+
+## Archive
+
+The Done column's "Archive done cards" (and `riftboard archive <board> [<id>]`) moves each Done
+card's folder from `tickets/<id>/` to `archive/<id>/` (other files first, then `row.toml` with
+`archived-at`, `card.md` last; then `tickets/<id>/` is deleted card.md first, row.toml last).
+Nothing is archived automatically; a card is archived exactly when `archive/<id>/card.md` exists,
+so the board lists `archive/` (names only) and skips those ids, and the archive page reads the
+cards only when it opens; an archived card opens read-only in the card pop-up (from the archive
+page or a card link, the same Viewer-mode switch hiding every control); Reopen moves the folder
+back to the bottom of the first column that isn't Done. The late-edit rule (edit-wins) brings a
+late edit back as `tickets/<id>/…`: the board hides it (its id is also under `archive/`), the
+archived card reads through it, and Reopen keeps it; it isn't moved automatically because two
+devices moving it at once would duplicate the text, and a late move (a peer dragging the card out
+of Done while it was archived) is dropped. The known limit: two devices archiving or reopening the
+same card at the same moment can duplicate its text.
 
 ## Conflict semantics users will see
 

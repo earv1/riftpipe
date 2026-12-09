@@ -115,6 +115,14 @@ Deno.test("describe — board-wide (inCard=false)", () => {
     "deleted a comment on “alpha”",
   );
   assert.equal(describeEvent(e("mesh.delete", { path: "x.md" }), titleOf, v, false), "removed x.md");
+  assert.equal(
+    describeEvent(e("card.archive", { id: "tk_1", title: "fin" }), titleOf, v, false),
+    "archived “fin”",
+  );
+  assert.equal(
+    describeEvent(e("card.unarchive", { id: "tk_1", title: "fin", to: "Todo" }), titleOf, v, false),
+    "brought “fin” back from the archive to Todo",
+  );
   const card = ["tickets/tk_1/card.md", "tickets/tk_1/meta.toml"];
   assert.equal(
     describeEvent(e("mesh.delete", { path: card[0], paths: card, dir: "tickets/tk_1" }), titleOf, v, false),
@@ -162,6 +170,13 @@ Deno.test("describe — in card (inCard=true)", () => {
     "deleted the card",
   );
   assert.equal(describeEvent(e("comment.delete", { id: "tk_1" }), titleOf, v, true), "deleted a comment");
+  assert.equal(describeEvent(e("card.archive", { id: "tk_1", title: "fin" }), titleOf, v, true), "archived the card");
+  assert.equal(
+    describeEvent(e("card.unarchive", { id: "tk_1", title: "fin", to: "Todo" }), titleOf, v, true),
+    "brought back from the archive to Todo",
+  );
+  assert.ok(isCardEvent(e("card.archive", { id: "tk_1" })));
+  assert.ok(isCardEvent(e("card.unarchive", { id: "tk_1" })));
 });
 
 Deno.test("describe — attachments, in and out of the card", () => {

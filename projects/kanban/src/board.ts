@@ -63,7 +63,8 @@ const api = createBoard({
 });
 export const {
   getBoard, getCard, getCardDetail, addCard, patchCard, editCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,
-  cleanLeftovers, listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
+  cleanLeftovers, isArchived, listArchive, getArchivedCardDetail, archiveCard, archiveDone, unarchiveCard,
+  listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
   getAllBoards, boardName, backfillBoardName, renameBoard, initBoard,
 } = api;
 

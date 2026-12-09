@@ -11,7 +11,7 @@ export type Viewer = { me: string; owner: string };
 
 /** Event kinds that belong to a single card (have a card `id` field). */
 export const CARD_KINDS = ["card.create", "card.move", "card.check", "card.edit", "comment.add",
-  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag"];
+  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag", "card.archive", "card.unarchive"];
 
 export const ADJECTIVES = [
   "amber", "brisk", "calm", "dusky", "eager", "fern", "gilded", "hazy",
@@ -226,6 +226,15 @@ export function describe(
     case "card.delete": {
       if (inCard) return "deleted the card";
       return `deleted ${q(typeof e.title === "string" ? e.title : titleOf(id))}`;
+    }
+    case "card.archive": {
+      if (inCard) return "archived the card";
+      return `archived ${q(typeof e.title === "string" ? e.title : titleOf(id))}`;
+    }
+    case "card.unarchive": {
+      const to = str(e.to);
+      if (inCard) return `brought back from the archive to ${to}`;
+      return `brought ${q(typeof e.title === "string" ? e.title : titleOf(id))} back from the archive to ${to}`;
     }
     case "comment.delete":
       return inCard ? "deleted a comment" : `deleted a comment on ${T}`;

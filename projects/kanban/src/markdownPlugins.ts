@@ -2,6 +2,7 @@ import { attachmentImageName, isInlineImageName, MAX_INLINE_IMAGE_BYTES, mimeOf 
 import { sanitizeFileName } from "./boardFormat.ts";
 import { escapeHtml, type MarkdownPlugin } from "./markdown.ts";
 import { sanitizeHighlightHtml } from "./sanitize.ts";
+import { ARCHIVE_DIR } from "./archive.ts";
 
 export const codePlugin: MarkdownPlugin = {
   name: "code",
@@ -44,6 +45,7 @@ export function attachmentImagePlugin(deps: AttachmentDeps): MarkdownPlugin {
       // Re-checked here: only a sanitised inline-image name may become a path under attachments/.
       if (name !== sanitizeFileName(name) || !isInlineImageName(name)) return;
       const path = `tickets/${ctx.cardId}/attachments/${name}`;
+      const archivedPath = `${ARCHIVE_DIR}/${ctx.cardId}/attachments/${name}`; // an archived card's copy
       let url: string | null = null;
       const swap = (next: string | null) => {
         if (url) URL.revokeObjectURL(url);
@@ -60,7 +62,7 @@ export function attachmentImagePlugin(deps: AttachmentDeps): MarkdownPlugin {
       let seq = 0;
       const load = async () => {
         const n = ++seq;
-        const bytes = await deps.read(ctx.project, path);
+        const bytes = (await deps.read(ctx.project, path)) ?? (await deps.read(ctx.project, archivedPath));
         if (ctx.signal.aborted || n !== seq) return;
         if (!bytes) return missing("not attached to this card");
         if (bytes.length > MAX_INLINE_IMAGE_BYTES) return missing("too large to show inline (see Attachments)");
@@ -69,7 +71,7 @@ export function attachmentImagePlugin(deps: AttachmentDeps): MarkdownPlugin {
         swap(URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeOf(name) })));
       };
       ctx.onCleanup(deps.watch((p) => {
-        if (p === path) void load();
+        if (p === path || p === archivedPath) void load();
       }));
       await load();
     },

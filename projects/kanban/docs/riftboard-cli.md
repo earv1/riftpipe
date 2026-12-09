@@ -168,6 +168,7 @@ session).
 - create: `riftboard create <board> --title "…" --description-stdin < notes.md`
 - pick up a card: `riftboard move <board> <id> Doing`, then
   `riftboard comment <board> <id> "started"`, then `riftboard done <board> <id>`
+- archive finished cards: `riftboard archive <board>` moves every card in the Done column to the board's archive (`archive/<id>/`); `riftboard archive <board> <id>` just that one (it must be done). `list --done` includes archived cards (`[Done · archived]`, JSON `"archived": true`), `show` reads an archived card (its first line ends `archived <time>`), and `reopen` brings one back to the first column that isn't Done. `link` prints its usual URL (the web app opens an archived card read-only); other writes on an archived card fail and say to reopen it
 - done follows the column: a card is done when it sits in the board's Done
   column (the column named "Done", any case, else the last column). `done`
   moves the card there and `reopen` moves it from there back to the first
@@ -212,6 +213,7 @@ riftboard uses the same files and formats as the web app:
   its column and is left as it is);
 - `<board>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;
 - `<board>/tickets/<id>/attachments/<name>` — written by `riftboard attach` (an image is also linked as `![name](attachments/name)` in `card.md`);
+- `<board>/archive/<id>/…` — an archived card (`riftboard archive`), the same files as `tickets/<id>/`; its `row.toml` also has `archived-at`;
 - `<board>/riftpipe-board.toml` + `<board>/board.md` — written by `riftboard rename`
   (`board.md`'s `# Title` follows `riftpipe-board.toml`);
 - `<board>/events/<device>.jsonl` — the board's history, every line carrying

@@ -26,11 +26,12 @@ import {
   splitCardMd,
 } from "./boardFormat.ts";
 import { attachmentTooLarge } from "./attachments.ts";
-import { Table, parseRow, type FileApi } from "../../../npm/src/rows.ts";
+import { Table, isValidId, parseRow, type FileApi } from "../../../npm/src/rows.ts";
 import { TICKETS, structuralChanges } from "./ticketRow.ts";
 import { createEditSettler, EDIT_SETTLE_MS } from "./editSettle.ts";
 import { retitleBoardMd } from "./projects.ts";
-import { cleanTags, tagChanges, tagRowFields } from "./tags.ts";
+import { ARCHIVE_DIR, ARCHIVED_AT, sortArchived, type ArchivedCard, type ArchivedCardDetail } from "./archive.ts";
+import { cleanTags, tagChanges, tagRowFields, tagsFromRow } from "./tags.ts";
 import { subtaskProgress } from "./subtasks.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 
@@ -86,6 +87,11 @@ export function createBoard(deps: BoardDeps) {
     new Table(deps.fsOf(project), { ...TICKETS, dir: "tickets" });
   const tp = (id: string, rel?: string) => (rel ? `tickets/${id}/${rel}` : `tickets/${id}`);
 
+  /** `project`'s archive table (`archive/<id>/row.toml`): the tickets spec, another dir. */
+  const archiveOf = (project: string): Table =>
+    new Table(deps.fsOf(project), { ...TICKETS, dir: ARCHIVE_DIR });
+  const ap = (id: string, rel?: string) => (rel ? `${ARCHIVE_DIR}/${id}/${rel}` : `${ARCHIVE_DIR}/${id}`);
+
   /** A card's structural fields text: its `row.toml`, else a legacy `meta.toml`, else empty. */
   async function metaText(project: string, id: string): Promise<string> {
     const bfs = deps.fsOf(project);
@@ -107,11 +113,11 @@ export function createBoard(deps: BoardDeps) {
   }
 
   /** A fresh card id for `project`: `newId()`, drawn again while it names a card the board has (a
-   *  `tickets/<id>/` dir) or, where the file API keeps tombstones (the web app; the CLI's
-   *  `isDeleted` is always false), had (a deleted card's tombstoned `card.md`). */
+   *  `tickets/<id>/` or `archive/<id>/` dir) or, where the file API keeps tombstones (the web app;
+   *  the CLI's `isDeleted` is always false), had (a deleted card's tombstoned `card.md`). */
   async function unusedId(project: string): Promise<string> {
     const bfs = deps.fsOf(project);
-    const taken = new Set(await bfs.list("tickets"));
+    const taken = new Set([...(await bfs.list("tickets")), ...(await bfs.list(ARCHIVE_DIR))]);
     for (;;) {
       const id = newId();
       if (!taken.has(id) && !(await bfs.isDeleted(tp(id, "card.md")))) return id;
@@ -136,36 +142,61 @@ export function createBoard(deps: BoardDeps) {
     return cardFromFiles(id, cardMdText, await metaText(project, id), columns);
   }
 
-  async function allCards(project: string, columns: string[]): Promise<{ cards: Card[]; leftovers: string[] }> {
+  /** Whether card `id` is archived: `archive/<id>/card.md` is a file (written last by archiveCard). */
+  async function isArchived(project: string, id: string): Promise<boolean> {
+    return await deps.fsOf(project).isFile(ap(id, "card.md"));
+  }
+
+  /** The ids `project`'s archive holds (an `archive/<id>/card.md` file), sorted. */
+  async function archivedIds(project: string): Promise<string[]> {
+    const bfs = deps.fsOf(project);
+    const out: string[] = [];
+    for (const id of await bfs.list(ARCHIVE_DIR)) {
+      if (id.startsWith(".") || !isValidId(id)) continue;
+      if (await bfs.isFile(ap(id, "card.md"))) out.push(id);
+    }
+    return out.sort();
+  }
+
+  /** `readCardIfPresent` for a live card: `null` for an archived one. A tickets/<id>/card.md next
+   *  to an archived card is a late edit that beat the archive's delete: it belongs to the archived
+   *  card (`readArchivedCard`), never to the board. */
+  async function readLiveCard(project: string, id: string, columns: string[]): Promise<Card | null> {
+    if (await isArchived(project, id)) return null;
+    return await readCardIfPresent(project, id, columns);
+  }
+
+  async function allCards(project: string, columns: string[]): Promise<{ cards: Card[]; leftovers: string[]; archived: number }> {
+    const archived = new Set(await archivedIds(project));
     const bfs = deps.fsOf(project);
     const ids = await bfs.list("tickets");
     const cards: Card[] = [];
     const leftovers: string[] = [];
     for (const id of ids) {
-      if (id.startsWith(".")) continue;
+      if (id.startsWith(".") || archived.has(id)) continue;
       const card = await readCardIfPresent(project, id, columns);
       if (card) cards.push(card);
       else if ((await bfs.isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0) {
         leftovers.push(id);
       }
     }
-    return { cards, leftovers: leftovers.sort() };
+    return { cards, leftovers: leftovers.sort(), archived: archived.size };
   }
 
   async function getBoard(project: string): Promise<Board> {
     const { title, columns, repo } = parseBoardMd(await boardText(project));
-    const { cards, leftovers } = await allCards(project, columns);
-    return { title, columns, repo, cards, leftovers };
+    const { cards, leftovers, archived } = await allCards(project, columns);
+    return { title, columns, repo, cards, leftovers, archived };
   }
 
   async function getCard(project: string, id: string): Promise<Card | null> {
     const { columns } = parseBoardMd(await boardText(project));
-    return readCardIfPresent(project, id, columns);
+    return readLiveCard(project, id, columns);
   }
 
   async function getCardDetail(project: string, id: string): Promise<CardDetail | null> {
     const { columns } = parseBoardMd(await boardText(project));
-    const card = await readCardIfPresent(project, id, columns);
+    const card = await readLiveCard(project, id, columns);
     if (!card) return null;
     const { description } = splitCardMd((await deps.fsOf(project).read(tp(id, "card.md"))) ?? "");
     const comments = await readComments(project, id);
@@ -173,21 +204,22 @@ export function createBoard(deps: BoardDeps) {
     return { ...card, description, comments, attachments };
   }
 
-  async function readComments(project: string, id: string): Promise<Comment[]> {
+  async function readCommentsIn(project: string, base: string): Promise<Comment[]> {
     const bfs = deps.fsOf(project);
     const out: Comment[] = [];
-    for (const fname of await bfs.list(tp(id, "comments"))) {
+    for (const fname of await bfs.list(`${base}/comments`)) {
       if (!fname.endsWith(".md")) continue;
       const stem = fname.slice(0, -3);
       const parsed = parseCommentName(stem);
       if (!parsed) continue;
       const [ts, author] = parsed;
-      const text = ((await bfs.read(tp(id, `comments/${fname}`))) ?? "").replace(/\s+$/, "");
+      const text = ((await bfs.read(`${base}/comments/${fname}`)) ?? "").replace(/\s+$/, "");
       out.push({ id: stem, author, ts, text });
     }
     out.sort((a, b) => a.ts.localeCompare(b.ts));
     return out;
   }
+  const readComments = (project: string, id: string): Promise<Comment[]> => readCommentsIn(project, tp(id));
 
   async function addCard(
     project: string,
@@ -232,18 +264,23 @@ export function createBoard(deps: BoardDeps) {
     for (const s of settlers.values()) await s.flush();
   };
 
+  // On an archived card (an open drawer, a peer's late edit) this writes tickets/<id>/: a late edit the archived card reads through (decision: plan-archive.md rule 5).
+  // A title or description edit needs tickets/<id>/card.md: without it (the card was archived or
+  // deleted under an open pop-up) it would write a card.md holding only that field, so it throws.
   async function patchCard(
     project: string,
     id: string,
     patch: Partial<Pick<Card, "title" | "column" | "position">> & { description?: string },
   ): Promise<Card> {
+    const bfs = deps.fsOf(project);
+    const touchedText = patch.title !== undefined || patch.description !== undefined;
+    const oldCardMd = await bfs.read(tp(id, "card.md"));
+    if (touchedText && oldCardMd === null) throw new Error(`no card ${id}`);
     await migrateLegacyMeta(project, id);
     const { columns } = parseBoardMd(await boardText(project));
     const card = await readCard(project, id, columns);
-    const bfs = deps.fsOf(project);
     const before = { ...card };
-    const oldCardMd = (await bfs.read(tp(id, "card.md"))) ?? "";
-    let { description } = splitCardMd(oldCardMd);
+    let { description } = splitCardMd(oldCardMd ?? "");
     const oldDescription = description;
 
     if (patch.column !== undefined) card.column = patch.column;
@@ -252,7 +289,6 @@ export function createBoard(deps: BoardDeps) {
     const moved = card.column !== before.column;
     if (moved) card.done = isDoneColumn(columns, card.column);
     if (patch.title !== undefined) card.title = patch.title === "" ? id : patch.title;
-    const touchedText = patch.title !== undefined || patch.description !== undefined;
     if (patch.description !== undefined) {
       description = patch.description;
       card.subtasks = subtaskProgress(description);
@@ -298,7 +334,7 @@ export function createBoard(deps: BoardDeps) {
     if (edit.column !== undefined && !b.columns.includes(edit.column)) {
       throw new Error(`no column “${edit.column}” (columns: ${b.columns.join(", ")})`);
     }
-    const before = await readCardIfPresent(project, id, b.columns);
+    const before = await readLiveCard(project, id, b.columns);
     if (!before) throw new Error(`no card ${id}`);
     const target = columnForDone(b.columns, before.column, edit.column, edit.done);
     const tags = tagChanges(before.tags, edit.addTags ?? [], edit.removeTags ?? []);
@@ -341,7 +377,7 @@ export function createBoard(deps: BoardDeps) {
   const setTags = async (project: string, id: string, add: string[], remove: string[]): Promise<Card> => {
     await migrateLegacyMeta(project, id);
     const { columns } = parseBoardMd(await boardText(project));
-    const card = await readCardIfPresent(project, id, columns);
+    const card = await readLiveCard(project, id, columns);
     if (!card) throw new Error(`no card ${id}`);
     const { changes, added, removed } = tagChanges(card.tags, add, remove);
     if (added.length || removed.length) {
@@ -376,9 +412,38 @@ export function createBoard(deps: BoardDeps) {
     return out;
   }
 
+  /** Copy one file of `project`: `.md` as text (its text CRDT), anything else as bytes. Returns what
+   *  it copied, or null when `from` is gone. */
+  async function copyFile(project: string, from: string, to: string): Promise<string | Uint8Array | null> {
+    const bfs = deps.fsOf(project);
+    if (from.endsWith(".md")) {
+      const text = await bfs.read(from);
+      if (text !== null) await bfs.write(to, text);
+      return text;
+    }
+    const bytes = await bfs.readBytes(from);
+    if (bytes !== null) await bfs.writeBytes(to, bytes);
+    return bytes;
+  }
+
+  /** Whether file `path` of `project` still holds `copied` (what `copyFile` copied from it). */
+  async function stillHolds(project: string, path: string, copied: string | Uint8Array): Promise<boolean> {
+    const bfs = deps.fsOf(project);
+    if (typeof copied === "string") return (await bfs.read(path)) === copied;
+    const now = await bfs.readBytes(path);
+    return now !== null && now.length === copied.length && now.every((b, i) => b === copied[i]);
+  }
+
+  /** Throws for an archived card: a delete there (a pop-up that hasn't seen the archive yet) would
+   *  remove a late file and log the delete on the archived id. */
+  async function refuseArchived(project: string, id: string): Promise<void> {
+    if (await isArchived(project, id)) throw new Error(`${id} is archived: reopen it first`);
+  }
+
   /** Delete a card: card.md FIRST (so no peer renders a half-deleted card), then every other file
-   *  under tickets/<id>/ (a legacy meta.toml included), row.toml last. */
+   *  under tickets/<id>/ (a legacy meta.toml included), row.toml last. Throws for an archived card. */
   async function deleteCard(project: string, id: string): Promise<void> {
+    await refuseArchived(project, id);
     const { columns } = parseBoardMd(await boardText(project));
     const title = (await readCardIfPresent(project, id, columns))?.title ?? id;
     await ticketsOf(project).delete(id);
@@ -395,13 +460,157 @@ export function createBoard(deps: BoardDeps) {
     await ticketsOf(project).delete(id);
   }
 
-  /** Card `id`'s attachments, sorted by name. */
-  async function listAttachments(project: string, id: string): Promise<Attachment[]> {
-    const dir = tp(id, "attachments");
+  /** Archived card `id` (null if not archived), read through its late files: tickets/<id>/card.md
+   *  wins over archive/<id>/card.md, tags come from tickets/<id>/row.toml when it exists; column,
+   *  position and archived-at from the archive row; always done. */
+  async function readArchivedCard(project: string, id: string, columns: string[]): Promise<ArchivedCard | null> {
+    const bfs = deps.fsOf(project);
+    const archivedMd = ap(id, "card.md");
+    if (!(await bfs.isFile(archivedMd))) return null;
+    const liveMd = tp(id, "card.md");
+    const text = (await bfs.read((await bfs.isFile(liveMd)) ? liveMd : archivedMd)) ?? "";
+    const rowText = (await bfs.read(archiveOf(project).rowPath(id))) ?? "";
+    const card = cardFromFiles(id, text, rowText, columns);
+    const lateRow = await bfs.read(ticketsOf(project).rowPath(id));
+    const at = parseRow(rowText, TICKETS)[ARCHIVED_AT];
+    return { ...card, done: true, tags: lateRow === null ? card.tags : tagsFromRow(lateRow), archivedAt: typeof at === "string" ? at : null };
+  }
+
+  /** Every archived card of `project`, newest first (`sortArchived`). Reads each one: only the
+   *  archive page and the CLI call it, never the board. */
+  async function listArchive(project: string): Promise<ArchivedCard[]> {
+    const { columns } = parseBoardMd(await boardText(project));
+    const out: ArchivedCard[] = [];
+    for (const id of await archivedIds(project)) {
+      const c = await readArchivedCard(project, id, columns);
+      if (c) out.push(c);
+    }
+    return sortArchived(out);
+  }
+
+  /** Archived card `id` with its description, comments and attachments (each the union of
+   *  archive/<id>/ and tickets/<id>/ by file name, tickets/ winning), or null if not archived.
+   *  What the read-only card pop-up (CardDetail) and `riftboard show` read. */
+  async function getArchivedCardDetail(project: string, id: string): Promise<ArchivedCardDetail | null> {
+    const { columns } = parseBoardMd(await boardText(project));
+    const card = await readArchivedCard(project, id, columns);
+    if (!card) return null;
+    const bfs = deps.fsOf(project);
+    const liveMd = tp(id, "card.md");
+    const { description } = splitCardMd((await bfs.read((await bfs.isFile(liveMd)) ? liveMd : ap(id, "card.md"))) ?? "");
+    const comments = new Map<string, Comment>();
+    for (const c of [...(await readCommentsIn(project, ap(id))), ...(await readCommentsIn(project, tp(id)))]) comments.set(c.id, c);
+    const attachments = new Map<string, Attachment>();
+    for (const a of [...(await listAttachmentsIn(project, ap(id))), ...(await listAttachmentsIn(project, tp(id)))]) attachments.set(a.name, a);
+    return {
+      ...card,
+      description,
+      comments: [...comments.values()].sort((a, b) => a.ts.localeCompare(b.ts)),
+      attachments: [...attachments.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    };
+  }
+
+  /** Move card `id` (in the Done column) to archive/<id>/: every other file first, then row.toml
+   *  (+ archived-at), card.md last; then what was copied is deleted from tickets/<id>/ (card.md
+   *  first, row.toml last) and card.archive logged. A file that arrives or changes in tickets/<id>/
+   *  during the move (a peer's comment, sketch stroke or tag) isn't deleted: it stays as a late
+   *  file, which the archived card reads through and Reopen keeps. archive/<id>/ files the card no
+   *  longer has (left by an interrupted reopen) are removed first. Throws, nothing written, for an
+   *  archived, absent or not-done card. */
+  async function archiveCard(project: string, id: string, archivedAt: string = new Date().toISOString()): Promise<ArchivedCard> {
+    if (await isArchived(project, id)) throw new Error(`${id} is already archived`);
+    const { columns } = parseBoardMd(await boardText(project));
+    const card = await readCardIfPresent(project, id, columns);
+    if (!card) throw new Error(`no card ${id}`);
+    if (!isDoneColumn(columns, card.column)) {
+      throw new Error(`${id} is in “${card.column}”, not the Done column “${doneColumn(columns) ?? "none"}”: only done cards are archived`);
+    }
+    await migrateLegacyMeta(project, id);
+    const bfs = deps.fsOf(project);
+    const rowPath = ticketsOf(project).rowPath(id);
+    const cardPath = tp(id, "card.md");
+    const sources = await filesUnder(project, tp(id));
+    // An interrupted reopen leaves archive/<id>/ files behind (its card.md, deleted first, is gone):
+    // remove those the card no longer has, so archiving it again doesn't bring them back.
+    const rels = new Set(sources.map((p) => p.slice(tp(id).length + 1)));
+    for (const p of await filesUnder(project, ap(id))) if (!rels.has(p.slice(ap(id).length + 1))) await bfs.remove(p);
+    /** Each tickets/<id>/ file the move copied, with the content it copied. */
+    const copied = new Map<string, string | Uint8Array>();
+    for (const p of sources) {
+      if (p === rowPath || p === cardPath) continue;
+      const content = await copyFile(project, p, ap(id, p.slice(tp(id).length + 1)));
+      if (content !== null) copied.set(p, content);
+    }
+    const rowText = await bfs.read(rowPath);
+    const fields = rowText === null ? {} : parseRow(rowText, TICKETS);
+    await archiveOf(project).put(id, { ...fields, column: card.column, done: true, [ARCHIVED_AT]: archivedAt });
+    const cardText = (await bfs.read(cardPath)) ?? "";
+    await bfs.write(ap(id, "card.md"), cardText);
+
+    if (await stillHolds(project, cardPath, cardText)) await bfs.remove(cardPath);
+    for (const [p, content] of [...copied].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      // `.wal` logs are append-only and stay (as Table.delete keeps them).
+      if (!p.endsWith(".wal") && (await stillHolds(project, p, content))) await bfs.remove(p);
+    }
+    if (rowText !== null && (await stillHolds(project, rowPath, rowText))) await bfs.remove(rowPath);
+    await deps.logEvent("card.archive", { id, title: card.title }, project);
+    return { ...card, done: true, archivedAt };
+  }
+
+  /** Archive every card in `project`'s Done column (by position), all with one archived-at. Returns
+   *  them in that order; [] when Done is empty. */
+  async function archiveDone(project: string): Promise<ArchivedCard[]> {
+    const b = await getBoard(project);
+    const done = b.cards
+      .filter((c) => isDoneColumn(b.columns, c.column))
+      .sort((x, y) => x.position - y.position || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+    const archivedAt = new Date().toISOString();
+    const out: ArchivedCard[] = [];
+    for (const c of done) out.push(await archiveCard(project, c.id, archivedAt));
+    return out;
+  }
+
+  /** Reopen archived card `id`: to the bottom of the first column that isn't Done. Files a late
+   *  edit left in tickets/<id>/ are kept (they are newer); only what is missing there is copied
+   *  back, row.toml before card.md. Then archive/<id>/ is deleted (card.md first) and
+   *  card.unarchive logged. Throws, nothing written, if it isn't archived or the board's only
+   *  column is Done. */
+  async function unarchiveCard(project: string, id: string): Promise<Card> {
+    const b = await getBoard(project);
+    const card = await readArchivedCard(project, id, b.columns);
+    if (!card) throw new Error(`no archived card ${id}`);
+    const target = columnForDone(b.columns, doneColumn(b.columns) ?? card.column, undefined, false);
+    const position = b.cards.filter((c) => c.column === target).reduce((m, c) => Math.max(m, c.position), 0) + 1;
+    const bfs = deps.fsOf(project);
+    for (const p of await filesUnder(project, ap(id))) {
+      const rel = p.slice(ap(id).length + 1);
+      if (rel === "card.md" || rel === "row.toml" || (await bfs.isFile(tp(id, rel)))) continue;
+      await copyFile(project, p, tp(id, rel));
+    }
+    if ((await ticketsOf(project).get(id)) !== null) {
+      await ticketsOf(project).patch(id, { column: target, position, done: false, [ARCHIVED_AT]: null });
+    } else {
+      const fields = { ...((await archiveOf(project).get(id))?.fields ?? {}) };
+      delete fields[ARCHIVED_AT];
+      await ticketsOf(project).put(id, { ...fields, column: target, position, done: false });
+    }
+    if (!(await bfs.isFile(tp(id, "card.md")))) await bfs.write(tp(id, "card.md"), (await bfs.read(ap(id, "card.md"))) ?? "");
+    await archiveOf(project).delete(id);
+    await deps.logEvent("card.unarchive", { id, title: card.title, to: target }, project);
+    const { archivedAt: _, ...rest } = card;
+    return { ...rest, column: target, position, done: false };
+  }
+
+  async function listAttachmentsIn(project: string, base: string): Promise<Attachment[]> {
+    const dir = `${base}/attachments`;
     return (await deps.fsOf(project).list(dir))
       .filter((name) => !name.startsWith("."))
       .sort()
       .map((name) => ({ name, path: `${dir}/${name}` }));
+  }
+  /** Card `id`'s attachments, sorted by name. */
+  async function listAttachments(project: string, id: string): Promise<Attachment[]> {
+    return await listAttachmentsIn(project, tp(id));
   }
 
   /** Attach `bytes` to card `id` as `name` (sanitized; an existing attachment of that name is
@@ -422,14 +631,16 @@ export function createBoard(deps: BoardDeps) {
     return await deps.fsOf(project).readBytes(path);
   }
 
-  /** Delete attachment `name` of card `id`. */
+  /** Delete attachment `name` of card `id`. Throws for an archived card. */
   async function deleteAttachment(project: string, id: string, name: string): Promise<void> {
+    await refuseArchived(project, id);
     await deps.fsOf(project).remove(tp(id, `attachments/${name}`));
     await deps.logEvent("attachment.delete", { id, name }, project);
   }
 
-  /** Delete one comment of card `id`. */
+  /** Delete one comment of card `id`. Throws for an archived card. */
   async function deleteComment(project: string, id: string, commentId: string): Promise<void> {
+    await refuseArchived(project, id);
     await deps.fsOf(project).remove(tp(id, `comments/${commentId}.md`));
     await deps.logEvent("comment.delete", { id, comment: commentId }, project);
   }
@@ -500,6 +711,12 @@ export function createBoard(deps: BoardDeps) {
     addComment,
     deleteCard,
     cleanLeftovers,
+    isArchived,
+    listArchive,
+    getArchivedCardDetail,
+    archiveCard,
+    archiveDone,
+    unarchiveCard,
     listAttachments,
     addAttachment,
     readAttachment,

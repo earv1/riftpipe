@@ -1,6 +1,8 @@
 import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import {
   getCardDetail,
+  getArchivedCardDetail,
+  unarchiveCard,
   patchCard,
   editCard,
   setTags,
@@ -36,16 +38,18 @@ import { EventRow } from "./ActivityPanel.tsx";
 import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
 import { caretFromClick, type CardLinks, Markdown } from "./Markdown.tsx";
 import { setSubtaskDone, setSubtaskDoneMatching } from "./subtasks.ts";
+import { cardAccess } from "./archive.ts";
 
-/** One attachment: an image preview (for image types), a download link and a delete button.
- *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
- *  every board refresh, which would re-read every attachment per keystroke and flicker. */
+/** One attachment: an image preview (for image types), a download link and (for a writer) a delete
+ *  button. The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not
+ *  on every board refresh, which would re-read every attachment per keystroke and flicker. */
 function AttachmentView(props: {
   project: string;
   cardId: string;
   path: string;
   name: string;
   canInsert: boolean;
+  canDelete: boolean;
   onInsert: () => void;
   onDeleted: () => void;
 }) {
@@ -84,18 +88,20 @@ function AttachmentView(props: {
         <Show when={props.canInsert}>
           <button class="attachment-insert" type="button" title="Show this image in the description" onClick={() => props.onInsert()}>Insert</button>
         </Show>
-        <button
-          class="attachment-delete"
-          type="button"
-          title="Delete attachment"
-          onClick={() => void (async () => {
-            if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
-            await deleteAttachment(props.project, props.cardId, props.name);
-            props.onDeleted();
-          })()}
-        >
-          Delete
-        </button>
+        <Show when={props.canDelete}>
+          <button
+            class="attachment-delete"
+            type="button"
+            title="Delete attachment"
+            onClick={() => void (async () => {
+              if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
+              try { await deleteAttachment(props.project, props.cardId, props.name); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
+              props.onDeleted();
+            })()}
+          >
+            Delete
+          </button>
+        </Show>
       </div>
     </div>
   );
@@ -110,12 +116,21 @@ export function CardDetail(props: {
   titleOf: (id: string) => string;
   /** View-only (a link-holder on a Viewer board): nothing here may write. */
   readOnly?: () => boolean;
+  /** After Reopen brought this archived card back: the app refreshes the board. */
+  onReopened?: () => void;
   /** Where the text's card ids, PRs and commits lead. */
   links?: CardLinks;
   /** This card's share link (no board secret in it): the "Copy link" button copies it. */
   shareLink?: string;
 }) {
-  const ro = () => props.readOnly?.() ?? false;
+  /** View-only for this viewer (a link-holder on a Viewer board): no write at all, no Reopen. */
+  const viewerOnly = () => props.readOnly?.() ?? false;
+  /** The card is in the board's archive (archive/<id>/): shown read-only, Reopen for writers. */
+  const [archived, setArchived] = createSignal(false);
+  const [archivedAt, setArchivedAt] = createSignal<string | null>(null);
+  /** Nothing here may write: Viewer mode, or an archived card. The one read-only switch every
+   *  control below checks. */
+  const ro = () => cardAccess(viewerOnly(), archived()).readOnly;
   /** "Copied" shows for a moment after a copy. */
   const [copied, setCopied] = createSignal(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -174,7 +189,11 @@ export function CardDetail(props: {
 
   const load = async () => {
     const writesBefore = descWritesStarted;
-    const d = await getCardDetail(props.project, props.id);
+    const live = await getCardDetail(props.project, props.id);
+    const arch = live === null ? await getArchivedCardDetail(props.project, props.id) : null;
+    const d = live ?? arch;
+    setArchived(arch !== null);
+    setArchivedAt(arch?.archivedAt ?? null);
     setLoading(false);
     if (!d) {
       setNotFound(true);
@@ -212,9 +231,15 @@ export function CardDetail(props: {
       try {
         do {
           dirty = false;
+          // The card can turn read-only between saves (archived on another device; the next
+          // load sees it): stop saving then.
+          if (ro()) break;
           if (key === "title") await patchCard(props.project, props.id, { title: value() });
           else await writeDescription(() => patchCard(props.project, props.id, { description: value() }));
         } while (dirty);
+      } catch {
+        // patchCard refused (the card's card.md is gone: archived or deleted): show what is there now.
+        void load();
       } finally {
         inFlight = false;
       }
@@ -226,6 +251,13 @@ export function CardDetail(props: {
   const saveDescription = liveSaver("description", description);
 
   const [editing, setEditing] = createSignal(false);
+  // A card that turns read-only mid-edit (archived on another device) ends the edit: the editor
+  // goes (it unmounts without a blur), and loads show the stored text again.
+  createEffect(() => {
+    if (!ro()) return;
+    setEditing(false);
+    descFocused = false;
+  });
   let descEl: HTMLTextAreaElement | undefined;
   /** Open the editor. With no `caret`, at the top, where the reader was, not scrolled to the end;
    *  with one (a click in the rendered text), there. */
@@ -305,8 +337,28 @@ export function CardDetail(props: {
   const onDeleteCard = async () => {
     if (ro()) return;
     if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
-    await deleteCard(props.project, props.id);
+    try {
+      await deleteCard(props.project, props.id);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+      return void load();
+    }
     props.onClose();
+  };
+  const [reopening, setReopening] = createSignal(false);
+  /** Reopen this archived card (to the first column that isn't Done); it turns editable here. */
+  const reopen = async () => {
+    if (!cardAccess(viewerOnly(), archived()).reopen || reopening()) return;
+    setReopening(true);
+    try {
+      await unarchiveCard(props.project, props.id);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReopening(false);
+    }
+    await load();
+    props.onReopened?.();
   };
 
   const submitComment = async (e: Event) => {
@@ -399,6 +451,16 @@ export function CardDetail(props: {
 
               <div class="detail-meta">
                 <span class="detail-column">{detail()?.column}</span>
+                <Show when={archived()}>
+                  <span class="detail-archived" title={archivedAt() ? `Archived ${absoluteTime(archivedAt()!)}` : "Archived"}>
+                    Archived · read-only
+                  </span>
+                  <Show when={cardAccess(viewerOnly(), archived()).reopen}>
+                    <button type="button" class="detail-reopen" disabled={reopening()} onClick={() => void reopen()}>
+                      Reopen
+                    </button>
+                  </Show>
+                </Show>
                 <Show when={props.shareLink}>
                   <button
                     type="button"
@@ -420,12 +482,12 @@ export function CardDetail(props: {
                 <Show when={!ro() && !editing()}>
                   <button type="button" class="detail-edit" onClick={() => startEdit()}>Edit</button>
                 </Show>
-                <Show when={editing()}>
+                <Show when={!ro() && editing()}>
                   <button type="button" class="detail-edit-done" onClick={stopEdit}>Done editing</button>
                 </Show>
               </div>
               <Show
-                when={editing()}
+                when={!ro() && editing()}
                 fallback={
                   <Show
                     when={description().trim() !== ""}
@@ -485,22 +547,24 @@ export function CardDetail(props: {
                 />
               </Show>
 
-              <div class="detail-section-head">
-                <h3 class="detail-label" id="sketch-label">Sketch</h3>
-                <button
-                  type="button"
-                  class="sketch-toggle"
-                  aria-expanded={sketchShown()}
-                  aria-controls="card-sketch"
-                  onClick={() => setSketchShown(!sketchShown())}
-                >
-                  {sketchShown() ? "Hide" : "Show"}
-                </button>
-              </div>
-              <Show when={sketchShown()}>
-                <div id="card-sketch" role="group" aria-labelledby="sketch-label">
-                  <Sketch project={props.project} cardId={props.id} />
+              <Show when={!archived()}>
+                <div class="detail-section-head">
+                  <h3 class="detail-label" id="sketch-label">Sketch</h3>
+                  <button
+                    type="button"
+                    class="sketch-toggle"
+                    aria-expanded={sketchShown()}
+                    aria-controls="card-sketch"
+                    onClick={() => setSketchShown(!sketchShown())}
+                  >
+                    {sketchShown() ? "Hide" : "Show"}
+                  </button>
                 </div>
+                <Show when={sketchShown()}>
+                  <div id="card-sketch" role="group" aria-labelledby="sketch-label">
+                    <Sketch project={props.project} cardId={props.id} />
+                  </div>
+                </Show>
               </Show>
 
               <h3 class="detail-label">Comments</h3>
@@ -524,7 +588,7 @@ export function CardDetail(props: {
                             title="Delete comment"
                             onClick={() => void (async () => {
                               if (!confirm("Delete this comment? This syncs to everyone.")) return;
-                              await deleteComment(props.project, props.id, c.id);
+                              try { await deleteComment(props.project, props.id, c.id); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
                               void load();
                             })()}
                           >
@@ -601,6 +665,7 @@ export function CardDetail(props: {
                         path={path}
                         name={name}
                         canInsert={!ro() && isInlineImageName(name)}
+                        canDelete={!ro()}
                         onInsert={() => onDescInput(appendImageLink(description(), name))}
                         onDeleted={() => void load()}
                       />

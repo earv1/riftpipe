@@ -792,3 +792,105 @@ Deno.test("riftboard link — a missing card or board, a bad app URL, or missing
     assert.equal((await runCli(dir, ["link", "alpha"])).code, 2);
   });
 });
+
+Deno.test("riftboard archive — every Done card; list/--done, show, boards and reopen read the archive", async () => {
+  await withFixture(async ({ dir, ids: { a3 } }) => {
+    const archived = await runCli(dir, ["archive", "alpha", "--author", "agent-1"]);
+    assert.equal(archived.code, 0, archived.err.join("\n"));
+    assert.deepEqual(archived.out, [`archived alpha/${a3}  a3`]);
+
+    assert.ok((await Deno.stat(`${dir}/alpha/archive/${a3}/card.md`)).isFile);
+    await assert.rejects(() => Deno.stat(`${dir}/alpha/tickets/${a3}/card.md`));
+
+    const list = await runCli(dir, ["list", "alpha"]);
+    assert.equal(list.out.length, 2);
+    assert.ok(!list.out.some((l) => l.includes(a3)));
+
+    const listDone = await runCli(dir, ["list", "alpha", "--done"]);
+    assert.deepEqual(listDone.out, [`alpha/${a3}  [Done · archived]  ✓  a3`]);
+    const listDoneJson = await runCli(dir, ["list", "alpha", "--done", "--json"]);
+    assert.equal(JSON.parse(listDoneJson.out[0]).archived, true);
+
+    const show = await runCli(dir, ["show", "alpha", a3]);
+    assert.match(show.out[0], new RegExp(`^alpha/${a3}  \\[Done\\]  done  archived \\d{4}-\\d{2}-\\d{2}T`));
+    const showJson = await runCli(dir, ["--json", "show", "alpha", a3]);
+    const showParsed = JSON.parse(showJson.out[0]);
+    assert.equal(showParsed.archived, true);
+    assert.equal(typeof showParsed.archivedAt, "string");
+
+    const boards = await runCli(dir, ["boards"]);
+    assert.match(boards.out[0], /\(2 cards, 2 open, 1 archived\)$/);
+
+    const reopened = await runCli(dir, ["reopen", "alpha", a3, "--author", "agent-1"]);
+    assert.equal(reopened.code, 0, reopened.err.join("\n"));
+    assert.deepEqual(reopened.out, [`alpha/${a3}  [Todo]  ·  a3`]);
+    await assert.rejects(() => Deno.stat(`${dir}/alpha/archive/${a3}/card.md`));
+    assert.ok((await Deno.stat(`${dir}/alpha/tickets/${a3}/card.md`)).isFile);
+
+    assert.deepEqual(await eventKinds(dir, "alpha", "agent-1"), ["card.archive", "card.unarchive"]);
+  });
+});
+
+Deno.test("riftboard archive <id> — one card; not done, already archived, empty Done", async () => {
+  await withFixture(async ({ dir, ids: { a1, a3 } }) => {
+    const notDone = await runCli(dir, ["archive", "alpha", a1, "--author", "agent-1"]);
+    assert.equal(notDone.code, 1);
+    assert.match(notDone.err[0], /not the Done column/);
+    assert.ok((await Deno.stat(`${dir}/alpha/tickets/${a1}/card.md`)).isFile);
+
+    const one = await runCli(dir, ["archive", "alpha", a3, "--author", "agent-1"]);
+    assert.equal(one.code, 0, one.err.join("\n"));
+    const again = await runCli(dir, ["archive", "alpha", a3, "--author", "agent-1"]);
+    assert.equal(again.code, 1);
+    assert.match(again.err[0], /already archived/);
+
+    const empty = await runCli(dir, ["archive", "alpha", "--author", "agent-1"]);
+    assert.equal(empty.code, 0, empty.err.join("\n"));
+    assert.deepEqual(empty.out, ["nothing to archive: alpha's Done column is empty"]);
+
+    const noAuthor = await runCli(dir, ["archive", "alpha"]);
+    assert.equal(noAuthor.code, 1);
+    assert.match(noAuthor.err[0], /set --author/);
+  });
+});
+
+Deno.test("riftboard on an archived card — writes say it is archived", async () => {
+  await withFixture(async ({ dir, ids: { a3 } }) => {
+    const archived = await runCli(dir, ["archive", "alpha", a3, "--author", "agent-1"]);
+    assert.equal(archived.code, 0, archived.err.join("\n"));
+
+    for (
+      const args of [
+        ["move", "alpha", a3, "Todo"],
+        ["tag", "alpha", a3, "x"],
+        ["comment", "alpha", a3, "hi"],
+        ["edit", "alpha", a3, "--title", "X"],
+        ["done", "alpha", a3],
+      ]
+    ) {
+      const r = await runCli(dir, [...args, "--author", "agent-1"]);
+      assert.equal(r.code, 1, args.join(" "));
+      assert.match(r.err[0], new RegExp(`${a3} is archived in alpha — riftboard reopen alpha ${a3} brings it back`));
+    }
+
+    const linked = await runCli(dir, ["link", "alpha", a3]);
+    assert.equal(linked.code, 0, linked.err.join("\n"));
+    assert.ok(linked.out[0].endsWith(`?b=alpha&card=${a3}`));
+  });
+});
+
+Deno.test("riftboard show / list --done — an archived card's updated counts a late tickets/<id>/ edit", async () => {
+  await withFixture(async ({ dir, ids: { a3 } }) => {
+    assert.equal((await runCli(dir, ["archive", "alpha", a3, "--author", "agent-1"])).code, 0);
+    const old = new Date("2020-01-01T00:00:00.000Z");
+    for (const f of ["card.md", "row.toml"]) await Deno.utime(`${dir}/alpha/archive/${a3}/${f}`, old, old);
+    const late = new Date("2030-01-01T00:00:00.000Z");
+    await Deno.mkdir(`${dir}/alpha/tickets/${a3}`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/alpha/tickets/${a3}/card.md`, "# a3 late\n");
+    await Deno.utime(`${dir}/alpha/tickets/${a3}/card.md`, late, late);
+    const show = JSON.parse((await runCli(dir, ["--json", "show", "alpha", a3])).out[0]);
+    assert.equal(show.updated, late.toISOString());
+    const list = JSON.parse((await runCli(dir, ["list", "alpha", "--done", "--json"])).out[0]);
+    assert.equal(list.updated, late.toISOString());
+  });
+});

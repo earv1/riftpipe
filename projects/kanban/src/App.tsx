@@ -56,7 +56,12 @@ import {
   type Card,
   type MeshStatus,
   type Viewer,
+  archiveDone,
+  isDoneColumn,
+  isArchived,
 } from "./api.ts";
+import { archiveSearch, parseArchiveParam } from "./archive.ts";
+import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
 import { isCanvasPath } from "./canvas.ts";
@@ -112,8 +117,9 @@ export function App() {
     repoOf: Record<string, string | null>;
     cards: ProjCard[];
     leftovers: { project: string; id: string }[];
+    archived: number;
     loaded: boolean;
-  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], loaded: false });
+  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
   /** `open()`, changing only when another card (or none) is open: the key of the card view. */
@@ -134,6 +140,18 @@ export function App() {
     if (search === location.search) return;
     const url = location.pathname + search + keptHash();
     if (c !== null && !wasOpen && !replace) history.pushState(null, "", url);
+    else history.replaceState(null, "", url);
+  };
+  // The archive page (`archive=1` in the URL): replaces the columns of the board view.
+  const [archiveOpen, setArchiveOpen] = createSignal(parseArchiveParam(location.search));
+  /** Open (a new history entry) or close (rewrites the entry) the archive page; closes the drawer. */
+  const showArchive = (open: boolean) => {
+    if (open === archiveOpen()) return;
+    setOpen(null);
+    pendingCard = null;
+    setArchiveOpen(open);
+    const url = location.pathname + archiveSearch(cardSearch(location.search, null), open) + keptHash();
+    if (open) history.pushState(null, "", url);
     else history.replaceState(null, "", url);
   };
   const [detailTick, setDetailTick] = createSignal(0);
@@ -343,6 +361,7 @@ export function App() {
         ),
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
+      setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
       setBoard("loaded", true);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
@@ -355,6 +374,14 @@ export function App() {
       if (want !== null && !noAccess() && board.cards.some((c) => c.key === cardKey(want.project, want.id) && !c.readonly)) {
         pendingCard = null;
         setOpen(want);
+      } else if (want !== null && !noAccess() && want.project === lv.slug) {
+        // A link to an archived card: the board doesn't list it; open it (read-only) if the archive does.
+        void isArchived(want.project, want.id).then((a) => {
+          if (a && pendingCard === want) {
+            pendingCard = null;
+            setOpen(want);
+          }
+        });
       }
       if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
         updateBoards((l) => updateEntry(l, lv.slug, { name }));
@@ -383,8 +410,9 @@ export function App() {
   const navigate = (next: View) => {
     void flushPendingEdits();
     setMissingBoard(null);
-    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + keptHash());
+    history.pushState(null, "", location.pathname + archiveSearch(cardSearch(viewSearch(location.search, next), null), false) + keptHash());
     setView(next);
+    setArchiveOpen(false);
     setOpen(null);
     pendingCard = null;
     void refresh();
@@ -468,8 +496,9 @@ export function App() {
       if (view().kind !== "board") navigate(next);
       return Promise.resolve();
     }
-    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null));
+    history.pushState(null, "", location.pathname + archiveSearch(cardSearch(viewSearch(location.search, next), null), false));
     setView(next);
+    setArchiveOpen(false);
     setOpen(null);
     return inBoardOrder(applyRoute);
   };
@@ -526,8 +555,9 @@ export function App() {
     setMissingBoard(null);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     const next: View = { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null));
+    history.replaceState(null, "", location.pathname + archiveSearch(cardSearch(viewSearch(location.search, next), null), false));
     setView(next);
+    setArchiveOpen(false);
     setOpen(null);
     pendingCard = null;
     setLiveReady(true);
@@ -623,6 +653,7 @@ export function App() {
 
   /** Open the board the URL names (startup, back/forward, a pasted link), and its card. */
   const applyRoute = async () => {
+    setArchiveOpen(parseArchiveParam(location.search));
     setOpen(null);
     pendingCard = null;
     setMissingBoard(null);
@@ -756,6 +787,26 @@ export function App() {
       .filter((c) => c.project === card.project && c.column === col)
       .reduce((m, c) => Math.max(m, c.position), 0) + 1;
     await patchCard(card.project, card.id, { column: col, position: end });
+  };
+  const [archiving, setArchiving] = createSignal(false);
+  /** "Archive done cards": every card in the Done column `col` of the live board, after a confirm. */
+  const archiveDoneCards = async (col: string) => {
+    const lv = liveBoard();
+    if (lv === null || readOnly() || archiving()) return;
+    const n = board.cards.filter((c) => c.column === col && c.project === lv.slug).length;
+    if (n === 0) return;
+    if (!confirm(`Archive the ${n === 1 ? "card" : `${n} cards`} in ${col}? ${n === 1 ? "It moves" : "They move"} to the board's archive on every device; Reopen there brings one back.`)) return;
+    const o = open();
+    if (o !== null && board.cards.some((c) => c.project === o.project && c.id === o.id && c.column === col)) showCard(null, true);
+    setArchiving(true);
+    try {
+      await archiveDone(lv.slug);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setArchiving(false);
+    }
+    void refresh();
   };
 
   /** Another board's card (All view): open that board, then the card. */
@@ -1129,6 +1180,9 @@ export function App() {
           </label>
         </div>
       </Show>
+      <Show
+        when={archiveOpen() && view().kind === "board" && liveBoard() !== null && !noAccess()}
+        fallback={
       <main classList={{ columns: true, "with-activity": showActivity() }}>
         <For each={board.columns}>
           {(col) => (
@@ -1154,6 +1208,30 @@ export function App() {
               }}
             >
               <h2 class="column-title">{col}</h2>
+              <Show when={view().kind === "board" && liveBoard() !== null && !noAccess() && isDoneColumn(board.columns, col)}>
+                <div class="archive-bar">
+                  <Show when={!readOnly() && board.cards.some((c) => c.column === col)}>
+                    <button
+                      type="button"
+                      class="archive-done"
+                      disabled={archiving()}
+                      title="Move every card in this column to the board's archive (Reopen there brings one back)"
+                      onClick={() => void archiveDoneCards(col)}
+                    >
+                      Archive done cards
+                    </button>
+                  </Show>
+                  <Show when={board.archived > 0}>
+                    <a
+                      class="archive-link"
+                      href={location.pathname + archiveSearch(cardSearch(location.search, null), true) + keptHash()}
+                      onClick={(e) => { e.preventDefault(); showArchive(true); }}
+                    >
+                      Archive ({board.archived})
+                    </a>
+                  </Show>
+                </div>
+              </Show>
               <div class="cards">
                 <For each={noAccess() ? [] : cardsIn(col)}>
                   {(card) => (
@@ -1234,6 +1312,18 @@ export function App() {
           )}
         </For>
       </main>
+        }
+      >
+        <ArchivePage
+          project={liveBoard()?.slug ?? ""}
+          readOnly={readOnly}
+          withActivity={showActivity}
+          onBack={() => showArchive(false)}
+          onChanged={() => void refresh()}
+          onOpen={(id) => showCard({ project: liveBoard()?.slug ?? "", id })}
+          cardHref={(id) => location.pathname + cardSearch(location.search, { project: liveBoard()?.slug ?? "", id }) + keptHash()}
+        />
+      </Show>
       <Show when={showActivity()}>
         <ActivityPanel
           viewer={viewer}
@@ -1256,6 +1346,7 @@ export function App() {
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
+          onReopened={() => void refresh()}
           links={{
             repo: board.repoOf[c.project] ?? null,
             cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + keptHash(),
