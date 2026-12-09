@@ -30,6 +30,7 @@ Companion design docs (co-located here):
 A working vertical slice over a board *directory* (no SQLite, no new sync engine):
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
+- **Archive:** "Archive done cards" in the Done column moves every Done card to `archive/<id>/`; "Archive (N)" opens the archive page (newest first, search, Reopen); an archived card opens read-only in the card pop-up, also from its link; `riftboard archive`. See [`data-model.md`](data-model.md#archive).
 - **Card view:** the card opens as a wide centred modal (`<dialog>`; Esc,
   backdrop click or Back closes it, focus returns to the card). Description
   and comments render as sanitised markdown (GFM, code blocks highlighted by a
@@ -109,7 +110,7 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   groomed" or `riftboard edit --groomed`.
 - **`riftboard` CLI:** a Deno CLI for coding agents (`boards`, `list`, `show`,
   `create`, `edit`, `move`, `done`/`reopen`, `tag`/`untag`, `comment`,
-  `rename`) over the same board code the browser uses, finding boards under
+  `rename`, `archive`) over the same board code the browser uses, finding boards under
   `~/boards/` or on `~/.config/riftpipe/boards.toml`. See
   [`riftboard-cli.md`](riftboard-cli.md).
 

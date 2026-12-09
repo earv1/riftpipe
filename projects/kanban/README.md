@@ -77,6 +77,7 @@ card into that column (drag, `riftboard move`/`done`, `create --column`) writes
 older peers and row queries (`--where done=true`) agree; the app and
 `riftboard` read done from the column, so a card whose stored flag disagrees
 (written by an older version) shows by its column and isn't rewritten.
+"Archive done cards" in the Done column moves its cards to the board's archive ("Archive (N)" opens it; a card there opens read-only, also from its link; Reopen brings one back).
 
 ### Subtasks and staleness
 
@@ -115,6 +116,7 @@ web UI start with none. Groom a card — remove `ungroomed` — from the card vi
   riftpipe-board.toml   # synced board name (`name = "..."`)
   board.md              # columns + board title (follows riftpipe-board.toml), optional `repo: owner/name`
   tickets/              # cards (card.md, row.toml, comments/, attachments/, canvas/)
+  archive/              # archived cards, same layout as tickets/ (the Done column's "Archive done cards")
   events/               # board history (<device>.jsonl)
 ```
 
