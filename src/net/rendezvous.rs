@@ -2,13 +2,16 @@
 //! holds the record format, crypto and pacing policy; this module does the I/O).
 //!
 //! In `--discovery dht|both`, every mesh peer:
-//!   * resolves the board's sealed record from each backend at session start and
+//!   * resolves the board's sealed record from each backend at session start,
 //!     whenever its mesh has lost all neighbours ([`Rendezvous::want_peers`]),
+//!     and 2, 5 and 10 s after a resolve that found no peer with a relay URL,
 //!     seeds the listed addresses into the endpoint's `MemoryLookup` and asks
 //!     gossip to join them;
 //!   * publishes itself into the record (resolve → merge self first → seal →
 //!     PUT everywhere), re-checks ~3 s later that a concurrent publisher didn't
-//!     overwrite it, and repeats every ~5 min or when its address changes.
+//!     overwrite it, and repeats every ~5 min, when its address changes, and at
+//!     once when it first gets a relay URL (its first record may list only LAN
+//!     addresses).
 //!
 //! The record lives under a key derived from the board secret, never under an
 //! EndpointId, so in `dht` mode nothing about this endpoint reaches n0's DNS.
@@ -345,8 +348,10 @@ impl Rendezvous {
                         let rec = resolve_once(&backends, &secret).await;
                         let mut ids = Vec::new();
                         let mut new = 0;
+                        let mut dialable = false;
                         for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
                             if let Some(addr) = addr_of(e) {
+                                dialable |= addr.addrs.iter().any(TransportAddr::is_relay);
                                 ids.push(addr.id);
                                 lookup.add_endpoint_info(addr);
                                 if known.insert(e.id) {
@@ -355,6 +360,7 @@ impl Rendezvous {
                             }
                         }
                         gate.on_found(new);
+                        gate.on_record_dialable(dialable);
                         if !ids.is_empty() {
                             eprintln!("[rendezvous] found {} peer(s) in the board record", ids.len());
                             if let Err(e) = sender.join_peers(ids).await {
@@ -383,7 +389,11 @@ impl Rendezvous {
                         if backends.is_empty() {
                             continue;
                         }
+                        if gate.retry_due(now_ms()) {
+                            let _ = rewant.send(());
+                        }
                         let addr = endpoint.addr();
+                        sched.on_relay(now_ms(), addr.addrs.iter().any(TransportAddr::is_relay));
                         let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
                         if !sched.due(now_ms(), fp) {
                             continue;
