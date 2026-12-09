@@ -2,7 +2,7 @@
 
 Card: riftboard `riftpipe` / `tk_95b36fb8`. Branch `pi/archive` (worktree `riftpipe-pi-archive`, from `bc66420`).
 Paths are relative to `projects/kanban/` when they start with `src/`, `cli/`, `e2e/` or `docs/`; others are
-relative to the repo root. Every step is one commit on `pi/archive`. Step 8 is in the pi-kit repo.
+relative to the repo root. Every step is one commit on `pi/archive`. Step 9 is in the pi-kit repo.
 
 ## Design decisions (made here; workers don't revisit them)
 
@@ -50,45 +50,65 @@ relative to the repo root. Every step is one commit on `pi/archive`. Step 8 is i
    (`?b=<slug>&archive=1`) and the page replaces the columns. It lists the archived cards newest first
    (`archived-at` descending, then Done `position` descending — later moves into Done sit lower —, then id), has
    a search box (every whitespace-separated term must appear, any case, in `title + id + #tags`) and a Reopen
-   button per card (writers only). "← Board" closes it. It does not open the card drawer. A reload keeps the
-   page open; switching or creating a board closes it.
+   button per card (writers only). "← Board" closes it. A reload keeps the page open; switching or creating a
+   board closes it.
+   **An archived card opens read-only in the same card pop-up the board uses (`CardDetail`).** Clicking its
+   title on the archive page opens it (`card=<id>` joins `archive=1` in the URL; closing it returns to the
+   archive page). It shows the rendered description (inline images too), comments, attachments (download),
+   tags and history, with an "Archived · read-only" label and, for writers, a Reopen button. There are no
+   edit, comment, tag, attach, delete or sketch controls. This reuses the Viewer mode's single switch,
+   `CardDetail`'s `ro()`: it becomes `viewer-only || archived`, so every control that Viewer mode hides is
+   hidden for an archived card by the same `<Show when={!ro()}>` guards. No second read-only path. `CardDetail`
+   loads `getCardDetail` and falls back to `getArchivedCardDetail`, so the card is read through its late files
+   (rule 5) here too. A card archived while its pop-up is open turns read-only in place, and Reopen from the
+   pop-up makes it editable in place.
+   **Card links keep working:** `?b=<slug>&card=<archived id>` (what `riftboard link` and "Copy link" make) and
+   the All view's `?view=all&card=<slug>/<id>` open the archived card read-only, whether in a description,
+   pasted, or after a reload. The URL's card waits as now (`pendingCard`). When the live board doesn't list
+   it, `isArchived` (one `isFile`) decides whether to open it from the archive.
 7. **CLI.** `riftboard archive <board> [<id>]` (write, needs author). `list --done` adds the archived cards
    (`[Done · archived]` in the line, `"archived": true` in JSON; every JSON card row gets `archived`); `list`
    without `--done` shows live cards only. `show` falls back to the archive (first line ends
-   `  archived <archived-at>`; JSON adds `archivedAt`). `reopen` of an archived card brings it back. Every
-   other command on an archived card fails with `<id> is archived in <board> — riftboard reopen <board> <id>
-   brings it back`. `boards` adds `, N archived` when N > 0 (JSON: `archived`).
+   `  archived <archived-at>`; JSON adds `archivedAt`). `reopen` of an archived card brings it back. `link`
+   works on an archived card unchanged (the same `?b=<board>&card=<id>` URL, which the web app opens
+   read-only, rule 6). Every other command on an archived card fails with `<id> is archived in <board> —
+   riftboard reopen <board> <id> brings it back`. `boards` adds `, N archived` when N > 0 (JSON: `archived`).
 8. **History.** `card.archive` → "archived “T”" / in the card "archived the card"; `card.unarchive` →
    "brought “T” back from the archive to <to>" / "brought back from the archive to <to>". Both are card kinds.
 9. **Ids.** `unusedId` treats ids under `archive/` as taken.
 
 ## How to run checks
 
-Build and test on hal, not the laptop (agent.md). The owner has to OK hal runs for this card before any worker
-runs one. Use the slot `archive` (its first run builds from cold):
+Build and test on hal, not the laptop (agent.md). The owner has OK'd hal runs for this card **at low
+priority**. Every check runs in the slot `archive` (its first run builds from cold), wrapped in `nice -n 19`
+with 2 cargo build jobs:
 
 ```sh
-HAL_SLOT=archive deploy/hal-check.sh -- '<command>'
+HAL_SLOT=archive deploy/hal-check.sh -- 'nice -n 19 env CARGO_BUILD_JOBS=2 bash -c "<command>"'
 ```
 
-`<command>` runs at the repo root inside the dev container. The commands each step uses:
+`<command>` runs at the repo root inside the dev container (none of the commands below contains a `"`). **Only
+one hal run at a time across the whole plan:** start a check only after the previous one (from any step or
+worker) has finished. Never run `deploy/fastloop.sh`, `deploy/ci/gate.sh`, an image build or a deploy in this
+plan. The commands each step uses:
 
 - **unit (src):** `cd projects/kanban && deno install -q && deno test -q src/`
 - **unit (cli):** `cd projects/kanban && deno install -q && deno test -q --allow-read --allow-write --allow-env cli/`
 - **typecheck:** `cd projects/kanban/wasm && wasm-pack build --no-opt --target web --out-dir pkg && cd .. && deno install -q && deno check src/index.tsx cli/riftboard.ts`
 - **bundle:** the typecheck command followed by `&& deno task build`
-- **e2e:** `projects/kanban/e2e/run-archive.sh` and `projects/kanban/e2e/run-archive-sync.sh` (each builds what it needs)
+- **e2e (smoke):** `projects/kanban/e2e/run-archive.sh`
+- **e2e (mesh):** `projects/kanban/e2e/run-archive-sync.sh` (builds the native binary itself; `CARGO_BUILD_JOBS=2` applies)
 
-Passing = exit 0 and, for deno test, `ok | N passed | 0 failed`.
+When a step lists two checks, run them as two hal runs, one after the other (or join them with `&&` inside
+one `bash -c`). Passing = exit 0 and, for deno test, `ok | N passed | 0 failed`.
 
-## Parallelism
+## Order (one hal run at a time)
 
-- Step 1 first, then step 2.
-- After step 2: **steps 3 and 4 run in parallel** (step 3 touches only `cli/`, step 4 only `src/App.tsx`,
-  `src/ArchivePage.tsx`, `src/styles.css`).
-- After step 4: **steps 5 and 6 run in parallel** (separate new e2e files; only step 5 edits `e2e/smoke.txt`).
-- **Steps 7 and 8 can run in parallel with anything** (docs only, and step 8 is in another repo), as long as they
-  follow the names in this plan.
+- **Steps 1 → 2 → 3 → 4 → 5 → 6 → 7, in that order, one worker at a time.** Each needs hal for its check, so
+  none of them runs side by side, even where the files don't overlap (3 is `cli/` only, 4 is the archive
+  page, 5 is the card pop-up, 6 and 7 are separate e2e files).
+- **Steps 8 and 9 (docs, and the pi-kit skill) run no hal check** (their checks are `grep`s). They can run in
+  parallel with any step, as long as they use the names in this plan.
 
 ---
 
@@ -313,7 +333,8 @@ Files: `src/boardFormat.ts`, `src/boardCore.ts`, `src/board.ts`, `src/boardCore.
      }
 
      /** Archived card `id` with its description, comments and attachments (each the union of
-      *  archive/<id>/ and tickets/<id>/ by file name, tickets/ winning), or null if not archived. */
+      *  archive/<id>/ and tickets/<id>/ by file name, tickets/ winning), or null if not archived.
+      *  What the read-only card pop-up (CardDetail) and `riftboard show` read. */
      async function getArchivedCardDetail(project: string, id: string): Promise<ArchivedCardDetail | null> {
        const { columns } = parseBoardMd(await boardText(project));
        const card = await readArchivedCard(project, id, columns);
@@ -450,6 +471,7 @@ Files: `src/boardFormat.ts`, `src/boardCore.ts`, `src/board.ts`, `src/boardCore.
      Assert: `getBoard` has no card with `c.id`, `leftovers` `[]`, `archived` 1; `listArchive` → one card
      titled `"fin late"` with tags `["late","p1"]`, `done` true; `getArchivedCardDetail` → description
      `"body late"`, comment texts `["hi","late"]`, attachments `[{ name: "a.bin", path: `archive/${c.id}/attachments/a.bin` }]`.
+     `getArchivedCardDetail` of a live card's id → null.
      Then `unarchiveCard("alpha", c.id)` → returns column `"Todo"`, `done` false; `getBoard` has the card
      titled `"fin late"` in `Todo` with tags `["late","p1"]`; no key starts with `alpha/archive/${c.id}/`;
      `alpha/tickets/<id>/attachments/a.bin` exists; both comment files exist under `tickets/`; tickets
@@ -469,7 +491,7 @@ Check: **unit (src)** passes, then **typecheck** passes (the browser and CLI sti
 
 Commit: `kanban: archive/<id>/ — archiveCard, archiveDone, unarchiveCard, listArchive; archived cards leave the board, late edits read through`
 
-## Step 3 — the CLI: `riftboard archive`, `list --done`, `show`, `reopen`, archived-card errors (parallel with step 4)
+## Step 3 — the CLI: `riftboard archive`, `list --done`, `show`, `reopen`, `link`, archived-card errors
 
 Files: `cli/query.ts`, `cli/query.test.ts`, `cli/riftboard.ts`, `cli/riftboard.test.ts`.
 
@@ -513,6 +535,9 @@ Files: `cli/query.ts`, `cli/query.test.ts`, `cli/riftboard.ts`, `cli/riftboard.t
    - `case "move"`: add `await card(boardSlug, id);` right after `await checkBoard(boardSlug);`. Same in
      `case "tag": case "untag":` and in `case "edit":` (its `await checkBoard(boardSlug);`, ~line 579).
      (`comment`, `attach`, `subtask` and `done` already call `card()`.)
+   - `case "link":` replace `await card(boardSlug, id);` with
+     `if (!(await board.isArchived(boardSlug, id))) await card(boardSlug, id);` (an archived card's link is the
+     same URL; the web app opens it read-only).
    - `case "done": case "reopen":` after `await checkBoard(boardSlug);` insert
      ```ts
      if (command === "reopen" && (await board.isArchived(boardSlug, id))) {
@@ -560,12 +585,13 @@ Files: `cli/query.ts`, `cli/query.test.ts`, `cli/riftboard.ts`, `cli/riftboard.t
      `["move", "alpha", a3, "Todo"]`, `["tag", "alpha", a3, "x"]`, `["comment", "alpha", a3, "hi"]`,
      `["edit", "alpha", a3, "--title", "X"]`, `["done", "alpha", a3]` with `--author agent-1` → code 1 and
      err[0] matches `new RegExp(`${a3} is archived in alpha — riftboard reopen alpha ${a3} brings it back`)`.
+     Then `link alpha <a3>` (no author needed) → code 0 and `out[0]` ends with `?b=alpha&card=${a3}`.
 
 Check: **unit (cli)** passes, then **typecheck** passes.
 
-Commit: `riftboard: archive <board> [<id>]; list --done, show and reopen read the archive`
+Commit: `riftboard: archive <board> [<id>]; list --done, show, reopen and link read the archive`
 
-## Step 4 — the web app: "Archive done cards", "Archive (N)", the archive page (parallel with step 3)
+## Step 4 — the web app: "Archive done cards", "Archive (N)", the archive page
 
 Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
 
@@ -573,7 +599,8 @@ Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
 
    ```tsx
    // The archive page (?archive=1): the live board's archived cards, newest first, a search box, and
-   // Reopen. Loads only while open (the board itself reads just the archive's count).
+   // Reopen; a title opens the card read-only in CardDetail. Loads only while open (the board itself
+   // reads just the archive's count).
    import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
    import { absoluteTime, listArchive, unarchiveCard } from "./api.ts";
    import { matchesArchiveSearch, type ArchivedCard } from "./archive.ts";
@@ -585,6 +612,10 @@ Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
      withActivity: () => boolean;
      onBack: () => void;
      onChanged: () => void;
+     /** Open archived card `id` in the card pop-up (read-only there: CardDetail). */
+     onOpen: (id: string) => void;
+     /** The URL that opens archived card `id` (the title link's href). */
+     cardHref: (id: string) => string;
    }) {
      const [cards, setCards] = createSignal<ArchivedCard[] | null>(null);
      const [query, setQuery] = createSignal("");
@@ -639,7 +670,13 @@ Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
                  <For each={shown()}>
                    {(c) => (
                      <li class="archive-item">
-                       <span class="archive-title">{c.title}</span>
+                       <a
+                         class="archive-title archive-open"
+                         href={props.cardHref(c.id)}
+                         onClick={(e) => { e.preventDefault(); props.onOpen(c.id); }}
+                       >
+                         {c.title}
+                       </a>
                        <code class="archive-id">{c.id}</code>
                        <Show when={c.tags.length > 0}>
                          <span class="archive-tags"><For each={c.tags}>{(t) => <span class="tag-chip">#{t}</span>}</For></span>
@@ -761,6 +798,8 @@ Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
          withActivity={showActivity}
          onBack={() => showArchive(false)}
          onChanged={() => void refresh()}
+         onOpen={(id) => showCard({ project: liveBoard()?.slug ?? "", id })}
+         cardHref={(id) => location.pathname + cardSearch(location.search, { project: liveBoard()?.slug ?? "", id }) + keptHash()}
        />
      </Show>
      ```
@@ -785,7 +824,8 @@ Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
    .archive-back:hover { color: var(--link); border-color: var(--link); }
    .archive-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
    .archive-item { display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; padding: 0.5rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: 6px; }
-   .archive-title { font-weight: 600; }
+   .archive-title { font-weight: 600; color: var(--text); text-decoration: none; }
+   .archive-open:hover, .archive-open:focus-visible { color: var(--link); text-decoration: underline; }
    .archive-id, .archive-date { color: var(--muted); font-size: 0.8rem; }
    .archive-tags { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
    .archive-reopen { margin-left: auto; font-size: 0.8rem; cursor: pointer; }
@@ -793,11 +833,147 @@ Files: new `src/ArchivePage.tsx`, `src/App.tsx`, `src/styles.css`.
    ```
 
 Check: **bundle** passes (`deno check src/index.tsx cli/riftboard.ts` and `deno task build` exit 0), and
-**unit (src)** still passes. The browser behaviour is checked by step 5.
+**unit (src)** still passes (two hal runs, one after the other). Until step 5 the opened card shows the pop-up's
+"not found". The browser behaviour is checked by step 6.
 
 Commit: `kanban web: "Archive done cards" and "Archive (N)" in the Done column; the archive page with search and Reopen`
 
-## Step 5 — smoke e2e: archive, search, reopen, reload (parallel with step 6)
+## Step 5 — the read-only archived card in the card pop-up, and links to it
+
+Files: `src/CardDetail.tsx`, `src/App.tsx`, `src/markdownPlugins.ts`, `src/markdownPlugins.test.ts`, `src/styles.css`.
+(`getArchivedCardDetail`, `isArchived` and `unarchiveCard` already exist from step 2 and are exported through
+`src/board.ts` → `src/api.ts`.)
+
+1. `src/CardDetail.tsx`:
+   - Import list from `./api.ts`: add `getArchivedCardDetail` and `unarchiveCard`.
+   - `CardDetail` props: after `readOnly?: () => boolean;` add
+     `/** After Reopen brought this archived card back: the app refreshes the board. */ onReopened?: () => void;`
+   - Replace `const ro = () => props.readOnly?.() ?? false;` with:
+     ```ts
+     /** View-only for this viewer (a link-holder on a Viewer board): no write at all, no Reopen. */
+     const viewerOnly = () => props.readOnly?.() ?? false;
+     /** The card is in the board's archive (archive/<id>/): shown read-only, Reopen for writers. */
+     const [archived, setArchived] = createSignal(false);
+     const [archivedAt, setArchivedAt] = createSignal<string | null>(null);
+     /** Nothing here may write: Viewer mode, or an archived card. The one read-only switch every
+      *  control below checks. */
+     const ro = () => viewerOnly() || archived();
+     ```
+   - `load`: replace `const d = await getCardDetail(props.project, props.id);` with
+     ```ts
+     const live = await getCardDetail(props.project, props.id);
+     const arch = live === null ? await getArchivedCardDetail(props.project, props.id) : null;
+     const d = live ?? arch;
+     setArchived(arch !== null);
+     setArchivedAt(arch?.archivedAt ?? null);
+     ```
+     (the rest of `load` is unchanged).
+   - After `onDeleteCard` add:
+     ```ts
+     const [reopening, setReopening] = createSignal(false);
+     /** Reopen this archived card (to the first column that isn't Done); it turns editable here. */
+     const reopen = async () => {
+       if (viewerOnly() || !archived() || reopening()) return;
+       setReopening(true);
+       try {
+         await unarchiveCard(props.project, props.id);
+       } catch (e) {
+         alert(e instanceof Error ? e.message : String(e));
+       } finally {
+         setReopening(false);
+       }
+       await load();
+       props.onReopened?.();
+     };
+     ```
+   - In `<div class="detail-meta">`, right after `<span class="detail-column">{detail()?.column}</span>` add:
+     ```tsx
+     <Show when={archived()}>
+       <span class="detail-archived" title={archivedAt() ? `Archived ${absoluteTime(archivedAt()!)}` : "Archived"}>
+         Archived · read-only
+       </span>
+       <Show when={!viewerOnly()}>
+         <button type="button" class="detail-reopen" disabled={reopening()} onClick={() => void reopen()}>
+           Reopen
+         </button>
+       </Show>
+     </Show>
+     ```
+   - Wrap the Sketch block (from the `<div class="detail-section-head">` holding `<h3 … id="sketch-label">` through
+     the closing `</Show>` of `<Show when={sketchShown()}>`) in `<Show when={!archived()}>…</Show>`. The sketch
+     reads and writes `tickets/<id>/canvas/`, so drawing on an archived card would make a late edit.
+   - `AttachmentView`: add the prop `canDelete: boolean;` after `canInsert`. Wrap its `<button class="attachment-delete" …>…</button>`
+     in `<Show when={props.canDelete}>…</Show>`. Change its doc comment's "and a delete button" to
+     "and (for a writer) a delete button". In `CardDetail`'s `<AttachmentView …>` add `canDelete={!ro()}`. This
+     also hides the button in Viewer mode, where the delete could only fail.
+   Everything else already follows `ro()`: the title textarea (`readOnly`), Edit / "Add a description…", task
+   ticks, comment delete, the comment form, tag remove / "Mark groomed" / the tag input, Insert, the attach
+   input and "Delete card". Don't add any other read-only check.
+
+2. `src/App.tsx`:
+   - Import list from `./api.ts`: add `isArchived`.
+   - `<CardDetail …>`: add `onReopened={() => void refresh()}` after `readOnly={readOnly}`.
+   - `refresh`, the pending-card block: directly after the closing `}` of
+     `if (want !== null && !noAccess() && board.cards.some(…)) { pendingCard = null; setOpen(want); }`, add:
+     ```ts
+     else if (want !== null && !noAccess() && want.project === lv.slug) {
+       // A link to an archived card: the board doesn't list it; open it (read-only) if the archive does.
+       void isArchived(want.project, want.id).then((a) => {
+         if (a && pendingCard === want) {
+           pendingCard = null;
+           setOpen(want);
+         }
+       });
+     }
+     ```
+   Nothing else: a description's card link (`links.openCard`) and the archive page both call `showCard`, and
+   `CardDetail` finds the card in the archive on its own.
+
+3. `src/markdownPlugins.ts`, `attachmentImagePlugin().hydrate`: add `import { ARCHIVE_DIR } from "./archive.ts";`.
+   After `const path = …;` add
+   `const archivedPath = `${ARCHIVE_DIR}/${ctx.cardId}/attachments/${name}`; // an archived card's copy`.
+   In `load`, `const bytes = (await deps.read(ctx.project, path)) ?? (await deps.read(ctx.project, archivedPath));`.
+   In the watch callback, `if (p === path || p === archivedPath) void load();`.
+
+4. `src/markdownPlugins.test.ts`: add
+   ```ts
+   Deno.test("attachmentImagePlugin.hydrate — an archived card's image is read from archive/<id>/attachments/", async () => {
+     const reads: string[] = [];
+     const plugin = attachmentImagePlugin({
+       read: (_project, path) => {
+         reads.push(path);
+         return Promise.resolve(path.startsWith("archive/") ? new Uint8Array([137, 80, 78, 71]) : null);
+       },
+       watch: () => () => {},
+     });
+     const classes = new Set<string>();
+     const img = {
+       dataset: { attachment: "a.png" },
+       src: "",
+       title: "",
+       classList: { add: (c: string) => void classes.add(c), remove: (c: string) => void classes.delete(c) },
+       removeAttribute: () => {},
+     };
+     const ctx = { project: "p", cardId: "tk_00000001", signal: new AbortController().signal, onCleanup: () => {} };
+     await plugin.hydrate!(img as unknown as HTMLElement, ctx);
+     assert.deepEqual(reads, ["tickets/tk_00000001/attachments/a.png", "archive/tk_00000001/attachments/a.png"]);
+     assert.ok(img.src.startsWith("blob:"), img.src);
+     assert.equal(classes.has("md-img-missing"), false);
+   });
+   ```
+
+5. `src/styles.css`: append
+   ```css
+   /* An archived card in the card pop-up: the read-only label and Reopen. */
+   .detail-archived { font-size: 0.8rem; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0.1rem 0.4rem; }
+   .detail-reopen { font-size: 0.8rem; cursor: pointer; }
+   ```
+
+Check: **unit (src)** passes, then **bundle** passes (two hal runs, one after the other).
+
+Commit: `kanban web: an archived card opens read-only in the card pop-up (archive page, card links); Reopen from it`
+
+## Step 6 — smoke e2e: archive, search, the read-only card and its links, reload, reopen
 
 Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
 
@@ -805,8 +981,9 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
    ```js
    // Archive e2e (single browser): "Archive done cards" in the Done column moves every Done card's
    // folder from tickets/<id>/ to archive/<id>/, the column shows "Archive (N)", the archive page
-   // (?archive=1) lists them newest first and searches them, a reload keeps it open, and Reopen
-   // brings a card back to the first column.
+   // (?archive=1) lists them newest first and searches them, a reload keeps it open, an archived card
+   // opens read-only in the card pop-up (from the archive page, ?b=<slug>&card=<id> and the All view's
+   // card=<slug>/<id>), and Reopen (on the page, and in the pop-up) brings a card back to the first column.
    import { chromium } from "playwright";
    import { openBoard } from "./boards.mjs";
 
@@ -816,6 +993,7 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
    const KEEP = `keep-${rnd}`;
    const A = `alpha-${rnd}`;
    const B = `bravo-${rnd}`;
+   const NOTE = `note-${rnd}`;
    const fail = (m) => { throw new Error(m); };
    const column = (p, name) => p.locator(".column", { has: p.locator(".column-title", { hasText: name }) });
    const idOf = (p, title) => p.evaluate(async (t) => {
@@ -827,6 +1005,18 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
    }, title);
    const read = (p, path) => p.evaluate((path) => window.riftpipe.readFile(path), path);
    const archiveTitles = (p) => p.$$eval(".archive-item .archive-title", (els) => els.map((e) => e.textContent?.trim()));
+   // Every control the read-only pop-up must not show.
+   const WRITE_CONTROLS = [".detail-edit", ".detail-description-add", ".add-comment", ".comment-delete", ".tag-input",
+     ".tag-remove", ".groom-btn", ".attach-input", ".attachment-delete", ".attachment-insert", ".card-delete", ".sketch-toggle"];
+   /** The open pop-up is archived card `title`, read-only: label, Reopen, NOTE's comment, no write control. */
+   const expectReadOnly = async (dlg, title) => {
+     await dlg.locator(".detail-archived").waitFor({ timeout: 20000 });
+     await dlg.locator(".detail-reopen").waitFor({ timeout: 5000 });
+     if ((await dlg.locator(".detail-title").inputValue()) !== title) fail(`the pop-up shows ${await dlg.locator(".detail-title").inputValue()}, not ${title}`);
+     if ((await dlg.locator(".detail-title").getAttribute("readonly")) === null) fail("an archived card's title is editable");
+     await dlg.locator(".comment-text", { hasText: NOTE }).waitFor({ timeout: 10000 });
+     for (const sel of WRITE_CONTROLS) if (await dlg.locator(sel).count()) fail(`the archived card shows ${sel}`);
+   };
 
    const browser = await chromium.launch({ headless: true });
    let code = 1;
@@ -843,6 +1033,13 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
        await input.press("Enter");
        await p.locator(".card .title", { hasText: t }).waitFor({ timeout: 10000 });
      }
+     // A comment on bravo, to see in its archived pop-up.
+     await p.locator(".card .title-link", { hasText: B }).click();
+     await p.locator(".drawer .add-comment textarea").fill(NOTE);
+     await p.locator(".drawer .add-comment button[type=submit]").click();
+     await p.locator(".drawer .comment-text", { hasText: NOTE }).waitFor({ timeout: 10000 });
+     await p.keyboard.press("Escape");
+     await p.locator("dialog.drawer").waitFor({ state: "detached", timeout: 5000 });
      const done = column(p, "Done");
      for (const t of [A, B]) {
        await p.locator(".card", { hasText: t }).dragTo(done);
@@ -887,6 +1084,28 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
      await p.locator(".archive-item").nth(1).waitFor({ timeout: 20000 });
      console.log("✓ a reload keeps the archive page open");
 
+     const dlg = p.locator("dialog.drawer");
+     await p.locator(".archive-item", { hasText: B }).locator(".archive-open").click();
+     await expectReadOnly(dlg, B);
+     await dlg.locator(".card-history", { hasText: "archived the card" }).waitFor({ timeout: 20000 });
+     const u = new URL(p.url());
+     if (u.searchParams.get("card") !== idB || u.searchParams.get("archive") !== "1") fail(`the open archived card isn't in the URL: ${p.url()}`);
+     await p.keyboard.press("Escape");
+     await dlg.waitFor({ state: "detached", timeout: 5000 });
+     await p.locator(".archive-page").waitFor({ timeout: 5000 });
+     console.log("✓ an archived card opens read-only from the archive page (comment, history, no write controls)");
+
+     const slug = u.searchParams.get("b");
+     if (!slug) fail(`no b= in the URL: ${p.url()}`);
+     await p.goto(`${base}?b=${slug}&card=${idB}`, { waitUntil: "load" });
+     await expectReadOnly(dlg, B);
+     console.log("✓ ?b=<slug>&card=<archived id> opens it read-only");
+     await p.goto(`${base}?view=all&card=${encodeURIComponent(`${slug}/${idB}`)}`, { waitUntil: "load" });
+     await expectReadOnly(dlg, B);
+     console.log("✓ the All view's card=<slug>/<id> opens it read-only");
+     await p.goto(`${base}?b=${slug}&archive=1`, { waitUntil: "load" });
+     await p.locator(".archive-item").nth(1).waitFor({ timeout: 20000 });
+
      await p.locator(".archive-item", { hasText: A }).locator(".archive-reopen").click();
      await p.waitForFunction(() => document.querySelectorAll(".archive-item").length === 1, null, { timeout: 10000 });
      await p.waitForFunction((id) => window.riftpipe.readFile(`archive/${id}/card.md`).then((t) => t === null), idA, { timeout: 10000, polling: 200 });
@@ -899,7 +1118,21 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
      await p.locator(".archive-link", { hasText: "Archive (1)" }).waitFor({ timeout: 10000 });
      console.log("✓ Reopen brought alpha back to Todo; Archive (1)");
 
-     console.log("PASS: archive, search, reload, reopen");
+     await p.locator(".archive-link").click();
+     await p.locator(".archive-item", { hasText: B }).locator(".archive-open").click();
+     await expectReadOnly(dlg, B);
+     await dlg.locator(".detail-reopen").click();
+     await dlg.locator(".add-comment").waitFor({ timeout: 10000 });
+     if (await dlg.locator(".detail-archived").count()) fail("the reopened card still says archived");
+     await p.keyboard.press("Escape");
+     await dlg.waitFor({ state: "detached", timeout: 5000 });
+     await p.locator(".archive-empty").waitFor({ timeout: 10000 });
+     await p.locator(".archive-back").click();
+     await column(p, "Todo").locator(".card", { hasText: B }).waitFor({ timeout: 10000 });
+     await p.waitForFunction(() => document.querySelectorAll(".archive-link").length === 0, null, { timeout: 10000 });
+     console.log("✓ Reopen in the pop-up made bravo editable and brought it back to Todo; the archive is empty");
+
+     console.log("PASS: archive, search, read-only card and links, reload, reopen");
      code = 0;
    } catch (e) {
      console.log("FAIL:", e.message);
@@ -909,17 +1142,16 @@ Files: new `e2e/archive.mjs`, new `e2e/run-archive.sh`, `e2e/smoke.txt`.
    process.exit(code);
    ```
 2. `e2e/run-archive.sh`: copy `e2e/run-subtasks.sh` exactly, changing the comment to
-   `# Archive e2e: Archive done cards, the archive page (search, reload), Reopen (archive.mjs)`, `PORT=8179`,
+   `# Archive e2e: Archive done cards, the archive page (search, reload), the read-only card and its links, Reopen (archive.mjs)`, `PORT=8179`,
    the log names `/tmp/rc-…` to `/tmp/ar-…`, and `node subtasks.mjs` to `node archive.mjs`. `chmod +x` it.
 3. `e2e/smoke.txt`: add the line `archive` at the end.
 
-Check: **e2e** `projects/kanban/e2e/run-archive.sh` prints every `✓` line and `PASS: archive, search, reload, reopen`,
-exit 0. Optionally the whole gate: `HAL_SLOT=archive deploy/hal-check.sh -- deploy/ci/gate.sh` (the smoke lane
-runs `archive`).
+Check: **e2e (smoke)** `projects/kanban/e2e/run-archive.sh` (wrapped as in "How to run checks") prints every `✓`
+line and `PASS: archive, search, read-only card and links, reload, reopen`, exit 0. Don't run the gate.
 
-Commit: `kanban e2e: archive smoke (archive done cards, archive page search, reload, reopen)`
+Commit: `kanban e2e: archive smoke (archive done cards, search, read-only card and links, reload, reopen)`
 
-## Step 6 — periodic e2e: a late edit from the CLI peer follows the card into the archive (parallel with step 5)
+## Step 7 — periodic e2e: a late edit from the CLI peer follows the card into the archive
 
 Files: new `e2e/archive-sync.mjs`, new `e2e/run-archive-sync.sh`.
 
@@ -973,7 +1205,10 @@ Files: new `e2e/archive-sync.mjs`, new `e2e/run-archive-sync.sh`.
       back on A's board") or `await a.locator(".leftover").count()` ("the late edit is listed as leftovers").
       Log `✓ the board shows no half card and no leftovers`.
    8. A: click `.archive-link`; `await a.locator(".archive-item", { hasText: EDITED }).waitFor({ timeout: 30000 })`.
-      Log `✓ the archive shows the late title`.
+      Click that item's `.archive-open`; in `a.locator("dialog.drawer")` wait for `.detail-archived`, and for
+      `.comment-text` with `hasText: `late comment ${rnd}`` and `.detail-description-view` with `hasText: LINE`
+      (each `{ timeout: 30000 }`); press Escape and wait for the dialog to be detached.
+      Log `✓ the archive shows the late title, and its read-only pop-up the late text and comment`.
    9. Click that item's `.archive-reopen`; `await a.locator(".archive-back").click()`;
       `await waitCard(a, EDITED)`; it must be in the Todo column
       (`a.locator(".column", { has: a.locator(".column-title", { hasText: "Todo" }) }).locator(".card", { hasText: EDITED }).waitFor({ timeout: 10000 })`).
@@ -984,13 +1219,14 @@ Files: new `e2e/archive-sync.mjs`, new `e2e/run-archive-sync.sh`.
    This script is periodic-tier only (`run-suite.sh periodic` runs every `run-*.sh`); don't add it to
    `smoke.txt` (it needs the native binary and the iroh mesh).
 
-Check: **e2e** `projects/kanban/e2e/run-archive-sync.sh` prints every `✓` line and the PASS line, exit 0. If
-step 6.6 times out, the edit-wins resurrection didn't reach A: report it on the card with the `cli stdout (tail)`
+Check: **e2e (mesh)** `projects/kanban/e2e/run-archive-sync.sh` (wrapped as in "How to run checks", and only
+after step 6's run has finished) prints every `✓` line and the PASS line, exit 0. If
+step 7's body item 6 times out, the edit-wins resurrection didn't reach A: report it on the card with the `cli stdout (tail)`
 line — don't change the sync code in this plan.
 
 Commit: `kanban e2e: archive vs a late CLI edit over the mesh (periodic)`
 
-## Step 7 — docs (parallel with anything)
+## Step 8 — docs (no hal run, parallel with anything)
 
 Files: `docs/data-model.md`, `docs/riftboard-cli.md`, `README.md` (the kanban one), `docs/planned.md`.
 
@@ -1008,7 +1244,9 @@ Files: `docs/data-model.md`, `docs/riftboard-cli.md`, `README.md` (the kanban on
      `archive/<id>/` (other files first, then `row.toml` with `archived-at`, `card.md` last; then
      `tickets/<id>/` is deleted card.md first, row.toml last); nothing is archived automatically; a card is
      archived exactly when `archive/<id>/card.md` exists, so the board lists `archive/` (names only) and skips
-     those ids, and the archive page reads the cards only when it opens; Reopen moves the folder back to the
+     those ids, and the archive page reads the cards only when it opens; an archived card opens read-only in
+     the card pop-up (from the archive page or a card link, the same Viewer-mode switch hiding every control);
+     Reopen moves the folder back to the
      bottom of the first column that isn't Done; the late-edit rule (decision 5 of this plan, in your own words:
      edit-wins brings a late edit back as `tickets/<id>/…`, the board hides it, the archived card reads through
      it, Reopen keeps it; it isn't moved automatically because two devices moving it at once would duplicate the
@@ -1016,15 +1254,15 @@ Files: `docs/data-model.md`, `docs/riftboard-cli.md`, `README.md` (the kanban on
      moment can duplicate its text).
 2. `docs/riftboard-cli.md`:
    - §6 Recipes: after the "pick up a card" bullet add a bullet
-     `- archive finished cards: `riftboard archive <board>` moves every card in the Done column to the board's archive (`archive/<id>/`); `riftboard archive <board> <id>` just that one (it must be done). `list --done` includes archived cards (`[Done · archived]`, JSON `"archived": true`), `show` reads an archived card (its first line ends `archived <time>`), and `reopen` brings one back to the first column that isn't Done; other writes on an archived card fail and say to reopen it`.
+     `- archive finished cards: `riftboard archive <board>` moves every card in the Done column to the board's archive (`archive/<id>/`); `riftboard archive <board> <id>` just that one (it must be done). `list --done` includes archived cards (`[Done · archived]`, JSON `"archived": true`), `show` reads an archived card (its first line ends `archived <time>`), and `reopen` brings one back to the first column that isn't Done; `link` prints its usual URL (the web app opens an archived card read-only); other writes on an archived card fail and say to reopen it`.
    - §7 What it writes: add a bullet
      `- `<board>/archive/<id>/…` — an archived card (`riftboard archive`), the same files as `tickets/<id>/`; its `row.toml` also has `archived-at`;`.
 3. `README.md` (projects/kanban): in the layout block at line ~117 add the line
    `  archive/              # archived cards, same layout as tickets/ (the Done column's "Archive done cards")`
    after the `tickets/` line, and in the "Done follows the column" section add one sentence at its end:
-   `"Archive done cards" in the Done column moves its cards to the board's archive ("Archive (N)" opens it; Reopen brings one back).`
+   `"Archive done cards" in the Done column moves its cards to the board's archive ("Archive (N)" opens it; a card there opens read-only, also from its link; Reopen brings one back).`
 4. `docs/planned.md`: in `## Status — what's built`, add a bullet after the Board bullet:
-   `- **Archive:** "Archive done cards" in the Done column moves every Done card to `archive/<id>/`; "Archive (N)" opens the archive page (newest first, search, Reopen); `riftboard archive`. See [`data-model.md`](data-model.md#archive).`
+   `- **Archive:** "Archive done cards" in the Done column moves every Done card to `archive/<id>/`; "Archive (N)" opens the archive page (newest first, search, Reopen); an archived card opens read-only in the card pop-up, also from its link; `riftboard archive`. See [`data-model.md`](data-model.md#archive).`
    and in the `**`riftboard` CLI:**` bullet change `` `rename`) over `` to `` `rename`, `archive`) over ``.
 
 Check: `grep -n "archive" projects/kanban/docs/data-model.md projects/kanban/docs/riftboard-cli.md projects/kanban/README.md projects/kanban/docs/planned.md`
@@ -1032,7 +1270,7 @@ shows the new lines, and `grep -n "no archive lane" projects/kanban/docs/data-mo
 
 Commit: `kanban docs: the archive (layout, late edits, riftboard archive)`
 
-## Step 8 — the riftboard skill (pi-kit repo; parallel with anything)
+## Step 9 — the riftboard skill (pi-kit repo; no hal run, parallel with anything)
 
 Repo: `/Users/earv1/Documents/git/personal/pi-kit/main` (its own branch: create `riftboard-archive` from its
 current HEAD; don't commit on its default branch). File: `skills/riftboard/SKILL.md`, the `## Commands` table.
@@ -1052,12 +1290,13 @@ Commit (in pi-kit): `riftboard skill: archive, and list/show/reopen on archived 
 
 ## Out of scope
 
-- Opening an archived card's drawer (the archive page lists and reopens only); card links (`tk_…`) to an
-  archived card open the drawer's "not found".
-- Deleting or editing cards inside the archive; archiving from the All view; automatic archiving of any kind.
+- Editing, commenting on, tagging, attaching to or deleting an archived card (it is read-only until reopened);
+  showing or drawing an archived card's sketch (the pop-up hides the Sketch section).
+- Archiving from the All view; automatic archiving of any kind.
 - Moving late edits into `archive/<id>/` automatically, and any de-duplication of two devices archiving or
   reopening the same card at once.
 - Keeping a late move (a peer dragging the card out of Done while it was archived).
 - Any Rust / riftpipe-core / wasm change (none is needed: sync classes are by file name).
 - Paging or lazy-loading the archive page for very large archives.
-- Shipping it live (the card's last subtask): that is the owner's `deploy/fastloop.sh` run after review.
+- Shipping it live (the card's last subtask): `deploy/fastloop.sh`, the gate, image builds and deploys are not
+  run in this plan; the owner does that after review.
