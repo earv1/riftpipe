@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ARCHIVED_AT } from "./archive.ts";
 import { columnForDone, createBoard } from "./boardCore.ts";
 import { doneColumn, isDoneColumn } from "./boardFormat.ts";
 import { subdirFs } from "./boardFs.ts";
@@ -386,4 +387,206 @@ Deno.test("Card.subtasks — counted from the description by getBoard, addCard, 
   assert.deepEqual((await b.getBoard("alpha")).cards[0].subtasks, { done: 3, total: 3 });
   const plain = await b.addCard("alpha", "Todo", "y");
   assert.deepEqual(plain.subtasks, { done: 0, total: 0 });
+});
+
+Deno.test("archiveCard — moves the whole folder to archive/<id>/ (card.md last), deletes tickets/<id>/ (card.md first, row.toml last), logs card.archive", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { tags: ["p1"], description: "body" });
+  await b.addComment("alpha", c.id, "hi", "me");
+  await b.addAttachment("alpha", c.id, "a.bin", new Uint8Array([1, 2, 3]));
+  const cardMdText = fs.files.get(`alpha/tickets/${c.id}/card.md`) as string;
+  const ops: string[] = [];
+  const write = fs.write.bind(fs), writeBytes = fs.writeBytes.bind(fs), remove = fs.remove.bind(fs);
+  fs.write = async (p: string, t: string) => { ops.push("w " + p); return await write(p, t); };
+  fs.writeBytes = async (p: string, d: Uint8Array) => { ops.push("w " + p); return await writeBytes(p, d); };
+  fs.remove = async (p: string) => { ops.push("r " + p); return await remove(p); };
+  events.length = 0;
+
+  const result = await b.archiveCard("alpha", c.id, "2026-12-09T10:00:00.000Z");
+
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith(`alpha/tickets/${c.id}/`)));
+  assert.equal(fs.files.get(`alpha/archive/${c.id}/card.md`), cardMdText);
+  assert.equal(cardMdText, "# fin\n\nbody\n");
+  const commentFiles = [...fs.files.keys()].filter((k) => k.startsWith(`alpha/archive/${c.id}/comments/`));
+  assert.equal(commentFiles.length, 1);
+  assert.equal(fs.files.get(commentFiles[0]), "hi");
+  assert.deepEqual(fs.files.get(`alpha/archive/${c.id}/attachments/a.bin`), new Uint8Array([1, 2, 3]));
+  const row = fs.files.get(`alpha/archive/${c.id}/row.toml`) as string;
+  assert.ok(row.includes('column = "Done"'));
+  assert.ok(row.includes("tag-p1 = true"));
+  assert.ok(row.includes(`${ARCHIVED_AT} = "2026-12-09T10:00:00.000Z"`));
+
+  const archiveCardMdIdx = ops.indexOf(`w alpha/archive/${c.id}/card.md`);
+  assert.ok(archiveCardMdIdx >= 0);
+  const archiveWrites = ops.filter((o) => o.startsWith(`w alpha/archive/${c.id}/`));
+  assert.equal(archiveWrites[archiveWrites.length - 1], `w alpha/archive/${c.id}/card.md`);
+  for (const o of archiveWrites) if (o !== `w alpha/archive/${c.id}/card.md`) assert.ok(ops.indexOf(o) < archiveCardMdIdx);
+  const removes = ops.filter((o) => o.startsWith("r "));
+  assert.equal(removes[0], `r alpha/tickets/${c.id}/card.md`);
+  assert.equal(removes[removes.length - 1], `r alpha/tickets/${c.id}/row.toml`);
+  assert.ok(ops.indexOf(removes[0]) > archiveCardMdIdx);
+
+  assert.deepEqual(events[events.length - 1], { kind: "card.archive", data: { id: c.id, title: "fin" }, project: "alpha" });
+  assert.equal(result.archivedAt, "2026-12-09T10:00:00.000Z");
+  assert.equal(result.done, true);
+});
+
+Deno.test("archiveCard — rejects a card outside Done, an archived one and a missing one, writing nothing", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const todo = await b.addCard("alpha", "Todo", "t");
+  let before = new Map(fs.files);
+  await assert.rejects(() => b.archiveCard("alpha", todo.id), /not the Done column/);
+  assert.deepEqual(fs.files, before);
+
+  const done = await b.addCard("alpha", "Done", "d");
+  await b.archiveCard("alpha", done.id);
+  before = new Map(fs.files);
+  await assert.rejects(() => b.archiveCard("alpha", done.id), /already archived/);
+  assert.deepEqual(fs.files, before);
+
+  await assert.rejects(() => b.archiveCard("alpha", "tk_00000000"), /no card/);
+});
+
+Deno.test("getBoard — archived cards leave the board and are counted; an archive dir still arriving (no card.md) hides nothing", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const d1 = await b.addCard("alpha", "Done", "d1");
+  await b.addCard("alpha", "Done", "d2");
+  const t1 = await b.addCard("alpha", "Todo", "t1");
+  await b.archiveCard("alpha", d1.id);
+
+  let board = await b.getBoard("alpha");
+  assert.equal(board.cards.length, 2);
+  assert.ok(!board.cards.some((c) => c.id === d1.id));
+  assert.equal(board.archived, 1);
+  assert.deepEqual(board.leftovers, []);
+
+  await fs.write(`alpha/archive/${t1.id}/row.toml`, 'column = "Done"\n');
+  board = await b.getBoard("alpha");
+  assert.ok(board.cards.some((c) => c.id === t1.id));
+  assert.equal(board.archived, 1);
+
+  assert.equal(await b.getCard("alpha", d1.id), null);
+  assert.equal(await b.getCardDetail("alpha", d1.id), null);
+  await assert.rejects(() => b.editCard("alpha", d1.id, { title: "x" }), /no card/);
+  await assert.rejects(() => b.setTags("alpha", d1.id, ["x"], []), /no card/);
+});
+
+Deno.test("archiveDone — every Done card, one archived-at; listArchive newest first; [] when Done is empty", async () => {
+  const { b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  await b.addCard("alpha", "Done", "d1");
+  await b.addCard("alpha", "Done", "d2");
+  const t1 = await b.addCard("alpha", "Todo", "t1");
+
+  const archived = await b.archiveDone("alpha");
+  assert.deepEqual(archived.map((c) => c.title), ["d1", "d2"]);
+  assert.equal(archived[0].archivedAt, archived[1].archivedAt);
+  assert.ok((await b.getBoard("alpha")).cards.some((c) => c.id === t1.id));
+  assert.deepEqual((await b.listArchive("alpha")).map((c) => c.title), ["d2", "d1"]);
+  assert.deepEqual(await b.archiveDone("alpha"), []);
+
+  const d3 = await b.addCard("alpha", "Done", "d3");
+  await b.archiveCard("alpha", d3.id, "2099-01-01T00:00:00.000Z");
+  assert.deepEqual((await b.listArchive("alpha")).map((c) => c.title), ["d3", "d2", "d1"]);
+});
+
+Deno.test("a late edit after archiving stays off the board, shows in the archived card, and Reopen keeps it", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { tags: ["p1"], description: "body" });
+  const hi = await b.addComment("alpha", c.id, "hi", "me");
+  await b.addAttachment("alpha", c.id, "a.bin", new Uint8Array([1, 2, 3]));
+  await b.archiveCard("alpha", c.id);
+
+  // Edits that beat the delete.
+  await fs.write(`alpha/tickets/${c.id}/card.md`, "# fin late\n\nbody late\n");
+  await fs.write(`alpha/tickets/${c.id}/comments/2099-01-01T00-00-00.000Z__late.md`, "late");
+  await fs.write(`alpha/tickets/${c.id}/row.toml`, 'column = "Done"\ndone = true\nposition = 0\ntag-late = true\ntag-p1 = true\n');
+
+  const board = await b.getBoard("alpha");
+  assert.ok(!board.cards.some((x) => x.id === c.id));
+  assert.deepEqual(board.leftovers, []);
+  assert.equal(board.archived, 1);
+
+  const archiveList = await b.listArchive("alpha");
+  assert.equal(archiveList.length, 1);
+  assert.equal(archiveList[0].title, "fin late");
+  assert.deepEqual(archiveList[0].tags, ["late", "p1"]);
+  assert.equal(archiveList[0].done, true);
+
+  const detail = await b.getArchivedCardDetail("alpha", c.id);
+  assert.equal(detail!.description, "body late");
+  assert.deepEqual(detail!.comments.map((x) => x.text), ["hi", "late"]);
+  assert.deepEqual(detail!.attachments, [{ name: "a.bin", path: `archive/${c.id}/attachments/a.bin` }]);
+
+  const live = await b.addCard("alpha", "Todo", "live");
+  assert.equal(await b.getArchivedCardDetail("alpha", live.id), null);
+
+  events.length = 0;
+  const reopened = await b.unarchiveCard("alpha", c.id);
+  assert.equal(reopened.column, "Todo");
+  assert.equal(reopened.done, false);
+
+  const afterBoard = await b.getBoard("alpha");
+  const found = afterBoard.cards.find((x) => x.id === c.id);
+  assert.ok(found);
+  assert.equal(found!.title, "fin late");
+  assert.equal(found!.column, "Todo");
+  assert.deepEqual(found!.tags, ["late", "p1"]);
+
+  assert.ok(![...fs.files.keys()].some((k) => k.startsWith(`alpha/archive/${c.id}/`)));
+  assert.ok(fs.files.has(`alpha/tickets/${c.id}/attachments/a.bin`));
+  assert.ok(fs.files.has(`alpha/tickets/${c.id}/comments/${hi.id}.md`));
+  assert.ok(fs.files.has(`alpha/tickets/${c.id}/comments/2099-01-01T00-00-00.000Z__late.md`));
+  const ticketsRow = fs.files.get(`alpha/tickets/${c.id}/row.toml`) as string;
+  assert.ok(!ticketsRow.includes(ARCHIVED_AT));
+  assert.deepEqual(events[events.length - 1], { kind: "card.unarchive", data: { id: c.id, title: "fin late", to: "Todo" }, project: "alpha" });
+});
+
+Deno.test("unarchiveCard — to the bottom of the first open column; a Done-only board or a live card throws, nothing written", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  await b.addCard("alpha", "Todo", "t0");
+  await b.addCard("alpha", "Todo", "t1");
+  const d = await b.addCard("alpha", "Done", "d");
+  const cardMdText = fs.files.get(`alpha/tickets/${d.id}/card.md`) as string;
+  await b.archiveCard("alpha", d.id);
+
+  const reopened = await b.unarchiveCard("alpha", d.id);
+  assert.equal(reopened.column, "Todo");
+  assert.equal(reopened.position, 2);
+  const row = fs.files.get(`alpha/tickets/${d.id}/row.toml`) as string;
+  assert.ok(row.includes("done = false"));
+  assert.ok(!row.includes(ARCHIVED_AT));
+  assert.equal(fs.files.get(`alpha/tickets/${d.id}/card.md`), cardMdText);
+
+  const { fs: fs2, b: b2 } = mk({ "alpha/board.md": "# Solo\n\n- Done\n" });
+  const solo = await b2.addCard("alpha", "Done", "solo");
+  await b2.archiveCard("alpha", solo.id);
+  const before = new Map(fs2.files);
+  await assert.rejects(() => b2.unarchiveCard("alpha", solo.id), /only column/);
+  assert.deepEqual(fs2.files, before);
+
+  const live = await b.addCard("alpha", "Todo", "live2");
+  await assert.rejects(() => b.unarchiveCard("alpha", live.id), /no archived card/);
+});
+
+Deno.test("addCard — an id in the archive is drawn again", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  await fs.write("alpha/archive/tk_00000001/card.md", "# archived\n");
+  const draws = [1, 2].map((n) => (n + 0.5) / 4_294_967_296);
+  const random = Math.random;
+  Math.random = () => draws.shift() ?? random();
+  try {
+    const card = await b.addCard("alpha", "Todo", "fresh");
+    assert.equal(card.id, "tk_00000002");
+    assert.equal(draws.length, 0);
+  } finally {
+    Math.random = random;
+  }
+  assert.equal(fs.files.get("alpha/archive/tk_00000001/card.md"), "# archived\n");
 });

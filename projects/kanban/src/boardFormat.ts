@@ -10,6 +10,7 @@
 //   tickets/<id>/comments/<ts>__<author>.md
 //   tickets/<id>/attachments/<name>    binary uploads (a `.png` tile-merges)
 //   tickets/<id>/canvas/<writer>.md    per-writer sketch stroke logs (`canvas.ts`)
+//   archive/<id>/…            an archived card, laid out like tickets/<id>/ (row.toml + archived-at)
 //
 // (This was previously Rust — `kanban-wasm`'s handler.rs/format.rs. It moved here
 // so the wasm bundle stays a generic file-sync library with nothing kanban-
@@ -49,6 +50,10 @@ export interface Board {
    *  for the user to clean up, never swept automatically. A dir whose `card.md` is merely
    *  missing (not tombstoned) is a card still arriving and is not listed. */
   leftovers: string[];
+  /** How many cards the board's archive holds (`archive/<id>/` dirs with a `card.md`). Their ids are
+   *  skipped in `tickets/` (as cards and as leftovers); the cards themselves are read only by
+   *  `listArchive`. */
+  archived: number;
 }
 export interface ProjectInfo {
   slug: string;
