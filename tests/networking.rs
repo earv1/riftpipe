@@ -232,7 +232,7 @@ async fn tree_sync_over_real_iroh_converges() {
 /// to a native peer the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_peers_bridge_via_signaling_server() {
-    use riftpipe::net::webrtc::connect_via_signaling;
+    use riftpipe::net::webrtc::{connect_via_signaling_with_phases, SignalingPhases};
     use riftpipe::net::Link;
     use tokio::net::TcpListener;
 
@@ -242,11 +242,19 @@ async fn native_peers_bridge_via_signaling_server() {
     let url = format!("ws://{addr}/");
     let room = "native-bridge-it";
 
-    let (ra, rb) = tokio::time::timeout(BUDGET, async {
-        tokio::join!(connect_via_signaling(&url, room), connect_via_signaling(&url, room))
+    // On a timeout, the phases say where each peer stalled (signaling, ICE, or DTLS/SCTP).
+    let start = std::time::Instant::now();
+    let (pa, pb) = (SignalingPhases::default(), SignalingPhases::default());
+    let connected = tokio::time::timeout(BUDGET, async {
+        tokio::join!(
+            connect_via_signaling_with_phases(&url, room, &pa),
+            connect_via_signaling_with_phases(&url, room, &pb)
+        )
     })
-    .await
-    .expect("connect via signaling within budget");
+    .await;
+    let phases = format!("peer A: {}\npeer B: {}", pa.report(start), pb.report(start));
+    eprintln!("{phases}");
+    let (ra, rb) = connected.unwrap_or_else(|_| panic!("connect via signaling within budget\n{phases}"));
     let (mut la, mut lb) = (ra.expect("peer A"), rb.expect("peer B"));
 
     la.send(b"native over signaling".to_vec()).await.unwrap();

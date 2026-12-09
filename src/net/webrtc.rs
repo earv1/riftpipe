@@ -374,14 +374,57 @@ fn json_field(text: &str, expect_type: &str, field: &str) -> Option<String> {
     v.get(field)?.as_str().map(str::to_string)
 }
 
+/// Timestamped phases of one [`connect_via_signaling_with_phases`] call (signaling
+/// join, role, offer/answer, ICE state changes, data channel open). Shared and
+/// cloneable so a caller that gives up — a timeout drops the connect future — can
+/// still say which phase it reached and how long each one took.
+#[derive(Clone, Default)]
+pub struct SignalingPhases(Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>);
+
+impl SignalingPhases {
+    fn mark(&self, phase: impl Into<String>) {
+        let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.push((phase.into(), std::time::Instant::now()));
+    }
+
+    /// The phases reached so far, in order.
+    pub fn phases(&self) -> Vec<String> {
+        let log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// One line, each phase with its offset from `start`: `ws connected +0.004s, role offerer +0.010s, …`.
+    pub fn report(&self, start: std::time::Instant) -> String {
+        let log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if log.is_empty() {
+            return "no phase reached".to_string();
+        }
+        let parts: Vec<String> = log
+            .iter()
+            .map(|(p, t)| format!("{p} +{:.3}s", t.saturating_duration_since(start).as_secs_f64()))
+            .collect();
+        parts.join(", ")
+    }
+}
+
 /// Connect to the peer sharing `room` via the WebSocket signaling server at
 /// `ws_url`, establishing a WebRTC `Link` (the native end of the browser↔native
 /// bridge). The server assigns the offerer role and relays the offer/answer.
 pub async fn connect_via_signaling(ws_url: &str, room: &str) -> Result<WebrtcLink> {
+    connect_via_signaling_with_phases(ws_url, room, &SignalingPhases::default()).await
+}
+
+/// [`connect_via_signaling`], recording each phase it reaches in `phases`.
+pub async fn connect_via_signaling_with_phases(
+    ws_url: &str,
+    room: &str,
+    phases: &SignalingPhases,
+) -> Result<WebrtcLink> {
     // A `/` before the query is required — `ws://host:port?room=…` has an empty
     // path and yields an invalid HTTP request line (tungstenite won't normalize it).
     let url = format!("{}/?room={room}", ws_url.trim_end_matches('/'));
     let (ws, _) = tokio_tungstenite::connect_async(&url).await.map_err(anyerr)?;
+    phases.mark("ws connected");
     let (mut write, mut read) = ws.split();
 
     // Wait for the server's role assignment.
@@ -399,8 +442,14 @@ pub async fn connect_via_signaling(ws_url: &str, room: &str) -> Result<WebrtcLin
             _ => return Err(anyerr("signaling: closed before role")),
         }
     };
+    phases.mark(if we_offer { "role offerer" } else { "role answerer" });
 
     let pc = new_peer_connection().await?;
+    let ice_phases = phases.clone();
+    pc.on_ice_connection_state_change(Box::new(move |s| {
+        ice_phases.mark(format!("ice {s}"));
+        Box::pin(async {})
+    }));
     let (closed_tx, closed_rx) = closed_latch(&pc);
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
     let (ready_tx, mut ready_rx) = mpsc::channel::<Arc<RTCDataChannel>>(1);
@@ -411,9 +460,12 @@ pub async fn connect_via_signaling(ws_url: &str, room: &str) -> Result<WebrtcLin
         let offer = pc.create_offer(None).await.map_err(anyerr)?;
         pc.set_local_description(offer).await.map_err(anyerr)?;
         wait_for_ice(&pc).await;
+        phases.mark("candidates gathered");
         let local = pc.local_description().await.ok_or_else(|| anyerr("no local sdp"))?;
         write.send(WsMessage::text(sdp_json(&local.sdp))).await.map_err(anyerr)?;
+        phases.mark("offer sent");
         let answer = recv_sdp_ws(&mut read).await?;
+        phases.mark("answer received");
         pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(anyerr)?)
             .await
             .map_err(anyerr)?;
@@ -430,17 +482,21 @@ pub async fn connect_via_signaling(ws_url: &str, room: &str) -> Result<WebrtcLin
             })
         }));
         let offer = recv_sdp_ws(&mut read).await?;
+        phases.mark("offer received");
         pc.set_remote_description(RTCSessionDescription::offer(offer).map_err(anyerr)?)
             .await
             .map_err(anyerr)?;
         let answer = pc.create_answer(None).await.map_err(anyerr)?;
         pc.set_local_description(answer).await.map_err(anyerr)?;
         wait_for_ice(&pc).await;
+        phases.mark("candidates gathered");
         let local = pc.local_description().await.ok_or_else(|| anyerr("no local sdp"))?;
         write.send(WsMessage::text(sdp_json(&local.sdp))).await.map_err(anyerr)?;
+        phases.mark("answer sent");
     }
 
     let dc = ready_rx.recv().await.ok_or_else(|| anyerr("webrtc: data channel never opened"))?;
+    phases.mark("data channel open");
     Ok(WebrtcLink { _pc: pc, dc, inbound: in_rx, closed: closed_rx })
 }
 
@@ -489,6 +545,48 @@ mod tests {
         // And the other direction.
         lb.send(b"reply".to_vec()).await.unwrap();
         assert_eq!(la.recv().await.unwrap().unwrap(), b"reply");
+    }
+
+    /// `connect_via_signaling_with_phases` records each phase in order on both
+    /// sides, ending with the open data channel, and `report` lists them with
+    /// their offsets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signaling_connect_records_its_phases_in_order() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(crate::app::signal::serve_on(listener));
+        let start = std::time::Instant::now();
+        let (pa, pb) = (SignalingPhases::default(), SignalingPhases::default());
+        let (ra, rb) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                connect_via_signaling_with_phases(&url, "phases", &pa),
+                connect_via_signaling_with_phases(&url, "phases", &pb)
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("A: {}\nB: {}", pa.report(start), pb.report(start)));
+        ra.expect("A connects");
+        rb.expect("B connects");
+
+        // The server picks who offers; ICE state changes land in between, so keep only the
+        // signaling phases to check the order.
+        let signaling = |p: &SignalingPhases| -> Vec<String> {
+            p.phases().into_iter().filter(|s| !s.starts_with("ice ")).collect()
+        };
+        let (offerer, answerer) = if pa.phases().iter().any(|p| p == "role offerer") { (&pa, &pb) } else { (&pb, &pa) };
+        assert_eq!(
+            signaling(offerer),
+            ["ws connected", "role offerer", "candidates gathered", "offer sent", "answer received", "data channel open"]
+        );
+        assert_eq!(
+            signaling(answerer),
+            ["ws connected", "role answerer", "offer received", "candidates gathered", "answer sent", "data channel open"]
+        );
+        assert!(pa.phases().iter().any(|p| p == "ice connected"), "A: {}", pa.report(start));
+        assert!(pb.phases().iter().any(|p| p == "ice connected"), "B: {}", pb.report(start));
+        let report = offerer.report(start);
+        assert!(report.starts_with("ws connected +") && report.ends_with('s'), "{report}");
+        assert_eq!(SignalingPhases::default().report(start), "no phase reached");
     }
 
     /// Closing the data channel must surface as EOF (`Ok(None)`) on both ends,
