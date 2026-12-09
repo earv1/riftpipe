@@ -58,6 +58,7 @@ import {
   type Viewer,
   archiveDone,
   isDoneColumn,
+  isArchived,
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
@@ -376,6 +377,14 @@ export function App() {
       if (want !== null && !noAccess() && board.cards.some((c) => c.key === cardKey(want.project, want.id) && !c.readonly)) {
         pendingCard = null;
         setOpen(want);
+      } else if (want !== null && !noAccess() && want.project === lv.slug) {
+        // A link to an archived card: the board doesn't list it; open it (read-only) if the archive does.
+        void isArchived(want.project, want.id).then((a) => {
+          if (a && pendingCard === want) {
+            pendingCard = null;
+            setOpen(want);
+          }
+        });
       }
       if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
         updateBoards((l) => updateEntry(l, lv.slug, { name }));
@@ -1341,6 +1350,7 @@ export function App() {
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
+          onReopened={() => void refresh()}
           links={{
             repo: board.repoOf[c.project] ?? null,
             cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + keptHash(),

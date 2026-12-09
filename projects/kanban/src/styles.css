@@ -1374,3 +1374,7 @@ html:has(dialog.card-modal[open]) {
 .archive-tags { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
 .archive-reopen { margin-left: auto; font-size: 0.8rem; cursor: pointer; }
 .archive-empty, .archive-nomatch, .archive-loading { color: var(--muted); }
+
+/* An archived card in the card pop-up: the read-only label and Reopen. */
+.detail-archived { font-size: 0.8rem; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0.1rem 0.4rem; }
+.detail-reopen { font-size: 0.8rem; cursor: pointer; }

@@ -64,3 +64,27 @@ Deno.test("createRenderer with the attachment plugin renders src-less images and
   assert.equal(render("![a](attachments/a.png)").includes("src="), false);
   assert.ok(render("![r](https://x/r.png)").includes('class="md-remote-img"'));
 });
+
+Deno.test("attachmentImagePlugin.hydrate — an archived card's image is read from archive/<id>/attachments/", async () => {
+  const reads: string[] = [];
+  const plugin = attachmentImagePlugin({
+    read: (_project, path) => {
+      reads.push(path);
+      return Promise.resolve(path.startsWith("archive/") ? new Uint8Array([137, 80, 78, 71]) : null);
+    },
+    watch: () => () => {},
+  });
+  const classes = new Set<string>();
+  const img = {
+    dataset: { attachment: "a.png" },
+    src: "",
+    title: "",
+    classList: { add: (c: string) => void classes.add(c), remove: (c: string) => void classes.delete(c) },
+    removeAttribute: () => {},
+  };
+  const ctx = { project: "p", cardId: "tk_00000001", signal: new AbortController().signal, onCleanup: () => {} };
+  await plugin.hydrate!(img as unknown as HTMLElement, ctx);
+  assert.deepEqual(reads, ["tickets/tk_00000001/attachments/a.png", "archive/tk_00000001/attachments/a.png"]);
+  assert.ok(img.src.startsWith("blob:"), img.src);
+  assert.equal(classes.has("md-img-missing"), false);
+});
