@@ -106,6 +106,30 @@ pub(crate) fn dispatch_file_changed(path: &str) {
     }
 }
 
+/// Once `node` has a dialable (relay) address, fire a `riftpipe:host-ticket` CustomEvent on
+/// `window` (detail: board `secret`'s ticket with that address), so the app replaces the
+/// address-less link it was handed. Gives up when the page leaves board `topic`.
+async fn announce_host_ticket(node: crate::gossip::Node, secret: [u8; 32], topic: [u8; 32]) {
+    loop {
+        gloo_timers::future::TimeoutFuture::new(250).await;
+        if crate::opfs::active_board() != topic {
+            return;
+        }
+        let addr = node.addr();
+        if addr.addrs.is_empty() {
+            continue;
+        }
+        if let Some(w) = web_sys::window() {
+            let init = web_sys::CustomEventInit::new();
+            init.set_detail(&JsValue::from_str(&crate::iroh_link::ticket_of(&secret, &addr)));
+            if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("riftpipe:host-ticket", &init) {
+                let _ = w.dispatch_event(&ev);
+            }
+        }
+        return;
+    }
+}
+
 thread_local! {
     /// The page's one iroh endpoint (see `gossip::Node`).
     static NODE: RefCell<Option<crate::gossip::Node>> = const { RefCell::new(None) };
@@ -125,8 +149,9 @@ async fn page_node(sk: iroh::SecretKey) -> Result<crate::gossip::Node, String> {
 
 /// Connect + sync a file tree over **iroh** — no signaling server, no host you run
 /// (traffic rides n0's relays). With an empty `ticket`, this peer becomes the
-/// host: it binds, returns its ticket (put it in the share link), and accepts a
-/// peer. With a ticket, this peer joins that host. Returns the host ticket (host)
+/// host: it binds, returns its ticket at once (put it in the share link; one with
+/// the relay address follows as `riftpipe:host-ticket` when it had none), and
+/// accepts a peer. With a ticket, this peer joins that host. Returns the host ticket (host)
 /// or null (joiner). The app's pushes sync automatically thereafter.
 #[wasm_bindgen(js_name = irohConnect)]
 pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result<JsValue, JsValue> {
@@ -174,7 +199,13 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
 
     let (mesh, my_ticket) = if is_host {
         let mesh = node.join(secret, None, &known).await.map_err(|e| JsValue::from_str(&e))?;
-        let addr = node.wait_for_addr().await;
+        // The board is usable before the endpoint reaches a relay (offline, or a slow relay):
+        // the ticket carries what the endpoint has now — an id alone still dials through
+        // discovery — and the one with the relay address follows as `riftpipe:host-ticket`.
+        let addr = node.addr();
+        if addr.addrs.is_empty() {
+            wasm_bindgen_futures::spawn_local(announce_host_ticket(node.clone(), secret, topic));
+        }
         (mesh, Some(ticket_of(&secret, &addr)))
     } else {
         let addr = parsed.unwrap().1;
