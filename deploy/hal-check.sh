@@ -22,9 +22,23 @@
 # The image is riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>, built here when hal lacks it.
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
 set -euo pipefail
+hc_orig=("$@")
 DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
 [ "${1:-}" = "--" ] && shift
 [ $# -gt 0 ] || { echo "usage: $0 [<dir>] -- <command>" >&2; exit 2; }
+
+# The build queue (homeserver docs/build-queue.md): heavy runs wait for a slot on hal. Light commands don't queue.
+hc_cmd="$*"
+case "$hc_cmd" in
+  deno*|"cargo fmt"*|"cd projects/kanban && deno"*) ;;   # light: never queues
+  *)
+    if [[ -z "${BUILDQ_LEASE:-}" && "${BUILDQ:-1}" != 0 ]]; then
+      if command -v buildq >/dev/null; then
+        exec buildq run --tier "${BUILDQ_TIER:-normal}" --kind hal-check -- "$0" "${hc_orig[@]}"
+      fi
+      echo "hal-check: buildq not on PATH (homeserver: just install-buildq); running unqueued" >&2
+    fi ;;
+esac
 DIR=$(cd "$DIR" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE="riftpipe-dev:$(shasum -a 256 "$HERE/dev.Dockerfile" | cut -c1-12)"
 if ! docker --context hal image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -35,7 +49,14 @@ S="${HAL_SLOT:+-$HAL_SLOT}"
 EXCL=(--exclude target --exclude node_modules --exclude pkg --exclude dist --exclude dist-cli
       --exclude .chromedriver --exclude .git)
 COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal-check.lock && W0=$(date +%s) && flock 9 && W=$(( $(date +%s) - W0 )) && { [ "$W" -lt 2 ] || echo "[hal-check] waited ${W}s for /src (another run on this slot held it)" >&2; } && rsync -rlp --checksum --delete --exclude .hal-check.lock --exclude target/ --exclude node_modules/ --exclude pkg/ --exclude dist/ --exclude dist-cli/ /tmp/in/ /src/'
-COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | exec docker --context hal run --rm -i \
+HC_NAME="hal-check-$$-$RANDOM"
+trap 'docker --context hal rm -f "$HC_NAME" >/dev/null 2>&1 || true' INT TERM HUP EXIT
+hc_inner="$COPYX && cd /src && "
+if [ -n "${BUILDQ_DEADLINE:-}" ] && docker --context hal run --rm "$IMAGE" timeout --version >/dev/null 2>&1; then
+  hc_inner+="timeout -k 30 $(( BUILDQ_DEADLINE - $(date +%s) )) "
+fi
+hc_inner+="$*"
+COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | docker --context hal run --rm -i --init --name "$HC_NAME" \
   --shm-size=2g \
   -v "riftpipe-src$S:/src" \
   -v riftpipe-cargo-registry:/usr/local/cargo/registry \
@@ -47,4 +68,4 @@ COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" 
   -v riftpipe-wasm-pack:/home/dev/.cache/.wasm-pack \
   -v riftpipe-wasm-opt:/cache/wasm-opt \
   -e CARGO_TERM_COLOR=never \
-  "$IMAGE" bash -c "$COPYX && cd /src && $*"
+  "$IMAGE" bash -c "$hc_inner"
