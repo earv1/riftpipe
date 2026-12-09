@@ -145,10 +145,17 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
 - `#[ignore]`d tests (`dht_real`, `rendezvous_real`, `boards_cli run_syncs_every_board`), run in the
   periodic tier with `--run-ignored all`. The one exception is `riftpipe::nvim_bridge
   nvim_bridge_e2e`, excluded everywhere (it needs two nvims).
-- e2e specs that need n0's public relays — two browsers syncing, such as `board-isolation` — stay out
-  of `projects/kanban/e2e/smoke.txt`; the periodic tier runs every `run-*.sh`. A board opens before
-  its host reaches a relay, so the smoke specs don't wait on one (`offline-board` checks it with every
-  off-machine host blocked); their pages still try n0's relays in the background.
+- the e2e specs that sync two browsers over n0's public relays, kept out of
+  `projects/kanban/e2e/smoke.txt` (the periodic tier runs every `run-*.sh`). Each comes back into the
+  gate once the smoke lane has its own local relay (riftpipe tk_336cdce2):
+  - `board-isolation`: B joins A's board;
+  - `board-list`: step 5, B opens A's share link and waits for A's card and board name;
+  - `card-links`: step 7, a fresh browser opens an invite and waits for the card;
+  - `card-images`: step 1, A hosts, then B and C join.
+
+  A board opens before its host reaches a relay, so the remaining smoke specs don't wait on one
+  (`offline-board` checks this with every off-machine host blocked). Their pages still try n0's relays
+  in the background.
 
 `deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
 (`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.

@@ -1,15 +1,12 @@
-# The gate's smoke e2e (run-suite.sh smoke): single browser, no relays, no native binary (a spec that needs n0's relays, like board-isolation, is periodic-only). Specs quarantined in deploy/ci/quarantine.txt are skipped.
+# The gate's smoke e2e (run-suite.sh smoke): single browser, no relays, no native binary (specs that need n0's relays to sync two browsers are periodic-only: docs/ci.md). Specs quarantined in deploy/ci/quarantine.txt are skipped.
 crud-smoke
 card-modal
 card-markdown
-board-list
 multi-board
 tags
 board-search
 assignee
-card-links
 artifact-links
-card-images
 subtasks
 themes
 quarantine
