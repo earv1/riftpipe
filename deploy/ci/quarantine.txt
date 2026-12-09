@@ -5,4 +5,3 @@
 e2e   -               subtasks                                                     tk_678c1b35
 rust  riftpipe::networking  native_peers_bridge_via_signaling_server               tk_16d1e086
 rust  riftpipe::dht_real  direct_dht_round_trips_a_board_record               tk_e60a9fab
-e2e   -               board-isolation                                              tk_1bb83307
