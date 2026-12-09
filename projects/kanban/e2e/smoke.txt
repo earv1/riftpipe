@@ -5,6 +5,7 @@ card-markdown
 board-list
 multi-board
 tags
+board-search
 assignee
 board-isolation
 card-links

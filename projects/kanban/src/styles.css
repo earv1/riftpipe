@@ -1047,7 +1047,16 @@ html:has(dialog.card-modal[open]) {
 .assignee-input { font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.15rem 0.35rem; width: 10rem; }
 .assignee-none { font-size: 0.8rem; color: var(--muted); }
 .groom-btn { font-size: 0.75rem; border: 1px solid var(--warning-border); background: var(--warning-bg); color: var(--warning); border-radius: 4px; cursor: pointer; }
-.tag-filter-bar { padding: 0.4rem 1.25rem; font-size: 0.8rem; color: var(--muted); }
+/* Above the columns: the board search, the tag filter, and how many cards they leave. */
+.filter-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem 1rem; padding: 0.4rem 1.25rem; font-size: 0.8rem; color: var(--muted); }
+.board-search-box { position: relative; display: flex; align-items: center; flex: 0 1 20rem; min-width: 12rem; }
+.board-search { width: 100%; padding: 0.35rem 1.9rem 0.35rem 0.6rem; font: inherit; font-size: 0.875rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); }
+/* The `/` shortcut hint inside the box, hidden once it has text (the native clear button sits there). */
+.board-search-key { position: absolute; right: 0.5rem; padding: 0 0.3rem; border: 1px solid var(--border-strong); border-radius: 3px; font: 0.75rem/1.3 ui-monospace, monospace; color: var(--muted); pointer-events: none; }
+.board-search:not(:placeholder-shown) + .board-search-key { display: none; }
+.board-search-status.nomatch { color: var(--text); font-weight: 600; }
+.board-search-clear { font: inherit; padding: 0.2rem 0.6rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); cursor: pointer; }
+.board-search-clear:hover { border-color: var(--link); color: var(--link); }
 .card { flex-wrap: wrap; }
 /* All view: another board's card (read from its local copy) — click to open that board. */
 .card.readonly { cursor: pointer; opacity: .85; }
