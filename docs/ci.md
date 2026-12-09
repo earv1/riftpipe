@@ -69,6 +69,16 @@ e2e spec or rust test that failed then passed on retry (`passed only on retry, q
 binary, `deploy/riftboard-layout.sh`, and the bundle the smoke specs just tested — so the runtime
 image is built from exactly what the gate ran, with no second compile.
 
+## The build queue
+
+Every heavy `docker --context hal` run queues instead of competing unbounded for hal's CPU: hal-check.sh
+takes a `buildq` lease (homeserver `docs/build-queue.md`) before its first `docker --context hal` command,
+and the gate (via `fastloop.sh`) is high tier so a deploy or a merge isn't stuck behind PR CI. hal-check is
+normal tier by default; an A/B rerun that wants a quiet hal uses `BUILDQ_TIER=idle` (spare slots only, 15 min
+lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the queue entirely, and `BUILDQ=0`
+bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the command is killed if it runs over.
+`buildq status` shows the queue and flags anything stuck.
+
 ## The periodic tier
 
 `deploy/ci/periodic.sh` runs *everything*: the gate's tests plus the slow anti-entropy sims, the
@@ -243,4 +253,4 @@ recompiled the riftpipe crate (a bare touch doesn't: hal-check's rsync compares 
   FAILED (crud-smoke failed its retry, 10 specs only on retry). New gate, Rust change: 1097 s gate time, FAILED
   (crud-smoke failed its retry, 2 specs only on retry).
 
-The fair old-vs-new A/B is to be rerun once heavy hal runs no longer overlap (the run queue, `pi/run-queue`).
+The fair old-vs-new A/B is to be rerun once heavy hal runs no longer overlap (`BUILDQ_TIER=idle`, the build queue's idle tier — see "The build queue" above).
