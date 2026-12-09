@@ -169,6 +169,11 @@ no control characters (`src/assignee.ts`). Unassigning deletes the field, so a
 card with nobody on it has no `assignee` line. Being one field, it is its own
 LWW register: a concurrent assign on one peer and a move, tag or rename on
 another both survive; two concurrent assigns resolve last-writer-wins.
+One assignee per card, not several (decided for tk_48694ef0): several done
+right would be one field per name (`assignee-<name> = true`, like tags, so
+concurrent adds both survive), and free-text names don't fit a field key the
+way `[a-z0-9-]` tag names do, so it would cost key escaping plus a new picker
+and filter shape. `everyone` already covers "anyone of several".
 Assigning logs `card.assign` (`{ id, assignee }`, `assignee: null` when
 unassigned); a card created with one carries `assignee` in its `card.create`.
 Set it with `riftboard create/edit --assign <name>` / `edit --unassign`, filter
