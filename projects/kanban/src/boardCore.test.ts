@@ -652,3 +652,19 @@ Deno.test("archiveCard — a card.md edit that lands while the archive's card.md
   assert.equal((await b.getArchivedCardDetail("alpha", c.id))!.description, "body, later");
   assert.ok(!(await b.getBoard("alpha")).cards.some((x) => x.id === c.id));
 });
+
+Deno.test("patchCard — a title or description edit on a card whose card.md is gone (archived, deleted) throws no card, writing nothing", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const archived = await b.addCard("alpha", "Done", "fin", { description: "body" });
+  await b.archiveCard("alpha", archived.id);
+  const deleted = await b.addCard("alpha", "Todo", "gone");
+  await b.deleteCard("alpha", deleted.id);
+  const before = new Map(fs.files);
+  for (const id of [archived.id, deleted.id]) {
+    await assert.rejects(() => b.patchCard("alpha", id, { title: "typed" }), new RegExp(`no card ${id}`));
+    await assert.rejects(() => b.patchCard("alpha", id, { description: "typed" }), new RegExp(`no card ${id}`));
+  }
+  assert.deepEqual(fs.files, before);
+  assert.equal((await b.getArchivedCardDetail("alpha", archived.id))!.description, "body");
+});

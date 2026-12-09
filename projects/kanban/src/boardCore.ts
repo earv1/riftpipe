@@ -265,18 +265,22 @@ export function createBoard(deps: BoardDeps) {
   };
 
   // On an archived card (an open drawer, a peer's late edit) this writes tickets/<id>/: a late edit the archived card reads through (decision: plan-archive.md rule 5).
+  // A title or description edit needs tickets/<id>/card.md: without it (the card was archived or
+  // deleted under an open pop-up) it would write a card.md holding only that field, so it throws.
   async function patchCard(
     project: string,
     id: string,
     patch: Partial<Pick<Card, "title" | "column" | "position">> & { description?: string },
   ): Promise<Card> {
+    const bfs = deps.fsOf(project);
+    const touchedText = patch.title !== undefined || patch.description !== undefined;
+    const oldCardMd = await bfs.read(tp(id, "card.md"));
+    if (touchedText && oldCardMd === null) throw new Error(`no card ${id}`);
     await migrateLegacyMeta(project, id);
     const { columns } = parseBoardMd(await boardText(project));
     const card = await readCard(project, id, columns);
-    const bfs = deps.fsOf(project);
     const before = { ...card };
-    const oldCardMd = (await bfs.read(tp(id, "card.md"))) ?? "";
-    let { description } = splitCardMd(oldCardMd);
+    let { description } = splitCardMd(oldCardMd ?? "");
     const oldDescription = description;
 
     if (patch.column !== undefined) card.column = patch.column;
@@ -285,7 +289,6 @@ export function createBoard(deps: BoardDeps) {
     const moved = card.column !== before.column;
     if (moved) card.done = isDoneColumn(columns, card.column);
     if (patch.title !== undefined) card.title = patch.title === "" ? id : patch.title;
-    const touchedText = patch.title !== undefined || patch.description !== undefined;
     if (patch.description !== undefined) {
       description = patch.description;
       card.subtasks = subtaskProgress(description);

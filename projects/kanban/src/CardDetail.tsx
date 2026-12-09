@@ -230,9 +230,15 @@ export function CardDetail(props: {
       try {
         do {
           dirty = false;
+          // The card can turn read-only between saves (archived on another device; the next
+          // load sees it): stop saving then.
+          if (ro()) break;
           if (key === "title") await patchCard(props.project, props.id, { title: value() });
           else await writeDescription(() => patchCard(props.project, props.id, { description: value() }));
         } while (dirty);
+      } catch {
+        // patchCard refused (the card's card.md is gone: archived or deleted): show what is there now.
+        void load();
       } finally {
         inFlight = false;
       }
