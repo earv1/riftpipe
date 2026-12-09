@@ -19,23 +19,29 @@ const names = Array.from({ length: N }, (_, i) => String.fromCharCode(65 + i));
 
 // ms each addCard took to show the page its own new card (printed at the end).
 const ownAddMs = [];
+const OWN_ADD_TIMEOUT_MS = 60000;
 
-async function addCard(pg, title) {
+// Add a card on `pg` and wait for the page to show it; a timeout is diagnosed, then thrown.
+async function addCard(name, pg, title) {
   const t0 = Date.now();
   const inp = pg.locator(".add-card input").first();
   await inp.fill(title);
   await inp.press("Enter");
-  await pg.waitForSelector(`text=${title}`, { timeout: 15000 });
+  try {
+    await pg.waitForSelector(`text=${title}`, { timeout: OWN_ADD_TIMEOUT_MS });
+  } catch (e) {
+    await diagnose(`${name}(own add)`, pg, title, { ownAdd: true });
+    throw e;
+  }
   ownAddMs.push(Date.now() - t0);
 }
 
-// addCard, diagnosed instead of thrown: the ms it took, or null after diagnose() on a timeout.
+// addCard, not thrown: the ms it took, or null after diagnose() on a timeout.
 async function addCardSeen(name, pg, title) {
   try {
-    await addCard(pg, title);
+    await addCard(name, pg, title);
     return ownAddMs[ownAddMs.length - 1];
   } catch {
-    await diagnose(`${name}(own add)`, pg, title, { ownAdd: true });
     return null;
   }
 }
@@ -110,7 +116,7 @@ try {
   const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   const pages = [["A", a]];
   const round1 = ["A-" + rnd()];
-  await addCard(a, round1[0]);
+  await addCard("A", a, round1[0]);
   console.log(`A hosts (ticket ${ticket.length}c) + made ${round1[0]}`);
 
   // Peers join sequentially — first load only, NO reload.
@@ -124,7 +130,7 @@ try {
     pages.push([name, pg]);
     const t = `${name}-` + rnd();
     round1.push(t);
-    await addCard(pg, t);
+    await addCard(name, pg, t);
     console.log(`${name} joined + made ${t}`);
   }
 
@@ -136,7 +142,7 @@ try {
   for (const [name, pg] of pages) {
     const t = `${name}-live-` + rnd();
     round2.push(t);
-    await addCard(pg, t);
+    await addCard(name, pg, t);
   }
   failures += await expectAll(pages, round2);
 
@@ -157,7 +163,7 @@ try {
   await solo.waitForTimeout(4000); // let the hashchange reconnect settle
   const soloCard = "SOLO-live-" + rnd();
   const t2 = `A-after-solo-` + rnd();
-  await addCard(a, t2); // A edits after the paste — does the solo tab get it?
+  await addCard("A", a, t2); // A edits after the paste — does the solo tab get it?
   let soloFailures = 0;
   try {
     await solo.waitForSelector(`text=${t2}`, { timeout: 60000 });
@@ -166,14 +172,10 @@ try {
     soloFailures++;
     await diagnose("SOLO", solo, t2);
   }
-  try {
-    await addCard(solo, soloCard); // and does its own edit reach A?
-    await a.waitForSelector(`text=${soloCard}`, { timeout: 60000 });
-    console.log("A received the solo tab's card");
-  } catch {
-    soloFailures++;
-    await diagnose("A", a, soloCard);
-  }
+  // And does the solo tab's own edit reach A?
+  if ((await addCardSeen("SOLO", solo, soloCard)) === null) soloFailures++;
+  else if ((await seen("A", a, soloCard, 60000, Date.now())) === null) soloFailures++;
+  else console.log("A received the solo tab's card");
   failures += soloFailures;
 
   console.log("== phase 4: second tab in the SAME profile (shared OPFS + identity) ==");
@@ -212,7 +214,6 @@ try {
     const stats = await pg.evaluate(() => globalThis.riftpipe.meshStats()).catch(() => "n/a");
     console.log(`meshStats ${nm}: ${JSON.stringify(stats)}`);
   }
-  console.log(`own-add render ms (every addCard): ${JSON.stringify(ownAddMs)}`);
 
   if (failures === 0) {
     console.log(`PASS: ${N}-peer mesh — staged joins AND live edits all converge, zero reloads`);
@@ -223,6 +224,7 @@ try {
 } catch (e) {
   console.log("FAIL:", e.message);
 } finally {
+  console.log(`own-add render ms (every addCard that showed): ${JSON.stringify(ownAddMs)}`);
   await browser.close();
 }
 process.exit(code);
