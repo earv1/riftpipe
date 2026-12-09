@@ -590,3 +590,65 @@ Deno.test("addCard — an id in the archive is drawn again", async () => {
   }
   assert.equal(fs.files.get("alpha/archive/tk_00000001/card.md"), "# archived\n");
 });
+
+Deno.test("archiveCard — a file that arrives or changes during the move stays in tickets/<id>/ as a late file; the unchanged copies go", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { tags: ["p1"], description: "body" });
+  const hi = await b.addComment("alpha", c.id, "hi", "me");
+  await b.addAttachment("alpha", c.id, "a.bin", new Uint8Array([1, 2, 3]));
+  await b.addAttachment("alpha", c.id, "b.bin", new Uint8Array([4]));
+  const t = (rel: string) => `alpha/tickets/${c.id}/${rel}`;
+  const LATE = "comments/2099-01-01T00-00-00.000Z__peer.md";
+  const write = fs.write.bind(fs);
+  // A peer's edits merge in after the copy loop, while the archive's row.toml is written.
+  fs.write = async (p: string, text: string) => {
+    if (p === `alpha/archive/${c.id}/row.toml`) {
+      await write(t(LATE), "late");
+      await fs.writeBytes(t("attachments/a.bin"), new Uint8Array([9, 9]));
+      await write(t("row.toml"), (fs.files.get(t("row.toml")) as string) + "tag-late = true\n");
+    }
+    return await write(p, text);
+  };
+
+  await b.archiveCard("alpha", c.id);
+
+  assert.ok(await b.isArchived("alpha", c.id));
+  assert.equal(fs.files.get(t(LATE)), "late");
+  assert.deepEqual(fs.files.get(t("attachments/a.bin")), new Uint8Array([9, 9]));
+  assert.ok((fs.files.get(t("row.toml")) as string).includes("tag-late = true"));
+  for (const gone of ["card.md", `comments/${hi.id}.md`, "attachments/b.bin"]) assert.equal(fs.files.has(t(gone)), false, gone);
+  assert.deepEqual(fs.files.get(`alpha/archive/${c.id}/attachments/a.bin`), new Uint8Array([1, 2, 3]));
+  assert.equal(fs.files.has(`alpha/archive/${c.id}/${LATE}`), false);
+
+  const board = await b.getBoard("alpha");
+  assert.ok(!board.cards.some((x) => x.id === c.id));
+  assert.deepEqual(board.leftovers, []);
+  const detail = await b.getArchivedCardDetail("alpha", c.id);
+  assert.deepEqual(detail!.comments.map((x) => x.text), ["hi", "late"]);
+  assert.deepEqual(detail!.attachments.map((a) => a.path), [`tickets/${c.id}/attachments/a.bin`, `archive/${c.id}/attachments/b.bin`]);
+  assert.deepEqual(detail!.tags, ["late", "p1"]);
+
+  await b.unarchiveCard("alpha", c.id);
+  const back = await b.getCardDetail("alpha", c.id);
+  assert.deepEqual(back!.comments.map((x) => x.text), ["hi", "late"]);
+  assert.deepEqual(fs.files.get(t("attachments/a.bin")), new Uint8Array([9, 9]));
+  assert.deepEqual(fs.files.get(t("attachments/b.bin")), new Uint8Array([4]));
+});
+
+Deno.test("archiveCard — a card.md edit that lands while the archive's card.md is written stays as the late text", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin", { description: "body" });
+  const write = fs.write.bind(fs);
+  fs.write = async (p: string, text: string) => {
+    const out = await write(p, text);
+    if (p === `alpha/archive/${c.id}/card.md`) await write(`alpha/tickets/${c.id}/card.md`, "# fin\n\nbody, later\n");
+    return out;
+  };
+  await b.archiveCard("alpha", c.id);
+  assert.equal(fs.files.get(`alpha/archive/${c.id}/card.md`), "# fin\n\nbody\n");
+  assert.equal(fs.files.get(`alpha/tickets/${c.id}/card.md`), "# fin\n\nbody, later\n");
+  assert.equal((await b.getArchivedCardDetail("alpha", c.id))!.description, "body, later");
+  assert.ok(!(await b.getBoard("alpha")).cards.some((x) => x.id === c.id));
+});

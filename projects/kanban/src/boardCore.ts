@@ -409,16 +409,26 @@ export function createBoard(deps: BoardDeps) {
     return out;
   }
 
-  /** Copy one file of `project`: `.md` as text (its text CRDT), anything else as bytes. */
-  async function copyFile(project: string, from: string, to: string): Promise<void> {
+  /** Copy one file of `project`: `.md` as text (its text CRDT), anything else as bytes. Returns what
+   *  it copied, or null when `from` is gone. */
+  async function copyFile(project: string, from: string, to: string): Promise<string | Uint8Array | null> {
     const bfs = deps.fsOf(project);
     if (from.endsWith(".md")) {
       const text = await bfs.read(from);
       if (text !== null) await bfs.write(to, text);
-    } else {
-      const bytes = await bfs.readBytes(from);
-      if (bytes !== null) await bfs.writeBytes(to, bytes);
+      return text;
     }
+    const bytes = await bfs.readBytes(from);
+    if (bytes !== null) await bfs.writeBytes(to, bytes);
+    return bytes;
+  }
+
+  /** Whether file `path` of `project` still holds `copied` (what `copyFile` copied from it). */
+  async function stillHolds(project: string, path: string, copied: string | Uint8Array): Promise<boolean> {
+    const bfs = deps.fsOf(project);
+    if (typeof copied === "string") return (await bfs.read(path)) === copied;
+    const now = await bfs.readBytes(path);
+    return now !== null && now.length === copied.length && now.every((b, i) => b === copied[i]);
   }
 
   /** Delete a card: card.md FIRST (so no peer renders a half-deleted card), then every other file
@@ -491,8 +501,11 @@ export function createBoard(deps: BoardDeps) {
   }
 
   /** Move card `id` (in the Done column) to archive/<id>/: every other file first, then row.toml
-   *  (+ archived-at), card.md last; then tickets/<id>/ is deleted (card.md first, row.toml last) and
-   *  card.archive logged. Throws, nothing written, for an archived, absent or not-done card. */
+   *  (+ archived-at), card.md last; then what was copied is deleted from tickets/<id>/ (card.md
+   *  first, row.toml last) and card.archive logged. A file that arrives or changes in tickets/<id>/
+   *  during the move (a peer's comment, sketch stroke or tag) isn't deleted: it stays as a late
+   *  file, which the archived card reads through and Reopen keeps. Throws, nothing written, for an
+   *  archived, absent or not-done card. */
   async function archiveCard(project: string, id: string, archivedAt: string = new Date().toISOString()): Promise<ArchivedCard> {
     if (await isArchived(project, id)) throw new Error(`${id} is already archived`);
     const { columns } = parseBoardMd(await boardText(project));
@@ -505,14 +518,25 @@ export function createBoard(deps: BoardDeps) {
     const bfs = deps.fsOf(project);
     const rowPath = ticketsOf(project).rowPath(id);
     const cardPath = tp(id, "card.md");
+    /** Each tickets/<id>/ file the move copied, with the content it copied. */
+    const copied = new Map<string, string | Uint8Array>();
     for (const p of await filesUnder(project, tp(id))) {
       if (p === rowPath || p === cardPath) continue;
-      await copyFile(project, p, ap(id, p.slice(tp(id).length + 1)));
+      const content = await copyFile(project, p, ap(id, p.slice(tp(id).length + 1)));
+      if (content !== null) copied.set(p, content);
     }
-    const row = await ticketsOf(project).get(id);
-    await archiveOf(project).put(id, { ...(row?.fields ?? {}), column: card.column, done: true, [ARCHIVED_AT]: archivedAt });
-    await bfs.write(ap(id, "card.md"), (await bfs.read(cardPath)) ?? "");
-    await ticketsOf(project).delete(id);
+    const rowText = await bfs.read(rowPath);
+    const fields = rowText === null ? {} : parseRow(rowText, TICKETS);
+    await archiveOf(project).put(id, { ...fields, column: card.column, done: true, [ARCHIVED_AT]: archivedAt });
+    const cardText = (await bfs.read(cardPath)) ?? "";
+    await bfs.write(ap(id, "card.md"), cardText);
+
+    if (await stillHolds(project, cardPath, cardText)) await bfs.remove(cardPath);
+    for (const [p, content] of [...copied].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      // `.wal` logs are append-only and stay (as Table.delete keeps them).
+      if (!p.endsWith(".wal") && (await stillHolds(project, p, content))) await bfs.remove(p);
+    }
+    if (rowText !== null && (await stillHolds(project, rowPath, rowText))) await bfs.remove(rowPath);
     await deps.logEvent("card.archive", { id, title: card.title }, project);
     return { ...card, done: true, archivedAt };
   }
