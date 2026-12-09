@@ -144,8 +144,6 @@ export function App() {
   };
   // The archive page (`archive=1` in the URL): replaces the columns of the board view.
   const [archiveOpen, setArchiveOpen] = createSignal(parseArchiveParam(location.search));
-  /** Bumped on every board refresh: the archive page reloads with it. */
-  const [archiveTick, setArchiveTick] = createSignal(0);
   /** Open (a new history entry) or close (rewrites the entry) the archive page; closes the drawer. */
   const showArchive = (open: boolean) => {
     if (open === archiveOpen()) return;
@@ -364,7 +362,6 @@ export function App() {
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
-      setArchiveTick((x) => x + 1);
       setBoard("loaded", true);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
@@ -1320,7 +1317,6 @@ export function App() {
         <ArchivePage
           project={liveBoard()?.slug ?? ""}
           readOnly={readOnly}
-          refreshSignal={archiveTick}
           withActivity={showActivity}
           onBack={() => showArchive(false)}
           onChanged={() => void refresh()}

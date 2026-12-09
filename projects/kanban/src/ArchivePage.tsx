@@ -1,14 +1,13 @@
 // The archive page (?archive=1): the live board's archived cards, newest first, a search box, and
 // Reopen; a title opens the card read-only in CardDetail. Loads only while open (the board itself
-// reads just the archive's count).
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import { absoluteTime, listArchive, unarchiveCard } from "./api.ts";
-import { cardAccess, matchesArchiveSearch, type ArchivedCard } from "./archive.ts";
+// reads just the archive's count), and again only when the archive changes.
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { absoluteTime, listArchive, unarchiveCard, watch } from "./api.ts";
+import { ARCHIVE_DIR, cardAccess, matchesArchiveSearch, type ArchivedCard } from "./archive.ts";
 
 export function ArchivePage(props: {
   project: string;
   readOnly: () => boolean;
-  refreshSignal: () => number;
   withActivity: () => boolean;
   onBack: () => void;
   onChanged: () => void;
@@ -29,9 +28,13 @@ export function ArchivePage(props: {
   };
   createEffect(() => {
     props.project;
-    props.refreshSignal();
     void load();
   });
+  // Reload on a change under archive/, or a late edit under tickets/<archived id>/; not on every
+  // board change.
+  onCleanup(watch((p) => {
+    if (p.startsWith(`${ARCHIVE_DIR}/`) || (cards() ?? []).some((c) => p.startsWith(`tickets/${c.id}/`))) void load();
+  }));
   const shown = createMemo(() => (cards() ?? []).filter((c) => matchesArchiveSearch(c, query())));
   const reopen = async (c: ArchivedCard) => {
     if (!cardAccess(props.readOnly(), true).reopen || busy()) return;
