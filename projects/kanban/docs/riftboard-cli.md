@@ -168,6 +168,18 @@ session).
 - create: `riftboard create <board> --title "…" --description-stdin < notes.md`
 - pick up a card: `riftboard move <board> <id> Doing`, then
   `riftboard comment <board> <id> "started"`, then `riftboard done <board> <id>`
+- assign a card — to a project board (its agent picks it up), to `everyone`
+  (anyone free), or to any name (a session, a person); a board goes by its
+  name (the second column of `riftboard boards`, synced), not its local slug:
+  `riftboard create <board> --title "…" --assign riftpipe`,
+  `riftboard edit <board> <id> --assign everyone`, `riftboard edit <board> <id> --unassign`.
+  The name is free text, trimmed (inner whitespace runs as one space), 1–64
+  chars; assigning logs `card.assign`. `show` prints `assignee: <name>` (or
+  `(none)`), `list` adds `@<name>` after the title, `--json` carries
+  `assignee` (`null` when nobody)
+- what's assigned to me: `riftboard list --all --assignee riftpipe --open`
+  (repeat `--assignee` = any of them, so `--assignee riftpipe --assignee everyone`
+  is my queue plus the open pool); the name matches exactly, case included
 - archive finished cards: `riftboard archive <board>` moves every card in the Done column to the board's archive (`archive/<id>/`); `riftboard archive <board> <id>` just that one (it must be done). `list --done` includes archived cards (`[Done · archived]`, JSON `"archived": true`), `show` reads an archived card (its first line ends `archived <time>`), and `reopen` brings one back to the first column that isn't Done. `link` prints its usual URL (the web app opens an archived card read-only); other writes on an archived card fail and say to reopen it
 - done follows the column: a card is done when it sits in the board's Done
   column (the column named "Done", any case, else the last column). `done`
@@ -207,8 +219,8 @@ session).
 riftboard uses the same files and formats as the web app:
 
 - `<board>/tickets/<id>/card.md` — title + description;
-- `<board>/tickets/<id>/row.toml` — column/position/done/tags, per-field merge
-  (tags are `tag-<name> = true`; `done` is written on every move to match the
+- `<board>/tickets/<id>/row.toml` — column/position/done/tags/assignee, per-field merge
+  (tags are `tag-<name> = true`; `assignee` is a string, absent when nobody; `done` is written on every move to match the
   column, and read from the column, so a stale flag from an older peer shows by
   its column and is left as it is);
 - `<board>/tickets/<id>/comments/<ts>__<author>.md` — one file per comment;

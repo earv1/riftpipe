@@ -108,6 +108,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   merge, so concurrent tag edits never clobber unless they touch the same
   tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark
   groomed" or `riftboard edit --groomed`.
+- **Assignee:** one `assignee` row field per card (its own LWW register): a
+  board name (that project's agent picks it up), `everyone`, or any name. The
+  card pop-up's Assignee picker offers `everyone` + this device's boards and
+  takes free text; the card shows an `@name` chip; `riftboard create/edit
+  --assign <name>` / `--unassign`, `list --assignee <name>`, `assignee` in
+  `--json`; logs `card.assign`. See [`data-model.md`](data-model.md#assignee).
 - **`riftboard` CLI:** a Deno CLI for coding agents (`boards`, `list`, `show`,
   `create`, `edit`, `move`, `done`/`reopen`, `tag`/`untag`, `comment`,
   `rename`, `archive`) over the same board code the browser uses, finding boards under

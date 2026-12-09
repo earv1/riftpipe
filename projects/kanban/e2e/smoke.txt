@@ -5,6 +5,7 @@ card-markdown
 board-list
 multi-board
 tags
+assignee
 board-isolation
 card-links
 artifact-links

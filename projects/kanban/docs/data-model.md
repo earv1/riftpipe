@@ -71,7 +71,7 @@ They want **opposite** merge behavior, and we already have both algorithms:
 |---|---|---|---|
 | `card.md` | title + description (prose) | **text-crdt** | concurrent edits *merge* char-level |
 | `comments/*.md` | one comment each | **text-crdt** | + each is its own file → **conflict-free** |
-| `row.toml` | scalars: `column`, `position`, `done`, `tag-<name>` (one bool field per tag) | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
+| `row.toml` | scalars: `column`, `position`, `done`, `tag-<name>` (one bool field per tag), `assignee` | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
 | `attachments/*.png` | images | **image** (per-tile LWW) | concurrent edits to different 64×64 tiles both survive |
 | `attachments/**` (other) | binaries/opaque | **rsync** | efficient block transfer |
 | `canvas/<writer>.md` | sketch strokes: header + one JSON record per line | **text-crdt** | one writer per file → appends never race; every peer folds all files in Lamport order |
@@ -129,7 +129,7 @@ position = "an"        # fractional index within the column (ordering)
 done     = false       # follows the column: written on every move (true in the Done column)
 tag-bug  = true        # tags are one bool field per tag: tag-<name> = true
 tag-p1   = true
-assignee = "ann"
+assignee = "riftpipe"  # who should pick it up: a board name, "everyone", or any name (absent = nobody)
 created  = "2026-06-27T10:00:00Z"
 ```
 
@@ -156,6 +156,24 @@ would drop a tag. Tag names are `[a-z0-9-]`, 1–32 chars. `ungroomed` is a
 reserved tag: `riftboard create` adds it unless `--groomed` is passed; cards
 made in the web UI get none. Grooming a card removes `ungroomed`, via the
 card view's "Mark groomed" button or `riftboard edit … --groomed`.
+
+## Assignee
+
+`assignee` is one `row.toml` string field: who should pick the card up — a
+board name (a project agent watching that board), `everyone` (anyone free),
+or any other name (a session, a person). A board is named by its synced name
+(`riftpipe-board.toml`'s `name`, the second column of `riftboard boards`), not
+its slug: a slug is this device's own folder name and can differ elsewhere. There is no registry of assignees; the
+name is free text, trimmed with inner whitespace runs as one space, 1–64 chars,
+no control characters (`src/assignee.ts`). Unassigning deletes the field, so a
+card with nobody on it has no `assignee` line. Being one field, it is its own
+LWW register: a concurrent assign on one peer and a move, tag or rename on
+another both survive; two concurrent assigns resolve last-writer-wins.
+Assigning logs `card.assign` (`{ id, assignee }`, `assignee: null` when
+unassigned); a card created with one carries `assignee` in its `card.create`.
+Set it with `riftboard create/edit --assign <name>` / `edit --unassign`, filter
+with `riftboard list --assignee <name>`, or in the card pop-up's Assignee picker
+(it offers `everyone` and the boards on this device, and takes free text).
 
 ## Card membership lives on the card, not the board
 

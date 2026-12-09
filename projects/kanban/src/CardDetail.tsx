@@ -655,7 +655,8 @@ export function CardDetail(props: {
                     onInput={(e) => {
                       // A name picked from the list (not typed) assigns at once.
                       const v = e.currentTarget.value;
-                      if ((e as InputEvent).inputType !== "insertReplacementText" && (e as InputEvent).inputType !== undefined) return;
+                      const kind = (e as InputEvent).inputType; // a pick: insertReplacementText (or no type, Safari)
+                      if (kind !== undefined && kind !== "insertReplacementText") return;
                       if (!(props.assigneeChoices?.() ?? []).includes(v)) return;
                       e.currentTarget.value = "";
                       void changeAssignee(v);

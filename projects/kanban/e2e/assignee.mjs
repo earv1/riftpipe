@@ -2,7 +2,7 @@
 // the @assignee chip on the board card, unassign, and an assignee written by a peer/agent.
 import { chromium } from "playwright";
 import { BOARD, openBoard } from "./boards.mjs";
-const PORT = process.env.PORT || "8178";
+const PORT = process.env.PORT || "8181";
 const base = `http://127.0.0.1:${PORT}/`;
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 const browser = await chromium.launch({ headless: true });
@@ -69,7 +69,11 @@ try {
   await rowHas(id, 'assignee = "everyone"');
   console.log("✓ a name picked from the list assigns without Enter");
   await closeCard();
-  if ((await chipText())?.trim() !== "@everyone") fail(`board card chip = ${JSON.stringify(await chipText())}`);
+  await p.waitForFunction(
+    () => [...document.querySelectorAll(".card")].find((c) => c.querySelector(".title")?.textContent?.trim() === "assign me")?.querySelector(".assignee-chip")?.textContent?.trim() === "@everyone",
+    null,
+    { timeout: 8000 },
+  ).catch(async () => fail(`board card chip = ${JSON.stringify(await chipText())}`));
   console.log("✓ the board card shows @everyone");
 
   await openCard("assign me");
@@ -86,8 +90,11 @@ try {
     await window.riftpipe.writeFile("tickets/tk_assign01/card.md", "# agent card\n");
   });
   await hasTitle("agent card");
-  const agentChip = await p.locator(".card", { hasText: "agent card" }).locator(".assignee-chip").textContent({ timeout: 8000 });
-  if (agentChip?.trim() !== "@unseen") fail(`agent card chip = ${JSON.stringify(agentChip)}`);
+  await p.waitForFunction(
+    () => [...document.querySelectorAll(".card")].find((c) => c.querySelector(".title")?.textContent?.trim() === "agent card")?.querySelector(".assignee-chip")?.textContent?.trim() === "@unseen",
+    null,
+    { timeout: 8000 },
+  ).catch(() => fail("agent card has no @unseen chip"));
   console.log("✓ an agent-written assignee shows on the card");
 
   console.log("\nPASS — assignee works");
