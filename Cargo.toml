@@ -48,8 +48,6 @@ webrtc = "0.17.3"
 [dev-dependencies]
 # `test-util` = paused virtual time for deterministic timeout tests.
 tokio = { version = "1.52.3", features = ["test-util"] }
-# tests/dht_diag.rs: mainline's debug logs (put stored_at, query stats).
-tracing-subscriber = "0.3"
 
 [[bin]]
 name = "riftpipe"
