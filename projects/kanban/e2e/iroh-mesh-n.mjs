@@ -70,8 +70,14 @@ async function diagnose(name, pg, missing, { ownAdd = false } = {}) {
   const pending = ownAdd
     ? ` · add input still holds it: ${await pg.locator(".add-card input").first().inputValue().then((v) => v === missing).catch(() => "n/a")}`
     : "";
+  // Board refreshes started over 2 s: a steady stream means each one is superseded before it paints.
+  const refreshes = () => pg.evaluate(() => globalThis.riftpipe.boardRefreshes()).catch(() => NaN);
+  const r0 = await refreshes();
+  await pg.waitForTimeout(2000);
+  const r1 = await refreshes();
   console.log(
     `DIAG ${name}: missing "${missing}" in DOM · in OPFS: ${inOpfs} (${verdict})${pending} · ` +
+    `board refreshes started in 2 s: ${r1 - r0} (${r1} total) · ` +
     `connectedPeers: ${JSON.stringify(peers)} · meshStats: ${JSON.stringify(stats)}`,
   );
 }
