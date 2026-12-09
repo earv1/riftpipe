@@ -375,7 +375,7 @@ fn json_field(text: &str, expect_type: &str, field: &str) -> Option<String> {
 }
 
 /// Timestamped phases of one [`connect_via_signaling_with_phases`] call (signaling
-/// join, role, offer/answer, ICE state changes, data channel open). Shared and
+/// join, role, offer/answer, ICE and DTLS state changes, data channel open). Shared and
 /// cloneable so a caller that gives up — a timeout drops the connect future — can
 /// still say which phase it reached and how long each one took.
 #[derive(Clone, Default)]
@@ -448,6 +448,11 @@ pub async fn connect_via_signaling_with_phases(
     let ice_phases = phases.clone();
     pc.on_ice_connection_state_change(Box::new(move |s| {
         ice_phases.mark(format!("ice {s}"));
+        Box::pin(async {})
+    }));
+    let dtls_phases = phases.clone();
+    pc.dtls_transport().on_state_change(Box::new(move |s| {
+        dtls_phases.mark(format!("dtls {s}"));
         Box::pin(async {})
     }));
     let (closed_tx, closed_rx) = closed_latch(&pc);
@@ -568,10 +573,10 @@ mod tests {
         ra.expect("A connects");
         rb.expect("B connects");
 
-        // The server picks who offers; ICE state changes land in between, so keep only the
-        // signaling phases to check the order.
+        // The server picks who offers; ICE and DTLS state changes land in between, so keep
+        // only the signaling phases to check the order.
         let signaling = |p: &SignalingPhases| -> Vec<String> {
-            p.phases().into_iter().filter(|s| !s.starts_with("ice ")).collect()
+            p.phases().into_iter().filter(|s| !s.starts_with("ice ") && !s.starts_with("dtls ")).collect()
         };
         let (offerer, answerer) = if pa.phases().iter().any(|p| p == "role offerer") { (&pa, &pb) } else { (&pb, &pa) };
         assert_eq!(
@@ -584,6 +589,8 @@ mod tests {
         );
         assert!(pa.phases().iter().any(|p| p == "ice connected"), "A: {}", pa.report(start));
         assert!(pb.phases().iter().any(|p| p == "ice connected"), "B: {}", pb.report(start));
+        assert!(pa.phases().iter().any(|p| p == "dtls connected"), "A: {}", pa.report(start));
+        assert!(pb.phases().iter().any(|p| p == "dtls connected"), "B: {}", pb.report(start));
         let report = offerer.report(start);
         assert!(report.starts_with("ws connected +") && report.ends_with('s'), "{report}");
         assert_eq!(SignalingPhases::default().report(start), "no phase reached");
