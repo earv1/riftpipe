@@ -332,10 +332,11 @@ sequenceDiagram
     P->>L: add_endpoint_info(Q's address)
     P->>G: join_peers([Q])
     G->>Q: dial Q via the seeded address
-    Note over P: first tick, then every ~5 min or on an address change
+    Note over P: first tick, then every ~5 min, on an address change, or at once on P's first relay URL
     P->>R: GET, merge self first, prune > 30 min, keep 6, seal, PUT
     P->>R: GET again after 3 s — our entry gone means clobbered, so retry with backoff
     Note over P,G: total neighbor loss (Rejoin due) ⇒ want_peers ⇒ resolve again (≥ 30 s apart)
+    Note over P,R: record lists no peer with a relay URL ⇒ resolve again after 2, 5, 10 s
 ```
 
 ## Multi-board & key stores

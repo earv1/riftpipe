@@ -17,7 +17,8 @@
 //!   loss starts a backoff `Rejoin` (re-dials the bootstrap + persisted `PeerBook`;
 //!   every ≤16 s for a joiner, backing off to 5 min for a host nobody is connected to)
 //! - board record (`--discovery dht|both`, `net::rendezvous`): published every
-//!   ~5 min; resolved at start and on total neighbor loss
+//!   ~5 min and on the first relay URL; resolved at start, on total neighbor loss, and
+//!   soon after (2, 5, 10 s) while it lists no peer with a relay URL
 //! - local file change → `.md` as text CRDT, else LWW with a ms timestamp
 //! - local delete (missing on two 1 s checks) → `Delete` tombstone, swarm-wide like any local
 //!   edit; a lost one is repaired by anti-entropy (the holder's `Hello` draws the `Delete`)

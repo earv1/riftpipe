@@ -1734,6 +1734,82 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     std::fs::remove_dir_all(&dj2).ok();
 }
 
+/// One board member as `--discovery dht` runs it (no address lookup but its
+/// MemoryLookup, the board record on `cfg`'s pkarr relay), on the iroh relays in
+/// `relays` (a test relay's self-signed cert is accepted).
+struct RecordPeer {
+    endpoint: iroh::Endpoint,
+    receiver: iroh_gossip::GossipReceiver,
+    _router: iroh::protocol::Router,
+    _rendezvous: riftpipe::net::rendezvous::Rendezvous,
+}
+
+/// `relay_only` drops the IP transports: the peer reaches others only through a relay, like
+/// a joiner on another network that can't dial the LAN addresses a host lists.
+async fn record_peer(secret: [u8; 32], cfg: &DiscoveryConfig, relays: iroh::RelayMap, relay_only: bool) -> RecordPeer {
+    let lookup = iroh::address_lookup::MemoryLookup::new();
+    let mut b = riftpipe::net::rendezvous::endpoint_builder(cfg)
+        .relay_mode(iroh::RelayMode::Custom(relays))
+        .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        .address_lookup(lookup.clone());
+    if relay_only {
+        b = b.clear_ip_transports();
+    }
+    let endpoint = b.bind().await.expect("bind");
+    let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
+    let router = iroh::protocol::Router::builder(endpoint.clone()).accept(iroh_gossip::ALPN, gossip.clone()).spawn();
+    let topic = iroh_gossip::TopicId::from_bytes(riftpipe_core::crypto::topic_from_secret(&secret));
+    let (sender, receiver) = gossip.subscribe(topic, vec![]).await.expect("subscribe").split();
+    let rendezvous = riftpipe::net::rendezvous::Rendezvous::spawn(endpoint.clone(), lookup, sender, secret, cfg)
+        .expect("board record task");
+    RecordPeer { endpoint, receiver, _router: router, _rendezvous: rendezvous }
+}
+
+/// tk_8deb01b7: a joiner on another network with no ticket, arriving right after the host
+/// starts, resolves a record that lists only the host's LAN addresses (the host had no relay
+/// yet). The host republishes as soon as it gets its relay, and the joiner looks again 2, 5,
+/// 10 s later instead of 30 s, so it connects within 20 s of the host starting. Hermetic: a
+/// local iroh relay (given to the host only after its first record is up) and a local pkarr relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_starts() {
+    use futures_util::StreamExt;
+    let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&pkarr);
+    let (relay_map, relay_url, _relay_server) = iroh::test_utils::run_relay_server().await.expect("local iroh relay");
+    let relay_config = relay_map.get(&relay_url).expect("the relay's config");
+    let secret = riftpipe_core::crypto::generate_secret();
+
+    let started = std::time::Instant::now();
+    let host = record_peer(secret, &cfg, iroh::RelayMap::empty(), false).await;
+    let host_id = host.endpoint.id();
+    wait_listed(&pkarr, &secret, host_id, "host publishes its first board record").await;
+    let rec = pkarr.get(&board_key(&secret).public()).and_then(|p| open_packet(&secret, &p)).expect("the record");
+    let first = rec.entries.iter().find(|e| e.id == *host_id.as_bytes()).and_then(riftpipe::net::rendezvous::addr_of);
+    let first = first.expect("the host's entry");
+    assert!(first.addrs.iter().all(|a| a.is_ip()), "the first record lists only IPs: {first:?}");
+    host.endpoint.insert_relay(relay_url, relay_config).await;
+
+    let mut joiner = record_peer(secret, &cfg, relay_map, true).await;
+    // It connects at ~6.5 s, on the joiner's 5 s retry; a loaded machine that misses that retry
+    // gets the next one (10 s later), so 20 s. Without the fix a join takes 30-60 s, so 20 s
+    // still fails it.
+    let budget = Duration::from_secs(20).saturating_sub(started.elapsed());
+    let up = tokio::time::timeout(budget, async {
+        while let Some(ev) = joiner.receiver.next().await {
+            if let Ok(iroh_gossip::Event::NeighborUp(id)) = ev {
+                return Some(id);
+            }
+        }
+        None
+    })
+    .await;
+    let took = started.elapsed();
+    assert_eq!(up.ok().flatten(), Some(host_id), "joiner connects to the host within 20 s of its start ({took:?})");
+    eprintln!("joiner connected {took:?} after the host started");
+    joiner.endpoint.close().await;
+    host.endpoint.close().await;
+}
+
 /// `connect --discovery dht`: after the CLI host exits, a new CLI joiner holding
 /// only its (now dead) ticket finds an earlier joiner through the board record
 /// on a local pkarr relay — and gets the host's file from it.
