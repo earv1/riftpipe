@@ -779,3 +779,23 @@ Deno.test("archiveCard / unarchiveCard — the card's sketch (canvas/<writer>.md
   assert.equal(fs.files.get(`alpha/tickets/${c.id}/canvas/w1.md`), stroke);
   assert.equal(fs.files.has(`alpha/archive/${c.id}/canvas/w1.md`), false);
 });
+
+Deno.test("deleteCard / deleteAttachment / deleteComment on an archived card throw, deleting and logging nothing", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin");
+  const hi = await b.addComment("alpha", c.id, "hi", "me");
+  await b.addAttachment("alpha", c.id, "a.bin", new Uint8Array([1]));
+  await b.archiveCard("alpha", c.id);
+  // A late comment and attachment a stale pop-up could still show.
+  await fs.write(`alpha/tickets/${c.id}/comments/${hi.id}.md`, "hi");
+  await fs.writeBytes(`alpha/tickets/${c.id}/attachments/a.bin`, new Uint8Array([2]));
+  const before = new Map(fs.files);
+  events.length = 0;
+  const archived = new RegExp(`${c.id} is archived: reopen it first`);
+  await assert.rejects(() => b.deleteCard("alpha", c.id), archived);
+  await assert.rejects(() => b.deleteAttachment("alpha", c.id, "a.bin"), archived);
+  await assert.rejects(() => b.deleteComment("alpha", c.id, hi.id), archived);
+  assert.deepEqual(fs.files, before);
+  assert.deepEqual(events, []);
+});

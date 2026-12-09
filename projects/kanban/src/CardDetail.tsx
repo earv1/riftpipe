@@ -95,7 +95,7 @@ function AttachmentView(props: {
             title="Delete attachment"
             onClick={() => void (async () => {
               if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
-              await deleteAttachment(props.project, props.cardId, props.name);
+              try { await deleteAttachment(props.project, props.cardId, props.name); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
               props.onDeleted();
             })()}
           >
@@ -337,7 +337,12 @@ export function CardDetail(props: {
   const onDeleteCard = async () => {
     if (ro()) return;
     if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
-    await deleteCard(props.project, props.id);
+    try {
+      await deleteCard(props.project, props.id);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+      return void load();
+    }
     props.onClose();
   };
   const [reopening, setReopening] = createSignal(false);
@@ -583,7 +588,7 @@ export function CardDetail(props: {
                             title="Delete comment"
                             onClick={() => void (async () => {
                               if (!confirm("Delete this comment? This syncs to everyone.")) return;
-                              await deleteComment(props.project, props.id, c.id);
+                              try { await deleteComment(props.project, props.id, c.id); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
                               void load();
                             })()}
                           >

@@ -434,9 +434,16 @@ export function createBoard(deps: BoardDeps) {
     return now !== null && now.length === copied.length && now.every((b, i) => b === copied[i]);
   }
 
+  /** Throws for an archived card: a delete there (a pop-up that hasn't seen the archive yet) would
+   *  remove a late file and log the delete on the archived id. */
+  async function refuseArchived(project: string, id: string): Promise<void> {
+    if (await isArchived(project, id)) throw new Error(`${id} is archived: reopen it first`);
+  }
+
   /** Delete a card: card.md FIRST (so no peer renders a half-deleted card), then every other file
-   *  under tickets/<id>/ (a legacy meta.toml included), row.toml last. */
+   *  under tickets/<id>/ (a legacy meta.toml included), row.toml last. Throws for an archived card. */
   async function deleteCard(project: string, id: string): Promise<void> {
+    await refuseArchived(project, id);
     const { columns } = parseBoardMd(await boardText(project));
     const title = (await readCardIfPresent(project, id, columns))?.title ?? id;
     await ticketsOf(project).delete(id);
@@ -618,14 +625,16 @@ export function createBoard(deps: BoardDeps) {
     return await deps.fsOf(project).readBytes(path);
   }
 
-  /** Delete attachment `name` of card `id`. */
+  /** Delete attachment `name` of card `id`. Throws for an archived card. */
   async function deleteAttachment(project: string, id: string, name: string): Promise<void> {
+    await refuseArchived(project, id);
     await deps.fsOf(project).remove(tp(id, `attachments/${name}`));
     await deps.logEvent("attachment.delete", { id, name }, project);
   }
 
-  /** Delete one comment of card `id`. */
+  /** Delete one comment of card `id`. Throws for an archived card. */
   async function deleteComment(project: string, id: string, commentId: string): Promise<void> {
+    await refuseArchived(project, id);
     await deps.fsOf(project).remove(tp(id, `comments/${commentId}.md`));
     await deps.logEvent("comment.delete", { id, comment: commentId }, project);
   }
