@@ -108,6 +108,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   merge, so concurrent tag edits never clobber unless they touch the same
   tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark
   groomed" or `riftboard edit --groomed`.
+- **Board search:** a search box above the columns, next to the tag filter,
+  narrows every column (both views) to the cards whose title, description or
+  `#tags` hold every typed term, any case, together with the tag filter. It
+  filters the cards the board already holds (no writes, nothing synced); a
+  status line counts the matches or says none match, with Clear search. `/`
+  focuses it, Esc clears it (`src/boardSearch.ts`, `e2e/board-search.mjs`).
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and
