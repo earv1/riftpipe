@@ -42,8 +42,9 @@ deploy/hal-check.sh -- 'deploy/ci/gate.sh --artifacts' | tar -tvf -   # also lis
 ```
 
 Four lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with start/end times in
-`$GATE_LOGS/timeline`. rust, web and release run in parallel; smoke starts once web has passed and release is
-done, so the browsers don't share the CPU with the release compile (that timed specs out):
+`$GATE_LOGS/timeline`. rust, web and release run in parallel; smoke starts once web has passed and release and
+rust are done, so the browsers share the container's CPUs with neither the release compile nor the rust lane's
+6-thread test run (both timed specs out on their first try; see "Smoke first tries" under **Measured**):
 
 - **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 6 threads), minus
   `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
@@ -57,9 +58,9 @@ done, so the browsers don't share the CPU with the release compile (that timed s
   `vite preview` of the web lane's bundle, 6 in parallel, each retried once on failure, under
   `deploy/ci/hermetic-net.sh` with the release binary's pkarr relay.
 
-Measurement knobs (for the A/B below, still to be rerun on a quiet hal): `GATE_SMOKE_AFTER=release|rust-built|rust`
-(what smoke waits for besides web; default `release`, and always at least `release`: the smoke lane's pkarr relay is the release binary), `GATE_NICE=1` (the cargo compiles under `nice -n 10`),
-`SMOKE_JOBS` (spec parallelism, default 6).
+Measurement knobs: `GATE_SMOKE_AFTER=release|rust-built|rust` (what smoke waits for besides web; default `rust`,
+and always at least `release`: the smoke lane's pkarr relay is the release binary), `GATE_NICE=1` (the cargo
+compiles under `nice -n 10`), `SMOKE_JOBS` (spec parallelism, default 6).
 
 Network knobs: `GATE_NETLOG=1` (`deploy/hal-check.sh -- 'GATE_NETLOG=1 deploy/ci/gate.sh'`) samples the gate
 container's off-machine TCP connections every 0.5 s for the whole run (`deploy/ci/netlog.py`) and prints them at
@@ -74,7 +75,9 @@ by **every** hal-check container running at once, which is the per-build cap for
 dind without cgroups (`docker info`: `Cgroup Driver: none`), so it records the limit and enforces none.
 
 Output: each lane's `ok`/`FAILED` and seconds, the tail of any failed lane's log, a line for every
-e2e spec or rust test that failed then passed on retry (`passed only on retry, quarantine it`), and
+e2e spec or rust test that failed then passed on retry (`passed only on retry, quarantine it`) — for an e2e spec
+followed by its first try's exit code and seconds and the first lines of its first-try log that aren't a passed
+step (the logs themselves go with the hal-check container) — and
 `[gate] PASSED|FAILED in <N>s`. `--artifacts` makes a passing gate write a tar to stdout — the release
 binary, `deploy/riftboard-layout.sh`, and the bundle the smoke specs just tested — so the runtime
 image is built from exactly what the gate ran, with no second compile.
@@ -295,3 +298,26 @@ recompiled the riftpipe crate (a bare touch doesn't: hal-check's rsync compares 
   (crud-smoke failed its retry, 2 specs only on retry).
 
 The fair old-vs-new A/B is to be rerun once heavy hal runs no longer overlap (`BUILDQ_TIER=idle`, the build queue's idle tier — see "The build queue" above).
+
+### Smoke first tries, 2026-12-09 (card tk_e7d27001; smoke now waits for the rust lane)
+
+fastloop image 17 (1790b4f, the card archive, `GATE_NICE=1`) passed in 564 s with 12 of 13 smoke specs passing only
+on retry (smoke 494 s); fastloop c8036b2 had 9 of 14. Every run below was hal-check `HAL_SLOT=smoke` under
+`nice -n 19`, `CARGO_BUILD_JOBS=2`, with node load averages of 18–50 on hal's 8 CPUs.
+
+- **smoke lane alone** (`run-suite.sh smoke`): 1790b4f 13/13 first try in 42 s (specs 9–31 s); bc66420 (before the
+  archive) on a busier hal 11/12 first try (specs 35–96 s; card-images failed step 6, its own race: tk_ad6d9c40).
+- **smoke lane pinned to one CPU** (`taskset -c 0`, 6 specs at once), standing in for the starved gate: 1790b4f 5 of
+  13 only on retry, bc66420 2 of 12, the same failures on both, all on fixed waits: crud-smoke `card not marked
+  done` (`wait(600)` after the drag), card-links step 7 and board-list step 5 (20 s `waitForFunction`), tags (8 s),
+  card-images step 1 (20 s first load). The failed first tries took 19–114 s; the retries, one at a time, 12–54 s. So it was
+  load, not the archive change.
+- **old gate** (smoke after release, `GATE_NICE=1`, 1790b4f): PASSED in 164 s, 13/13 first try, but smoke (from +50 s)
+  overlapped the rust lane's test run (to +159 s) and its first wave ran 51–78 s against 9–14 s alone — the margin
+  that a busier hal (fastloop 17) used up. `GATE_NICE` makes no difference here: it nices only the compiles, which
+  were done before smoke started (rust-built +4 s, release +3 s).
+- **new gate** (smoke after rust, `GATE_NICE=1`, 0b1aa55 + this change, with a periodic run and ARC runners on
+  hal): PASSED in 207 s (rust 88, web 32, release 3, smoke 119 from +88 s), 14/14 first try.
+
+Smoke after rust costs the gate the smoke lane's time on top of rust's (~+40 s on a quiet hal) and saves the retries
+(fastloop 17's smoke lane took 494 s; failed one-CPU first tries ran 19–114 s against 12–54 s for their retries).
