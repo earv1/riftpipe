@@ -26,8 +26,12 @@ async fn direct_dht_round_trips_a_board_record() {
     // `bootstrapped()` — its client is private), so the equivalent wait here
     // is retrying the operation itself with backoff: hal's UDP to the public
     // DHT is lossy on a single try, not blocked, so a later retry gets a
-    // bootstrapped client where an early one didn't (see the card).
-    let budget = Duration::from_secs(60);
+    // bootstrapped client where an early one didn't (see the card). The
+    // read-back gets a longer budget than the publish: it's the side that's
+    // bimodal in practice (either resolves in a few seconds, or needs the
+    // reader's routing table a lot more time to fill in).
+    let publish_budget = Duration::from_secs(60);
+    let resolve_budget = Duration::from_secs(120);
 
     let t = Instant::now();
     let mut backoff = Duration::from_secs(1);
@@ -35,7 +39,7 @@ async fn direct_dht_round_trips_a_board_record() {
     let (accepted, listed) = loop {
         match publish_once(&publisher, &secret, &ep.addr()).await {
             Ok(out) => break out,
-            Err(e) if t.elapsed() + backoff < budget => {
+            Err(e) if t.elapsed() + backoff < publish_budget => {
                 println!("publish attempt {attempt} failed ({e}), retrying in {backoff:?}");
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(10));
@@ -57,7 +61,7 @@ async fn direct_dht_round_trips_a_board_record() {
             println!("resolved by an independent client in {:?} over {attempt} attempt(s)", t.elapsed());
             break;
         }
-        if t.elapsed() + backoff >= budget {
+        if t.elapsed() + backoff >= resolve_budget {
             panic!("the record never resolved from the DHT (gave up after {attempt} attempts over {:?})", t.elapsed());
         }
         println!("resolve attempt {attempt} found no record yet, retrying in {backoff:?}");
