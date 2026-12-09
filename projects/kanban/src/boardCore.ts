@@ -36,6 +36,7 @@ import { cleanTags, tagChanges, tagRowFields, tagsFromRow } from "./tags.ts";
 import { subtaskProgress } from "./subtasks.ts";
 import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "./boardName.ts";
 import { ASSIGNEE_FIELD, cleanAssignee } from "./assignee.ts";
+import { measured } from "./perfTrace.ts";
 
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
@@ -230,22 +231,22 @@ export function createBoard(deps: BoardDeps) {
     title: string,
     opts: { tags?: string[]; description?: string; assignee?: string } = {},
   ): Promise<Card> {
-    const { columns } = parseBoardMd(await boardText(project));
+    const { columns } = parseBoardMd(await measured("add:boardText", () => boardText(project)));
     const col = column && column.length ? column : (columns[0] ?? "Todo");
     // A card in a column its board lacks would be on no column: invisible.
     if (!columns.includes(col)) throw new Error(`no column “${col}” on ${project} (columns: ${columns.join(", ")})`);
-    const id = await unusedId(project);
-    const existing = (await allCards(project, columns)).cards;
+    const id = await measured("add:unusedId", () => unusedId(project));
+    const existing = (await measured("add:allCards", () => allCards(project, columns))).cards;
     const maxPos = existing
       .filter((c) => c.column === col)
       .reduce((m, c) => Math.max(m, c.position), -1);
     const finalTitle = title && title.length ? title : id;
     const tags = cleanTags(opts.tags ?? []);
     const assignee = cleanAssignee(opts.assignee ?? "");
-    await deps.fsOf(project).write(tp(id, "card.md"), cardMd(finalTitle, opts.description ?? ""));
+    await measured("add:writeCard", () => deps.fsOf(project).write(tp(id, "card.md"), cardMd(finalTitle, opts.description ?? "")));
     const done = isDoneColumn(columns, col);
-    await ticketsOf(project).put(id, { column: col, position: maxPos + 1, done, ...tagRowFields(tags), ...(assignee === null ? {} : { [ASSIGNEE_FIELD]: assignee }) });
-    await deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}), ...(assignee === null ? {} : { assignee }) }, project);
+    await measured("add:writeRow", () => ticketsOf(project).put(id, { column: col, position: maxPos + 1, done, ...tagRowFields(tags), ...(assignee === null ? {} : { [ASSIGNEE_FIELD]: assignee }) }));
+    await measured("add:logEvent", () => deps.logEvent("card.create", { id, column: col, title: finalTitle, ...(tags.length > 0 ? { tags } : {}), ...(assignee === null ? {} : { assignee }) }, project));
     const description = opts.description ?? "";
     return { id, title: finalTitle, column: col, position: maxPos + 1, done, tags, assignee, description, subtasks: subtaskProgress(description) };
   }

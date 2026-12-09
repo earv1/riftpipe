@@ -88,6 +88,7 @@ import {
   type BoardList,
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
+import { measured, measureSince } from "./perfTrace.ts";
 import { cleanBoardName } from "./boardName.ts";
 import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
@@ -346,6 +347,7 @@ export function App() {
     const n = ++refreshSeq;
     const lv = liveBoard();
     if (lv === null) return;
+    const t0 = performance.now();
     try {
       refreshCount++;
       const v = view();
@@ -353,7 +355,11 @@ export function App() {
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
       const name = await boardName(lv.slug);
-      if (n !== refreshSeq) return; // a newer refresh (or a view switch) superseded this one
+      if (n !== refreshSeq) { // a newer refresh (or a view switch) superseded this one
+        measureSince("refresh:superseded", t0);
+        return;
+      }
+      measureSince("refresh:read", t0);
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
@@ -368,6 +374,7 @@ export function App() {
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
       setBoard("loaded", true);
+      measureSince("refresh:painted", t0);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
       if (!historyStarted) {
@@ -1447,7 +1454,7 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     const t = target();
     if (!title || t === null) return; // All view: the required <select> blocks this anyway
     // The new card arrives via SSE; no manual refresh needed.
-    await addCard(t, props.col, title);
+    await measured("add:total", () => addCard(t, props.col, title));
     setText("");
   };
 

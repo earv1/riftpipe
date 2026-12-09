@@ -9,6 +9,7 @@
 // `board.ts`, exactly as any other file-based app would build its own.
 import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet } from "../wasm/pkg/kanban_wasm.js";
 import type { KV } from "./boardList.ts";
+import { measured } from "./perfTrace.ts";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init. Then unlock the sealed secrets (device key, iroh key,
@@ -36,7 +37,7 @@ if (typeof window !== "undefined" && bc) {
 /** Read a file as text, or `null` if it doesn't exist. */
 export async function read(path: string): Promise<string | null> {
   await ready();
-  return (await readFile(path)) ?? null;
+  return await measured("fs:read", async () => (await readFile(path)) ?? null);
 }
 
 /** Read a file as raw bytes (binary-safe), or `null` if it doesn't exist. */
@@ -63,7 +64,7 @@ export async function writeBytes(path: string, data: Uint8Array): Promise<boolea
  */
 export async function write(path: string, content: string): Promise<void> {
   await ready();
-  await wasmWriteFile(path, content);
+  await measured("fs:write", () => wasmWriteFile(path, content));
   fireChanged(path);
 }
 
@@ -80,7 +81,7 @@ export async function remove(path: string): Promise<boolean> {
  *  — never existed, or not synced here yet. */
 export async function isDeleted(path: string): Promise<boolean> {
   await ready();
-  return await wasmIsDeleted(path);
+  return await measured("fs:isDeleted", () => wasmIsDeleted(path));
 }
 
 /** One entry of an append-only `*.wal` log: who appended it, their seq (`-1` for an
@@ -103,13 +104,13 @@ export async function walEntries(path: string): Promise<WalEntry[]> {
 /** Whether a file (not a directory) exists at `path` — without reading it. */
 export async function isFile(path: string): Promise<boolean> {
   await ready();
-  return await wasmIsFile(path);
+  return await measured("fs:isFile", () => wasmIsFile(path));
 }
 
 /** Entry names directly under directory `path` (`""` = tree root); `[]` if absent. */
 export async function list(path: string): Promise<string[]> {
   await ready();
-  return await listDir(path);
+  return await measured("fs:list", () => listDir(path));
 }
 
 // Another board's local copy (`.boards/<topic>/`), read-only: `topic` is its 64-hex id. None of
