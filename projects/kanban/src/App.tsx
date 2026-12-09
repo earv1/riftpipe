@@ -460,6 +460,21 @@ export function App() {
     return res;
   };
 
+  /** A board this browser hosts got its relay address after the connect handed out a link
+   *  without one (`riftpipe:host-ticket`): `ticket` replaces the live link and the listed one,
+   *  if it is still the live board's. */
+  const adoptHostTicket = async (ticket: string) => {
+    const link = liveLink();
+    if (!link || link === ticket) return;
+    const [was, now] = [await linkTopic(link), await linkTopic(ticket)];
+    if (was === null || was !== now || liveLink() !== link) return;
+    setLiveLink(ticket);
+    const lv = liveBoard();
+    if (lv !== null && lv.topic === now && bySlug(loadList(secretKV()), lv.slug)?.hosted) {
+      updateBoards((l) => updateEntry(l, lv.slug, { link: ticket }));
+    }
+  };
+
   /** Make listed board `slug` live over `link`: connect, note what the connect learned (a host's
    *  ticket), remember it as the last board, and show it. */
   const goLive = async (slug: string, link: string) => {
@@ -468,10 +483,12 @@ export function App() {
     setNeedFirstBoard(false);
     setLiveBoard({ slug, topic: entry.topic });
     const res = await connect(link);
+    // The live link, not res.hostTicket: a relay address may have arrived since.
+    const hostLink = res?.hostTicket ? (liveLink() ?? res.hostTicket) : null;
     updateBoards((l) => {
       let next = setLast(l, slug);
-      if (res?.hostTicket && (res.hostTicket !== entry.link || !entry.hosted)) {
-        next = updateEntry(next, slug, { link: res.hostTicket, hosted: true });
+      if (hostLink && (hostLink !== entry.link || !entry.hosted)) {
+        next = updateEntry(next, slug, { link: hostLink, hosted: true });
       }
       return next;
     });
@@ -554,7 +571,8 @@ export function App() {
     const ticket = (await connect(""))?.hostTicket ?? ""; // this browser hosts a fresh board
     const topic = ticket ? await linkTopic(ticket) : null;
     if (topic === null) return "couldn't start a board here (offline?) — reload and try again";
-    updateBoards((l) => setLast(addEntry(l, { slug, topic, link: ticket, hosted: true, name }), slug));
+    const link = liveLink() || ticket; // a relay address may have arrived since the connect
+    updateBoards((l) => setLast(addEntry(l, { slug, topic, link, hosted: true, name }), slug));
     setLiveBoard({ slug, topic });
     setNeedFirstBoard(false);
     setMissingBoard(null);
@@ -640,10 +658,11 @@ export function App() {
     const kv = secretKV();
     const known = byTopic(loadList(kv), topic);
     const slug = known?.slug ?? freeSlug(loadList(kv), "my-board");
-    if (!known) updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: true, name: null }));
+    const link = liveLink() || ticket; // a relay address may have arrived since the connect
+    if (!known) updateBoards((l) => addEntry(l, { slug, topic, link, hosted: true, name: null }));
     replaceRoute(slug);
     awaitUrlCard(slug);
-    await goLive(slug, ticket);
+    await goLive(slug, link);
   };
 
   /** Open the URL's card once live board `slug` lists it. A `card` naming another board, or
@@ -726,6 +745,12 @@ export function App() {
     // Another tab changed this browser's board list (added a board, saw a new name).
     window.addEventListener("storage", (e) => {
       if (e.key === BOARD_LIST_KEY) setBoardList(loadList(secretKV()));
+    });
+
+    // A hosted board's link with its relay address, once the endpoint reached a relay.
+    window.addEventListener("riftpipe:host-ticket", (e) => {
+      const ticket = (e as CustomEvent<string>).detail;
+      if (typeof ticket === "string" && ticket) void adoptHostTicket(ticket);
     });
 
     // The library fires this when a peer speaks a different protocol version.
