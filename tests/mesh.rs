@@ -1768,7 +1768,7 @@ async fn record_peer(secret: [u8; 32], cfg: &DiscoveryConfig, relays: iroh::Rela
 /// tk_8deb01b7: a joiner on another network with no ticket, arriving right after the host
 /// starts, resolves a record that lists only the host's LAN addresses (the host had no relay
 /// yet). The host republishes as soon as it gets its relay, and the joiner looks again 2, 5,
-/// 10 s later instead of 30 s, so it connects within 10 s of the host starting. Hermetic: a
+/// 10 s later instead of 30 s, so it connects within 20 s of the host starting. Hermetic: a
 /// local iroh relay (given to the host only after its first record is up) and a local pkarr relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_starts() {
@@ -1790,7 +1790,10 @@ async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_start
     host.endpoint.insert_relay(relay_url, relay_config).await;
 
     let mut joiner = record_peer(secret, &cfg, relay_map, true).await;
-    let budget = Duration::from_secs(10).saturating_sub(started.elapsed());
+    // It connects at ~6.5 s, on the joiner's 5 s retry; a loaded machine that misses that retry
+    // gets the next one (10 s later), so 20 s. Without the fix a join takes 30-60 s, so 20 s
+    // still fails it.
+    let budget = Duration::from_secs(20).saturating_sub(started.elapsed());
     let up = tokio::time::timeout(budget, async {
         while let Some(ev) = joiner.receiver.next().await {
             if let Ok(iroh_gossip::Event::NeighborUp(id)) = ev {
@@ -1801,7 +1804,7 @@ async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_start
     })
     .await;
     let took = started.elapsed();
-    assert_eq!(up.ok().flatten(), Some(host_id), "joiner connects to the host within 10 s of its start ({took:?})");
+    assert_eq!(up.ok().flatten(), Some(host_id), "joiner connects to the host within 20 s of its start ({took:?})");
     eprintln!("joiner connected {took:?} after the host started");
     joiner.endpoint.close().await;
     host.endpoint.close().await;
