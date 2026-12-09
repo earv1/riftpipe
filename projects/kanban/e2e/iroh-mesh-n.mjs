@@ -6,8 +6,8 @@
 //      must see everything WITHOUT any reload. (The reported bug: a third
 //      peer needed a refresh to sync.)
 // On failure, each missing card is diagnosed: present in the page's OPFS
-// (via kanbanHandle) but not the DOM = stale-UI bug; absent from OPFS = sync
-// bug. Routing map + connected peers are dumped either way.
+// (tickets/<id>/card.md) but not the DOM = stale-UI bug; absent from OPFS = sync
+// bug (for a page's own add: the add never wrote it). Routing map + connected peers are dumped either way.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
 
@@ -17,29 +17,82 @@ const base = `http://127.0.0.1:${PORT}/`;
 const rnd = () => Math.random().toString(16).slice(2, 7);
 const names = Array.from({ length: N }, (_, i) => String.fromCharCode(65 + i));
 
-async function addCard(pg, title) {
+// ms each addCard took to show the page its own new card (printed at the end).
+const ownAddMs = [];
+// How long a page gets to show its own new card. Measured on hal (tk_b244c31b): idle max 1.9 s
+// (140 adds), and periodic runs that pass take at most 105 s. The periodic failures of 12-06 and
+// 12-09 were adds that went past the old 15 s. Next to a busy cargo build (runs of 72-284 s, which
+// is harsher than the periodic tier), most adds took 1-12 s, but the second tab's (A2's) phase 4 add
+// took up to 41.9 s. 60 s covers that and matches this test's other convergence waits.
+const OWN_ADD_TIMEOUT_MS = 60000;
+
+// Add a card on `pg` and wait for the page to show it; a timeout is diagnosed, then thrown.
+async function addCard(name, pg, title) {
+  const t0 = Date.now();
   const inp = pg.locator(".add-card input").first();
   await inp.fill(title);
   await inp.press("Enter");
-  await pg.waitForSelector(`text=${title}`, { timeout: 15000 });
+  try {
+    await pg.waitForSelector(`text=${title}`, { timeout: OWN_ADD_TIMEOUT_MS });
+  } catch (e) {
+    await diagnose(`${name}(own add)`, pg, title, { ownAdd: true });
+    throw e;
+  }
+  ownAddMs.push(Date.now() - t0);
 }
 
-// Board titles as the page's wasm handler sees them (OPFS truth, not DOM).
+// addCard, not thrown: the ms it took, or null after diagnose() on a timeout.
+async function addCardSeen(name, pg, title) {
+  try {
+    await addCard(name, pg, title);
+    return ownAddMs[ownAddMs.length - 1];
+  } catch {
+    return null;
+  }
+}
+
+// Wait for `title` in pg's DOM: the ms since `since`, or null after diagnose() on a timeout.
+async function seen(name, pg, title, timeout, since) {
+  try {
+    await pg.waitForSelector(`text=${title}`, { timeout });
+    return Date.now() - since;
+  } catch {
+    await diagnose(name, pg, title);
+    return null;
+  }
+}
+
+// Card titles in the page's synced tree (OPFS truth, not DOM): each tickets/<id>/card.md's `# title`.
 async function opfsTitles(pg) {
   return await pg.evaluate(async () => {
-    const r = await globalThis.riftpipe.kanbanHandle("GET", "/api/board", "");
-    return JSON.parse(r.body ?? r).cards.map((c) => c.title);
+    const titles = [];
+    for (const id of await globalThis.riftpipe.listDir("tickets")) {
+      const md = await globalThis.riftpipe.readFile(`tickets/${id}/card.md`);
+      if (md !== null) titles.push(md.split("\n")[0].replace(/^#\s*/, "").trim());
+    }
+    return titles;
   }).catch(() => null);
 }
 
-async function diagnose(name, pg, missing) {
+// ownAdd: `missing` is the page's own new card — not in OPFS means its add never wrote it, and an
+// add input still holding the title means the add's submit hasn't returned.
+async function diagnose(name, pg, missing, { ownAdd = false } = {}) {
   const opfs = await opfsTitles(pg);
   const inOpfs = opfs ? opfs.includes(missing) : "unknown";
   const peers = await pg.evaluate(() => globalThis.riftpipe.connectedPeers()).catch(() => "n/a");
   const stats = await pg.evaluate(() => globalThis.riftpipe.meshStats()).catch(() => "n/a");
+  const verdict = inOpfs === true ? "STALE-UI BUG" : inOpfs === false ? (ownAdd ? "ADD NOT WRITTEN" : "SYNC BUG") : "?";
+  const pending = ownAdd
+    ? ` · add input still holds it: ${await pg.locator(".add-card input").first().inputValue().then((v) => v === missing).catch(() => "n/a")}`
+    : "";
+  // Board refreshes started over 2 s: a steady stream means each one is superseded before it paints.
+  const refreshes = () => pg.evaluate(() => globalThis.riftpipe.boardRefreshes()).catch(() => NaN);
+  const r0 = await refreshes();
+  await pg.waitForTimeout(2000);
+  const r1 = await refreshes();
   console.log(
-    `DIAG ${name}: missing "${missing}" in DOM · in OPFS: ${inOpfs} ` +
-    `(${inOpfs === true ? "STALE-UI BUG" : inOpfs === false ? "SYNC BUG" : "?"}) · ` +
+    `DIAG ${name}: missing "${missing}" in DOM · in OPFS: ${inOpfs} (${verdict})${pending} · ` +
+    `board refreshes started in 2 s: ${r1 - r0} (${r1} total) · ` +
     `connectedPeers: ${JSON.stringify(peers)} · meshStats: ${JSON.stringify(stats)}`,
   );
 }
@@ -72,7 +125,7 @@ try {
   const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   const pages = [["A", a]];
   const round1 = ["A-" + rnd()];
-  await addCard(a, round1[0]);
+  await addCard("A", a, round1[0]);
   console.log(`A hosts (ticket ${ticket.length}c) + made ${round1[0]}`);
 
   // Peers join sequentially — first load only, NO reload.
@@ -86,7 +139,7 @@ try {
     pages.push([name, pg]);
     const t = `${name}-` + rnd();
     round1.push(t);
-    await addCard(pg, t);
+    await addCard(name, pg, t);
     console.log(`${name} joined + made ${t}`);
   }
 
@@ -98,7 +151,7 @@ try {
   for (const [name, pg] of pages) {
     const t = `${name}-live-` + rnd();
     round2.push(t);
-    await addCard(pg, t);
+    await addCard(name, pg, t);
   }
   failures += await expectAll(pages, round2);
 
@@ -119,7 +172,7 @@ try {
   await solo.waitForTimeout(4000); // let the hashchange reconnect settle
   const soloCard = "SOLO-live-" + rnd();
   const t2 = `A-after-solo-` + rnd();
-  await addCard(a, t2); // A edits after the paste — does the solo tab get it?
+  await addCard("A", a, t2); // A edits after the paste — does the solo tab get it?
   let soloFailures = 0;
   try {
     await solo.waitForSelector(`text=${t2}`, { timeout: 60000 });
@@ -128,14 +181,10 @@ try {
     soloFailures++;
     await diagnose("SOLO", solo, t2);
   }
-  try {
-    await addCard(solo, soloCard); // and does its own edit reach A?
-    await a.waitForSelector(`text=${soloCard}`, { timeout: 60000 });
-    console.log("A received the solo tab's card");
-  } catch {
-    soloFailures++;
-    await diagnose("A", a, soloCard);
-  }
+  // And does the solo tab's own edit reach A?
+  if ((await addCardSeen("SOLO", solo, soloCard)) === null) soloFailures++;
+  else if ((await seen("A", a, soloCard, 60000, Date.now())) === null) soloFailures++;
+  else console.log("A received the solo tab's card");
   failures += soloFailures;
 
   console.log("== phase 4: second tab in the SAME profile (shared OPFS + identity) ==");
@@ -147,27 +196,25 @@ try {
   await a2.goto(base, { waitUntil: "load" });
   await openBoard(a2, { timeout: 20000 });
   const tTab = "A2-tab-" + rnd();
-  await addCard(a2, tTab);
   let tabFailures = 0;
-  try {
-    await a.waitForSelector(`text=${tTab}`, { timeout: 15000 }); // no reload!
-    console.log("tab A1 saw sibling tab A2's card without a refresh");
-  } catch {
-    tabFailures++;
-    await diagnose("A1(sibling)", a, tTab);
-  }
+  let since = Date.now();
+  const tabAddMs = await addCardSeen("A2", a2, tTab);
+  if (tabAddMs === null) tabFailures++;
+  const siblingMs = await seen("A1(sibling)", a, tTab, 15000, since); // no reload!
+  if (siblingMs === null) tabFailures++;
+  else console.log(`tab A1 saw sibling tab A2's card without a refresh (ms from the add: A2 ${tabAddMs}, A1 ${siblingMs})`);
   // And the reverse: a REMOTE peer's edit must reach BOTH same-profile tabs.
   const tRemote = "B-to-tabs-" + rnd();
-  await addCard(pages[1][1], tRemote);
+  since = Date.now();
+  const remoteAddMs = await addCardSeen("B", pages[1][1], tRemote);
+  if (remoteAddMs === null) tabFailures++;
+  const remoteMs = [`B ${remoteAddMs}`];
   for (const [nm, pg] of [["A1", a], ["A2", a2]]) {
-    try {
-      await pg.waitForSelector(`text=${tRemote}`, { timeout: 60000 });
-    } catch {
-      tabFailures++;
-      await diagnose(`${nm}(remote→tabs)`, pg, tRemote);
-    }
+    const ms = await seen(`${nm}(remote→tabs)`, pg, tRemote, 60000, since);
+    if (ms === null) tabFailures++;
+    remoteMs.push(`${nm} ${ms}`);
   }
-  if (!tabFailures) console.log("remote edit reached both same-profile tabs");
+  console.log(`${tabFailures ? "phase 4 sightings" : "remote edit reached both same-profile tabs"} (ms from B's add: ${remoteMs.join(", ")})`);
   failures += tabFailures;
 
   const rm = await a.evaluate(() => globalThis.riftpipe.routingMap()).catch(() => null);
@@ -186,6 +233,7 @@ try {
 } catch (e) {
   console.log("FAIL:", e.message);
 } finally {
+  console.log(`own-add render ms (every addCard that showed): ${JSON.stringify(ownAddMs)}`);
   await browser.close();
 }
 process.exit(code);
