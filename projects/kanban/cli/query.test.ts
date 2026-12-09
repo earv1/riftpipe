@@ -49,6 +49,7 @@ Deno.test("formatCardLine — exact string; [done/total] after the title only wi
   assert.equal(formatCardLine(rows[0]), "alpha/a1  [Todo]  ·  Alpha One  #bug  #p1");
   assert.equal(formatCardLine(rows[2]), "beta/b1  [Doing]  ✓  Beta One  #bug");
   assert.equal(formatCardLine({ ...rows[0], subtasks: { done: 3, total: 7 } }), "alpha/a1  [Todo]  ·  Alpha One  [3/7]  #bug  #p1");
+  assert.equal(formatCardLine({ ...rows[2], column: "Done", archived: true }), "beta/b1  [Done · archived]  ✓  Beta One  #bug");
 });
 
 Deno.test("cardJson — the card row's JSON shape", () => {
@@ -62,5 +63,7 @@ Deno.test("cardJson — the card row's JSON shape", () => {
     tags: ["bug", "p1"],
     subtasks: { done: 0, total: 0 },
     updated: "2024-01-02T00:00:00.000Z",
+    archived: false,
   });
+  assert.equal(cardJson({ ...rows[0], archived: true }).archived, true);
 });

@@ -2,7 +2,7 @@
 // loaded from one or more projects' boards (cli/riftboard.ts does the loading).
 import type { Card } from "../src/boardFormat.ts";
 
-export type CardRow = Card & { project: string; updated: string | null };
+export type CardRow = Card & { project: string; updated: string | null; archived?: boolean };
 
 export interface Filter {
   projects: string[] | null;
@@ -77,13 +77,14 @@ export function sortCards(rows: CardRow[], by: SortBy, desc: boolean, columnOrde
 }
 
 /** One line: `alpha/tk_1234abcd  [Todo]  ·  Fix login  [3/7]  #bug  #ungroomed` (✓ for done;
- *  `[done/total]` only when the description has subtasks). */
+ *  `[done/total]` only when the description has subtasks). An archived card:
+ *  `alpha/tk_1234abcd  [Done · archived]  ✓  Old task`. */
 export function formatCardLine(r: CardRow): string {
   const subtasks = r.subtasks.total > 0 ? `  [${r.subtasks.done}/${r.subtasks.total}]` : "";
-  return `${r.project}/${r.id}  [${r.column}]  ${r.done ? "✓" : "·"}  ${r.title}${subtasks}` + r.tags.map((t) => "  #" + t).join("");
+  return `${r.project}/${r.id}  [${r.column}${r.archived ? " · archived" : ""}]  ${r.done ? "✓" : "·"}  ${r.title}${subtasks}` + r.tags.map((t) => "  #" + t).join("");
 }
 
 /** The JSON shape of a card row. */
 export function cardJson(r: CardRow): Record<string, unknown> {
-  return { project: r.project, id: r.id, title: r.title, column: r.column, position: r.position, done: r.done, tags: r.tags, subtasks: r.subtasks, updated: r.updated };
+  return { project: r.project, id: r.id, title: r.title, column: r.column, position: r.position, done: r.done, tags: r.tags, subtasks: r.subtasks, updated: r.updated, archived: r.archived === true };
 }
