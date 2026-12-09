@@ -799,3 +799,28 @@ Deno.test("deleteCard / deleteAttachment / deleteComment on an archived card thr
   assert.deepEqual(fs.files, before);
   assert.deepEqual(events, []);
 });
+
+Deno.test("archiveCard — archive/<id>/ files an interrupted reopen left, which the card has since dropped, don't come back", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const c = await b.addCard("alpha", "Done", "fin");
+  const hi = await b.addComment("alpha", c.id, "hi", "me");
+  await b.archiveCard("alpha", c.id);
+  const remove = fs.remove.bind(fs);
+  fs.remove = async (p: string) => {
+    if (p.startsWith(`alpha/archive/${c.id}/`) && !p.endsWith("/card.md")) throw new Error("tab closed");
+    return await remove(p);
+  };
+  await assert.rejects(() => b.unarchiveCard("alpha", c.id), /tab closed/);
+  fs.remove = remove;
+  const stale = `alpha/archive/${c.id}/comments/${hi.id}.md`;
+  assert.ok(fs.files.has(stale));
+  assert.equal(await b.isArchived("alpha", c.id), false);
+
+  await b.deleteComment("alpha", c.id, hi.id);
+  await b.moveCard("alpha", c.id, "Done");
+  await b.archiveCard("alpha", c.id);
+  assert.equal(fs.files.has(stale), false);
+  assert.deepEqual((await b.getArchivedCardDetail("alpha", c.id))!.comments, []);
+  assert.ok(fs.files.has(`alpha/archive/${c.id}/row.toml`));
+});

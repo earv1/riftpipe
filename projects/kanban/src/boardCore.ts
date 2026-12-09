@@ -514,7 +514,8 @@ export function createBoard(deps: BoardDeps) {
    *  (+ archived-at), card.md last; then what was copied is deleted from tickets/<id>/ (card.md
    *  first, row.toml last) and card.archive logged. A file that arrives or changes in tickets/<id>/
    *  during the move (a peer's comment, sketch stroke or tag) isn't deleted: it stays as a late
-   *  file, which the archived card reads through and Reopen keeps. Throws, nothing written, for an
+   *  file, which the archived card reads through and Reopen keeps. archive/<id>/ files the card no
+   *  longer has (left by an interrupted reopen) are removed first. Throws, nothing written, for an
    *  archived, absent or not-done card. */
   async function archiveCard(project: string, id: string, archivedAt: string = new Date().toISOString()): Promise<ArchivedCard> {
     if (await isArchived(project, id)) throw new Error(`${id} is already archived`);
@@ -528,9 +529,14 @@ export function createBoard(deps: BoardDeps) {
     const bfs = deps.fsOf(project);
     const rowPath = ticketsOf(project).rowPath(id);
     const cardPath = tp(id, "card.md");
+    const sources = await filesUnder(project, tp(id));
+    // An interrupted reopen leaves archive/<id>/ files behind (its card.md, deleted first, is gone):
+    // remove those the card no longer has, so archiving it again doesn't bring them back.
+    const rels = new Set(sources.map((p) => p.slice(tp(id).length + 1)));
+    for (const p of await filesUnder(project, ap(id))) if (!rels.has(p.slice(ap(id).length + 1))) await bfs.remove(p);
     /** Each tickets/<id>/ file the move copied, with the content it copied. */
     const copied = new Map<string, string | Uint8Array>();
-    for (const p of await filesUnder(project, tp(id))) {
+    for (const p of sources) {
       if (p === rowPath || p === cardPath) continue;
       const content = await copyFile(project, p, ap(id, p.slice(tp(id).length + 1)));
       if (content !== null) copied.set(p, content);
