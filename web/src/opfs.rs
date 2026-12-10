@@ -281,10 +281,7 @@ async fn checked_file(parent: &FileSystemDirectoryHandle, name: &str) -> Result<
     }
 }
 
-async fn read_checked_bytes(parent: &FileSystemDirectoryHandle, name: &str, fail_read: bool) -> Result<Option<Vec<u8>>, JsValue> {
-    if fail_read {
-        return Err(JsValue::from_str("injected OPFS read failure"));
-    }
+async fn read_checked_bytes(parent: &FileSystemDirectoryHandle, name: &str) -> Result<Option<Vec<u8>>, JsValue> {
     let Some(handle) = checked_file(parent, name).await? else { return Ok(None) };
     let file: File = JsFuture::from(handle.get_file()).await?.unchecked_into();
     let buf = JsFuture::from(file.array_buffer()).await?;
@@ -294,8 +291,11 @@ async fn read_checked_bytes(parent: &FileSystemDirectoryHandle, name: &str, fail
 pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Lookup<String> {
     lookup_result(async {
         let name = text_leaf(path)?;
+        if fail_recovery_io(topic, path, RecoveryIo::ReadText) {
+            return Err(JsValue::from_str("injected OPFS read failure"));
+        }
         let Some(parent) = checked_parent(topic, path).await? else { return Ok(None) };
-        read_checked_bytes(&parent, name, fail_recovery_io(topic, path, RecoveryIo::ReadText)).await?
+        read_checked_bytes(&parent, name).await?
             .map(|bytes| String::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string())))
             .transpose()
     }.await)
@@ -304,10 +304,13 @@ pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Look
 pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
     lookup_result(async {
         text_leaf(path)?;
+        if fail_recovery_io(topic, path, RecoveryIo::ReadRecord) {
+            return Err(JsValue::from_str("injected OPFS read failure"));
+        }
         let Some(root) = checked_board_root(topic).await? else { return Ok(None) };
         let Some(parent) = checked_dir(&root, SYNC_DIR).await? else { return Ok(None) };
         let name = format!("{}.rec", riftpipe_core::sync::record_name(path));
-        let Some(bytes) = read_checked_bytes(&parent, &name, fail_recovery_io(topic, path, RecoveryIo::ReadRecord)).await? else { return Ok(None) };
+        let Some(bytes) = read_checked_bytes(&parent, &name).await? else { return Ok(None) };
         let (record, rest) = postcard::take_from_bytes::<DurablePath>(&bytes)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         if record.path != path || !rest.is_empty() {

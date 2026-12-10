@@ -75,10 +75,9 @@ where
             })
         }
     });
-    let promise: Promise = request
-        .call2(&locks, &lock_name(&topic).into(), &callback)?
-        .dyn_into()?;
-    JsFuture::from(promise).await?;
+    let promise = request.call2(&locks, &lock_name(&topic).into(), &callback)?;
+    // A same-origin iframe may return a promise from a different JS realm.
+    JsFuture::from(Promise::resolve(&promise)).await?;
     let value = result.borrow_mut().take();
     value.ok_or_else(|| error("recovery lock completed without running the operation"))
 }
@@ -1020,6 +1019,23 @@ mod tests {
         Ok(id)
     }
 
+    async fn assert_waiting_for_recovery_lock(locks: &JsValue, topic: &[u8; 32]) {
+        let query: Function = Reflect::get(locks, &"query".into())
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        let snapshot = JsFuture::from(Promise::resolve(&query.call0(locks).unwrap()))
+            .await
+            .unwrap();
+        let pending = js_sys::Array::from(&Reflect::get(&snapshot, &"pending".into()).unwrap());
+        assert!(
+            pending.iter().any(|entry| {
+                Reflect::get(&entry, &"name".into()).unwrap().as_string() == Some(lock_name(topic))
+            }),
+            "sibling must be queued while the recovery operation holds the lock"
+        );
+    }
+
     #[wasm_bindgen_test]
     async fn recovery_web_serializes_mark_mutations() {
         let topic = generate_secret();
@@ -1084,21 +1100,7 @@ mod tests {
         }));
         requested_rx.await.unwrap();
         let locks = Reflect::get(&nav, &"locks".into()).unwrap();
-        let query = Reflect::get(&locks, &"query".into())
-            .unwrap()
-            .dyn_into::<Function>()
-            .unwrap();
-        let snapshot = JsFuture::from(query.call0(&locks).unwrap().dyn_into::<Promise>().unwrap())
-            .await
-            .unwrap();
-        let pending = js_sys::Array::from(&Reflect::get(&snapshot, &"pending".into()).unwrap());
-        assert!(
-            pending.iter().any(
-                |entry| Reflect::get(&entry, &"name".into()).unwrap().as_string()
-                    == Some(lock_name(&topic))
-            ),
-            "B waits while A is between read and write"
-        );
+        assert_waiting_for_recovery_lock(&locks, &topic).await;
         release_tx.send(()).unwrap();
         a_done.await.unwrap();
         b_done.await.unwrap();
@@ -1350,7 +1352,7 @@ mod tests {
                 let visible = visible_rx.await.unwrap();
                 let writer = new_writer.clone();
                 let mut save = Box::pin(with_recovery_lock_in(
-                    locks,
+                    locks.clone(),
                     topic,
                     move |lock| async move {
                         Ok(lock
@@ -1368,6 +1370,7 @@ mod tests {
                     futures_util::poll!(&mut save).is_pending(),
                     "sibling cannot save while the projection owns the lane"
                 );
+                assert_waiting_for_recovery_lock(&locks, &topic).await;
                 release_tx.send(()).unwrap();
                 save.await.unwrap()
             };
