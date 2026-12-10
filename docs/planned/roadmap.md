@@ -383,9 +383,13 @@ over riftpipe's wasm file API). What remains:
   from webrtc-rs's 5s/25s/2s defaults) so a vanished direct peer is detected
   faster at the transport layer too. The transport is on webrtc-rs 0.21.3
   (tk_96205e6e, up from 0.17.3, whose DTLS/SCTP setup stalled after ICE in
-  ~1/3,500 connects). One upstream cost remains: the data channel opens
-  ~2.2 s into a connect, because it waits for the 1 s ICE keep-alive ticks
-  (webrtc-rs #986). A connect that still has no open channel 15 s after ICE
+  ~1/3,500 connects). Its driver sends the SCTP INIT and the channel's DCEP
+  open only at its next wake, which after ICE connects is the 1 s keep-alive
+  tick (webrtc-rs #986, no upstream fix yet), so the channel opened ~2.2 s
+  into a connect. `net::webrtc` now wakes the driver every 5 ms from ICE
+  connected until the channel opens (tk_adb7834f): over 1,000 connects on hal
+  the channel opens at p50 0.30 s (was 2.26 s), ~10 ms after DTLS connects.
+  A connect that still has no open channel 15 s after ICE
   connected fails, naming the ICE/DTLS/SCTP states (`CHANNEL_OPEN_DEADLINE`).
 - **Folder deletes sync** — *done.* `riftpipe_core::sync::SyncMsg` gained an
   APPENDED `StratDelete { path, ids, seen }` variant (wire index 7;

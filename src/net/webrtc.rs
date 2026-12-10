@@ -457,9 +457,9 @@ impl Peer {
 }
 
 /// Wake `pc`'s driver so it sends what its last event handling queued (webrtc-rs
-/// #986), changing nothing: of the connection's calls, only re-applying its own
-/// configuration reaches the driver and nothing else (it holds the ICE servers for
-/// the next gathering, and they are the same ones).
+/// #986). Re-applying the connection's own configuration is the one call that
+/// reaches the driver without changing anything: the driver keeps the ICE servers
+/// for the next gathering, and they are the same ones.
 async fn wake_driver(pc: &dyn PeerConnection) {
     let configuration = pc.get_configuration().await;
     let _ = pc.set_configuration(configuration).await;
