@@ -138,7 +138,7 @@ const WS_BOARD = "board";
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
 type BoardLinkNotice =
-  | { kind: "missing"; slug: string; clash: boolean }
+  | { kind: "missing"; slug: string | null; clash: boolean }
   | { kind: "ambiguous"; candidates: string[] }
   | { kind: "invalid" };
 
@@ -149,6 +149,7 @@ function boardLinkNoticeText(notice: BoardLinkNotice) {
   if (notice.kind === "ambiguous") {
     return <>This card link is ambiguous: its fingerprint matches {notice.candidates.join(", ")}. Choose the intended board from the board list.</>;
   }
+  if (notice.slug === null) return "You don't have this link's board on this device. Ask its owner for an invite.";
   const slug = <b class="missing-board-slug">{notice.slug}</b>;
   return notice.clash
     ? <>You don't have this link's board on this device: your board {slug} is a different one. Ask its owner for an invite.</>
@@ -632,10 +633,10 @@ export function App() {
     await refresh();
   };
 
-  /** `?b=<slug>` (or the All view, when the URL asks for it), replacing this entry (a `card` param
-   *  stays; a link in the hash is dropped). */
-  const replaceRoute = (slug: string) => {
-    const next: View = parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
+  /** `?b=<slug>` (or the All view, unless this is a fingerprint card link), replacing this
+   *  entry (a `card` param stays; a link in the hash is dropped). */
+  const replaceRoute = (slug: string, fingerprintLink = false) => {
+    const next: View = !fingerprintLink && parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
     history.replaceState(null, "", location.pathname + viewSearch(location.search, next));
     setView(next);
   };
@@ -762,7 +763,7 @@ export function App() {
     const fp = linkFingerprint(location.search);
     if (fp.kind === "invalid") return rejectCardLink({ kind: "invalid" });
     const hash = location.hash.slice(1);
-    if (hash) {
+    if (hash && fp.kind === "absent") {
       const topic = await linkTopic(hash);
       if (topic === null) {
         console.warn("the URL's #… isn't a board link; ignoring it");
@@ -791,17 +792,20 @@ export function App() {
     }
     const v = parseView(location.search);
     const fresh = loadList(kv);
-    // A card link names its board by slug and by fingerprint (`fp=`): the fingerprint wins, so another
-    // device's slug for the board, or a board of ours under the same slug, can't mislead (tk_3d6aad83).
-    const fromUrl = v?.kind === "board" ? linkedBoard(fresh, v.project, fp.kind === "valid" ? fp.value : null) : null;
+    // A fingerprint selects the board even when the sender's slug isn't valid here (e.g. MyBoard).
+    // Resolve before rewriting b= to the local slug and parsing the card ID (tk_3d6aad83).
+    const slug = v?.kind === "board" ? v.project : null;
+    const fromUrl = fp.kind === "valid" || slug !== null ? linkedBoard(fresh, slug, fp.kind === "valid" ? fp.value : null) : null;
     if (fromUrl?.kind === "ambiguous") {
       const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
         .map((b) => b.name ? `${b.name} (${b.slug})` : b.slug);
       return rejectCardLink({ kind: "ambiguous", candidates });
     }
     const named = fromUrl?.kind === "matched" ? fromUrl.entry : null;
-    if (v?.kind === "board" && fromUrl?.kind === "missing") {
-      setBoardLinkNotice({ kind: "missing", slug: v.project, clash: fromUrl.clash });
+    if (fromUrl?.kind === "missing") {
+      const notice = { kind: "missing", slug, clash: fromUrl.clash } as const;
+      if (slug === null) return rejectCardLink(notice);
+      setBoardLinkNotice(notice);
       // The last board opens instead, without the URL's card, fingerprint or view filter: they were the missing board's.
       const q = new URLSearchParams(location.search);
       if (q.has("card") || q.has(BOARD_FP_PARAM) || isFilterActive(parseFilterParams(location.search))) {
@@ -811,7 +815,7 @@ export function App() {
     }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
     if (target) {
-      replaceRoute(target.slug);
+      replaceRoute(target.slug, fp.kind === "valid");
       return { slug: target.slug, link: target.link };
     }
     if (hostsOwnBoard()) return "host";

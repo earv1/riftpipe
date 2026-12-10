@@ -54,11 +54,13 @@ code is what counts.
    - `fp` absent: the entry whose slug is `slug` (legacy behaviour), else none.
    - `fp` present but empty, not exactly 8 lowercase hex characters, or repeated (even with equal values): invalid
      link, no slug fallback and no board or card opened.
-   - `fp` given and exactly one entry has it: that entry, regardless of the slug.
+   - `fp` given and exactly one entry has it: that entry, even without a slug the browser accepts (`MyBoard`, for
+     example, is accepted by the CLI). Normalize the route to the matched local slug before opening the card.
    - `fp` given and several entries have it: **ambiguous**. Never pick an entry, even if its slug matches.
    - `fp` given and no entry has it: **none, even if an entry is named `slug`**: that entry is a different board.
      `clash: true` reports that case so the message can say so. A link with a fingerprint never falls back to the
-     name.
+     name. If the sender's slug is absent or invalid, an unmatched fingerprint shows a generic missing-board
+     notice and doesn't open the last board. Invites in the hash use the invite path only when `fp` is absent.
 4. **The address bar never keeps `fp`.** Once a link is resolved, the URL names the board by *this* device's slug
    (`?b=<local slug>&card=<id>`), as today. `viewSearch` always deletes `fp` (so it can't follow a board switch),
    and the missing-board branch drops it with the card. A reload or Back then resolves by slug, locally.
@@ -88,6 +90,8 @@ In particular, the `linkedBoard` recipe and original collision assertions in ste
 The smoke spec also seeds a collision in the local list and checks the candidate names and that nothing opens.
 `linkFingerprint` now distinguishes absent, valid, and invalid values. The source tests and smoke spec reject
 empty, malformed, and duplicate `fp` rather than relying on the old fallback in the recipes for steps 1, 3 and 4.
+Startup no longer requires `parseView` to recognize the sender's board view before looking up a valid `fp` (step 3).
+The smoke spec uses `MyBoard` and puts the same card ID on the last-opened board to exercise both outcomes.
 
 ## Rules for every worker (read first)
 

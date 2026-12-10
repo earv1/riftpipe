@@ -181,7 +181,30 @@ try {
     if (await b.locator(".drawer").count()) throw new Error("a drawer opened on B's own alpha");
   });
 
-  await step("8 a colliding fingerprint names the candidates and selects neither, even with a matching slug", async () => {
+  await step("8 a valid fingerprint resolves with a CLI-style slug; an unmatched one opens no same-ID card", async () => {
+    // B's own alpha (the last board) has another card with the exact ID from A's link.
+    await b.evaluate(async (id) => {
+      await globalThis.riftpipe.writeFile(`tickets/${id}/row.toml`, 'column = "Todo"\ndone = false\nposition = 2\n');
+      await globalThis.riftpipe.writeFile(`tickets/${id}/card.md`, "# Same ID on B's board\n");
+    }, idX);
+    await hasTitle(b, "Same ID on B's board");
+    await b.goto(`${base}?b=MyBoard&fp=${fpA}&card=${idX}`, { waitUntil: "load" });
+    await drawerShows(b, "x1");
+    await onBoard(b, "alpha-2");
+    await closeDrawer(b);
+
+    await b.selectOption(".board-select", "b:alpha");
+    await hasTitle(b, "Same ID on B's board");
+    const unknown = ["00000000", "11111111", "ffffffff"].find((fp) => fp !== fpA && fp !== fpB);
+    await b.goto(`${base}?b=MyBoard&fp=${unknown}&card=${idX}`, { waitUntil: "load" });
+    const notice = b.locator(".missing-board span");
+    await notice.waitFor({ timeout: TIMEOUT });
+    if (!(await notice.textContent())?.includes("don't have this link's board")) throw new Error("missing unmatched fingerprint message");
+    if (await boardFp(b) !== null || await b.locator(".drawer").count()) throw new Error("an unmatched fingerprint opened a board or card");
+    if (params(b).has("card") || params(b).has("fp")) throw new Error("card= or fp= kept for an unmatched fingerprint");
+  });
+
+  await step("9 a colliding fingerprint names the candidates and selects neither, even with a matching slug", async () => {
     const ctx = await browser.newContext();
     try {
       // Seed only the local list; no need to mint real boards with colliding topics.

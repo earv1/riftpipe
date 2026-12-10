@@ -269,7 +269,7 @@ Deno.test("linkedBoard — the fingerprint wins over the slug; no fingerprint, t
   assert.deepEqual(linkedBoard(l, "alpha", null), { kind: "matched", entry: l.boards[0] });
   assert.deepEqual(linkedBoard(l, "nope", null), { kind: "missing", clash: false });
   // Another device's slug for beta, or our slug for a different board: the fingerprint wins.
-  for (const slug of ["elsewhere", "alpha"]) {
+  for (const slug of ["elsewhere", "alpha", null]) {
     assert.deepEqual(linkedBoard(l, slug, "11111111"), { kind: "matched", entry: l.boards[1] });
   }
   assert.deepEqual(linkedBoard(l, "alpha", "33333333"), { kind: "missing", clash: true });

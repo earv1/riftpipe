@@ -136,13 +136,15 @@ type LinkedBoard =
 
 /** A card link matches by slug only without a fingerprint. Multiple fingerprint matches are
  *  ambiguous even when one candidate has the sender's slug, which is only a local label. */
-export function linkedBoard(l: BoardList, slug: string, fp: string | null): LinkedBoard {
-  const byName = bySlug(l, slug);
-  if (fp === null) return byName ? { kind: "matched", entry: byName } : { kind: "missing", clash: false };
+export function linkedBoard(l: BoardList, slug: string | null, fp: string | null): LinkedBoard {
+  if (fp === null) {
+    const entry = slug === null ? null : bySlug(l, slug);
+    return entry ? { kind: "matched", entry } : { kind: "missing", clash: false };
+  }
   const candidates = l.boards.filter((b) => boardFingerprint(b.topic) === fp);
   if (candidates.length > 1) return { kind: "ambiguous", candidates };
   if (candidates.length === 1) return { kind: "matched", entry: candidates[0] };
-  return { kind: "missing", clash: byName !== null };
+  return { kind: "missing", clash: slug !== null && bySlug(l, slug) !== null };
 }
 
 /** The slug a link proposes: `?b=` of `search` when valid, else `board-<topic.slice(0, 8)>`. */
