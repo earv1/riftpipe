@@ -245,8 +245,9 @@ export function createBoard(deps: BoardDeps) {
     const list = [...ids];
     const read = await mapLimited(list, READS_AT_ONCE, async (id) => {
       // As `archivedIds` and `allCards` decide it: an archived card is neither a card nor a leftover.
-      const archived = isValidId(id) && (await bfs.isFile(ap(id, "card.md")));
-      return { archived, ...(archived ? { card: null, leftover: false } : await readTicket(project, id, columns)) };
+      // Both read at once: under load each OPFS round trip can take 100+ ms.
+      const [archived, ticket] = await Promise.all([isValidId(id) && bfs.isFile(ap(id, "card.md")), readTicket(project, id, columns)]);
+      return archived ? { archived, card: null, leftover: false } : { archived, ...ticket };
     });
     const now = new Map(list.map((id, i) => [id, read[i]]));
     const archivedIds = new Set(loaded.archivedIds);
