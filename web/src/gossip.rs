@@ -1624,6 +1624,32 @@ pub(crate) fn device_gossip_agent(device: &riftpipe_core::identity::DeviceKey) -
     riftpipe_core::provenance::device_agent(&device.id(), crate::tree_sync::random_u64())
 }
 
+fn begin_compensating(
+    topic: [u8; 32], sy: &std::rc::Rc<SyncerCell>, on_merged: &dyn Fn(Change), grant: LateLockGrant,
+) {
+    let writes = {
+        let mut s = sy.borrow_mut();
+        s.set_compensator(true);
+        s.set_late_marks(load_late(&topic));
+        match grant {
+            LateLockGrant::Free => s.settle_late(),
+            // Another tab held it until now: its last records may not be in our docs.
+            LateLockGrant::AfterWait => s.settle_late_live(),
+        }
+        s.compensate_all()
+    };
+    if !persist_late(topic, sy) {
+        LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().extend(writes.into_iter().map(|(path, _)| path)));
+        return;
+    }
+    for (path, bytes) in writes {
+        let _ = land(topic, sy, on_merged, Applied {
+            change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path.clone()),
+        });
+        send_when_landed(topic, sy.clone(), None, path, Vec::new());
+    }
+}
+
 impl GossipTreeSync {
     pub fn new(
         mesh: Mesh,
@@ -1647,30 +1673,7 @@ impl GossipTreeSync {
             let (sy, on_merged, topic) = (syncer.clone(), on_merged.clone(), topic);
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(grant) = acquire_late_lock(topic).await else { return };
-                let writes = {
-                    let mut s = sy.borrow_mut();
-                    s.set_compensator(true);
-                    s.set_late_marks(load_late(&topic));
-                    match grant {
-                        LateLockGrant::Free => s.settle_late(),
-                        // Another tab held it until now: its last records may not be in our docs.
-                        LateLockGrant::AfterWait => s.settle_late_live(),
-                    }
-                    s.compensate_all()
-                };
-                if !persist_late(topic, &sy) {
-                    LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().extend(writes.into_iter().map(|(path, _)| path)));
-                    return;
-                }
-                for (path, bytes) in writes {
-                    let _ = land(
-                        topic,
-                        &sy,
-                        &*on_merged,
-                        Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path.clone()) },
-                    );
-                    send_when_landed(topic, sy.clone(), None, path, Vec::new());
-                }
+                begin_compensating(topic, &sy, &*on_merged, grant);
             });
         }
         mark_claimed_if_due(&auth, topic);
@@ -3825,6 +3828,85 @@ mod tests {
             "the compensation is released with its updated file");
         assert_eq!(load_late(&topic).marks[0].pending.len(), 1, "the in-memory marks were stored, not replaced");
         forget_late(&topic);
+    }
+
+    #[wasm_bindgen_test]
+    fn compensation_waits_for_the_record_in_replies_and_catchup() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, from_b) = late_board(topic);
+        for m in from_b {
+            receive_tracked(topic, &r, m); // marks decide, but nothing has written the OPFS record
+        }
+        r.borrow_mut().local_text("other.md", "another card\n");
+        let au = Auth::load(DeviceKey::from_seed(&[111; 32]), topic);
+        let batch = neighbor_up_catchup(&au, &r.borrow(), [7; 32]);
+        let paths: Vec<_> = batch.iter().filter_map(|(_, _, m)| match m {
+            MeshMsg::Sync(SyncMsg::TextDelta { path, .. }) => Some(path.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(paths, vec!["other.md"], "catch-up only sends the unrelated path");
+        let hello = SyncMsg::Hello { versions: Vec::new(), lww_versions: Vec::new() };
+        let results = receive_tracked(topic, &r, hello);
+        assert!(!results.iter().flat_map(|a| &a.replies).any(|m| m.path() == Some(LP)), "Hello replies wait");
+        forget_late(&topic);
+    }
+
+    #[wasm_bindgen_test]
+    fn retrying_a_mark_store_keeps_another_tabs_newer_marks() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, _) = late_board(topic);
+        let original_device = late_dev(113);
+        let other_device = late_dev(117);
+        let ours_device = late_dev(118);
+        let fill = fill_late_test_storage();
+        mark_revoked_in_store(topic, &r, ours_device);
+        let store = local_storage().unwrap();
+        for key in fill {
+            store.remove_item(&key).unwrap();
+        }
+        assert!(late_unsaved(&topic));
+        let mut sibling = riftpipe_core::sync::Syncer::new("sibling-tab");
+        sibling.set_late_marks(load_late(&topic));
+        sibling.mark_revoked(other_device);
+        assert!(store_late(&topic, sibling.late_marks()));
+        assert!(persist_late(topic, &r));
+        let devices: std::collections::BTreeSet<_> = load_late(&topic).marks.into_iter().map(|m| m.device).collect();
+        assert_eq!(devices, [original_device, other_device, ours_device].into_iter().collect());
+        forget_late(&topic);
+    }
+
+    #[wasm_bindgen_test]
+    async fn takeover_settles_pending_against_opfs_not_the_live_tab() {
+        for record_landed in [false, true] {
+            let topic = riftpipe_core::crypto::generate_secret();
+            let (old, from_b) = late_board(topic);
+            let tab = std::rc::Rc::new(SyncerCell::new(riftpipe_core::sync::Syncer::new("takeover")));
+            for msg in from_b {
+                let copy = postcard::from_bytes(&postcard::to_allocvec(&msg).unwrap()).unwrap();
+                tab.borrow_mut().receive(copy);
+                receive_tracked(topic, &old, msg);
+            }
+            let before = tab.borrow().durable(LP).unwrap();
+            let after = old.borrow().durable(LP).unwrap();
+            let (text, record) = if record_landed { ("hello world\n", &after) } else { ("world\n", &before) };
+            crate::opfs::write_path_in(&topic, LP, text.as_bytes()).await.unwrap();
+            crate::opfs::queue_record(topic, record);
+            crate::opfs::flush_records().await;
+
+            let writes = std::cell::RefCell::new(Vec::new());
+            begin_compensating(topic, &tab, &|c| writes.borrow_mut().push(c), LateLockGrant::AfterWait);
+            let state = tab.borrow().current_text_write(LP);
+            assert!(matches!(state.change, Some(Change::Write { bytes, .. }) if bytes == b"hello world\n"),
+                "the live tab resumes the undo immediately, landed={record_landed}");
+            if record_landed {
+                assert!(writes.borrow().is_empty(), "the old tab already wrote it");
+                assert_eq!(tab.borrow().durable(LP).unwrap(), after, "reuse the saved CRDT ops, not a second undo");
+            } else {
+                assert_eq!(writes.borrow().len(), 1, "recompute the lost undo now");
+            }
+            crate::opfs::flush_records().await;
+            forget_late(&topic);
+        }
     }
 
     /// A re-grant drops the device's mark from the store and from the compensator's syncer;

@@ -5122,6 +5122,62 @@ mod tests {
     }
 
     #[test]
+    fn compensation_waits_for_the_record_in_replies_and_catchup() {
+        let (mut founder, df, mut member, dm, dc, late_bin) = board_with_blocked_late_marks("late-record");
+        std::fs::remove_dir_all(&late_bin).unwrap();
+        let record = record_path(&df.join(SYNC_DIR), "card.md");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert!(!founder.full_state().iter().any(|m| m.path() == Some("card.md")), "catch-up waits");
+        let empty_hello = || SyncMsg::Hello { versions: Vec::new(), lww_versions: Vec::new() };
+        assert!(!founder.apply_and_persist(empty_hello(), &df).iter().any(|m| m.path() == Some("card.md")),
+            "Hello replies wait");
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "world\n", "direct reply waits too");
+
+        std::fs::remove_dir(&record).unwrap();
+        for m in founder.apply_and_persist(empty_hello(), &df) {
+            member.apply_and_persist(m, &dm);
+        }
+        assert!(record.is_file());
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello world\n");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[test]
+    fn restart_keeps_the_undo_in_a_file_written_with_a_user_edit() {
+        let (mut founder, df, mut member, dm, dc, late_bin) = board_with_blocked_late_marks("late-mixed-file");
+        founder.syncer.set_compensator(false);
+        hello_round(&mut founder, &df, &mut member, &dm);
+        let card = df.join("card.md");
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "world\n");
+        let record = record_path(&df.join(SYNC_DIR), "card.md");
+        let before = std::fs::read(&record).unwrap();
+        founder.syncer.set_compensator(true);
+        founder.settle_and_compensate(&df);
+        assert!(founder.late_unsaved);
+        std::fs::write(&card, "hello world\nmy work\n").unwrap();
+        std::fs::remove_dir_all(late_bin).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        founder.apply_and_persist(SyncMsg::Hello { versions: vec![], lww_versions: vec![] }, &df);
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "hello world\nmy work\n");
+        assert_eq!(late_file(&df).marks[0].pending.len(), 1, "the new record didn't land");
+        drop(founder);
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, before).unwrap();
+        // Seed needs the same trust log; otherwise it may treat the device as re-granted.
+        let mut restarted = restricted_peer(1);
+        restarted.seed(&df);
+        assert_eq!(std::fs::read_to_string(card).unwrap(), "hello world\nmy work\n");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[test]
     fn a_landed_compensation_leaves_no_pending_entry() {
         let (founder, df, _member, dm, _revokee, dc, _) = late_edit_then_revoke("late-landed");
         assert!(founder.syncer.late_marks().marks[0].pending.is_empty());
