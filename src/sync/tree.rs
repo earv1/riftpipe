@@ -558,6 +558,25 @@ impl TreePeer {
         self.mode() == AccessMode::LinkViewer && !self.me_authorized()
     }
 
+    /// Why this peer's local edits reach nobody right now, or `None` when they go out (as soon as
+    /// a neighbor is up): `"view-only"` (a link viewer, not a member: `sign_local` drops them),
+    /// `"not-approved"` (a board that takes only members' writes and this device isn't one: peers
+    /// drop them), `"no-key"` (a sealed board whose current epoch key this device doesn't hold:
+    /// `sign_local` holds them). Written to `.riftpipe-sync.json` as `blocked`.
+    pub fn write_block(&self) -> Option<&'static str> {
+        if self.view_only() {
+            return Some("view-only");
+        }
+        let mode = self.mode();
+        if mode.requires_signed_writes() && !self.me_authorized() {
+            return Some("not-approved");
+        }
+        if mode.seals_content() && !self.epochs.as_ref().is_some_and(|b| b.can_seal(&self.trust)) {
+            return Some("no-key");
+        }
+        None
+    }
+
     /// The dial moved since we last acted on it: log it once and return true.
     fn note_mode_change(&mut self) -> bool {
         let m = self.mode();
@@ -2699,6 +2718,32 @@ mod tests {
         std::fs::remove_dir_all(&df).ok();
     }
 
+    /// `write_block`: an open board's peer and an approved founder send; a restricted joiner
+    /// waiting for approval, a link viewer, and a member without the epoch key don't.
+    #[test]
+    fn write_block_names_why_local_edits_are_held() {
+        assert_eq!(TreePeer::new().write_block(), None, "open board, no identity");
+        assert_eq!(founder_peer().write_block(), None, "the founder holds epoch 1");
+        assert_eq!(restricted_peer(5).write_block(), Some("not-approved"));
+
+        let dl = dir("write-block-viewer");
+        let founder = viewer_founder();
+        let mut l = TreePeer::new();
+        for m in founder.auth_catchup() {
+            l.authorize_and_apply(m, &dl);
+        }
+        assert_eq!(l.mode(), AccessMode::LinkViewer);
+        assert_eq!(l.write_block(), Some("view-only"));
+
+        // Granted in the trust log, but nobody wrapped the epoch key to it yet.
+        let k = DeviceKey::from_seed(&[1u8; 32]);
+        let mut m = restricted_peer(2);
+        m.add_trust(k.genesis());
+        m.add_trust(k.grant(DeviceKey::from_seed(&[2u8; 32]).id(), Role::Member, [7u8; 16]));
+        assert_eq!(m.write_block(), Some("no-key"));
+        std::fs::remove_dir_all(&dl).ok();
+    }
+
     /// Pins `.riftpipe-auth.json`'s exact keys (top level, members, requests,
     /// myRequest), so no key material — `enc_pub`, a seed, a wrapped key — can
     /// slip into the machine-local snapshot unnoticed.
@@ -3569,6 +3614,7 @@ mod tests {
         let lock = crate::sync::control::lock_peer(&da).expect("free lock");
         std::fs::write(da.join(crate::sync::control::STATE_FILE), "{}\n").unwrap();
         std::fs::write(da.join(crate::sync::mesh::ENDPOINT_KEY_FILE), "00".repeat(32)).unwrap();
+        std::fs::write(da.join(crate::sync::status::SYNC_FILE), "{}\n").unwrap();
         // A normal sentinel file: once it lands on B, A's whole batch (which
         // included the dot-paths) has been processed.
         std::fs::write(da.join("board.md"), "# Board\n\n- Todo\n").unwrap();
@@ -3579,7 +3625,7 @@ mod tests {
             converge(
                 &da,
                 &db,
-                &[".site", "tickets/.hidden", ".riftpipe-peer.lock", ".riftpipe-auth.json", ".riftpipe-endpoint", "board.md"],
+                &[".site", "tickets/.hidden", ".riftpipe-peer.lock", ".riftpipe-auth.json", ".riftpipe-endpoint", ".riftpipe-sync.json", "board.md"],
                 || sentinel.is_file(),
             ),
         )
@@ -3591,6 +3637,7 @@ mod tests {
         assert!(!db.join(".riftpipe-peer.lock").exists(), "the peer lock must never sync");
         assert!(!db.join(".riftpipe-auth.json").exists(), "the auth snapshot must never sync");
         assert!(!db.join(".riftpipe-endpoint").exists(), "a joiner's endpoint key must never sync");
+        assert!(!db.join(".riftpipe-sync.json").exists(), "the sync file must never sync");
         drop(lock);
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();

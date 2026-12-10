@@ -831,12 +831,23 @@ pub async fn run(
     // Last-written `.riftpipe-auth.json` snapshot (unstamped), so we rewrite the
     // file only when it changed.
     let mut last_state = String::new();
+    // `.riftpipe-sync.json`: neighbors, last peer, held edits. The tracker holds the peer lock for
+    // the session and saves at once, before the slow `seed`, so a reader that sees the lock held
+    // never reads the previous session's file. Rewritten only when a field changes, and once more
+    // (state "stopped") when this loop ends, however it ends (Drop), before the lock goes.
+    let mut sync = crate::sync::status::SyncTracker::start(
+        dir,
+        crate::sync::control::lock_peer(dir),
+        crate::sync::control::unix_now_secs(),
+        book.seen().into_iter().max().unwrap_or(0),
+        peer.write_block(),
+    );
+    sync.save();
     // The snapshot describes THIS session: remove it however the loop ends
     // (signal, gossip stream end, error), so `riftpipe requests|members|approve`
     // don't read a dead peer's state. A crash leaves it behind, but also drops the
     // peer lock, which is how the CLI tells the leftover from a live peer.
-    let _peer_lock = crate::sync::control::lock_peer(dir); // dropped after the guard
-    let _state_guard = StateFileGuard(dir.to_path_buf());
+    let _state_guard = StateFileGuard(dir.to_path_buf()); // dropped before the tracker and its lock
 
     // Files that predate the session must be in the syncer BEFORE any
     // NeighborUp, or the full_state() catch-up broadcasts an empty tree
@@ -855,6 +866,9 @@ pub async fn run(
     } else {
         sync_state(peer, dir, &mut last_state);
     }
+    // `startup` may have minted the key or restored this device's trust.
+    sync.set_blocked(peer.write_block());
+    sync.save();
 
     // Backoff re-dial of the bootstrap + remembered peers on total neighbor
     // loss, and the `[mesh] status=...` breadcrumb the npm wrapper/CLI prints.
@@ -1023,6 +1037,8 @@ pub async fn run(
                 // Retry a failed auth.state save (cheap no-op when nothing changed).
                 peer.save_auth(dir);
                 sync_state(peer, dir, &mut last_state);
+                sync.set_blocked(peer.write_block());
+                sync.save();
             }
             // Total neighbor loss: re-dial the bootstrap + remembered peers with
             // backoff. iroh-gossip's own maintenance pass also re-Joins a topic's
@@ -1132,6 +1148,8 @@ pub async fn run(
                                 // snapshot didn't change), not on the next tick.
                                 if auth_msg {
                                     sync_state(peer, dir, &mut last_state);
+                                    sync.set_blocked(peer.write_block());
+                                    sync.save();
                                 }
                                 // Only a Hello straight from its sender says how that
                                 // neighbor compares to us: a relayed (swarm) one names
@@ -1165,6 +1183,8 @@ pub async fn run(
                         ever = true;
                         rejoin.on_neighbors(list.len(), now_ms());
                         report_status(&mut last_status, list.len(), ever);
+                        sync.on_neighbors(list.len(), crate::sync::control::unix_now_secs());
+                        sync.save();
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
@@ -1181,6 +1201,8 @@ pub async fn run(
                         out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
                         rejoin.on_neighbors(list.len(), now_ms());
                         report_status(&mut last_status, list.len(), ever);
+                        sync.on_neighbors(list.len(), crate::sync::control::unix_now_secs());
+                        sync.save();
                     }
                     Event::Lagged => {
                         if last_lag_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {

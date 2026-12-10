@@ -964,7 +964,7 @@ fn prepare_managed_board(
 
 async fn boards_run(args: &[String]) {
     use riftpipe::boards::cmd::{seal_list_links, write_run_status, BoardRunState, RunStatus, RUN_LOCK_FILE, RUN_STATUS_FILE};
-    use riftpipe::boards::list::{config_dir, list_path, BoardEntry, BoardList};
+    use riftpipe::boards::list::{config_dir, list_path, BoardList};
     use riftpipe::secrets::SEALED_PREFIX;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -981,8 +981,9 @@ async fn boards_run(args: &[String]) {
         let _ = std::fs::create_dir_all(parent);
     }
     // Held for the whole run (the kernel drops it however we exit): one `boards run` per config
-    // dir, and `boards status` reads a live run from it — no heartbeat rewrites.
-    let _run_lock = match riftpipe::sync::control::hold_lock(&config_dir().join(RUN_LOCK_FILE)) {
+    // dir, and `boards status` reads a live run from it — no heartbeat rewrites. Retried for a
+    // second: `boards alive` and riftboard probe it.
+    let _run_lock = match riftpipe::sync::control::hold_lock_retrying(&config_dir().join(RUN_LOCK_FILE)) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             let pid = std::fs::read_to_string(&status_path)
@@ -1001,8 +1002,9 @@ async fn boards_run(args: &[String]) {
     let mut last_status = Vec::new();
 
     let status = Arc::new(Mutex::new(RunStatus::default()));
-    let mut running: HashMap<String, (BoardEntry, tokio::sync::oneshot::Sender<()>)> =
-        HashMap::new();
+    let mut running: HashMap<String, RunningBoard> = HashMap::new();
+    // Threads of boards stopped because the list changed, until they end.
+    let mut stopping: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut warned_empty = false;
     // Boards that couldn't be prepared, with the reason last printed (printed once per reason).
@@ -1017,26 +1019,18 @@ async fn boards_run(args: &[String]) {
         {
             tokio::select! {
                 _ = tick.tick() => {}
-                _ = tokio::signal::ctrl_c() => {
-                    let _ = std::fs::remove_file(&status_path);
-                    std::process::exit(0);
-                }
-                _ = sigterm.recv() => {
-                    let _ = std::fs::remove_file(&status_path);
-                    std::process::exit(0);
-                }
+                _ = tokio::signal::ctrl_c() => break,
+                _ = sigterm.recv() => break,
             }
         }
         #[cfg(not(unix))]
         {
             tokio::select! {
                 _ = tick.tick() => {}
-                _ = tokio::signal::ctrl_c() => {
-                    let _ = std::fs::remove_file(&status_path);
-                    std::process::exit(0);
-                }
+                _ = tokio::signal::ctrl_c() => break,
             }
         }
+        stopping.retain(|t| !t.is_finished());
 
         let lp = list_path();
         match BoardList::load(&lp) {
@@ -1053,15 +1047,16 @@ async fn boards_run(args: &[String]) {
 
                 let to_stop: Vec<String> = running
                     .iter()
-                    .filter(|(slug, (cur, _))| match list.get(slug) {
-                        Some(next) => entry_without_name(next) != entry_without_name(cur),
+                    .filter(|(slug, cur)| match list.get(slug) {
+                        Some(next) => entry_without_name(next) != entry_without_name(&cur.entry),
                         None => true,
                     })
                     .map(|(slug, _)| slug.clone())
                     .collect();
                 for slug in to_stop {
-                    if let Some((_, stop_tx)) = running.remove(&slug) {
-                        let _ = stop_tx.send(());
+                    if let Some(board) = running.remove(&slug) {
+                        let _ = board.stop.send(());
+                        stopping.push(board.thread);
                     }
                     status.lock().unwrap().boards.remove(&slug);
                 }
@@ -1116,8 +1111,8 @@ async fn boards_run(args: &[String]) {
                         .spawn(move || {
                             board_thread(thread_entry, thread_opts, stop_rx, thread_status)
                         }) {
-                        Ok(_) => {
-                            running.insert(slug, (entry, stop_tx));
+                        Ok(thread) => {
+                            running.insert(slug, RunningBoard { entry, stop: stop_tx, thread });
                         }
                         Err(e) => {
                             eprintln!("[boards] {slug}: failed to spawn thread: {e}");
@@ -1136,6 +1131,37 @@ async fn boards_run(args: &[String]) {
         // Only when a board's state changed: an idle run writes nothing. A failed write is
         // retried on the next tick.
         let _ = write_run_status(&status_path, &mut status.lock().unwrap(), &mut last_status, unix_now_secs());
+    }
+    // Ctrl-C or SIGTERM.
+    stop_boards(running, stopping).await;
+    let _ = std::fs::remove_file(&status_path);
+    std::process::exit(0);
+}
+
+/// A board `boards run` started: its list entry, the sender that stops its session, its thread.
+struct RunningBoard {
+    entry: riftpipe::boards::list::BoardEntry,
+    stop: tokio::sync::oneshot::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// How long `boards run`, on Ctrl-C or SIGTERM, waits for its boards' sessions to end.
+const BOARDS_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `boards run` got Ctrl-C or SIGTERM: stop every board and wait (up to [`BOARDS_STOP_WAIT`]) for
+/// their threads (`threads`: those already told to stop), so each session writes "stopped" to its
+/// `.riftpipe-sync.json` while it still holds its peer lock.
+async fn stop_boards(
+    running: std::collections::HashMap<String, RunningBoard>,
+    mut threads: Vec<std::thread::JoinHandle<()>>,
+) {
+    for board in running.into_values() {
+        let _ = board.stop.send(());
+        threads.push(board.thread);
+    }
+    let deadline = tokio::time::Instant::now() + BOARDS_STOP_WAIT;
+    while threads.iter().any(|t| !t.is_finished()) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 

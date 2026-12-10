@@ -5,6 +5,7 @@
 //!   auth_store persisted trust log + epoch announces of a restricted board (.riftpipe-sync/<board>/auth.state)
 //!   backing   where a resource's bytes live: file vs. in-memory (§17.5)
 //!   control   live admin commands (revoke/grant) for a running mesh peer, via <dir>/.riftpipe-control
+//!   status    <dir>/.riftpipe-sync.json: a mesh session's neighbors, last peer, held edits
 //!   manifest  riftpipe.toml: glob -> algorithm (§17)
 //!   workspace a folder of resources, each bound to a SyncStrategy + backing (§17)
 //!   folder    multiplexed reconnecting session: many resources over one link
@@ -32,6 +33,7 @@ pub mod manifest;
 pub mod mesh;
 pub mod mirror;
 pub mod pipe;
+pub mod status;
 pub mod strategy;
 pub mod tree;
 pub mod workspace;

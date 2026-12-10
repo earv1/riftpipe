@@ -14,6 +14,7 @@ use std::time::Duration;
 use riftpipe::net::pkarr_relay::LocalPkarrRelay;
 use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, DiscoveryMode};
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
+use riftpipe::sync::status::read_sync_status;
 use riftpipe::sync::tree::TreePeer;
 use riftpipe_core::reconnect::PeerBook;
 
@@ -52,6 +53,7 @@ async fn native_peers_converge_over_gossip_mesh() {
         addr
     };
     assert!(!host_addr.addrs.is_empty(), "host never got a dialable address");
+    let ep_a = host.endpoint().clone();
 
     // A has a file before B arrives (NeighborUp catch-up must ship it) …
     std::fs::create_dir_all(da.join("tickets/tk_1")).unwrap();
@@ -96,7 +98,52 @@ async fn native_peers_converge_over_gossip_mesh() {
         "B's structural file arrives on A via LWW",
     );
 
+    // Both sessions record their neighbor in `.riftpipe-sync.json` …
+    fn connected(d: &std::path::Path) -> bool {
+        read_sync_status(d).is_some_and(|s| {
+            s.state == "connected" && s.peers >= 1 && s.connected_since.is_some() && s.blocked.is_none()
+        })
+    }
+    tokio::time::timeout(BUDGET, async {
+        while !(connected(&da) && connected(&db)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both .riftpipe-sync.json say connected");
+
+    // … and leave it alone while nothing changes: the once-a-second control tick doesn't rewrite it.
+    let snapshot = |d: &std::path::Path| {
+        let f = d.join(riftpipe::sync::status::SYNC_FILE);
+        (std::fs::metadata(&f).and_then(|m| m.modified()).unwrap(), std::fs::read(&f).unwrap())
+    };
+    let (idle_a, idle_b) = (snapshot(&da), snapshot(&db));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(snapshot(&da) == idle_a && snapshot(&db) == idle_b, "an idle session rewrote .riftpipe-sync.json");
+
+    // A session that ends says so, with when it last had a peer …
     a_task.abort();
+    let _ = a_task.await;
+    ep_a.close().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !read_sync_status(&da).is_some_and(|s| s.state == "stopped" && s.peers == 0 && s.last_peer_at.is_some()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("A's .riftpipe-sync.json says stopped once its session ended");
+
+    // … and the peer it left behind is reconnecting, since when it last had one.
+    tokio::time::timeout(BUDGET, async {
+        while !read_sync_status(&db).is_some_and(|s| {
+            s.state == "reconnecting" && s.peers == 0 && s.connected_since.is_none() && s.last_peer_at.is_some()
+        }) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("B's .riftpipe-sync.json says reconnecting once A left");
+
     b_task.abort();
     std::fs::remove_dir_all(&da).ok();
     std::fs::remove_dir_all(&db).ok();
