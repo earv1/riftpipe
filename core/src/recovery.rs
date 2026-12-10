@@ -33,7 +33,8 @@
 //! `EmptyUntracked` is a checked zero-byte file with no live text or active tomb. It can coexist
 //! with an empty-op Restore record. Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as
 //! file-only operations: no record or journal changes and no publishable ops. Keep the Restore
-//! history; typing at that base inserts, never deletes unseen text.
+//! history; typing at that base inserts, never deletes unseen text. A checked empty file
+//! overrules a replayed Delete only if every deletion ID is already superseded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;

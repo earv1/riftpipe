@@ -2308,6 +2308,13 @@ impl Syncer {
                 {
                     return Err("message is not an admitted mutation for this text path".into());
                 }
+                // A checked empty file counts as a live checkout for replayed Delete IDs,
+                // but has no document to advertise or persist.
+                if let (VisibleBase::EmptyUntracked, SyncMsg::Delete { ids, .. }) = (&visible, &msg) {
+                    if let Some(restore) = scratch.superseding_restore(path, ids) {
+                        return Ok(TextDraft::Unchanged { replies: vec![restore] });
+                    }
+                }
                 let applied = scratch.receive_inner(msg, &|_| false);
                 replies = applied.replies;
                 // A failed decoder can leave scratch partially changed. Do not persist it.
@@ -2817,6 +2824,12 @@ impl Syncer {
         self.tombs.insert(path.to_string(), Tomb { t, doc: None, img, pending: None, pending_rounds: 0 });
     }
 
+    fn superseding_restore(&self, path: &str, ids: &[u64]) -> Option<SyncMsg> {
+        let superseded = self.superseded.get(path)?;
+        (!ids.is_empty() && ids.iter().rev().take(TREE_DELETION_IDS_CAP).all(|id| superseded.contains(id)))
+            .then(|| SyncMsg::Restore { path: path.into(), ids: superseded.clone() })
+    }
+
     /// `path`'s `Delete`; the caller ensures `path` is tombstoned.
     fn tomb_msg(&self, path: &str) -> SyncMsg {
         delete_msg(path, &self.tombs.get(path).expect("tomb_msg of a tombstoned path").t)
@@ -2970,11 +2983,12 @@ impl Syncer {
             || self.lww.contains_key(&path)
             || self.images.contains_key(&path)
             || self.records.contains_key(&path);
-        let sup = self.superseded.get(&path).cloned().unwrap_or_default();
-        if live && ids.iter().all(|id| sup.contains(id)) {
-            let mut replies = vec![SyncMsg::Restore { path: path.clone(), ids: sup }];
-            replies.extend(self.full_msgs(&path));
-            return Applied { replies, ..Default::default() };
+        if live {
+            if let Some(restore) = self.superseding_restore(&path, &ids) {
+                let mut replies = vec![restore];
+                replies.extend(self.full_msgs(&path));
+                return Applied { replies, ..Default::default() };
+            }
         }
 
         // Never held (or no longer): remember the tombstone, leave the disk alone.

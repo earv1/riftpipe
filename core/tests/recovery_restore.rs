@@ -263,6 +263,44 @@ mod journal {
     }
 
     #[test]
+    fn replayed_delete_leaves_checked_empty_file_after_restore() {
+        let (mut plain, mut a, _) = deleted();
+        let old_delete = plain.full_state().into_iter().find(|m| matches!(m, SyncMsg::Delete { .. })).unwrap();
+        let (restore, _) = rebirth(&plain, &mut a);
+        plain.receive(copy_msg(&restore));
+        assert!(plain.local_text(PATH, "").is_none());
+        let ordinary = plain.receive(copy_msg(&old_delete));
+        assert!(ordinary.change.is_none() && ordinary.save.is_none() && !plain.is_tombstoned(PATH));
+        let (syncer, _, _) = deleted();
+        let mut journaled = Receiver::new(syncer);
+        journaled.receive(restore);
+        let record = journaled.syncer.durable(PATH).unwrap();
+        let draft = |base, msg| {
+            journaled
+                .syncer
+                .draft_text(PATH, base, DraftTextInput::Admitted(msg), &BTreeMap::new(), false, [11; 16])
+                .unwrap()
+        };
+        let TextDraft::Unchanged { replies } = draft(VisibleBase::EmptyUntracked, copy_msg(&old_delete)) else {
+            panic!("replayed Delete must not reserve or remove the checked empty file");
+        };
+        assert!(matches!(replies.as_slice(), [SyncMsg::Restore { .. }]), "only metadata is sent, no text ops");
+        assert_eq!(journaled.syncer.durable(PATH).as_ref(), Some(&record));
+        assert!(
+            matches!(draft(VisibleBase::Missing, copy_msg(&old_delete)), TextDraft::Planned(_)),
+            "without a file the ordinary Syncer keeps the Delete"
+        );
+        let SyncMsg::Delete { path, mut ids, seen, origin, vv, version } = old_delete else { unreachable!() };
+        ids.push(ids[0].wrapping_add(1));
+        assert!(
+            matches!(
+                draft(VisibleBase::EmptyUntracked, SyncMsg::Delete { path, ids, seen, origin, vv, version }),
+                TextDraft::Planned(_)
+            ),
+            "a Delete with a new ID is not an old replay"
+        );
+    }
+    #[test]
     fn committed_restore_allows_file_only_empty_create() {
         let (mut plain, mut a, _) = deleted();
         let (restore, _) = rebirth(&plain, &mut a);
