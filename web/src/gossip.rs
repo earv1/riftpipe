@@ -4120,6 +4120,45 @@ mod tests {
         (r, late_full(&b))
     }
 
+    #[wasm_bindgen_test]
+    async fn recovery_web_takeover_missing_vs_error() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (old, relay) = late_board(topic);
+        for msg in relay { receive_tracked(topic, &old, msg); }
+        assert!(load_late(&topic).marks[0].pending.len() == 1);
+        drop(old);
+        let takeover = Rc::new(SyncerCell::new(riftpipe_core::sync::Syncer::new("takeover")));
+        begin_compensating(topic, &takeover, &|_| {}, LateLockGrant::AfterWait).await;
+        assert!(takeover.borrow().durable(LP).is_some(), "confirmed Missing must recover exact first-card operations without a relay resend");
+    }
+
+    #[wasm_bindgen_test]
+    fn recovery_web_equal_bytes_wait_for_ops() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, relay) = late_board(topic);
+        for msg in relay { receive_tracked(topic, &r, msg); }
+        let au = Auth::load(DeviceKey::from_seed(&[111; 32]), topic);
+        let messages = neighbor_up_catchup(&au, &r.borrow(), [7; 32]);
+        assert!(!messages.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { versions, .. }) if versions.iter().any(|(p, _)| p == LP))),
+            "Hello advertises undo operations before the canonical record is written");
+    }
+
+    #[wasm_bindgen_test]
+    fn recovery_web_file_failure_keeps_teammate_text() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, relay) = late_board(topic);
+        let mut teammate = riftpipe_core::sync::Syncer::new("teammate");
+        for msg in relay { teammate.receive(msg); }
+        teammate.local_text(LP, "world from teammate\n");
+        for msg in late_full(&teammate) { receive_tracked(topic, &r, msg); }
+        // An installation failure leaves no saved edit base in the old driver.
+        hold_late_write(topic, LP.into(), None);
+        assert!(edit_held_text(topic, &r, LP, "hello world\nmy work\n"));
+        let change = r.borrow().current_text_write(LP).change.unwrap();
+        assert!(matches!(change, Change::Write { bytes, .. } if bytes.windows(8).any(|b| b == b"teammate")),
+            "a save based on the old visible file must not delete the teammate's unseen text");
+    }
+
     fn forget_late(topic: &[u8; 32]) {
         local_storage().unwrap().remove_item(&late_store_key(topic)).unwrap();
         LATE_UNSAVED.with(|u| u.borrow_mut().remove(topic));
