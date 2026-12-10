@@ -1564,6 +1564,7 @@ impl GossipTreeSync {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
                         let direct = m.scope.is_direct();
+                        let from_host = direct && bootstrap == Some(m.delivered_from);
                         // Open the sealed frame (an outsider's or a corrupt frame
                         // won't decrypt — drop it). Then plain frames pass through
                         // and chunk frames buffer until whole.
@@ -1616,14 +1617,17 @@ impl GossipTreeSync {
                                     let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
                                     if let Some(c) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c);
-                                        // An admitted peer's direct digest says we have the state it
-                                        // advertised. Wait for those merges to land before telling JS.
-                                        if !c.they_ahead && !catch_up_scheduled {
+                                        // A joiner's digest cannot tell us what the ticket's host
+                                        // holds; only the host's direct, admitted Hello can do so.
+                                        if from_host && !catch_up_scheduled && sy.borrow().has_caught_up_to(c) {
                                             catch_up_scheduled = true;
                                             let catch_up = catch_up.clone();
+                                            let syncer = Rc::downgrade(&sy);
                                             crate::opfs::after_writes_settle(topic, move || {
-                                                // A switched-away session must not announce catch-up.
-                                                if let Some(caught_up) = catch_up.upgrade() {
+                                                // A switched-away session or a merge parked while the
+                                                // disk caught up must not announce catch-up.
+                                                if let (Some(caught_up), Some(syncer)) = (catch_up.upgrade(), syncer.upgrade()) {
+                                                    if !syncer.borrow().has_caught_up_to(c) { return; }
                                                     caught_up.set(true);
                                                     dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&topic));
                                                 }

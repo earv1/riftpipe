@@ -1,0 +1,57 @@
+// The host has real columns but is offline until two fresh joiners have synced
+// with each other. Their agreement must not make the fallback columns editable.
+import assert from "node:assert/strict";
+import { launchBrowser, openBoard } from "./boards.mjs";
+
+const url = new URL(`http://127.0.0.1:${process.env.PORT || 8131}/`);
+url.searchParams.set("discovery", "both");
+if (process.env.RIFTPIPE_IROH_PKARR) url.searchParams.set("pkarr", process.env.RIFTPIPE_IROH_PKARR);
+const boardMd = "# My Board\n\n- Backlog\n- Done\n";
+const seedId = "tk_seed0001";
+const browser = await launchBrowser();
+try {
+  const owner = await browser.newContext();
+  let host = await owner.newPage();
+  await host.goto(url.href);
+  await openBoard(host);
+  await host.evaluate((md) => globalThis.riftpipe.writeFile("board.md", md), boardMd);
+  await host.waitForFunction(() => parseInt(globalThis.riftpipe.boardLink()?.slice(128, 130) ?? "0", 16) > 0);
+  const ticket = await host.evaluate(() => globalThis.riftpipe.boardLink());
+  await host.close(); // retain this owner's identity and OPFS, but no peer can fetch its board.md yet
+
+  const join = async () => {
+    const pg = await (await browser.newContext()).newPage();
+    await pg.goto(`${url.href}#${ticket}`);
+    return pg;
+  };
+  const [a, b] = await Promise.all([join(), join()]);
+  for (const pg of [a, b]) {
+    await pg.waitForFunction(() => globalThis.riftpipe?.meshStatus().peers === 1 && globalThis.riftpipe.meshStats().aeSent >= 2, null, { timeout: 60000 });
+  }
+  await a.evaluate(async (id) => {
+    await globalThis.riftpipe.writeFile(`tickets/${id}/card.md`, "# Early card\n");
+    await globalThis.riftpipe.writeFile(`tickets/${id}/row.toml`, 'column = "Done"\ndone = true\nposition = 1\n');
+  }, seedId);
+  await b.waitForSelector('section[data-column="Done"] .card .title-link:text("Early card")');
+  for (const pg of [a, b]) {
+    assert.equal(await pg.locator(".add-card input").count(), 0, "a joiner's Hello cannot enable Add card");
+    assert.equal(await pg.evaluate(() => globalThis.riftpipe.meshCaughtUpTopic()), undefined, "no host confirmation yet");
+  }
+  console.log("PASS: peer-only catch-up leaves both fresh joiners unable to add");
+
+  // Reopen the original host on the same topic. Its real columns now arrive.
+  host = await owner.newPage();
+  await host.goto(url.href);
+  await openBoard(host);
+  for (const pg of [a, b]) {
+    await pg.waitForSelector('section[data-column="Backlog"] .add-card input');
+    assert.equal(await pg.locator('section[data-column="Todo"] .add-card input').count(), 0);
+  }
+  const input = b.locator('section[data-column="Backlog"] .add-card input');
+  await input.fill("After host sync");
+  await input.press("Enter");
+  await a.waitForSelector('section[data-column="Backlog"] .card .title-link:text("After host sync")');
+  console.log("PASS: host board.md enables Add card in Backlog on both joiners");
+} finally {
+  await browser.close();
+}

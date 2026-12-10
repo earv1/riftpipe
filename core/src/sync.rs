@@ -1179,6 +1179,11 @@ impl Syncer {
         msgs
     }
 
+    /// A peer has nothing newer for us, and no failed path was skipped by the digest comparison.
+    pub fn has_caught_up_to(&self, cmp: HelloCmp) -> bool {
+        !cmp.they_ahead && self.parked.is_empty()
+    }
+
     /// Paths whose full-resync retry budget is exhausted — parked until a merge
     /// for them succeeds. Sorted for stable reporting. Core is no-I/O, so the
     /// driver (which owns stderr/metrics) turns a newly-parked path into a
@@ -4157,6 +4162,8 @@ mod tests {
 
         let cmp = dst.compare_hello(&src.hello()).unwrap();
         assert!(!cmp.they_ahead, "a parked path is ignored by compare_hello");
+        assert!(!dst.has_caught_up_to(cmp), "an ignored path never confirms catch-up");
+        assert!(src.has_caught_up_to(src.compare_hello(&src.hello()).unwrap()));
     }
 
     #[test]

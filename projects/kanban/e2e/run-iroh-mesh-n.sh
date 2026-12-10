@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # N-browser gossip mesh (default PEERS=5) — staged joins + live edits, no
 # reload crutch. See iroh-mesh-n.mjs.
+# Pass --two-joiners for the separate host catch-up gate regression.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT"
@@ -23,8 +24,13 @@ if ! kill -0 "$PREVIEW" 2>/dev/null || ! curl -fsS "http://127.0.0.1:$PORT/" >/d
   exit 1
 fi
 
-echo "== ${PEERS:-5} browsers over the gossip mesh =="
-( cd projects/kanban/e2e && PORT=$PORT PEERS="${PEERS:-5}" node iroh-mesh-n.mjs )
+if [ "${1:-}" = --two-joiners ]; then
+  echo "== two joiners wait for the ticket host =="
+  ( cd projects/kanban/e2e && PORT=$PORT node mesh-join-columns.mjs )
+else
+  echo "== ${PEERS:-5} browsers over the gossip mesh =="
+  ( cd projects/kanban/e2e && PORT=$PORT PEERS="${PEERS:-5}" node iroh-mesh-n.mjs )
+fi
 RESULT=$?
 echo "== exit: $RESULT =="
 exit $RESULT
