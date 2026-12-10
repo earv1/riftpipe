@@ -317,6 +317,13 @@ The record is one per board, keyed by `derive_key(…, board secret)` and sealed
 under another derived key, so only link holders can find or read it. Every
 member signs with the shared key.
 
+The pkarr HTTP relays are the primary path. `--direct-dht` adds a best-effort
+path: on lossy UDP networks too few nodes may store the record for a reader to
+find it. Native peers log `stored_at` on each direct publish and retry with
+backoff when fewer than three nodes acknowledge it, without requiring the
+relays to wait for a successful DHT write. Keep the relays enabled for
+reliable discovery.
+
 ```mermaid
 sequenceDiagram
     autonumber

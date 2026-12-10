@@ -93,8 +93,8 @@ export function loadList(kv: KV): BoardList {
   return parseList(kv.getItem(BOARD_LIST_KEY));
 }
 
-export function saveList(kv: KV, l: BoardList): void {
-  kv.setItem(BOARD_LIST_KEY, JSON.stringify(l));
+export function saveList<T>(kv: { setItem(k: string, v: string): T }, l: BoardList): T {
+  return kv.setItem(BOARD_LIST_KEY, JSON.stringify(l));
 }
 
 /** Move `BOARD_LIST_KEY` from `from` to `to` when `to` has none and `from` has one; only removes

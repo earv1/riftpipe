@@ -58,11 +58,13 @@ sense to do it, not strict priority.
      IP-only dial, without waiting for its handshake to time out. It waits only
      while a board backend is active and only during the quick retry window, so
      a later dial can refresh other address lookup services.
-   - **Backends:** pkarr relays over HTTP on both platforms (defaults
-     `pkarr.pubky.app`, `relay.pkarr.org` — DHT-backed, not n0; `--pkarr-relay
-     <url>|none`), plus — opt-in, native only — a client-only BitTorrent-DHT
-     node (`--direct-dht`: random UDP port, public bootstrap hosts, deny-all
-     request filter, started off the async workers). `riftpipe pkarr-relay` is a tiny
+   - **Backends:** pkarr relays are the primary path on both platforms (HTTP,
+     defaults `pkarr.pubky.app`, `relay.pkarr.org` — DHT-backed, not n0;
+     `--pkarr-relay <url>|none`). `--direct-dht` adds a best-effort native
+     BitTorrent-DHT client (random UDP port, public bootstrap hosts, deny-all
+     request filter, started off the async workers). It logs the number of nodes
+     that acknowledged each put and retries with backoff below three.
+     `riftpipe pkarr-relay` is a tiny
      in-memory relay for tests and self-hosting. No wire, ticket or
      `PROTOCOL_VERSION` change: the record is out-of-band (`RECORD_VERSION` 1,
      layout pinned by a test).
