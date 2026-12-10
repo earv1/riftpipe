@@ -134,7 +134,7 @@ type ProjCard = Card & { project: string; key: string; readonly: boolean; lostCo
 const WS_BOARD = "board";
 
 /** A request to the Add-board dialog: a link and a label to start from; `resolve` (startup: a
- *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
+ *  route-bound invite) gets the added slug, or null when the dialog is abandoned. */
 type AddBoardRequest = { link: string; slug: string; error?: string; resolve?: (slug: string | null) => void; isCurrent?: () => boolean };
 
 type BoardRoute = { key: string; pending: boolean };
@@ -696,14 +696,15 @@ export function App() {
 
   // ── Add board (a link from someone else) ──
   const [addBoardReq, setAddBoardReq] = createSignal<AddBoardRequest | null>(null);
-  const [addBoardSaving, setAddBoardSaving] = createSignal(false);
-  const cancelAddBoard = (req: AddBoardRequest): boolean => {
-    if (addBoardSaving() || addBoardReq() !== req) return false;
+  const [savingBoardRequest, setSavingBoardRequest] = createSignal<AddBoardRequest | null>(null);
+  const dismissAddBoard = (req: AddBoardRequest, slug: string | null = null): boolean => {
+    if (addBoardReq() !== req) return false;
     setAddBoardReq(null);
-    req.resolve?.(null);
+    req.resolve?.(slug);
     return true;
   };
-  /** The Add-board dialog, prefilled; resolves to the slug added, or null when cancelled. */
+  const cancelAddBoard = (req: AddBoardRequest) => savingBoardRequest() !== req && dismissAddBoard(req);
+  /** The Add-board dialog, prefilled; resolves to the slug added, or null when dismissed without opening it. */
   const askAddBoard = (route: BoardRoute, link: string, slug: string, error?: string) =>
     new Promise<string | null>((resolve) => {
       setBoard("loaded", true); // the dialog shows over the (empty) page, not the loading screen
@@ -977,6 +978,9 @@ export function App() {
     if (currentRoute?.pending && currentRoute.key === key) return boardChain.then(() => {});
     const route: BoardRoute = { key, pending: true };
     currentRoute = route;
+    // Free the old route's dialog wait. If it started a save, that write still runs.
+    const req = addBoardReq();
+    if (req?.isCurrent?.() === false) dismissAddBoard(req);
     return inBoardOrder(async () => {
       try {
         if (isCurrentRoute(route)) await applyRoute(route);
@@ -1480,20 +1484,18 @@ export function App() {
             <AddBoardDialog
               request={req}
               isCurrent={isCurrent}
-              saving={addBoardSaving()}
+              saving={savingBoardRequest() === req}
               add={async (link, slug) => {
-                setAddBoardSaving(true);
+                setSavingBoardRequest(req);
                 try {
                   return await addBoardFromLink(link, slug, isCurrent);
                 } finally {
-                  setAddBoardSaving(false);
+                  if (savingBoardRequest() === req) setSavingBoardRequest(null);
                 }
               }}
               propose={proposedLabel}
               onAdded={(slug) => {
-                setAddBoardReq(null);
-                if (req.resolve) req.resolve(slug);
-                else void switchBoard(slug);
+                if (dismissAddBoard(req, slug) && !req.resolve) void switchBoard(slug);
               }}
               onSwitch={(slug) => {
                 const current = isCurrent();
@@ -2218,6 +2220,13 @@ function AddBoardDialog(props: {
   const [slug, setSlug] = createSignal(props.request.slug);
   const [error, setError] = createSignal(props.request.error ?? "");
   const [known, setKnown] = createSignal<string | null>(null);
+  const [saveStalled, setSaveStalled] = createSignal(false);
+  createEffect(() => {
+    setSaveStalled(false);
+    if (!props.saving) return;
+    const timer = setTimeout(() => setSaveStalled(true), 10_000);
+    onCleanup(() => clearTimeout(timer));
+  });
   let labelEdited = false;
   const onLink = async (v: string) => {
     if (routeBound) return;
@@ -2277,6 +2286,10 @@ function AddBoardDialog(props: {
           <button type="submit" disabled={props.saving}>Add board</button>
           <button type="button" class="add-board-cancel" disabled={props.saving} onClick={() => props.onCancel()}>Cancel</button>
         </div>
+        <Show when={saveStalled()}>
+          <p role="status">Saving…</p>
+          <button type="button" onClick={() => location.reload()}>Reload</button>
+        </Show>
       </form>
     </>
   );

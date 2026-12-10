@@ -48,6 +48,7 @@ function holdBoardListCommit() {
     request.addEventListener("success", () => {
       let held = true;
       globalThis.releaseBoardListCommit = () => { held = false; };
+      this.transaction.addEventListener("complete", () => { globalThis.boardListCommitFinished = true; }, { once: true });
       const keepAlive = () => {
         if (held) this.get(key).addEventListener("success", keepAlive, { once: true });
       };
@@ -296,6 +297,47 @@ try {
     if (await boardLink(b) !== ticket) throw new Error("the restored invite was removed before it was durable");
   });
 
+  await step("7c Back dismisses a stalled retry without cancelling its save", async () => {
+    const ctx = await browser.newContext();
+    try {
+      await recordCardLinkHistory(ctx);
+      const page = await ctx.newPage();
+      await page.goto(`${base}?b=alpha`, { waitUntil: "load" });
+      await page.locator(".first-board").waitFor({ timeout: TIMEOUT });
+      await page.evaluate(interceptInviteSeal, { ticket, marker: "backFirstSealFailed", fail: true });
+      await page.evaluate((invite) => { location.hash = invite; }, ticket);
+      const dialog = page.locator(".add-board-dialog");
+      await dialog.locator(".form-error").waitFor({ timeout: TIMEOUT });
+      const marker = "backRetrySealHeld";
+      const release = "releaseBackRetrySeal";
+      await page.clock.install();
+      await page.evaluate(interceptInviteSeal, { ticket, marker, release });
+      await dialog.getByRole("button", { name: "Add board" }).click();
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      await page.clock.fastForward(10_001);
+      const saving = await dialog.getByText("Saving…", { exact: true }).isVisible();
+      const reload = await dialog.getByRole("button", { name: "Reload", exact: true }).isVisible();
+      await page.evaluate(() => window.addEventListener("popstate", () => { globalThis.backObserved = true; }, { once: true }));
+      await page.goBack();
+      await page.waitForFunction(() => globalThis.backObserved === true && !location.hash, null, { timeout: TIMEOUT });
+      if (await dialog.isVisible()) throw new Error("Back left the stalled invite retry open");
+      if (!saving || !reload) throw new Error("a stalled save did not offer Reload");
+      if (await boardLink(page)) throw new Error("the superseded retry opened the board before saving");
+      await page.evaluate(holdBoardListCommit);
+      await page.evaluate((key) => globalThis[key](), release);
+      await page.waitForFunction(() => typeof globalThis.releaseBoardListCommit === "function", null, { timeout: TIMEOUT });
+      await page.evaluate(() => globalThis.releaseBoardListCommit());
+      await page.waitForFunction(() => globalThis.boardListCommitFinished === true, null, { timeout: TIMEOUT });
+      if (await boardLink(page)) throw new Error("the superseded retry opened the board after saving");
+      await noSecret(page);
+      await page.reload({ waitUntil: "load" });
+      await hasTitle(page, "c1");
+      if (await boardLink(page) !== ticket) throw new Error("navigation discarded the pending invite save");
+    } finally {
+      await ctx.close();
+    }
+  });
+
   await step("8 the copied card link opens the card on a device that has the board", async () => {
     await b.goto(cardLink, { waitUntil: "load" });
     await drawerShows(b, "c1");
@@ -402,7 +444,7 @@ try {
     if (listed.join() !== "b:alpha") throw new Error(`a cancelled link was added: ${listed.join()}`);
   });
 
-  await step("13b Back during Add Board then Cancel rejects the actual route, not the invite's cached route", async () => {
+  await step("13b Back dismisses Add Board and rejects the actual route, not the invite's cached route", async () => {
     const secret = crypto.randomUUID().replaceAll("-", "").repeat(2);
     const invite = secret + ticket.slice(64, 128) + "00";
     secrets.push({ ticket: invite, secret });
@@ -417,8 +459,7 @@ try {
     }, { id: cardId, invite });
     await a.waitForSelector(".add-board-dialog", { timeout: TIMEOUT });
     await a.goBack({ waitUntil: "commit" });
-    await a.waitForURL((url) => url.searchParams.has("fp") && !url.hash, { timeout: TIMEOUT });
-    await a.locator(".add-board-cancel").click();
+    await a.waitForSelector(".add-board-dialog", { state: "detached", timeout: TIMEOUT });
     await a.waitForSelector(".missing-board, .drawer", { timeout: TIMEOUT });
     if (await a.locator(".drawer").count()) throw new Error("the stale invite opened the live board's card");
     const notice = await a.locator(".missing-board span").textContent();
