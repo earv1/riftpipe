@@ -139,6 +139,11 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   the card's history events carrying their name (the CLI's `author`). Read
   from what agents already write; no new fields (`src/worker.ts`,
   `e2e/card-worker.mjs`).
+- **Keyboard shortcuts:** `n` starts a card in Todo, `/` searches, the arrow
+  keys move between cards, `[` / `]` move the focused card a column left or
+  right, Enter opens it, `?` (or the top bar's ? button) lists them, Esc closes.
+  One keydown handler; none fire while typing in a field or with a card or
+  dialog open (`src/shortcuts.ts`, `e2e/shortcuts.mjs`).
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and

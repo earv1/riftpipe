@@ -982,10 +982,12 @@ html:has(dialog.card-modal[open]) {
 }
 .share-backdrop,
 .new-board-backdrop,
-.add-board-backdrop { position: fixed; inset: 0; background: var(--backdrop); z-index: 60; }
+.add-board-backdrop,
+.shortcuts-backdrop { position: fixed; inset: 0; background: var(--backdrop); z-index: 60; }
 .share-dialog,
 .new-board-dialog,
-.add-board-dialog {
+.add-board-dialog,
+.shortcuts-dialog {
   position: fixed;
   top: 15%;
   left: 50%;
@@ -1002,11 +1004,18 @@ html:has(dialog.card-modal[open]) {
 }
 .share-dialog h3,
 .new-board-dialog h3,
-.add-board-dialog h3 { margin: 0; }
+.add-board-dialog h3,
+.shortcuts-dialog h3 { margin: 0; }
 .new-board-dialog p { margin: 0; }
 .new-board-cancel { align-self: flex-end; }
 .add-board-dialog label { display: flex; flex-direction: column; gap: 4px; }
 .dialog-actions { display: flex; gap: 6px; justify-content: flex-end; }
+/* The keyboard shortcuts' help (shortcuts.ts): keys on the left, what they do on the right. */
+.shortcuts-list { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1rem; margin: 0; }
+.shortcuts-list dt { display: flex; gap: 0.25rem; }
+.shortcuts-list dd { margin: 0; }
+.shortcuts-list kbd { padding: 0 0.35rem; border: 1px solid var(--border-strong); border-radius: 3px; font: 0.8rem/1.4 ui-monospace, monospace; }
+.shortcuts-close { align-self: flex-end; }
 .form-error { flex-basis: 100%; margin: 0.25rem 0 0; color: var(--danger); font-size: 0.85rem; }
 .share-link { display: flex; gap: 6px; }
 .share-link-input { flex: 1; }
