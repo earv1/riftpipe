@@ -594,11 +594,17 @@ const RESYNC_FAILURES_PER_RETRY: u8 = 2;
 const MAX_RESYNC_REQUESTS: u8 = 3;
 
 /// Progress of one path's full-resync recovery (see [`Syncer::resync`]).
+#[derive(Clone, Copy)]
 struct ResyncState {
     /// Resync requests sent so far for this path.
     requests: u8,
     /// Failed merges since the most recent request.
     failures: u8,
+}
+
+struct DraftResync {
+    pending: Option<ResyncState>,
+    parked: bool,
 }
 
 /// Most fingerprints a tree tombstone keeps in `seen` (oldest dropped).
@@ -2261,12 +2267,54 @@ impl Syncer {
     pub fn draft_text(
         &self,
         path: &str,
+        visible: VisibleBase,
+        input: DraftTextInput<'_>,
+        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        can_plan_undo: bool,
+        id: IntentId,
+        rebirths: &mut recovery::RebirthCounter,
+    ) -> Result<TextDraft, String> {
+        self.draft_text_inner(path, visible, input, cuts, can_plan_undo, id, rebirths, None)
+    }
+
+    /// As [`Self::draft_text`], but preserve the admitted path's ephemeral full-resync
+    /// budget across detached decode attempts. No ops, peer vectors or cuts are installed.
+    pub fn draft_text_with_resync(
+        &mut self,
+        path: &str,
+        visible: VisibleBase,
+        input: DraftTextInput<'_>,
+        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        can_plan_undo: bool,
+        id: IntentId,
+        rebirths: &mut recovery::RebirthCounter,
+    ) -> Result<TextDraft, String> {
+        let mut progress = DraftResync { pending: self.resync.get(path).copied(), parked: self.parked.contains(path) };
+        let result =
+            self.draft_text_inner(path, visible, input, cuts, can_plan_undo, id, rebirths, Some(&mut progress));
+        if let Some(pending) = progress.pending {
+            self.resync.insert(path.into(), pending);
+        } else {
+            self.resync.remove(path);
+        }
+        if progress.parked {
+            self.parked.insert(path.into());
+        } else {
+            self.parked.remove(path);
+        }
+        result
+    }
+
+    fn draft_text_inner(
+        &self,
+        path: &str,
         mut visible: VisibleBase,
         input: DraftTextInput<'_>,
         cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
         can_plan_undo: bool,
         id: IntentId,
         rebirths: &mut recovery::RebirthCounter,
+        resync: Option<&mut DraftResync>,
     ) -> Result<TextDraft, String> {
         if !recovery::valid_text_path(path) {
             return Err("invalid recovery text path".into());
@@ -2310,7 +2358,19 @@ impl Syncer {
                         return Ok(TextDraft::Unchanged { replies: vec![restore] });
                     }
                 }
+                if let Some(progress) = &resync {
+                    if let Some(pending) = progress.pending {
+                        scratch.resync.insert(path.into(), pending);
+                    }
+                    if progress.parked {
+                        scratch.parked.insert(path.into());
+                    }
+                }
                 let applied = scratch.receive_inner(msg, &|_| false);
+                if let Some(progress) = resync {
+                    progress.pending = scratch.resync.remove(path);
+                    progress.parked = scratch.parked.contains(path);
+                }
                 replies = applied.replies;
                 // A failed decoder can leave scratch partially changed. Do not persist it.
                 if applied.save.is_none() {
@@ -4331,6 +4391,47 @@ mod tests {
         let (_, after) = dst.apply(bad(&probe));
         assert!(after.is_empty(), "a parked path never re-requests");
         assert_eq!(dst.parked_paths(), vec!["note.md".to_string()]);
+    }
+
+    #[test]
+    fn detached_text_drafts_park_after_bounded_resync_retries() {
+        const PATH: &str = "note.md";
+        let mut source = EgWalkerText::new("sender");
+        source.edit_to("one\n");
+        let first = source.version();
+        source.edit_to("one\ntwo\n");
+        let missing_parent = || SyncMsg::TextDelta {
+            path: PATH.into(),
+            ops: source.encode_delta(&first),
+            vv: source.version_vector(),
+            origin: source.origin(),
+        };
+        let mut receiver = Syncer::new("receiver");
+        let mut rebirths = recovery::RebirthCounter::default();
+        let cuts = BTreeMap::new();
+        let park_at = MAX_RESYNC_REQUESTS * RESYNC_FAILURES_PER_RETRY;
+
+        for attempt in 0..=park_at + 1 {
+            let draft = receiver
+                .draft_text_with_resync(
+                    PATH,
+                    VisibleBase::Missing,
+                    DraftTextInput::Admitted(missing_parent()),
+                    &cuts,
+                    false,
+                    [attempt; 16],
+                    &mut rebirths,
+                )
+                .unwrap();
+            let TextDraft::Unchanged { replies } = draft else { panic!("unmergeable delta must not be planned") };
+            if attempt < park_at && attempt % RESYNC_FAILURES_PER_RETRY == 0 {
+                assert!(matches!(replies.as_slice(), [SyncMsg::Resync { path }] if path == PATH));
+            } else {
+                assert!(replies.is_empty(), "attempt {attempt} must not re-ask");
+            }
+            assert_eq!(receiver.parked_paths().iter().any(|path| path == PATH), attempt >= park_at);
+            assert!(receiver.durable(PATH).is_none(), "a detached draft cannot install text");
+        }
     }
 
     #[test]
