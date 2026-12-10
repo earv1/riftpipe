@@ -5,12 +5,11 @@
 // sees A's card. Back on its own board, B still has card-B and none of A's.
 // (Before per-board scoping, opening A's link primed B's whole tree — claimed or
 // not — into A's swarm as plain Sync.)
-// B reaches A over n0's public relays, so this spec is periodic-only (run-board-isolation.sh), not in
-// the gate's smoke.txt. A's link is handed out before A reaches a relay; the spec also checks that
-// it then gains the relay address (`riftpipe:host-ticket`).
+// B reaches A through the relay: in the gate's smoke lane a local one (deploy/ci/hermetic-net.sh), in the
+// periodic tier's run-board-isolation.sh n0's. A's link is handed out before A reaches a relay; the spec
+// also checks that it then gains the relay address (`riftpipe:host-ticket`).
 // On a failure, SHOTS=<dir> saves a screenshot of each page; the pages' state and console are printed.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8128";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -35,7 +34,7 @@ async function addCard(page, title) {
   await page.waitForSelector(`text=${title}`, { timeout: 10000 });
 }
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 let code = 1;
 try {
   // A: host of an open board, with card-A.
@@ -60,7 +59,12 @@ try {
   watchPage("B", b);
   await b.goto(base, { waitUntil: "load" });
   await openBoard(b, { timeout: 20000 });
-  await b.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  // ticketB is B's link once it has its relay address, as for A. The first link has none, and back on its
+  // own board B answers with its current address, so an address-less ticketB only matched for the moment
+  // the switch shows the stored link, before irohConnect returns (tk_8a2e8611).
+  await b.waitForFunction(() => parseInt(globalThis.riftpipe?.boardLink?.()?.slice(128, 130) ?? "0", 16) > 0, null, {
+    timeout: 40000,
+  });
   const ticketB = await b.evaluate(() => globalThis.riftpipe.boardLink());
   const titleB = "cardB-" + rnd();
   await addCard(b, titleB);
@@ -92,6 +96,8 @@ try {
   }
   await b.selectOption(".board-select", "b:my-board");
   await b.waitForURL(/[?&]b=my-board(&|$)/, { timeout: 20000 });
+  // Meanwhile A's mesh is "reconnecting" (it lost B, its only neighbor) and B's is "waiting" (alone on its own
+  // board), both with 0 peers: expected here.
   await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticketB, { timeout: 20000 });
   await b.waitForSelector(`text=${titleB}`, { timeout: 20000 });
   await wait(1500);

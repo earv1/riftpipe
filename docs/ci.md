@@ -182,7 +182,6 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
 - the e2e specs that sync two browsers over n0's public relays, kept out of
   `projects/kanban/e2e/smoke.txt` (the periodic tier runs every `run-*.sh`). Each comes back into the
   gate once the smoke lane has its own local relay (riftpipe tk_336cdce2):
-  - `board-isolation`: B joins A's board;
 
   The smoke specs run against a local relay (Hermetic network, above); `offline-board` still checks that a
   board opens with every off-machine host blocked and no relay at all.
