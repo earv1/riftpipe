@@ -73,6 +73,12 @@ Deno.test("describeSync — no running peer: says which part isn't running", () 
   assert.equal(killed.lastSync, NOW - 60);
 });
 
+Deno.test("describeSync — lock still held but the file says stopped: the session is ending", () => {
+  const r = describeSync({ ...base, file: { peers: 0, state: "stopped", connectedSince: null, lastPeerAt: NOW - 5, blocked: null } });
+  assert.equal(r.state, "stopped");
+  assert.equal(r.why, "riftpipe's session on this board is ending; last synced 5s ago");
+});
+
 Deno.test("describeSync — an old riftpipe: unknown, and the why tells no one to build or install", () => {
   assert.deepEqual(describeSync({ ...base, oldRiftpipe: true }), { state: "unknown", ok: false, peers: 0, lastSync: null, why: OLD_RIFTPIPE_WHY });
   const noFile = describeSync({ ...base, file: null });
@@ -125,6 +131,11 @@ Deno.test("peerDirFor + readSyncInputs — board dir, else the parent that has t
     assert.equal(await peerDirFor(`${d}/boards/alpha/`), `${d}/boards`, "a tree of boards");
     await Deno.writeTextFile(`${d}/boards/alpha/.riftpipe-sync.json`, '{"peers":3,"state":"connected","connectedSince":1,"lastPeerAt":null,"blocked":null}');
     assert.equal(await peerDirFor(`${d}/boards/alpha`), `${d}/boards/alpha`, "the board's own wins");
+    const parentLock = await Deno.open(`${d}/boards/.riftpipe-peer.lock`, { read: true, write: true, create: true });
+    await parentLock.lock(true);
+    assert.equal(await peerDirFor(`${d}/boards/alpha`), `${d}/boards`, "unless only the parent's peer runs: a leftover file loses");
+    parentLock.close();
+    await Deno.remove(`${d}/boards/.riftpipe-peer.lock`);
 
     const lock = await Deno.open(`${d}/boards/alpha/.riftpipe-peer.lock`, { read: true, write: true, create: true });
     await lock.lock(true);

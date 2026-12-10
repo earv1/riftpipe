@@ -90,13 +90,16 @@ function lastSyncText(t: number | null, now: number): string {
 export function describeSync(i: SyncInputs): SyncReport {
   const f = i.file;
   if (i.oldRiftpipe) return { state: "unknown", ok: false, peers: 0, lastSync: null, why: OLD_RIFTPIPE_WHY };
-  if (!i.peerRunning) {
+  // The lock still held but the file says "stopped": the session is ending (it writes that last).
+  const ending = i.peerRunning && f?.state === "stopped";
+  if (!i.peerRunning || ending) {
     // A killed session's file may still say connected: it had a peer until at least then.
     const candidates = [f?.lastPeerAt ?? null, f !== null && f.peers > 0 ? f.connectedSince : null]
       .filter((t): t is number => t !== null);
     const last = candidates.length ? Math.max(...candidates) : null;
     let why: string;
-    if (!i.listed) why = "no riftpipe peer is running on this board (riftpipe boards join, then riftpipe boards run)";
+    if (ending) why = "riftpipe's session on this board is ending";
+    else if (!i.listed) why = "no riftpipe peer is running on this board (riftpipe boards join, then riftpipe boards run)";
     else if (!i.runAlive) why = "riftpipe boards run isn't running here (start it: riftpipe boards run, or its launchd/systemd service)";
     else if (i.runBoard?.state === "retrying") why = `riftpipe boards run is retrying ${i.board}: ${i.runBoard.error ?? "its session ended"}`;
     else why = `riftpipe boards run hasn't started ${i.board} yet`;
@@ -196,11 +199,15 @@ export async function lockHeld(path: string): Promise<boolean> {
   }
 }
 
-/** The dir riftpipe's peer files for `boardDir` are in: the board dir, else its parent if only
- *  the parent has a peer lock or sync file, else the board dir. */
+/** The dir riftpipe's peer files for `boardDir` are in: the board dir or its parent, whichever a
+ *  running peer holds the lock of (the board dir first); else the first of them with a peer lock
+ *  or sync file left behind; else the board dir. */
 export async function peerDirFor(boardDir: string): Promise<string> {
   const trimmed = boardDir.replace(/\/+$/, "");
   const parent = trimmed.slice(0, trimmed.lastIndexOf("/")) || "/";
+  for (const d of [trimmed, parent]) {
+    if (await lockHeld(`${d}/${PEER_LOCK_FILE}`)) return d;
+  }
   for (const d of [trimmed, parent]) {
     if ((await exists(`${d}/${PEER_LOCK_FILE}`)) || (await exists(`${d}/${SYNC_FILE}`))) return d;
   }
