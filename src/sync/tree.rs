@@ -296,6 +296,8 @@ pub struct TreePeer {
     late_unsaved: bool,
     /// Paths whose compensation couldn't land while the marks were unsaved.
     late_held_writes: HashSet<String>,
+    /// Compensated files that landed, but whose records need retrying.
+    late_failed_records: HashSet<String>,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -373,6 +375,7 @@ impl TreePeer {
             late_loaded: false,
             late_unsaved: false,
             late_held_writes: HashSet::new(),
+            late_failed_records: HashSet::new(),
         }
     }
 
@@ -1337,7 +1340,7 @@ impl TreePeer {
             eprintln!("[tree] {rel}: kept tiles merged from peers over an older copy");
             self.write_merged(dir, rel, merged);
         }
-        msgs
+        if self.late_write_blocked(&rel) { Vec::new() } else { msgs }
     }
 
     /// Track whether `rel`'s file is a decodable PNG, warning on each change.
@@ -1454,6 +1457,10 @@ impl TreePeer {
         self.persist_late(dir);
     }
 
+    fn late_write_blocked(&self, path: &str) -> bool {
+        self.late_held_writes.contains(path) || self.syncer.has_pending_compensation(path)
+    }
+
     fn release_late_writes(&mut self, dir: &Path) -> Vec<SyncMsg> {
         if !self.persist_late(dir) {
             return Vec::new();
@@ -1480,7 +1487,7 @@ impl TreePeer {
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
     fn save_record(&mut self, dir: &Path, rel: &str) {
-        if (self.late_held_writes.contains(rel) || self.syncer.has_pending_compensation(rel)) && !self.persist_late(dir) {
+        if self.late_held_writes.contains(rel) || (self.syncer.has_pending_compensation(rel) && !self.persist_late(dir)) {
             return;
         }
         let records = self.records_dir(dir);
@@ -1495,6 +1502,9 @@ impl TreePeer {
             && std::fs::rename(&tmp, &path).is_ok()
         {
             self.syncer.late_record_saved(&rec);
+            self.late_failed_records.remove(rel);
+        } else if self.syncer.has_pending_compensation(rel) {
+            self.late_failed_records.insert(rel.to_owned());
         }
     }
 
@@ -1505,6 +1515,11 @@ impl TreePeer {
     /// later apply. Returns the replies to send back out.
     pub(crate) fn apply_and_persist(&mut self, msg: SyncMsg, dir: &Path) -> Vec<SyncMsg> {
         let mut replies = self.release_late_writes(dir);
+        for path in std::mem::take(&mut self.late_failed_records) {
+            // A user may have edited the file again since the last write attempt.
+            replies.extend(self.local_changes(&dir.join(&path), dir));
+            self.save_record(dir, &path);
+        }
         for (path, bytes) in std::mem::take(&mut self.failed_writes) {
             if is_wal_path(&path) {
                 replies.extend(self.write_wal_merged(dir, path));
@@ -1557,7 +1572,7 @@ impl TreePeer {
                 self.late_held_writes.insert(path.clone());
             }
         }
-        replies.extend(merged.into_iter().filter(|m| m.path().is_none_or(|p| !self.late_held_writes.contains(p))));
+        replies.extend(merged);
         self.report_parked();
         let mut saved_by_change = None;
         match change {
@@ -1588,6 +1603,7 @@ impl TreePeer {
             self.save_record(dir, &p);
         }
         self.persist_late(dir); // pending compensations whose record just landed are gone
+        replies.retain(|m| m.path().is_none_or(|p| !self.late_write_blocked(p)));
         replies
     }
 
@@ -1706,7 +1722,7 @@ impl TreePeer {
     /// The whole tree as self-contained messages — how a mesh driver catches a
     /// new neighbor up (the link driver's `hello()` handshake does it lazily).
     pub(crate) fn full_state(&self) -> Vec<SyncMsg> {
-        self.syncer.full_state()
+        self.syncer.full_state().into_iter().filter(|m| m.path().is_none_or(|p| !self.late_write_blocked(p))).collect()
     }
 
     /// Version vectors + LWW inventory, no bodies — sent on `NeighborUp` so a

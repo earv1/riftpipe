@@ -203,15 +203,14 @@ pub async fn remove_path(path: &str) -> Result<bool, JsValue> {
 pub async fn record_is_deleted(path: &str) -> bool {
     let topic = active_board();
     writes_settled(topic, Some(path)).await;
-    let Ok(root) = board_root(&topic).await else { return false };
-    let Ok(dir) = subdir(&root, SYNC_DIR, false).await else { return false };
-    let Some(bytes) = read_bytes(&dir, &format!("{}.rec", riftpipe_core::sync::record_name(path))).await else {
-        return false;
-    };
-    matches!(
-        postcard::from_bytes::<DurablePath>(&bytes).map(|r| r.kind),
-        Ok(riftpipe_core::sync::DurableKind::Deleted { .. })
-    )
+    matches!(read_record(&topic, path).await.map(|r| r.kind), Some(riftpipe_core::sync::DurableKind::Deleted { .. }))
+}
+
+pub(crate) async fn read_record(topic: &[u8; 32], path: &str) -> Option<DurablePath> {
+    let root = board_root_existing(topic).await?;
+    let dir = subdir(&root, SYNC_DIR, false).await.ok()?;
+    let bytes = read_bytes(&dir, &format!("{}.rec", riftpipe_core::sync::record_name(path))).await?;
+    postcard::from_bytes::<DurablePath>(&bytes).ok().filter(|rec| rec.path == path)
 }
 
 /// Is there (still) a file at `path` on board `topic`'s tree?

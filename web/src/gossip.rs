@@ -988,6 +988,14 @@ fn late_write_held(topic: [u8; 32], path: &str) -> bool {
     LATE_HELD.with(|h| h.borrow().get(&topic).is_some_and(|paths| paths.contains(path)))
 }
 
+fn late_write_blocked(topic: [u8; 32], sy: &riftpipe_core::sync::Syncer, path: &str) -> bool {
+    late_write_held(topic, path) || sy.has_pending_compensation(path)
+}
+
+fn publishable_full_state(topic: [u8; 32], sy: &riftpipe_core::sync::Syncer) -> Vec<SyncMsg> {
+    sy.full_state().into_iter().filter(|m| m.path().is_none_or(|p| !late_write_blocked(topic, sy, p))).collect()
+}
+
 /// Store the syncer's late marks if they changed (or a past store failed). `false` while unsaved.
 fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
     if sy.borrow_mut().take_late_dirty() {
@@ -1037,11 +1045,13 @@ fn send_when_landed(
             web_sys::console::warn_1(&format!("riftpipe: {path} is still being written — compensation not sent yet").into());
             return;
         }
-        let rec = sy.borrow().durable(&path);
-        if let Some(rec) = rec {
+        if let Some(rec) = crate::opfs::read_record(&topic, &path).await {
             sy.borrow_mut().late_record_saved(&rec);
         }
         persist_late(topic, &sy);
+        if late_write_blocked(topic, &sy.borrow(), &path) {
+            return;
+        }
         if let Some(out) = out {
             for (key, m) in &msgs {
                 out.push(Scope::Swarm, key.clone(), m);
@@ -1361,13 +1371,15 @@ fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applie
             LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
             return Vec::new();
         }
-        a.replies.retain(|m| m.path().is_none_or(|p| !late_write_held(topic, p)));
+        a.replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
         return vec![a];
     }
     let held = LATE_HELD.with(|h| h.borrow_mut().remove(&topic)).unwrap_or_default();
     let mut out: Vec<_> = held.iter().map(|path| sy.borrow().current_text_write(path)).collect();
     if a.save.as_ref().is_none_or(|path| !held.contains(path)) {
-        a.replies.retain(|m| m.path().is_none_or(|p| !held.contains(p)));
+        a.replies.retain(|m| m.path().is_none_or(|p| {
+            !held.contains(p) && (a.save.as_deref() == Some(p) || !late_write_blocked(topic, &sy.borrow(), p))
+        }));
         out.push(a);
     }
     out
@@ -1455,12 +1467,13 @@ fn apply_and_broadcast(
     }
     // A reader's request: answered, never trusted (see `Syncer::receive_untrusted_read`).
     for msg in acc.read_only {
-        let replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
+        let mut replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
+        replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
         let a = au.borrow();
         msgs.extend(replies.into_iter().filter_map(|r| a.sign(r)));
     }
     if acc.send_full_state {
-        let full = sy.borrow().full_state();
+        let full = publishable_full_state(topic, &sy.borrow());
         let a = au.borrow();
         msgs.extend(full.into_iter().filter_map(|m| a.sign(m)));
     }
@@ -1930,7 +1943,8 @@ impl GossipTreeSync {
                                     if let Some(c) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c);
                                     }
-                                    let replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
+                                    let mut replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
+                                    replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
                                     for r in replies {
                                         let key = coalesce_key(&r);
                                         let mm = au.borrow().sign(r);
@@ -1940,7 +1954,7 @@ impl GossipTreeSync {
                                     }
                                 }
                                 if acc.send_full_state {
-                                    let full = sy.borrow().full_state();
+                                    let full = publishable_full_state(topic, &sy.borrow());
                                     for msg in full {
                                         let key = coalesce_key(&msg);
                                         let mm = au.borrow().sign(msg);
@@ -2338,7 +2352,7 @@ impl GossipTreeSync {
     fn dispatch(&self, acc: Accepted) {
         let mut msgs = acc.send;
         if acc.send_full_state {
-            let full = self.syncer.borrow().full_state();
+            let full = publishable_full_state(self.topic, &self.syncer.borrow());
             let a = self.auth.borrow();
             msgs.extend(full.into_iter().filter_map(|m| a.sign(m)));
         }
@@ -2656,7 +2670,7 @@ fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 
     out.extend(au.catchup().into_iter().map(|m| (auth_scope, None, m)));
     out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(au.sign(sy.hello()).map(|h| (Scope::Swarm, None, h)));
-    for msg in sy.full_state() {
+    for msg in publishable_full_state(au.topic, sy) {
         let key = coalesce_key(&msg);
         out.extend(au.sign(msg).map(|m| (Scope::Neighbors, key, m)));
     }
