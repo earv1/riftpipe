@@ -981,8 +981,9 @@ async fn boards_run(args: &[String]) {
         let _ = std::fs::create_dir_all(parent);
     }
     // Held for the whole run (the kernel drops it however we exit): one `boards run` per config
-    // dir, and `boards status` reads a live run from it — no heartbeat rewrites.
-    let _run_lock = match riftpipe::sync::control::hold_lock(&config_dir().join(RUN_LOCK_FILE)) {
+    // dir, and `boards status` reads a live run from it — no heartbeat rewrites. Retried for a
+    // second: `boards alive` and riftboard probe it.
+    let _run_lock = match riftpipe::sync::control::hold_lock_retrying(&config_dir().join(RUN_LOCK_FILE)) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             let pid = std::fs::read_to_string(&status_path)

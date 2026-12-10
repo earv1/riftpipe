@@ -37,6 +37,18 @@ pub fn hold_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     }
 }
 
+/// [`hold_lock`], retrying a busy lock for a second: a [`lock_held`] probe (riftboard runs one on
+/// every write) holds it for an instant. `Ok(None)` when it's still held after that.
+pub fn hold_lock_retrying(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    for _ in 0..9 {
+        if let Some(f) = hold_lock(path)? {
+            return Ok(Some(f));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    hold_lock(path)
+}
+
 /// Whether some process holds the [`hold_lock`] lock on `path` (false when it doesn't exist).
 /// Probes with a shared lock, so concurrent probes never see each other as a holder.
 pub fn lock_held(path: &Path) -> bool {
@@ -49,18 +61,17 @@ pub fn lock_held(path: &Path) -> bool {
 /// [`peer_running`] probe holds the lock for an instant, so a busy lock is retried for a second.
 pub fn lock_peer(dir: &Path) -> Option<std::fs::File> {
     let path = dir.join(PEER_LOCK_FILE);
-    for _ in 0..10 {
-        match hold_lock(&path) {
-            Ok(Some(f)) => return Some(f),
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(e) => {
-                eprintln!("[auth] can't lock {}: {e}", path.display());
-                return None;
-            }
+    match hold_lock_retrying(&path) {
+        Ok(Some(f)) => Some(f),
+        Ok(None) => {
+            eprintln!("[auth] {} is held by another process — is a second peer running on this dir?", path.display());
+            None
+        }
+        Err(e) => {
+            eprintln!("[auth] can't lock {}: {e}", path.display());
+            None
         }
     }
-    eprintln!("[auth] {} is held by another process — is a second peer running on this dir?", path.display());
-    None
 }
 
 /// Whether a mesh peer is running on `dir` (it holds `dir`'s [`PEER_LOCK_FILE`]).
@@ -510,6 +521,26 @@ mod tests {
         assert!(!peer_running(&dir));
         assert!(stale_warning(&dir, &state).is_some());
         assert!(lock_peer(&dir).is_some(), "free again");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A probe's shared lock held for a moment doesn't make the taker give up; a real holder does.
+    #[test]
+    fn hold_lock_retrying_waits_out_a_probe() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-lock-retry-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.lock");
+        let probe = std::fs::File::create(&path).unwrap();
+        probe.lock_shared().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(probe);
+        });
+        assert!(hold_lock(&path).unwrap().is_none(), "busy right now");
+        let held = hold_lock_retrying(&path).unwrap().expect("taken once the probe let go");
+        release.join().unwrap();
+        assert!(hold_lock_retrying(&path).unwrap().is_none(), "a real holder: given up after a second");
+        drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }
 
