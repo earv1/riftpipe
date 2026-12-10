@@ -301,6 +301,11 @@ pub struct TreePeer {
     text: TextRecovery,
 }
 
+enum TextAdmissionBase {
+    Observed(VisibleBase),
+    EmptyOverTomb,
+}
+
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
 /// replies (which only the asker needs) go swarm-wide: iroh-gossip's
 /// neighbors-only scope reaches only plumtree's EAGER peers, and plumtree prunes a
@@ -1646,6 +1651,14 @@ impl TreePeer {
                 // A metadata-only commit did not touch the file. Admit a recreation
                 // as a separate intent, without releasing this path between commits.
                 let (observed, base, differs) = self.text_observation(dir, path)?;
+                if observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
+                    // The intent is durably finished, but the empty file is not a save.
+                    // Keep publication held without preventing a later valid Restore.
+                    self.text.follow_up.remove(path);
+                    self.text.reserved.remove(path);
+                    self.block_text(path, recovery::storage_error("empty checkout over an active tomb"));
+                    return Ok(Vec::new());
+                }
                 if differs {
                     let input = match observed.as_deref() {
                         Some(text) => DraftTextInput::SavedSnapshot(text),
@@ -1812,8 +1825,8 @@ impl TreePeer {
 
     // Observe the user's saved checkout before an inbound mutation, including unreported saves.
     fn observe_text(
-        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool,
-    ) -> std::io::Result<(Vec<SyncMsg>, VisibleBase)> {
+        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool, incoming_restore: bool,
+    ) -> std::io::Result<(Vec<SyncMsg>, TextAdmissionBase)> {
         self.hydrate_text(dir, path, false)?;
         let mut replies = Vec::new();
         if self.text.confirmed_deletes.contains(path) {
@@ -1828,6 +1841,11 @@ impl TreePeer {
             }
         }
         let (observed, mut base, differs) = self.text_observation(dir, path)?;
+        if incoming_restore && observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
+            // Don't submit an empty saved edit over an active tomb. Only a checked
+            // metadata Restore can pass; it commits the absence before reobservation.
+            return Ok((replies, TextAdmissionBase::EmptyOverTomb));
+        }
         let untracked_empty = base == VisibleBase::EmptyUntracked;
         let observed_replies;
         match observed.as_deref() {
@@ -1856,7 +1874,20 @@ impl TreePeer {
             }
         }
         replies.extend(observed_replies);
-        Ok((replies, base))
+        Ok((replies, TextAdmissionBase::Observed(base)))
+    }
+
+    fn restore_over_empty(
+        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, msg: SyncMsg,
+    ) -> std::io::Result<Vec<SyncMsg>> {
+        let draft = self.plan_text(path, state, VisibleBase::Missing, DraftTextInput::Admitted(msg))?;
+        if let TextDraft::Planned(intent) = draft {
+            if matches!(&intent.initial().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()) {
+                self.text.drafts.insert(path.into(), *intent);
+                return self.retry_text(dir, path, state);
+            }
+        }
+        Err(recovery::storage_error("empty checkout over an active tomb; waiting for a Restore covering the tomb"))
     }
 
     fn text_busy(&self, path: &str) -> bool {
@@ -1875,7 +1906,7 @@ impl TreePeer {
             self.retry_text(dir, path, &mut state)
         } else {
             self.text.follow_up.remove(path);
-            self.observe_text(dir, path, &mut state, startup).map(|(msgs, _)| msgs)
+            self.observe_text(dir, path, &mut state, startup, false).map(|(msgs, _)| msgs)
         };
         match result {
             Ok(msgs) => msgs,
@@ -1891,22 +1922,38 @@ impl TreePeer {
             self.text.deferred.insert(path.into());
             return Vec::new();
         };
+        let incoming_restore = matches!(msg, SyncMsg::Restore { .. });
+        let mut replies = Vec::new();
         if self.text_busy(path) {
             self.text.deferred.insert(path.into());
-            return self.retry_or_observe_text(dir, path, false);
+            replies = self.retry_or_observe_text(dir, path, false);
+            if !incoming_restore || self.text_busy(path)
+                || !self.text.blocked.contains(path) || !self.syncer.is_tombstoned(path)
+            {
+                return replies;
+            }
+            // A finished delete may still be holding an untracked empty checkout.
+            // Re-open the latest journal before admitting the Restore that can unblock it.
+            let Ok(current) = self.text_state(dir) else { return replies };
+            state = current;
         }
-        let (mut replies, base) = match self.observe_text(dir, path, &mut state, false) {
-            Ok(result) => result,
+        let base = match self.observe_text(dir, path, &mut state, false, incoming_restore) {
+            Ok((observed, base)) => { replies.extend(observed); base }
             Err(e) => {
                 self.block_text(path, e);
                 self.text.deferred.insert(path.into());
-                return Vec::new();
+                return replies;
             }
         };
-        match self.draft_text(dir, path, &mut state, base, DraftTextInput::Admitted(msg)) {
+        let empty_over_tomb = matches!(base, TextAdmissionBase::EmptyOverTomb);
+        let admitted = match base {
+            TextAdmissionBase::Observed(base) => self.draft_text(dir, path, &mut state, base, DraftTextInput::Admitted(msg)),
+            TextAdmissionBase::EmptyOverTomb => self.restore_over_empty(dir, path, &mut state, msg),
+        };
+        match admitted {
             Ok(msgs) => replies.extend(msgs),
             Err(e) => {
-                if self.text_busy(path) {
+                if self.text_busy(path) || empty_over_tomb {
                     self.block_text(path, e);
                 } else {
                     eprintln!("[recovery] ignored text mutation for {path}: {e}");
@@ -6165,6 +6212,47 @@ mod tests {
             assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "must record the confirmed deletion before treating the file as a recreation: {replies:?}");
             assert_ne!(text_origin(&replies, path).unwrap(), original);
             assert_eq!(std::fs::read_to_string(&card).unwrap(), recreated);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_native_restore_unblocks_empty_checkout_over_tomb() {
+        for pending_delete in [false, true] {
+            let d = dir("restore-over-empty-checkout");
+            let card = d.join("card.md");
+            let path = "card.md";
+            let mut peer = TreePeer::new();
+            save_text(&mut peer, &d, "old text\n");
+            std::fs::remove_file(&card).unwrap();
+            assert!(peer.detect_missing(&d).is_empty());
+            let ids = if pending_delete {
+                peer.text.faults.insert((path.into(), Barrier::WriteRecord));
+                assert!(peer.detect_missing(&d).is_empty());
+                let state = peer.load_recovery(&d).unwrap();
+                let DurableKind::Deleted { tomb, .. } = &state.text_intents()[path].initial().kind else {
+                    panic!("expected pending Delete");
+                };
+                tomb.ids.clone()
+            } else {
+                let [SyncMsg::Delete { ids, .. }] = &peer.detect_missing(&d)[..] else { panic!("expected Delete") };
+                ids.clone()
+            };
+            std::fs::write(&card, b"").unwrap();
+            if !pending_delete {
+                assert!(peer.local_changes(&card, &d).is_empty());
+                assert!(peer.text.blocks(path));
+                peer.apply_and_persist(SyncMsg::Restore { path: path.into(), ids: Vec::new() }, &d);
+                assert!(peer.syncer.is_tombstoned(path), "invalid Restore must not clear the tomb");
+                assert!(peer.text.blocks(path));
+            }
+            peer.text.faults.insert((path.into(), Barrier::Project));
+            peer.apply_and_persist(SyncMsg::Restore { path: path.into(), ids }, &d);
+            assert!(!peer.syncer.is_tombstoned(path), "valid Restore must clear the tomb without admitting the empty save");
+            assert!(!peer.text.blocks(path));
+            assert!(peer.text.faults.remove(&(path.into(), Barrier::Project)), "metadata must not project the checkout");
+            assert_eq!(peer.text_observation(&d, path).unwrap().1, VisibleBase::EmptyUntracked);
+            assert_eq!(std::fs::read(&card).unwrap(), b"");
             std::fs::remove_dir_all(&d).unwrap();
         }
     }
