@@ -5631,7 +5631,9 @@ mod tests {
         // A peer the revival's Restore left holding nothing keeps the round-1 Delete.
         let restore = SyncMsg::Restore { path: "x.md".into(), ids: p[3].superseded["x.md"].clone() };
         assert!(p[0].receive(dup(&restore)).save.is_some());
-        assert!(p[0].durable("x.md").is_none(), "a holds nothing");
+        assert!(!p[0].is_tombstoned("x.md") && text_of(&p[0], "x.md").is_none(), "a holds no live content");
+        assert!(matches!(p[0].durable("x.md").unwrap().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()));
+        assert!(p[0].current_path_reply("x.md").is_empty(), "no content-less Restore");
         let r = p[0].receive(dup(&d1));
         assert!(r.replies.is_empty(), "no content-less Restore");
         assert!(p[0].is_tombstoned("x.md"));
