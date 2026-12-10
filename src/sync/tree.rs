@@ -6047,7 +6047,7 @@ mod tests {
         let original = text_origin(&save_text(&mut peer, &d, "same text\n"), path).unwrap();
         std::fs::remove_file(&card).unwrap();
         assert!(peer.detect_missing(&d).is_empty());
-        peer.text.faults.insert((path.into(), Barrier::Finish));
+        peer.text.faults.insert((path.into(), Barrier::WriteRecord));
         assert!(peer.detect_missing(&d).is_empty());
         assert!(peer.text_busy(path));
 
