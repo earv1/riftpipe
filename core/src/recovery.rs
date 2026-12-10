@@ -12,6 +12,10 @@
 //! `finish`, fresh import and `SyncMsg::without_blocked_paths`. Queue only path IDs and use
 //! `current_path_reply`/`current_path_write`; re-read journal, record and file on retry.
 //!
+//! Prepare a new revoke against checked authoritative trust. Resume a journaled revoke via
+//! `prepared_revoke`; after confirming that exact entry in trust, `finish_revoke` before any
+//! later trust mutation. Do not prepare it anew if the ordinary auth write already landed.
+//!
 //! Text Restore can return a `RestoreHint`, not a journal entry. Keep it only in memory keyed
 //! by path and Restore identity. Match its admission source to the companion delta (even in one
 //! batch); unrelated deltas still follow normal tomb rules. Drop the hint on an incompatible
@@ -25,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry};
+use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
 use crate::provenance::{agent_tag, device_tag};
 use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer, TreeTombstone};
 use crate::text::EgWalkerText;
@@ -235,9 +239,14 @@ impl RecoveryState {
         Ok(())
     }
 
-    pub fn prepare_revoke(&mut self, intent: RevokeIntent) -> Result<(), &'static str> {
+    /// Prepare a fresh request against the checked authoritative trust log, not an in-memory
+    /// cache. Resume a durable request via `prepared_revoke` even if trust already holds it.
+    pub fn prepare_revoke(&mut self, intent: RevokeIntent, authoritative_trust: &TrustLog) -> Result<(), &'static str> {
         if self.revoke.is_some() || !valid_revoke(&intent, &self.device) {
             return Err("invalid revoke or another revoke is prepared");
+        }
+        if authoritative_trust.holds(&intent.entry) {
+            return Err("revoke was already applied to authoritative trust");
         }
         self.revoke = Some(intent);
         Ok(())
@@ -894,8 +903,8 @@ mod tests {
         let mut state = RecoveryState::new(TOPIC, admin.id());
         let mut forged = revoke.clone();
         forged.id[0] ^= 1;
-        assert!(state.prepare_revoke(forged).is_err());
-        state.prepare_revoke(revoke.clone()).unwrap();
+        assert!(state.prepare_revoke(forged, &TrustLog::new()).is_err());
+        state.prepare_revoke(revoke.clone(), &TrustLog::new()).unwrap();
         state = RecoveryState::decode(&state.encode(), &TOPIC, &admin.id()).unwrap();
         assert_eq!(state.prepared_revoke().unwrap().id, revoke.id);
         state.finish_revoke(revoke.id).unwrap();
@@ -957,6 +966,36 @@ mod tests {
             panic!("expected matching before observation");
         };
         token
+    }
+
+    #[test]
+    fn recovery_revoke_replay_after_grant() {
+        use crate::identity::Role;
+
+        let admin = DeviceKey::from_seed(&[1; 32]);
+        let member = DeviceKey::from_seed(&[3; 32]).id();
+        let mut trust = TrustLog::new();
+        assert!(trust.apply(admin.genesis()));
+        assert!(trust.apply(admin.grant(member, Role::Member, [0; 16])));
+        let revoke =
+            RevokeIntent::new(admin.revoke(member, [1; 16]), LateCut { device: member, paths: Default::default() });
+        let mut state = RecoveryState::new(TOPIC, admin.id());
+        state.prepare_revoke(revoke.clone(), &trust).unwrap();
+        assert!(trust.apply(revoke.entry.clone()));
+
+        // Restart after auth persistence, before journal finalization.
+        let mut state = RecoveryState::decode(&state.encode(), &TOPIC, &admin.id()).unwrap();
+        let pending = state.prepared_revoke().unwrap();
+        assert_eq!(pending.id, revoke.id);
+        assert!(trust.holds(&pending.entry));
+        state.finish_revoke(pending.id).unwrap();
+        assert_eq!(state.cuts()[&member].revoke_id, revoke.id);
+
+        assert!(trust.apply(admin.grant(member, Role::Member, [2; 16])));
+        assert!(state.drop_cut(&member, revoke.id));
+        assert!(trust.is_authorized(&member) && trust.holds(&revoke.entry));
+        assert!(state.prepare_revoke(revoke, &trust).is_err(), "a completed revoke cannot be prepared after re-grant");
+        assert!(state.cuts().is_empty() && state.prepared_revoke().is_none());
     }
 
     #[test]
@@ -1063,7 +1102,7 @@ mod planning_tests {
         let mut state = RecoveryState::new(TOPIC, admin.id());
         let revoke = RevokeIntent::new(admin.revoke(removed, [1; 16]), r.snapshot_revoked(removed));
         let id = revoke.id;
-        state.prepare_revoke(revoke).unwrap();
+        state.prepare_revoke(revoke, &TrustLog::new()).unwrap();
         state.finish_revoke(id).unwrap();
         (r, c, b, state, removed)
     }
