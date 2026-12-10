@@ -20,6 +20,9 @@ export const SHORTCUTS: { keys: string[]; what: string }[] = [
 
 const ARROWS: Record<string, Dir> = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 
+/** Whether `a` is an arrow key's focus move. */
+export const isDir = (a: ShortcutAction): a is Dir => a === "left" || a === "right" || a === "up" || a === "down";
+
 /** The shortcut key event `e` asks for, or null. Never with Ctrl, Meta or Alt; with Shift only `?`. */
 export function shortcutFor(e: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }): ShortcutAction | null {
   if (e.ctrlKey || e.metaKey || e.altKey) return null;

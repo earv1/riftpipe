@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { findPos, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus } from "./shortcuts.ts";
+import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus } from "./shortcuts.ts";
 
 const k = (key: string, mods = {}) => ({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...mods });
 
@@ -21,6 +21,11 @@ Deno.test("shortcutFor — the keys, and none with modifiers", () => {
   assert.equal(shortcutFor(k("n", { altKey: true })), null);
   assert.equal(shortcutFor(k("ArrowDown", { shiftKey: true })), null);
   assert.equal(shortcutFor(k("?", { metaKey: true })), null);
+});
+
+Deno.test("isDir — the arrows' moves only", () => {
+  for (const d of ["left", "right", "up", "down"] as const) assert.equal(isDir(d), true);
+  for (const a of ["new", "help", "move-left", "move-right"] as const) assert.equal(isDir(a), false);
 });
 
 Deno.test("isTypingTarget — fields and editable content, not buttons or nothing", () => {

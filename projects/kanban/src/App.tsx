@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onMount, untrack, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
   cleanLeftovers,
@@ -70,7 +70,7 @@ import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
 import { isChanged, lastChangeByOthers, loadSeen, markSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
 import { isDoingColumn, lastActivity } from "./worker.ts";
-import { findPos, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
+import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
@@ -809,7 +809,7 @@ export function App() {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
       const t = e.target;
       if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select"))) return;
-      if (open() || showShare() || showNewBoard() || addBoardReq() || !boardSearchInput?.isConnected) return;
+      if (open() || showShare() || showNewBoard() || addBoardReq() || showHelp() || !boardSearchInput?.isConnected) return;
       e.preventDefault();
       boardSearchInput.focus();
       boardSearchInput.select();
@@ -827,6 +827,9 @@ export function App() {
         return;
       }
       if (showHelp() || liveBoard() === null || noAccess() || archiveShown()) return;
+      // Arrows only from a card, or with nothing focused: elsewhere (the Activity panel, a list) they scroll.
+      const t = e.target;
+      if (isDir(action) && t !== document.body && !(t instanceof Element && t.closest("article.card"))) return;
       if (runShortcut(action)) e.preventDefault();
     });
   });
@@ -1123,23 +1126,7 @@ export function App() {
         </>
       </Show>
       <Show when={showHelp()}>
-        <>
-          <div class="shortcuts-backdrop" onClick={() => setShowHelp(false)} />
-          <div class="shortcuts-dialog" role="dialog" aria-label="Keyboard shortcuts">
-            <h3>Keyboard shortcuts</h3>
-            <dl class="shortcuts-list">
-              <For each={SHORTCUTS}>
-                {(s) => (
-                  <>
-                    <dt><For each={s.keys}>{(k) => <kbd>{k}</kbd>}</For></dt>
-                    <dd>{s.what}</dd>
-                  </>
-                )}
-              </For>
-            </dl>
-            <button type="button" class="shortcuts-close" ref={(el) => queueMicrotask(() => el.focus())} onClick={() => setShowHelp(false)}>Close</button>
-          </div>
-        </>
+        <ShortcutsHelp onClose={() => setShowHelp(false)} />
       </Show>
       <Show when={showNewBoard()}>
         <>
@@ -1671,6 +1658,63 @@ function NewBoardForm(props: { submit: (name: string) => Promise<string | null>;
       <button type="submit" disabled={busy()}>Create board</button>
       <Show when={error()}><p class="form-error">{error()}</p></Show>
     </form>
+  );
+}
+
+/** The keyboard shortcuts' help (`?`): a modal `<dialog>` like the card view. Esc, Close or a click on the
+ *  backdrop closes it, and focus goes back to what had it (a focused card stays focused). */
+function ShortcutsHelp(props: { onClose: () => void }) {
+  let dlg!: HTMLDialogElement;
+  let closeBtn!: HTMLButtonElement;
+  let downOnBackdrop = false;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  onMount(() => {
+    dlg.showModal();
+    closeBtn.focus();
+  });
+  onCleanup(() => {
+    if (dlg.open) dlg.close();
+    if (opener?.isConnected) opener.focus();
+  });
+  return (
+    <dialog
+      ref={dlg}
+      class="shortcuts-dialog"
+      aria-label="Keyboard shortcuts"
+      onCancel={(e) => {
+        e.preventDefault();
+        props.onClose();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || e.defaultPrevented) return;
+        e.preventDefault();
+        // Keep App's window Esc handler from also closing the Activity panel under the help.
+        e.stopPropagation();
+        props.onClose();
+      }}
+      onPointerDown={(e) => {
+        downOnBackdrop = e.target === dlg;
+      }}
+      onClick={(e) => {
+        if (e.target === dlg && downOnBackdrop) props.onClose();
+        downOnBackdrop = false;
+      }}
+    >
+      <div class="shortcuts-body">
+        <h3>Keyboard shortcuts</h3>
+        <dl class="shortcuts-list">
+          <For each={SHORTCUTS}>
+            {(s) => (
+              <>
+                <dt><For each={s.keys}>{(k) => <kbd>{k}</kbd>}</For></dt>
+                <dd>{s.what}</dd>
+              </>
+            )}
+          </For>
+        </dl>
+        <button type="button" class="shortcuts-close" ref={closeBtn} onClick={() => props.onClose()}>Close</button>
+      </div>
+    </dialog>
   );
 }
 

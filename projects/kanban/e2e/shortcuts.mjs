@@ -2,6 +2,8 @@
 // cards, [ / ] move the focused card a column and keep focus on it, Enter opens the focused
 // card, ? (or the top bar's ? button) shows the help, Esc closes it; none of this fires while
 // typing in a field or with a card or dialog open. `/` still focuses the search (its own handler).
+// "A key did nothing" is checked from the last keydown as the window saw it after the board's
+// handlers: it reached the window and no shortcut prevented its default (one that ran always does).
 import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8188";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -28,9 +30,19 @@ try {
   };
   const blur = () => p.evaluate(() => document.activeElement?.blur());
   const help = p.locator(".shortcuts-dialog");
+  const search = p.locator(".board-search");
+  const inColumn = (col, title) => column(col).locator(".card", { has: p.locator(".title", { hasText: title }) });
+  /** Fail unless the last key pressed was `key` and no shortcut ran on it. */
+  const expectIgnored = async (key, what) => {
+    const k = await p.evaluate(() => window.__lastKey ?? null);
+    if (k?.key !== key) fail(`${what}: ${key} never reached the window (last ${JSON.stringify(k)})`);
+    if (k.prevented) fail(`${what}: ${key} ran a shortcut`);
+  };
 
   await p.goto(base, { waitUntil: "load" });
   await openBoard(p);
+  // Registered after the board's own window handlers, so it runs after them.
+  await p.evaluate(() => window.addEventListener("keydown", (e) => { window.__lastKey = { key: e.key, prevented: e.defaultPrevented }; }));
   await card("tk_keys0001", "T1", "Todo", 1);
   await card("tk_keys0002", "T2", "Todo", 2);
   await card("tk_keys0003", "D1", "Doing", 1);
@@ -62,7 +74,6 @@ try {
   await column("Todo").locator(".card", { has: p.locator(".title", { hasText: "Via keyboard" }) }).waitFor({ timeout: TIMEOUT });
   console.log("✓ n starts a card in Todo");
 
-  const search = p.locator(".board-search");
   await search.click();
   await p.keyboard.type("n[?");
   if ((await search.inputValue()) !== "n[?") fail(`typing in the search box should type, got ${JSON.stringify(await search.inputValue())}`);
@@ -87,24 +98,51 @@ try {
   await expectFocus("T1", "Todo", "ArrowUp staying at the top");
   console.log("✓ arrow keys move between cards");
 
+  await p.locator(".activity-toggle").click();
+  await p.waitForFunction(() => document.activeElement?.matches(".activity"), null, { timeout: TIMEOUT }).catch(() => fail("opening the Activity panel should focus it"));
+  await p.keyboard.press("ArrowDown");
+  await expectIgnored("ArrowDown", "in the Activity panel");
+  if (!(await p.evaluate(() => document.activeElement?.matches(".activity")))) fail("ArrowDown in the Activity panel must leave focus there (it scrolls)");
+  await p.keyboard.press("Escape");
+  await p.waitForSelector(".activity", { state: "detached", timeout: TIMEOUT });
+  console.log("✓ arrow keys still scroll the Activity panel");
+
+  await tile("T1").locator(".title-link").focus();
+  await expectFocus("T1", "Todo", "focusing T1 again");
+  await p.keyboard.press("?");
+  await help.waitFor({ timeout: TIMEOUT });
+  await p.keyboard.press("/");
+  if (await search.evaluate((e) => e === document.activeElement)) fail("/ must not focus the search behind the open help");
+  if (!(await help.count())) fail("/ must leave the help open");
+  await p.keyboard.press("Escape");
+  await help.waitFor({ state: "detached", timeout: TIMEOUT });
+  await expectFocus("T1", "Todo", "closing the help gives focus back to the focused card");
+  console.log("✓ / does nothing behind the help; closing it gives focus back to the focused card");
+
   await p.keyboard.press("]");
   await expectFocus("T1", "Doing", "] moves T1 into Doing");
   if (!(await column("Doing").locator(".card", { has: p.locator(".title", { hasText: "T1" }) }).count())) fail("Doing should hold T1 after ]");
   await p.keyboard.press("[");
   await expectFocus("T1", "Todo", "[ moves T1 back to Todo");
   await p.keyboard.press("[");
-  await p.waitForTimeout(500);
-  if (!(await column("Todo").locator(".card", { has: p.locator(".title", { hasText: "T1" }) }).count())) fail("T1 should stay in Todo: there is no column further left");
+  await expectIgnored("[", "[ in the first column");
+  if (!(await inColumn("Todo", "T1").count())) fail("T1 should stay in Todo: there is no column further left");
   console.log("✓ [ and ] move the focused card a column and keep focus on it");
 
   await p.keyboard.press("Enter");
   await p.waitForSelector(".drawer", { timeout: TIMEOUT });
   await p.waitForFunction(() => document.querySelector(".drawer .detail-title")?.value === "T1", { timeout: TIMEOUT }).catch(async () => fail(`the drawer should hold T1, holds ${JSON.stringify(await p.locator(".drawer .detail-title").inputValue().catch(() => null))}`));
   await p.keyboard.press("]");
-  await p.waitForTimeout(500);
-  if (!(await column("Todo").locator(".card", { has: p.locator(".title", { hasText: "T1" }) }).count())) fail("] must not move the card while it's open");
+  await expectIgnored("]", "] with the card open");
   await p.keyboard.press("Escape");
   await p.waitForSelector(".drawer", { state: "detached", timeout: TIMEOUT });
+  // With the card closed, ] moves it once: had the ] above moved it too, it would end in Done.
+  await expectFocus("T1", "Todo", "closing the card gives focus back to it");
+  await p.keyboard.press("]");
+  await expectFocus("T1", "Doing", "] after closing the card");
+  if (await inColumn("Done", "T1").count()) fail("] must not move the card while it's open");
+  await p.keyboard.press("[");
+  await expectFocus("T1", "Todo", "[ back to Todo");
   console.log("✓ Enter opens the focused card; shortcuts are off while it's open");
 
   await blur();

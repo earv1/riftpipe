@@ -982,12 +982,10 @@ html:has(dialog.card-modal[open]) {
 }
 .share-backdrop,
 .new-board-backdrop,
-.add-board-backdrop,
-.shortcuts-backdrop { position: fixed; inset: 0; background: var(--backdrop); z-index: 60; }
+.add-board-backdrop { position: fixed; inset: 0; background: var(--backdrop); z-index: 60; }
 .share-dialog,
 .new-board-dialog,
-.add-board-dialog,
-.shortcuts-dialog {
+.add-board-dialog {
   position: fixed;
   top: 15%;
   left: 50%;
@@ -1010,7 +1008,20 @@ html:has(dialog.card-modal[open]) {
 .new-board-cancel { align-self: flex-end; }
 .add-board-dialog label { display: flex; flex-direction: column; gap: 4px; }
 .dialog-actions { display: flex; gap: 6px; justify-content: flex-end; }
-/* The keyboard shortcuts' help (shortcuts.ts): keys on the left, what they do on the right. */
+/* The keyboard shortcuts' help (shortcuts.ts): keys on the left, what they do on the right. A modal
+   <dialog> (showModal), like the card view; the body holds the padding, so a click on the dialog
+   element itself is a click on its backdrop. */
+dialog.shortcuts-dialog {
+  width: min(520px, 92vw);
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 8px 30px var(--shadow-strong);
+}
+dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
+.shortcuts-body { display: flex; flex-direction: column; gap: 10px; padding: 16px; }
 .shortcuts-list { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1rem; margin: 0; }
 .shortcuts-list dt { display: flex; gap: 0.25rem; }
 .shortcuts-list dd { margin: 0; }
