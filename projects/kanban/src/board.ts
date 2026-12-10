@@ -7,7 +7,7 @@
 import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, readIn, readBytesIn, listIn, isFileIn } from "./fs.ts";
 import { logEvent, setLiveScope } from "./events.ts";
 import { createBoard, type BoardFs } from "./boardCore.ts";
-export { cardsToReread, type LoadedBoard } from "./boardCore.ts";
+export { boardColumnsReady, cardsToReread, type LoadedBoard, type LoadedColumns } from "./boardCore.ts";
 import { readOnlyFs, ReadOnlyBoardError, type ReadSide } from "./readOnlyFs.ts";
 export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";

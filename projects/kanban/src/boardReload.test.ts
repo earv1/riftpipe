@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { boardReload, type BoardReloadSource } from "./boardReload.ts";
-import { cardsToReread, createBoard, type LoadedBoard } from "./boardCore.ts";
+import { boardColumnsReady, cardsToReread, createBoard, type LoadedBoard } from "./boardCore.ts";
 import { subdirFs } from "./boardFs.ts";
 import { memFs } from "./memFs.ts";
 
@@ -171,6 +171,16 @@ Deno.test("boardReload — nothing is read while there's no scope (no live board
   assert.deepEqual(s.log, ["full"]);
 });
 
+Deno.test("boardColumnsReady — a join needs its own board.md or a load after catching up", () => {
+  const initial = { topic: "alpha", hasBoardMd: false, caughtUp: false };
+  assert.equal(boardColumnsReady(initial, "alpha", false), false);
+  assert.equal(boardColumnsReady({ ...initial, hasBoardMd: true }, "alpha", false), true);
+  assert.equal(boardColumnsReady({ ...initial, caughtUp: true }, "alpha", false), true);
+  assert.equal(boardColumnsReady({ ...initial, hasBoardMd: true, caughtUp: true }, "beta", false), false);
+  assert.equal(boardColumnsReady(initial, "alpha", true), true);
+  assert.equal(boardColumnsReady(null, "alpha", true), false);
+});
+
 Deno.test("boardReload — an incoming card paints before board.md and survives the real columns arriving", async () => {
   const s = boardSource();
   await s.reload.full();
@@ -182,6 +192,7 @@ Deno.test("boardReload — an incoming card paints before board.md and survives 
   assert.equal(s.painted.at(-1)!.board.hasBoardMd, false);
 
   await s.fs.write("alpha/board.md", "# Alpha\n\n- Backlog\n- Done\n");
+  assert.equal(cardsToReread(s.painted.at(-1)!, [cardMd(id), "board.md"]), null);
   await s.reload.changed("board.md");
   const { columns, hasBoardMd, cards } = s.painted.at(-1)!.board;
   assert.deepEqual(s.log, ["full", `patch ${id}`, "full"]);
@@ -189,4 +200,10 @@ Deno.test("boardReload — an incoming card paints before board.md and survives 
   assert.equal(hasBoardMd, true);
   assert.equal(cards[0].column, "Backlog");
   assert.deepEqual(s.titles(), ["incoming"]);
+
+  await s.fs.write(`alpha/${cardMd(id)}`, "# changed\n");
+  await s.reload.changed(cardMd(id));
+  assert.equal(s.log.at(-1), `patch ${id}`);
+  assert.equal(s.painted.at(-1)!.board.hasBoardMd, true);
+  assert.deepEqual(s.titles(), ["changed"]);
 });

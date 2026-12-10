@@ -40,6 +40,27 @@ fn boards(cfg: &Path, root: &Path, args: &[&str]) -> (String, String, Option<i32
 }
 
 #[test]
+fn boards_host_initializes_board_md_without_overwriting_existing_columns() {
+    let base = temp_dir("board-md");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(root.join("existing")).unwrap();
+    let custom = "# Custom\n\n- Backlog\n- Done\n\nrepo: owner/repo\n";
+    std::fs::write(root.join("existing/board.md"), custom).unwrap();
+
+    let (_, err, code) = boards(&cfg, &root, &["host", "fresh", "--name", "My Board"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("fresh/board.md")).unwrap(),
+        "# My Board\n\n- Todo\n- Doing\n- Done\n",
+    );
+    let (_, err, code) = boards(&cfg, &root, &["host", "existing"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(std::fs::read_to_string(root.join("existing/board.md")).unwrap(), custom);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn boards_list_host_join_remove_link() {
     let base = temp_dir("flow");
     let cfg = base.join("cfg");

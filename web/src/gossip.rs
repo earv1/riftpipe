@@ -1057,6 +1057,7 @@ pub struct GossipTreeSync {
     out: Out,
     /// Anti-entropy / queue counters for `meshStats()`, written by the receive task.
     stats: std::rc::Rc<std::cell::Cell<MeshStats>>,
+    caught_up: std::rc::Rc<std::cell::Cell<bool>>,
     neighbors: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<[u8; 32]>>>,
     routing: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>>>>,
     versions: std::rc::Rc<std::cell::RefCell<riftpipe_core::sync::VersionMonitor>>,
@@ -1331,13 +1332,11 @@ fn status_json(state: LinkState, peers: usize) -> String {
 /// The status with no active session (`meshStatus()`, and the event on teardown).
 const IDLE_STATUS: &str = r#"{"state":"idle","peers":0}"#;
 
-/// Fire `riftpipe:mesh-status` on `window` with `detail` (a status JSON) so any
-/// app on the library can render a status pill.
-fn dispatch_status(detail: &str) {
+fn dispatch_mesh_event(event: &str, detail: &str) {
     if let Some(w) = web_sys::window() {
         let init = web_sys::CustomEventInit::new();
         init.set_detail(&wasm_bindgen::JsValue::from_str(detail));
-        if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("riftpipe:mesh-status", &init) {
+        if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict(event, &init) {
             let _ = w.dispatch_event(&ev);
         }
     }
@@ -1348,7 +1347,7 @@ fn dispatch_status(detail: &str) {
 /// initial value (the pill may still show the previous board's).
 fn publish_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, peers: usize) {
     *cell.borrow_mut() = (state, peers);
-    dispatch_status(&status_json(state, peers));
+    dispatch_mesh_event("riftpipe:mesh-status", &status_json(state, peers));
 }
 
 /// [`publish_status`] only if `(state, peers)` differs from what's in `cell`.
@@ -1408,6 +1407,8 @@ impl GossipTreeSync {
         spawn_drain(sender.clone(), cipher.clone(), queue.clone(), wake_rx);
         let out = Out { q: queue, wake: wake_tx };
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
+        let caught_up = Rc::new(std::cell::Cell::new(false));
+        let catch_up = Rc::downgrade(&caught_up);
 
         let (sy, nb, rt, vs, snd, cph, au, st, ot, ms) = (
             syncer.clone(),
@@ -1441,6 +1442,7 @@ impl GossipTreeSync {
             // `online` (navigator.onLine, kept live by the online/offline
             // listeners) gates the backoff rejoin and distinguishes "offline".
             let mut ever = false;
+            let mut catch_up_scheduled = false;
             let mut online = navigator_online();
             publish_status(&st, link_state(0, false, online), 0);
             // Anti-entropy: when to send our `Hello` digest to direct neighbors
@@ -1614,6 +1616,19 @@ impl GossipTreeSync {
                                     let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
                                     if let Some(c) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c);
+                                        // An admitted peer's direct digest says we have the state it
+                                        // advertised. Wait for those merges to land before telling JS.
+                                        if !c.they_ahead && !catch_up_scheduled {
+                                            catch_up_scheduled = true;
+                                            let catch_up = catch_up.clone();
+                                            crate::opfs::after_writes_settle(topic, move || {
+                                                // A switched-away session must not announce catch-up.
+                                                if let Some(caught_up) = catch_up.upgrade() {
+                                                    caught_up.set(true);
+                                                    dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&topic));
+                                                }
+                                            });
+                                        }
                                     }
                                     // Every reply goes swarm-wide — a Hello's too (see
                                     // `SyncMsg::Hello`: a neighbors-only reply can miss
@@ -1744,6 +1759,7 @@ impl GossipTreeSync {
             topic,
             out,
             stats,
+            caught_up,
             neighbors,
             routing,
             versions,
@@ -2124,7 +2140,7 @@ pub(crate) fn clear_active() {
     let old = GOSSIP.with(|c| c.borrow_mut().take());
     if old.is_some() {
         drop(old);
-        dispatch_status(IDLE_STATUS);
+        dispatch_mesh_event("riftpipe:mesh-status", IDLE_STATUS);
     }
 }
 
@@ -2296,6 +2312,17 @@ pub fn connected_peers() -> String {
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = meshStatus)]
 pub fn mesh_status() -> String {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.status()).unwrap_or_else(|| IDLE_STATUS.into()))
+}
+
+/// The active topic once we have caught up to a peer's advertised state, or `undefined`.
+/// Also announced once per session as `riftpipe:mesh-caught-up` with the topic as its detail.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = meshCaughtUpTopic)]
+pub fn mesh_caught_up_topic() -> Option<String> {
+    GOSSIP.with(|c| {
+        let sync = c.borrow();
+        let sync = sync.as_ref()?;
+        sync.caught_up.get().then(|| hex32(&sync.topic))
+    })
 }
 
 /// Anti-entropy + outbound-queue counters for the active mesh, as JSON

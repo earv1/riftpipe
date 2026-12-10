@@ -145,26 +145,39 @@ try {
   // not the earlier id-only ticket (which requires endpoint discovery to work).
   await a.waitForFunction(() => parseInt(globalThis.riftpipe?.boardLink?.()?.slice(128, 130) ?? "0", 16) > 0, null, { timeout: 40000 });
   const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
+  await a.evaluate(() => globalThis.riftpipe.writeFile("board.md", "# My Board\n\n- Backlog\n- Doing\n- Done\n"));
+  await a.waitForSelector('section[data-column="Backlog"] .add-card input', { timeout: BOARD_OPEN_TIMEOUT_MS });
   const pages = [["A", a]];
   const round1 = ["A-" + rnd()];
   await addCard("A", a, round1[0]);
   console.log(`A hosts (ticket ${ticket.length}c) + made ${round1[0]}`);
-
-  // Force the catch-up order for B: a real peer's card lands before board.md. The card
-  // must render, but the fallback Todo must not let B submit an add on an unknown schema.
-  await a.evaluate(() => globalThis.riftpipe.deleteFile("board.md"));
 
   // Peers join sequentially — first load only, NO reload.
   for (let i = 1; i < N; i++) {
     const name = names[i];
     const pg = await (await newContext()).newPage();
     pg.on("pageerror", (e) => console.log(`${name} pageerror:`, e.message));
+    if (i === 1) {
+      // Keep the real board.md in flight on B until we can inspect the UI. Deleting it on A
+      // would instead simulate a legacy board, where catch-up can legitimately allow Todo.
+      await pg.addInitScript(() => {
+        const getFileHandle = FileSystemDirectoryHandle.prototype.getFileHandle;
+        const release = new Promise((resolve) => { globalThis.releaseBoardMd = resolve; });
+        FileSystemDirectoryHandle.prototype.getFileHandle = async function (name, options) {
+          if (name === "board.md" && options?.create) {
+            globalThis.boardMdInFlight = true;
+            await release;
+          }
+          return getFileHandle.call(this, name, options);
+        };
+      });
+    }
     await pg.goto(base + "#" + ticket, { waitUntil: "load" });
     if (i === 1) {
+      await pg.waitForFunction(() => globalThis.boardMdInFlight === true, null, { timeout: BOARD_OPEN_TIMEOUT_MS });
       await pg.waitForSelector(".board-columns-syncing", { timeout: BOARD_OPEN_TIMEOUT_MS });
       assert.equal(await pg.locator(".add-card input").count(), 0, "B cannot add before board.md arrives");
-      assert.notEqual(await seen(name, pg, round1[0], 60000, Date.now()), null, "incoming card paints even before columns arrive");
-      await a.evaluate(() => globalThis.riftpipe.writeFile("board.md", "# My Board\n\n- Backlog\n- Doing\n- Done\n"));
+      await pg.evaluate(() => { globalThis.releaseBoardMd(); });
     }
     await openMeshBoard(name, pg);
     assert.equal(await pg.locator(".column-title").first().textContent(), "Backlog", `${name} adds to the synced first column`);

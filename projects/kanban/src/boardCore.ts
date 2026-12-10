@@ -75,6 +75,13 @@ export function cardsToReread(loaded: LoadedBoard, paths: Iterable<string>): Set
   return ids;
 }
 
+export type LoadedColumns = { topic: string; hasBoardMd: boolean; caughtUp: boolean };
+
+/** A joiner may use fallback columns only after catch-up and a reload of that topic's files. */
+export function boardColumnsReady(loaded: LoadedColumns | null, topic: string, useLocalDefaults: boolean): boolean {
+  return loaded?.topic === topic && (loaded.hasBoardMd || useLocalDefaults || loaded.caughtUp);
+}
+
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
   writeBytes(p: string, data: Uint8Array): Promise<boolean>;

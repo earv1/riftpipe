@@ -14,6 +14,8 @@ import {
   auth,
   meshStatus,
   onMeshStatus,
+  meshCaughtUpTopic,
+  onMeshCaughtUp,
   historyEvents,
   historyNow,
   startHistory,
@@ -29,7 +31,9 @@ import {
   loadBoard,
   patchBoard,
   cardsToReread,
+  boardColumnsReady,
   type LoadedBoard,
+  type LoadedColumns,
   type ProjectBoard,
   boardName,
   backfillBoardName,
@@ -246,7 +250,7 @@ export function App() {
     cards: ProjCard[];
     leftovers: { project: string; id: string }[];
     archived: number;
-    liveColumns: { topic: string; hasBoardMd: boolean } | null;
+    liveColumns: LoadedColumns | null;
     loaded: boolean;
   }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, liveColumns: null, loaded: false });
 
@@ -468,12 +472,12 @@ export function App() {
     return e ? boardFingerprint(e.topic) : null;
   };
   const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
-  // A fresh join can receive cards before board.md. Show them using the fallback columns,
-  // but don't let anyone add against a column list that hasn't arrived (or belongs to the previous board).
+  // Paint early cards with fallback columns, but wait until we have the real columns or
+  // catch-up has confirmed that this legacy board can use its defaults.
   const columnsSynced = () => {
     const lv = liveBoard();
-    return liveReady() && lv !== null && board.liveColumns?.topic === lv.topic
-      && (wsMode || bySlug(boardList(), lv.slug)?.hosted === true || board.liveColumns.hasBoardMd);
+    return liveReady() && lv !== null
+      && boardColumnsReady(board.liveColumns, lv.topic, wsMode || bySlug(boardList(), lv.slug)?.hosted === true);
   };
   // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
   let boardSearchInput: HTMLInputElement | undefined;
@@ -485,26 +489,28 @@ export function App() {
   // the tree with no link would mint a board secret.
   /** What one reload read: the boards to show (the live one, or every one in the All view), the
    *  live board's name, and (board view) the live board as `patchBoard` patches it. */
-  type Reloaded = { boards: ProjectBoard[]; live: LoadedBoard | null; name: string | null };
+  type Reloaded = { boards: ProjectBoard[]; live: LoadedBoard | null; name: string | null; caughtUp: boolean };
   const reload = boardReload<[{ slug: string; topic: string }, View], Reloaded>({
     scope: () => {
       const lv = liveBoard();
       return lv === null || !liveReady() ? null : [lv, view()];
     },
     load: async ([lv, v]) => {
+      // Only a load that starts after catch-up can confirm board.md is still absent.
+      const caughtUp = !wsMode && meshCaughtUpTopic() === lv.topic;
       const [live, name] = await Promise.all([v.kind === "all" ? null : loadBoard(lv.slug), boardName(lv.slug)]);
       const boards = live === null
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...live.board }];
-      return { boards, live, name };
+      return { boards, live, name, caughtUp };
     },
     patch: async ([lv], prev, paths) => {
       const ids = prev.live === null ? null : cardsToReread(prev.live, paths);
       if (prev.live === null || ids === null) return null;
       const live = await patchBoard(lv.slug, prev.live, ids);
-      return { boards: [{ project: lv.slug, ...live.board }], live, name: prev.name };
+      return { ...prev, boards: [{ project: lv.slug, ...live.board }], live };
     },
-    paint: async ([lv, v], { boards, name }) => {
+    paint: async ([lv, v], { boards, name, caughtUp }) => {
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
@@ -518,7 +524,7 @@ export function App() {
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
-      setBoard("liveColumns", { topic: lv.topic, hasBoardMd: boards.find((b) => b.project === lv.slug)?.hasBoardMd ?? false });
+      setBoard("liveColumns", { topic: lv.topic, hasBoardMd: boards.find((b) => b.project === lv.slug)?.hasBoardMd ?? false, caughtUp });
       setBoard("loaded", true);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
@@ -989,6 +995,10 @@ export function App() {
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);
+    onMeshCaughtUp((topic) => {
+      const lv = liveBoard();
+      if (liveReady() && lv?.topic === topic && !columnsSynced()) void refresh();
+    });
 
     void (async () => {
       await measured("open:ready", ready);
@@ -1239,7 +1249,8 @@ export function App() {
 
   // ── Column edits (`columnEdit.ts`, written to board.md like the CLI writes it) ──
   /** Columns can be edited: the board view of a live board this device may write, not the archive page. */
-  const canEditColumns = () => view().kind === "board" && columnsSynced() && !readOnly() && !noAccess() && !archiveShown();
+  const canEditColumns = () => view().kind === "board" && columnsSynced() && board.liveColumns?.hasBoardMd === true
+    && !readOnly() && !noAccess() && !archiveShown();
   /** Run column edit `op` on the live board; its error (a taken name, a column that still holds cards) is shown. */
   const editColumns = async (op: (slug: string) => Promise<unknown>) => {
     const lv = liveBoard();
