@@ -95,9 +95,11 @@ as `RIFTPIPE_IROH_RELAY` and `RIFTPIPE_IROH_PKARR`, runs the command, and stops 
 - The rust lane runs nextest under it with `target/debug/riftpipe`.
 - The smoke lane runs `run-suite.sh smoke` under it with the release binary. Each spec launches Chromium with
   `launchBrowser()` (`projects/kanban/e2e/boards.mjs`). Its contexts get the two URLs through an init script
-  (`globalThis.riftpipeIrohNet`, which the app's `connectPeer` passes to the wasm's `setIrohNet`). Every
-  request or WebSocket to a host other than 127.0.0.1/localhost is aborted and logged as
-  `[hermetic] blocked <url>` in the spec's log.
+  (`globalThis.riftpipeIrohNet`, which the app's `connectPeer` passes to the wasm's `setIrohNet`). Chromium's
+  deny-only HTTP proxy bypasses only the exact hosts `127.0.0.1`, `localhost` and `[::1]`, preserving the
+  normal browser cache for loopback assets. Nonlocal HTTP(S) and WebSocket traffic is denied and logged as
+  `[hermetic] blocked <target>` in the spec's log. Exercise this boundary with `node --test boards.test.mjs`
+  from `projects/kanban/e2e/` under `hermetic-net.sh`.
 - By hand, run networking tests, and above all any loop that repeats them, the same way:
   `deploy/hal-check.sh -- 'cargo build --bin riftpipe && deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run --test mesh'`.
 - Still on n0: the periodic tier (the real-network nextest tests, the `run-*.sh` e2e scripts,
