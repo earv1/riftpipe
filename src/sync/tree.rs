@@ -5781,12 +5781,12 @@ mod tests {
         std::fs::remove_file(d.join("card.md")).unwrap();
         assert!(peer.detect_missing(&d).is_empty());
         assert!(matches!(&peer.detect_missing(&d)[..], [SyncMsg::Delete { .. }]));
-        std::fs::write(d.join("card.md"), "").unwrap();
-        let mut state = peer.text_state(&d).unwrap();
-        let (msgs, visible) = peer.observe_text(&d, "card.md", &mut state, false).unwrap();
-        assert!(msgs.is_empty());
-        assert_eq!(visible, VisibleBase::Missing, "empty file must not make a tracked tomb untracked");
+        let card = d.join("card.md");
+        std::fs::write(&card, "").unwrap();
+        assert!(peer.local_changes(&card, &d).is_empty());
+        assert!(peer.text.blocks("card.md"), "an empty save over a tomb is unproven");
         assert!(peer.syncer.is_tombstoned("card.md"));
+        assert_eq!(std::fs::read(&card).unwrap(), b"", "rejection must not touch the user's file");
         std::fs::remove_dir_all(d).unwrap();
     }
 
