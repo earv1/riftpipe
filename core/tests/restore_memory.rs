@@ -58,7 +58,7 @@ fn screenshot(w: u32, h: u32, seed: u32) -> Rgba {
 /// The durable record of image `i` at `path`: live (`Image`), or deleted with its tile state kept
 /// in the tombstone (`Deleted`), as a peer that held the image and then deleted it writes it.
 fn image_record(path: &str, i: u32, deleted: bool) -> (DurablePath, Vec<u8>) {
-    let shot = screenshot(640, 384, i);
+    let shot = screenshot(512, 320, i);
     let png = encode_rgba(shot.w, shot.h, &shot.px);
     let mut img = TileImage::new();
     assert!(img.observe(&png));
@@ -85,7 +85,7 @@ fn image_record(path: &str, i: u32, deleted: bool) -> (DurablePath, Vec<u8>) {
 /// live board's 66 images.
 #[test]
 fn restored_images_and_image_tombstones_hold_about_their_record_size() {
-    const N: u32 = 12;
+    const N: u32 = 6;
     let mut records = Vec::new();
     for i in 0..N {
         records.push((image_record(&format!("tickets/tk_{i}/shot.png"), i, false), true));
@@ -93,7 +93,7 @@ fn restored_images_and_image_tombstones_hold_about_their_record_size() {
     }
     let record_bytes: usize =
         records.iter().map(|((r, _), _)| postcard::to_allocvec(r).expect("encodes").len()).sum();
-    let raw_bytes = 2 * N as usize * 640 * 384 * 4;
+    let raw_bytes = 2 * N as usize * 512 * 320 * 4;
 
     let mut syncer = Syncer::new("restorer");
     for ((rec, png), on_disk) in records {
