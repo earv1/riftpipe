@@ -93,6 +93,12 @@ try {
     await a.waitForSelector(".add-card input", { timeout: TIMEOUT });
     await addIn(a, "Todo", "c1");
     await addIn(a, "Todo", "c2");
+    // A link is hex(postcard((secret, EndpointAddr))): byte 64 counts the host's addresses. The board opens
+    // before its endpoint reaches a relay, on a link with none (what step 7b builds as "another address"),
+    // and the one with the relay address follows (`riftpipe:host-ticket`): take that one.
+    await a.waitForFunction(() => parseInt(globalThis.riftpipe?.boardLink?.()?.slice(128, 130) ?? "0", 16) > 0, null, {
+      timeout: 40000,
+    });
     ticket = (await boardLink(a)) ?? "";
     if (ticket.length < 2) throw new Error(`expected the hosted board's link, got ${JSON.stringify(ticket)}`);
     await noSecret(a, ticket);
