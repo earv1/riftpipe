@@ -2,27 +2,48 @@
 //! only Missing permits initialization. Draft from a committed text record using
 //! `Syncer::import_committed_text` and `draft_text` without mutating the publishing Syncer.
 //! Persist `plan`, then use `next_text_effect` and `stage_text`, persisting each successful
-//! transition before executing the next effect. A Ready adapter witness must be resolved before
-//! `visible` or `reset_ready`; use `Projection::before` for uninstalled saves and `after` once
-//! installed, not a tip fallback. Publish only after durable `finish`, fresh import and
-//! `SyncMsg::without_blocked_paths`. Use `current_path_reply`/`current_path_write` and queue only
-//! path IDs; a retry must re-read the journal, record and file, never saved bytes or frames.
+//! transition before executing the next effect. A canonical record must never be partially
+//! exposed: install it atomically (including first creation); a decode error is not Missing.
+//! `MarkReady` requires a fresh checked `before` match after verifying the record. Adapters must
+//! hold the actual operation lock from the read through durable persistence of `ready`; create
+//! `ReadyFence` inside that lock. Core only checks that the fence epoch is alive, not that the
+//! adapter holds a lock or persists before unlocking. If the checkout changed, durably restage
+//! from the previous `before`. Native
+//! passes Missing only after confirming removal and separately rechecks just before projection.
+//! Resolve the Ready witness before `visible` or `reset_ready`; use `Projection::before` for
+//! uninstalled saves and `after` once installed, never a tip fallback. Publish only after durable
+//! `finish`, fresh import and `SyncMsg::without_blocked_paths`. Apply admitted Hello using
+//! `Syncer::receive_with_blocked_paths` so peer vectors stay gated too. Queue only path IDs and use
+//! `current_path_reply`/`current_path_write`; re-read journal, record and file on retry.
 //!
-//! Text Restore can return a `RestoreHint`, not a journal entry. Keep it only in memory keyed
-//! by path and Restore identity; consume with the next admitted text delta (even in one batch),
-//! drop it on an incompatible delta, a newer delete/tomb, restart, or takeover. Resync fetches
-//! both Restore and full state via `current_path_reply`; never publish a draft or drop a live
-//! tomb on the hint alone. `EmptyUntracked` is only a checked, visible zero-byte file with no
-//! text history. A local create can produce `CreateUntrackedEmpty`: fence the explicit empty
-//! save without a .rec or publishable ops. Typing at that base inserts, never deletes unseen text.
+//! Prepare a new revoke against checked authoritative trust. Resume a journaled revoke via
+//! `prepared_revoke`; after confirming that exact entry in trust, `finish_revoke` before any
+//! later trust mutation. Do not prepare it anew if the ordinary auth write already landed.
+//!
+//! Journal a standalone text Restore through `DraftTextInput::Admitted`, just like Delete and
+//! TextDelta, but the exact empty-op `TextReborn` candidate commits directly from Staged
+//! via `Finish`. It retains earlier-round deletions without a live tomb or document. Never
+//! stage, replace, remove, or notify a file change for this metadata-only commit. Reobserve
+//! the actual file after durable `finish` and import, before admitting more text for the path.
+//! Do not correlate a companion. Resync refetches Restore and full live state when present.
+//! A `SavedDelete` of a confirmed local removal also finishes metadata-only. Its tomb must be
+//! recorded exactly, but the checkout must not be removed again: reobserve it after durable
+//! finish and import any recreation as a separate intent, even if the bytes are identical.
+//!
+//! `EmptyUntracked` is a checked zero-byte file with no live text or active tomb. It can coexist
+//! with an empty-op Restore record. Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as
+//! file-only operations: no record or journal changes and no publishable ops. Keep the Restore
+//! history; typing at that base inserts, never deletes unseen text.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry};
+use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
 use crate::provenance::{agent_tag, device_tag};
-use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer, TreeTombstone};
+use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer};
 use crate::text::EgWalkerText;
 
 pub const RECOVERY_MAGIC: &str = "riftpipe-recovery-v2";
@@ -99,13 +120,47 @@ pub enum VisibleBase {
     Present { origin: OpId, frontier: Frontier },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// The recovery core owns this candidate; adapters can only inspect it.
+///
+/// ```compile_fail
+/// use riftpipe_core::{recovery::Projection, sync::DurablePath};
+///
+/// fn substitute(value: &mut Projection, record: DurablePath) {
+///     value.candidate = record;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use riftpipe_core::recovery::Projection;
+/// fn bypass_journal(bytes: &[u8]) -> Projection {
+///     postcard::from_bytes(bytes).unwrap()
+/// }
+/// ```
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Projection {
-    pub id: ProjectionId,
-    pub before: VisibleBase,
-    pub after: VisibleBase,
-    pub candidate: DurablePath,
-    pub target_frontier: Frontier,
+    pub(crate) id: ProjectionId,
+    pub(crate) before: VisibleBase,
+    pub(crate) after: VisibleBase,
+    pub(crate) candidate: DurablePath,
+    pub(crate) target_frontier: Frontier,
+}
+
+impl Projection {
+    pub fn id(&self) -> ProjectionId {
+        self.id
+    }
+    pub fn before(&self) -> &VisibleBase {
+        &self.before
+    }
+    pub fn after(&self) -> &VisibleBase {
+        &self.after
+    }
+    pub fn candidate(&self) -> &DurablePath {
+        &self.candidate
+    }
+    pub fn target_frontier(&self) -> &Frontier {
+        &self.target_frontier
+    }
 }
 
 /// Native Ready also binds its witness to the exact destination parent. Browser Ready has no
@@ -116,7 +171,7 @@ pub struct NativeParent {
     pub ino: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum ProjectionPhase {
     Planned { previous: Option<Projection> },
     Staged(Projection),
@@ -133,18 +188,34 @@ impl ProjectionPhase {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// The recovery core owns this candidate; adapters can only inspect it.
+///
+/// ```compile_fail
+/// use riftpipe_core::{recovery::TextIntent, sync::DurablePath};
+///
+/// fn substitute(value: &mut TextIntent, record: DurablePath) {
+///     value.initial = record;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use riftpipe_core::recovery::TextIntent;
+/// fn bypass_journal(bytes: &[u8]) -> TextIntent {
+///     postcard::from_bytes(bytes).unwrap()
+/// }
+/// ```
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TextIntent {
-    pub id: IntentId,
-    pub path: String,
-    pub initial_visible: VisibleBase,
-    pub initial: DurablePath,
-    pub target_frontier: Frontier,
-    /// Needed only when `initial` cannot resolve `initial_visible` (e.g. an origin replacement).
-    pub prior_visible: Option<DurablePath>,
-    pub undo: Vec<OpSpan>,
-    pub cut_updates: BTreeMap<DeviceId, CutUpdate>,
-    pub phase: ProjectionPhase,
+    pub(crate) id: IntentId,
+    pub(crate) path: String,
+    pub(crate) initial_visible: VisibleBase,
+    pub(crate) initial: DurablePath,
+    pub(crate) target_frontier: Frontier,
+    /// The predecessor for an origin replacement, or the live record of a confirmed `SavedDelete`.
+    pub(crate) prior_visible: Option<DurablePath>,
+    pub(crate) undo: Vec<OpSpan>,
+    pub(crate) cut_updates: BTreeMap<DeviceId, CutUpdate>,
+    pub(crate) phase: ProjectionPhase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,10 +224,43 @@ pub enum ProjectionWitness {
     Installed,
 }
 
-/// Issued only after checking the canonical record and (native) preparing the stage witness.
+/// A pre-Ready epoch. The borrowed value is not checked to be a lock guard, and `ready`
+/// only mutates the in-memory journal. Adapters must borrow the actual operation guard and
+/// hold it through durable persistence. Moving a proof into an async storage callback does
+/// not keep the epoch alive after the fence is dropped.
+pub struct ReadyFence<'operation> {
+    epoch: Arc<()>,
+    _guard: PhantomData<&'operation ()>,
+}
+
+impl<'operation> ReadyFence<'operation> {
+    pub fn new<Guard: ?Sized>(_guard: &'operation Guard) -> Self {
+        Self { epoch: Arc::new(()), _guard: PhantomData }
+    }
+}
+
+/// A checked match for this intent/revision's staged `before`; not an installation witness.
+/// Consume it in the same fence, without an intervening visible-file write.
+#[derive(Debug)]
+pub struct CheckedBefore {
+    intent: IntentId,
+    revision: ProjectionId,
+    epoch: Weak<()>,
+}
+
+impl PartialEq for CheckedBefore {
+    fn eq(&self, other: &Self) -> bool {
+        self.intent == other.intent && self.revision == other.revision && self.epoch.ptr_eq(&other.epoch)
+    }
+}
+
+impl Eq for CheckedBefore {}
+
+/// Issued only after checking the canonical record and file and preparing any native stage witness.
 pub struct ReadyAck<'a> {
     pub record: &'a DurablePath,
     pub native_parent: Option<NativeParent>,
+    pub before: CheckedBefore,
 }
 
 /// Issued only after verifying a completed projection against its storage adapter.
@@ -165,7 +269,7 @@ pub struct VisibleAck<'a> {
     pub witness: ProjectionWitness,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RecoveryState {
     topic: [u8; 32],
     device: DeviceId,
@@ -187,7 +291,8 @@ impl RecoveryState {
     }
 
     pub fn decode(bytes: &[u8], topic: &[u8; 32], device: &DeviceId) -> Result<Self, String> {
-        let (magic, state): (&str, Self) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+        let (magic, journal::State(state)): (&str, journal::State) =
+            postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
         // Map deserialization alone accepts duplicate keys. Only our canonical encoding (including
         // nested ordered maps) is accepted, which also rejects trailing bytes.
         if magic != RECOVERY_MAGIC || &state.topic != topic || &state.device != device || state.encode() != bytes {
@@ -221,9 +326,14 @@ impl RecoveryState {
         Ok(())
     }
 
-    pub fn prepare_revoke(&mut self, intent: RevokeIntent) -> Result<(), &'static str> {
+    /// Prepare a fresh request against the checked authoritative trust log, not an in-memory
+    /// cache. Resume a durable request via `prepared_revoke` even if trust already holds it.
+    pub fn prepare_revoke(&mut self, intent: RevokeIntent, authoritative_trust: &TrustLog) -> Result<(), &'static str> {
         if self.revoke.is_some() || !valid_revoke(&intent, &self.device) {
             return Err("invalid revoke or another revoke is prepared");
+        }
+        if authoritative_trust.holds(&intent.entry) {
+            return Err("revoke was already applied to authoritative trust");
         }
         self.revoke = Some(intent);
         Ok(())
@@ -299,8 +409,13 @@ impl RecoveryState {
         let ProjectionPhase::Staged(p) = &intent.phase else {
             return Err("projection is not Staged");
         };
-        if p.id != revision || !record_proves_intent(ack.record, intent, p) {
-            return Err("unproven Staged record");
+        if p.id != revision
+            || ack.before.intent != id
+            || ack.before.revision != revision
+            || ack.before.epoch.upgrade().is_none()
+            || !record_proves_intent(ack.record, intent, p)
+        {
+            return Err("unproven Staged record or before observation");
         }
         intent.phase = ProjectionPhase::Ready { projection: p.clone(), native_parent: ack.native_parent };
         Ok(())
@@ -348,6 +463,7 @@ impl RecoveryState {
     }
 
     /// Cut advancement and path release are one journal mutation. Publish only after it persists.
+    /// Standalone Restore and confirmed SavedDelete need only the canonical record, not a file witness.
     pub fn finish(
         &mut self,
         path: &str,
@@ -356,11 +472,17 @@ impl RecoveryState {
         record: &DurablePath,
     ) -> Result<TextIntent, &'static str> {
         let intent = self.intent_mut(path, id)?;
-        let ProjectionPhase::Visible(p) = &intent.phase else {
-            return Err("projection is not Visible");
+        let p = match &intent.phase {
+            ProjectionPhase::Visible(p) => p,
+            ProjectionPhase::Staged(p) | ProjectionPhase::Ready { projection: p, .. }
+                if intent.is_metadata_only_projection(p) =>
+            {
+                p
+            }
+            _ => return Err("projection is not Visible or metadata-only"),
         };
         if p.id != revision || !record_proves_intent(record, intent, p) {
-            return Err("unproven Visible record");
+            return Err("unproven finish record");
         }
         let intent = self.text.remove(path).expect("matched text intent");
         for (device, update) in &intent.cut_updates {
@@ -413,6 +535,84 @@ impl RecoveryState {
                     && i.valid()
             })
             && self.trust.as_deref().is_none_or(unique_trust)
+    }
+}
+
+// Only the checked envelope decoder can deserialize planner output. Remote derives use the
+// existing postcard field/variant order without implementing Deserialize on the public types.
+mod journal {
+    use super::*;
+    use serde::Deserializer;
+
+    #[derive(Deserialize)]
+    pub(super) struct State(#[serde(deserialize_with = "StateFields::deserialize")] pub(super) RecoveryState);
+
+    #[derive(Deserialize)]
+    #[serde(remote = "RecoveryState")]
+    struct StateFields {
+        topic: [u8; 32],
+        device: DeviceId,
+        cuts: BTreeMap<DeviceId, ActiveCut>,
+        revoke: Option<RevokeIntent>,
+        #[serde(deserialize_with = "text_intents")]
+        text: BTreeMap<String, TextIntent>,
+        trust: Option<Vec<TrustEntry>>,
+    }
+
+    fn text_intents<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, TextIntent>, D::Error> {
+        BTreeMap::<String, Intent>::deserialize(deserializer)
+            .map(|map| map.into_iter().map(|(path, Intent(intent))| (path, intent)).collect())
+    }
+
+    #[derive(Deserialize)]
+    struct Intent(#[serde(deserialize_with = "IntentFields::deserialize")] TextIntent);
+
+    #[derive(Deserialize)]
+    #[serde(remote = "TextIntent")]
+    struct IntentFields {
+        id: IntentId,
+        path: String,
+        initial_visible: VisibleBase,
+        initial: DurablePath,
+        target_frontier: Frontier,
+        prior_visible: Option<DurablePath>,
+        undo: Vec<OpSpan>,
+        cut_updates: BTreeMap<DeviceId, CutUpdate>,
+        #[serde(deserialize_with = "Phase::deserialize")]
+        phase: ProjectionPhase,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(remote = "ProjectionPhase")]
+    enum Phase {
+        Planned {
+            #[serde(deserialize_with = "previous")]
+            previous: Option<Projection>,
+        },
+        Staged(#[serde(deserialize_with = "ProjectionFields::deserialize")] Projection),
+        Ready {
+            #[serde(deserialize_with = "ProjectionFields::deserialize")]
+            projection: Projection,
+            native_parent: Option<NativeParent>,
+        },
+        Visible(#[serde(deserialize_with = "ProjectionFields::deserialize")] Projection),
+    }
+
+    fn previous<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Projection>, D::Error> {
+        Option::<Revision>::deserialize(deserializer).map(|previous| previous.map(|Revision(projection)| projection))
+    }
+
+    #[derive(Deserialize)]
+    struct Revision(#[serde(deserialize_with = "ProjectionFields::deserialize")] Projection);
+
+    #[derive(Deserialize)]
+    #[serde(remote = "Projection")]
+    struct ProjectionFields {
+        id: ProjectionId,
+        before: VisibleBase,
+        after: VisibleBase,
+        candidate: DurablePath,
+        target_frontier: Frontier,
     }
 }
 
@@ -488,14 +688,27 @@ pub(crate) fn record_history(record: &DurablePath, agent: &str) -> Result<Option
             }
         }
     }
-    if ops.is_empty() && tomb.is_some() {
-        return Ok(None);
+    if ops.is_empty() {
+        if matches!(record.kind, DurableKind::TextReborn { .. }) {
+            if is_restore_metadata(record) {
+                return Ok(None);
+            }
+            return Err("invalid standalone Restore record");
+        }
+        if tomb.is_some() {
+            return Ok(None);
+        }
     }
     let doc = decode_history(ops, agent)?;
     if tomb.is_some_and(|t| t.origin != doc.origin()) {
         return Err("tombstone origin does not match its history");
     }
     Ok(Some(doc))
+}
+
+pub(crate) fn is_restore_metadata(record: &DurablePath) -> bool {
+    matches!(&record.kind, DurableKind::TextReborn { ops, superseded, .. }
+        if ops.is_empty() && !superseded.is_empty() && record.disk == [0; 32])
 }
 
 fn decode_history(ops: &[u8], agent: &str) -> Result<EgWalkerText, &'static str> {
@@ -548,6 +761,34 @@ pub(crate) fn resolve_visible(base: &VisibleBase, doc: Option<&EgWalkerText>) ->
 }
 
 impl TextIntent {
+    pub fn id(&self) -> IntentId {
+        self.id
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn initial_visible(&self) -> &VisibleBase {
+        &self.initial_visible
+    }
+    pub fn initial(&self) -> &DurablePath {
+        &self.initial
+    }
+    pub fn target_frontier(&self) -> &Frontier {
+        &self.target_frontier
+    }
+    pub fn prior_visible(&self) -> Option<&DurablePath> {
+        self.prior_visible.as_ref()
+    }
+    pub fn undo(&self) -> &[OpSpan] {
+        &self.undo
+    }
+    pub fn cut_updates(&self) -> &BTreeMap<DeviceId, CutUpdate> {
+        &self.cut_updates
+    }
+    pub fn phase(&self) -> &ProjectionPhase {
+        &self.phase
+    }
+
     /// Retrieve exact previously visible bytes (or absence) from self-contained journal history.
     pub fn checkout(&self, base: &VisibleBase, record: &DurablePath) -> Result<Option<String>, &'static str> {
         if record.path != self.path {
@@ -561,6 +802,22 @@ impl TextIntent {
             }
             result => result,
         }
+    }
+
+    fn has_confirmed_removal(&self) -> bool {
+        matches!(self.initial_visible, VisibleBase::Missing)
+            && matches!(self.initial.kind, DurableKind::Deleted { .. })
+            && self.prior_visible.as_ref().is_some_and(|prior| {
+                matches!(&prior.kind, DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } if !ops.is_empty())
+            })
+    }
+
+    fn is_metadata_only(&self) -> bool {
+        is_restore_metadata(&self.initial) || self.has_confirmed_removal()
+    }
+
+    fn is_metadata_only_projection(&self, p: &Projection) -> bool {
+        self.is_metadata_only() && self.initial == p.candidate
     }
 
     fn history_proves(&self, doc: Option<&EgWalkerText>) -> bool {
@@ -589,7 +846,12 @@ impl TextIntent {
             return false;
         };
         if let Some(prior) = &self.prior_visible {
-            if prior.path != self.path || resolve_visible(&self.initial_visible, doc.as_ref()).is_ok() {
+            let relevant = if self.has_confirmed_removal() {
+                extends_history(&self.initial, prior)
+            } else {
+                resolve_visible(&self.initial_visible, doc.as_ref()).is_err()
+            };
+            if prior.path != self.path || !relevant {
                 return false;
             }
         }
@@ -631,29 +893,8 @@ pub fn record_proves_intent(record: &DurablePath, intent: &TextIntent, projectio
     record == &projection.candidate && intent.valid_projection(projection)
 }
 
-/// A validated standalone Restore, held only until the next matching admitted text message.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RestoreHint {
-    pub(crate) path: String,
-    pub(crate) ids: Vec<u64>,
-    pub(crate) tomb: TreeTombstone,
-}
-
-impl RestoreHint {
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-    pub fn ids(&self) -> &[u64] {
-        &self.ids
-    }
-}
-
 pub enum DraftTextInput<'a> {
     Admitted(SyncMsg),
-    AfterRestore {
-        hint: &'a RestoreHint,
-        delta: SyncMsg,
-    },
     LocalSnapshot(&'a str),
     /// An explicitly checked snapshot already on disk, including a first native create.
     SavedSnapshot(&'a str),
@@ -668,19 +909,18 @@ pub enum TextDraft {
     Unchanged {
         replies: Vec<SyncMsg>,
     },
-    AwaitingRestore {
-        hint: RestoreHint,
-        request: SyncMsg,
-    },
-    /// No CRDT state, so an explicit zero-byte app create needs only the operation fence.
+    /// Create a zero-byte file under the operation fence; leave any Restore record intact.
     CreateUntrackedEmpty,
+    /// Remove a checked zero-byte file without emitting a wire delete or changing Restore history.
+    RemoveUntrackedEmpty,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TextEffect {
     Stage,
     WriteRecord,
-    MarkReady,
+    CheckBefore,
+    MarkReady(CheckedBefore),
     Project,
     MarkVisible,
     Finish,
@@ -688,13 +928,17 @@ pub enum TextEffect {
     Done,
 }
 
-/// Drives a single effect from the latest persisted phase. For Ready, first prove the record;
-/// the adapter then supplies a checked witness. Project must recheck the observation against
-/// `before`; if changed and still NotInstalled, persist `reset_ready` and observe again.
+/// Drives a single effect from the latest persisted phase. In Staged, check the exact record
+/// before supplying an observation freshly read for `CheckBefore`. If `Stage` is returned, use
+/// that observation to restage and persist the revision before rechecking the record and file.
+/// A metadata-only intent goes straight to Finish once the canonical record is proven.
+/// For Ready, prove the record and supply the checked witness. Project must recheck the file
+/// against `before`; if changed and still NotInstalled, persist `reset_ready` and observe again.
 pub fn next_text_effect(
     intent: Option<&TextIntent>,
     record: Lookup<DurablePath>,
     witness: Option<ProjectionWitness>,
+    observed_before: Option<(&Lookup<String>, &ReadyFence<'_>)>,
 ) -> TextEffect {
     let Some(intent) = intent else {
         return TextEffect::Done;
@@ -712,10 +956,28 @@ pub fn next_text_effect(
     match &intent.phase {
         ProjectionPhase::Planned { .. } => TextEffect::Stage,
         ProjectionPhase::Staged(p) => {
-            if record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
-                TextEffect::MarkReady
-            } else {
-                TextEffect::WriteRecord
+            if !record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
+                return TextEffect::WriteRecord;
+            }
+            if intent.is_metadata_only_projection(p) {
+                return TextEffect::Finish;
+            }
+            let Some((observed, fence)) = observed_before else {
+                return TextEffect::CheckBefore;
+            };
+            let observed = match observed {
+                Lookup::Missing => None,
+                Lookup::Found(text) => Some(text.as_str()),
+                Lookup::Unreadable(error) => return TextEffect::Blocked(error.clone()),
+            };
+            match intent.checkout(&p.before, &p.candidate) {
+                Ok(before) if before.as_deref() == observed => TextEffect::MarkReady(CheckedBefore {
+                    intent: intent.id,
+                    revision: p.id,
+                    epoch: Arc::downgrade(&fence.epoch),
+                }),
+                Ok(_) => TextEffect::Stage,
+                Err(error) => TextEffect::Blocked(error.into()),
             }
         }
         ProjectionPhase::Ready { projection: p, .. } | ProjectionPhase::Visible(p) => {
@@ -725,7 +987,7 @@ pub fn next_text_effect(
             if !record_proves_intent(&record, intent, p) {
                 return TextEffect::Blocked("canonical record contradicts acknowledged projection".into());
             }
-            if matches!(intent.phase, ProjectionPhase::Visible(_)) {
+            if matches!(intent.phase, ProjectionPhase::Visible(_)) || intent.is_metadata_only_projection(p) {
                 return TextEffect::Finish;
             }
             match witness {
@@ -750,6 +1012,20 @@ pub fn stage_text(
         return Err("resolve the Ready/Visible projection before staging".into());
     }
     let previous = intent.phase.projection();
+    // A Restore or an already-observed local removal does not change the file. Any file
+    // now present is a separate edit to observe after committing the tomb metadata.
+    if intent.is_metadata_only() && previous.is_none_or(|p| intent.is_metadata_only_projection(p)) {
+        if let ProjectionPhase::Staged(p) = &intent.phase {
+            return Ok(p.clone());
+        }
+        return Ok(Projection {
+            id: revision,
+            before: intent.initial_visible.clone(),
+            after: VisibleBase::Missing,
+            candidate: intent.initial.clone(),
+            target_frontier: intent.target_frontier.clone(),
+        });
+    }
     let (before, record) = previous.map_or((&intent.initial_visible, &intent.initial), |p| (&p.before, &p.candidate));
     let bytes = intent.checkout(before, record)?;
     let observed = match observed {
@@ -843,8 +1119,8 @@ mod tests {
         let mut state = RecoveryState::new(TOPIC, admin.id());
         let mut forged = revoke.clone();
         forged.id[0] ^= 1;
-        assert!(state.prepare_revoke(forged).is_err());
-        state.prepare_revoke(revoke.clone()).unwrap();
+        assert!(state.prepare_revoke(forged, &TrustLog::new()).is_err());
+        state.prepare_revoke(revoke.clone(), &TrustLog::new()).unwrap();
         state = RecoveryState::decode(&state.encode(), &TOPIC, &admin.id()).unwrap();
         assert_eq!(state.prepared_revoke().unwrap().id, revoke.id);
         state.finish_revoke(revoke.id).unwrap();
@@ -899,8 +1175,76 @@ mod tests {
         assert!(doc.resolve_frontier(&duplicate).is_none());
     }
 
+    fn observe_before(intent: &TextIntent, p: &Projection, text: &str, fence: &ReadyFence<'_>) -> CheckedBefore {
+        let TextEffect::MarkReady(token) = next_text_effect(
+            Some(intent),
+            Lookup::Found(p.candidate.clone()),
+            None,
+            Some((&Lookup::Found(text.into()), fence)),
+        ) else {
+            panic!("expected matching before observation");
+        };
+        token
+    }
+
+    #[test]
+    fn recovery_ready_rejects_a_proof_from_an_ended_fence() {
+        let (mut state, intent, projection, _, _) = fixture();
+        state.plan(intent).unwrap();
+        state.stage(PATH, ID, projection.clone()).unwrap();
+        let before = {
+            let operation = ();
+            let fence = ReadyFence::new(&operation);
+            observe_before(&state.text_intents()[PATH], &projection, "x", &fence)
+        };
+        let next_operation = ();
+        let next_fence = ReadyFence::new(&next_operation);
+        let ack = ReadyAck { record: &projection.candidate, native_parent: None, before };
+        assert!(
+            state.ready(PATH, ID, REVISION, ack).is_err(),
+            "an ended fence cannot authorize Ready for the same revision"
+        );
+        assert!(matches!(state.text_intents()[PATH].phase(), ProjectionPhase::Staged(_)));
+        let before = observe_before(&state.text_intents()[PATH], &projection, "x", &next_fence);
+        state
+            .ready(PATH, ID, REVISION, ReadyAck { record: &projection.candidate, native_parent: None, before })
+            .unwrap();
+    }
+
+    #[test]
+    fn recovery_revoke_replay_after_grant() {
+        use crate::identity::Role;
+
+        let admin = DeviceKey::from_seed(&[1; 32]);
+        let member = DeviceKey::from_seed(&[3; 32]).id();
+        let mut trust = TrustLog::new();
+        assert!(trust.apply(admin.genesis()));
+        assert!(trust.apply(admin.grant(member, Role::Member, [0; 16])));
+        let revoke =
+            RevokeIntent::new(admin.revoke(member, [1; 16]), LateCut { device: member, paths: Default::default() });
+        let mut state = RecoveryState::new(TOPIC, admin.id());
+        state.prepare_revoke(revoke.clone(), &trust).unwrap();
+        assert!(trust.apply(revoke.entry.clone()));
+
+        // Restart after auth persistence, before journal finalization.
+        let mut state = RecoveryState::decode(&state.encode(), &TOPIC, &admin.id()).unwrap();
+        let pending = state.prepared_revoke().unwrap();
+        assert_eq!(pending.id, revoke.id);
+        assert!(trust.holds(&pending.entry));
+        state.finish_revoke(pending.id).unwrap();
+        assert_eq!(state.cuts()[&member].revoke_id, revoke.id);
+
+        assert!(trust.apply(admin.grant(member, Role::Member, [2; 16])));
+        assert!(state.drop_cut(&member, revoke.id));
+        assert!(trust.is_authorized(&member) && trust.holds(&revoke.entry));
+        assert!(state.prepare_revoke(revoke, &trust).is_err(), "a completed revoke cannot be prepared after re-grant");
+        assert!(state.cuts().is_empty() && state.prepared_revoke().is_none());
+    }
+
     #[test]
     fn recovery_journal_transitions() {
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
         let (mut state, intent, p, stale, removed) = fixture();
         let device = state.device;
         let roundtrip = |s: &RecoveryState| RecoveryState::decode(&s.encode(), &TOPIC, &device).unwrap();
@@ -910,16 +1254,22 @@ mod tests {
         assert!(state.plan(TextIntent { id: [5; 16], ..intent }).is_err());
         state.stage(PATH, ID, p.clone()).unwrap();
         state = roundtrip(&state);
-        assert!(state.ready(PATH, ID, REVISION, ReadyAck { record: &stale, native_parent: None }).is_err());
+        let before = observe_before(&state.text_intents()[PATH], &p, "x", &fence);
+        assert!(state.ready(PATH, ID, REVISION, ReadyAck { record: &stale, native_parent: None, before }).is_err());
+        let before = observe_before(&state.text_intents()[PATH], &p, "x", &fence);
         state
             .ready(
                 PATH,
                 ID,
                 REVISION,
-                ReadyAck { record: &p.candidate, native_parent: Some(NativeParent { dev: 1, ino: 2 }) },
+                ReadyAck { record: &p.candidate, native_parent: Some(NativeParent { dev: 1, ino: 2 }), before },
             )
             .unwrap();
         state = roundtrip(&state);
+        let mut reset = state.clone();
+        reset.reset_ready(PATH, ID, REVISION, ProjectionWitness::NotInstalled).unwrap();
+        assert!(matches!(roundtrip(&reset).text_intents()[PATH].phase(),
+            ProjectionPhase::Planned { previous: Some(previous) } if previous == &p));
         assert!(state.stage(PATH, ID, p.clone()).is_err());
         assert!(state.finish(PATH, ID, REVISION, &p.candidate).is_err());
         state
@@ -970,7 +1320,6 @@ mod planning_tests {
     use super::*;
     use crate::identity::DeviceKey;
     use crate::provenance::device_agent;
-    use crate::sync::Change;
 
     const PATH: &str = "card.md";
     const OLD: &str = "hello world\n";
@@ -1000,7 +1349,7 @@ mod planning_tests {
         let mut state = RecoveryState::new(TOPIC, admin.id());
         let revoke = RevokeIntent::new(admin.revoke(removed, [1; 16]), r.snapshot_revoked(removed));
         let id = revoke.id;
-        state.prepare_revoke(revoke).unwrap();
+        state.prepare_revoke(revoke, &TrustLog::new()).unwrap();
         state.finish_revoke(id).unwrap();
         (r, c, b, state, removed)
     }
@@ -1075,6 +1424,8 @@ mod planning_tests {
 
     #[test]
     fn recovery_draft_does_not_publish() {
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
         let (mut r, mut c, _, mut state, removed) = board();
         r.local_text("other.md", "other").unwrap();
         r.local_lww("row.toml", b"x=2\n".to_vec(), 1);
@@ -1110,30 +1461,38 @@ mod planning_tests {
         assert!(delta(&r).without_blocked_paths(gate).is_none());
         state.plan(i).unwrap();
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None), TextEffect::Stage);
+        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None, None), TextEffect::Stage);
         assert!(matches!(
-            next_text_effect(Some(i), Lookup::Unreadable("read fault".into()), None),
+            next_text_effect(Some(i), Lookup::Unreadable("read fault".into()), None, None),
             TextEffect::Blocked(_)
         ));
         let p = stage_text(i, Lookup::Found(OLD.into()), [2; 16], r.agent()).unwrap();
         assert_eq!(old_record.disk, p.candidate.disk);
         state.stage(PATH, ID, p.clone()).unwrap();
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Found(old_record.clone()), None), TextEffect::WriteRecord);
-        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None), TextEffect::MarkReady);
-        state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None }).unwrap();
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(old_record.clone()), None, None), TextEffect::WriteRecord);
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, None), TextEffect::CheckBefore);
+        let TextEffect::MarkReady(observed) = next_text_effect(
+            Some(i),
+            Lookup::Found(p.candidate.clone()),
+            None,
+            Some((&Lookup::Found(OLD.into()), &fence)),
+        ) else {
+            panic!("expected MarkReady after a fresh before match");
+        };
+        state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None, before: observed }).unwrap();
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None), TextEffect::WriteRecord);
+        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None, None), TextEffect::WriteRecord);
         assert!(matches!(
-            next_text_effect(Some(i), Lookup::Found(old_record), Some(ProjectionWitness::Installed)),
+            next_text_effect(Some(i), Lookup::Found(old_record), Some(ProjectionWitness::Installed), None),
             TextEffect::Blocked(_)
         ));
         assert_eq!(
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::NotInstalled)),
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::NotInstalled), None),
             TextEffect::Project
         );
         assert_eq!(
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::Installed)),
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::Installed), None),
             TextEffect::MarkVisible
         );
         state
@@ -1141,99 +1500,126 @@ mod planning_tests {
             .unwrap();
         assert!(state.cuts()[&removed].cut.paths.is_empty());
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None), TextEffect::Finish);
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, None), TextEffect::Finish);
         state.finish(PATH, ID, p.id, &p.candidate).unwrap();
         assert_eq!(state.cuts()[&removed].cut.paths[PATH].ends[c.agent()], 2);
         r.import_committed_text(&p.candidate).unwrap();
         assert_ne!(before, hello(&r));
-        assert_eq!(next_text_effect(state.text_intents().get(PATH), Lookup::Missing, None), TextEffect::Done);
+        assert_eq!(next_text_effect(state.text_intents().get(PATH), Lookup::Missing, None, None), TextEffect::Done);
     }
 
     #[test]
-    fn recovery_restore_hint_survives_lost_message_via_resync() {
-        let (mut receiver, _, mut sender, state, _) = board();
-        let delete = sender.local_delete(PATH).unwrap();
-        receiver.receive(delete);
-        let tomb = receiver.durable(PATH).unwrap();
-        sender.local_text(PATH, OLD).unwrap(); // same bytes, new history
-        let mut batch = sender.current_path_reply(PATH).into_iter();
-        let restore = batch.next().unwrap();
-        let TextDraft::AwaitingRestore { hint: _, request } = receiver
-            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), state.cuts(), false, ID)
-            .unwrap()
-        else {
-            panic!("expected restore hint");
-        };
-        assert!(matches!(request, SyncMsg::Resync { .. }));
-        assert_eq!(receiver.durable(PATH).as_ref(), Some(&tomb));
-        assert!(matches!(receiver.current_path_write(PATH).change, Some(Change::Remove { .. })));
-        assert!(matches!(receiver.current_path_reply(PATH).as_slice(), [SyncMsg::Delete { .. }]));
-        // Crash before the text; the old hint was not persisted. An unrelated message can still run.
-        let mut reopened = Syncer::new("reopened");
-        reopened.import_committed_text(&tomb).unwrap();
-        assert!(reopened.local_text("other.md", "not blocked").is_some());
-        let request_path = request.path().unwrap();
-        let mut batch = sender.current_path_reply(request_path).into_iter();
-        let TextDraft::AwaitingRestore { hint, .. } = reopened
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::Admitted(batch.next().unwrap()),
-                state.cuts(),
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("refetched restore hint");
-        };
-        // Restore plus TextDelta in a single batch use the same detached path protocol.
+    fn recovery_ready_rechecks_staged_before() {
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
+        let mut receiver = Syncer::new("receiver");
+        receiver.local_text(PATH, "x").unwrap();
+        let mut sender = Syncer::new("sender");
+        sender.receive(delta(&receiver));
+        sender.local_text(PATH, "xy").unwrap();
+        let mut state = RecoveryState::new(TOPIC, [1; 32]);
         let i = planned(
-            reopened
+            receiver
                 .draft_text(
                     PATH,
-                    VisibleBase::Missing,
-                    DraftTextInput::AfterRestore { hint: &hint, delta: batch.next().unwrap() },
+                    receiver.committed_text_base(PATH),
+                    DraftTextInput::Admitted(delta(&sender)),
                     state.cuts(),
                     false,
                     ID,
                 )
                 .unwrap(),
         );
-        let p = stage_text(&i, Lookup::Missing, [2; 16], reopened.agent()).unwrap();
-        assert_eq!(i.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some(OLD));
-        assert!(matches!(&p.candidate.kind, DurableKind::TextReborn { past, .. } if !past.is_empty()));
-        assert_eq!(reopened.durable(PATH).as_ref(), Some(&tomb));
-        reopened.import_committed_text(&p.candidate).unwrap();
-        assert!(matches!(
-            reopened.current_path_reply(PATH).as_slice(),
-            [SyncMsg::Restore { .. }, SyncMsg::TextDelta { .. }]
-        ));
+        state.plan(i).unwrap();
+        let p = stage_text(&state.text_intents()[PATH], Lookup::Found("x".into()), [2; 16], receiver.agent()).unwrap();
+        state.stage(PATH, ID, p.clone()).unwrap();
+
+        // The first record write fails. A producer independently saves the exact expected after.
+        // On retry the record is installed, but Ready must not let a restart mistake the save for projection.
+        let i = &state.text_intents()[PATH];
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(receiver.durable(PATH).unwrap()), None, None),
+            TextEffect::WriteRecord
+        );
+        let TextEffect::MarkReady(stale_before) = next_text_effect(
+            Some(i),
+            Lookup::Found(p.candidate.clone()),
+            None,
+            Some((&Lookup::Found("x".into()), &fence)),
+        ) else {
+            panic!("expected token for the first revision");
+        };
+        let file = Lookup::Found("xy".into());
+        assert_eq!(i.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some("xy"));
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some((&file, &fence))),
+            TextEffect::Stage,
+            "must restage the user save before Ready, even when it matches after"
+        );
+        let restaged = stage_text(i, file, [3; 16], receiver.agent()).unwrap();
+        let doc = record_history(&restaged.candidate, "").unwrap().unwrap();
+        assert!(
+            doc.next_seq(&recovery_agent(receiver.agent(), 'r', [3; 16])) > 0,
+            "the user insert gets its own identity"
+        );
+        assert!(doc.next_seq(sender.agent()) > 0, "the sender's insert is still present");
+        state.stage(PATH, ID, restaged.clone()).unwrap();
+        let mut state = RecoveryState::decode(&state.encode(), &TOPIC, &[1; 32]).unwrap();
+        assert!(state
+            .ready(
+                PATH,
+                ID,
+                restaged.id,
+                ReadyAck { record: &restaged.candidate, native_parent: None, before: stale_before }
+            )
+            .is_err());
+        let i = &state.text_intents()[PATH];
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(p.candidate), None, Some((&Lookup::Found("xy".into()), &fence))),
+            TextEffect::WriteRecord
+        );
+        let record = Lookup::Found(restaged.candidate.clone());
+        assert_eq!(
+            next_text_effect(Some(i), record.clone(), None, Some((&Lookup::Unreadable("file read".into()), &fence))),
+            TextEffect::Blocked("file read".into())
+        );
+        let TextEffect::MarkReady(before) =
+            next_text_effect(Some(i), record, None, Some((&Lookup::Found("xy".into()), &fence)))
+        else {
+            panic!("expected re-staged before checkout to match the saved file");
+        };
+        state
+            .ready(PATH, ID, restaged.id, ReadyAck { record: &restaged.candidate, native_parent: None, before })
+            .unwrap();
     }
 
     #[test]
-    fn recovery_restore_requires_matching_tomb_and_compatible_text() {
-        let (mut receiver, mut old_peer, mut restorer, state, _) = board();
-        receiver.receive(restorer.local_delete(PATH).unwrap());
-        restorer.local_text(PATH, OLD).unwrap();
-        let restore = restorer.current_path_reply(PATH).remove(0);
-        let TextDraft::AwaitingRestore { hint, .. } = receiver
-            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), state.cuts(), false, ID)
-            .unwrap()
-        else {
-            panic!("expected restore hint");
+    fn recovery_untracked_empty_distinguishes_active_tomb_from_restore() {
+        let mut r = Syncer::new("admin");
+        r.local_text(PATH, "x").unwrap();
+        let Some(SyncMsg::Delete { ids, .. }) = r.local_delete(PATH) else {
+            panic!("expected a tomb");
         };
-        let request = |s: &Syncer, delta| {
-            assert!(matches!(
-                s.draft_text(PATH, VisibleBase::Missing, DraftTextInput::AfterRestore { hint: &hint, delta }, state.cuts(), false, ID).unwrap(),
-                TextDraft::Unchanged { replies } if matches!(replies.as_slice(), [SyncMsg::Resync { .. }])
-            ));
-        };
-        request(&receiver, delta(&old_peer)); // stale copy, not a rebirth
-        old_peer.local_text(PATH, "different content").unwrap();
-        receiver.receive(old_peer.local_delete(PATH).unwrap());
-        request(&receiver, delta(&restorer)); // a newer independent delete invalidated the hint
-        assert!(receiver.is_tombstoned(PATH));
+        let tomb = r.durable(PATH).unwrap();
+        let cuts = BTreeMap::new();
+        assert!(
+            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err(),
+            "an active tombstone cannot be covered by a file-only empty create"
+        );
+        assert!(r
+            .draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::StartupScan, &cuts, false, ID)
+            .is_err());
+        assert_eq!(r.durable(PATH).as_ref(), Some(&tomb));
+
+        r.receive(SyncMsg::Restore { path: PATH.into(), ids });
+        let restored = r.durable(PATH).unwrap();
+        assert!(is_restore_metadata(&restored));
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).unwrap(),
+            TextDraft::CreateUntrackedEmpty
+        ));
+        assert_eq!(r.durable(PATH).as_ref(), Some(&restored));
+        assert!(r.current_path_reply(PATH).is_empty());
     }
 
     #[test]
@@ -1243,6 +1629,14 @@ mod planning_tests {
         assert!(matches!(
             r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, true, ID).unwrap(),
             TextDraft::CreateUntrackedEmpty
+        ));
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::LocalDelete, &cuts, true, ID).unwrap(),
+            TextDraft::RemoveUntrackedEmpty
+        ));
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::SavedDelete, &cuts, true, ID).unwrap(),
+            TextDraft::Unchanged { replies } if replies.is_empty()
         ));
         assert!(r.durable(PATH).is_none());
         let typed = planned(
