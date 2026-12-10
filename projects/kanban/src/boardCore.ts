@@ -42,6 +42,36 @@ import { mapLimited } from "./mapLimited.ts";
 /** How many cards a board reload reads at once (`mapLimited`). */
 const READS_AT_ONCE = 16;
 
+/** A board as `loadBoard` read it, kept so a later change can be patched in (`patchBoard`): with
+ *  the archived ids, not just their count. */
+export interface LoadedBoard {
+  board: Board;
+  archivedIds: Set<string>;
+}
+
+/** The cards whose files changed `paths` (paths of one board) name: `tickets/<id>/…` and
+ *  `archive/<id>/…`. Null when a path can change more than one card (board.md: the columns and
+ *  title; the board's name file; anything else), so the board needs a full reload. */
+export function changedCardIds(paths: Iterable<string>): Set<string> | null {
+  const ids = new Set<string>();
+  for (const p of paths) {
+    const m = /^(?:tickets|archive)\/([^/]+)\/./.exec(p);
+    if (m === null || m[1].startsWith(".")) return null;
+    ids.add(m[1]);
+  }
+  return ids;
+}
+
+/** The cards `patchBoard` should reread for changed `paths` of the board `loaded` holds, or null
+ *  when a full reload is due: a path outside one card's files (`changedCardIds`), or more cards
+ *  than a full reload's cost (all of them, about as many reads per card) makes worth reading one
+ *  by one — a resync landing a batch of a peer's changes. */
+export function cardsToReread(loaded: LoadedBoard, paths: Iterable<string>): Set<string> | null {
+  const ids = changedCardIds(paths);
+  if (ids === null || ids.size > Math.max(READS_AT_ONCE, loaded.board.cards.length / 2)) return null;
+  return ids;
+}
+
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
   writeBytes(p: string, data: Uint8Array): Promise<boolean>;
@@ -164,6 +194,14 @@ export function createBoard(deps: BoardDeps) {
     return ids.filter((_, i) => archived[i]).sort();
   }
 
+  /** What `tickets/<id>/` shows on the board, for a card that isn't archived: the card, else
+   *  whether it is a leftover (`Board.leftovers`). */
+  async function readTicket(project: string, id: string, columns: string[]): Promise<{ card: Card | null; leftover: boolean }> {
+    const card = await readCardIfPresent(project, id, columns);
+    const leftover = !card && (await deps.fsOf(project).isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0;
+    return { card, leftover };
+  }
+
   /** `readCardIfPresent` for a live card: `null` for an archived one. A tickets/<id>/card.md next
    *  to an archived card is a late edit that beat the archive's delete: it belongs to the archived
    *  card (`readArchivedCard`), never to the board. */
@@ -172,28 +210,59 @@ export function createBoard(deps: BoardDeps) {
     return await readCardIfPresent(project, id, columns);
   }
 
-  async function allCards(project: string, columns: string[]): Promise<{ cards: Card[]; leftovers: string[]; archived: number }> {
+  async function allCards(project: string, columns: string[]): Promise<{ cards: Card[]; leftovers: string[]; archivedIds: Set<string> }> {
     const archived = new Set(await archivedIds(project));
     const bfs = deps.fsOf(project);
     const ids = (await bfs.list("tickets")).filter((id) => !id.startsWith(".") && !archived.has(id));
     const cards: Card[] = [];
     const leftovers: string[] = [];
-    const read = await mapLimited(ids, READS_AT_ONCE, async (id) => {
-      const card = await readCardIfPresent(project, id, columns);
-      const leftover = !card && (await bfs.isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0;
-      return { id, card, leftover };
-    });
-    for (const { id, card, leftover } of read) {
+    const read = await mapLimited(ids, READS_AT_ONCE, (id) => readTicket(project, id, columns));
+    read.forEach(({ card, leftover }, i) => {
       if (card) cards.push(card);
-      else if (leftover) leftovers.push(id);
-    }
-    return { cards, leftovers: leftovers.sort(), archived: archived.size };
+      else if (leftover) leftovers.push(ids[i]);
+    });
+    return { cards, leftovers: leftovers.sort(), archivedIds: archived };
+  }
+
+  /** `project`'s board, read whole, with what `patchBoard` needs to patch it later. */
+  async function loadBoard(project: string): Promise<LoadedBoard> {
+    const { title, columns, repo } = parseBoardMd(await boardText(project));
+    const { cards, leftovers, archivedIds } = await allCards(project, columns);
+    return { board: { title, columns, repo, cards, leftovers, archived: archivedIds.size }, archivedIds };
   }
 
   async function getBoard(project: string): Promise<Board> {
-    const { title, columns, repo } = parseBoardMd(await boardText(project));
-    const { cards, leftovers, archived } = await allCards(project, columns);
-    return { title, columns, repo, cards, leftovers, archived };
+    return (await loadBoard(project)).board;
+  }
+
+  /** `loaded` (`project` as `loadBoard` read it) with cards `ids` read again: each one's card,
+   *  leftover and archived state as `loadBoard` would read them now; every other card, the title
+   *  and the columns as they were (board.md isn't read: a change to it needs `loadBoard`). A new
+   *  card goes after the others. `loaded` itself is left as it was. */
+  async function patchBoard(project: string, loaded: LoadedBoard, ids: Iterable<string>): Promise<LoadedBoard> {
+    const { columns } = loaded.board;
+    const bfs = deps.fsOf(project);
+    const list = [...ids];
+    const read = await mapLimited(list, READS_AT_ONCE, async (id) => {
+      // As `archivedIds` and `allCards` decide it: an archived card is neither a card nor a leftover.
+      // Both read at once: under load each OPFS round trip can take 100+ ms.
+      const [archived, ticket] = await Promise.all([isValidId(id) && bfs.isFile(ap(id, "card.md")), readTicket(project, id, columns)]);
+      return archived ? { archived, card: null, leftover: false } : { archived, ...ticket };
+    });
+    const now = new Map(list.map((id, i) => [id, read[i]]));
+    const archivedIds = new Set(loaded.archivedIds);
+    for (const [id, { archived }] of now) archived ? archivedIds.add(id) : archivedIds.delete(id);
+    const cards: Card[] = [];
+    for (const c of loaded.board.cards) {
+      const n = now.get(c.id);
+      if (n === undefined) cards.push(c);
+      else if (n.card) cards.push(n.card);
+    }
+    const had = new Set(loaded.board.cards.map((c) => c.id));
+    for (const [id, { card }] of now) if (card && !had.has(id)) cards.push(card);
+    const leftovers = loaded.board.leftovers.filter((id) => !now.has(id));
+    for (const [id, { leftover }] of now) if (leftover) leftovers.push(id);
+    return { board: { ...loaded.board, cards, leftovers: leftovers.sort(), archived: archivedIds.size }, archivedIds };
   }
 
   async function getCard(project: string, id: string): Promise<Card | null> {
@@ -721,6 +790,8 @@ export function createBoard(deps: BoardDeps) {
 
   return {
     getBoard,
+    loadBoard,
+    patchBoard,
     getCard,
     getCardDetail,
     addCard,
