@@ -344,17 +344,39 @@ impl MeshText {
     ) -> Result<BTreeSet<String>, JsValue> {
         let mut blocked = self.blocked_locked(lock).await?;
         for path in self.cached_text_paths() {
-            if blocked.contains(&path) {
-                continue;
-            }
-            let cached = self.sy.borrow().durable(&path);
-            let canonical = opfs::read_record_checked(&self.topic, &path).await;
-            if !matches!(canonical, Lookup::Found(record) if Some(&record) == cached.as_ref()) {
-                self.work.borrow_mut().retry.insert(path.clone());
-                blocked.insert(path);
-            }
+            self.check_cached_path(&path, &mut blocked).await;
         }
         Ok(blocked)
+    }
+
+    async fn check_cached_path(&self, path: &str, blocked: &mut BTreeSet<String>) {
+        if blocked.contains(path) {
+            return;
+        }
+        let Some(cached) = self.sy.borrow().durable(path) else {
+            return;
+        };
+        let canonical = opfs::read_record_checked(&self.topic, path).await;
+        if !matches!(canonical, Lookup::Found(record) if record == cached) {
+            self.work.borrow_mut().retry.insert(path.to_owned());
+            blocked.insert(path.to_owned());
+        }
+    }
+
+    async fn checked_reply_locked(
+        &self,
+        lock: &RecoveryLock,
+        msg: &SyncMsg,
+    ) -> Result<BTreeSet<String>, JsValue> {
+        match msg {
+            SyncMsg::Hello { .. } => self.checked_publication_locked(lock).await,
+            SyncMsg::Resync { path } if is_text_path(path) => {
+                let mut blocked = self.blocked_locked(lock).await?;
+                self.check_cached_path(path, &mut blocked).await;
+                Ok(blocked)
+            }
+            _ => self.blocked_locked(lock).await,
+        }
     }
 
     async fn apply_locked(
@@ -400,11 +422,7 @@ impl MeshText {
                     warn(&e);
                 }
             } else {
-                let paths = if msg.is_read_request() {
-                    self.checked_publication_locked(lock).await?
-                } else {
-                    self.blocked_locked(lock).await?
-                };
+                let paths = self.checked_reply_locked(lock, &msg).await?;
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
@@ -418,12 +436,9 @@ impl MeshText {
                 self.receive(msg, &blocked, notify);
             }
         }
-        if acc.read_only.is_empty() && !acc.send_full_state {
-            return Ok(comparisons);
-        }
-        let paths = self.checked_publication_locked(lock).await?;
-        let blocked = |p: &str| paths.contains(p);
         for msg in acc.read_only {
+            let paths = self.checked_reply_locked(lock, &msg).await?;
+            let blocked = |p: &str| paths.contains(p);
             let Some(msg) = msg.without_blocked_paths(blocked) else {
                 continue;
             };
@@ -440,6 +455,8 @@ impl MeshText {
             }
         }
         if acc.send_full_state {
+            let paths = self.checked_publication_locked(lock).await?;
+            let blocked = |p: &str| paths.contains(p);
             for msg in self.sy.borrow().full_state() {
                 self.sign(Scope::Swarm, msg, &blocked);
             }
@@ -1392,6 +1409,40 @@ mod tests {
                 "refreshing the checked record must not renew the first Resync"
             );
         }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_review_resync_checks_only_its_path() {
+        const OTHER: &str = "other.md";
+        let (topic, seed, mut cache, _) = fixture(false, false).await;
+        cache.local_text(OTHER, "unrelated\n").unwrap();
+        let unrelated = cache.durable(OTHER).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &unrelated).await
+        })
+        .await
+        .unwrap();
+        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        inject_recovery_io(topic, OTHER, RecoveryIo::ReadRecord);
+        tab.event(Some(SyncMsg::Resync { path: CARD.into() }), Publish::None)
+            .await;
+        assert!(tab.drain().iter().any(contains_card));
+        assert!(
+            matches!(
+                opfs::read_record_checked(&topic, OTHER).await,
+                Lookup::Unreadable(_)
+            ),
+            "one-path Resync must not read an unrelated canonical record"
+        );
+        inject_recovery_io(topic, OTHER, RecoveryIo::ReadRecord);
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(
+            matches!(
+                opfs::read_record_checked(&topic, OTHER).await,
+                Lookup::Found(_)
+            ),
+            "full Hello must still check unrelated canonical records"
+        );
     }
 
     #[wasm_bindgen_test]
