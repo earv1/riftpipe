@@ -395,6 +395,13 @@ impl PublishSchedule {
         }
     }
 
+    /// A verified publish with an under-replicated backend still put our address
+    /// in the record. Remember it for address changes, but retry with backoff.
+    pub fn on_partial_success(&mut self, now: u64, fp: Option<u64>) {
+        self.last_ok_at = Some(now);
+        self.on_result(now, fp, false);
+    }
+
     /// For logging: how long until the next scheduled attempt.
     pub fn retry_in_ms(&self, now: u64) -> u64 {
         self.next_at.saturating_sub(now)

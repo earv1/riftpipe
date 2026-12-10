@@ -64,8 +64,14 @@ impl DirectDht {
         }
     }
 
-    /// Store `p` as a BEP-44 mutable item under its public key.
-    pub async fn put(&self, p: &SignedPacket) -> Result<()> {
+    #[cfg(test)]
+    pub(super) fn on_testnet(bootstrap: &[String]) -> Arc<Self> {
+        let built = client_builder().bootstrap(bootstrap).bind_address(std::net::Ipv4Addr::LOCALHOST).build();
+        Self::from_build(built).expect("testnet client")
+    }
+
+    /// Store `p` as a BEP-44 mutable item; return the number of nodes that acknowledged it.
+    pub async fn put(&self, p: &SignedPacket) -> Result<u32> {
         let item = MutableItem::new_signed_unchecked(
             *p.public_key().as_bytes(),
             p.signature().to_bytes(),
@@ -73,7 +79,19 @@ impl DirectDht {
             p.timestamp().as_micros() as i64,
             None,
         );
-        self.0.put_mutable(item, None).await.map(|_| ()).map_err(anyerr)
+        match self.0.put_mutable(item, None).await {
+            Ok(outcome) => {
+                eprintln!("[rendezvous] BitTorrent DHT publish: stored_at={}", outcome.stored_at);
+                Ok(outcome.stored_at)
+            }
+            Err(e) => {
+                // Query errors had no acknowledgments; a rejected concurrent
+                // write may have reached some nodes before it was rejected.
+                let stored_at = if matches!(&e, mainline::errors::PutMutableError::Query(_)) { "0" } else { "unknown" };
+                eprintln!("[rendezvous] BitTorrent DHT publish: stored_at={stored_at} ({e})");
+                Err(anyerr(e))
+            }
+        }
     }
 
     /// The most recent packet stored under `key` (signature-checked), if any.
@@ -102,14 +120,11 @@ mod tests {
         let testnet = tokio::task::spawn_blocking(|| mainline::Testnet::builder(5).build().expect("testnet"))
             .await
             .unwrap();
-        let client = || {
-            DirectDht::from_build(client_builder().bootstrap(&testnet.bootstrap).bind_address(Ipv4Addr::LOCALHOST).build())
-                .expect("client")
-        };
+        let client = || DirectDht::on_testnet(&testnet.bootstrap);
         let (a, b) = (client(), client());
         let sk = iroh::SecretKey::generate();
         let p = SignedPacket::from_txt_strings(&sk, "_rp", ["0hello"], 30).unwrap();
-        a.put(&p).await.expect("put");
+        assert!(a.put(&p).await.expect("put") >= 3);
         let got = b.get(&sk.public()).await.expect("get");
         assert_eq!(got.as_bytes(), p.as_bytes());
         assert_eq!(got.txt_records("_rp"), vec!["0hello".to_string()]);
