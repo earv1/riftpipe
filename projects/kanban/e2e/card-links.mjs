@@ -1,7 +1,7 @@
 // Card links e2e: opening a card puts it in the URL (`card=`), a reload or a fresh tab opens it,
 // Back closes it, closing drops it; the All view's form; a missing card just shows the board.
 // Share links: the address bar never holds the board's link (its secret) — a link arriving in
-// the hash is stored, then dropped; "Copy link" copies `?b=<board>&card=<id>`, which opens the
+// the hash is stored, then dropped; "Copy link" copies `?b=<board>&fp=<fingerprint>&card=<id>`, which opens the
 // card on a device with the board and says so (creating nothing) on one without it.
 import { launchBrowser } from "./boards.mjs";
 
@@ -151,7 +151,9 @@ try {
     await btn.click();
     await a.waitForFunction(() => document.querySelector(".drawer .copy-card-link")?.textContent?.includes("Copied"), null, { timeout: TIMEOUT });
     const copied = await a.evaluate(() => navigator.clipboard.readText());
-    if (copied !== `${base}?b=alpha&card=${cardId}`) throw new Error(`copied ${JSON.stringify(copied)}`);
+    const fp = await a.evaluate(() => globalThis.riftpipe.boardFingerprint());
+    if (!/^[0-9a-f]{8}$/.test(fp ?? "")) throw new Error(`no fingerprint for alpha: ${fp}`);
+    if (copied !== `${base}?b=alpha&fp=${fp}&card=${cardId}`) throw new Error(`copied ${JSON.stringify(copied)}`);
     if (copied.includes(ticket)) throw new Error("the card link holds the board's secret");
     cardLink = copied;
     await a.waitForFunction(() => document.querySelector(".drawer .copy-card-link")?.textContent?.trim() === "Copy link", null, { timeout: 5000 });

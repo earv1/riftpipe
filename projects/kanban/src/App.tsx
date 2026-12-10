@@ -49,6 +49,9 @@ import {
   cardSearch,
   boardInviteLink,
   cardShareLink,
+  linkFingerprint,
+  withoutFingerprint,
+  BOARD_FP_PARAM,
   cardKey,
   unionColumns,
   projectHue,
@@ -98,11 +101,13 @@ import { ActivityPanel } from "./ActivityPanel.tsx";
 import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
 import {
   addEntry,
+  boardFingerprint,
   BOARD_LIST_KEY,
   byTopic,
   bySlug,
   emptyList,
   freeSlug,
+  linkedBoard,
   loadList,
   migrateList,
   proposedSlug,
@@ -412,8 +417,9 @@ export function App() {
   const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
   /** Startup couldn't open this browser's own (pre-upgrade) board. */
   const [startError, setStartError] = createSignal("");
-  /** The URL named a board (`?b=`, e.g. a card link) this device doesn't have: its slug. */
-  const [missingBoard, setMissingBoard] = createSignal<string | null>(null);
+  /** The URL named a board (`?b=`, e.g. a card link) this device doesn't have: its slug, and whether a
+   *  board of ours has that slug (the link's fingerprint said it's another board). */
+  const [missingBoard, setMissingBoard] = createSignal<{ slug: string; clash: boolean } | null>(null);
   // Boards whose riftpipe-board.toml this session already backfilled (or found present).
   const backfilled = new Set<string>();
 
@@ -425,6 +431,11 @@ export function App() {
   /** The board the board view shows ("" in the All view). */
   const project = (): string => { const v = view(); return v.kind === "board" ? v.project : ""; };
   const projectTitle = (slug: string) => projects().find((p) => p.slug === slug)?.title ?? slug;
+  /** Listed board `slug`'s fingerprint (what its card links carry as `fp=`), or null when it isn't listed. */
+  const fingerprintOf = (slug: string): string | null => {
+    const e = bySlug(boardList(), slug);
+    return e ? boardFingerprint(e.topic) : null;
+  };
   const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
   // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
   let boardSearchInput: HTMLInputElement | undefined;
@@ -703,8 +714,8 @@ export function App() {
   /** The board the URL names, with the link to connect over — or "host" (a pre-upgrade browser's
    *  own board: connect with no link), or null (no board yet). A link in the hash is stored (a
    *  link this list doesn't know is added, asking for a label when its slug is taken) and then
-   *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` this list lacks shows a
-   *  message, and the last board opens instead (without the URL's card). */
+   *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` (and `fp=`, which wins) this
+   *  list lacks shows a message, and the last board opens instead (without the URL's card). */
   const resolveStart = async (): Promise<{ slug: string; link: string } | "host" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
@@ -739,12 +750,16 @@ export function App() {
     }
     const v = parseView(location.search);
     const fresh = loadList(kv);
-    const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
+    // A card link names its board by slug and by fingerprint (`fp=`): the fingerprint wins, so another
+    // device's slug for the board, or a board of ours under the same slug, can't mislead (tk_3d6aad83).
+    const fromUrl = v?.kind === "board" ? linkedBoard(fresh, v.project, linkFingerprint(location.search)) : null;
+    const named = fromUrl?.entry ?? null;
     if (v?.kind === "board" && named === null) {
-      setMissingBoard(v.project);
-      // The last board opens instead, without the URL's card or view filter: they were the missing board's.
-      if (new URLSearchParams(location.search).has("card") || isFilterActive(parseFilterParams(location.search))) {
-        history.replaceState(null, "", location.pathname + filterSearch(cardSearch(location.search, null), NO_FILTER));
+      setMissingBoard({ slug: v.project, clash: fromUrl?.clash ?? false });
+      // The last board opens instead, without the URL's card, fingerprint or view filter: they were the missing board's.
+      const q = new URLSearchParams(location.search);
+      if (q.has("card") || q.has(BOARD_FP_PARAM) || isFilterActive(parseFilterParams(location.search))) {
+        history.replaceState(null, "", location.pathname + filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
         filterFromUrl();
       }
     }
@@ -826,6 +841,11 @@ export function App() {
     (globalThis as any).riftpipe.boardRefreshes = () => reload.passes();
     // The live board's link, which the address bar no longer shows (console / e2e use).
     (globalThis as any).riftpipe.boardLink = () => liveLink();
+    // The live board's fingerprint: the `fp=` its card links carry (console / e2e use).
+    (globalThis as any).riftpipe.boardFingerprint = () => {
+      const lv = liveBoard();
+      return lv === null || wsMode ? null : boardFingerprint(lv.topic);
+    };
     // The Share dialog's invite to the live board (`?b=<slug>#<link>`).
     (globalThis as any).riftpipe.shareLink = () => shareLink();
 
@@ -1460,10 +1480,15 @@ export function App() {
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
       <Show when={missingBoard()}>
-        {(slug) => (
+        {(m) => (
           <div class="missing-board" role="status">
             <span>
-              You don't have board <b class="missing-board-slug">{slug()}</b> on this device. Ask its owner for an invite.
+              <Show
+                when={m().clash}
+                fallback={<>You don't have board <b class="missing-board-slug">{m().slug}</b> on this device. Ask its owner for an invite.</>}
+              >
+                You don't have this link's board on this device: your board <b class="missing-board-slug">{m().slug}</b> is a different one. Ask its owner for an invite.
+              </Show>
             </span>
             <button type="button" class="missing-board-dismiss" aria-label="Dismiss" title="Dismiss" onClick={() => setMissingBoard(null)}>×</button>
           </div>
@@ -1877,7 +1902,7 @@ export function App() {
             cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + keptHash(),
             openCard: (id) => showCard({ project: c.project, id }),
           }}
-          shareLink={wsMode ? undefined : cardShareLink(location.href, c.project, c.id)}
+          shareLink={wsMode ? undefined : cardShareLink(location.href, c.project, c.id, fingerprintOf(c.project))}
           assigneeChoices={() => assigneeChoices(projects().map((p) => p.title))}
         />}
       </Show>
