@@ -220,21 +220,24 @@ try {
       // Seed only the local list; no need to mint real boards with colliding topics.
       await ctx.addInitScript(() => localStorage.setItem("riftboard:boards", JSON.stringify({
         version: 1,
-        last: "second",
+        last: "alpha-2",
         boards: [
-          { slug: "first", name: "First local board", topic: "abcdef01" + "0".repeat(56), link: "test" },
-          { slug: "second", name: "Second local board", topic: "abcdef01" + "1".repeat(56), link: "test" },
+          { slug: "alpha", name: "Alpha", topic: "abcdef01" + "0".repeat(56), link: "test" },
+          { slug: "alpha-2", name: "Alpha", topic: "abcdef01" + "1".repeat(56), link: "test" },
         ],
       })));
       const page = await ctx.newPage();
-      await page.goto(`${base}?b=first&fp=abcdef01&card=${idX}`, { waitUntil: "load" });
+      await page.goto(`${base}?b=alpha&fp=abcdef01&card=${idX}`, { waitUntil: "load" });
       const notice = page.locator(".missing-board span");
       await notice.waitFor({ timeout: TIMEOUT });
       const text = (await notice.textContent()) ?? "";
-      for (const part of ["ambiguous", "First local board", "Second local board", "board list"]) {
+      for (const part of ["ambiguous", "Alpha (alpha)", "Alpha (alpha-2)", "board list"]) {
         if (!text.includes(part)) throw new Error(`collision message lacks ${part}`);
       }
-      if (await page.locator(".board-select").inputValue() !== "") throw new Error("the board list selected a candidate");
+      const picker = page.locator(".board-select");
+      if (await picker.inputValue() !== "") throw new Error("the board list selected a candidate");
+      const labels = await picker.locator('option[value^="b:"]').allTextContents();
+      if (labels.join("|") !== "Alpha (alpha)|Alpha (alpha-2)") throw new Error("the board list did not disambiguate the candidate labels");
       if (await boardFp(page) !== null || await page.locator(".drawer").count()) throw new Error("the collision opened a board or card");
       if (params(page).has("card") || params(page).has("fp")) throw new Error("card= or fp= kept after the collision");
     } finally {

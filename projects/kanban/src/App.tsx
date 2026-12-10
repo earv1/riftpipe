@@ -141,7 +141,7 @@ type BoardRoute = { href: string; pending: boolean };
 
 type BoardLinkNotice =
   | { kind: "missing"; slug: string | null; clash: boolean }
-  | { kind: "ambiguous"; candidates: string[] }
+  | { kind: "ambiguous"; candidates: { slug: string; label: string }[] }
   | { kind: "invalid" };
 
 function boardLinkNoticeText(notice: BoardLinkNotice) {
@@ -149,7 +149,7 @@ function boardLinkNoticeText(notice: BoardLinkNotice) {
     return "This card link has an invalid board fingerprint. Ask the sender for a new card link.";
   }
   if (notice.kind === "ambiguous") {
-    return <>This card link is ambiguous: its fingerprint matches {notice.candidates.join(", ")}. Choose the intended board from the board list.</>;
+    return <>This card link is ambiguous: its fingerprint matches {notice.candidates.map((b) => b.label).join(", ")}. Choose the intended board from the board list.</>;
   }
   if (notice.slug === null) return "You don't have this link's board on this device. Ask its owner for an invite.";
   const slug = <b class="missing-board-slug">{notice.slug}</b>;
@@ -450,6 +450,10 @@ export function App() {
   /** The board the board view shows ("" in the All view). */
   const project = (): string => { const v = view(); return v.kind === "board" ? v.project : ""; };
   const projectTitle = (slug: string) => projects().find((p) => p.slug === slug)?.title ?? slug;
+  const boardPickerLabel = (board: ProjectInfo) => {
+    const notice = boardLinkNotice();
+    return (notice?.kind === "ambiguous" ? notice.candidates.find((b) => b.slug === board.slug)?.label : null) ?? board.title;
+  };
   /** Listed board `slug`'s fingerprint (what its card links carry as `fp=`), or null when it isn't listed. */
   const fingerprintOf = (slug: string): string | null => {
     const e = bySlug(boardList(), slug);
@@ -817,7 +821,7 @@ export function App() {
     const fromUrl = fp !== null || slug !== null ? linkedBoard(fresh, slug, fp) : null;
     if (fromUrl?.kind === "ambiguous") {
       const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
-        .map((b) => b.name ? `${b.name} (${b.slug})` : b.slug);
+        .map((b) => ({ slug: b.slug, label: b.name ? `${b.name} (${b.slug})` : b.slug }));
       return rejectCardLink(route, { kind: "ambiguous", candidates });
     }
     const named = fromUrl?.kind === "matched" ? fromUrl.entry : null;
@@ -1303,7 +1307,7 @@ export function App() {
           >
             <Show when={liveBoard() === null}><option value="" selected disabled>Choose a board</option></Show>
             <For each={projects()}>
-              {(pr) => <option value={`b:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{pr.title}</option>}
+              {(pr) => <option value={`b:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{boardPickerLabel(pr)}</option>}
             </For>
             <Show when={liveBoard() !== null}>
               <option value="all" selected={view().kind === "all"}>All boards</option>

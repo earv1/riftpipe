@@ -167,7 +167,8 @@ device has another board under the link's slug, "You don't have this link's
 board on this device: your board
 <slug> is a different one. Ask its owner for an invite." If several local
 boards share the fingerprint, no card opens: the message names the candidates
-so you can choose from the board list. A link without `fp=` (an older one)
+so you can choose from the board list, where the candidates are labeled with
+their slugs. A link without `fp=` (an older one)
 finds the board by slug. If `fp` is present, it must appear once and be exactly
 eight lowercase hex characters; otherwise the app rejects the link. Native
 bridge links must omit `fp` because a bridge room has no board fingerprint.

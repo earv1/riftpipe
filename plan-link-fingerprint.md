@@ -66,7 +66,8 @@ code is what counts.
    and the missing-board branch drops it with the card. A reload or Back then resolves by slug, locally.
 5. **Messages** (class `missing-board`):
    - several boards match the fingerprint: say the link is ambiguous, name the candidates using their local display
-     names and slugs, and direct the user to the board list. Don't select a board or open the card.
+     names and slugs, and repeat those labels in the board list, so it distinguishes same-named candidates.
+     Don't select a board or open the card.
    - invalid or duplicate `fp`: say the card link has an invalid board fingerprint and ask for a new card link.
    - no board with that fingerprint or name: unchanged, "You don't have board <b>slug</b> on this device. Ask its
      owner for an invite."
