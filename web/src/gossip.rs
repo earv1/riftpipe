@@ -3837,6 +3837,22 @@ mod tests {
         assert_eq!(waiting.await.unwrap().as_bool(), Some(true));
     }
 
+    #[wasm_bindgen_test]
+    fn recovery_web_revoke_crash() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let seed = [87; 32];
+        let mut signer = Auth::load(DeviceKey::from_seed(&seed), topic);
+        let target = DeviceKey::from_seed(&[88; 32]).id();
+        signer.lock_as_author().unwrap();
+        signer.make_grant(target).unwrap();
+        // Stop at the browser's existing auth-write/snapshot boundary, before dispatch.
+        let _undelivered = signer.make_revoke(target).unwrap();
+        drop(signer);
+        let restarted = Auth::load(DeviceKey::from_seed(&seed), topic);
+        assert!(!restarted.trust.is_revoked(&target) || load_late(&topic).marks.iter().any(|m| m.device == target),
+            "a durable revoke survived without its cut");
+    }
+
     const LP: &str = "card.md";
 
     fn late_dev(n: u8) -> [u8; 32] {
