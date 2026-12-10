@@ -4114,6 +4114,33 @@ mod tests {
         (r, late_full(&b))
     }
 
+    #[wasm_bindgen_test]
+    async fn recovery_web_two_revisions_reuse_undo() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (old, from_b) = late_board(topic);
+        let mut disk = riftpipe_core::sync::Syncer::new("disk");
+        for msg in from_b {
+            disk.receive(msg.clone());
+            receive_tracked(topic, &old, msg);
+        }
+        crate::opfs::write_record_checked(&topic, &disk.durable(LP).unwrap()).await.unwrap();
+        let landed = old.borrow().current_text_write(LP).change.unwrap();
+        let Change::Write { bytes, .. } = landed else { panic!("expected undo bytes") };
+        crate::opfs::write_path_in(&topic, LP, &bytes).await.unwrap();
+        // The first file landed without its record; a newer plan overwrites its only witness.
+        old.borrow_mut().prepare_compensation_write(LP, b"hello world\nsecond save\n");
+        assert!(persist_late(topic, &old));
+        drop(old);
+        let mut restarted = crate::opfs::restore_syncer(topic, "restart".into()).await;
+        restarted.set_late_marks(load_late(&topic));
+        restarted.set_compensator(true);
+        restarted.settle_late();
+        restarted.compensate_all();
+        let change = restarted.current_text_write(LP).change.unwrap();
+        assert!(matches!(change, Change::Write { bytes, .. } if bytes == b"hello world\n"),
+            "a second revision must not duplicate the first undo after restart");
+    }
+
     fn forget_late(topic: &[u8; 32]) {
         local_storage().unwrap().remove_item(&late_store_key(topic)).unwrap();
         LATE_UNSAVED.with(|u| u.borrow_mut().remove(topic));
