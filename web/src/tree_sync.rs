@@ -878,23 +878,39 @@ pub(crate) async fn try_observe_pair_text(
         Some((session.syncer.clone(), session.outbound.clone()))
     })?;
     let device = load_or_create_device().id();
-    Some(crate::recovery::with_recovery_lock(board, move |lock| async move {
-        lock.require_unreserved_text(device, &path).await?;
-        let checkout = crate::opfs::read_text_path_checked(&board, &path).await;
-        let still_live = SYNC.with(|c| {
-            c.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(&s.syncer, &syncer))
-        });
-        if !still_live || crate::opfs::active_board() != board { return Ok(()); }
-        let message = match checkout {
-            Lookup::Found(text) => syncer.borrow_mut().local_text(&path, &text),
-            Lookup::Missing => syncer.borrow_mut().local_delete(&path),
-            Lookup::Unreadable(e) => return Err(JsValue::from_str(&e)),
-        };
-        if let Some(bytes) = message.and_then(|msg| postcard::to_allocvec(&msg).ok()) {
-            let _ = outbound.unbounded_send(bytes);
-        }
-        Ok(())
-    }).await)
+    let mut retry_delays = [25, 100].into_iter();
+    loop {
+        if !is_live_pair(board, &syncer) { return Some(Ok(())); }
+        let result = crate::recovery::with_recovery_lock(board, {
+            let (path, syncer, outbound) = (path.clone(), syncer.clone(), outbound.clone());
+            move |lock| async move {
+                if !is_live_pair(board, &syncer) { return Ok(()); }
+                lock.require_unreserved_text(device, &path).await?;
+                let checkout = crate::opfs::read_text_path_checked(&board, &path).await;
+                if !is_live_pair(board, &syncer) { return Ok(()); }
+                let message = match checkout {
+                    Lookup::Found(text) => syncer.borrow_mut().local_text(&path, &text),
+                    Lookup::Missing => syncer.borrow_mut().local_delete(&path),
+                    Lookup::Unreadable(e) => return Err(JsValue::from_str(&e)),
+                };
+                if let Some(bytes) = message.and_then(|msg| postcard::to_allocvec(&msg).ok()) {
+                    let _ = outbound.unbounded_send(bytes);
+                }
+                Ok(())
+            }
+        }).await;
+        if result.is_ok() || !is_live_pair(board, &syncer) { return Some(Ok(())); }
+        let Some(delay_ms) = retry_delays.next() else { return Some(result); };
+        // Release the board lock between attempts. The next attempt reads the
+        // current path again, without carrying a snapshot across the delay.
+        gloo_timers::future::TimeoutFuture::new(delay_ms).await;
+    }
+}
+
+fn is_live_pair(board: [u8; 32], syncer: &Rc<RefCell<Syncer>>) -> bool {
+    crate::opfs::active_board() == board && SYNC.with(|c| {
+        c.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(&s.syncer, syncer))
+    })
 }
 
 /// 64 random bits from two `Math.random` draws (32 bits each). Session agents use it: they
@@ -1250,17 +1266,21 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_pair_primes_a_save_made_after_startup_read() {
+        use crate::{opfs, recovery::with_recovery_lock};
         use futures_util::FutureExt;
         crate::gossip::clear_active();
         let previous = SYNC.with(|c| c.borrow_mut().take());
-        for straddles_activation in [false, true] {
+        for (straddles_activation, fail_post_save_read) in [(false, false), (true, false), (true, true)] {
             let topic = riftpipe_core::crypto::generate_secret();
             let path = "card.md";
-            crate::opfs::set_active_board(topic);
-            crate::opfs::write_text_path_checked(&topic, path, "old\n").await.unwrap();
+            let saved_text = "old\nsaved during startup\n";
+            opfs::set_active_board(topic);
             let mut seeded = Syncer::new("pair");
             let mut peer = Syncer::new("peer");
-            peer.receive(seeded.local_text(path, "old\n").unwrap());
+            if !fail_post_save_read {
+                opfs::write_text_path_checked(&topic, path, "old\n").await.unwrap();
+                peer.receive(seeded.local_text(path, "old\n").unwrap());
+            }
             let (outbound, mut sent) = unbounded();
             let pair = TreeSync {
                 outbound,
@@ -1268,8 +1288,28 @@ mod tests {
                 syncer: Rc::new(RefCell::new(seeded)),
                 on_merged: Rc::new(|_| {}),
             };
-            let mut save = Box::pin(crate::file::write_file(path.into(), "old\nsaved during startup\n".into()));
-            if straddles_activation {
+            let mut save = Box::pin(crate::file::write_file(path.into(), saved_text.into()));
+            if fail_post_save_read {
+                let (save, inject) = with_recovery_lock(topic, move |_| async move {
+                    // Queue the offline save, then the fault, before either can acquire
+                    // the lock. Priming the live pair sees an empty checkout.
+                    assert!(futures_util::poll!(&mut save).is_pending());
+                    let mut inject = Box::pin(with_recovery_lock(topic, move |_| async move {
+                        assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(saved_text.into()));
+                        opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::ReadText);
+                        Ok(())
+                    }));
+                    assert!(futures_util::poll!(&mut inject).is_pending());
+                    SYNC.with(|c| *c.borrow_mut() = Some(pair));
+                    TreeSync::prime_pair(topic).await;
+                    Ok((save, inject))
+                }).await.unwrap();
+                let (saved, injected) = futures_util::join!(save, inject);
+                saved.unwrap();
+                injected.unwrap();
+                // The checkout is present and the post-save observation consumed the fault.
+                assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(saved_text.into()));
+            } else if straddles_activation {
                 // The save chose the offline lane; the connection becomes live
                 // before it returns. Do not give it a second chance by priming.
                 assert!(futures_util::poll!(&mut save).is_pending());
@@ -1284,9 +1324,12 @@ mod tests {
             while let Some(Some(bytes)) = sent.next().now_or_never() {
                 peer.receive(postcard::from_bytes::<SyncMsg>(&bytes).unwrap());
             }
-            let Some(Change::Write { bytes, .. }) = peer.current_path_write(path).change else { panic!("peer lost the card") };
-            assert_eq!(String::from_utf8(bytes).unwrap(), "old\nsaved during startup\n",
-                "pair startup must publish the save, including when activation races it: {straddles_activation}");
+            let visible = match peer.current_path_write(path).change {
+                Some(Change::Write { bytes, .. }) => Some(String::from_utf8(bytes).unwrap()),
+                other => { assert!(other.is_none()); None }
+            };
+            assert_eq!(visible.as_deref(), Some(saved_text),
+                "pair startup must publish the committed save (activation race: {straddles_activation}, failed post-save read: {fail_post_save_read})");
         }
         SYNC.with(|c| *c.borrow_mut() = previous);
     }
