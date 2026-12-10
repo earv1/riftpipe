@@ -37,6 +37,17 @@ export interface Card {
   description: string;
   /** The description's task items (`- [ ]` / `- [x]`): how many are ticked, of how many. */
   subtasks: SubtaskProgress;
+  /** Doing cards only (`worker.ts`): who picked it up (the author of its newest comment starting
+   *  "started:") and when. Absent elsewhere, or when no comment says so. */
+  worker?: CardWorker;
+}
+/** Who is on a Doing card (`worker.ts`). `who` is the comment file's author (sanitized); times are ISO 8601. */
+export interface CardWorker {
+  who: string;
+  /** When that "started:" comment was written. */
+  startedAt: string;
+  /** That author's newest comment on the card (the "started:" one at the earliest). */
+  lastCommentAt: string;
 }
 export interface Comment {
   id: string;
