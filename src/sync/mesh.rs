@@ -121,7 +121,7 @@ fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -163,10 +163,8 @@ pub fn host_resumes(dir: &Path, fresh: bool) -> bool {
 /// Written sealed when `dir` holds the `secrets::MARKER_FILE`.
 pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 32])> {
     let path = dir.join(HOST_FILE);
-    if fresh {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Some(host) = read_host(dir).map_err(anyerr)? {
+    let existing = if fresh { None } else { read_host(dir).map_err(anyerr)? };
+    if let Some(host) = existing {
         // A resumed file loosened by hand (or by an older build) goes back to owner-only.
         #[cfg(unix)]
         {
@@ -177,6 +175,8 @@ pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 3
         }
         return Ok(host);
     }
+    // Refuse before replacing the key needed to resume an interrupted original board.
+    super::recovery::check_other_namespaces(&dir.join(super::tree::SYNC_DIR), None)?;
     let sk = SecretKey::generate();
     let secret = riftpipe_core::crypto::generate_secret();
     write_host(dir, &sk, &secret, 0).map_err(anyerr)?;

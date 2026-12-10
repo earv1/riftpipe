@@ -1146,6 +1146,13 @@ impl TreePeer {
         Ok(())
     }
 
+    /// Open a checkout namespace under the shared writer lock, before reading or advertising it.
+    pub fn lock_recovery_namespace(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.lock_mesh_tree(dir)?;
+        recovery::check_other_namespaces(&dir.join(SYNC_DIR), Some(&self.records_dir(dir)))?;
+        self.lock_late(dir)
+    }
+
     pub(crate) fn mesh_status_lock(&self) -> std::io::Result<Option<std::fs::File>> {
         self.mesh_lock.as_ref().map(std::fs::File::try_clone).transpose()
     }
@@ -1222,11 +1229,10 @@ impl TreePeer {
 
     /// Startup calls this before grants, access settings, maintenance or catch-up.
     pub fn recover_auth(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.lock_recovery_namespace(dir)?;
         if self.identity.is_none() || self.board.is_none() {
             return Ok(());
         }
-        self.lock_mesh_tree(dir)?;
-        self.lock_late(dir)?;
         let was_blocked = self.recovery_auth_blocked;
         self.recovery_auth_blocked = true;
         let mut state = self.load_recovery(dir)?;
@@ -2582,8 +2588,7 @@ pub async fn run(
     // Files that predate the session must be in the syncer BEFORE the
     // handshake, or the hello advertises an empty tree. Share both writer
     // fences with mesh; the unbound journal has its own board-local lock.
-    peer.lock_mesh_tree(dir)?;
-    peer.lock_late(dir)?;
+    peer.lock_recovery_namespace(dir)?;
     peer.seed(dir);
 
     // Announce our protocol version, then the handshake: advertise our
@@ -5641,6 +5646,59 @@ mod tests {
         mesh.recover_auth(&dm).unwrap();
         assert!(run_closed(&mut TreePeer::new(), &dm).await.is_err(), "link cannot overlap mesh");
         for dir in [&d, &dm] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn recovery_native_namespace_switch_requires_completion() {
+        for (from, to) in [(Some(BOARD), None), (None, Some(BOARD)), (Some(BOARD), Some([42; 32]))] {
+            let d = dir("pending-namespace-switch");
+            let mut original = if from.is_some() { restricted_peer(1) } else { TreePeer::new() };
+            if let Some(topic) = from { original.set_board(topic); }
+            original.text.faults.insert(("card.md".into(), Barrier::Projected));
+            assert!(save_text(&mut original, &d, "projected but not committed\n").is_empty());
+            assert!(original.text_busy("card.md"));
+            drop(original);
+
+            let mut other = TreePeer::new();
+            let result = if let Some(topic) = to {
+                other.set_board(topic);
+                other.recover_auth(&d).map_err(Into::into)
+            } else {
+                let (link, remote) = mock_pair();
+                let (mut sink, mut source) = link.into_halves();
+                let (remote_sink, _remote_source) = remote.into_halves();
+                drop(remote_sink);
+                let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                run(&mut other, &mut rx, false, &mut sink, &mut source, &d).await
+            };
+            let error = result.expect_err("cannot switch namespaces with projected recovery pending").to_string();
+            assert!(error.contains("card.md") && error.contains("resume"), "{error}");
+            assert!(!record_path(&other.records_dir(&d), "card.md").exists());
+            drop(other);
+
+            let mut original = if from.is_some() { restricted_peer(1) } else { TreePeer::new() };
+            if let Some(topic) = from { original.set_board(topic); }
+            original.recover_auth(&d).unwrap();
+            original.seed(&d);
+            assert!(!original.text_busy("card.md"));
+            drop(original);
+            let mut other = TreePeer::new();
+            if let Some(topic) = to { other.set_board(topic); }
+            other.recover_auth(&d).unwrap();
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        let d = dir("pending-fresh-host");
+        let (_, secret) = super::super::mesh::load_or_create_host(&d, false).unwrap();
+        let mut original = TreePeer::new();
+        original.set_board(riftpipe_core::crypto::topic_from_secret(&secret));
+        original.text.faults.insert(("card.md".into(), Barrier::Projected));
+        assert!(save_text(&mut original, &d, "pending host checkout\n").is_empty());
+        drop(original);
+        let error = super::super::mesh::load_or_create_host(&d, true).expect_err("old host key is needed for recovery");
+        assert!(error.to_string().contains("card.md"));
+        assert_eq!(super::super::mesh::load_or_create_host(&d, false).unwrap().1, secret);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

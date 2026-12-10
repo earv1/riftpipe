@@ -291,11 +291,29 @@ impl RecoveryState {
     }
 
     pub fn decode(bytes: &[u8], topic: &[u8; 32], device: &DeviceId) -> Result<Self, String> {
+        Self::decode_checked(bytes, topic, Some(device))
+    }
+
+    /// Inspect another board-local namespace without authorizing its device to resume it.
+    /// The reported paths and prepared-revoke flag are the only exports from this inspection.
+    pub fn pending_for_topic(bytes: &[u8], topic: &[u8; 32]) -> Result<(Vec<String>, bool), String> {
+        let state = Self::decode_checked(bytes, topic, None)?;
+        let paths = match &state.revoke {
+            Some(revoke) => state.text.keys().chain(revoke.cut.paths.keys()).cloned().collect::<BTreeSet<_>>()
+                .into_iter().collect(),
+            None => state.text.keys().cloned().collect(),
+        };
+        Ok((paths, state.revoke.is_some()))
+    }
+
+    fn decode_checked(bytes: &[u8], topic: &[u8; 32], device: Option<&DeviceId>) -> Result<Self, String> {
         let (magic, journal::State(state)): (&str, journal::State) =
             postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
         // Map deserialization alone accepts duplicate keys. Only our canonical encoding (including
         // nested ordered maps) is accepted, which also rejects trailing bytes.
-        if magic != RECOVERY_MAGIC || &state.topic != topic || &state.device != device || state.encode() != bytes {
+        if magic != RECOVERY_MAGIC || &state.topic != topic || device.is_some_and(|d| &state.device != d)
+            || state.encode() != bytes
+        {
             return Err("invalid recovery envelope or board/device identity".into());
         }
         if !state.valid() {

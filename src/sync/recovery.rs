@@ -110,6 +110,62 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
     }
 }
 
+/// Check the other scoped journals under the checkout writer lock, before opening the tree.
+/// No current namespace means a fresh host, which would replace its original resumption key.
+pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(storage_error(format!("{} is not a real recovery directory", root.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let mut namespaces = vec![(root.to_path_buf(), [0; 32], "link sync".to_owned())];
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some((label, topic)) = name.to_str().and_then(|n| super::mesh::parse_hex32(n).map(|t| (n, t))) {
+            namespaces.push((entry.path(), topic, format!("mesh board {label}")));
+        }
+    }
+    namespaces.sort_by(|(_, _, a), (_, _, b)| a.cmp(b));
+    let mut pending = Vec::new();
+    for (records, topic, label) in namespaces {
+        if current == Some(records.as_path()) {
+            continue;
+        }
+        let journal = records.join(RECOVERY_FILE);
+        let observed = match fs::symlink_metadata(&records) {
+            Ok(meta) if meta.is_dir() => read_checked(&journal, |path| {
+                let pending = RecoveryState::pending_for_topic(&fs::read(path)?, &topic).map_err(storage_error)?;
+                sync_dir(&records)?;
+                Ok(pending)
+            }),
+            Ok(_) => Lookup::Unreadable(format!("{} is not a real recovery directory", records.display())),
+            Err(e) => Lookup::Unreadable(format!("{}: {e}", records.display())),
+        };
+        match observed {
+            Lookup::Missing => {}
+            Lookup::Found((paths, revoke)) if !paths.is_empty() || revoke => {
+                let mut work = Vec::new();
+                if !paths.is_empty() { work.push(format!("pending paths: {}", paths.join(", "))); }
+                if revoke { work.push("prepared revoke".into()); }
+                pending.push(format!("{label} ({})", work.join("; ")));
+            }
+            Lookup::Found(_) => {}
+            Lookup::Unreadable(e) => pending.push(format!("{label} (cannot check journal: {e})")),
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(storage_error(format!(
+        "cannot switch sync namespace for {}: {}. To resolve, resume the original link or mesh board \
+         in this checkout (using its original device, if any) and let recovery finish, then retry. \
+         To switch now, use a separate checkout.",
+        root.display(), pending.join("; "),
+    )))
+}
+
 pub(super) fn save(records: &Path, state: &RecoveryState) -> io::Result<()> {
     write_private(&records.join(RECOVERY_FILE), &state.encode())
 }

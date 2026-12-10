@@ -746,6 +746,8 @@ fn apply_auth(
     board: [u8; 32],
 ) -> riftpipe::net::Result<()> {
     use riftpipe::sync::tree::{AuthRestore, StartupGrant};
+    peer.set_board(board);
+    peer.lock_recovery_namespace(dir)?;
     let access = match opts.access.as_deref() {
         None => None,
         Some(s) => Some(
@@ -763,7 +765,6 @@ fn apply_auth(
     let id_hex: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
     let genesis = key.genesis();
     peer.set_identity(key, true);
-    peer.set_board(board);
     let restore = peer.restore_auth(dir);
     if access.is_some() && matches!(role, AuthRole::Joiner) {
         eprintln!("[auth] --access only applies to the host (connect --accept); a joiner follows the board's setting — an Admin changes it with `riftpipe access <dir> <mode>`");
