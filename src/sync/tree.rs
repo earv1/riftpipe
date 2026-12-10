@@ -1679,7 +1679,12 @@ impl TreePeer {
             // no compensation needed, even across another Finished -> Plan gap.
             if !state.cuts().is_empty() {
                 let visible = self.syncer.committed_text_base(path);
-                if let TextDraft::Planned(next) = self.plan_text(path, state, visible, DraftTextInput::StartupScan)? {
+                // The normal admission filter uses live trust. A re-grant does not
+                // discharge this hold until its cut has been durably removed.
+                let draft = self.syncer.draft_text_with_resync(
+                    path, visible, DraftTextInput::StartupScan, state.cuts(), self.identity.is_some(), rand::random(),
+                ).map_err(recovery::storage_error)?;
+                if let TextDraft::Planned(next) = draft {
                     self.text.drafts.insert(path.into(), *next);
                     continue;
                 }
@@ -6459,6 +6464,40 @@ mod tests {
         let mut link = TreePeer::new();
         let error = link.lock_recovery_namespace(&df).expect_err("unimported Finish must survive the later revoke");
         assert!(error.to_string().contains(path));
+        drop(link);
+        let fresh = restart_founder(&df);
+        assert_eq!(assert_text_record(&df, &[]), "hello world\n");
+        drop(fresh);
+        for d in [df, dm, dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_undurable_regrant_keeps_reconciliation_pending() {
+        let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("undurable-regrant");
+        let path = "card.md";
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+        founder.text.faults.insert((path.into(), Barrier::Ready));
+        for msg in save_text(&mut revokee, &dc, "world\n") {
+            founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+        }
+        assert!(!founder.revoke_device(removed, &df).is_empty());
+        founder.text.faults.insert((path.into(), Barrier::Finished));
+        assert!(founder.retry_tick(&df, None).is_empty());
+        let auth = auth_store::auth_path(&df, &BOARD);
+        let backup = auth.with_extension("backup");
+        std::fs::rename(&auth, &backup).unwrap();
+        std::fs::create_dir(&auth).unwrap();
+        founder.grant_device(removed, &df);
+        assert!(founder.trust.is_authorized(&removed) && founder.auth_save_failing);
+        assert!(founder.load_recovery(&df).unwrap().cuts().contains_key(&removed));
+        founder.text.faults.insert((path.into(), Barrier::WriteIntent));
+        assert!(founder.retry_tick(&df, None).is_empty(), "a volatile grant must not release the late bytes");
+        std::fs::remove_dir(&auth).unwrap();
+        std::fs::rename(backup, auth).unwrap();
+        drop(founder);
+        let mut link = TreePeer::new();
+        assert!(link.lock_recovery_namespace(&df).is_err(), "a volatile grant must not clear the durable hold");
         drop(link);
         let fresh = restart_founder(&df);
         assert_eq!(assert_text_record(&df, &[]), "hello world\n");
