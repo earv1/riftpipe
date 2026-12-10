@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use riftpipe_core::epoch::EpochAnnounce;
 use riftpipe_core::identity::{DeviceKey, TrustEntry};
 
-use crate::sync::mesh::write_owner_only;
+use crate::sync::recovery::write_private;
 use crate::sync::tree::SYNC_DIR;
 
 pub const AUTH_FILE: &str = "auth.state";
@@ -150,10 +150,7 @@ pub fn save(
         trust: union_by(stored.trust, trust, trust_id),
         epochs: union_by(stored.epochs, epochs, announce_id),
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    write_owner_only(path, &encode(board, key, &merged))?;
+    write_private(path, &encode(board, key, &merged))?;
     Ok((merged.trust.len() + merged.epochs.len()) as u64)
 }
 

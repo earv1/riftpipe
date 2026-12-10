@@ -680,6 +680,7 @@ async fn connect_dial(
         let dir = riftpipe::sync::tree::prepare_dir(std::path::Path::new(dir))?;
         let (watcher, mut rx) = riftpipe::sync::tree::watch(&dir);
         let mut peer = riftpipe::sync::tree::TreePeer::new();
+        peer.lock_mesh_tree(&dir)?;
         let board = riftpipe_core::crypto::topic_from_secret(&secret);
         apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, board)?;
         eprintln!(
@@ -780,6 +781,9 @@ fn apply_auth(
         let mark = riftpipe::sync::mesh::read_auth_mark(dir);
         riftpipe::sync::mesh::check_restricted_resume(dir, resuming, &restore, peer.founder(), peer.device_id(), mark)?;
         peer.track_auth_mark();
+    }
+    peer.recover_auth(dir)?;
+    if let AuthRole::Host { .. } = role {
         peer.add_trust(genesis);
         for g in &opts.grant {
             let Some(gid) = hex_to_32(g) else {
@@ -852,13 +856,14 @@ async fn connect_accept(
     use std::time::Duration;
 
     let dir = tree::prepare_dir(std::path::Path::new(dir))?;
+    let mut peer = tree::TreePeer::new();
+    peer.lock_mesh_tree(&dir)?;
     // Host role: load (or mint) a persisted identity + board secret, so a
     // restart resumes the SAME board (same topic, same EndpointId) instead of
     // a different one.
     let resuming = mesh::host_resumes(&dir, opts.new_board);
     let (sk, secret) = mesh::load_or_create_host(&dir, opts.new_board)?;
     let board = riftpipe_core::crypto::topic_from_secret(&secret);
-    let mut peer = tree::TreePeer::new();
     apply_auth(&mut peer, &dir, opts, AuthRole::Host { resuming }, board)?; // founder: genesis + any --grant ids
     let (watcher, mut rx) = tree::watch(&dir);
 

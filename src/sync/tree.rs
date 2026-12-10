@@ -28,13 +28,14 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochBook, Ingested, OpenError, Writer};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
+use riftpipe_core::recovery::{RecoveryState, RevokeIntent};
 use riftpipe_core::sync::{
     is_record_path, is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
     TextEditBase,
 };
 
 use crate::net::{anyerr, Result, Sink, Source};
-use crate::sync::auth_store;
+use crate::sync::{auth_store, recovery};
 use crate::sync::control::{clean_name, is_canonical_name, NAME_MAX_BYTES};
 
 /// Most verified join requests a peer keeps waiting (one per device); later ones
@@ -117,8 +118,6 @@ pub(crate) const DELETE_CHECK: Duration = Duration::from_secs(1);
 const SAFETY_SCAN_SECS: u64 = 120;
 /// Under [`TreePeer::records_dir`]: the revoker's late marks (`LateMarks::encode`).
 const LATE_FILE: &str = "late.bin";
-/// Under [`TreePeer::records_dir`]: the compensator lock (one process per board compensates).
-const LATE_LOCK_FILE: &str = "late.lock";
 /// The safety-net interval: `RIFTPIPE_SAFETY_SCAN_SECS` (at least 5), default [`SAFETY_SCAN_SECS`].
 fn safety_scan_interval() -> Duration {
     let secs = std::env::var("RIFTPIPE_SAFETY_SCAN_SECS")
@@ -289,10 +288,14 @@ pub struct TreePeer {
     /// image, a renamed JPEG, …): not synced, and merged images are NOT written over them
     /// until a decodable version is saved again. Warned once per transition.
     undecodable: HashSet<String>,
+    /// Mesh directory lock, taken before startup trust actions or touching the managed tree.
+    mesh_lock: Option<std::fs::File>,
+    /// No live trust actions or wire output while a prepared revoke or its commit is uncertain.
+    recovery_auth_blocked: bool,
+    #[cfg(test)]
+    revoke_stop: Option<RevokeStop>,
     /// The board's compensator lock (`<records>/late.lock`, flock), held for the process's life.
     late_lock: Option<std::fs::File>,
-    /// `ensure_late` already ran.
-    late_loaded: bool,
     /// The syncer's late marks changed but `late.bin` couldn't be written.
     late_unsaved: bool,
     /// Paths whose compensation couldn't land while the marks were unsaved.
@@ -331,6 +334,14 @@ impl Outbound {
         let keys = self.swarm_keys.into_iter().chain(std::iter::repeat(None));
         keys.zip(self.swarm)
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevokeStop {
+    AfterIntent,
+    AuthWrite,
+    AfterAuth,
 }
 
 impl TreePeer {
@@ -372,8 +383,11 @@ impl TreePeer {
             auth_resend: AuthResend::new(),
             access_resend: AccessResend::new(),
             undecodable: HashSet::new(),
+            mesh_lock: None,
+            recovery_auth_blocked: false,
+            #[cfg(test)]
+            revoke_stop: None,
             late_lock: None,
-            late_loaded: false,
             late_unsaved: false,
             late_held_writes: HashMap::new(),
             late_failed_records: HashSet::new(),
@@ -526,6 +540,9 @@ impl TreePeer {
     /// an identity and a bound board only. A failure is reported once and retried
     /// on the next call (the mesh driver also calls this every second).
     pub fn save_auth(&mut self, dir: &Path) {
+        if self.recovery_auth_blocked {
+            return;
+        }
         let now = self.auth_counts();
         if now == self.auth_saved {
             return;
@@ -533,6 +550,12 @@ impl TreePeer {
         match self.write_auth(dir, None) {
             None => {}
             Some(Ok(())) => {
+                if self.late_lock.is_some() {
+                    if let Err(e) = self.drop_regranted_cuts(dir) {
+                        eprintln!("[provenance] recording durable re-grants under {}: {e} — retrying", dir.display());
+                        return;
+                    }
+                }
                 self.auth_saved = now;
                 if std::mem::take(&mut self.auth_save_failing) {
                     eprintln!("[auth] the trust log + epochs are persisted again");
@@ -585,6 +608,9 @@ impl TreePeer {
     /// drop them), `"no-key"` (a sealed board whose current epoch key this device doesn't hold:
     /// `sign_local` holds them). Written to `.riftpipe-sync.json` as `blocked`.
     pub fn write_block(&self) -> Option<&'static str> {
+        if self.recovery_auth_blocked {
+            return Some("recovery-storage");
+        }
         if self.view_only() {
             return Some("view-only");
         }
@@ -683,6 +709,9 @@ impl TreePeer {
     /// joiner must be re-sent it): every trust entry, then every accepted epoch
     /// announce — trust first, so the announces' signers are known Admins.
     pub(crate) fn auth_catchup(&self) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
         let trust = self.trust_entries.iter().cloned().map(MeshMsg::Trust);
         let epochs = self.epochs.iter().flat_map(|b| b.announces().iter().cloned().map(MeshMsg::Epoch));
         trust.chain(epochs).collect()
@@ -705,6 +734,9 @@ impl TreePeer {
     /// Admin (maybe not a direct neighbor) can wrap us in once we're granted. On a Viewer board
     /// this is how a link-holder with an identity asks to edit.
     pub(crate) fn read_request(&self) -> Option<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return None;
+        }
         if self.mode() == AccessMode::LinkEditor || self.epochs.as_ref().is_some_and(|b| b.holds_latest()) {
             return None;
         }
@@ -724,6 +756,9 @@ impl TreePeer {
     /// key yet (the edit stays in the syncer and goes out with our full state once
     /// we're wrapped in), and for anything but a read request while view-only.
     pub(crate) fn sign_mesh(&self, msg: SyncMsg) -> Option<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return None;
+        }
         if msg.path().is_some_and(|path| self.late_write_blocked(path)) {
             return None;
         }
@@ -831,6 +866,9 @@ impl TreePeer {
     /// wrapped for the wire. `Presence`/`Version`/`Chunk` are handled by the driver.
     /// Persists auth-state changes before returning (so before anything is broadcast).
     pub(crate) fn authorize_and_apply(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
+        if self.recovery_auth_blocked {
+            return Outbound::default(); // the control tick retries the exact durable revoke first
+        }
         let out = self.route(msg, dir);
         self.save_auth(dir);
         out
@@ -979,9 +1017,6 @@ impl TreePeer {
     /// access dial may have moved.
     /// `was_held`: writes were held ([`writes_held`](Self::writes_held)) before the change.
     fn after_trust_change(&mut self, dir: &Path, was_held: bool) -> Vec<MeshMsg> {
-        let trust = &self.trust;
-        self.syncer.retain_late(|d| trust.is_authorized(d));
-        self.persist_late(dir);
         let changed = self.note_mode_change();
         let mut out = match self.epochs.as_mut() {
             Some(book) => {
@@ -1040,7 +1075,7 @@ impl TreePeer {
     /// device, add-wrap newly authorized devices. After an add-wrap our full state goes
     /// out (sealed on a restricted board), so the newcomer catches up.
     fn maintenance(&mut self) -> Vec<MeshMsg> {
-        if self.trust.founder().is_none() {
+        if self.recovery_auth_blocked || self.trust.founder().is_none() {
             return Vec::new();
         }
         let (Some(key), Some(book)) = (self.identity.as_ref(), self.epochs.as_mut()) else {
@@ -1069,6 +1104,9 @@ impl TreePeer {
     /// the follow-ups (on a restricted board: rotate to a new epoch the revoked
     /// device isn't wrapped into). Returns everything to broadcast.
     pub(crate) fn revoke_device(&mut self, id: [u8; 32], dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return self.retry_revokes(dir); // do not sign a second entry after uncertain preparation
+        }
         let entry = {
             let Some(key) = self.identity.as_ref() else {
                 eprintln!("[auth] revoke ignored: no device identity (not --restricted)");
@@ -1084,39 +1122,150 @@ impl TreePeer {
             }
             key.revoke(id, rand::random::<[u8; 16]>())
         };
-        // On disk before it is applied or sent: a revoke that went out but isn't
-        // persisted would be undone by a restart (the restored log still grants it).
-        if let Some(Err(e)) = self.write_auth(dir, Some(&entry)) {
-            eprintln!(
-                "[auth] revoke of {} aborted: persisting it under {} failed ({e}) — nothing was applied or sent; \
-                 fix the disk and run the revoke again",
-                hex32(&id),
-                dir.display()
-            );
+        if let Err(e) = self.prepare_revoke(dir, RevokeIntent::new(entry, self.syncer.snapshot_revoked(id))) {
+            eprintln!("[auth] revoke of {} not confirmed: {e} — nothing was sent", hex32(&id));
             return Vec::new();
         }
-        let was_held = self.writes_held();
-        self.add_trust(entry.clone());
-        if self.ensure_late(dir) {
-            self.syncer.mark_revoked(id);
-            self.persist_late(dir);
-        } else {
-            eprintln!(
-                "[provenance] this process isn't the compensator — {}'s late text edits won't be removed by it",
-                hex32(&id)
-            );
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AfterIntent) {
+            return Vec::new();
         }
-        eprintln!("[auth] revoked device {}", hex32(&id));
-        let mut out = vec![MeshMsg::Trust(entry)];
+        self.retry_revokes(dir)
+    }
+
+    /// Hold the directory lock across auth restore, startup actions and the mesh loop.
+    pub fn lock_mesh_tree(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.mesh_lock.is_none() {
+            self.mesh_lock = Some(super::control::lock_peer(dir)
+                .ok_or_else(|| recovery::storage_error(format!("cannot lock mesh tree {}", dir.display())))?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mesh_status_lock(&self) -> std::io::Result<Option<std::fs::File>> {
+        self.mesh_lock.as_ref().map(std::fs::File::try_clone).transpose()
+    }
+
+    fn load_recovery(&self, dir: &Path) -> std::io::Result<RecoveryState> {
+        let topic = self.board.ok_or_else(|| recovery::storage_error("no board bound for revoke recovery"))?;
+        let device = self.device_id().ok_or_else(|| recovery::storage_error("no device identity for revoke recovery"))?;
+        recovery::load(&self.records_dir(dir), topic, device)
+    }
+
+    fn prepare_revoke(&mut self, dir: &Path, intent: RevokeIntent) -> std::io::Result<()> {
+        if self.board.is_none() {
+            return Err(recovery::storage_error("no board bound for revoke recovery"));
+        }
+        self.lock_mesh_tree(dir)?;
+        self.lock_late(dir)?;
+        self.recovery_auth_blocked = true;
+        let mut state = self.load_recovery(dir)?;
+        state.prepare_revoke(intent).map_err(recovery::storage_error)?;
+        recovery::save(&self.records_dir(dir), &state)
+    }
+
+    fn finish_revoke(&mut self, dir: &Path, state: &mut RecoveryState) -> std::io::Result<()> {
+        let Some(intent) = state.prepared_revoke().cloned() else { return Ok(()) };
+        self.recovery_auth_blocked = true;
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AuthWrite) {
+            return Err(recovery::storage_error("injected auth write failure"));
+        }
+        let (Some(board), Some(key)) = (self.board, self.identity.as_ref()) else {
+            return Err(recovery::storage_error("auth store is not bound"));
+        };
+        let auth_path = auth_store::auth_path(dir, &board);
+        let auth_id = auth_store::trust_id(&intent.entry);
+        let stored = match auth_store::load(&auth_path, &board, key) {
+            auth_store::Loaded::Found(s) => s.trust.iter().any(|e| auth_store::trust_id(e) == auth_id),
+            auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
+            auth_store::Loaded::Absent => false,
+        };
+        if !stored && self.trust.role(&key.id()) != Some(Role::Admin) {
+            return Err(recovery::storage_error("cannot confirm the prepared revoke's Admin in auth state"));
+        }
+        // Repeat the checked write on an ambiguous result, using the same signed entry.
+        self.write_auth(dir, Some(&intent.entry))
+            .ok_or_else(|| recovery::storage_error("auth store is not bound"))??;
+        if !matches!(auth_store::load(&auth_path, &board, key), auth_store::Loaded::Found(s)
+            if s.trust.iter().any(|e| auth_store::trust_id(e) == auth_id))
+        {
+            return Err(recovery::storage_error("auth store did not confirm the exact revoke"));
+        }
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AfterAuth) {
+            return Err(recovery::storage_error("stopped after auth write"));
+        }
+        state.finish_revoke(intent.id).map_err(recovery::storage_error)?;
+        recovery::save(&self.records_dir(dir), state)
+    }
+
+    /// Startup calls this before grants, access settings, maintenance or catch-up.
+    pub fn recover_auth(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.identity.is_none() || self.board.is_none() {
+            return Ok(());
+        }
+        self.lock_mesh_tree(dir)?;
+        self.lock_late(dir)?;
+        let was_blocked = self.recovery_auth_blocked;
+        self.recovery_auth_blocked = true;
+        let mut state = self.load_recovery(dir)?;
+        let refresh = was_blocked || state.prepared_revoke().is_some();
+        self.finish_revoke(dir, &mut state)?;
+        if refresh {
+            // Also confirms an ambiguous final journal replacement before resuming.
+            recovery::sync_dir(&self.records_dir(dir))?;
+        }
+        self.mirror_legacy_cuts(dir, &state)?;
+        if refresh {
+            if let AuthRestore::Rejected(e) = self.restore_auth(dir) {
+                return Err(recovery::storage_error(e));
+            }
+        }
+        self.drop_regranted_cuts(dir)?;
+        self.recovery_auth_blocked = false;
+        Ok(())
+    }
+
+    pub(crate) fn auth_recovery_blocked(&self) -> bool {
+        self.recovery_auth_blocked
+    }
+
+    pub(crate) fn retry_revokes(&mut self, dir: &Path) -> Vec<MeshMsg> {
+        if !self.recovery_auth_blocked {
+            return Vec::new();
+        }
+        let (before, was_held) = (self.trust_entries.len(), self.writes_held());
+        if let Err(e) = self.recover_auth(dir) {
+            eprintln!("[auth] pending revoke under {}: {e} — withholding sends and retrying", dir.display());
+            return Vec::new();
+        }
+        if self.trust_entries.len() == before {
+            return Vec::new();
+        }
+        let mut out: Vec<_> = self.trust_entries[before..].iter().cloned().map(MeshMsg::Trust).collect();
         out.extend(self.after_trust_change(dir, was_held));
         self.save_auth(dir);
         out
+    }
+
+    #[cfg(test)]
+    fn stop_revoke_at(&mut self, stop: RevokeStop) -> bool {
+        if self.revoke_stop == Some(stop) {
+            self.revoke_stop = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Admin action on a live board: grant `id` as a Member and run the follow-ups
     /// (on a restricted board: wrap it into the current epoch once its request is
     /// known). Returns everything to broadcast.
     pub(crate) fn grant_device(&mut self, id: [u8; 32], dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
         let entry = {
             let Some(key) = self.identity.as_ref() else {
                 eprintln!("[auth] grant ignored: no device identity (not --restricted)");
@@ -1146,6 +1295,9 @@ impl TreePeer {
     /// (like a revoke), apply it and run the follow-ups (full state for the new mode). Entering
     /// `Restricted` from a link mode also rotates the epoch key. Returns what to broadcast.
     pub fn set_access(&mut self, mode: AccessMode, dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
         let entry = {
             let Some(key) = self.identity.as_ref() else {
                 eprintln!("[access] change ignored: no device identity (start with --restricted or --access)");
@@ -1375,55 +1527,72 @@ impl TreePeer {
         }
     }
 
-    /// Take the compensator lock and load `late.bin`, once per process. `true` iff this peer
-    /// compensates.
-    fn ensure_late(&mut self, dir: &Path) -> bool {
-        if self.late_loaded {
-            return self.late_lock.is_some();
+    fn lock_late(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.late_lock.is_some() {
+            return Ok(());
         }
+        let records = self.records_dir(dir);
+        let lock = recovery::lock(&records)?;
+        let path = records.join(LATE_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => self.syncer.set_late_marks(riftpipe_core::provenance::LateMarks::decode(&bytes)
+                .ok_or_else(|| recovery::storage_error(format!("{}: invalid legacy marks", path.display())))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.late_lock = Some(lock);
+        self.syncer.set_compensator(true);
+        Ok(())
+    }
+
+    fn ensure_late(&mut self, dir: &Path) -> bool {
         if self.identity.is_none() {
             return false;
         }
-        self.late_loaded = true;
-        let records = self.records_dir(dir);
-        if let Err(e) = std::fs::create_dir_all(&records) {
-            eprintln!("[provenance] {}: {e} — not compensating late edits", records.display());
+        let locked = if self.board.is_some() { self.recover_auth(dir) } else { self.lock_late(dir) };
+        if let Err(e) = locked {
+            eprintln!("[provenance] {}: {e}", dir.display());
             return false;
         }
-        let lock_path = records.join(LATE_LOCK_FILE);
-        let file = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[provenance] {}: {e} — not compensating late edits", lock_path.display());
-                return false;
-            }
-        };
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                eprintln!(
-                    "[provenance] another riftpipe process holds {} — this one won't compensate a revoked device's late edits",
-                    lock_path.display()
-                );
-                return false;
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                eprintln!("[provenance] {}: {e} — not compensating late edits", lock_path.display());
-                return false;
-            }
-        }
-        self.late_lock = Some(file);
-        self.syncer.set_compensator(true);
-        let path = records.join(LATE_FILE);
-        match std::fs::read(&path) {
-            Ok(bytes) => match riftpipe_core::provenance::LateMarks::decode(&bytes) {
-                Some(m) => self.syncer.set_late_marks(m),
-                None => eprintln!("[provenance] {}: unreadable — starting with no late marks", path.display()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("[provenance] reading {}: {e}", path.display()),
-        }
         true
+    }
+
+    // Only this intermediate revision's text driver still uses legacy marks.
+    fn mirror_legacy_cuts(&mut self, dir: &Path, state: &RecoveryState) -> std::io::Result<()> {
+        use riftpipe_core::provenance::LateMark;
+        let mut marks = self.syncer.late_marks().clone();
+        let before = marks.marks.len();
+        for (device, active) in state.cuts() {
+            if !marks.marks.iter().any(|m| &m.device == device) {
+                marks.marks.push(LateMark {
+                    device: *device,
+                    held: active.cut.paths.iter().map(|(p, c)| (p.clone(), c.ends.clone())).collect(),
+                    origins: active.cut.paths.iter().map(|(p, c)| (p.clone(), c.origin.clone())).collect(),
+                    pending: Vec::new(),
+                });
+            }
+        }
+        if marks.marks.len() != before {
+            recovery::write_private(&self.records_dir(dir).join(LATE_FILE), &marks.encode())?;
+            self.syncer.set_late_marks(marks);
+        }
+        Ok(())
+    }
+
+    // Called only after authoritative auth was loaded or successfully persisted.
+    fn drop_regranted_cuts(&mut self, dir: &Path) -> std::io::Result<()> {
+        let mut state = self.load_recovery(dir)?;
+        let granted: Vec<_> = state.cuts().iter().filter(|(d, _)| self.trust.is_authorized(d))
+            .map(|(d, c)| (*d, c.revoke_id)).collect();
+        if !granted.is_empty() {
+            for (device, id) in granted {
+                state.drop_cut(&device, id);
+            }
+            recovery::save(&self.records_dir(dir), &state)?;
+        }
+        self.syncer.retain_late(|d| self.trust.is_authorized(d));
+        self.persist_late(dir);
+        Ok(())
     }
 
     /// Persist the late marks if they changed (`late.bin`, tmp + rename); a failed save is retried
@@ -1455,8 +1624,6 @@ impl TreePeer {
         if self.late_lock.is_none() {
             return;
         }
-        let trust = &self.trust;
-        self.syncer.retain_late(|d| trust.is_authorized(d));
         self.syncer.settle_late();
         let writes = self.syncer.compensate_all();
         self.persist_late(dir);
@@ -1909,7 +2076,9 @@ impl TreePeer {
     /// produced messages are discarded — the handshake (link) or the
     /// `NeighborUp` catch-up (mesh) does the actual transfer.
     pub(crate) fn seed(&mut self, dir: &Path) {
-        self.ensure_late(dir);
+        if self.identity.is_some() && !self.ensure_late(dir) {
+            return;
+        }
         self.last_full = std::time::Instant::now(); // the startup full scan
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
@@ -2478,6 +2647,7 @@ mod tests {
         let founder_key = DeviceKey::from_seed(&[1u8; 32]);
         let (df, dm, dc) = (dir(&format!("{tag}-f")), dir(&format!("{tag}-m")), dir(&format!("{tag}-c")));
         let mut founder = restricted_peer(1);
+        founder.set_board(BOARD);
         founder.add_trust(founder_key.genesis());
         founder.add_trust(founder_key.grant(DeviceKey::from_seed(&[2u8; 32]).id(), Role::Member, [7u8; 16]));
         founder.add_trust(founder_key.grant(DeviceKey::from_seed(&[3u8; 32]).id(), Role::Member, [8u8; 16]));
@@ -4578,26 +4748,89 @@ mod tests {
         }
     }
 
-    /// A revoke that can't be persisted is aborted whole: nothing applied, nothing
-    /// to send — a restart would otherwise restore the pre-revoke log. Once the
-    /// disk works again the same revoke goes through and is on disk first.
     #[test]
-    fn a_revoke_that_cannot_be_persisted_is_aborted_and_not_sent() {
+    fn recovery_native_revoke_crash() {
+        let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("recovery-revoke");
+        founder.set_board(BOARD);
+        founder.save_auth(&df);
+        let before = stored_trust(&df);
+        let journal = founder.records_dir(&df).join("recovery.bin");
+        std::fs::create_dir(&journal).unwrap();
+        let removed = DeviceKey::from_seed(&[3; 32]).id();
+        let out = founder.revoke_device(removed, &df);
+        assert!(out.is_empty(), "failed intent write must not publish a revoke or epoch");
+        assert_eq!(stored_trust(&df), before, "failed intent write must not commit auth");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        for (tag, stop) in [("intent", RevokeStop::AfterIntent), ("auth", RevokeStop::AfterAuth), ("auth-error", RevokeStop::AuthWrite)] {
+            let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board(tag);
+            let file = df.join("card.md");
+            std::fs::write(&file, "hello world\n").unwrap();
+            let first = founder.local_change(&file, &df).unwrap();
+            let first = founder.sign_mesh(first).unwrap();
+            member.authorize_and_apply(wire(&first), &dm);
+            revokee.authorize_and_apply(first, &dc);
+            let held = revokee.syncer.local_text("card.md", "hello held world\n").unwrap();
+            let held = revokee.sign_mesh(held).unwrap();
+            founder.authorize_and_apply(wire(&held), &df);
+            member.authorize_and_apply(held, &dm);
+            let cut = founder.syncer.snapshot_revoked(removed);
+            assert!(cut.paths.contains_key("card.md"));
+            let late = revokee.syncer.local_text("card.md", "held world\n").unwrap();
+            member.authorize_and_apply(revokee.sign_mesh(late).unwrap(), &dm);
+            founder.save_auth(&df);
+            founder.revoke_stop = Some(stop);
+            assert!(founder.revoke_device(removed, &df).is_empty());
+            assert!(founder.auth_catchup().is_empty());
+            assert!(founder.sign_mesh(founder.hello()).is_none());
+            assert!(founder.trust.is_authorized(&removed), "live trust was not touched");
+            let entry = founder.load_recovery(&df).unwrap().prepared_revoke().unwrap().clone();
+            assert_eq!(entry.cut, cut);
+            let auth_id = auth_store::trust_id(&entry.entry);
+            assert_eq!(stored_trust(&df).contains(&auth_id), stop == RevokeStop::AfterAuth);
+            drop(founder);
+
+            let mut fresh = restricted_peer(1);
+            fresh.set_board(BOARD);
+            fresh.restore_auth(&df);
+            fresh.recover_auth(&df).unwrap();
+            fresh.seed(&df);
+            fresh.startup();
+            let state = fresh.load_recovery(&df).unwrap();
+            assert!(state.prepared_revoke().is_none());
+            assert_eq!(state.cuts()[&removed].revoke_id, entry.id);
+            assert_eq!(state.cuts()[&removed].cut, cut);
+            assert_eq!(stored_trust(&df).iter().filter(|id| **id == auth_id).count(), 1);
+            for m in fresh.auth_catchup() {
+                member.authorize_and_apply(m, &dm);
+            }
+            hello_round(&mut fresh, &df, &mut member, &dm);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello held world\n");
+            for d in [&df, &dm, &dc] {
+                std::fs::remove_dir_all(d).unwrap();
+            }
+        }
+    }
+
+    /// An auth failure after preparation holds sends until the exact prepared entry commits.
+    #[test]
+    fn an_auth_write_failure_retries_the_prepared_revoke_before_sending() {
         let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("persist-abort");
         let c_id = DeviceKey::from_seed(&[3u8; 32]).id();
         founder.set_board(BOARD);
         founder.save_auth(&df);
         let before = stored_trust(&df);
 
-        let tmp = break_auth_writes(&df);
+        founder.revoke_stop = Some(RevokeStop::AuthWrite);
         assert!(founder.revoke_device(c_id, &df).is_empty(), "nothing goes out");
         assert!(founder.members().iter().any(|(d, _)| *d == c_id), "the revoke wasn't applied");
         assert!(!founder.trust.is_revoked(&c_id));
         assert_eq!(founder.epoch_held(), Some(1), "no rotation");
         assert_eq!(stored_trust(&df), before, "the file is unchanged");
 
-        fix_auth_writes(&tmp);
-        let out = founder.revoke_device(c_id, &df);
+        let out = founder.retry_revokes(&df);
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(_))));
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)));
         let mut f2 = restricted_peer(1);
@@ -5048,9 +5281,13 @@ mod tests {
         assert_eq!(w.len(), 34, "{w}");
     }
 
-    /// The decoded `late.bin` under `d`'s (unbound) records dir.
+    fn founder_records(d: &Path) -> PathBuf {
+        auth_store::auth_path(d, &BOARD).parent().unwrap().to_path_buf()
+    }
+
+    /// The transitional `late.bin` under the founder's board records dir.
     fn late_file(d: &Path) -> riftpipe_core::provenance::LateMarks {
-        let bytes = std::fs::read(d.join(SYNC_DIR).join(LATE_FILE)).expect("late.bin");
+        let bytes = std::fs::read(founder_records(d).join(LATE_FILE)).expect("late.bin");
         riftpipe_core::provenance::LateMarks::decode(&bytes).expect("decodes")
     }
 
@@ -5116,7 +5353,7 @@ mod tests {
         for m in founder.revoke_device(c_id, &df) {
             member.authorize_and_apply(m, &dm);
         }
-        let late_bin = df.join(SYNC_DIR).join(LATE_FILE);
+        let late_bin = founder_records(&df).join(LATE_FILE);
         std::fs::remove_file(&late_bin).unwrap();
         std::fs::create_dir_all(late_bin.join("blocker")).unwrap();
         (founder, df, member, dm, dc, late_bin)
@@ -5127,7 +5364,7 @@ mod tests {
     #[test]
     fn an_unsaved_late_mark_holds_the_compensation_back() {
         let (mut founder, df, mut member, dm, dc, late_bin) = board_with_blocked_late_marks("late-unsaved");
-        let record = record_path(&df.join(SYNC_DIR), "card.md");
+        let record = record_path(&founder_records(&df), "card.md");
         let record_before = std::fs::read(&record).ok();
         hello_round(&mut founder, &df, &mut member, &dm);
         assert!(founder.late_unsaved);
@@ -5176,7 +5413,7 @@ mod tests {
         let msg = member.syncer.local_text("other.md", "another card\n").unwrap();
         founder.authorize_and_apply(member.sign_mesh(msg).unwrap(), &df);
         assert_eq!(std::fs::read_to_string(df.join("other.md")).unwrap(), "another card\n");
-        assert!(record_path(&df.join(SYNC_DIR), "other.md").is_file());
+        assert!(record_path(&founder_records(&df), "other.md").is_file());
         for d in [&df, &dm, &dc] {
             std::fs::remove_dir_all(d).ok();
         }
@@ -5186,7 +5423,7 @@ mod tests {
     fn compensation_waits_for_the_record_in_replies_and_catchup() {
         let (mut founder, df, mut member, dm, dc, late_bin) = board_with_blocked_late_marks("late-record");
         std::fs::remove_dir_all(&late_bin).unwrap();
-        let record = record_path(&df.join(SYNC_DIR), "card.md");
+        let record = record_path(&founder_records(&df), "card.md");
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();
         hello_round(&mut founder, &df, &mut member, &dm);
@@ -5214,7 +5451,7 @@ mod tests {
         hello_round(&mut founder, &df, &mut member, &dm);
         let card = df.join("card.md");
         assert_eq!(std::fs::read_to_string(&card).unwrap(), "world\n");
-        let record = record_path(&df.join(SYNC_DIR), "card.md");
+        let record = record_path(&founder_records(&df), "card.md");
         let before = std::fs::read(&record).unwrap();
         founder.syncer.set_compensator(true);
         founder.settle_and_compensate(&df);
@@ -5231,6 +5468,8 @@ mod tests {
         std::fs::write(&record, before).unwrap();
         // Seed needs the same trust log; otherwise it may treat the device as re-granted.
         let mut restarted = restricted_peer(1);
+        restarted.set_board(BOARD);
+        restarted.restore_auth(&df);
         restarted.seed(&df);
         assert_eq!(std::fs::read_to_string(card).unwrap(), "hello world\nmy work\n");
         for d in [&df, &dm, &dc] {
@@ -5284,6 +5523,8 @@ mod tests {
         let (founder, df, _member, dm, _revokee, dc, _) = late_edit_then_revoke("late-restart");
         drop(founder);
         let mut f2 = restricted_peer(1);
+        f2.set_board(BOARD);
+        f2.restore_auth(&df);
         f2.seed(&df);
         assert_eq!(f2.syncer.late_marks().marks.len(), 1);
         assert!(f2.syncer.is_compensator());

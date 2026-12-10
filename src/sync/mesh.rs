@@ -42,7 +42,7 @@
 //! outbound drain task. The push-decision and persist logic are the shared
 //! `TreePeer` methods, so link-sync and mesh-sync can't drift.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -816,7 +816,9 @@ pub async fn run(
     let cipher = Arc::new(cipher);
     let out = Out::new();
     let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
+    peer.lock_mesh_tree(dir)?;
     peer.set_board(board);
+    peer.recover_auth(dir)?;
     let my_id_bytes = *my_id.as_bytes();
     // The gossiped routing map `id -> [neighbors]` (kept for parity with the
     // browser's debug map; phase 2 will surface it). Our own entry is sourced
@@ -837,7 +839,7 @@ pub async fn run(
     // (state "stopped") when this loop ends, however it ends (Drop), before the lock goes.
     let mut sync = crate::sync::status::SyncTracker::start(
         dir,
-        crate::sync::control::lock_peer(dir),
+        peer.mesh_status_lock()?,
         crate::sync::control::unix_now_secs(),
         book.seen().into_iter().max().unwrap_or(0),
         peer.write_block(),
@@ -927,6 +929,7 @@ pub async fn run(
     // Live admin commands (`riftpipe revoke|grant <dir> <id>`), polled from the
     // control dotfile once a second.
     let mut control = crate::sync::control::Control::open(dir);
+    let mut pending_controls = VecDeque::new();
     let mut control_tick = interval(Duration::from_secs(1));
     control_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -1023,7 +1026,17 @@ pub async fn run(
             // Live admin commands from `riftpipe revoke|grant|approve <dir> <id>` and
             // `riftpipe access <dir> <mode>`.
             _ = control_tick.tick() => {
-                for cmd in control.poll() {
+                for m in peer.retry_revokes(dir) {
+                    out.swarm(&m);
+                }
+                if peer.auth_recovery_blocked() {
+                    sync.set_blocked(peer.write_block());
+                    sync.save();
+                    continue;
+                }
+                pending_controls.extend(control.poll());
+                while !peer.auth_recovery_blocked() {
+                    let Some(cmd) = pending_controls.pop_front() else { break };
                     let msgs = match cmd {
                         crate::sync::control::Command::Revoke(id) => peer.revoke_device(id, dir),
                         crate::sync::control::Command::Grant(id) => peer.grant_device(id, dir),
