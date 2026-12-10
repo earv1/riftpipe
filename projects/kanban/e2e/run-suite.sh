@@ -6,7 +6,7 @@
 #             makes it "flaky" (the gate passes and prints it: quarantine it).
 #             The gate runs it under deploy/ci/hermetic-net.sh (local relays: docs/ci.md → Hermetic network).
 #             SMOKE_ONLY="<spec> …" runs just those specs instead of smoke.txt (by-hand checks).
-#   periodic  every run-*.sh test script (not run-repeat.sh, run-shot-card-modal.sh), one at a time, no retries; builds the native binary, the wasm and the bundle once and runs the scripts with E2E_PREBUILT=1 (timeout 900 s each). A failed build is the row "build fail".
+#   periodic  every run-*.sh test script (not the harnesses run-repeat.sh, run-under-load.sh, run-shot-card-modal.sh), one at a time, no retries; builds the native binary, the wasm and the bundle once and runs the scripts with E2E_PREBUILT=1 (timeout 900 s each). A failed build is the row "build fail".
 # Writes <out dir>/<spec>.log (and <spec>.retry.log) and <out dir>/results.tsv: name<TAB>pass|fail|flaky<TAB>seconds.
 # Exit 0 = no "fail" row. Port: $SMOKE_PORT (default 8390).
 set -uo pipefail
@@ -71,7 +71,7 @@ periodic() {
   npm_deps
   for s in "$E2E"/run-*.sh; do
     name="$(basename "$s" .sh)"; name="${name#run-}"
-    case "$name" in repeat|shot-card-modal|suite) continue ;; esac
+    case "$name" in repeat|under-load|shot-card-modal|suite) continue ;; esac
     t0=$SECONDS
     ( cd "$ROOT" && E2E_PREBUILT=1 timeout 900 bash "$s" ) >"$OUT/$name.log" 2>&1; rc=$?
     if [ "$rc" = 0 ]; then printf '%s\tpass\t%s\n' "$name" $((SECONDS - t0)) >>"$OUT/results.tsv"; echo "pass  $name"
