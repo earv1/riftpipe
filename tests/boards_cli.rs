@@ -931,6 +931,46 @@ fn a_new_restricted_board_starts_under_boards_run_and_approves_a_joiner() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// SIGTERM (launchd's stop, `kickstart -k`, a pod rolling) ends `boards run` cleanly: each board's
+/// session writes "stopped" to its `.riftpipe-sync.json` before the process exits, and
+/// `boards-run.json` goes.
+#[cfg(unix)]
+#[test]
+fn sigterm_leaves_each_boards_sync_file_stopped() {
+    use riftpipe::sync::status::read_sync_status;
+    let base = temp_dir("sigterm");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let (_, err, code) = boards(&cfg, &root, &["host", "a"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let a = root.join("a");
+
+    let log = base.join("run.log");
+    let mut child = spawn_boards_run(&cfg, &root, &log);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !(riftpipe::sync::control::peer_running(&a) && read_sync_status(&a).is_some_and(|s| s.state != "stopped")) {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("a's session never started: {}", std::fs::read_to_string(&log).unwrap_or_default());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let killed = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    assert!(killed.success());
+    let exit = child.wait().unwrap();
+    let run_log = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(exit.success(), "{exit:?}: {run_log}");
+    let s = read_sync_status(&a).expect("a's sync file");
+    assert_eq!((s.state.as_str(), s.peers), ("stopped", 0), "{run_log}");
+    assert!(!riftpipe::sync::control::peer_running(&a), "the lock went with the process");
+    assert!(!cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE).exists(), "boards-run.json removed");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `boards status` adds each listed board's link from its `.riftpipe-sync.json`.
 #[test]
 fn status_shows_each_boards_link() {
