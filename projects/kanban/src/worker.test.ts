@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { commentFiles, isDoingColumn, isStartedComment, lastActivity, workerFrom } from "./worker.ts";
+import { commentFiles, isDoingColumn, isStartedComment, lastActivity, notAfter, workerFrom } from "./worker.ts";
 
 Deno.test("isDoingColumn and isStartedComment", () => {
   assert.equal(isDoingColumn("Doing"), true);
@@ -51,4 +51,16 @@ Deno.test("lastActivity — the author's newer card event wins; others' events, 
     lastActivity(w, "c1", [{ ts: "2026-12-01T09:00:00.000Z", device: "d", kind: "card.edit", id: "c1", author: "agent-a" }]),
     "2026-12-01T11:00:00.000Z",
   );
+  // A hand-named comment file ("…__Agent A.md") still matches the CLI's sanitized author.
+  assert.equal(
+    lastActivity({ ...w, who: "Agent A" }, "c1", [{ ts: "2026-12-01T12:00:00.000Z", device: "d", kind: "card.edit", id: "c1", author: "agent-a" }]),
+    "2026-12-01T12:00:00.000Z",
+  );
+});
+
+Deno.test("notAfter — a stamp later than now becomes now; earlier or unparsable ones stay", () => {
+  const now = Date.parse("2026-12-01T12:00:00.000Z");
+  assert.equal(notAfter("2026-12-01T13:00:00.000Z", now), "2026-12-01T12:00:00.000Z");
+  assert.equal(notAfter("2026-12-01T11:00:00.000Z", now), "2026-12-01T11:00:00.000Z");
+  assert.equal(notAfter("junk", now), "junk");
 });

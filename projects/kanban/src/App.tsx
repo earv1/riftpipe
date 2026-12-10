@@ -69,7 +69,7 @@ import {
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
 import { isChanged, lastChangeByOthers, loadSeen, markSeen, readSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
-import { isDoingColumn, lastActivity } from "./worker.ts";
+import { isDoingColumn, lastActivity, notAfter } from "./worker.ts";
 import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
@@ -1490,11 +1490,11 @@ export function App() {
                       </span>
                       <Show when={isDoingColumn(card.column) ? card.worker : undefined}>
                         {(w) => {
-                          const last = () => lastActivity(w(), card.id, historyEvents());
+                          const last = createMemo(() => lastActivity(w(), card.id, historyEvents()));
                           return (
                             <div class="card-worker" title={`${w().who} picked this up ${absoluteTime(w().startedAt)}; last wrote to it ${absoluteTime(last())}`}>
                               <span class="worker-chip"><span class="visually-hidden">On it: </span>{w().who}</span>
-                              <span class="worker-age"><span class="visually-hidden">last wrote </span>{relativeTime(last(), historyNow())}</span>
+                              <span class="worker-age"><span class="visually-hidden">last wrote </span>{relativeTime(notAfter(last(), historyNow()), historyNow())}</span>
                             </div>
                           );
                         }}

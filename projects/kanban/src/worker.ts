@@ -33,12 +33,13 @@ export function workerFrom(files: readonly CommentFile[], started: CommentFile):
 }
 
 /** When worker `w` last wrote to card `cardId`: the newest of its last comment and the card's history
- *  events whose `author` is `w.who` (after `sanitizeAuthor`, as comment file names are). */
+ *  events whose `author` is `w.who`, both after `sanitizeAuthor` (a hand-named comment file may not be). */
 export function lastActivity(w: CardWorker, cardId: string, evs: readonly HistoryEvent[]): string {
+  const who = sanitizeAuthor(w.who);
   let best = w.lastCommentAt;
   let bestMs = Date.parse(best);
   for (const e of evs) {
-    if (!isCardEvent(e) || e.id !== cardId || typeof e.author !== "string" || sanitizeAuthor(e.author) !== w.who) continue;
+    if (!isCardEvent(e) || e.id !== cardId || typeof e.author !== "string" || sanitizeAuthor(e.author) !== who) continue;
     const t = Date.parse(e.ts);
     if (!Number.isNaN(t) && (Number.isNaN(bestMs) || t > bestMs)) {
       best = e.ts;
@@ -46,4 +47,11 @@ export function lastActivity(w: CardWorker, cardId: string, evs: readonly Histor
     }
   }
   return best;
+}
+
+/** `ts`, or `nowMs` (as ISO) when `ts` is later: a peer whose clock runs ahead mustn't turn the chip's age
+ *  into a date. An unparsable `ts` comes back as it is. */
+export function notAfter(ts: string, nowMs: number): string {
+  const t = Date.parse(ts);
+  return !Number.isNaN(t) && t > nowMs ? new Date(nowMs).toISOString() : ts;
 }
