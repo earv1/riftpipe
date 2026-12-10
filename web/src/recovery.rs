@@ -449,8 +449,18 @@ impl RecoveryLock {
             _ => None,
         };
         // A detached scan imports offline saves before a new peer delta can choose a base.
-        let changed = observed != projected;
-        let plan = if changed {
+        // An empty file beside a tomb is not an admissible save. Restore can still
+        // resolve the tomb without projecting; its Finish will reobserve the file.
+        let restore_over_empty_tomb = observed.as_deref() == Some("")
+            && scratch.is_tombstoned(path)
+            && matches!(
+                input,
+                TextInput::Admitted {
+                    message: SyncMsg::Restore { .. },
+                    ..
+                }
+            );
+        let plan = if observed != projected && !restore_over_empty_tomb {
             let draft = match &observed {
                 Some(s) => DraftTextInput::SavedSnapshot(s),
                 None => DraftTextInput::SavedDelete,

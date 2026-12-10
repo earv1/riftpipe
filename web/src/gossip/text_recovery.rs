@@ -788,6 +788,47 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_restore_can_clear_a_tomb_beside_an_empty_file() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let mut receiver = Syncer::new(device_gossip_agent(&key));
+        receiver.local_text(CARD, OLD).unwrap();
+        let SyncMsg::Delete { ids, .. } = receiver.local_delete(CARD).unwrap() else {
+            panic!("expected a text tomb");
+        };
+        let tomb = receiver.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &tomb).await?;
+            opfs::write_text_path_checked(&topic, CARD, "").await
+        })
+        .await
+        .unwrap();
+        let tab = Tab::new(topic, key, receiver);
+        tab.event(
+            Some(SyncMsg::Restore {
+                path: CARD.into(),
+                ids,
+            }),
+            Publish::None,
+        )
+        .await;
+        assert!(
+            !tab.lane.sy.borrow().is_tombstoned(CARD),
+            "a checked empty checkout must not block a valid metadata-only Restore"
+        );
+        assert!(
+            tab.changes.borrow().is_empty(),
+            "Restore must not project the file"
+        );
+        assert!(matches!(opfs::read_record_checked(&topic, CARD).await,
+            Lookup::Found(record) if matches!(&record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())));
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found(String::new())
+        );
+    }
+
+    #[wasm_bindgen_test]
     async fn recovery_web_takeover_missing_vs_error() {
         for fault in [false, true] {
             let (topic, seed, cache, incoming) = fixture(false, true).await;
