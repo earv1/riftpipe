@@ -416,6 +416,8 @@ pub(super) struct TextRecovery {
     pub(super) releases: u64,
     #[cfg(test)]
     pub(super) faults: HashSet<(String, Barrier)>,
+    #[cfg(test)]
+    pub(super) save_after_projection_hold: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -616,18 +618,25 @@ impl TextRecovery {
                 TextEffect::Project => {
                     let p = projection()?;
                     let (stage, witness, before) = ready.ok_or_else(|| storage_error("missing native witness"))?;
+                    self.checkpoint(path, Barrier::Project)?;
+                    stage.prepare_project()?;
+                    // The staged identity and all preflight syncs must precede
+                    // the final observation so they cannot hide a later save.
+                    if let Some(inode) = stage.projection_identity()? {
+                        self.hold_checkout(records, path, Some(inode))?;
+                        #[cfg(test)]
+                        if let Some(text) = self.save_after_projection_hold.take() {
+                            let save = full.with_extension("editor-save");
+                            fs::write(&save, text)?;
+                            fs::rename(save, full)?;
+                        }
+                    }
                     let observed = observe(self.confirmed_missing.contains(path), &before)?;
                     if observed_text(observed)? != before {
                         state.reset_ready(path, intent.id(), p.id(), witness).map_err(storage_error)?;
                         save(records, state)?;
                         stage.cleanup()?;
                         continue;
-                    }
-                    self.checkpoint(path, Barrier::Project)?;
-                    // Save the identity before rename: by the time we reopen, an
-                    // editor may already have replaced the installed path again.
-                    if let Some(inode) = stage.projection_identity()? {
-                        self.hold_checkout(records, path, Some(inode))?;
                     }
                     stage.project()?;
                     self.checkpoint(path, Barrier::Projected)?;
@@ -797,11 +806,9 @@ mod projection {
                 .map(Some).ok_or_else(|| storage_error("projection stage is not a regular file"))
         }
 
-        pub(crate) fn project(&self) -> io::Result<()> {
+        pub(super) fn prepare_project(&self) -> io::Result<()> {
             self.checked_dir()?;
-            if self.delete {
-                fs::rename(&self.full, &self.tmp)?;
-            } else {
+            if !self.delete {
                 match fs::symlink_metadata(&self.full) {
                     Ok(m) if m.is_file() => {
                         let staged = File::open(&self.tmp)?;
@@ -814,6 +821,15 @@ mod projection {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
+            }
+            Ok(())
+        }
+
+        /// Rename after the final checkout read, with no pre-rename durability work.
+        pub(crate) fn project(&self) -> io::Result<()> {
+            if self.delete {
+                fs::rename(&self.full, &self.tmp)?;
+            } else {
                 fs::rename(&self.tmp, &self.full)?;
             }
             self.checked_dir()
@@ -860,6 +876,7 @@ mod tests {
             .expect("partial Staged temp must be replaceable");
         assert_eq!(stage.witness().unwrap(), NotInstalled);
         assert_eq!(fs::read_to_string(&path).unwrap(), "before");
+        stage.prepare_project().unwrap();
         stage.project().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "after 🌲");
         fs::remove_dir_all(dir).unwrap();
@@ -880,12 +897,14 @@ mod tests {
         let stage = Stage::prepare(&path, [1; 16], Some("same bytes"), Some("same bytes")).unwrap();
         let reopened = Stage::open(&path, [1; 16], stage.parent_identity(), Some("same bytes"), Some("same bytes")).unwrap();
         assert_eq!(reopened.witness().unwrap(), NotInstalled, "matching bytes are not a rename");
+        reopened.prepare_project().unwrap();
         reopened.project().unwrap();
         assert_eq!(stage.witness().unwrap(), Installed, "rename consumes the stage");
         assert_eq!(fs::read_to_string(&path).unwrap(), "same bytes");
 
         let delete = Stage::prepare(&path, [2; 16], Some("same bytes"), None).unwrap();
         assert_eq!(delete.witness().unwrap(), NotInstalled);
+        delete.prepare_project().unwrap();
         delete.project().unwrap();
         assert_eq!(delete.witness().unwrap(), Installed, "delete creates its witness");
         delete.cleanup().unwrap();

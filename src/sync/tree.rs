@@ -6673,4 +6673,22 @@ mod tests {
             "a stalled first create must retain the remote origin after two misses");
         for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
     }
+
+    #[test]
+    fn recovery_native_observes_editor_save_after_projection_hold() {
+        let d = dir("editor-save-after-hold");
+        let remote_dir = dir("editor-save-after-hold-remote");
+        let mut peer = TreePeer::new();
+        let mut remote = TreePeer::new();
+        for msg in save_text(&mut peer, &d, "alpha\nmiddle\nomega\n") {
+            remote.apply_and_persist(msg, &remote_dir);
+        }
+        peer.text.save_after_projection_hold = Some("alpha\nmiddle\nOMEGA\n".into());
+        for msg in save_text(&mut remote, &remote_dir, "ALPHA\nmiddle\nomega\n") {
+            peer.apply_and_persist(msg, &d);
+        }
+        assert_eq!(std::fs::read_to_string(d.join("card.md")).unwrap(), "ALPHA\nmiddle\nOMEGA\n",
+            "the rename save during projection preflight must be observed, not overwritten");
+        for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
 }
