@@ -1,6 +1,6 @@
 // View filters e2e (viewFilter.ts): several tags at once and tag exclusion, hidden columns and the search
 // combine; they live in the URL (q, tag, notag, hide), so a reload, a link and Back keep the view; Clear filters.
-import { launchBrowser, openBoard } from "./boards.mjs";
+import { BOARD, launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8189";
 const TIMEOUT = 20000;
 const base = `http://127.0.0.1:${PORT}/`;
@@ -20,7 +20,7 @@ try {
         { timeout: TIMEOUT },
       );
     } catch {
-      fail(`${what}: board shows ${JSON.stringify(await titles())}, want ${w}`);
+      fail(`${what}: URL ${p.url()}, board shows ${JSON.stringify(await titles())}, want ${w}`);
     }
   };
   const write = (cards) => p.evaluate(async (cards) => {
@@ -44,8 +44,21 @@ try {
   const chip = (f) => p.locator(`.filter-chip[data-filter="${f}"]`);
 
   await p.goto(base, { waitUntil: "load" });
+  // The first metadata write can trigger a board redraw. Capture the URL at that write so
+  // the check cannot miss a late ?b= update between the initial redraw and openBoard returning.
+  await p.evaluate(() => {
+    const recordBoardInitUrl = (e) => {
+      if (e.detail !== "riftpipe-board.toml") return;
+      window.boardInitUrl = location.href;
+      window.removeEventListener("riftpipe:file-changed", recordBoardInitUrl);
+    };
+    window.addEventListener("riftpipe:file-changed", recordBoardInitUrl);
+  });
   await openBoard(p);
-  const slug = new URL(p.url()).searchParams.get("b");
+  const initUrl = await (await p.waitForFunction(() => window.boardInitUrl, null, { timeout: TIMEOUT })).jsonValue();
+  if (new URL(initUrl).searchParams.get("b") !== BOARD) fail(`first board URL was not published before its metadata changed: ${initUrl}`);
+  const [slug] = params("b");
+  if (slug !== BOARD) fail(`expected the open board in the URL: ${p.url()}`);
   await p.evaluate((t) => window.riftpipe.writeFile("board.md", t), "# My Board\n\n- Todo\n- Doing\n- Review\n- Done\n");
   await write([
     ["tk_filter01", "Patch the auth bug", "Review", ["bug", "security"], ""],
@@ -113,6 +126,9 @@ try {
   await openBoard(p);
   await shows(["Write docs"], "a link with tag=docs");
   await waitColumns(["Todo", "Doing", "Review", "Done"], "a link with tag=docs");
+  if (!same(params("b"), [slug]) || !same(params("tag"), ["docs"]) || (await chip("tag:docs").count()) !== 1) {
+    fail(`a link with tag=docs should keep the board and filter: ${p.url()}`);
+  }
   if ((await search.inputValue()) !== "") fail(`a link with tag=docs: the search holds ${JSON.stringify(await search.inputValue())}`);
   console.log("✓ a link opens the view it names");
 

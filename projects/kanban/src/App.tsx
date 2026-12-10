@@ -682,10 +682,8 @@ export function App() {
     if (topic === null) return "couldn't start a board here (offline?) — reload and try again";
     const link = liveLink() || ticket; // a relay address may have arrived since the connect
     updateBoards((l) => setLast(addEntry(l, { slug, topic, link, hosted: true, name }), slug));
-    setLiveBoard({ slug, topic });
-    setNeedFirstBoard(false);
-    setMissingBoard(null);
-    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
+    // Publish the new route before exposing the live board: initBoard's watched writes
+    // can paint its columns before initBoard returns.
     const next: View = { kind: "board", project: slug };
     history.replaceState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER));
     filterFromUrl();
@@ -693,6 +691,10 @@ export function App() {
     setArchiveOpen(false);
     setOpen(null);
     pendingCard = null;
+    setLiveBoard({ slug, topic });
+    setNeedFirstBoard(false);
+    setMissingBoard(null);
+    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
