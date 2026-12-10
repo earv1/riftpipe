@@ -79,6 +79,12 @@ Deno.test("describeSync — lock still held but the file says stopped: the sessi
   assert.equal(r.why, "riftpipe's session on this board is ending; last synced 5s ago");
 });
 
+Deno.test("syncLine — a multi-line error from boards-run.json stays one line", () => {
+  const r = describeSync({ ...base, peerRunning: false, file: null, runBoard: { state: "retrying", error: "dial failed:\n  relay unreachable\n" } });
+  assert.equal(syncLine(r), "saved here; not synced yet: riftpipe boards run is retrying alpha: dial failed: relay unreachable; never synced with a peer");
+  assert.ok(!syncLine(r).includes("\n"));
+});
+
 Deno.test("describeSync — an old riftpipe: unknown, and the why tells no one to build or install", () => {
   assert.deepEqual(describeSync({ ...base, oldRiftpipe: true }), { state: "unknown", ok: false, peers: 0, lastSync: null, why: OLD_RIFTPIPE_WHY });
   const noFile = describeSync({ ...base, file: null });

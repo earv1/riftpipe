@@ -87,6 +87,11 @@ function lastSyncText(t: number | null, now: number): string {
   return t === null ? "never synced with a peer" : `last synced ${agoText(now - t)} ago`;
 }
 
+/** `text` (e.g. an error riftpipe wrote to boards-run.json) folded onto one line. */
+function oneLine(text: string): string {
+  return text.trim().replace(/\s*\n\s*/g, " ");
+}
+
 export function describeSync(i: SyncInputs): SyncReport {
   const f = i.file;
   if (i.oldRiftpipe) return { state: "unknown", ok: false, peers: 0, lastSync: null, why: OLD_RIFTPIPE_WHY };
@@ -101,7 +106,7 @@ export function describeSync(i: SyncInputs): SyncReport {
     if (ending) why = "riftpipe's session on this board is ending";
     else if (!i.listed) why = "no riftpipe peer is running on this board (riftpipe boards join, then riftpipe boards run)";
     else if (!i.runAlive) why = "riftpipe boards run isn't running here (start it: riftpipe boards run, or its launchd/systemd service)";
-    else if (i.runBoard?.state === "retrying") why = `riftpipe boards run is retrying ${i.board}: ${i.runBoard.error ?? "its session ended"}`;
+    else if (i.runBoard?.state === "retrying") why = `riftpipe boards run is retrying ${i.board}: ${oneLine(i.runBoard.error ?? "its session ended")}`;
     else why = `riftpipe boards run hasn't started ${i.board} yet`;
     return { state: "stopped", ok: false, peers: 0, lastSync: last, why: `${why}; ${lastSyncText(last, i.now)}` };
   }
