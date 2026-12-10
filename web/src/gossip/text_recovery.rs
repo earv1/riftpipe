@@ -301,6 +301,37 @@ impl MeshText {
         Ok(blocked)
     }
 
+    fn cached_text_paths(&self) -> impl Iterator<Item = String> {
+        let sy = self.sy.borrow();
+        let SyncMsg::Hello { versions, .. } = sy.hello() else {
+            unreachable!("Hello inventory")
+        };
+        versions
+            .into_iter()
+            .map(|(path, _)| path)
+            .chain(sy.tombstoned_paths())
+            .filter(|path| is_text_path(path))
+    }
+
+    async fn checked_publication_locked(
+        &self,
+        lock: &RecoveryLock,
+    ) -> Result<BTreeSet<String>, JsValue> {
+        let mut blocked = self.blocked_locked(lock).await?;
+        for path in self.cached_text_paths() {
+            if blocked.contains(&path) {
+                continue;
+            }
+            let cached = self.sy.borrow().durable(&path);
+            let canonical = opfs::read_record_checked(&self.topic, &path).await;
+            if !matches!(canonical, Lookup::Found(record) if Some(record) == cached) {
+                self.work.borrow_mut().retry.insert(path.clone());
+                blocked.insert(path);
+            }
+        }
+        Ok(blocked)
+    }
+
     async fn apply_locked(
         &self,
         lock: &RecoveryLock,
@@ -343,7 +374,11 @@ impl MeshText {
                     warn(&e);
                 }
             } else {
-                let paths = self.blocked_locked(lock).await?;
+                let paths = if msg.is_read_request() {
+                    self.checked_publication_locked(lock).await?
+                } else {
+                    self.blocked_locked(lock).await?
+                };
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
@@ -357,7 +392,10 @@ impl MeshText {
                 self.receive(msg, &blocked, notify);
             }
         }
-        let paths = self.blocked_locked(lock).await?;
+        if acc.read_only.is_empty() && !acc.send_full_state {
+            return Ok(comparisons);
+        }
+        let paths = self.checked_publication_locked(lock).await?;
         let blocked = |p: &str| paths.contains(p);
         for msg in acc.read_only {
             let Some(msg) = msg.without_blocked_paths(blocked) else {
@@ -419,7 +457,7 @@ impl MeshText {
                     Err(e) => return Err(e),
                 };
                 if matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
-                    let paths = this.blocked_locked(&lock).await?;
+                    let paths = this.checked_publication_locked(&lock).await?;
                     let blocked = |p: &str| paths.contains(p);
                     match publish {
                         Publish::Neighbor(id) => {
@@ -485,22 +523,7 @@ impl MeshText {
             let mut paths = this.blocked_locked(&lock).await?;
             let blocked = paths.clone();
             paths.extend(discovered);
-            paths.extend(
-                this.sy
-                    .borrow()
-                    .tombstoned_paths()
-                    .into_iter()
-                    .filter(|p| is_text_path(p)),
-            );
-            let held = this.sy.borrow().hello();
-            if let SyncMsg::Hello { versions, .. } = held {
-                paths.extend(
-                    versions
-                        .into_iter()
-                        .map(|(p, _)| p)
-                        .filter(|p| is_text_path(p)),
-                );
-            }
+            paths.extend(this.cached_text_paths());
             const BATCH: usize = 8;
             let cursor = this.work.borrow().cursor.clone();
             let after = |p: &&String| cursor.as_ref().is_none_or(|c| *p > c);
@@ -984,6 +1007,40 @@ mod tests {
             opfs::read_text_path_checked(&topic, CARD).await,
             Lookup::Missing,
             "a failed recreate must not turn acknowledged absence into an empty checkout"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_catchup_checks_current_record() {
+        let (topic, seed, cache, _) = fixture(false, false).await;
+        let next = "fresh sibling state\n";
+        let key = DeviceKey::from_seed(&seed);
+        let mut changed = Syncer::new(cache.agent());
+        changed
+            .import_committed_text(&cache.durable(CARD).unwrap())
+            .unwrap();
+        changed.local_text(CARD, next);
+        let fresh = changed.durable(CARD).unwrap();
+        let tab = Tab::new(topic, key, cache);
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &fresh).await?;
+            opfs::write_text_path_checked(&topic, CARD, next).await
+        })
+        .await
+        .unwrap();
+        tab.event(
+            Some(SyncMsg::Resync { path: CARD.into() }),
+            Publish::Hello(Scope::Swarm),
+        )
+        .await;
+        assert!(
+            !tab.drain().iter().any(contains_card),
+            "catch-up must not sign stale cached text after a sibling commit"
+        );
+        tab.lane.clone().retry().await;
+        assert!(
+            tab.drain().iter().any(contains_card),
+            "fresh checked state must become publishable"
         );
     }
 
