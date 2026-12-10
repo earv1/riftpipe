@@ -393,10 +393,22 @@ impl RecoveryLock {
             let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
             if local && !standalone_restore(intent.initial()) {
                 let base = self.fence_producer(device, path, intent).await?;
-                if base == VisibleBase::Missing && matches!(input, TextInput::Save(_)) {
-                    return Err(error("recovery file is not installed yet"));
-                }
-                return self.save_while_pending(path, input).await;
+                return match input {
+                    TextInput::Save(text) => {
+                        let observed =
+                            observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+                        if base == VisibleBase::Missing || observed.is_none() {
+                            return Err(error("recovery file is not installed yet"));
+                        }
+                        opfs::write_text_path_checked(&self.topic, path, &text).await?;
+                        Ok(pending_save(true))
+                    }
+                    TextInput::Remove => {
+                        self.record_pending_remove(device, writer, path, lease)
+                            .await
+                    }
+                    _ => unreachable!("fenced producer"),
+                };
             }
             if let Some(mut committed) = self
                 .resume_intent(device, writer, path, Some(lease))
@@ -584,27 +596,43 @@ impl RecoveryLock {
         }
     }
 
-    async fn save_while_pending(
+    async fn record_pending_remove(
         &self,
+        device: DeviceId,
+        writer: &str,
         path: &str,
-        input: TextInput,
+        lease: bool,
     ) -> Result<TextOutcome, JsValue> {
-        // Only Planned/Staged (not installed), or a proven Visible projection, can reach here.
-        observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
-        let saved = match input {
-            TextInput::Save(text) => {
-                opfs::write_text_path_checked(&self.topic, path, &text).await?;
-                true
-            }
-            TextInput::Remove => opfs::remove_text_path_checked(&self.topic, path).await?,
-            _ => return Err(error("unexpected recovery producer")),
+        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let removed = if observed.is_some() {
+            opfs::remove_text_path_checked(&self.topic, path).await?
+        } else {
+            false
         };
-        Ok(TextOutcome::NoChange {
-            record: None,
-            replies: Vec::new(),
-            saved,
-            pending: true,
-        })
+        let state = self.load_or_new(device).await?;
+        let intent = state
+            .text_intents()
+            .get(path)
+            .ok_or_else(|| error("missing fenced removal intent"))?;
+        if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+            // Retire the proven installation before journaling the checked absence
+            // at its installed base. No app save can interleave under this lock.
+            self.resume_intent(device, writer, path, Some(lease))
+                .await?;
+            let mut outcome =
+                Box::pin(self.run_text(device, writer, path, TextInput::Scan, lease)).await?;
+            if let TextOutcome::NoChange { saved, .. } = &mut outcome {
+                *saved = removed;
+            }
+            return Ok(outcome);
+        }
+        let staged =
+            stage_text(intent, Lookup::Missing, new_id(), writer).map_err(|e| error(&e))?;
+        let id = intent.id();
+        let path = path.to_owned();
+        self.update(device, move |s| s.stage(&path, id, staged).map_err(error))
+            .await?;
+        Ok(pending_save(removed))
     }
 
     async fn resume_intent(
@@ -729,26 +757,29 @@ impl RecoveryLock {
                 }
                 TextEffect::Finish => {
                     let p = projection()?;
-                    let (notify, observe_again) = if standalone_restore(p.candidate()) {
-                        // No checkout was installed. Observe it only after committing and
-                        // importing the metadata so the save has the correct causal base.
-                        (None, true)
-                    } else {
-                        let installed = intent.checkout(p.after(), p.candidate()).map_err(error)?;
-                        let current =
-                            observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
-                        let observe_again = current != installed;
-                        let notify = match installed {
-                            Some(text) => Change::Write {
-                                path: path_owned.clone(),
-                                bytes: text.into_bytes(),
-                            },
-                            None => Change::Remove {
-                                path: path_owned.clone(),
-                            },
+                    let (notify, observe_again) =
+                        if !matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+                            // No checkout was installed. Observe it only after committing and
+                            // importing the metadata so the save has the correct causal base.
+                            (None, true)
+                        } else {
+                            let installed =
+                                intent.checkout(p.after(), p.candidate()).map_err(error)?;
+                            let current = observed_text(
+                                opfs::read_text_path_checked(&self.topic, path).await,
+                            )?;
+                            let observe_again = current != installed;
+                            let notify = match installed {
+                                Some(text) => Change::Write {
+                                    path: path_owned.clone(),
+                                    bytes: text.into_bytes(),
+                                },
+                                None => Change::Remove {
+                                    path: path_owned.clone(),
+                                },
+                            };
+                            (Some(notify), observe_again)
                         };
-                        (Some(notify), observe_again)
-                    };
                     let rev = p.id();
                     let record = found()?;
                     let writer = writer.to_owned();
@@ -949,6 +980,15 @@ impl Drop for WakeListener {
     fn drop(&mut self) {
         self.channel.set_onmessage(None);
         self.channel.close();
+    }
+}
+
+fn pending_save(saved: bool) -> TextOutcome {
+    TextOutcome::NoChange {
+        record: None,
+        replies: Vec::new(),
+        saved,
+        pending: true,
     }
 }
 

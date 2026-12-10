@@ -108,7 +108,7 @@ impl MeshText {
         if self.session.strong_count() == 0 {
             return Ok(!remove || removed);
         }
-        let (record, mut replies, resync, saved, reflect_sibling, scan_after_restore) =
+        let (record, mut replies, resync, saved, reflect_sibling, scan_after_metadata) =
             match outcome {
                 TextOutcome::Committed {
                     record,
@@ -163,9 +163,9 @@ impl MeshText {
             false
         };
         self.work.borrow_mut().retry.remove(path);
-        if scan_after_restore {
-            // Finish is durable and the untombing record is live. Only now may
-            // we interpret a file that survived or appeared during Restore.
+        if scan_after_metadata {
+            // The metadata is durable and imported. Only now may we interpret
+            // a file that survived or appeared while that intent was pending.
             Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
         }
         if changed_record && reflect_sibling {
@@ -961,6 +961,32 @@ mod tests {
             }
         }
         assert!(sent_text, "corrected text must eventually publish");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pending_remove_blocks_incomplete_recreate() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        stop_after(topic, CARD, TextBarrier::Staged);
+        tab.event(Some(incoming), Publish::None).await;
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Remove)
+            .await
+            .unwrap());
+        inject_recovery_io(topic, CARD, RecoveryIo::WriteText);
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save(OLD.into()))
+            .await
+            .is_err());
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Missing,
+            "a failed recreate must not turn acknowledged absence into an empty checkout"
+        );
     }
 
     #[wasm_bindgen_test]
