@@ -154,10 +154,18 @@ straight to it — `?b=<slug>&card=<card id>`, the id as the CLI shows it
 (`tk_` + 8 hex; a new card's id is drawn again if the board has a card with it
 — in the web app, also if it had one that was deleted; the CLI doesn't see
 deleted cards, so it could reuse one's id, a 1-in-2³² chance), e.g. `?b=riftpipe&card=tk_3f9a01c2`. The card pop-up's **Copy link**
-copies that link; `riftboard link <board> <id>` prints it. It holds no secret:
-it opens the card on a device that already has the board (under that slug), and
-on one without it says "You don't have board <slug> on this device. Ask its
-owner for an invite." — creating nothing. In the All view, which names no board,
+copies that link with the board's fingerprint added —
+`?b=<slug>&fp=<fingerprint>&card=<card id>`, the fingerprint being the first 8
+hex of the board's topic, which riftpipe's logs name it by — and
+`riftboard link <board> <id>` prints the same (without `fp=` until riftpipe has
+synced the board on that device). It holds no secret: it opens the card on a
+device that already has the board, under whatever slug that device gave it,
+and the address bar then names the board by that slug. On a device without
+the board it says "You don't have board <slug> on this device. Ask its owner for
+an invite." — creating nothing — or, when that device has another board under
+the link's slug, "You don't have this link's board on this device: your board
+<slug> is a different one. Ask its owner for an invite." A link without `fp=` (an
+older one) finds the board by slug. In the All view, which names no board,
 the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
 Opening a card is a new history entry, so **Back** closes it; closing it, or
 switching to another card, rewrites the entry. A link opens its card once the
