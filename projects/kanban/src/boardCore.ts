@@ -8,6 +8,7 @@ import {
   type Board,
   type Card,
   type CardDetail,
+  type CardWorker,
   type Comment,
   type ProjectBoard,
   type ProjectInfo,
@@ -38,6 +39,7 @@ import { BOARD_NAME_FILE, boardNameToml, cleanBoardName, parseBoardName } from "
 import { ASSIGNEE_FIELD, cleanAssignee } from "./assignee.ts";
 import { measured } from "./perfTrace.ts";
 import { mapLimited } from "./mapLimited.ts";
+import { commentFiles, isDoingColumn, isStartedComment, workerFrom } from "./worker.ts";
 
 /** How many cards a board reload reads at once (`mapLimited`). */
 const READS_AT_ONCE = 16;
@@ -194,10 +196,26 @@ export function createBoard(deps: BoardDeps) {
     return ids.filter((_, i) => archived[i]).sort();
   }
 
+
+  /** Who is on the card whose folder is `base` (`tickets/<id>`): the author of its newest comment
+   *  starting "started:" (`worker.ts`), or null. Reads the comment texts overlapped (`mapLimited`): agents
+   *  write "started:" first, so on a busy card it is usually the oldest of many. */
+  async function readWorker(project: string, base: string): Promise<CardWorker | null> {
+    const bfs = deps.fsOf(project);
+    const files = commentFiles(await bfs.list(`${base}/comments`));
+    const texts = await mapLimited(files, READS_AT_ONCE, (f) => bfs.read(`${base}/comments/${f.stem}.md`));
+    const i = texts.findIndex((t) => isStartedComment(t ?? ""));
+    return i < 0 ? null : workerFrom(files, files[i]);
+  }
+
   /** What `tickets/<id>/` shows on the board, for a card that isn't archived: the card, else
    *  whether it is a leftover (`Board.leftovers`). */
   async function readTicket(project: string, id: string, columns: string[]): Promise<{ card: Card | null; leftover: boolean }> {
     const card = await readCardIfPresent(project, id, columns);
+    if (card !== null && isDoingColumn(card.column)) {
+      const worker = await readWorker(project, tp(id));
+      if (worker !== null) card.worker = worker;
+    }
     const leftover = !card && (await deps.fsOf(project).isDeleted(tp(id, "card.md"))) && (await filesUnder(project, tp(id))).length > 0;
     return { card, leftover };
   }

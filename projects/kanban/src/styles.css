@@ -1002,11 +1002,32 @@ html:has(dialog.card-modal[open]) {
 }
 .share-dialog h3,
 .new-board-dialog h3,
-.add-board-dialog h3 { margin: 0; }
+.add-board-dialog h3,
+.shortcuts-dialog h3 { margin: 0; }
 .new-board-dialog p { margin: 0; }
 .new-board-cancel { align-self: flex-end; }
 .add-board-dialog label { display: flex; flex-direction: column; gap: 4px; }
 .dialog-actions { display: flex; gap: 6px; justify-content: flex-end; }
+/* The keyboard shortcuts' help (shortcuts.ts): keys on the left, what they do on the right. A modal
+   <dialog> (showModal), like the card view; the body holds the padding, so a click on the dialog
+   element itself is a click on its backdrop. */
+dialog.shortcuts-dialog {
+  width: min(520px, 92vw);
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 8px 30px var(--shadow-strong);
+}
+dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
+.shortcuts-body { display: flex; flex-direction: column; gap: 10px; padding: 16px; }
+.shortcuts-list { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1rem; margin: 0; }
+.shortcuts-list dt { display: flex; gap: 0.25rem; }
+.shortcuts-list dd { margin: 0; }
+.shortcuts-list kbd { padding: 0 0.35rem; border: 1px solid var(--border-strong); border-radius: 3px; font: 0.8rem/1.4 ui-monospace, monospace; }
+.shortcuts-note { margin: 0; font-size: 0.8rem; color: var(--muted); }
+.shortcuts-close { align-self: flex-end; }
 .form-error { flex-basis: 100%; margin: 0.25rem 0 0; color: var(--danger); font-size: 0.85rem; }
 .share-link { display: flex; gap: 6px; }
 .share-link-input { flex: 1; }
@@ -1067,7 +1088,15 @@ html:has(dialog.card-modal[open]) {
 /* How long since the card last changed (non-Done columns, after 2 days); stronger after 7. */
 .stale { margin-left: auto; font-size: 0.75rem; font-variant-numeric: tabular-nums; color: var(--muted); }
 .stale.very { color: var(--warning); background: var(--warning-bg); border: 1px solid var(--warning-border); border-radius: 10px; padding: 0 0.4rem; font-weight: 600; }
+/* A card another device changed since this device last opened it (seen.ts; per device, never synced). */
+.changed-dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--accent); }
+/* Forced colors (Windows High Contrast) drop backgrounds: draw the dot in the text color. */
+@media (forced-colors: active) { .changed-dot { forced-color-adjust: none; background: CanvasText; } }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* Doing cards: who picked the card up (its newest "started:" comment) and when they last wrote to it (worker.ts). */
+.card-worker { flex-basis: 100%; display: flex; align-items: center; gap: 0.4rem; min-width: 0; font-size: 0.75rem; color: var(--muted); }
+.worker-chip { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 12rem; }
+.worker-age { white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* A card's tag chips: their own full-width row at the bottom, so the title keeps the top row. */
 .card-tags { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; }
 

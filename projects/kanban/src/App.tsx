@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onMount, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
   cleanLeftovers,
@@ -21,6 +21,7 @@ import {
   lastChangeByCard,
   staleness,
   absoluteTime,
+  relativeTime,
   listQuarantine,
   restoreQuarantine,
   boardId,
@@ -67,6 +68,9 @@ import {
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
+import { isChanged, lastChangeByOthers, loadSeen, markSeen, readSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
+import { isDoingColumn, lastActivity, notAfter } from "./worker.ts";
+import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, SHORTCUTS_LAYOUT_NOTE, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
@@ -268,6 +272,8 @@ export function App() {
   const [dragOverCol, setDragOverCol] = createSignal<string | null>(null);
   // The board-wide Activity panel, and this device's id (for "You" labels).
   const [showActivity, setShowActivity] = createSignal(false);
+  // The keyboard shortcuts' help (`?`, or the top bar's ? button).
+  const [showHelp, setShowHelp] = createSignal(false);
   const [myId, setMyId] = createSignal("");
   // Files a pre-board-scoping version left in the quarantine (.legacy-root/): listed in a small
   // "Recovered files" panel; restoring moves them into the board tree, where an old root board
@@ -762,6 +768,9 @@ export function App() {
     // Another tab changed this browser's board list (added a board, saw a new name).
     window.addEventListener("storage", (e) => {
       if (e.key === BOARD_LIST_KEY) setBoardList(loadList(secretKV()));
+      // Another tab opened a card of the live board: its dot goes here too.
+      const lv = liveBoard();
+      if (lv !== null && e.key === seenKey(lv.topic)) setSeen(loadSeen(localStorage, lv.topic, new Date().toISOString()));
     });
 
     // A hosted board's link with its relay address, once the endpoint reached a relay.
@@ -783,6 +792,7 @@ export function App() {
     // Escape closes a dialog, else the Activity panel (not while a card drawer is on top).
     window.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
+      if (showHelp()) return void setShowHelp(false);
       if (showShare()) return void setShowShare(false);
       if (showNewBoard()) return void setShowNewBoard(false);
       const req = addBoardReq();
@@ -799,10 +809,30 @@ export function App() {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
       const t = e.target;
       if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select"))) return;
-      if (open() || showShare() || showNewBoard() || addBoardReq() || !boardSearchInput?.isConnected) return;
+      if (open() || showShare() || showNewBoard() || addBoardReq() || showHelp() || !boardSearchInput?.isConnected) return;
       e.preventDefault();
       boardSearchInput.focus();
       boardSearchInput.select();
+    });
+
+    // The board's shortcuts (`shortcuts.ts`; `?` lists them): never while typing in a field, nor with a card or a
+    // dialog open (the help itself still toggles with `?`).
+    window.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented || isTypingTarget(e.target)) return;
+      const action = shortcutFor(e);
+      if (action === null || open() || showShare() || showNewBoard() || addBoardReq()) return;
+      if (action === "help") {
+        e.preventDefault();
+        setShowHelp((v) => !v);
+        return;
+      }
+      if (showHelp() || liveBoard() === null || noAccess() || archiveShown()) return;
+      // Arrows only from a card, or with nothing focused: elsewhere (the Activity panel, a list) they scroll.
+      const t = e.target;
+      if (isDir(action) && t !== document.body && !(t instanceof Element && t.closest("article.card"))) return;
+      // A held [ or ] would queue the same move again before the board repaints.
+      if (e.repeat && (action === "move-left" || action === "move-right")) return;
+      if (runShortcut(action)) e.preventDefault();
     });
   });
 
@@ -824,6 +854,46 @@ export function App() {
     const s = staleness(ts, historyNow());
     return s && ts ? { ...s, ts } : null;
   };
+  // ── What this device has seen (`seen.ts`): per board, in localStorage; never synced ──
+  const [seen, setSeen] = createSignal<SeenState | null>(null);
+  createEffect(() => {
+    const lv = liveBoard();
+    setSeen(lv === null ? null : loadSeen(localStorage, lv.topic, new Date().toISOString()));
+  });
+  /** When each card last changed on another device: the changed dot's clock. */
+  const othersChange = createMemo(() => lastChangeByOthers(historyEvents(), myId()));
+  /** Whether `card` (the live board's) changed on another device since this device last opened it. */
+  const changedSince = (card: ProjCard): boolean => {
+    const s = seen();
+    return s !== null && !card.readonly && isChanged(s, card.id, othersChange().get(card.id));
+  };
+  /** Mark live-board card `id` seen now (`markSeen`), dropping entries of cards no longer on the board.
+   *  Built on what is stored, not this tab's copy: another tab's mark whose `storage` event hasn't
+   *  arrived yet stays. */
+  const markCardSeen = (id: string) => untrack(() => {
+    const lv = liveBoard();
+    const mine = seen();
+    if (lv === null || mine === null) return;
+    const s = readSeen(localStorage, lv.topic) ?? mine;
+    const keep = new Set(board.cards.filter((c) => c.project === lv.slug).map((c) => c.id));
+    const next = markSeen(s, id, new Date().toISOString(), othersChange().get(id), keep);
+    saveSeen(localStorage, lv.topic, next);
+    setSeen(next);
+  });
+  // Opening a card marks it seen, and so does closing it (what changed while it was open was seen too).
+  let seenOpen: CardRef | null = null;
+  createEffect(() => {
+    const c = openCard();
+    const lv = untrack(liveBoard);
+    for (const r of [seenOpen, c]) if (r !== null && lv !== null && r.project === lv.slug) markCardSeen(r.id);
+    seenOpen = c;
+  });
+  // The tab title: the board and how many of its cards wait in Review, e.g. "(3) riftpipe"; index.html's
+  // title while the board has none.
+  createEffect(() => {
+    if (!board.loaded) return;
+    document.title = tabTitle(board.title, noAccess() ? 0 : reviewCount(board.cards));
+  });
   const titleOf = (id: string) => board.cards.find((c) => c.id === id)?.title ?? pastTitles().get(id) ?? id;
   const viewer = (): Viewer => ({ me: myId(), owner: authState().author });
 
@@ -854,6 +924,41 @@ export function App() {
       .filter((c) => c.project === card.project && c.column === col)
       .reduce((m, c) => Math.max(m, c.position), 0) + 1;
     await patchCard(card.project, card.id, { column: col, position: end });
+  };
+  /** Focus card `key`'s title (in `column`, when given), retrying while a reload paints it (up to ~3 s). */
+  const focusCard = (key: string, column?: string, tries = 60) => {
+    const inCol = column === undefined ? "" : `section.column[data-column="${CSS.escape(column)}"] `;
+    // The user went on to type somewhere while the card repainted: leave the focus there.
+    if (isTypingTarget(document.activeElement)) return;
+    const el = document.querySelector<HTMLElement>(`${inCol}article.card[data-card-key="${CSS.escape(key)}"] .title-link`);
+    if (el) {
+      el.focus();
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else if (tries > 0) setTimeout(() => focusCard(key, column, tries - 1), 50);
+  };
+  /** Run board shortcut `action` (`shortcuts.ts`); whether it did anything (then the key's default is prevented). */
+  const runShortcut = (action: Exclude<ShortcutAction, "help">): boolean => {
+    if (action === "new") {
+      const col = readOnly() ? null : newCardColumn(board.columns);
+      const input = col === null ? null : document.querySelector<HTMLInputElement>(`section.column[data-column="${CSS.escape(col)}"] .add-card input[type=text]`);
+      input?.focus();
+      return input != null;
+    }
+    const current = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("article.card[data-card-key]")?.dataset.cardKey ?? null;
+    if (action === "move-left" || action === "move-right") {
+      const card = current === null ? undefined : board.cards.find((c) => c.key === current);
+      if (!card || card.readonly || readOnly()) return false;
+      const to = neighbourColumn(board.colsOf[card.project] ?? board.columns, card.column, action === "move-left" ? -1 : 1);
+      if (to === null) return false;
+      void moveToColumn(card.key, to).then(() => focusCard(card.key, to));
+      return true;
+    }
+    const grid = [...document.querySelectorAll<HTMLElement>("main.columns section.column")]
+      .map((s) => [...s.querySelectorAll<HTMLElement>("article.card[data-card-key]")].map((a) => a.dataset.cardKey ?? ""));
+    const next = stepFocus(grid, current === null ? null : findPos(grid, current), action);
+    if (next === null) return false;
+    focusCard(grid[next.col][next.row]);
+    return true;
   };
   const [archiving, setArchiving] = createSignal(false);
   /** "Archive done cards": every card in the Done column `col` of the live board, after a confirm. */
@@ -982,6 +1087,7 @@ export function App() {
               Add board
             </button>
           </Show>
+          <button class="shortcuts-btn" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" title="Keyboard shortcuts (?)" onClick={() => setShowHelp(true)}>?</button>
           <select class="theme-select" aria-label="Theme" title="Theme (this device only)"
             onChange={(e) => setTheme(parseThemeChoice(e.currentTarget.value))}>
             <option value="system" selected={theme() === "system"}>Theme: System</option>
@@ -1026,6 +1132,9 @@ export function App() {
             <button class="share-close" onClick={() => setShowShare(false)}>Done</button>
           </div>
         </>
+      </Show>
+      <Show when={showHelp()}>
+        <ShortcutsHelp onClose={() => setShowHelp(false)} />
       </Show>
       <Show when={showNewBoard()}>
         <>
@@ -1292,6 +1401,7 @@ export function App() {
           {(col) => (
             <section
               classList={{ column: true, "drag-over": dragOverCol() === col }}
+              data-column={col}
               onDragOver={(e) => {
                 e.preventDefault(); // allow drop
                 setDragOverCol(col);
@@ -1346,6 +1456,7 @@ export function App() {
                         dragging: draggedId() === card.key,
                         readonly: card.readonly,
                       }}
+                      data-card-key={card.key}
                       draggable={!readOnly() && !card.readonly}
                       title={card.readonly ? `On “${projectTitle(card.project)}” — click to open that board` : undefined}
                       onClick={() => { if (card.readonly) void openOtherCard(card); }}
@@ -1364,6 +1475,9 @@ export function App() {
                           <span class="project-tag" style={{ "--project-hue": String(projectHue(card.project)) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
                       </Show>
+                      <Show when={changedSince(card)}>
+                        <span class="changed-dot" role="img" aria-label="Changed since you last opened it" title="Changed since you last opened it" />
+                      </Show>
                       <span
                         class="title title-link"
                         role="button"
@@ -1378,6 +1492,17 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <Show when={isDoingColumn(card.column) ? card.worker : undefined}>
+                        {(w) => {
+                          const last = createMemo(() => lastActivity(w(), card.id, historyEvents()));
+                          return (
+                            <div class="card-worker" title={`${w().who} picked this up ${absoluteTime(w().startedAt)}; last wrote to it ${absoluteTime(last())}`}>
+                              <span class="worker-chip"><span class="visually-hidden">On it: </span>{w().who}</span>
+                              <span class="worker-age"><span class="visually-hidden">last wrote </span>{relativeTime(notAfter(last(), historyNow()), historyNow())}</span>
+                            </div>
+                          );
+                        }}
+                      </Show>
                       <Show when={card.subtasks.total > 0 || staleOf(card)}>
                         <div class="card-meta">
                           <Show when={card.subtasks.total > 0}>
@@ -1541,6 +1666,64 @@ function NewBoardForm(props: { submit: (name: string) => Promise<string | null>;
       <button type="submit" disabled={busy()}>Create board</button>
       <Show when={error()}><p class="form-error">{error()}</p></Show>
     </form>
+  );
+}
+
+/** The keyboard shortcuts' help (`?`): a modal `<dialog>` like the card view. Esc, Close or a click on the
+ *  backdrop closes it, and focus goes back to what had it (a focused card stays focused). */
+function ShortcutsHelp(props: { onClose: () => void }) {
+  let dlg!: HTMLDialogElement;
+  let closeBtn!: HTMLButtonElement;
+  let downOnBackdrop = false;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  onMount(() => {
+    dlg.showModal();
+    closeBtn.focus();
+  });
+  onCleanup(() => {
+    if (dlg.open) dlg.close();
+    if (opener?.isConnected) opener.focus();
+  });
+  return (
+    <dialog
+      ref={dlg}
+      class="shortcuts-dialog"
+      aria-label="Keyboard shortcuts"
+      onCancel={(e) => {
+        e.preventDefault();
+        props.onClose();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || e.defaultPrevented) return;
+        e.preventDefault();
+        // Keep App's window Esc handler from also closing the Activity panel under the help.
+        e.stopPropagation();
+        props.onClose();
+      }}
+      onPointerDown={(e) => {
+        downOnBackdrop = e.target === dlg;
+      }}
+      onClick={(e) => {
+        if (e.target === dlg && downOnBackdrop) props.onClose();
+        downOnBackdrop = false;
+      }}
+    >
+      <div class="shortcuts-body">
+        <h3>Keyboard shortcuts</h3>
+        <dl class="shortcuts-list">
+          <For each={SHORTCUTS}>
+            {(s) => (
+              <>
+                <dt><For each={s.keys}>{(k) => <kbd>{k}</kbd>}</For></dt>
+                <dd>{s.what}</dd>
+              </>
+            )}
+          </For>
+        </dl>
+        <p class="shortcuts-note">{SHORTCUTS_LAYOUT_NOTE}</p>
+        <button type="button" class="shortcuts-close" ref={closeBtn} onClick={() => props.onClose()}>Close</button>
+      </div>
+    </dialog>
   );
 }
 

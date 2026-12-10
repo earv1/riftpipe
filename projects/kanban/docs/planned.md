@@ -127,6 +127,26 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   filters the cards the board already holds (no writes, nothing synced); a
   status line counts the matches or says none match, with Clear search. `/`
   focuses it, Esc clears it (`src/boardSearch.ts`, `e2e/board-search.mjs`).
+- **Tab title and changed dots:** the tab title shows how many cards wait in
+  a Review column, e.g. "(3) riftpipe". A card another device changed since
+  this device last opened it (its newest card event from another device) gets
+  a small dot until it is opened. What this device has seen is kept per board
+  in localStorage (`riftboard:seen:<topic>`): never synced, and a first visit
+  starts clean (`src/seen.ts`, `e2e/card-seen.mjs`).
+- **Who is on a Doing card:** a card in a Doing column shows who picked it
+  up (the author of its newest comment starting `started:`) and how long
+  since they last wrote to it: the newest of their comments on the card and
+  the card's history events carrying their name (the CLI's `author`). Read
+  from what agents already write; no new fields (`src/worker.ts`,
+  `e2e/card-worker.mjs`).
+- **Keyboard shortcuts:** `n` starts a card in Todo, `/` searches, the arrow
+  keys move between cards, `[` / `]` move the focused card a column left or
+  right, Enter opens it, `?` (or the top bar's ? button) lists them, Esc closes.
+  One keydown handler; none fire while typing in a field or with a card or
+  dialog open (`src/shortcuts.ts`, `e2e/shortcuts.mjs`). None fire with
+  Ctrl, Meta or Alt held, so on layouts that need AltGr or Option for `[`,
+  `]` or `?` (German, Nordic, many on macOS) those three don't work; the
+  help says so.
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and

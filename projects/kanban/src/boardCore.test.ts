@@ -1043,3 +1043,30 @@ Deno.test("patchBoard — a card this board never had (a sibling tab on another 
   const patched = await b.patchBoard("alpha", loaded, ["tk_00000000"]);
   assert.deepEqual(patched, loaded);
 });
+
+Deno.test("loadBoard/patchBoard — a Doing card's worker: the newest “started:” comment's author and their newest comment", async () => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const busy = await b.addCard("alpha", "Doing", "busy");
+  const todo = await b.addCard("alpha", "Todo", "waiting");
+  const idle = await b.addCard("alpha", "Doing", "nobody");
+  const say = (id: string, stem: string, text: string) => fs.write(`alpha/tickets/${id}/comments/${stem}.md`, text);
+  await say(busy.id, "2026-12-01T10-00-00.000Z__agent-a", "started: agent-a on it");
+  await say(busy.id, "2026-12-01T11-00-00.000Z__agent-b", "a note");
+  await say(busy.id, "2026-12-01T12-00-00.000Z__agent-a", "progress");
+  await say(todo.id, "2026-12-01T10-00-00.000Z__agent-a", "started: not in Doing");
+  await say(idle.id, "2026-12-01T10-00-00.000Z__agent-a", "just a comment");
+  let loaded = await b.loadBoard("alpha");
+  const by = (id: string) => loaded.board.cards.find((c) => c.id === id)!;
+  assert.deepEqual(by(busy.id).worker, { who: "agent-a", startedAt: "2026-12-01T10:00:00.000Z", lastCommentAt: "2026-12-01T12:00:00.000Z" });
+  assert.equal(by(todo.id).worker, undefined);
+  assert.equal(by(idle.id).worker, undefined);
+
+  await say(busy.id, "2026-12-01T13-00-00.000Z__agent-b", "Started: taking over");
+  loaded = await b.patchBoard("alpha", loaded, [busy.id]);
+  assert.deepEqual(by(busy.id).worker, { who: "agent-b", startedAt: "2026-12-01T13:00:00.000Z", lastCommentAt: "2026-12-01T13:00:00.000Z" });
+
+  await b.moveCard("alpha", busy.id, "Done");
+  loaded = await b.patchBoard("alpha", loaded, [busy.id]);
+  assert.equal(by(busy.id).worker, undefined);
+});
