@@ -129,15 +129,20 @@ export function isBoardFingerprint(s: string): boolean {
   return /^[0-9a-f]{8}$/.test(s);
 }
 
-/** The listed board a card link names by `?b=<slug>` and maybe `fp=<fingerprint>`.
- *  - `fp` null: the entry named `slug`, or none.
- *  - `fp` given: among the entries with that fingerprint, the one named `slug`, else the first in list order.
- *    None has it → no entry, even when one is named `slug`: that's a different board (`clash` true). */
-export function linkedBoard(l: BoardList, slug: string, fp: string | null): { entry: BoardEntry | null; clash: boolean } {
-  if (fp === null) return { entry: bySlug(l, slug), clash: false };
-  const matches = l.boards.filter((b) => boardFingerprint(b.topic) === fp);
-  if (matches.length > 0) return { entry: matches.find((b) => b.slug === slug) ?? matches[0], clash: false };
-  return { entry: null, clash: bySlug(l, slug) !== null };
+type LinkedBoard =
+  | { kind: "matched"; entry: BoardEntry }
+  | { kind: "missing"; clash: boolean }
+  | { kind: "ambiguous"; candidates: BoardEntry[] };
+
+/** A card link matches by slug only without a fingerprint. Multiple fingerprint matches are
+ *  ambiguous even when one candidate has the sender's slug, which is only a local label. */
+export function linkedBoard(l: BoardList, slug: string, fp: string | null): LinkedBoard {
+  const byName = bySlug(l, slug);
+  if (fp === null) return byName ? { kind: "matched", entry: byName } : { kind: "missing", clash: false };
+  const candidates = l.boards.filter((b) => boardFingerprint(b.topic) === fp);
+  if (candidates.length > 1) return { kind: "ambiguous", candidates };
+  if (candidates.length === 1) return { kind: "matched", entry: candidates[0] };
+  return { kind: "missing", clash: byName !== null };
 }
 
 /** The slug a link proposes: `?b=` of `search` when valid, else `board-<topic.slice(0, 8)>`. */

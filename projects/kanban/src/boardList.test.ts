@@ -266,20 +266,22 @@ Deno.test("linkedBoard — the fingerprint wins over the slug; no fingerprint, t
     boards: [entry({ slug: "alpha", topic: T1 }), entry({ slug: "beta", topic: T2 }), entry({ slug: "my-board", topic: T3 })],
   };
   // No fp (an older link): by slug.
-  assert.equal(linkedBoard(l, "alpha", null).entry?.slug, "alpha");
-  assert.deepEqual(linkedBoard(l, "nope", null), { entry: null, clash: false });
-  // Another device's slug for beta.
-  assert.equal(linkedBoard(l, "elsewhere", "11111111").entry?.slug, "beta");
-  // Our "alpha" is another board than the link's: the fingerprint wins.
-  assert.equal(linkedBoard(l, "alpha", "11111111").entry?.slug, "beta");
-  // No board has the fingerprint: none, and a clash when one is named like the link's.
-  assert.deepEqual(linkedBoard(l, "alpha", "33333333"), { entry: null, clash: true });
-  assert.deepEqual(linkedBoard(l, "nope", "33333333"), { entry: null, clash: false });
-  // Two boards sharing a fingerprint: the slug breaks the tie, else the first in list order.
+  assert.deepEqual(linkedBoard(l, "alpha", null), { kind: "matched", entry: l.boards[0] });
+  assert.deepEqual(linkedBoard(l, "nope", null), { kind: "missing", clash: false });
+  // Another device's slug for beta, or our slug for a different board: the fingerprint wins.
+  for (const slug of ["elsewhere", "alpha"]) {
+    assert.deepEqual(linkedBoard(l, slug, "11111111"), { kind: "matched", entry: l.boards[1] });
+  }
+  assert.deepEqual(linkedBoard(l, "alpha", "33333333"), { kind: "missing", clash: true });
+  assert.deepEqual(linkedBoard(l, "nope", "33333333"), { kind: "missing", clash: false });
+});
+
+Deno.test("linkedBoard — ambiguous fingerprint never chooses by slug or list order", () => {
   const twins = {
     ...emptyList(),
     boards: [entry({ slug: "x-one", topic: "abcdef01" + "0".repeat(56) }), entry({ slug: "x-two", topic: "abcdef01" + "1".repeat(56) })],
   };
-  assert.equal(linkedBoard(twins, "x-two", "abcdef01").entry?.slug, "x-two");
-  assert.equal(linkedBoard(twins, "other", "abcdef01").entry?.slug, "x-one");
+  for (const slug of ["x-one", "x-two", "other"]) {
+    assert.deepEqual(linkedBoard(twins, slug, "abcdef01"), { kind: "ambiguous", candidates: twins.boards });
+  }
 });

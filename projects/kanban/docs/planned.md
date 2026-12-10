@@ -116,7 +116,8 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   card link, which also names the board by its fingerprint (`fp=`, the first 8
   hex of its topic): it opens the right board whatever slug each device gave
   it, and says so on a device without the board, also when that device has
-  another board under the link's slug (`e2e/run-card-links.sh`,
+  another board under the link's slug. If several local boards match, it
+  names them without opening any (`e2e/run-card-links.sh`,
   `e2e/run-link-fingerprint.sh`). Card ids, `PR #n` and `Code:` commit hashes in card
   markdown link (`repo:` in `board.md`; `e2e/run-artifact-links.sh`). See the
   [README](../README.md#boards-one-tree-per-board).

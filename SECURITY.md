@@ -73,9 +73,11 @@ argument: `ps` shows it for as long as they run.
 Copy link, `riftboard link`) is `?b=<slug>&fp=<fingerprint>&card=<id>`: it names the board by
 the sender's slug and by the same fingerprint the logs use, so the receiving device opens the
 board with that fingerprint whatever slug it gave it. The fingerprint is 32 of the topic's 256
-bits: it doesn't let anyone find, join or read the board, but two card links show whether they
-are for the same board. A link whose fingerprint matches none of a device's boards opens none,
-even when a board there has the link's slug; the device says the link's board isn't there.
+bits: it doesn't let anyone find, join or read the board, but two card links with the same fingerprint
+may refer to the same board. A link whose fingerprint matches none of a device's boards never
+opens a card, even when a board there has the link's slug; the device says the link's board isn't
+there. If the 32-bit fingerprint matches multiple boards, the app doesn't guess by slug or list
+order. It names the local candidates and asks the user to choose from the board list.
 
 ### The rendezvous id is derived from the secret
 

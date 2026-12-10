@@ -137,6 +137,20 @@ const WS_BOARD = "board";
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
+type BoardLinkNotice =
+  | { kind: "missing"; slug: string; clash: boolean }
+  | { kind: "ambiguous"; candidates: string[] };
+
+function boardLinkNoticeText(notice: BoardLinkNotice) {
+  if (notice.kind === "ambiguous") {
+    return <>This card link is ambiguous: its fingerprint matches {notice.candidates.join(", ")}. Choose the intended board from the board list.</>;
+  }
+  const slug = <b class="missing-board-slug">{notice.slug}</b>;
+  return notice.clash
+    ? <>You don't have this link's board on this device: your board {slug} is a different one. Ask its owner for an invite.</>
+    : <>You don't have board {slug} on this device. Ask its owner for an invite.</>;
+}
+
 /** The drag data type of a column's title (column reorder), apart from a card's `text/plain` key. */
 const COLUMN_DRAG_TYPE = "application/x-riftboard-column";
 
@@ -417,9 +431,7 @@ export function App() {
   const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
   /** Startup couldn't open this browser's own (pre-upgrade) board. */
   const [startError, setStartError] = createSignal("");
-  /** The URL named a board (`?b=`, e.g. a card link) this device doesn't have: its slug, and whether a
-   *  board of ours has that slug (the link's fingerprint said it's another board). */
-  const [missingBoard, setMissingBoard] = createSignal<{ slug: string; clash: boolean } | null>(null);
+  const [boardLinkNotice, setBoardLinkNotice] = createSignal<BoardLinkNotice | null>(null);
   // Boards whose riftpipe-board.toml this session already backfilled (or found present).
   const backfilled = new Set<string>();
 
@@ -530,7 +542,7 @@ export function App() {
 
   const navigate = (next: View) => {
     void flushPendingEdits();
-    setMissingBoard(null);
+    setBoardLinkNotice(null);
     flushFilterUrl();
     history.pushState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER) + keptHash());
     filterFromUrl(); // another view starts unfiltered; Back brings this one's filter back
@@ -630,7 +642,7 @@ export function App() {
   const switchBoard = (slug: string): Promise<void> => {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return Promise.resolve();
-    setMissingBoard(null);
+    setBoardLinkNotice(null);
     const next: View = { kind: "board", project: slug };
     if (liveBoard()?.slug === slug && liveLink() === entry.link) {
       if (view().kind !== "board") navigate(next);
@@ -695,7 +707,7 @@ export function App() {
     updateBoards((l) => setLast(addEntry(l, { slug, topic, link, hosted: true, name }), slug));
     setLiveBoard({ slug, topic });
     setNeedFirstBoard(false);
-    setMissingBoard(null);
+    setBoardLinkNotice(null);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     const next: View = { kind: "board", project: slug };
     history.replaceState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER));
@@ -711,12 +723,35 @@ export function App() {
     return null;
   });
 
+  /** Reject a card link without opening a board or leaving its card in the URL. */
+  const rejectCardLink = (notice: BoardLinkNotice): "blocked" => {
+    setBoardLinkNotice(notice);
+    const q = new URLSearchParams(filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
+    q.delete("b");
+    q.delete("view");
+    const current = liveBoard();
+    if (current) {
+      if (view().kind === "all") q.set("view", "all");
+      else q.set("b", current.slug);
+    }
+    const search = q.toString();
+    history.replaceState(null, "", location.pathname + (search ? `?${search}` : ""));
+    filterFromUrl();
+    if (!current) {
+      setView({ kind: "board", project: "" });
+      setNeedFirstBoard(boardList().boards.length === 0);
+      setBoard("loaded", true);
+    }
+    return "blocked";
+  };
+
   /** The board the URL names, with the link to connect over — or "host" (a pre-upgrade browser's
    *  own board: connect with no link), or null (no board yet). A link in the hash is stored (a
    *  link this list doesn't know is added, asking for a label when its slug is taken) and then
    *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` (and `fp=`, which wins) this
-   *  list lacks shows a message, and the last board opens instead (without the URL's card). */
-  const resolveStart = async (): Promise<{ slug: string; link: string } | "host" | null> => {
+   *  list lacks shows a message, and the last board opens instead (without the URL's card).
+   *  An ambiguous link is blocked without opening a board. */
+  const resolveStart = async (): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
     setBoardList(list);
@@ -753,9 +788,14 @@ export function App() {
     // A card link names its board by slug and by fingerprint (`fp=`): the fingerprint wins, so another
     // device's slug for the board, or a board of ours under the same slug, can't mislead (tk_3d6aad83).
     const fromUrl = v?.kind === "board" ? linkedBoard(fresh, v.project, linkFingerprint(location.search)) : null;
-    const named = fromUrl?.entry ?? null;
-    if (v?.kind === "board" && named === null) {
-      setMissingBoard({ slug: v.project, clash: fromUrl?.clash ?? false });
+    if (fromUrl?.kind === "ambiguous") {
+      const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
+        .map((b) => b.name ? `${b.name} (${b.slug})` : b.slug);
+      return rejectCardLink({ kind: "ambiguous", candidates });
+    }
+    const named = fromUrl?.kind === "matched" ? fromUrl.entry : null;
+    if (v?.kind === "board" && fromUrl?.kind === "missing") {
+      setBoardLinkNotice({ kind: "missing", slug: v.project, clash: fromUrl.clash });
       // The last board opens instead, without the URL's card, fingerprint or view filter: they were the missing board's.
       const q = new URLSearchParams(location.search);
       if (q.has("card") || q.has(BOARD_FP_PARAM) || isFilterActive(parseFilterParams(location.search))) {
@@ -807,7 +847,7 @@ export function App() {
     setArchiveOpen(parseArchiveParam(location.search));
     setOpen(null);
     pendingCard = null;
-    setMissingBoard(null);
+    setBoardLinkNotice(null);
     if (wsMode) {
       setView({ kind: "board", project: WS_BOARD });
       setLiveBoard({ slug: WS_BOARD, topic: boardId() });
@@ -820,6 +860,7 @@ export function App() {
       return;
     }
     const start = await resolveStart();
+    if (start === "blocked") return;
     if (start === "host") return openOwnBoard();
     if (start === null) {
       if (liveBoard() === null) {
@@ -831,10 +872,14 @@ export function App() {
     awaitUrlCard(start.slug);
     await goLive(start.slug, start.link);
   };
-  // Popstate and hashchange can both fire for one navigation: the second finds the board live.
+  // Popstate and hashchange can both fire for one navigation. Don't route again after the first
+  // handler rewrote the URL (in particular, don't resolve a rejected card link by its cleaned URL).
   const onRoute = () => {
+    const href = location.href;
     filterFromUrl(); // Back/Forward or a pasted link: the filter that entry's URL holds
-    void inBoardOrder(applyRoute).catch(() => {});
+    void inBoardOrder(async () => {
+      if (location.href === href) await applyRoute();
+    }).catch(() => {});
   };
 
   onMount(() => {
@@ -1197,7 +1242,7 @@ export function App() {
       </Show>
       <header classList={{ topbar: true, "with-activity": showActivity() }}>
         <h1>{board.title}</h1>
-        <Show when={!wsMode && liveBoard() !== null}>
+        <Show when={!wsMode && projects().length > 0}>
           <select
             class="board-select"
             title="Board"
@@ -1207,10 +1252,13 @@ export function App() {
               else void switchBoard(val.slice(2));
             }}
           >
+            <Show when={liveBoard() === null}><option value="" selected disabled>Choose a board</option></Show>
             <For each={projects()}>
               {(pr) => <option value={`b:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{pr.title}</option>}
             </For>
-            <option value="all" selected={view().kind === "all"}>All boards</option>
+            <Show when={liveBoard() !== null}>
+              <option value="all" selected={view().kind === "all"}>All boards</option>
+            </Show>
           </select>
         </Show>
         <Show when={mesh().state !== "idle"}>
@@ -1479,18 +1527,11 @@ export function App() {
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
-      <Show when={missingBoard()}>
-        {(m) => (
+      <Show when={boardLinkNotice()}>
+        {(notice) => (
           <div class="missing-board" role="status">
-            <span>
-              <Show
-                when={m().clash}
-                fallback={<>You don't have board <b class="missing-board-slug">{m().slug}</b> on this device. Ask its owner for an invite.</>}
-              >
-                You don't have this link's board on this device: your board <b class="missing-board-slug">{m().slug}</b> is a different one. Ask its owner for an invite.
-              </Show>
-            </span>
-            <button type="button" class="missing-board-dismiss" aria-label="Dismiss" title="Dismiss" onClick={() => setMissingBoard(null)}>×</button>
+            <span>{boardLinkNoticeText(notice())}</span>
+            <button type="button" class="missing-board-dismiss" aria-label="Dismiss" title="Dismiss" onClick={() => setBoardLinkNotice(null)}>×</button>
           </div>
         )}
       </Show>

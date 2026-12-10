@@ -236,8 +236,9 @@ session).
   fingerprint, the first 8 hex of its topic (what riftpipe's logs name it by),
   read from the board dir's `.riftpipe-sync/<topic>/`; it's left out until
   riftpipe has synced the board on this device. The link opens the card on a
-  device that has the board, whatever slug that device gave it, and says so on
-  one that doesn't
+  device that has a unique fingerprint match, whatever slug that device gave
+  it. The web app warns if there is no match, and asks you to choose from the
+  board list if several local boards share the same fingerprint
 - link artifacts in a card: a card id (`tk_…`) in its description or comments
   opens that card in the web app; with a `repo: owner/name` line in the board's
   `board.md`, `PR #123` and commit hashes on a `Code:` line link to GitHub

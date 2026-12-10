@@ -177,6 +177,34 @@ try {
     if (await b.locator(".drawer").count()) throw new Error("a drawer opened on B's own alpha");
   });
 
+  await step("8 a colliding fingerprint names the candidates and selects neither, even with a matching slug", async () => {
+    const ctx = await browser.newContext();
+    try {
+      // Seed only the local list; no need to mint real boards with colliding topics.
+      await ctx.addInitScript(() => localStorage.setItem("riftboard:boards", JSON.stringify({
+        version: 1,
+        last: "second",
+        boards: [
+          { slug: "first", name: "First local board", topic: "abcdef01" + "0".repeat(56), link: "test" },
+          { slug: "second", name: "Second local board", topic: "abcdef01" + "1".repeat(56), link: "test" },
+        ],
+      })));
+      const page = await ctx.newPage();
+      await page.goto(`${base}?b=first&fp=abcdef01&card=${idX}`, { waitUntil: "load" });
+      const notice = page.locator(".missing-board span");
+      await notice.waitFor({ timeout: TIMEOUT });
+      const text = (await notice.textContent()) ?? "";
+      for (const part of ["ambiguous", "First local board", "Second local board", "board list"]) {
+        if (!text.includes(part)) throw new Error(`collision message lacks ${part}`);
+      }
+      if (await page.locator(".board-select").inputValue() !== "") throw new Error("the board list selected a candidate");
+      if (await boardFp(page) !== null || await page.locator(".drawer").count()) throw new Error("the collision opened a board or card");
+      if (params(page).has("card") || params(page).has("fp")) throw new Error("card= or fp= kept after the collision");
+    } finally {
+      await ctx.close();
+    }
+  });
+
   if (dialogs.length) throw new Error(`unexpected dialogs: ${dialogs.join(" | ")}`);
   if (errors.length) throw new Error(`page errors: ${errors.join(" | ")}`);
   console.log("OK link-fingerprint");
