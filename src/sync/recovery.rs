@@ -375,30 +375,39 @@ mod projection {
             ensure_dir(parent(full)?)?;
             let stage = Self::open(full, id, identity(parent(full)?)?, before, after)?;
             if let Some(text) = after {
-                match read_checked(&stage.tmp, |p| fs::read_to_string(p)) {
-                    Lookup::Found(saved) if saved == text => File::open(&stage.tmp)?.sync_all()?,
-                    Lookup::Missing => {
-                        let mode = match fs::symlink_metadata(full) {
-                            Ok(m) if m.is_file() => Some(m.permissions()),
-                            Ok(_) => return Err(storage_error("projection destination is not a regular file")),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                            Err(e) => return Err(e),
-                        };
-                        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o666).open(&stage.tmp)?;
-                        let result = (|| {
-                            if let Some(mode) = mode {
-                                f.set_permissions(mode)?;
-                            }
-                            f.write_all(text.as_bytes())?;
-                            f.sync_all()
-                        })();
-                        if result.is_err() {
-                            let _ = fs::remove_file(&stage.tmp);
-                        }
-                        result?;
+                let write_stage = match read_checked(&stage.tmp, |p| fs::read(p)) {
+                    Lookup::Found(saved) if saved == text.as_bytes() => {
+                        File::open(&stage.tmp)?.sync_all()?;
+                        false
                     }
-                    Lookup::Found(_) => return Err(storage_error("projection stage contains different bytes")),
+                    Lookup::Found(_) => {
+                        // Only Staged can prepare a witness. A crash during its initial
+                        // write may leave a partial regular file; Ready only opens it.
+                        fs::remove_file(&stage.tmp)?;
+                        true
+                    }
+                    Lookup::Missing => true,
                     Lookup::Unreadable(e) => return Err(storage_error(e)),
+                };
+                if write_stage {
+                    let mode = match fs::symlink_metadata(full) {
+                        Ok(m) if m.is_file() => Some(m.permissions()),
+                        Ok(_) => return Err(storage_error("projection destination is not a regular file")),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e),
+                    };
+                    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o666).open(&stage.tmp)?;
+                    let result = (|| {
+                        if let Some(mode) = mode {
+                            f.set_permissions(mode)?;
+                        }
+                        f.write_all(text.as_bytes())?;
+                        f.sync_all()
+                    })();
+                    if result.is_err() {
+                        let _ = fs::remove_file(&stage.tmp);
+                    }
+                    result?;
                 }
             } else if stage.exists()? {
                 return Err(storage_error("projection delete stage already exists"));
@@ -495,6 +504,24 @@ mod projection {
 mod tests {
     use super::*;
     use riftpipe_core::recovery::ProjectionWitness::{Installed, NotInstalled};
+
+    #[test]
+    fn recovery_native_incomplete_stage_retries_without_projecting() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-partial-stage-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("card.md");
+        fs::write(&path, "before").unwrap();
+        let id = [17; 16];
+        // Power loss after create_new and the first bytes of a multi-byte character.
+        fs::write(projection_path(&path, id), [0xf0, 0x9f]).unwrap();
+        let stage = Stage::prepare(&path, id, Some("before"), Some("after 🌲"))
+            .expect("partial Staged temp must be replaceable");
+        assert_eq!(stage.witness().unwrap(), NotInstalled);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "before");
+        stage.project().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after 🌲");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn recovery_native_stage_witness() {
