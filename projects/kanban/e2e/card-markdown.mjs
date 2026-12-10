@@ -2,8 +2,7 @@
 // lazily loaded chunk), unsafe input stays inert, the CSP blocks a remote image, Edit shows the
 // plain textarea and Esc / Done leave it.
 import http from "node:http";
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8169";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -29,7 +28,7 @@ const tracker = http.createServer((req, res) => {
 await new Promise((r) => tracker.listen(0, "127.0.0.1", r));
 const T = tracker.address().port;
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const requests = [];

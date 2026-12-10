@@ -53,11 +53,12 @@ done, so the browsers don't share the CPU with the release compile (that timed s
 - **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
   `/cache/target-release` so it never blocks on the debug target dir's cargo lock) and
   `cargo check` of `web/` for `wasm32-unknown-unknown`.
-- **smoke** — the gate's 12 smoke e2e specs (`projects/kanban/e2e/run-suite.sh smoke`) against one
-  `vite preview` of the web lane's bundle, 6 in parallel, each retried once on failure.
+- **smoke** — the smoke e2e specs in `projects/kanban/e2e/smoke.txt` (`run-suite.sh smoke`) against one
+  `vite preview` of the web lane's bundle, 6 in parallel, each retried once on failure, under
+  `deploy/ci/hermetic-net.sh` with the release binary's pkarr relay.
 
-Measurement knobs (for the A/B below, still to be rerun on a quiet hal): `GATE_SMOKE_AFTER=web|release|rust-built|rust`
-(what smoke also waits for; default `release`), `GATE_NICE=1` (the cargo compiles under `nice -n 10`),
+Measurement knobs (for the A/B below, still to be rerun on a quiet hal): `GATE_SMOKE_AFTER=release|rust-built|rust`
+(what smoke waits for besides web; default `release`, and always at least `release`: the smoke lane's pkarr relay is the release binary), `GATE_NICE=1` (the cargo compiles under `nice -n 10`),
 `SMOKE_JOBS` (spec parallelism, default 6).
 
 Network knobs: `GATE_NETLOG=1` (`deploy/hal-check.sh -- 'GATE_NETLOG=1 deploy/ci/gate.sh'`) samples the gate
@@ -89,6 +90,11 @@ as `RIFTPIPE_IROH_RELAY` and `RIFTPIPE_IROH_PKARR`, runs the command, and stops 
   at that pkarr relay instead of n0's DNS. Every test in the process and every `riftpipe` it spawns inherits
   this. A relay set without a pkarr relay turns EndpointId lookup off, rather than falling back to n0.
 - The rust lane runs nextest under it with `target/debug/riftpipe`.
+- The smoke lane runs `run-suite.sh smoke` under it with the release binary. Each spec launches Chromium with
+  `launchBrowser()` (`projects/kanban/e2e/boards.mjs`). Its contexts get the two URLs through an init script
+  (`globalThis.riftpipeIrohNet`, which the app's `connectPeer` passes to the wasm's `setIrohNet`). Every
+  request or WebSocket to a host other than 127.0.0.1/localhost is aborted and logged as
+  `[hermetic] blocked <url>` in the spec's log.
 - By hand, run networking tests, and above all any loop that repeats them, the same way:
   `deploy/hal-check.sh -- 'cargo build --bin riftpipe && deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run --test mesh'`.
 - Still on n0: the periodic tier (the real-network nextest tests, the `run-*.sh` e2e scripts,
@@ -181,9 +187,8 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
   - `card-links`: step 7, a fresh browser opens an invite and waits for the card;
   - `card-images`: step 1, A hosts, then B and C join.
 
-  A board opens before its host reaches a relay, so the remaining smoke specs don't wait on one
-  (`offline-board` checks this with every off-machine host blocked). Their pages still try n0's relays
-  in the background.
+  The smoke specs run against a local relay (Hermetic network, above); `offline-board` still checks that a
+  board opens with every off-machine host blocked and no relay at all.
 
 `deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
 (`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.

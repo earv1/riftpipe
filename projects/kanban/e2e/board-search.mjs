@@ -2,12 +2,11 @@
 // or #tags match as you type, together with the tag filter; "no cards match" and Clear search;
 // `/` focuses it (not while typing in a field), Esc clears it; a card synced in while a search
 // is on shows up if it matches; the All view searches every board.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8182";
 const base = `http://127.0.0.1:${PORT}/`;
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   p.on("dialog", (d) => d.accept());

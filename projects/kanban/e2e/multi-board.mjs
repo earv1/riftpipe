@@ -2,13 +2,13 @@
 // first one; New board keeps the first on the list; `?b=<slug>` and the `.board-select` switcher
 // pick the live board (linkable, back/forward); the All view lists every board, the others
 // read-only.
-import { chromium } from "playwright";
+import { launchBrowser } from "./boards.mjs";
 const PORT = process.env.PORT || "8164";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 const answers = []; // queued prompt() answers
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   p.on("dialog", (d) => d.type() === "prompt" ? d.accept(answers.shift() ?? "") : d.accept());

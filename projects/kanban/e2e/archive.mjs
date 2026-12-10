@@ -3,8 +3,7 @@
 // (?archive=1) lists them newest first and searches them, a reload keeps it open, an archived card
 // opens read-only in the card pop-up (from the archive page, ?b=<slug>&card=<id> and the All view's
 // card=<slug>/<id>), and Reopen (on the page, and in the pop-up) brings a card back to the first column.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8179";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -46,7 +45,7 @@ const expectReadOnly = async (dlg, title) => {
   for (const sel of WRITE_CONTROLS) if (await dlg.locator(sel).count()) fail(`the archived card shows ${sel}`);
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 let code = 1;
 try {
   const p = await (await browser.newContext()).newPage();

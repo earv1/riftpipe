@@ -1,4 +1,4 @@
-# The gate's smoke e2e (run-suite.sh smoke): single browser, no relays, no native binary (specs that need n0's relays to sync two browsers are periodic-only: docs/ci.md). Specs quarantined in deploy/ci/quarantine.txt are skipped.
+# The gate's smoke e2e (run-suite.sh smoke), run under deploy/ci/hermetic-net.sh: a local iroh relay and pkarr relay, nothing off this machine (docs/ci.md → Hermetic network). Specs launch Chromium with boards.mjs launchBrowser. Specs quarantined in deploy/ci/quarantine.txt are skipped.
 crud-smoke
 card-modal
 card-markdown

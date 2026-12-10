@@ -1,13 +1,12 @@
 // ".legacy-root/" quarantine e2e: files a pre-board-scoping version left behind
 // are listed in a "Recovered files" panel and restored into the current board (never over
 // a file it already has).
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8160";
 const base = `http://127.0.0.1:${PORT}/`;
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   p.on("dialog", (d) => d.accept());

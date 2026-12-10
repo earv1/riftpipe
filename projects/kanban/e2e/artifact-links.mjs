@@ -2,8 +2,7 @@
 // place (same tab, no reload), never inside code; with board.md's `repo:` line,
 // `PR #n` and a `Code:` line's commit hashes link to GitHub (https, new tab); without it they
 // stay text.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8176";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -20,7 +19,7 @@ const step = async (name, fn) => {
   }
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
   const errors = [];

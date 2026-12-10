@@ -1,13 +1,12 @@
 // Single-browser CRUD smoke over the TS domain layer (board.ts on the file API):
 // seed → add → move + done (patch) → open detail → comment → reload persists.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8140";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   await p.goto(base, { waitUntil: "load" });

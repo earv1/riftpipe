@@ -1,11 +1,10 @@
 // Assignee e2e: the card pop-up's picker (everyone + this device's boards, free text allowed),
 // the @assignee chip on the board card, unassign, and an assignee written by a peer/agent.
-import { chromium } from "playwright";
-import { BOARD, openBoard } from "./boards.mjs";
+import { BOARD, launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8181";
 const base = `http://127.0.0.1:${PORT}/`;
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   p.on("dialog", (d) => d.accept());
