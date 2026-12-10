@@ -5544,7 +5544,7 @@ mod tests {
         probe.edit_to("one\n");
         let first = probe.version();
         probe.edit_to("one\ntwo\n");
-        let bad = SyncMsg::TextDelta {
+        let bad = || SyncMsg::TextDelta {
             path: path.into(),
             ops: probe.encode_delta(&first),
             vv: probe.version_vector(),
@@ -5564,7 +5564,7 @@ mod tests {
             .unwrap()
         };
         for _ in 0..32 {
-            draft(&mut peer, bad.clone());
+            draft(&mut peer, bad());
         }
         assert!(peer.parked.contains(path));
 
@@ -5574,7 +5574,7 @@ mod tests {
         let mut ordinary = Syncer::new("ordinary");
         ordinary.import_committed_text(&peer.durable(path).unwrap()).unwrap();
         for _ in 0..32 {
-            ordinary.receive(bad.clone());
+            ordinary.receive(bad());
         }
         ordinary.receive(SyncMsg::Delete {
             path: path.into(),
@@ -5587,7 +5587,7 @@ mod tests {
         assert!(ordinary.parked.contains(path));
         peer.import_committed_text(intent.initial()).unwrap();
         assert!(peer.parked.contains(path), "same-tomb metadata import must not reset the budget");
-        assert!(matches!(draft(&mut peer, bad), TextDraft::Unchanged { replies } if replies.is_empty()));
+        assert!(matches!(draft(&mut peer, bad()), TextDraft::Unchanged { replies } if replies.is_empty()));
     }
 
     /// `flood` restricted to the `online` peers (the rest are offline: they get nothing).
