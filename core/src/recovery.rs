@@ -17,12 +17,10 @@
 //! `prepared_revoke`; after confirming that exact entry in trust, `finish_revoke` before any
 //! later trust mutation. Do not prepare it anew if the ordinary auth write already landed.
 //!
-//! Text Restore can return a `RestoreHint`, not a journal entry. Keep it only in memory keyed
-//! by path and Restore identity. Match its admission source to the companion delta (even in one
-//! batch); unrelated deltas still follow normal tomb rules. Drop the hint on an incompatible
-//! delta, a newer delete/tomb, restart, or takeover. Resync fetches Restore and full state via
-//! `current_path_reply` (request it on release if the unrelated delta was journaled); never
-//! publish a draft or drop a live tomb on the hint alone.
+//! Journal a standalone text Restore through `DraftTextInput::Admitted`, just like Delete and
+//! TextDelta. Its committed `TextReborn` record with empty ops retains earlier-round deletions
+//! without a live tomb, document, or file. Subsequent text uses ordinary Syncer rules; do not
+//! wait for or correlate a companion. Resync refetches Restore and full live state when present.
 //!
 //! `EmptyUntracked` is a checked zero-byte file with neither a committed record nor tomb history.
 //! Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as file-only operations: no record,
@@ -34,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
 use crate::provenance::{agent_tag, device_tag};
-use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer, TreeTombstone};
+use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer};
 use crate::text::EgWalkerText;
 
 pub const RECOVERY_MAGIC: &str = "riftpipe-recovery-v2";
@@ -553,8 +551,16 @@ pub(crate) fn record_history(record: &DurablePath, agent: &str) -> Result<Option
             }
         }
     }
-    if ops.is_empty() && tomb.is_some() {
-        return Ok(None);
+    if ops.is_empty() {
+        if let DurableKind::TextReborn { superseded, .. } = &record.kind {
+            if !superseded.is_empty() && record.disk == [0; 32] {
+                return Ok(None);
+            }
+            return Err("invalid standalone Restore record");
+        }
+        if tomb.is_some() {
+            return Ok(None);
+        }
     }
     let doc = decode_history(ops, agent)?;
     if tomb.is_some_and(|t| t.origin != doc.origin()) {
@@ -724,48 +730,8 @@ pub fn record_proves_intent(record: &DurablePath, intent: &TextIntent, projectio
     record == &projection.candidate && intent.valid_projection(projection)
 }
 
-/// Origin metadata retained by the adapter after admission; not part of `SyncMsg`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdmissionSource {
-    /// The verified author of a signed message, even when delivered via a relay.
-    VerifiedSigner(DeviceId),
-    /// An authenticated transport peer for a message known to originate directly there.
-    DirectPeer([u8; 32]),
-    /// No trustworthy origin (e.g. unsigned relayed content). Never matches a hint.
-    Unattributed,
-}
-
-/// A validated standalone Restore, held only until the next matching admitted text message.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RestoreHint {
-    pub(crate) path: String,
-    pub(crate) ids: Vec<u64>,
-    pub(crate) source: AdmissionSource,
-    pub(crate) tomb: TreeTombstone,
-}
-
-impl RestoreHint {
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-    pub fn ids(&self) -> &[u64] {
-        &self.ids
-    }
-    pub fn source(&self) -> AdmissionSource {
-        self.source
-    }
-}
-
 pub enum DraftTextInput<'a> {
-    Admitted {
-        source: AdmissionSource,
-        msg: SyncMsg,
-    },
-    AfterRestore {
-        source: AdmissionSource,
-        hint: &'a RestoreHint,
-        delta: SyncMsg,
-    },
+    Admitted(SyncMsg),
     LocalSnapshot(&'a str),
     /// An explicitly checked snapshot already on disk, including a first native create.
     SavedSnapshot(&'a str),
@@ -779,10 +745,6 @@ pub enum TextDraft {
     Planned(Box<TextIntent>),
     Unchanged {
         replies: Vec<SyncMsg>,
-    },
-    AwaitingRestore {
-        hint: RestoreHint,
-        request: SyncMsg,
     },
     /// No CRDT state, so an explicit zero-byte app create needs only the operation fence.
     CreateUntrackedEmpty,
@@ -1143,7 +1105,6 @@ mod planning_tests {
     use crate::sync::Change;
 
     const PATH: &str = "card.md";
-    const SENDER: AdmissionSource = AdmissionSource::VerifiedSigner([7; 32]);
     const OLD: &str = "hello world\n";
     const TOPIC: [u8; 32] = [53; 32];
     const ID: IntentId = [1; 16];
@@ -1186,7 +1147,7 @@ mod planning_tests {
             r.draft_text(
                 PATH,
                 r.committed_text_base(PATH),
-                DraftTextInput::Admitted { source: SENDER, msg: delta(&b) },
+                DraftTextInput::Admitted(delta(&b)),
                 state.cuts(),
                 true,
                 ID,
@@ -1230,7 +1191,7 @@ mod planning_tests {
             r.draft_text(
                 PATH,
                 r.committed_text_base(PATH),
-                DraftTextInput::Admitted { source: SENDER, msg: delta(&foreign) },
+                DraftTextInput::Admitted(delta(&foreign)),
                 state.cuts(),
                 true,
                 [6; 16],
@@ -1260,7 +1221,7 @@ mod planning_tests {
             r.draft_text(
                 PATH,
                 r.committed_text_base(PATH),
-                DraftTextInput::Admitted { source: SENDER, msg: delta(&c) },
+                DraftTextInput::Admitted(delta(&c)),
                 state.cuts(),
                 true,
                 ID,
@@ -1338,7 +1299,7 @@ mod planning_tests {
                 .draft_text(
                     PATH,
                     receiver.committed_text_base(PATH),
-                    DraftTextInput::Admitted { source: SENDER, msg: delta(&sender) },
+                    DraftTextInput::Admitted(delta(&sender)),
                     state.cuts(),
                     false,
                     ID,
@@ -1405,191 +1366,6 @@ mod planning_tests {
     }
 
     #[test]
-    fn recovery_restore_hint_survives_lost_message_via_resync() {
-        let (mut receiver, _, mut sender, state, _) = board();
-        let delete = sender.local_delete(PATH).unwrap();
-        receiver.receive(delete);
-        let tomb = receiver.durable(PATH).unwrap();
-        sender.local_text(PATH, OLD).unwrap(); // same bytes, new history
-        let mut batch = sender.current_path_reply(PATH).into_iter();
-        let restore = batch.next().unwrap();
-        let TextDraft::AwaitingRestore { hint: _, request } = receiver
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::Admitted { source: SENDER, msg: restore },
-                state.cuts(),
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("expected restore hint");
-        };
-        assert!(matches!(request, SyncMsg::Resync { .. }));
-        assert_eq!(receiver.durable(PATH).as_ref(), Some(&tomb));
-        assert!(matches!(receiver.current_path_write(PATH).change, Some(Change::Remove { .. })));
-        assert!(matches!(receiver.current_path_reply(PATH).as_slice(), [SyncMsg::Delete { .. }]));
-        // Crash before the text; the old hint was not persisted. An unrelated message can still run.
-        let mut reopened = Syncer::new("reopened");
-        reopened.import_committed_text(&tomb).unwrap();
-        assert!(reopened.local_text("other.md", "not blocked").is_some());
-        let request_path = request.path().unwrap();
-        let mut batch = sender.current_path_reply(request_path).into_iter();
-        let TextDraft::AwaitingRestore { hint, .. } = reopened
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::Admitted { source: SENDER, msg: batch.next().unwrap() },
-                state.cuts(),
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("refetched restore hint");
-        };
-        // Restore plus TextDelta in a single batch use the same detached path protocol.
-        let i = planned(
-            reopened
-                .draft_text(
-                    PATH,
-                    VisibleBase::Missing,
-                    DraftTextInput::AfterRestore { source: SENDER, hint: &hint, delta: batch.next().unwrap() },
-                    state.cuts(),
-                    false,
-                    ID,
-                )
-                .unwrap(),
-        );
-        let p = stage_text(&i, Lookup::Missing, [2; 16], reopened.agent()).unwrap();
-        assert_eq!(i.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some(OLD));
-        assert!(matches!(&p.candidate.kind, DurableKind::TextReborn { past, .. } if !past.is_empty()));
-        assert_eq!(reopened.durable(PATH).as_ref(), Some(&tomb));
-        reopened.import_committed_text(&p.candidate).unwrap();
-        assert!(matches!(
-            reopened.current_path_reply(PATH).as_slice(),
-            [SyncMsg::Restore { .. }, SyncMsg::TextDelta { .. }]
-        ));
-    }
-
-    #[test]
-    fn recovery_restore_requires_matching_tomb_and_compatible_text() {
-        let (mut receiver, mut old_peer, mut restorer, state, _) = board();
-        receiver.receive(restorer.local_delete(PATH).unwrap());
-        restorer.local_text(PATH, OLD).unwrap();
-        let restore = restorer.current_path_reply(PATH).remove(0);
-        let TextDraft::AwaitingRestore { hint, .. } = receiver
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::Admitted { source: SENDER, msg: restore },
-                state.cuts(),
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("expected restore hint");
-        };
-        let request = |s: &Syncer, delta| {
-            assert!(matches!(
-                s.draft_text(PATH, VisibleBase::Missing, DraftTextInput::AfterRestore { source: SENDER, hint: &hint, delta }, state.cuts(), false, ID).unwrap(),
-                TextDraft::Unchanged { replies } if matches!(replies.as_slice(), [SyncMsg::Resync { .. }])
-            ));
-        };
-        request(&receiver, delta(&old_peer)); // stale copy, not a rebirth
-        old_peer.local_text(PATH, "different content").unwrap();
-        receiver.receive(old_peer.local_delete(PATH).unwrap());
-        request(&receiver, delta(&restorer)); // a newer independent delete invalidated the hint
-        assert!(receiver.is_tombstoned(PATH));
-    }
-
-    #[test]
-    fn recovery_restore_does_not_authorize_interleaved_sender() {
-        let mut receiver = Syncer::new("receiver");
-        receiver.local_text(PATH, "x").unwrap();
-        let mut a = Syncer::new("restorer-a");
-        let mut b = Syncer::new("old-peer-b");
-        a.receive(delta(&receiver));
-        b.receive(delta(&receiver));
-        receiver.receive(a.local_delete(PATH).unwrap());
-        a.local_text(PATH, "x").unwrap();
-        let mut a_reply = a.current_path_reply(PATH).into_iter();
-        let cuts = BTreeMap::new();
-        let source_a = AdmissionSource::VerifiedSigner([1; 32]);
-        let source_b = AdmissionSource::VerifiedSigner([2; 32]);
-        let TextDraft::AwaitingRestore { hint, .. } = receiver
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::Admitted { source: source_a, msg: a_reply.next().unwrap() },
-                &cuts,
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("expected A's Restore hint");
-        };
-        assert_eq!(hint.source(), source_a);
-        b.local_text(PATH, "x!").unwrap();
-        b.local_text(PATH, "x").unwrap();
-        let TextDraft::Planned(i) = receiver
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::AfterRestore { source: source_b, hint: &hint, delta: delta(&b) },
-                &cuts,
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("B's merge must journal its new ops into the tomb");
-        };
-        assert!(
-            matches!(i.initial.kind, DurableKind::Deleted { .. }),
-            "B's old-origin x→x!→x must obey the tomb's seen check"
-        );
-        receiver.import_committed_text(&i.initial).unwrap();
-        // B is now fully represented by the tomb. Both reassert the delete and ask for a pair.
-        let after_hint = |hint: &RestoreHint, source, delta| {
-            receiver
-                .draft_text(
-                    PATH,
-                    VisibleBase::Missing,
-                    DraftTextInput::AfterRestore { source, hint, delta },
-                    &cuts,
-                    false,
-                    ID,
-                )
-                .unwrap()
-        };
-        assert!(matches!(after_hint(&hint, source_b, delta(&b)), TextDraft::Unchanged { replies }
-            if replies.iter().any(|r| matches!(r, SyncMsg::Delete { .. }))
-                && replies.iter().any(|r| matches!(r, SyncMsg::Resync { .. }))));
-        let Ok([restore, text]): Result<[SyncMsg; 2], _> = a.current_path_reply(PATH).try_into() else {
-            panic!("expected A to offer Restore plus text");
-        };
-        let TextDraft::AwaitingRestore { hint, .. } = receiver
-            .draft_text(
-                PATH,
-                VisibleBase::Missing,
-                DraftTextInput::Admitted { source: source_a, msg: restore },
-                &cuts,
-                false,
-                ID,
-            )
-            .unwrap()
-        else {
-            panic!("Resync should recover a compatible pair from A");
-        };
-        assert!(matches!(after_hint(&hint, source_a, text), TextDraft::Planned(i)
-            if matches!(i.initial.kind, DurableKind::TextReborn { .. })));
-    }
-
-    #[test]
     fn recovery_untracked_empty_cannot_cover_a_tombstone() {
         let mut r = Syncer::new("admin");
         r.local_text(PATH, "x").unwrap();
@@ -1607,9 +1383,9 @@ mod planning_tests {
             .is_err());
         assert_eq!(r.durable(PATH).as_ref(), Some(&tomb));
 
-        // A legacy standalone Restore can leave tomb history without a live or deleted record.
+        // A standalone Restore retains the earlier tomb history without a live document.
         r.receive(SyncMsg::Restore { path: PATH.into(), ids });
-        assert!(r.durable(PATH).is_none());
+        assert!(matches!(r.durable(PATH).unwrap().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()));
         assert!(r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err());
     }
 
@@ -1651,7 +1427,7 @@ mod planning_tests {
                 .draft_text(
                     PATH,
                     VisibleBase::EmptyUntracked,
-                    DraftTextInput::Admitted { source: SENDER, msg: delta(&member) },
+                    DraftTextInput::Admitted(delta(&member)),
                     &cuts,
                     true,
                     ID,
