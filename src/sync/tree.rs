@@ -1547,9 +1547,7 @@ impl TreePeer {
 
     fn text_state(&mut self, dir: &Path) -> std::io::Result<RecoveryState> {
         let state = (|| {
-            if self.board.is_some() {
-                self.lock_late(dir)?;
-            }
+            self.lock_late(dir)?;
             self.load_recovery(dir)
         })();
         match state {
@@ -2478,7 +2476,10 @@ pub async fn run(
     let mut rx_open = true;
 
     // Files that predate the session must be in the syncer BEFORE the
-    // handshake, or the hello advertises an empty tree.
+    // handshake, or the hello advertises an empty tree. Share both writer
+    // fences with mesh; the unbound journal has its own board-local lock.
+    peer.lock_mesh_tree(dir)?;
+    peer.lock_late(dir)?;
     peer.seed(dir);
 
     // Announce our protocol version, then the handshake: advertise our
@@ -4271,6 +4272,7 @@ mod tests {
         let state1 = p1.full_state();
         let origin1 = text_origin(&state1, "a.md");
         let version1 = lww_version(&state1, "m.toml");
+        drop(p1);
 
         let mut p2 = TreePeer::new();
         p2.seed(&d);
@@ -4337,10 +4339,12 @@ mod tests {
         let mut p1 = TreePeer::new();
         p1.seed(&d);
         let s1 = record_fields(&p1.full_state(), ROW_P);
+        drop(p1);
 
         let mut p2 = TreePeer::new();
         p2.seed(&d);
         assert_eq!(record_fields(&p2.full_state(), ROW_P), s1, "restart keeps every stamp");
+        drop(p2);
 
         write_row(&d, "a = 2\nb = 1\n");
         let mut p3 = TreePeer::new();
@@ -4421,6 +4425,7 @@ mod tests {
         p1.seed(&d);
         let state1 = p1.full_state();
         let origin1 = text_origin(&state1, "a.md");
+        drop(p1);
 
         std::fs::write(d.join("a.md"), "# two\n").unwrap();
         let mut p2 = TreePeer::new();
@@ -4468,6 +4473,7 @@ mod tests {
         let mut p1 = TreePeer::new();
         p1.seed(&d);
         let stale = p1.full_state();
+        drop(p1);
         std::fs::remove_file(d.join("a.md")).unwrap();
 
         let mut p2 = TreePeer::new();
@@ -4478,6 +4484,7 @@ mod tests {
         let rec = std::fs::read(record_path(&d.join(SYNC_DIR), "a.md")).unwrap();
         let decoded: DurablePath = postcard::from_bytes(&rec).unwrap();
         assert!(matches!(decoded.kind, DurableKind::Deleted { .. }));
+        drop(p2);
 
         let mut p3 = TreePeer::new();
         p3.seed(&d);
@@ -4501,9 +4508,11 @@ mod tests {
         std::fs::write(d.join("m.toml"), "v1").unwrap();
         let mut p1 = TreePeer::new();
         p1.seed(&d);
+        drop(p1);
         std::fs::remove_file(d.join("a.md")).unwrap();
         let mut p2 = TreePeer::new();
         p2.seed(&d);
+        drop(p2);
 
         std::fs::write(d.join("a.md"), "# back\n").unwrap();
         let mut p3 = TreePeer::new();
@@ -5500,6 +5509,51 @@ mod tests {
         let tag = riftpipe_core::provenance::device_tag(&DeviceKey::from_seed(&[5; 32]).id());
         assert!(w.starts_with(&tag), "{w}");
         assert_eq!(w.len(), 34, "{w}");
+    }
+
+    #[tokio::test]
+    async fn recovery_native_link_excludes_link_and_mesh_writers() {
+        async fn run_closed(peer: &mut TreePeer, dir: &Path) -> Result<()> {
+            let (local, remote) = mock_pair();
+            let (mut sink, mut source) = local.into_halves();
+            let (remote_sink, _remote_source) = remote.into_halves();
+            drop(remote_sink);
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            run(peer, &mut rx, false, &mut sink, &mut source, dir).await
+        }
+        let d = dir("link-writer-lock");
+        let (first, remote) = mock_pair();
+        let (mut sink, mut source) = first.into_halves();
+        let (_remote_sink, mut remote_source) = remote.into_halves();
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = TreePeer::new();
+        let existing = run(&mut first, &mut rx, false, &mut sink, &mut source, &d);
+        tokio::pin!(existing);
+        tokio::select! {
+            frame = remote_source.recv() => assert!(frame.unwrap().is_some()),
+            result = &mut existing => panic!("first link exited: {result:?}"),
+        }
+        assert!(run_closed(&mut TreePeer::new(), &d).await.is_err(), "a second link must fail before seed");
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        assert!(mesh.recover_auth(&d).is_err(), "mesh cannot overlap a link");
+        let dm = dir("mesh-link-writer-lock");
+        mesh.recover_auth(&dm).unwrap();
+        assert!(run_closed(&mut TreePeer::new(), &dm).await.is_err(), "link cannot overlap mesh");
+        for dir in [&d, &dm] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_unbound_text_takes_journal_lock() {
+        let d = dir("unbound-journal-lock");
+        let lock = recovery::lock(&d.join(SYNC_DIR)).unwrap();
+        let mut peer = TreePeer::new();
+        std::fs::write(d.join("card.md"), "blocked").unwrap();
+        peer.seed(&d);
+        assert!(peer.full_state().is_empty(), "seed must not pass an unbound journal lock");
+        drop(lock);
+        assert!(peer.periodic(&d).iter().any(|m| m.path() == Some("card.md")));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     fn founder_records(d: &Path) -> PathBuf {
