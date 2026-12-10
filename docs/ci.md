@@ -179,12 +179,9 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
 - `#[ignore]`d tests (`dht_real`, `rendezvous_real`, `boards_cli run_syncs_every_board`), run in the
   periodic tier with `--run-ignored all`. The one exception is `riftpipe::nvim_bridge
   nvim_bridge_e2e`, excluded everywhere (it needs two nvims).
-- the e2e specs that sync two browsers over n0's public relays, kept out of
-  `projects/kanban/e2e/smoke.txt` (the periodic tier runs every `run-*.sh`). Each comes back into the
-  gate once the smoke lane has its own local relay (riftpipe tk_336cdce2):
-
-  The smoke specs run against a local relay (Hermetic network, above); `offline-board` still checks that a
-  board opens with every off-machine host blocked and no relay at all.
+- the periodic tier also runs every e2e `run-*.sh` script, over n0's public relays (board-isolation,
+  board-list, card-links and card-images included), which is the real-network coverage the hermetic smoke
+  lane gives up.
 
 `deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
 (`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.
