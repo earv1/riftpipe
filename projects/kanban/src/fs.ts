@@ -7,7 +7,7 @@
 // log, and watch for changes. Nothing here
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
-import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet } from "../wasm/pkg/kanban_wasm.js";
+import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet, secretSetPersisted } from "../wasm/pkg/kanban_wasm.js";
 import type { KV } from "./boardList.ts";
 import { measured } from "./perfTrace.ts";
 
@@ -168,6 +168,9 @@ export function secretKV(): KV {
     setItem: (k, v) => secretSet(k, v),
   };
 }
+
+/** Write a secret and wait for it to persist. Call after `ready()`. */
+export { secretSetPersisted };
 
 /** An opaque id of the board this file API currently addresses (changes when
  *  the page switches boards). Call after `ready()`. */
