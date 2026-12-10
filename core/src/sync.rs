@@ -5486,27 +5486,27 @@ mod tests {
         probe.edit_to("one\n");
         let first = probe.version();
         probe.edit_to("one\ntwo\n");
-        let bad = SyncMsg::TextDelta {
+        let bad = || SyncMsg::TextDelta {
             path: path.into(), ops: probe.encode_delta(&first), vv: probe.version_vector(), origin: probe.origin(),
         };
         let draft = |peer: &mut Syncer, msg| peer.draft_text_with_resync(
             path, VisibleBase::Missing, DraftTextInput::Admitted(msg), &BTreeMap::new(), false, [0; 16],
         ).unwrap();
-        for _ in 0..32 { draft(&mut peer, bad.clone()); }
+        for _ in 0..32 { draft(&mut peer, bad()); }
         assert!(peer.parked.contains(path));
 
         let update = SyncMsg::Delete { path: path.into(), ids: vec![ids[0].wrapping_add(1)], seen, origin, vv, version };
         let TextDraft::Planned(intent) = draft(&mut peer, update) else { panic!("expected a tombstone update") };
         let mut ordinary = Syncer::new("ordinary");
         ordinary.import_committed_text(&peer.durable(path).unwrap()).unwrap();
-        for _ in 0..32 { ordinary.receive(bad.clone()); }
+        for _ in 0..32 { ordinary.receive(bad()); }
         ordinary.receive(SyncMsg::Delete {
             path: path.into(), ids: vec![ids[0].wrapping_add(1)], seen: Vec::new(), origin: None, vv: Vec::new(), version,
         });
         assert!(ordinary.parked.contains(path));
         peer.import_committed_text(intent.initial()).unwrap();
         assert!(peer.parked.contains(path), "same-tomb metadata import must not reset the budget");
-        assert!(matches!(draft(&mut peer, bad), TextDraft::Unchanged { replies } if replies.is_empty()));
+        assert!(matches!(draft(&mut peer, bad()), TextDraft::Unchanged { replies } if replies.is_empty()));
     }
 
     /// `flood` restricted to the `online` peers (the rest are offline: they get nothing).

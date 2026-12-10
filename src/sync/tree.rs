@@ -6209,7 +6209,7 @@ mod tests {
             assert!(recovery::file_missing(&card), "the second stat confirms removal");
             std::fs::write(&card, recreated).unwrap();
             let replies = peer.confirm_text_removal(&d, path);
-            assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "must record the confirmed deletion before treating the file as a recreation: {replies:?}");
+            assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "must record the confirmed deletion before treating the file as a recreation");
             assert_ne!(text_origin(&replies, path).unwrap(), original);
             assert_eq!(std::fs::read_to_string(&card).unwrap(), recreated);
             std::fs::remove_dir_all(&d).unwrap();
