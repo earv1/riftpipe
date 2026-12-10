@@ -30,6 +30,7 @@ use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::sync::{
     is_record_path, is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
+    TextEditBase,
 };
 
 use crate::net::{anyerr, Result, Sink, Source};
@@ -295,7 +296,7 @@ pub struct TreePeer {
     /// The syncer's late marks changed but `late.bin` couldn't be written.
     late_unsaved: bool,
     /// Paths whose compensation couldn't land while the marks were unsaved.
-    late_held_writes: HashSet<String>,
+    late_held_writes: HashMap<String, Option<TextEditBase>>,
     /// Compensated files that landed, but whose records need retrying.
     late_failed_records: HashSet<String>,
 }
@@ -374,7 +375,7 @@ impl TreePeer {
             late_lock: None,
             late_loaded: false,
             late_unsaved: false,
-            late_held_writes: HashSet::new(),
+            late_held_writes: HashMap::new(),
             late_failed_records: HashSet::new(),
         }
     }
@@ -1324,6 +1325,12 @@ impl TreePeer {
             self.save_record(dir, &rel); // durable() is None for .wal: drops any pre-v7 record
             return obs.msg.into_iter().collect();
         }
+        if let Some(Some(base)) = self.late_held_writes.get_mut(&rel) {
+            if self.syncer.edit_held_text(&rel, &String::from_utf8_lossy(&bytes), base) {
+                self.seen.insert(rel, hash);
+                return Vec::new();
+            }
+        }
         let mut write_back = None;
         let msgs = if riftpipe_core::sync::is_text_path(&rel) {
             self.syncer.local_text(&rel, &String::from_utf8_lossy(&bytes)).into_iter().collect()
@@ -1453,15 +1460,18 @@ impl TreePeer {
         self.syncer.settle_late();
         let writes = self.syncer.compensate_all();
         self.persist_late(dir);
-        for (path, bytes) in writes {
+        for riftpipe_core::sync::CompensatedText { path, bytes, base } in writes {
             eprintln!("[provenance] {path}: removed a revoked device's late edits");
-            self.write_merged(dir, path, bytes);
+            self.write_merged(dir, path.clone(), bytes);
+            if let Some(held) = self.late_held_writes.get_mut(&path) {
+                *held = Some(base);
+            }
         }
         self.persist_late(dir);
     }
 
     fn late_write_blocked(&self, path: &str) -> bool {
-        self.late_held_writes.contains(path) || self.syncer.has_pending_compensation(path)
+        self.late_held_writes.contains_key(path) || self.syncer.has_pending_compensation(path)
     }
 
     fn release_late_writes(&mut self, dir: &Path) -> Vec<SyncMsg> {
@@ -1469,16 +1479,22 @@ impl TreePeer {
             return Vec::new();
         }
         let mut replies = Vec::new();
-        for path in std::mem::take(&mut self.late_held_writes) {
+        for path in self.late_held_writes.keys().cloned().collect::<Vec<_>>() {
             // The watcher may not yet have reported a save made during the outage.
             self.local_changes(&dir.join(&path), dir);
+            let base = self.late_held_writes.remove(&path).flatten();
             let latest = self.syncer.current_text_write(&path);
             match latest.change {
-                Some(Change::Write { path, bytes }) => self.write_merged(dir, path, bytes),
+                Some(Change::Write { path: rel, bytes }) => self.write_merged(dir, rel, bytes),
                 Some(Change::Remove { path }) => { self.remove_merged(dir, path); }
                 None => continue,
             }
-            replies.extend(latest.replies);
+            if let Some(held) = self.late_held_writes.get_mut(&path) {
+                *held = base;
+            }
+            if !self.late_write_blocked(&path) {
+                replies.extend(latest.replies);
+            }
         }
         replies
     }
@@ -1490,7 +1506,7 @@ impl TreePeer {
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
     fn save_record(&mut self, dir: &Path, rel: &str) {
-        if self.late_held_writes.contains(rel) || (self.syncer.has_pending_compensation(rel) && !self.persist_late(dir)) {
+        if self.late_held_writes.contains_key(rel) || (self.syncer.has_pending_compensation(rel) && !self.persist_late(dir)) {
             return;
         }
         let records = self.records_dir(dir);
@@ -1568,18 +1584,19 @@ impl TreePeer {
                 }
             }
         }
+        let mut base = self.syncer.is_compensator().then(|| msg.path().and_then(|p| self.syncer.text_edit_base(p))).flatten();
         let Applied { change, replies: merged, save } = self.syncer.receive(msg);
         let marks_saved = self.persist_late(dir);
         if !marks_saved {
             if let Some(path) = save.as_ref().filter(|p| self.syncer.has_pending_compensation(p)) {
-                self.late_held_writes.insert(path.clone());
+                self.late_held_writes.entry(path.clone()).or_insert(base.take());
             }
         }
         replies.extend(merged);
         self.report_parked();
         let mut saved_by_change = None;
         match change {
-            Some(Change::Write { ref path, .. } | Change::Remove { ref path }) if self.late_held_writes.contains(path) => {}
+            Some(Change::Write { ref path, .. } | Change::Remove { ref path }) if self.late_held_writes.contains_key(path) => {}
             Some(Change::Write { path, .. }) if self.undecodable.contains(&path) => {
                 // The user's file there isn't a decodable PNG: keep it; the merged image lands
                 // once a decodable version is saved (its observe merges with this state).
@@ -1591,7 +1608,10 @@ impl TreePeer {
                 if is_wal_path(&path) {
                     replies.extend(self.write_wal_merged(dir, path));
                 } else {
-                    self.write_merged(dir, path, bytes); // saves the record only on success
+                    self.write_merged(dir, path.clone(), bytes); // saves the record only on success
+                    if let Some(held) = self.late_held_writes.get_mut(&path) {
+                        *held = base.take();
+                    }
                 }
             }
             Some(Change::Remove { path }) if !escapes(&path) && !hidden(&path) => {
@@ -1617,7 +1637,7 @@ impl TreePeer {
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
         self.syncer.prepare_compensation_write(&path, &bytes);
         if self.syncer.has_pending_compensation(&path) && !self.persist_late(dir) {
-            self.late_held_writes.insert(path);
+            self.late_held_writes.entry(path).or_default();
             return;
         }
         let full = dir.join(&path);
@@ -1632,7 +1652,11 @@ impl TreePeer {
             }
             Err(e) => {
                 eprintln!("[sync] writing {path} failed: {e} — retrying on the next message");
-                self.failed_writes.insert(path, bytes);
+                if self.syncer.has_pending_compensation(&path) {
+                    self.late_held_writes.entry(path).or_default();
+                } else {
+                    self.failed_writes.insert(path, bytes);
+                }
             }
         }
     }
@@ -5178,7 +5202,7 @@ mod tests {
         founder.syncer.set_compensator(true);
         founder.settle_and_compensate(&df);
         assert!(founder.late_unsaved);
-        std::fs::write(&card, "hello world\nmy work\n").unwrap();
+        std::fs::write(&card, "world\nmy work\n").unwrap();
         std::fs::remove_dir_all(late_bin).unwrap();
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();

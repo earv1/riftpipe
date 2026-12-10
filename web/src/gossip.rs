@@ -972,6 +972,7 @@ pub(crate) fn store_late(topic: &[u8; 32], marks: &LateMarks) -> bool {
 }
 
 type SyncerCell = std::cell::RefCell<riftpipe_core::sync::Syncer>;
+type HeldText = std::collections::BTreeMap<String, Option<riftpipe_core::sync::TextEditBase>>;
 
 thread_local! {
     /// Boards whose syncer's late marks changed but couldn't be stored; never reload the stale store over them.
@@ -979,7 +980,7 @@ thread_local! {
     // The store snapshot the syncer edited; use it to retry just these edits, not replace the store.
     static LATE_BASE: std::cell::RefCell<std::collections::HashMap<[u8; 32], LateMarks>> = Default::default();
     /// Per board: only paths whose compensation couldn't land while the marks were unsaved.
-    static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], std::collections::BTreeSet<String>>> = Default::default();
+    static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], HeldText>> = Default::default();
 }
 
 fn late_unsaved(topic: &[u8; 32]) -> bool {
@@ -987,7 +988,23 @@ fn late_unsaved(topic: &[u8; 32]) -> bool {
 }
 
 fn late_write_held(topic: [u8; 32], path: &str) -> bool {
-    LATE_HELD.with(|h| h.borrow().get(&topic).is_some_and(|paths| paths.contains(path)))
+    LATE_HELD.with(|h| h.borrow().get(&topic).is_some_and(|paths| paths.contains_key(path)))
+}
+
+fn hold_late_write(topic: [u8; 32], path: String, base: Option<riftpipe_core::sync::TextEditBase>) {
+    LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().entry(path).or_insert(base));
+}
+
+fn edit_held_text(topic: [u8; 32], sy: &SyncerCell, path: &str, content: &str) -> bool {
+    LATE_HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        let Some(base) = h.get_mut(&topic).and_then(|paths| paths.get_mut(path)) else { return false };
+        let mut sy = sy.borrow_mut();
+        if !base.as_mut().is_some_and(|base| sy.edit_held_text(path, content, base)) {
+            sy.local_text(path, content);
+        }
+        true
+    })
 }
 
 fn late_write_blocked(topic: [u8; 32], sy: &riftpipe_core::sync::Syncer, path: &str) -> bool {
@@ -1088,7 +1105,7 @@ fn send_when_landed(
         }
         persist_late(topic, &sy);
         if late_write_blocked(topic, &sy.borrow(), &path) {
-            LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
+            hold_late_write(topic, path.clone(), None);
             return;
         }
         if let Some(out) = out {
@@ -1395,7 +1412,7 @@ fn land(
         sy.borrow_mut().prepare_compensation_write(path, bytes);
         let pending = sy.borrow().has_pending_compensation(path);
         if pending && !persist_late(topic, sy) {
-            LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
+            hold_late_write(topic, path.clone(), None);
             return Vec::new();
         }
     }
@@ -1412,20 +1429,24 @@ fn land(
 /// paths from the current syncer, not from a merge result that may predate a user edit.
 fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applied> {
     reload_late(topic, sy);
+    let base = msg.path().and_then(|path| {
+        let s = sy.borrow();
+        s.is_compensator().then(|| s.text_edit_base(path)).flatten()
+    });
     let mut a = sy.borrow_mut().receive(msg);
     if !persist_late(topic, sy) {
         if let Some(path) = a.save.as_ref().filter(|p| late_write_held(topic, p) || sy.borrow().has_pending_compensation(p)) {
-            LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
+            hold_late_write(topic, path.clone(), base);
             return Vec::new();
         }
         a.replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
         return vec![a];
     }
     let held = LATE_HELD.with(|h| h.borrow_mut().remove(&topic)).unwrap_or_default();
-    let mut out: Vec<_> = held.iter().map(|path| sy.borrow().current_text_write(path)).collect();
-    if a.save.as_ref().is_none_or(|path| !held.contains(path)) {
+    let mut out: Vec<_> = held.keys().map(|path| sy.borrow().current_text_write(path)).collect();
+    if a.save.as_ref().is_none_or(|path| !held.contains_key(path)) {
         a.replies.retain(|m| m.path().is_none_or(|p| {
-            !held.contains(p) && (a.save.as_deref() == Some(p) || !late_write_blocked(topic, &sy.borrow(), p))
+            !held.contains_key(p) && (a.save.as_deref() == Some(p) || !late_write_blocked(topic, &sy.borrow(), p))
         }));
         out.push(a);
     }
@@ -1708,10 +1729,12 @@ async fn begin_compensating(
         s.compensate_all()
     };
     if !persist_late(topic, sy) {
-        LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().extend(writes.into_iter().map(|(path, _)| path)));
+        for write in writes {
+            hold_late_write(topic, write.path, Some(write.base));
+        }
         return;
     }
-    for (path, bytes) in writes {
+    for riftpipe_core::sync::CompensatedText { path, bytes, .. } in writes {
         let _ = land(topic, sy, on_merged, Applied {
             change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path.clone()),
         });
@@ -2119,10 +2142,10 @@ impl GossipTreeSync {
     }
 
     pub fn push_text(&self, path: &str, content: &str) {
-        let msg = self.syncer.borrow_mut().local_text(path, content);
-        if late_write_held(self.topic, path) {
+        if edit_held_text(self.topic, &self.syncer, path, content) {
             return; // The app's file is already saved. Release will write and send the current text.
         }
+        let msg = self.syncer.borrow_mut().local_text(path, content);
         if let Some(msg) = msg {
             save_local_record(self.topic, &self.syncer, path, content.as_bytes());
             let mm = self.auth.borrow().sign(msg);
@@ -2221,11 +2244,16 @@ impl GossipTreeSync {
     /// swarm-wide, like any local edit.
     pub fn push_delete(&self, path: &str) {
         let msg = self.syncer.borrow_mut().local_delete(path);
+        if late_write_held(self.topic, path) {
+            return;
+        }
         if let Some(msg) = msg {
             save_local_delete_record(self.topic, &self.syncer, path);
             let key = coalesce_key(&msg);
             let mm = self.auth.borrow().sign(msg);
-            if let Some(mm) = mm {
+            if self.syncer.borrow().has_pending_compensation(path) {
+                send_when_landed(self.topic, self.syncer.clone(), Some(self.out.clone()), path.to_owned(), mm.into_iter().map(|m| (key.clone(), m)).collect());
+            } else if let Some(mm) = mm {
                 self.out.push(Scope::Swarm, key, &mm);
             }
         }
@@ -3873,18 +3901,21 @@ mod tests {
         let (r, from_b) = late_board(topic);
         let store = local_storage().unwrap();
         let fill = fill_late_test_storage();
-        let mut results = Vec::new();
+        let mut teammate = riftpipe_core::sync::Syncer::new("teammate");
         for m in from_b {
-            results.extend(receive_tracked(topic, &r, m));
+            teammate.receive(m);
         }
+        teammate.local_text(LP, "world from a teammate\n");
+        let results: Vec<_> = late_full(&teammate).into_iter().flat_map(|m| receive_tracked(topic, &r, m)).collect();
         let still_full = !store_late(&topic, r.borrow().late_marks());
-        r.borrow_mut().local_text(LP, "hello world\nmy work\n");
+        let edited_held_text = edit_held_text(topic, &r, LP, "hello world\nmy work\n");
         let mut peer = riftpipe_core::sync::Syncer::new("another-card");
         let other = receive_tracked(topic, &r, peer.local_text("other.md", "another card\n").unwrap());
         for key in &fill {
             store.remove_item(key).unwrap();
         }
         assert!(still_full, "the test filled localStorage");
+        assert!(edited_held_text);
         assert!(results.is_empty(), "the compensating path waits while its marks can't be stored");
         assert!(other.into_iter().any(|a| matches!(a.change, Some(Change::Write { path, .. }) if path == "other.md")),
             "an unrelated path does not wait");
@@ -3896,7 +3927,7 @@ mod tests {
         let results = receive_tracked(topic, &r, hello);
         assert!(!late_unsaved(&topic));
         assert!(results.iter().any(|a| matches!(&a.change, Some(Change::Write { path, bytes })
-            if path == LP && bytes == b"hello world\nmy work\n")), "release lands the latest edit");
+            if path == LP && bytes == b"hello world from a teammate\nmy work\n")), "release lands both edits");
         assert!(results.iter().flat_map(|a| &a.replies).any(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == LP)),
             "the compensation is released with its updated file");
         assert_eq!(load_late(&topic).marks[0].pending.len(), 1, "the in-memory marks were stored, not replaced");

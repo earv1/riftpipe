@@ -827,6 +827,18 @@ pub struct Applied {
     pub save: Option<String>,
 }
 
+pub struct CompensatedText {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub base: TextEditBase,
+}
+
+/// A text frontier the user can still see while a newer merge is waiting to land.
+pub struct TextEditBase {
+    origin: Option<(String, usize)>,
+    version: Vec<usize>,
+}
+
 /// What [`Syncer::wal_observe`] made of a `.wal` file's text.
 pub struct WalObserved {
     /// The frames new to us (raw lines just framed, or frames copied in) — send it.
@@ -968,6 +980,21 @@ impl Syncer {
         self.late.marks.iter().any(|m| m.pending.iter().any(|p| p.path == path))
     }
 
+    pub fn text_edit_base(&self, path: &str) -> Option<TextEditBase> {
+        let doc = self.docs.get(path)?;
+        Some(TextEditBase { origin: doc.origin(), version: doc.version() })
+    }
+
+    pub fn edit_held_text(&mut self, path: &str, content: &str, base: &mut TextEditBase) -> bool {
+        let Some(doc) = self.docs.get_mut(path).filter(|d| d.origin() == base.origin) else { return false };
+        let version = doc.edit_to_at_version(&base.version, content);
+        if version != base.version {
+            self.generation += 1;
+            base.version = version;
+        }
+        true
+    }
+
     /// Journal the bytes the driver is about to land. A pending undo can share a file write with
     /// later edits; recovery compares against those actual bytes, not the initial undo's text.
     pub fn prepare_compensation_write(&mut self, path: &str, bytes: &[u8]) {
@@ -1060,7 +1087,8 @@ impl Syncer {
                     changed = true;
                     continue;
                 }
-                if docs.get(&p.path).is_some_and(|d| p.landed_in(d)) {
+                let doc = docs.get(&p.path).or_else(|| self.tombs.get(&p.path).and_then(|t| t.doc.as_ref()));
+                if doc.is_some_and(|d| p.landed_in(d)) {
                     changed = true;
                 } else if roll_back(&p.path) {
                     changed = true;
@@ -1086,7 +1114,7 @@ impl Syncer {
             return;
         }
         let ops = match &rec.kind {
-            DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } => ops,
+            DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } | DurableKind::Deleted { ops, .. } => ops,
             _ => return,
         };
         let mut saved = EgWalkerText::new("riftpipe-late-check");
@@ -2042,10 +2070,9 @@ impl Syncer {
         Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
     }
 
-    /// Startup pass (after [`settle_late`](Self::settle_late)): compensate every doc. Returns
-    /// `(path, new text)` for the driver to write and save. No messages: peers fetch the new ops
-    /// through anti-entropy.
-    pub fn compensate_all(&mut self) -> Vec<(String, Vec<u8>)> {
+    /// Startup pass (after [`settle_late`](Self::settle_late)): compensate every doc. Peers fetch
+    /// the new ops through anti-entropy, after the driver lands the returned files.
+    pub fn compensate_all(&mut self) -> Vec<CompensatedText> {
         if !self.compensator || self.late.marks.is_empty() {
             return Vec::new();
         }
@@ -2053,9 +2080,10 @@ impl Syncer {
         paths.sort();
         let mut out = Vec::new();
         for p in paths {
+            let Some(base) = self.text_edit_base(&p) else { continue };
             if self.compensate(&p).is_some() {
                 let bytes = self.docs[&p].content().into_bytes();
-                out.push((p, bytes));
+                out.push(CompensatedText { path: p, bytes, base });
             }
         }
         out
