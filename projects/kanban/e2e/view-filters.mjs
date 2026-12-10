@@ -58,6 +58,9 @@ try {
   const ALL = ["Patch the auth bug", "Rotate keys", "Fix layout", "Write docs", "Audit deps", "Harden login"];
   await shows(ALL, "start");
   await waitColumns(["Todo", "Doing", "Review", "Done"], "start");
+  // A filter change rewrites the current history entry: none of the changes below adds one.
+  const historyLength = () => p.evaluate(() => history.length);
+  const historyBefore = await historyLength();
 
   await p.selectOption(".tag-filter", "security");
   await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#security");
@@ -94,7 +97,8 @@ try {
   if ((await p.locator(".board-search-status").textContent()) !== "1 card matches “login” with #security without #ungroomed") {
     fail(`status = ${JSON.stringify(await p.locator(".board-search-status").textContent())}`);
   }
-  console.log("✓ the search combines with tags and hidden columns, and goes into the URL");
+  if ((await historyLength()) !== historyBefore) fail(`filter changes should add no history entry: history.length ${historyBefore} → ${await historyLength()}`);
+  console.log("✓ the search combines with tags and hidden columns, and goes into the URL; no filter change adds a history entry");
 
   await p.reload({ waitUntil: "load" });
   await openBoard(p);
