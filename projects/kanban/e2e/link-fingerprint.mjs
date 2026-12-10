@@ -124,6 +124,9 @@ try {
   });
 
   await step("4 on B, A's link opens A's board (alpha-2 there), not B's own alpha", async () => {
+    await b.selectOption(".board-select", "b:alpha");
+    await onBoard(b, "alpha");
+    await hasTitle(b, "y1");
     await b.goto(linkX, { waitUntil: "load" });
     await drawerShows(b, "x1");
     await onBoard(b, "alpha-2");

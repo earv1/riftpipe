@@ -92,6 +92,8 @@ The smoke spec also seeds a collision in the local list and checks the candidate
 empty, malformed, and duplicate `fp` rather than relying on the old fallback in the recipes for steps 1, 3 and 4.
 Startup no longer requires `parseView` to recognize the sender's board view before looking up a valid `fp` (step 3).
 The smoke spec uses `MyBoard` and puts the same card ID on the last-opened board to exercise both outcomes.
+Before opening A’s copied link, B switches back to its own `alpha` and shows `y1`: the test must not pass
+by reopening `alpha-2` as the last board.
 
 ## Rules for every worker (read first)
 
