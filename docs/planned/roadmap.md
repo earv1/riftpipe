@@ -55,7 +55,9 @@ sense to do it, not strict priority.
      5 min while nothing new turns up); found peers go into the address lookup
      and `join_peers` — which also makes PeerBook ids dialable in `dht` mode.
      Native `MeshAddressLookup` supplies a newly learned relay URL to an existing
-     IP-only dial, without waiting for its handshake to time out.
+     IP-only dial, without waiting for its handshake to time out. It waits only
+     while a board backend is active and only during the quick retry window, so
+     a later dial can refresh other address lookup services.
    - **Backends:** pkarr relays over HTTP on both platforms (defaults
      `pkarr.pubky.app`, `relay.pkarr.org` — DHT-backed, not n0; `--pkarr-relay
      <url>|none`), plus — opt-in, native only — a client-only BitTorrent-DHT

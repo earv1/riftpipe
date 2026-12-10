@@ -302,6 +302,7 @@ impl Rendezvous {
             backends.len(),
             if cfg.direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
         );
+        let mut relay_updates = (!backends.is_empty()).then(|| lookup.start_relay_updates());
         let (want, mut want_rx) = unbounded_channel::<()>();
         let _ = want.send(());
         let rewant = want.clone();
@@ -370,6 +371,7 @@ impl Rendezvous {
                         match dht {
                             Some(dht) => {
                                 backends.push(Backend::Dht(dht));
+                                relay_updates.get_or_insert_with(|| lookup.start_relay_updates());
                                 eprintln!("[rendezvous] BitTorrent DHT ready (client-only)");
                                 let _ = rewant.send(());
                             }
@@ -434,6 +436,7 @@ impl Rendezvous {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{FutureExt, StreamExt};
     use iroh::address_lookup::AddressLookup;
     use iroh::endpoint::presets;
     use crate::net::pkarr_relay::LocalPkarrRelay;
@@ -637,7 +640,7 @@ mod tests {
         while ep.addr().addrs.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let lookup = MeshAddressLookup::new(true);
+        let lookup = MeshAddressLookup::default();
         let cfg = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![relay.url().into()]), ..Default::default() };
         let _r = Rendezvous::spawn(ep.clone(), lookup.clone(), sender, s, &cfg).expect("spawns");
         let deadline = std::time::Instant::now() + Duration::from_millis(VERIFY_DELAY_MS / 2);
@@ -656,7 +659,7 @@ mod tests {
             let cfg = DiscoveryConfig { mode, ..Default::default() };
             let ep = endpoint_builder(&cfg)
                 .relay_mode(iroh::RelayMode::Disabled)
-                .address_lookup(MeshAddressLookup::new(mode.uses_rendezvous()))
+                .address_lookup(MeshAddressLookup::default())
                 .bind()
                 .await
                 .expect("bind");
@@ -689,14 +692,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn spawn_is_none_in_n0_mode_or_without_relays() {
+    async fn no_relay_wait_in_n0_mode_or_without_a_board_backend() {
         let ep = local_endpoint().await;
         let gossip = iroh_gossip::Gossip::builder().spawn(ep.clone());
         let topic = gossip.subscribe(iroh_gossip::TopicId::from_bytes([7; 32]), vec![]).await.unwrap();
         let (sender, _receiver) = topic.split();
         let n0 = DiscoveryConfig::default();
-        assert!(Rendezvous::spawn(ep.clone(), MeshAddressLookup::new(false), sender.clone(), secret(), &n0).is_none());
+        assert!(Rendezvous::spawn(ep.clone(), MeshAddressLookup::default(), sender.clone(), secret(), &n0).is_none());
         let none = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), ..Default::default() };
-        assert!(Rendezvous::spawn(ep.clone(), MeshAddressLookup::new(true), sender, secret(), &none).is_none());
+        let lookup = MeshAddressLookup::default();
+        let lan = EndpointAddr::new(SecretKey::generate().public()).with_ip_addr("192.168.1.2:4242".parse().unwrap());
+        lookup.add_endpoint_addr(lan.clone());
+        assert!(Rendezvous::spawn(ep.clone(), lookup.clone(), sender, secret(), &none).is_none());
+        assert_eq!(lookup.resolve(lan.id).unwrap().count().now_or_never(), Some(1), "no producer: do not wait");
     }
 }

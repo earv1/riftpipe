@@ -491,7 +491,7 @@ impl MeshConn {
     pub async fn join_with(opts: JoinOpts) -> Result<MeshConn> {
         let JoinOpts { secret, bootstrap, secret_key, peers, discovery } = opts;
         // Seed the bootstrap address so we can dial it without waiting on discovery.
-        let lookup = MeshAddressLookup::new(discovery.mode.uses_rendezvous());
+        let lookup = MeshAddressLookup::default();
         let mut boot = Vec::new();
         if let Some(addr) = &bootstrap {
             boot.push(addr.id);
@@ -523,11 +523,15 @@ impl MeshConn {
             .accept(iroh_gossip::ALPN, gossip.clone())
             .spawn();
         let topic = gossip
-            .subscribe(topic_of(&secret), boot)
+            .subscribe(topic_of(&secret), vec![])
             .await
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
+        // Start the address producer before any bootstrap dials can resolve IP-only addresses.
         let rendezvous = Rendezvous::spawn(endpoint.clone(), lookup.clone(), sender.clone(), secret, &discovery);
+        if !boot.is_empty() {
+            sender.join_peers(boot).await.map_err(anyerr)?;
+        }
         let cipher = MeshCipher::from_secret(&secret);
         Ok(MeshConn {
             endpoint,
