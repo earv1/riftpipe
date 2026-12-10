@@ -55,6 +55,14 @@ const UDP_BIND_ADDRS: [&str; 2] = ["0.0.0.0:0", "[::]:0"];
 /// (tk_16d1e086: one such hang in webrtc-rs 0.17 on hal in ~3,500 runs).
 const CHANNEL_OPEN_DEADLINE: Duration = Duration::from_secs(15);
 
+/// How often [`Peer::wait_for_open_channel`] wakes the connection's driver between
+/// ICE connecting and the channel opening. webrtc-rs 0.21's driver sends what a
+/// handshake step queues while it handles events (the SCTP INIT once DTLS is
+/// connected, the channel's DCEP open once SCTP is) only when something next wakes
+/// it, and after ICE connects that is the keep-alive tick: about [`ICE_KEEPALIVE`]
+/// per step (webrtc-rs #986). Waking it this often instead holds each step to a few ms.
+const HANDSHAKE_WAKE_INTERVAL: Duration = Duration::from_millis(5);
+
 /// Signaling exchanged over the iroh link to broker the WebRTC channel.
 #[derive(Serialize, Deserialize)]
 enum Signal {
@@ -401,7 +409,8 @@ impl Peer {
 
     /// The data channel once it opens. Fails, naming the transport states it
     /// stalled in, when the connection fails or closes first, or when the channel
-    /// is still not open `deadline` after ICE connected.
+    /// is still not open `deadline` after ICE connected. From ICE connected until
+    /// then it wakes the connection's driver every [`HANDSHAKE_WAKE_INTERVAL`].
     async fn wait_for_open_channel(&mut self, deadline: Duration) -> Result<Arc<dyn DataChannel>> {
         let mut ice_connected = self.ice_connected.clone();
         let deadline_after_ice = async {
@@ -409,6 +418,17 @@ impl Peer {
                 std::future::pending::<()>().await;
             }
             tokio::time::sleep(deadline).await;
+        };
+        let (pc, mut ice_connected_for_wake) = (self.pc.clone(), self.ice_connected.clone());
+        let wake_driver_until_open = async move {
+            if ice_connected_for_wake.wait_for(|c| *c).await.is_ok() {
+                let mut tick = tokio::time::interval(HANDSHAKE_WAKE_INTERVAL);
+                loop {
+                    tick.tick().await;
+                    wake_driver(&*pc).await;
+                }
+            }
+            std::future::pending::<()>().await
         };
         let mut closed = self.closed.clone();
         let opened = tokio::select! {
@@ -423,6 +443,7 @@ impl Peer {
                 deadline.as_secs_f64(),
                 self.transport_states().await
             ))),
+            _ = wake_driver_until_open => unreachable!("waking the driver never ends"),
         };
         if opened.is_ok() {
             self.dtls_log.record(&*self.pc).await;
@@ -433,6 +454,15 @@ impl Peer {
     fn into_link(self, dc: Arc<dyn DataChannel>) -> WebrtcLink {
         WebrtcLink { _pc: self.pc, dc, inbound: self.inbound, closed: self.closed }
     }
+}
+
+/// Wake `pc`'s driver so it sends what its last event handling queued (webrtc-rs
+/// #986), changing nothing: of the connection's calls, only re-applying its own
+/// configuration reaches the driver and nothing else (it holds the ICE servers for
+/// the next gathering, and they are the same ones).
+async fn wake_driver(pc: &dyn PeerConnection) {
+    let configuration = pc.get_configuration().await;
+    let _ = pc.set_configuration(configuration).await;
 }
 
 /// Next inbound message; `None` once the link is dead and the queue is drained.
@@ -727,6 +757,37 @@ mod tests {
         answerer.pc.set_local_description(answer).await.unwrap();
         let answer = answerer.gathered_local_sdp().await.unwrap();
         offerer.pc.set_remote_description(RTCSessionDescription::answer(answer).unwrap()).await.unwrap();
+    }
+
+    /// The channel opens well within one ICE keep-alive interval of ICE connecting
+    /// on both sides. Without the driver wakes it waits for the keep-alive tick
+    /// twice (the SCTP INIT, then the channel's DCEP open; webrtc-rs #986), so it
+    /// opens more than [`ICE_KEEPALIVE`] after ICE connects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channel_opens_within_a_keepalive_interval_of_ice_connecting() {
+        let mut offerer = Peer::new(&SignalingPhases::default(), false).await.unwrap();
+        let mut answerer = Peer::new(&SignalingPhases::default(), true).await.unwrap();
+        let dc = offerer.pc.create_data_channel(CHANNEL_LABEL, None).await.unwrap();
+        pump_channel(dc, offerer.sinks.clone());
+        let mut ice_connected = offerer.ice_connected.clone();
+        let ice_connected_at = tokio::spawn(async move {
+            ice_connected.wait_for(|c| *c).await.unwrap();
+            std::time::Instant::now()
+        });
+        exchange_descriptions(&mut offerer, &mut answerer).await;
+
+        let (a, b) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                offerer.wait_for_open_channel(CHANNEL_OPEN_DEADLINE),
+                answerer.wait_for_open_channel(CHANNEL_OPEN_DEADLINE)
+            )
+        })
+        .await
+        .expect("both channels open");
+        let open_after_ice = ice_connected_at.await.unwrap().elapsed();
+        a.expect("offerer's channel opens");
+        b.expect("answerer's channel opens");
+        assert!(open_after_ice < ICE_KEEPALIVE, "channel open {open_after_ice:?} after ICE connected");
     }
 
     /// A connect whose data channel never reports open must fail once
