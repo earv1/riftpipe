@@ -197,6 +197,9 @@ try {
       if (!error?.includes("Synthetic board list seal failure")) throw new Error("the failed first seal was not reported");
       if (new URL(page.url()).hash !== `#${ticket}`) throw new Error("the failed seal removed the invite");
       if (await boardLink(page)) throw new Error("a failed seal opened the board");
+      if (await dialog.getByRole("textbox", { name: "Link", exact: true }).isEditable()) {
+        throw new Error("a route-bound retry let the user replace its invite");
+      }
       await dialog.getByRole("button", { name: "Add board" }).click();
       await drawerShows(page, "c1");
       if (params(page).get("b") !== "alpha") throw new Error("the failed seal left a board entry behind");

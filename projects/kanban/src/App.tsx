@@ -2203,12 +2203,14 @@ function AddBoardDialog(props: {
   onSwitch: (slug: string) => void;
   onCancel: () => void;
 }) {
+  const routeBound = props.request.resolve !== undefined;
   const [link, setLink] = createSignal(props.request.link);
   const [slug, setSlug] = createSignal(props.request.slug);
   const [error, setError] = createSignal(props.request.error ?? "");
   const [known, setKnown] = createSignal<string | null>(null);
   let labelEdited = false;
   const onLink = async (v: string) => {
+    if (routeBound) return;
     setLink(v);
     setError("");
     setKnown(null);
@@ -2235,7 +2237,7 @@ function AddBoardDialog(props: {
         <h3>Add a board</h3>
         <label>
           Link
-          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} onInput={(e) => void onLink(e.currentTarget.value)} />
+          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} readOnly={routeBound} onInput={(e) => void onLink(e.currentTarget.value)} />
         </label>
         <label>
           Label on this device
