@@ -1620,7 +1620,26 @@ impl Syncer {
                 return Ok(());
             }
         }
+        // When live text overrules a Delete, only its deletion metadata changes. Importing
+        // that update must not restart the retry budget for the same unmergeable deltas.
+        let same_live_text = committed.as_ref().is_some_and(|current| {
+            current.disk == record.disk
+                && matches!((&current.kind, &record.kind),
+                    (DurableKind::Text { ops: old } | DurableKind::TextReborn { ops: old, .. },
+                     DurableKind::Text { ops: new } | DurableKind::TextReborn { ops: new, .. })
+                    if !old.is_empty() && old == new)
+        });
+        let retry = same_live_text
+            .then(|| DraftResync { pending: self.resync.get(path).copied(), parked: self.parked.contains(path) });
         self.drop_live(path);
+        if let Some(DraftResync { pending, parked }) = retry {
+            if let Some(pending) = pending {
+                self.resync.insert(path.clone(), pending);
+            }
+            if parked {
+                self.parked.insert(path.clone());
+            }
+        }
         self.records.remove(path);
         self.tombs.remove(path);
         self.superseded.remove(path);
@@ -5635,6 +5654,66 @@ mod tests {
         peer.import_committed_text(intent.initial()).unwrap();
         assert!(peer.parked.contains(path), "same-tomb metadata import must not reset the budget");
         assert!(matches!(draft(&mut peer, bad()), TextDraft::Unchanged { replies } if replies.is_empty()));
+    }
+
+    #[test]
+    fn overruled_delete_import_keeps_live_resync_parked() {
+        const PATH: &str = "note.md";
+        let mut peer = Syncer::new("receiver");
+        let SyncMsg::TextDelta { ops, .. } = peer.local_text(PATH, "locally held\n").unwrap() else {
+            panic!("expected text seed");
+        };
+        let live = peer.durable(PATH).unwrap();
+        let DurableKind::Text { ops: live_ops } = &live.kind else { panic!("expected plain live text") };
+        let mut probe = EgWalkerText::new("remote editor");
+        assert!(probe.merge(&ops));
+        probe.edit_to("locally held\nmissing edit\n");
+        let missing = probe.version();
+        probe.edit_to("locally held\nmissing edit\nlater edit\n");
+        let bad = || SyncMsg::TextDelta {
+            path: PATH.into(),
+            ops: probe.encode_delta(&missing),
+            vv: probe.version_vector(),
+            origin: probe.origin(),
+        };
+        let mut rebirths = recovery::RebirthCounter::default();
+        let cuts = BTreeMap::new();
+        let mut draft = |peer: &mut Syncer, msg| {
+            peer.draft_text_with_resync(
+                PATH,
+                peer.committed_text_base(PATH),
+                DraftTextInput::Admitted(msg),
+                &cuts,
+                false,
+                [0; 16],
+                &mut rebirths,
+            )
+            .unwrap()
+        };
+        for _ in 0..=MAX_RESYNC_REQUESTS * RESYNC_FAILURES_PER_RETRY {
+            assert!(matches!(draft(&mut peer, bad()), TextDraft::Unchanged { .. }));
+        }
+        assert!(peer.parked.contains(PATH), "the live path starts parked");
+
+        let mut foreign = Syncer::new("foreign");
+        for (i, content) in ["different text", "different rebirth"].into_iter().enumerate() {
+            foreign.local_text(PATH, content).unwrap();
+            let delete = foreign.local_delete(PATH).unwrap();
+            let TextDraft::Planned(intent) = draft(&mut peer, delete) else { panic!("expected overruled Delete") };
+            let record = intent.initial();
+            let DurableKind::TextReborn { ops, past, .. } = &record.kind else {
+                panic!("expected live text with deletion metadata")
+            };
+            assert_eq!(ops, live_ops);
+            assert_eq!(record.disk, live.disk);
+            assert_eq!(past.len(), i + 1);
+            peer.import_committed_text(record).unwrap();
+            assert_eq!(peer.durable(PATH).as_ref(), Some(record));
+            assert!(
+                matches!(draft(&mut peer, bad()), TextDraft::Unchanged { replies } if replies.is_empty()),
+                "a failed merge after an overruled Delete must stay quiet"
+            );
+        }
     }
 
     /// `flood` restricted to the `online` peers (the rest are offline: they get nothing).
