@@ -54,9 +54,12 @@ HC_NAME="hal-check-$$-$RANDOM"
 trap 'docker --context hal rm -f "$HC_NAME" >/dev/null 2>&1 || true' INT TERM HUP EXIT
 hc_inner="$COPYX && cd /src && "
 if [ -n "${BUILDQ_DEADLINE:-}" ] && docker --context hal run --rm "$IMAGE" timeout --version >/dev/null 2>&1; then
-  hc_inner+="timeout -k 30 $(( BUILDQ_DEADLINE - $(date +%s) )) "
+  # bash -c, not the bare command string: `timeout` execs its first word directly, so a leading
+  # VAR=value (GATE_NETLOG=1 deploy/ci/gate.sh) or a shell construct (cd web && …) needs a shell to parse it.
+  hc_inner+="timeout -k 30 $(( BUILDQ_DEADLINE - $(date +%s) )) bash -c $(printf '%q' "$*")"
+else
+  hc_inner+="$*"
 fi
-hc_inner+="$*"
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | docker --context hal run --rm -i --init --name "$HC_NAME" \
   --shm-size=2g \
   ${HAL_NETWORK:+--network "$HAL_NETWORK"} \
