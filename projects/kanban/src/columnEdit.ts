@@ -103,3 +103,13 @@ export function replaceBoardColumns(text: string, columns: readonly string[]): s
   });
   return out.join("\n");
 }
+
+/** `cards` as the web app shows them on a board with `columns`: a card whose column isn't one of them (another
+ *  device added or moved it into a column a rename or remove then took away, or a rename stopped partway) sits
+ *  in the first column, with `lostColumn` naming the column its row still holds, so it shows (with a marker)
+ *  and can be moved. Every other card, and every card on a board with no columns, is as it was. The row is
+ *  not changed: the CLI and the core ops read the column it holds. */
+export function placeLostCards<C extends { column: string }>(cards: readonly C[], columns: readonly string[]): (C & { lostColumn?: string })[] {
+  const first = columns[0];
+  return cards.map((c) => (first === undefined || columns.includes(c.column) ? c : { ...c, column: first, lostColumn: c.column }));
+}

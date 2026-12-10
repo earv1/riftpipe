@@ -194,7 +194,9 @@ The web app edits columns by rewriting only the `- ` lines (`src/columnEdit.ts`)
 before the Done column, a renamed column's cards get the new `column` in their `row.toml`, and only an
 empty column can be removed. An edit that would change which column is Done (removing or renaming it,
 or, with no column named Done, moving the last one) is refused: that takes editing `board.md` by hand.
-Two devices editing columns at once merge as text; a column listed twice counts once.
+Two devices editing columns at once merge as text; a column listed twice counts once. A card whose
+`row.toml` names a column the board no longer has (another device put it there before a rename or remove
+reached it) shows in the web app's first column, marked, until it is moved; its row is not rewritten.
 
 ## Deletes
 

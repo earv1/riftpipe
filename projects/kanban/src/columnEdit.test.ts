@@ -6,6 +6,7 @@ import {
   cleanColumnName,
   MAX_COLUMN_NAME,
   moveColumnIn,
+  placeLostCards,
   removeColumnFrom,
   renameColumnIn,
   replaceBoardColumns,
@@ -84,4 +85,16 @@ Deno.test("checkDoneKept — an edit that changes which column is Done throws; a
   checkDoneKept(["Todo", "Done"], ["Todo", "Review", "Done"]);
   checkDoneKept(["Todo", "Review", "Done"], ["Todo", "Done"]);
   checkDoneKept([], ["Todo"]);
+});
+
+Deno.test("placeLostCards — a card in a column the board lacks shows in the first one, naming its own", () => {
+  const cards = [{ id: "a", column: "Doing" }, { id: "b", column: "Todo" }];
+  assert.deepEqual(placeLostCards(cards, ["Todo", "In progress", "Done"]), [
+    { id: "a", column: "Todo", lostColumn: "Doing" },
+    { id: "b", column: "Todo" },
+  ]);
+  // Every column known, or no columns at all: unchanged.
+  assert.deepEqual(placeLostCards(cards, ["Todo", "Doing"]), cards);
+  assert.deepEqual(placeLostCards(cards, []), cards);
+  assert.deepEqual(cards[0], { id: "a", column: "Doing" });
 });

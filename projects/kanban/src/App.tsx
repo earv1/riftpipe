@@ -71,6 +71,7 @@ import {
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
+import { placeLostCards } from "./columnEdit.ts";
 import {
   columnFilterLabel,
   filterSearch,
@@ -121,7 +122,8 @@ import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } fro
 /** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
  *  key. `readonly`: another board's card, read from its local copy (only the live board is
  *  open for changes). */
-type ProjCard = Card & { project: string; key: string; readonly: boolean };
+/** A card as the board shows it; `lostColumn`: the column its row holds, gone from its board (`placeLostCards`). */
+type ProjCard = Card & { project: string; key: string; readonly: boolean; lostColumn?: string };
 
 /** The ws transport's live board: a signaling room, not on the board list. */
 const WS_BOARD = "board";
@@ -438,7 +440,7 @@ export function App() {
       setBoard(
         "cards",
         reconcile(
-          boards.flatMap((b) => b.cards.map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
+          boards.flatMap((b) => placeLostCards(b.cards, b.columns).map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
           { key: "key" },
         ),
       );
@@ -995,7 +997,7 @@ export function App() {
   const moveToColumn = async (key: string, col: string) => {
     if (readOnly()) return;
     const card = board.cards.find((c) => c.key === key);
-    if (!card || card.readonly || card.column === col) return;
+    if (!card || card.readonly || (card.column === col && card.lostColumn === undefined)) return;
     if (!(board.colsOf[card.project] ?? []).includes(col)) {
       alert(`“${projectTitle(card.project)}” has no “${col}” column — the card stays in “${card.column}”.`);
       return;
@@ -1737,6 +1739,13 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <Show when={card.lostColumn}>
+                        {(lost) => (
+                          <div class="lost-column" title="Renamed or removed while this card was in it: move the card to a column">
+                            column “{lost()}” no longer exists
+                          </div>
+                        )}
+                      </Show>
                       <Show when={isDoingColumn(card.column) ? card.worker : undefined}>
                         {(w) => {
                           const last = createMemo(() => lastActivity(w(), card.id, historyEvents()));
