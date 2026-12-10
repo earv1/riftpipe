@@ -1409,11 +1409,18 @@ fn land(
     a: Applied,
 ) -> Vec<SyncMsg> {
     if let Some(Change::Write { path, bytes }) = &a.change {
-        sy.borrow_mut().prepare_compensation_write(path, bytes);
         let pending = sy.borrow().has_pending_compensation(path);
-        if pending && !persist_late(topic, sy) {
-            hold_late_write(topic, path.clone(), None);
-            return Vec::new();
+        if pending {
+            if crate::opfs::write_queued(topic, path) {
+                // Don't replace the fingerprint for a file whose write is still in flight.
+                hold_late_write(topic, path.clone(), None);
+                return Vec::new();
+            }
+            sy.borrow_mut().prepare_compensation_write(path, bytes);
+            if !persist_late(topic, sy) {
+                hold_late_write(topic, path.clone(), None);
+                return Vec::new();
+            }
         }
     }
     if let Some(c) = a.change {
@@ -1434,6 +1441,11 @@ fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applie
         s.is_compensator().then(|| s.text_edit_base(path)).flatten()
     });
     let mut a = sy.borrow_mut().receive(msg);
+    if let Some(path) = a.save.as_ref().filter(|p| sy.borrow().has_pending_compensation(p) && crate::opfs::write_queued(topic, p)) {
+        hold_late_write(topic, path.clone(), base);
+        persist_late(topic, sy);
+        return Vec::new();
+    }
     if !persist_late(topic, sy) {
         if let Some(path) = a.save.as_ref().filter(|p| late_write_held(topic, p) || sy.borrow().has_pending_compensation(p)) {
             hold_late_write(topic, path.clone(), base);
@@ -1442,11 +1454,17 @@ fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applie
         a.replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
         return vec![a];
     }
-    let held = LATE_HELD.with(|h| h.borrow_mut().remove(&topic)).unwrap_or_default();
-    let mut out: Vec<_> = held.keys().map(|path| sy.borrow().current_text_write(path)).collect();
-    if a.save.as_ref().is_none_or(|path| !held.contains_key(path)) {
+    let held = LATE_HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        let Some(paths) = h.get_mut(&topic) else { return Vec::new() };
+        let ready: Vec<_> = paths.keys().filter(|path| !crate::opfs::write_queued(topic, path)).cloned().collect();
+        for path in &ready { paths.remove(path); }
+        ready
+    });
+    let mut out: Vec<_> = held.iter().map(|path| sy.borrow().current_text_write(path)).collect();
+    if a.save.as_ref().is_none_or(|path| !held.contains(path) && !late_write_held(topic, path)) {
         a.replies.retain(|m| m.path().is_none_or(|p| {
-            !held.contains_key(p) && (a.save.as_deref() == Some(p) || !late_write_blocked(topic, &sy.borrow(), p))
+            !held.iter().any(|path| path == p) && (a.save.as_deref() == Some(p) || !late_write_blocked(topic, &sy.borrow(), p))
         }));
         out.push(a);
     }

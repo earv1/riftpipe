@@ -51,8 +51,8 @@ pub struct PendingComp {
     /// The compensating doc's agent and the seq of its first compensating op.
     pub agent: String,
     pub seq: u64,
-    /// [`content_fingerprint`] of the text right after the compensation: a restore that took the
-    /// compensated FILE in as a fresh local edit (the record write was lost) still matches it.
+    /// Fingerprint of the planned file write, including later edits that share that write.
+    /// If the file landed but its record did not, a restore still matches those bytes.
     pub content: [u8; 32],
     /// `held[path]` right after the compensation: the device's ops it accounted for.
     pub ends: BTreeMap<String, u64>,

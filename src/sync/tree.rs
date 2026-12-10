@@ -1636,7 +1636,8 @@ impl TreePeer {
     /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry.
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
         self.syncer.prepare_compensation_write(&path, &bytes);
-        if self.syncer.has_pending_compensation(&path) && !self.persist_late(dir) {
+        let compensating = self.syncer.has_pending_compensation(&path);
+        if compensating && !self.persist_late(dir) {
             self.late_held_writes.entry(path).or_default();
             return;
         }
@@ -1644,7 +1645,23 @@ impl TreePeer {
         if let Some(parent) = full.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match std::fs::write(&full, &bytes) {
+        let result = if compensating {
+            // A write that runs out of space must not truncate the user's existing file.
+            let tmp = self.records_dir(dir).join(format!("{}.file.tmp", record_name(&path)));
+            let result = std::fs::write(&tmp, &bytes).and_then(|()| {
+                if let Ok(meta) = std::fs::metadata(&full) {
+                    std::fs::set_permissions(&tmp, meta.permissions())?;
+                }
+                std::fs::rename(&tmp, &full)
+            });
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            result
+        } else {
+            std::fs::write(&full, &bytes)
+        };
+        match result {
             Ok(()) => {
                 self.seen.insert(path.clone(), *blake3::hash(&bytes).as_bytes());
                 self.save_record(dir, &path);
@@ -1652,7 +1669,7 @@ impl TreePeer {
             }
             Err(e) => {
                 eprintln!("[sync] writing {path} failed: {e} — retrying on the next message");
-                if self.syncer.has_pending_compensation(&path) {
+                if compensating {
                     self.late_held_writes.entry(path).or_default();
                 } else {
                     self.failed_writes.insert(path, bytes);
