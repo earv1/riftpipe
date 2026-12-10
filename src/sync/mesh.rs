@@ -831,12 +831,23 @@ pub async fn run(
     // Last-written `.riftpipe-auth.json` snapshot (unstamped), so we rewrite the
     // file only when it changed.
     let mut last_state = String::new();
+    // `.riftpipe-sync.json`: neighbors, last peer, held edits. The tracker holds the peer lock for
+    // the session and saves at once, before the slow `seed`, so a reader that sees the lock held
+    // never reads the previous session's file. Rewritten only when a field changes, and once more
+    // (state "stopped") when this loop ends, however it ends (Drop), before the lock goes.
+    let mut sync = crate::sync::status::SyncTracker::start(
+        dir,
+        crate::sync::control::lock_peer(dir),
+        crate::sync::control::unix_now_secs(),
+        book.seen().into_iter().max().unwrap_or(0),
+        peer.write_block(),
+    );
+    sync.save();
     // The snapshot describes THIS session: remove it however the loop ends
     // (signal, gossip stream end, error), so `riftpipe requests|members|approve`
     // don't read a dead peer's state. A crash leaves it behind, but also drops the
     // peer lock, which is how the CLI tells the leftover from a live peer.
-    let _peer_lock = crate::sync::control::lock_peer(dir); // dropped after the guard
-    let _state_guard = StateFileGuard(dir.to_path_buf());
+    let _state_guard = StateFileGuard(dir.to_path_buf()); // dropped before the tracker and its lock
 
     // Files that predate the session must be in the syncer BEFORE any
     // NeighborUp, or the full_state() catch-up broadcasts an empty tree
@@ -855,16 +866,8 @@ pub async fn run(
     } else {
         sync_state(peer, dir, &mut last_state);
     }
-
-    // `.riftpipe-sync.json`: neighbors, last peer, held edits. Rewritten only when one of them
-    // changes, and once more (state "stopped") when this loop ends, however it ends (Drop) —
-    // declared after `_peer_lock`, so it's written while the lock is still held.
-    let mut sync = crate::sync::status::SyncTracker::start(
-        dir,
-        crate::sync::control::unix_now_secs(),
-        book.seen().into_iter().max().unwrap_or(0),
-        peer.write_block(),
-    );
+    // `startup` may have minted the key or restored this device's trust.
+    sync.set_blocked(peer.write_block());
     sync.save();
 
     // Backoff re-dial of the bootstrap + remembered peers on total neighbor
