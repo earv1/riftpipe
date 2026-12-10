@@ -4290,7 +4290,8 @@ mod tests {
         std::fs::write(da.join(".site"), "site-a\n").unwrap();
         std::fs::write(da.join("tickets/.hidden"), "shh\n").unwrap();
         // riftpipe's own machine-local files, e.g. the peer lock and the auth state snapshot.
-        let lock = crate::sync::control::lock_peer(&da).expect("free lock");
+        let lock_name = crate::sync::control::PEER_LOCK_FILE;
+        std::fs::write(da.join(lock_name), "A's local lock\n").unwrap();
         std::fs::write(da.join(crate::sync::control::STATE_FILE), "{}\n").unwrap();
         std::fs::write(da.join(crate::sync::mesh::ENDPOINT_KEY_FILE), "00".repeat(32)).unwrap();
         std::fs::write(da.join(crate::sync::status::SYNC_FILE), "{}\n").unwrap();
@@ -4313,11 +4314,10 @@ mod tests {
 
         assert!(!db.join(".site").exists(), "top-level .site must never sync");
         assert!(!db.join("tickets/.hidden").exists(), "nested dotfile must never sync");
-        assert!(!db.join(".riftpipe-peer.lock").exists(), "the peer lock must never sync");
+        assert_eq!(std::fs::read(db.join(lock_name)).unwrap(), b"", "B creates its own lock without syncing A's");
         assert!(!db.join(".riftpipe-auth.json").exists(), "the auth snapshot must never sync");
         assert!(!db.join(".riftpipe-endpoint").exists(), "a joiner's endpoint key must never sync");
         assert!(!db.join(".riftpipe-sync.json").exists(), "the sync file must never sync");
-        drop(lock);
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();
     }
