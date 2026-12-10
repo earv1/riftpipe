@@ -377,11 +377,16 @@ over riftpipe's wasm file API). What remains:
   the transport never reports a close, and every heartbeat (5s) opens with a
   `Version` frame so an idle-but-alive, empty workspace still proves it's
   there. The WebRTC transport also now surfaces death directly: a data
-  channel's `on_close` and the peer connection reaching
+  channel's close (`DataChannelEvent::OnClose`) and the peer connection reaching
   Failed/Closed both latch recv to end in `None` (link EOF), and ICE
   timeouts are tightened (disconnected 3s / failed 7s / keepalive 1s, down
   from webrtc-rs's 5s/25s/2s defaults) so a vanished direct peer is detected
-  faster at the transport layer too.
+  faster at the transport layer too. The transport is on webrtc-rs 0.21.3
+  (tk_96205e6e, up from 0.17.3, whose DTLS/SCTP setup stalled after ICE in
+  ~1/3,500 connects). One upstream cost remains: the data channel opens
+  ~2.2 s into a connect, because it waits for the 1 s ICE keep-alive ticks
+  (webrtc-rs #986). A connect that still has no open channel 15 s after ICE
+  connected fails, naming the ICE/DTLS/SCTP states (`CHANNEL_OPEN_DEADLINE`).
 - **Folder deletes sync** — *done.* `riftpipe_core::sync::SyncMsg` gained an
   APPENDED `StratDelete { path, ids, seen }` variant (wire index 7;
   `PROTOCOL_VERSION` 3 → 4 — one bump shared with the epoch-key mesh seal —

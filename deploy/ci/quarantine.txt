@@ -3,5 +3,4 @@
 # marks it READY.
 # Whitespace-separated: kind (rust|e2e), nextest binary id (rust) or - (e2e), test name or e2e spec, card.
 e2e   -               subtasks                                                     tk_678c1b35
-rust  riftpipe::networking  native_peers_bridge_via_signaling_server               tk_16d1e086
 rust  riftpipe::dht_real  direct_dht_round_trips_a_board_record               tk_e60a9fab
