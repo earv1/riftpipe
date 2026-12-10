@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createRenderer, escapeHtml, fenceLang, type MarkdownPlugin } from "./markdown.ts";
+import { createRenderer, escapeHtml, fenceLang, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
 
 Deno.test("basic markdown formatting, line breaks, and GFM tables", () => {
   const r = createRenderer([]);
@@ -110,4 +110,104 @@ Deno.test("image plugins: attachment placeholder, first non-null wins, duplicate
   assert.match(rTwo("![a](x.png)"), /data-md="first" data-attachment="one\.png"/);
 
   assert.throws(() => createRenderer([att, { name: "attachment" }]));
+});
+
+Deno.test("task items render as disabled checkboxes numbered in order; code, empty boxes and plain items stay text", () => {
+  const r = createRenderer([]);
+  const out = r("- [ ] a **b**\n- [x] done\n  - [X] nested\n1. [ ] ordered\n\n```\n- [ ] fenced\n```\n\n- [ ]\n- plain\n- [ ] <b>x</b>");
+  const boxes = [...out.matchAll(/<input type="checkbox" class="md-task-box" data-task="(\d)"( checked)? disabled>/g)];
+  assert.deepEqual(boxes.map((m) => [m[1], m[2] === " checked"]), [["0", false], ["1", true], ["2", true], ["3", false], ["4", false]]);
+  assert.match(out, /<li class="md-task"><input [^>]*data-task="0" disabled> a <strong>b<\/strong><\/li>/);
+  assert.match(out, /<pre><code>- \[ \] fenced/);
+  assert.match(out, /<li>\[ \]<\/li>/);
+  assert.match(out, /<li>plain<\/li>/);
+  // The item's own text stays escaped.
+  assert.match(out, /data-task="4" disabled> &lt;b&gt;x&lt;\/b&gt;/);
+  assert.equal(r("no tasks [ ] here").includes("<input"), false);
+});
+
+Deno.test("the first Subtasks heading is marked; sourceLines marks blocks with their first line", () => {
+  const out = createRenderer([])("## Subtasks\n\n- [ ] a\n\n### subtasks");
+  assert.match(out, /<h2 class="md-subtasks-heading">Subtasks<\/h2>/);
+  assert.match(out, /<h3>subtasks<\/h3>/);
+  assert.equal(out.includes("data-line"), false);
+  const lines = createRenderer([], { sourceLines: true })("# T\n\npara\n\n- item");
+  assert.match(lines, /<h1 data-line="0">T<\/h1>/);
+  assert.match(lines, /<p data-line="2">para<\/p>/);
+  assert.match(lines, /<li data-line="4">item<\/li>/);
+});
+
+Deno.test("sourceCaret — after the text before the click, else before the text after it, else the block start", () => {
+  const src = "# Title\n\nSome **bold** text here\n\n- item one";
+  assert.equal(sourceCaret(src, 2, "So", "me "), src.indexOf("me "));
+  assert.equal(sourceCaret(src, 2, " te", "xt here"), src.indexOf("xt here"));
+  assert.equal(sourceCaret(src, 2, "", "bold"), src.indexOf("bold"));
+  assert.equal(sourceCaret(src, 4, "item", " one"), src.indexOf(" one"));
+  // Searched from the block's line, not from the top.
+  assert.equal(sourceCaret("a x\n\na x", 2, "a", " x"), 6);
+  assert.equal(sourceCaret(src, 2, "zzz", "qqq"), src.indexOf("Some"));
+  assert.equal(sourceCaret(src, 99, "a", ""), src.length);
+  // Lines end at CRLF, a lone CR or LF, as markdown-it's line numbers count them.
+  for (const eol of ["\r\n", "\r"]) {
+    const text = ["# Title", "", "Some text", "", "- item one"].join(eol);
+    assert.equal(sourceCaret(text, 4, "item", " one"), text.indexOf(" one"), JSON.stringify(eol));
+    assert.equal(sourceCaret(text, 2, "zzz", "qqq"), text.indexOf("Some"), JSON.stringify(eol));
+  }
+});
+
+Deno.test("artifact links — a card id becomes a card link anywhere in text, never in code or inside a link", () => {
+  const r = createRenderer([]);
+  assert.equal(r("see tk_1b2c3d4e."), '<p>see <a class="md-card-link" data-card="tk_1b2c3d4e">tk_1b2c3d4e</a>.</p>\n');
+  assert.match(r("- Ticket: tk_91ba9229 (links)"), /<li>Ticket: <a class="md-card-link" data-card="tk_91ba9229">tk_91ba9229<\/a> \(links\)<\/li>/);
+  assert.match(r("# Blocked by tk_00000001"), /<h1>Blocked by <a class="md-card-link" data-card="tk_00000001">/);
+  // Not an id: wrong length, upper case, part of a word.
+  for (const no of ["tk_1234567", "tk_123456789", "tk_ABCDEF12", "xtk_12345678", "tk_12345678x"]) {
+    assert.equal(r(no).includes("md-card-link"), false, no);
+  }
+  // Code spans and blocks stay code.
+  assert.equal(r("`tk_1b2c3d4e`"), "<p><code>tk_1b2c3d4e</code></p>\n");
+  assert.equal(r("```\ntk_1b2c3d4e\n```").includes("md-card-link"), false);
+  assert.equal(r("    tk_1b2c3d4e").includes("md-card-link"), false);
+  // Inside a link's text it stays that link's text.
+  assert.equal(r("[tk_1b2c3d4e](https://example.com)").includes("md-card-link"), false);
+});
+
+Deno.test("artifact links — with the board's repo, PR #n and a Code: line's commit hashes link to GitHub", () => {
+  const r = createRenderer([]);
+  const env = { repo: "earv1/riftpipe" };
+  const pr = r("Fixed in PR #123, see PR#7.", env);
+  assert.match(pr, /PR <a href="https:\/\/github\.com\/earv1\/riftpipe\/pull\/123" target="_blank" rel="noopener noreferrer nofollow">#123<\/a>/);
+  assert.match(pr, /PR<a href="https:\/\/github\.com\/earv1\/riftpipe\/pull\/7"/);
+  // A bare #123 (no PR before it) is left alone.
+  assert.equal(r("issue #123", env).includes("<a"), false);
+
+  const code = r("## Artifacts\n- Code: src/App.tsx (2b83f78, c21a11b4f00d)\n- Doc: deadbee 1234abc\n", env);
+  assert.match(code, /<a href="https:\/\/github\.com\/earv1\/riftpipe\/commit\/2b83f78"[^>]*>2b83f78<\/a>/);
+  assert.match(code, /<a href="https:\/\/github\.com\/earv1\/riftpipe\/commit\/c21a11b4f00d"/);
+  // Not on a Code: line, so not a commit.
+  assert.equal(code.includes("commit/1234abc"), false);
+  // A Code: line inside a paragraph's soft break counts per line.
+  const lines = r("Code: abc1234\nNotes: def5678", env);
+  assert.match(lines, /commit\/abc1234/);
+  assert.equal(lines.includes("commit/def5678"), false);
+  // A code span across lines makes no break token: the lines after it still count right.
+  for (const [src, yes, no] of [
+    ["Notes: `a\nb` x\nCode: abc1234\nDoc: def5678", "abc1234", "def5678"],
+    ["Notes: `a\nb` `c\nd` x\nCode: abc1234\nDoc: def5678", "abc1234", "def5678"],
+    ["Notes: ``a\n`b`` x\r\nCode: abc1234\r\nDoc: def5678", "abc1234", "def5678"],
+  ]) {
+    const out = r(src, env);
+    assert.match(out, new RegExp(`commit/${yes}`), src);
+    assert.equal(out.includes(`commit/${no}`), false, src);
+  }
+  // An all-letter hex word, too short or too long a run, or code: not a commit.
+  for (const no of ["Code: defaced", "Code: abc123", "Code: " + "a1".repeat(21), "Code: `abc1234`"]) {
+    assert.equal(r(no, env).includes("/commit/"), false, no);
+  }
+  // Without a (valid) repo nothing links to GitHub; card ids still link.
+  for (const bad of [{}, { repo: null }, { repo: "not a repo" }, { repo: "javascript:alert(1)//x" }]) {
+    const out = r("PR #1\n\nCode: abc1234 tk_1b2c3d4e", bad);
+    assert.equal(out.includes("github.com"), false);
+    assert.match(out, /md-card-link/);
+  }
 });

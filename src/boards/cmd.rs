@@ -12,6 +12,7 @@ use crate::boards::list::{
 use crate::boards::meta::{clean_name, read_name, write_name_if_absent};
 use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
 use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE};
+use crate::sync::status::{read_sync_status, SyncStatus};
 
 pub const RUN_STATUS_FILE: &str = "boards-run.json";
 /// Locked by `boards run` for its whole life (`control::hold_lock`), next to [`RUN_STATUS_FILE`]:
@@ -735,14 +736,50 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
     if !crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE)) {
         eprintln!("stale — boards run isn't running (pid {} exited)", status.pid);
     }
+    // Each listed board's link, from its dir's `.riftpipe-sync.json` (none when it has no file) and
+    // whether a peer still holds the dir's lock.
+    let dirs: BTreeMap<String, PathBuf> = BoardList::load(&list_path())
+        .map(|l| l.boards.into_iter().map(|e| (e.slug, e.dir)).collect())
+        .unwrap_or_default();
     for (slug, b) in &status.boards {
         let since_ago = now.saturating_sub(b.since);
+        let link = dirs
+            .get(slug)
+            .and_then(|d| Some((read_sync_status(d)?, crate::sync::control::peer_running(d))))
+            .map(|(s, running)| format!(" — {}", link_summary(&s, running, now)))
+            .unwrap_or_default();
         match &b.error {
-            Some(err) => println!("{:<20} {} since {}s, error: {err}", slug, b.state, since_ago),
-            None => println!("{:<20} {} since {}s", slug, b.state, since_ago),
+            Some(err) => println!("{:<20} {} since {}s, error: {err}{link}", slug, b.state, since_ago),
+            None => println!("{:<20} {} since {}s{link}", slug, b.state, since_ago),
         }
     }
     0
+}
+
+/// One board's link as `boards status` prints it, from its `.riftpipe-sync.json` (`sync::status`)
+/// and whether its peer still runs (`running`: it holds the dir's peer lock). A killed peer's file
+/// may still say connected; it had a peer until at least `connected_since` then.
+pub fn link_summary(s: &SyncStatus, running: bool, now: u64) -> String {
+    if !running {
+        let last = s.last_peer_at.max(s.connected_since.filter(|_| s.peers > 0));
+        return match last {
+            Some(t) => format!("not running, last synced {}s ago", now.saturating_sub(t)),
+            None => "not running, never synced".to_string(),
+        };
+    }
+    let mut out = if s.peers > 0 {
+        let since = s.connected_since.map(|t| format!(" for {}s", now.saturating_sub(t))).unwrap_or_default();
+        format!("connected to {} peer{}{since}", s.peers, if s.peers == 1 { "" } else { "s" })
+    } else {
+        match s.last_peer_at {
+            Some(t) => format!("no peer connected, last synced {}s ago", now.saturating_sub(t)),
+            None => "no peer connected, never synced".to_string(),
+        }
+    };
+    if let Some(b) = &s.blocked {
+        out.push_str(&format!("; local edits held ({b})"));
+    }
+    out
 }
 
 /// `alive [<dir|slug>]`: exit 0 iff a live process holds the lock — `boards run`'s
@@ -946,6 +983,30 @@ mod tests {
         assert_eq!((on_disk.ts, on_disk.pid, on_disk.boards["a"].since), (110, std::process::id(), 103));
         assert!(!dir.join(format!("{RUN_STATUS_FILE}.tmp")).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_summary_says_peers_or_last_sync_and_held_edits() {
+        let s = SyncStatus {
+            version: 1,
+            pid: 1,
+            state: "connected".into(),
+            since: 100,
+            peers: 1,
+            connected_since: Some(100),
+            last_peer_at: None,
+            blocked: None,
+        };
+        assert_eq!(link_summary(&s, true, 130), "connected to 1 peer for 30s");
+        assert_eq!(link_summary(&s, false, 130), "not running, last synced 30s ago", "killed while connected");
+        let s = SyncStatus { peers: 3, ..s };
+        assert_eq!(link_summary(&s, true, 130), "connected to 3 peers for 30s");
+        let s = SyncStatus { state: "reconnecting".into(), peers: 0, connected_since: None, last_peer_at: Some(70), ..s };
+        assert_eq!(link_summary(&s, true, 130), "no peer connected, last synced 60s ago");
+        assert_eq!(link_summary(&s, false, 130), "not running, last synced 60s ago");
+        let s = SyncStatus { last_peer_at: None, blocked: Some("not-approved".into()), ..s };
+        assert_eq!(link_summary(&s, true, 130), "no peer connected, never synced; local edits held (not-approved)");
+        assert_eq!(link_summary(&s, false, 130), "not running, never synced");
     }
 
     /// A peer holding the dir's lock is running, with or without a state file; a state file

@@ -48,8 +48,13 @@ try {
   watchPage(a, "A", aLines);
   await a.goto(url, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
-  const href = await a.evaluate(() => location.href);
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
+  const href = await a.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
+  // The invite keeps how to find the board: C, opening it, looks it up the DHT way too.
+  const inv = new URL(href);
+  if (inv.searchParams.get("discovery") !== "dht" || inv.searchParams.get("pkarr") !== RELAY) {
+    throw new Error(`the invite lost ?discovery=dht&pkarr=: ${href.slice(0, 120)}`);
+  }
   console.log("share link:", href.slice(0, 90) + "...");
 
   console.log(`spawning: ${BIN} connect <href> ${NDIR} --discovery dht --pkarr-relay ${RELAY}`);

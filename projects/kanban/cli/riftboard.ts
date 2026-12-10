@@ -4,13 +4,19 @@
 import { createBoard } from "../src/boardCore.ts";
 import { BOARD_NAME_FILE } from "../src/boardName.ts";
 import { cleanTags, normalizeTag, UNGROOMED } from "../src/tags.ts";
+import { cleanAssignee, EVERYONE } from "../src/assignee.ts";
 import { appendSection, type Card } from "../src/boardFormat.ts";
 import { appendImageLink, isInlineImageName } from "../src/attachments.ts";
+import { addSubtask, findSubtask, parseSubtasks, setSubtaskDone } from "../src/subtasks.ts";
 import { type CardRow, cardJson, filterCards, formatCardLine, type Filter, sortCards, type SortBy } from "./query.ts";
 import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvents.ts";
 import { denoFs } from "./denoFs.ts";
-import { resolveConfig } from "./config.ts";
-import { boardListPath, parseBoardList } from "./boardList.ts";
+import { DEFAULT_WEB_URL, resolveConfig } from "./config.ts";
+import { cardShareLink } from "../src/projects.ts";
+import { boardFingerprint } from "../src/boardList.ts";
+import { boardTopic } from "./boardTopic.ts";
+import { boardListPath, parseBoardList, riftpipeConfigDir } from "./boardList.ts";
+import { describeSync, readSyncInputs, type SyncReport, syncJson, syncLine, syncSummary } from "./syncState.ts";
 
 export interface Io {
   env: Record<string, string | undefined>;
@@ -27,26 +33,35 @@ const USAGE = `riftboard — kanban CLI for coding agents (works on local, riftp
 usage: riftboard [--dir <boards>] [--author <name>] [--json] <command> …
 
 read:
-  boards                                  the boards on this device, by name
+  boards                                  the boards on this device, by name, with their sync state
   list [<board>…|--all] [filters] [--sort board|position|updated|title] [--desc] [--limit N]
        filters (all combine): --column C (repeat = any of)  --tag T / --no-tag T (repeat = all of)
-                              --open | --done   --groomed (= --no-tag ungroomed) | --ungroomed
-  show <board> <id>                       a card with its description and comments
-write (need --author / RIFTBOARD_AUTHOR):
+                              --open | --done (--done adds archived cards)   --groomed (= --no-tag ungroomed) | --ungroomed
+                              --assignee NAME (repeat = any of; exact name, e.g. a board name or ${EVERYONE})
+  show <board> <id>                       a card with its description and comments (an archived one too)
+  subtask <board> <id>                    the card's subtasks (task items - [ ] / - [x]), numbered
+  link <board> <id>                       the card's link in the web app (names the board by slug and fingerprint; opens on devices that have the board; holds no secret)
+write (need --author / RIFTBOARD_AUTHOR; each ends with one line on stderr: "sync: connected …" or "saved here; not synced yet: <why>"):
   create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
-         [--add-tag T]… [--groomed]       new card; tagged #ungroomed unless --groomed
+         [--add-tag T]… [--groomed] [--assign NAME]   new card; tagged #ungroomed unless --groomed
   edit <board> <id> [--title T] [--description D | --description-file F | --description-stdin]
          [--append TEXT | --append-file F | --append-stdin] [--section HEADING]
          [--add-tag T]… [--remove-tag T]… [--groomed | --ungroomed] [--column C] [--done | --open]
+         [--assign NAME | --unassign]
+       assign: one assignee per card, any name — a board on this device (the project), ${EVERYONE}, or a session name
   move <board> <id> <column>
-  done <board> <id>     reopen <board> <id>
+  done <board> <id>     reopen <board> <id>   move into the Done column / from it (or from the archive) to the first other column
   tag <board> <id> <tag>…     untag <board> <id> <tag>…
   comment <board> <id> (<text> | --file F | --stdin)
+  subtask <board> <id> add <text>         add an open subtask at the end of the description's ## Subtasks (made if missing)
+  subtask <board> <id> done|undo <n|text> tick / untick subtask n (1-based) or the one whose text matches
   attach <board> <id> <file> [--name N] [--no-link]   copy a file into the card's attachments; an image (png/jpg/gif/webp) is also shown at the end of the description
   rename <board> --name N                 change a board's name (synced: every device sees it)
+  archive <board> [<id>]                  move every card in the Done column (or just <id>, which must be done) to the board's archive
 
 dir:    the folder holding one folder per board: --dir, else $RIFTBOARD_DIR, else \`dir\` in ~/.config/riftboard/config.toml, else ~/boards. Boards on riftpipe's list (~/.config/riftpipe/boards.toml) are found wherever they live.
-author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file`;
+author: --author, else $RIFTBOARD_AUTHOR, else \`author\` in the config file
+web:    the web app links open on: $RIFTBOARD_WEB_URL, else \`web_url\` in the config file, else ${DEFAULT_WEB_URL}`;
 
 function printUsage(out: (s: string) => void): void {
   for (const line of USAGE.split("\n")) out(line);
@@ -71,6 +86,9 @@ interface Flags {
   noTag: string[];
   addTag: string[];
   removeTag: string[];
+  assign?: string;
+  assignee: string[];
+  unassign: boolean;
   json: boolean;
   all: boolean;
   done: boolean;
@@ -103,6 +121,9 @@ const FLAG_KEY: Record<string, keyof Flags> = {
   section: "section",
   "add-tag": "addTag",
   "remove-tag": "removeTag",
+  assign: "assign",
+  assignee: "assignee",
+  unassign: "unassign",
   file: "file",
   json: "json",
   all: "all",
@@ -117,7 +138,7 @@ const FLAG_KEY: Record<string, keyof Flags> = {
   "no-link": "noLink",
   help: "help",
 };
-const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag"]);
+const REPEATABLE_FLAGS = new Set(["column", "tag", "no-tag", "add-tag", "remove-tag", "assignee"]);
 const VALUE_FLAGS = new Set([
   "dir",
   "author",
@@ -136,6 +157,8 @@ const VALUE_FLAGS = new Set([
   "section",
   "add-tag",
   "remove-tag",
+  "assign",
+  "assignee",
   "file",
 ]);
 const BOOL_FLAGS = new Set([
@@ -145,6 +168,7 @@ const BOOL_FLAGS = new Set([
   "open",
   "groomed",
   "ungroomed",
+  "unassign",
   "desc",
   "description-stdin",
   "append-stdin",
@@ -160,6 +184,8 @@ function newFlags(): Flags {
     noTag: [],
     addTag: [],
     removeTag: [],
+    assignee: [],
+    unassign: false,
     json: false,
     all: false,
     done: false,
@@ -203,14 +229,27 @@ function parseArgs(argv: string[]): { flags: Flags; positional: string[] } | { u
 
 class UsageError extends Error {}
 
+/** Commands that write a board (`rest[0]` is the board); each ends with a sync line on stderr.
+ *  `subtask` writes only with an action. */
+const WRITE_COMMANDS = new Set(["create", "edit", "move", "done", "reopen", "tag", "untag", "comment", "attach", "rename", "archive"]);
+function isWrite(command: string, rest: string[]): boolean {
+  return WRITE_COMMANDS.has(command) || (command === "subtask" && rest[2] !== undefined);
+}
+
 type Board = ReturnType<typeof createBoard>;
 type Fs = ReturnType<typeof denoFs>;
 
-/** `slug`'s mtime-derived `updated` (ISO), or `null` if neither file has one. */
-async function cardUpdated(bfs: Fs, id: string): Promise<string | null> {
-  const a = await bfs.mtime(`tickets/${id}/card.md`);
-  const b = await bfs.mtime(`tickets/${id}/row.toml`);
-  const vals = [a, b].filter((v): v is number => v !== null);
+/** Card `id`'s mtime-derived `updated` (ISO): the newest of its card.md and row.toml, or `null` if
+ *  neither has one. An archived card (`dir` "archive") counts its late tickets/<id>/ files too. */
+async function cardUpdated(bfs: Fs, id: string, dir: "tickets" | "archive" = "tickets"): Promise<string | null> {
+  const dirs = dir === "archive" ? ["archive", "tickets"] : ["tickets"];
+  const vals: number[] = [];
+  for (const d of dirs) {
+    for (const f of ["card.md", "row.toml"]) {
+      const t = await bfs.mtime(`${d}/${id}/${f}`);
+      if (t !== null) vals.push(t);
+    }
+  }
   return vals.length === 0 ? null : new Date(Math.max(...vals)).toISOString();
 }
 
@@ -313,6 +352,10 @@ export async function run(argv: string[], io: Io): Promise<number> {
     logEvent,
   });
 
+  /** `slug`'s sync state at `now` (unix s), from the files riftpipe leaves (syncState.ts). */
+  const syncReport = async (slug: string, now: number): Promise<SyncReport> =>
+    describeSync(await readSyncInputs({ board: slug, boardDir: dirOf(slug), listed: listBySlug.has(slug), cfgDir: riftpipeConfigDir(io.env), now }));
+
   /** `name` checked against the known boards, else throws. */
   const checkBoard = async (name: string): Promise<string> => {
     const slugs = (await knownBoards()).map((b) => b.slug);
@@ -320,21 +363,43 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return name;
   };
 
-  /** Every card of `boards`, as `CardRow`s, plus each board's column order. */
-  const loadRows = async (boards: string[]): Promise<{ rows: CardRow[]; columnOrder: Record<string, string[]> }> => {
+  /** The assignee `--assign` / `--unassign` ask for: a cleaned name, null (`--unassign`), or
+   *  undefined (neither). Throws on both, an empty `--assign` or a bad name. */
+  const assignFlag = (): string | null | undefined => {
+    if (flags.assign !== undefined && flags.unassign) throw new UsageError("--assign and --unassign can't both be given");
+    if (flags.unassign) return null;
+    if (flags.assign === undefined) return undefined;
+    const name = cleanAssignee(flags.assign);
+    if (name === null) throw new UsageError("--assign needs a name (--unassign clears the assignee)");
+    return name;
+  };
+
+  /** Every card of `boards`, as `CardRow`s, plus each board's column order. `includeArchived` adds
+   *  each board's archived cards too (`archived: true`, `updated` from `archive/<id>/`). */
+  const loadRows = async (boards: string[], includeArchived: boolean): Promise<{ rows: CardRow[]; columnOrder: Record<string, string[]> }> => {
     const rows: CardRow[] = [];
     const columnOrder: Record<string, string[]> = {};
     for (const p of boards) {
       const b = await board.getBoard(p);
       columnOrder[p] = b.columns;
       for (const card of b.cards) rows.push({ ...card, project: p, updated: await cardUpdated(fsOf(p), card.id) });
+      if (includeArchived) {
+        for (const a of await board.listArchive(p)) {
+          rows.push({ ...a, project: p, archived: true, updated: await cardUpdated(fsOf(p), a.id, "archive") });
+        }
+      }
     }
     return { rows, columnOrder };
   };
 
   const card = async (boardSlug: string, id: string) => {
     const detail = await board.getCardDetail(boardSlug, id);
-    if (!detail) throw new Error(`no card ${id} in ${boardSlug}`);
+    if (!detail) {
+      if (await board.isArchived(boardSlug, id)) {
+        throw new Error(`${id} is archived in ${boardSlug} — riftboard reopen ${boardSlug} ${id} brings it back`);
+      }
+      throw new Error(`no card ${id} in ${boardSlug}`);
+    }
     return detail;
   };
 
@@ -345,22 +410,29 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.out(flags.json ? JSON.stringify(cardJson(row)) : formatCardLine(row));
   };
 
-  /** Print a card like `show`: its description and comments, or JSON with `--json`. */
+  /** Print a card like `show`: its description and comments, or JSON with `--json`. Falls back to
+   *  the archive when the card isn't live. */
   const printShow = async (boardSlug: string, id: string): Promise<void> => {
-    const detail = await card(boardSlug, id);
-    const updated = await cardUpdated(fsOf(boardSlug), id);
+    const live = await board.getCardDetail(boardSlug, id);
+    const archived = live === null ? await board.getArchivedCardDetail(boardSlug, id) : null;
+    const detail = live ?? archived;
+    if (!detail) throw new Error(`no card ${id} in ${boardSlug}`);
+    const updated = await cardUpdated(fsOf(boardSlug), id, archived ? "archive" : "tickets");
     if (flags.json) {
       io.out(JSON.stringify({
-        ...cardJson({ ...detail, project: boardSlug, updated }),
+        ...cardJson({ ...detail, project: boardSlug, updated, archived: archived !== null }),
+        ...(archived ? { archivedAt: archived.archivedAt } : {}),
         description: detail.description,
         comments: detail.comments.map((c) => ({ id: c.id, author: c.author, ts: c.ts, text: c.text })),
         attachments: detail.attachments.map((a) => a.name),
       }));
       return;
     }
-    io.out(`${boardSlug}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}`);
+    io.out(`${boardSlug}/${id}  [${detail.column}]  ${detail.done ? "done" : "open"}` + (archived ? `  archived${archived.archivedAt ? " " + archived.archivedAt : ""}` : ""));
     io.out(`# ${detail.title}`);
     io.out(detail.tags.length ? `tags: ${detail.tags.map((t) => "#" + t).join(" ")}` : "tags: (none)");
+    io.out(`assignee: ${detail.assignee ?? "(none)"}`);
+    io.out(detail.subtasks.total ? `subtasks: ${detail.subtasks.done}/${detail.subtasks.total}` : "subtasks: (none)");
     io.out(`updated: ${updated ?? "unknown"}`);
     io.out("");
     io.out(detail.description.trim() ? detail.description : "(no description)");
@@ -374,18 +446,22 @@ export async function run(argv: string[], io: Io): Promise<number> {
     if (detail.attachments.length) io.out(`attachments: ${detail.attachments.map((a) => a.name).join(", ")}`);
   };
 
+  // A write command that turned out to change nothing (`archive` with an empty Done column): no sync line.
+  let wroteNothing = false;
   try {
     const code = await (async (): Promise<number> => {
       switch (command) {
         case "boards": {
+          const now = Math.floor(Date.now() / 1000);
           for (const { slug } of await knownBoards()) {
             const b = await board.getBoard(slug);
             const name = (await board.boardName(slug)) ?? slug;
             const open = b.cards.filter((c) => !c.done).length;
+            const sync = await syncReport(slug, now);
             if (flags.json) {
-              io.out(JSON.stringify({ board: slug, name, columns: b.columns, cards: b.cards.length, open }));
+              io.out(JSON.stringify({ board: slug, name, columns: b.columns, cards: b.cards.length, open, archived: b.archived, sync: syncJson(sync) }));
             } else {
-              io.out(`${slug.padEnd(20)} ${name}  (${b.cards.length} cards, ${open} open)`);
+              io.out(`${slug.padEnd(20)} ${name}  (${b.cards.length} cards, ${open} open${b.archived > 0 ? `, ${b.archived} archived` : ""})  sync: ${syncSummary(sync, now)}`);
             }
           }
           return 0;
@@ -399,6 +475,11 @@ export async function run(argv: string[], io: Io): Promise<number> {
             limit = Number(flags.limit);
             if (!Number.isInteger(limit) || limit < 0) throw new UsageError(`invalid --limit "${flags.limit}"`);
           }
+          const assignees = flags.assignee.map((a) => {
+            const name = cleanAssignee(a);
+            if (name === null) throw new UsageError("--assignee needs a name");
+            return name;
+          });
 
           let chosen: string[];
           if (flags.all || rest.length === 0) chosen = (await knownBoards()).map((b) => b.slug);
@@ -407,13 +488,14 @@ export async function run(argv: string[], io: Io): Promise<number> {
             for (const p of rest) chosen.push(await checkBoard(p));
           }
 
-          const { rows, columnOrder } = await loadRows(chosen);
+          const { rows, columnOrder } = await loadRows(chosen, flags.done);
           const filter: Filter = {
             projects: chosen,
             columns: flags.column,
             tags: [...flags.tag, ...(flags.ungroomed ? ["ungroomed"] : [])].map(normalizeTag),
             noTags: [...flags.noTag, ...(flags.groomed ? ["ungroomed"] : [])].map(normalizeTag),
             done: flags.done ? true : flags.open ? false : null,
+            assignees,
           };
           let out = filterCards(rows, filter);
           out = sortCards(out, sortBy as SortBy, flags.desc, columnOrder);
@@ -428,10 +510,28 @@ export async function run(argv: string[], io: Io): Promise<number> {
           await printShow(boardSlug, id);
           return 0;
         }
+        case "link": {
+          const [boardSlug, id] = rest;
+          if (!boardSlug || !id) throw new UsageError("link needs <board> <id>");
+          await checkBoard(boardSlug);
+          if (!(await board.isArchived(boardSlug, id))) await card(boardSlug, id);
+          const topic = await boardTopic(dirOf(boardSlug));
+          const fp = topic === null ? null : boardFingerprint(topic);
+          let url: string;
+          try {
+            url = cardShareLink(resolved.webUrl, boardSlug, id, fp);
+          } catch {
+            throw new Error(`the web app URL "${resolved.webUrl}" isn't a URL (RIFTBOARD_WEB_URL / web_url)`);
+          }
+          io.out(flags.json ? JSON.stringify({ board: boardSlug, id, url }) : url);
+          return 0;
+        }
         case "create": {
           const [boardSlug] = rest;
           if (!boardSlug) throw new UsageError("create needs <board>");
           needAuthor();
+          const assignee = assignFlag();
+          if (assignee === null) throw new UsageError("create takes --assign, not --unassign");
           await checkBoard(boardSlug);
           if (flags.title === undefined) throw new UsageError("create needs --title");
           const descSources = [flags.description !== undefined, flags.descriptionFile !== undefined, flags.descriptionStdin].filter(Boolean).length;
@@ -450,7 +550,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           }
           const tags = flags.groomed ? flags.addTag : [...flags.addTag, UNGROOMED];
           await board.backfillBoardName(boardSlug);
-          const created = await board.addCard(boardSlug, column ?? b.columns[0], flags.title, { tags, description });
+          const created = await board.addCard(boardSlug, column ?? b.columns[0], flags.title, { tags, description, assignee });
           await printCard(boardSlug, created);
           return 0;
         }
@@ -459,6 +559,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (!boardSlug || !id || !column) throw new UsageError("move needs <board> <id> <column>");
           needAuthor();
           await checkBoard(boardSlug);
+          await card(boardSlug, id);
           await board.backfillBoardName(boardSlug);
           const moved = await board.moveCard(boardSlug, id, column);
           await printCard(boardSlug, moved);
@@ -470,9 +571,16 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (!boardSlug || !id) throw new UsageError(`${command} needs <board> <id>`);
           needAuthor();
           await checkBoard(boardSlug);
+          if (command === "reopen" && (await board.isArchived(boardSlug, id))) {
+            await board.backfillBoardName(boardSlug);
+            await printCard(boardSlug, await board.unarchiveCard(boardSlug, id));
+            return 0;
+          }
           await card(boardSlug, id);
           await board.backfillBoardName(boardSlug);
-          const patched = await board.patchCard(boardSlug, id, { done: command === "done" });
+          // Done follows the column: `done` moves the card into the Done column, `reopen` moves it
+          // from there to the first column that isn't Done (a card already open stays where it is).
+          const patched = await board.editCard(boardSlug, id, { done: command === "done" });
           await printCard(boardSlug, patched);
           return 0;
         }
@@ -482,6 +590,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (!boardSlug || !id || tags.length === 0) throw new UsageError(`${command} needs <board> <id> <tag>…`);
           needAuthor();
           await checkBoard(boardSlug);
+          await card(boardSlug, id);
           await board.backfillBoardName(boardSlug);
           const tagged = command === "tag"
             ? await board.setTags(boardSlug, id, tags, [])
@@ -529,7 +638,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
             flags.descriptionFile !== undefined || flags.descriptionStdin || flags.append !== undefined ||
             flags.appendFile !== undefined || flags.appendStdin || flags.addTag.length > 0 ||
             flags.removeTag.length > 0 || flags.groomed || flags.ungroomed || column !== undefined ||
-            flags.done || flags.open;
+            flags.done || flags.open || flags.assign !== undefined || flags.unassign;
           if (!hasChange) throw new UsageError("edit needs at least one change flag");
           // Every check before any write (and before reading slow input).
           if (flags.title !== undefined && flags.title.trim() === "") throw new UsageError("--title can't be empty");
@@ -551,6 +660,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           const removeTags = [...flags.removeTag, ...(flags.groomed ? [UNGROOMED] : [])];
           cleanTags(addTags);
           cleanTags(removeTags);
+          const assignee = assignFlag();
           needAuthor();
           await checkBoard(boardSlug);
           const b = await board.getBoard(boardSlug);
@@ -587,10 +697,62 @@ export async function run(argv: string[], io: Io): Promise<number> {
             done: flags.done ? true : flags.open ? false : undefined,
             addTags,
             removeTags,
+            assignee,
           });
 
           await board.flushPendingEdits();
           await printShow(boardSlug, id);
+          return 0;
+        }
+        case "subtask": {
+          const [boardSlug, id, action, ...words] = rest;
+          if (!boardSlug || !id) throw new UsageError("subtask needs <board> <id> [add <text> | done <n|text> | undo <n|text>]");
+          const arg = words.join(" ").trim();
+          if (action !== undefined) {
+            if (!["add", "done", "undo"].includes(action)) throw new UsageError(`unknown subtask action "${action}" (add, done, undo)`);
+            if (!arg) throw new UsageError(action === "add" ? "subtask add needs <text>" : `subtask ${action} needs <n|text>`);
+            needAuthor();
+          }
+          await checkBoard(boardSlug);
+          const before = await card(boardSlug, id);
+          if (action !== undefined) {
+            // Checked against the card now (nothing written on a bad <n|text>), then applied to the
+            // description current when the edit runs, through the edit path a browser edit merges with.
+            if (action !== "add") findSubtask(parseSubtasks(before.description), arg);
+            const change = action === "add"
+              ? (cur: string) => addSubtask(cur, arg)
+              : (cur: string) => setSubtaskDone(cur, findSubtask(parseSubtasks(cur), arg), action === "done");
+            await board.backfillBoardName(boardSlug);
+            await board.editCard(boardSlug, id, { description: change });
+            await board.flushPendingEdits();
+          }
+          const items = parseSubtasks((await card(boardSlug, id)).description);
+          const done = items.filter((s) => s.done).length;
+          if (flags.json) {
+            io.out(JSON.stringify({
+              board: boardSlug,
+              id,
+              subtasks: { done, total: items.length },
+              items: items.map((s, i) => ({ n: i + 1, done: s.done, text: s.text })),
+            }));
+          } else {
+            io.out(`${boardSlug}/${id}  subtasks: ${items.length ? `${done}/${items.length}` : "(none)"}`);
+            items.forEach((s, i) => io.out(`${i + 1}. [${s.done ? "x" : " "}] ${s.text}`));
+          }
+          return 0;
+        }
+        case "archive": {
+          const [boardSlug, id] = rest;
+          if (!boardSlug) throw new UsageError("archive needs <board> [<id>]");
+          needAuthor();
+          await checkBoard(boardSlug);
+          await board.backfillBoardName(boardSlug);
+          const archived = id ? [await board.archiveCard(boardSlug, id)] : await board.archiveDone(boardSlug);
+          wroteNothing = archived.length === 0;
+          if (wroteNothing && !flags.json) io.out(`nothing to archive: ${boardSlug}'s Done column is empty`);
+          for (const c of archived) {
+            io.out(flags.json ? JSON.stringify({ board: boardSlug, id: c.id, title: c.title, archivedAt: c.archivedAt }) : `archived ${boardSlug}/${c.id}  ${c.title}`);
+          }
           return 0;
         }
         case "rename": {
@@ -609,6 +771,13 @@ export async function run(argv: string[], io: Io): Promise<number> {
       }
     })();
     await board.flushPendingEdits();
+    if (code === 0 && isWrite(command, rest) && !wroteNothing) {
+      try {
+        io.err(syncLine(await syncReport(rest[0], Math.floor(Date.now() / 1000))));
+      } catch (e) {
+        io.err(`saved here; can't tell whether it synced: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     return code;
   } catch (e) {
     await board.flushPendingEdits().catch(() => {});

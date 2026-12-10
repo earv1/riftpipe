@@ -1,13 +1,12 @@
 // Single-browser CRUD smoke over the TS domain layer (board.ts on the file API):
 // seed → add → move + done (patch) → open detail → comment → reload persists.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8140";
 const base = `http://127.0.0.1:${PORT}/`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   await p.goto(base, { waitUntil: "load" });
@@ -27,12 +26,15 @@ try {
   if (!titles.includes("smoke card")) fail(`card not added, got ${JSON.stringify(titles)}`);
   console.log("✓ addCard wrote card.md + row.toml (card visible)");
 
-  // Toggle done via the checkbox (patchCard done=true).
-  await p.locator(".card", { hasText: "smoke card" }).locator('input[type="checkbox"]').check();
-  await wait(600);
-  const doneClass = await p.locator(".card", { hasText: "smoke card" }).getAttribute("class");
-  if (!doneClass?.includes("done")) fail(`card not marked done, class=${doneClass}`);
-  console.log("✓ patchCard done=true (card shows done)");
+  // Done follows the column: drag the card into Done (patchCard column=Done sets done = true).
+  await p.locator(".card", { hasText: "smoke card" }).dragTo(p.locator(".column", { has: p.locator(".column-title", { hasText: "Done" }) }));
+  await p.waitForFunction(
+    () => [...document.querySelectorAll(".card")].some((c) => c.classList.contains("done") && c.querySelector(".title")?.textContent?.trim() === "smoke card"),
+    null,
+    { timeout: 8000 },
+  ).catch(async () => fail(`card not marked done, class=${await p.locator(".card", { hasText: "smoke card" }).getAttribute("class")}`));
+  if (await p.locator(".card", { hasText: "smoke card" }).locator('input[type="checkbox"]').count()) fail("a tile has no done checkbox");
+  console.log("✓ moved into Done (card shows done, no checkbox)");
 
   // Open the detail drawer and add a comment (addComment).
   await p.locator(".card .title-link", { hasText: "smoke card" }).click();

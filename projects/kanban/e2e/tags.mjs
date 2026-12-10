@@ -1,12 +1,10 @@
 // Tags e2e: chips on cards, drawer add/remove + Mark groomed, tag filter in both the board
 // view and the All view.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
-const PORT = process.env.PORT || "8165";
+import { launchBrowser, openBoard } from "./boards.mjs";
+const PORT = process.env.PORT || "8178";
 const base = `http://127.0.0.1:${PORT}/`;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   p.on("dialog", (d) => d.accept());
@@ -85,9 +83,10 @@ try {
 
   await p.selectOption(".tag-filter", "bug");
   if (JSON.stringify(await titles()) !== JSON.stringify(["tag me"])) fail(`#bug filter = ${JSON.stringify(await titles())}`);
+  await p.locator('.filter-chip[data-filter="tag:bug"]').click();
   await p.selectOption(".tag-filter", "!ungroomed");
   { const ts = await titles(); if (!ts.includes("tag me") || ts.includes("agent card")) fail(`groomed-only filter = ${JSON.stringify(ts)}`); }
-  await p.selectOption(".tag-filter", "");
+  await p.locator('.filter-chip[data-filter="notag:ungroomed"]').click();
   { const ts = await titles(); if (!ts.includes("tag me") || !ts.includes("agent card")) fail(`cleared filter = ${JSON.stringify(ts)}`); }
   console.log("✓ tag filter: #bug, groomed-only, and cleared");
 
@@ -122,10 +121,11 @@ try {
   await hasTitle("gamma card");
   await checkLayout("All view");
   await p.selectOption(".tag-filter", "bug");
-  await wait(300);
-  if (JSON.stringify((await titles()).sort()) !== JSON.stringify(["gamma card", "tag me"])) {
-    fail(`All-view #bug filter = ${JSON.stringify(await titles())}`);
-  }
+  await p.waitForFunction(
+    (want) => JSON.stringify([...document.querySelectorAll(".card .title")].map((e) => e.textContent?.trim()).sort()) === want,
+    JSON.stringify(["gamma card", "tag me"]),
+    { timeout: 8000 },
+  ).catch(async () => fail(`All-view #bug filter = ${JSON.stringify(await titles())}`));
   console.log("✓ All view: tag filter matches across every board");
 
   console.log("\nPASS — tags work");

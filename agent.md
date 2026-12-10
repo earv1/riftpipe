@@ -25,10 +25,31 @@
   `src/<entrypoint>.rs` via Read/Edit tools, never in Bash command strings,
   and use `HEAD~N` style git refs.
 - Work lands on feature branches; the user pushes and merges PRs.
-- `tests/networking.rs::capability_negotiation_over_real_iroh` is flaky (real
-  n0-relay dependency); a failure there alone is not a regression — rerun it.
+- `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
+- **No n0 from the gate or from test loops**: the gate's rust and smoke lanes run under `deploy/ci/hermetic-net.sh`
+  (a local iroh relay + pkarr relay; `RIFTPIPE_IROH_RELAY`/`RIFTPIPE_IROH_PKARR`). Run networking tests by hand,
+  and above all any loop that repeats them, under it too (docs/ci.md → Hermetic network). New e2e specs launch
+  Chromium with `launchBrowser()` from `projects/kanban/e2e/boards.mjs`.
 - `web/` is a separate wasm crate excluded from the workspace; verify it with
   `web/test-headless.sh`, not `cargo test`.
+- **Ship with `deploy/fastloop.sh`** (docs/ci.md): gate → image → live in ≤ 5 min warm. `--staging` deploys
+  the throwaway riftboard-staging instead, `--no-deploy` stops after the push, `--no-image` runs the gate only.
+  `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`. Don't bump homeserver's image tag by hand.
+- **Test tiers** (docs/ci.md): the gate (`deploy/ci/gate.sh`) holds hermetic tests that take ≤ ~40 s on hal;
+  slow and real-network tests are periodic-only (`.config/nextest.toml` default-filter), and the periodic tier
+  (`deploy/ci/periodic.sh`, every 6 h on hal against the trunk) only records results; it writes to no board.
+  A gate test that passes only on retry (the gate prints "passed only on retry"), or fails on the trunk with no
+  code cause, goes into `deploy/ci/quarantine.txt` at once with a #flaky card.
+- **Check the periodic tier first**: run `deploy/ci/periodic-status.sh` before starting riftpipe work and before
+  any release. A failing periodic test with no card gets a full ticket, written by you: what failed, the failure
+  output, the commit, your diagnosis, tagged `test` and/or `flaky` as fits. Quarantine and un-quarantine by the
+  streaks it prints: a quarantined test marked READY (14 straight periodic passes) loses its `quarantine.txt`
+  line and its card goes to Done.
+- **Build on hal, not the laptop**: `deploy/hal-check.sh -- '<cmd>'` for ad-hoc builds and tests. Finished
+  worktrees go with `deploy/worktrees.sh remove <dir>` (it deletes target/ and node_modules first);
+  `deploy/worktrees.sh du` shows what each holds.
+- hal-check queues for a build slot (it prints its position); don't run builds with a bare
+  `docker --context hal` — wrap them in `buildq run -- …`.
 - Status/tracking docs to keep current when work lands:
   `docs/planned/roadmap.md` (core roadmap), `PROJECT.md` (resume notes + TODO),
   `projects/kanban/docs/planned.md` (kanban app plans),

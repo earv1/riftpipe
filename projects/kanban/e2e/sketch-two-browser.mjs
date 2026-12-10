@@ -114,8 +114,8 @@ try {
   const a = wirePage(await (await browser.newContext({ viewport, acceptDownloads: true })).newPage(), "A");
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   console.log(`A hosting (${ticket.length}-char ticket)`);
 
   const b = wirePage(await (await browser.newContext({ viewport })).newPage(), "B");

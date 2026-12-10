@@ -15,11 +15,12 @@ NDIR="$(mktemp -d)"
 echo "== building bundle + native =="
 # VITE_STUN="" — loopback peers connect on host candidates; a public STUN would
 # just stall non-trickle gathering when the test host has no internet.
-( cd projects/kanban && VITE_STUN="" VITE_TRANSPORT=ws deno task build ) >/tmp/bb-build.log 2>&1 || { echo "build failed"; tail -10 /tmp/bb-build.log; exit 1; }
-cargo build --quiet --bin riftpipe || exit 1
+# Its own dist-bb/: a ws-mode bundle must not replace the dist/ other scripts (and E2E_PREBUILT runs) serve.
+( cd projects/kanban && VITE_STUN="" VITE_TRANSPORT=ws deno task build --outDir dist-bb ) >/tmp/bb-build.log 2>&1 || { echo "build failed"; tail -10 /tmp/bb-build.log; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || cargo build --quiet --bin riftpipe || exit 1
 
 echo "== serving kanban dist + signaling on $SIGPORT =="
-( cd projects/kanban && deno run -A npm:vite preview --port $PORT --strictPort ) >/tmp/bb-preview.log 2>&1 &
+( cd projects/kanban && deno run -A npm:vite preview --port $PORT --strictPort --outDir dist-bb ) >/tmp/bb-preview.log 2>&1 &
 PREVIEW=$!
 ./target/debug/riftpipe signal --port $SIGPORT >/tmp/bb-signal.log 2>&1 &
 SIGNAL=$!

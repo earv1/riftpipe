@@ -5,7 +5,7 @@ import type { TableSpec, Value } from "../../../npm/src/rows.ts";
 /** The tickets table: one row per card (`tickets/<id>/row.toml`), `card.md` its text field. */
 export const TICKETS: TableSpec = {
   name: "tickets",
-  fields: { column: "string", position: "int", done: "bool" },
+  fields: { column: "string", position: "int", done: "bool", assignee: "string" },
   text: ["card"],
   index: ["column"],
 };

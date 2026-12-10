@@ -1,0 +1,24 @@
+# The gate's smoke e2e (run-suite.sh smoke), run under deploy/ci/hermetic-net.sh: a local iroh relay and pkarr relay, nothing off this machine (docs/ci.md → Hermetic network). Specs launch Chromium with boards.mjs launchBrowser. Specs quarantined in deploy/ci/quarantine.txt are skipped.
+crud-smoke
+card-modal
+card-markdown
+multi-board
+tags
+board-search
+card-seen
+card-worker
+shortcuts
+view-filters
+column-edit
+assignee
+artifact-links
+subtasks
+themes
+quarantine
+archive
+offline-board
+board-list
+card-links
+card-images
+board-isolation
+link-fingerprint

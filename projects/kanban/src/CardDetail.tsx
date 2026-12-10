@@ -1,7 +1,10 @@
 import { createSignal, createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import {
   getCardDetail,
+  getArchivedCardDetail,
+  unarchiveCard,
   patchCard,
+  editCard,
   setTags,
   normalizeTag,
   isValidTag,
@@ -33,17 +36,21 @@ import {
 } from "./api.ts";
 import { EventRow } from "./ActivityPanel.tsx";
 import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
-import { Markdown } from "./Markdown.tsx";
+import { caretFromClick, type CardLinks, Markdown } from "./Markdown.tsx";
+import { setSubtaskDone, setSubtaskDoneMatching } from "./subtasks.ts";
+import { cardAccess } from "./archive.ts";
+import { descriptionWrites } from "./descriptionWrites.ts";
 
-/** One attachment: an image preview (for image types), a download link and a delete button.
- *  The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not on
- *  every board refresh, which would re-read every attachment per keystroke and flicker. */
+/** One attachment: an image preview (for image types), a download link and (for a writer) a delete
+ *  button. The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not
+ *  on every board refresh, which would re-read every attachment per keystroke and flicker. */
 function AttachmentView(props: {
   project: string;
   cardId: string;
   path: string;
   name: string;
   canInsert: boolean;
+  canDelete: boolean;
   onInsert: () => void;
   onDeleted: () => void;
 }) {
@@ -82,18 +89,20 @@ function AttachmentView(props: {
         <Show when={props.canInsert}>
           <button class="attachment-insert" type="button" title="Show this image in the description" onClick={() => props.onInsert()}>Insert</button>
         </Show>
-        <button
-          class="attachment-delete"
-          type="button"
-          title="Delete attachment"
-          onClick={() => void (async () => {
-            if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
-            await deleteAttachment(props.project, props.cardId, props.name);
-            props.onDeleted();
-          })()}
-        >
-          Delete
-        </button>
+        <Show when={props.canDelete}>
+          <button
+            class="attachment-delete"
+            type="button"
+            title="Delete attachment"
+            onClick={() => void (async () => {
+              if (!confirm(`Delete attachment ${props.name}? This syncs to everyone.`)) return;
+              try { await deleteAttachment(props.project, props.cardId, props.name); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
+              props.onDeleted();
+            })()}
+          >
+            Delete
+          </button>
+        </Show>
       </div>
     </div>
   );
@@ -108,8 +117,41 @@ export function CardDetail(props: {
   titleOf: (id: string) => string;
   /** View-only (a link-holder on a Viewer board): nothing here may write. */
   readOnly?: () => boolean;
+  /** After Reopen brought this archived card back: the app refreshes the board. */
+  onReopened?: () => void;
+  /** Where the text's card ids, PRs and commits lead. */
+  links?: CardLinks;
+  /** The names the assignee picker offers (`assigneeChoices`: everyone + this device's boards); free text is allowed too. */
+  assigneeChoices?: () => string[];
+  /** This card's share link (no board secret in it): the "Copy link" button copies it. */
+  shareLink?: string;
 }) {
-  const ro = () => props.readOnly?.() ?? false;
+  /** View-only for this viewer (a link-holder on a Viewer board): no write at all, no Reopen. */
+  const viewerOnly = () => props.readOnly?.() ?? false;
+  /** The card is in the board's archive (archive/<id>/): shown read-only, Reopen for writers. */
+  const [archived, setArchived] = createSignal(false);
+  const [archivedAt, setArchivedAt] = createSignal<string | null>(null);
+  /** Nothing here may write: Viewer mode, or an archived card. The one read-only switch every
+   *  control below checks. */
+  const ro = () => cardAccess(viewerOnly(), archived()).readOnly;
+  /** "Copied" shows for a moment after a copy. */
+  const [copied, setCopied] = createSignal(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(copiedTimer));
+  const copyLink = async () => {
+    const link = props.shareLink;
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+    } catch {
+      // No clipboard here (or it was refused): hand the link over to copy by hand.
+      prompt("Copy this card's link:", link);
+      return;
+    }
+    setCopied(true);
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => setCopied(false), 2000);
+  };
   /** The history events that can concern this card (its own board's). */
   const scopedEvents = () => historyEvents().filter((e) => eventInCardScope(e, props.project));
   const [detail, setDetail] = createSignal<CardDetailT | null>(null);
@@ -131,8 +173,15 @@ export function CardDetail(props: {
   // The History section reads the shared history store; start it on first use.
   onMount(() => startHistory());
 
+  const descWrites = descriptionWrites(() => void load());
+
   const load = async () => {
-    const d = await getCardDetail(props.project, props.id);
+    const canApplyDescription = descWrites.canApplyRead();
+    const live = await getCardDetail(props.project, props.id);
+    const arch = live === null ? await getArchivedCardDetail(props.project, props.id) : null;
+    const d = live ?? arch;
+    setArchived(arch !== null);
+    setArchivedAt(arch?.archivedAt ?? null);
     setLoading(false);
     if (!d) {
       setNotFound(true);
@@ -143,7 +192,7 @@ export function CardDetail(props: {
     setDetail(d);
     // Only seed local fields if the user isn't actively editing them.
     if (!titleFocused) setTitle(d.title);
-    if (!descFocused) setDescription(d.description);
+    if (!descFocused && canApplyDescription()) setDescription(d.description);
   };
 
   // Initial load + re-fetch whenever the id or the refresh tick changes.
@@ -170,11 +219,15 @@ export function CardDetail(props: {
       try {
         do {
           dirty = false;
-          const patch = key === "title"
-            ? { title: value() }
-            : { description: value() };
-          await patchCard(props.project, props.id, patch);
+          // The card can turn read-only between saves (archived on another device; the next
+          // load sees it): stop saving then.
+          if (ro()) break;
+          if (key === "title") await patchCard(props.project, props.id, { title: value() });
+          else await descWrites.run(() => patchCard(props.project, props.id, { description: value() }));
         } while (dirty);
+      } catch {
+        // patchCard refused (the card's card.md is gone: archived or deleted): show what is there now.
+        void load();
       } finally {
         inFlight = false;
       }
@@ -186,21 +239,62 @@ export function CardDetail(props: {
   const saveDescription = liveSaver("description", description);
 
   const [editing, setEditing] = createSignal(false);
+  // A card that turns read-only mid-edit (archived on another device) ends the edit: the editor
+  // goes (it unmounts without a blur), and loads show the stored text again.
+  createEffect(() => {
+    if (!ro()) return;
+    setEditing(false);
+    descFocused = false;
+  });
   let descEl: HTMLTextAreaElement | undefined;
-  const startEdit = () => {
+  /** Open the editor. With no `caret`, at the top, where the reader was, not scrolled to the end;
+   *  with one (a click in the rendered text), there. */
+  const startEdit = (caret?: number) => {
     if (ro()) return;
     setEditing(true);
-    // Open the editor at the top, where the reader was, not scrolled to the end.
     requestAnimationFrame(() => {
       if (!descEl) return;
-      descEl.focus({ preventScroll: true });
-      descEl.setSelectionRange(0, 0);
-      descEl.scrollTop = 0;
+      if (caret === undefined) {
+        descEl.focus({ preventScroll: true });
+        descEl.setSelectionRange(0, 0);
+        descEl.scrollTop = 0;
+        return;
+      }
+      // Selected before focus, so focusing scrolls the textarea to the caret.
+      descEl.setSelectionRange(caret, caret);
+      descEl.focus();
     });
   };
+
+  /** A click in the rendered description edits it, unless the click is on something that acts
+   *  (a link, an image, a button, a task checkbox) or ends a drag that selected text. */
+  const onDescriptionClick = (e: MouseEvent) => {
+    if (ro() || e.button !== 0) return;
+    const target = e.target as Element;
+    if (target.closest("a, button, input, img, label, select, textarea, summary, [role=button]")) return;
+    const view = e.currentTarget as HTMLElement;
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && view.contains(sel.anchorNode)) return;
+    startEdit(caretFromClick(e, view, description()));
+  };
+  let descBox: HTMLDivElement | undefined;
   const stopEdit = () => {
     setEditing(false);
     void saveDescription();
+    // Keyboard users land back on the text they were editing.
+    requestAnimationFrame(() => descBox?.focus({ preventScroll: true }));
+  };
+
+  /** A tick shows at once, and is written by applying it to the description stored when the
+   *  write runs (the item found by its index and text in the text the reader saw), through the
+   *  edit path: an edit synced in but not yet loaded, or a tick still being written, is kept. */
+  const toggleSubtask = (index: number, done: boolean) => {
+    if (ro()) return;
+    const seen = description();
+    setDescription(setSubtaskDone(seen, index, done));
+    void descWrites.run(() =>
+      editCard(props.project, props.id, { description: (stored) => setSubtaskDoneMatching(stored, seen, index, done) })
+    ).catch((e) => alert(e instanceof Error ? e.message : String(e)));
   };
 
   // The sketch canvas is shown on demand; it starts shown when the card has a sketch (a stroke
@@ -222,22 +316,44 @@ export function CardDetail(props: {
     saveDescription();
   };
 
-  const toggleDone = async (done: boolean) => {
-    if (ro()) return;
-    await patchCard(props.project, props.id, { done });
-  };
-
   const changeTags = async (add: string[], remove: string[]) => {
     if (ro()) return;
     try { await setTags(props.project, props.id, add, remove); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
     void load();
   };
 
+  /** Assign the card to `name` (cleaned by `editCard`), or unassign it (null). */
+  const changeAssignee = async (name: string | null) => {
+    if (ro()) return;
+    try { await editCard(props.project, props.id, { assignee: name }); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
+    void load();
+  };
+
   const onDeleteCard = async () => {
     if (ro()) return;
     if (!confirm("Delete this card, its comments and attachments? This syncs to everyone.")) return;
-    await deleteCard(props.project, props.id);
+    try {
+      await deleteCard(props.project, props.id);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+      return void load();
+    }
     props.onClose();
+  };
+  const [reopening, setReopening] = createSignal(false);
+  /** Reopen this archived card (to the first column that isn't Done); it turns editable here. */
+  const reopen = async () => {
+    if (!cardAccess(viewerOnly(), archived()).reopen || reopening()) return;
+    setReopening(true);
+    try {
+      await unarchiveCard(props.project, props.id);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReopening(false);
+    }
+    await load();
+    props.onReopened?.();
   };
 
   const submitComment = async (e: Event) => {
@@ -329,16 +445,29 @@ export function CardDetail(props: {
               />
 
               <div class="detail-meta">
-                <label class="detail-done">
-                  <input
-                    type="checkbox"
-                    checked={detail()?.done ?? false}
-                    disabled={ro()}
-                    onChange={(e) => void toggleDone(e.currentTarget.checked)}
-                  />
-                  Done
-                </label>
                 <span class="detail-column">{detail()?.column}</span>
+                <Show when={archived()}>
+                  <span class="detail-archived" title={archivedAt() ? `Archived ${absoluteTime(archivedAt()!)}` : "Archived"}>
+                    Archived · read-only
+                  </span>
+                  <Show when={cardAccess(viewerOnly(), archived()).reopen}>
+                    <button type="button" class="detail-reopen" disabled={reopening()} onClick={() => void reopen()}>
+                      Reopen
+                    </button>
+                  </Show>
+                </Show>
+                <Show when={props.shareLink}>
+                  <button
+                    type="button"
+                    class="copy-card-link"
+                    classList={{ copied: copied() }}
+                    title="Copy a link to this card (it opens on devices that have this board)"
+                    onClick={() => void copyLink()}
+                  >
+                    {copied() ? "Copied ✓" : "Copy link"}
+                  </button>
+                  <span class="visually-hidden" role="status">{copied() ? "Link copied" : ""}</span>
+                </Show>
               </div>
             </header>
 
@@ -346,24 +475,50 @@ export function CardDetail(props: {
               <div class="detail-section-head">
                 <h3 class="detail-label">Description</h3>
                 <Show when={!ro() && !editing()}>
-                  <button type="button" class="detail-edit" onClick={startEdit}>Edit</button>
+                  <button type="button" class="detail-edit" onClick={() => startEdit()}>Edit</button>
                 </Show>
-                <Show when={editing()}>
+                <Show when={!ro() && editing()}>
                   <button type="button" class="detail-edit-done" onClick={stopEdit}>Done editing</button>
                 </Show>
               </div>
               <Show
-                when={editing()}
+                when={!ro() && editing()}
                 fallback={
                   <Show
                     when={description().trim() !== ""}
                     fallback={
-                      <p class="detail-description-empty" onClick={startEdit}>
-                        {ro() ? "No description." : "No description. Click Edit to add one."}
-                      </p>
+                      <Show when={!ro()} fallback={<p class="detail-description-empty">No description.</p>}>
+                        <button type="button" class="detail-description-empty detail-description-add" onClick={() => startEdit()}>
+                          Add a description…
+                        </button>
+                      </Show>
                     }
                   >
-                    <Markdown class="detail-description-view" text={description()} project={props.project} cardId={props.id} />
+                    {/* A writer edits by clicking the text (or Enter on it): see onDescriptionClick. */}
+                    <div
+                      ref={descBox}
+                      class="detail-description-box"
+                      classList={{ editable: !ro() }}
+                      role={ro() ? undefined : "group"}
+                      aria-label={ro() ? undefined : "Description: press Enter to edit"}
+                      tabIndex={ro() ? undefined : 0}
+                      onClick={onDescriptionClick}
+                      onKeyDown={(e) => {
+                        if (ro() || e.key !== "Enter" || e.target !== e.currentTarget) return;
+                        e.preventDefault();
+                        startEdit(description().length);
+                      }}
+                    >
+                      <Markdown
+                        class="detail-description-view"
+                        description
+                        text={description()}
+                        project={props.project}
+                        cardId={props.id}
+                        links={props.links}
+                        onToggleTask={ro() ? undefined : toggleSubtask}
+                      />
+                    </div>
                   </Show>
                 }
               >
@@ -387,22 +542,24 @@ export function CardDetail(props: {
                 />
               </Show>
 
-              <div class="detail-section-head">
-                <h3 class="detail-label" id="sketch-label">Sketch</h3>
-                <button
-                  type="button"
-                  class="sketch-toggle"
-                  aria-expanded={sketchShown()}
-                  aria-controls="card-sketch"
-                  onClick={() => setSketchShown(!sketchShown())}
-                >
-                  {sketchShown() ? "Hide" : "Show"}
-                </button>
-              </div>
-              <Show when={sketchShown()}>
-                <div id="card-sketch" role="group" aria-labelledby="sketch-label">
-                  <Sketch project={props.project} cardId={props.id} />
+              <Show when={!archived()}>
+                <div class="detail-section-head">
+                  <h3 class="detail-label" id="sketch-label">Sketch</h3>
+                  <button
+                    type="button"
+                    class="sketch-toggle"
+                    aria-expanded={sketchShown()}
+                    aria-controls="card-sketch"
+                    onClick={() => setSketchShown(!sketchShown())}
+                  >
+                    {sketchShown() ? "Hide" : "Show"}
+                  </button>
                 </div>
+                <Show when={sketchShown()}>
+                  <div id="card-sketch" role="group" aria-labelledby="sketch-label">
+                    <Sketch project={props.project} cardId={props.id} />
+                  </div>
+                </Show>
               </Show>
 
               <h3 class="detail-label">Comments</h3>
@@ -426,7 +583,7 @@ export function CardDetail(props: {
                             title="Delete comment"
                             onClick={() => void (async () => {
                               if (!confirm("Delete this comment? This syncs to everyone.")) return;
-                              await deleteComment(props.project, props.id, c.id);
+                              try { await deleteComment(props.project, props.id, c.id); } catch (e) { alert(e instanceof Error ? e.message : String(e)); }
                               void load();
                             })()}
                           >
@@ -434,7 +591,7 @@ export function CardDetail(props: {
                           </button>
                         </Show>
                       </div>
-                      <Markdown class="comment-text" text={c.text} project={props.project} cardId={props.id} />
+                      <Markdown class="comment-text" text={c.text} project={props.project} cardId={props.id} links={props.links} />
                     </div>
                   )}
                 </For>
@@ -454,6 +611,49 @@ export function CardDetail(props: {
             </div>
 
             <aside class="card-side">
+              <h3 class="detail-label">Assignee</h3>
+              <div class="detail-assignee">
+                <Show when={detail()?.assignee} fallback={<Show when={ro()}><span class="assignee-none">Nobody</span></Show>}>
+                  {(a) => (
+                    <span class="assignee-chip">
+                      @{a()}
+                      <Show when={!ro()}>
+                        <button type="button" class="assignee-remove" title={`Unassign ${a()}`} onClick={() => void changeAssignee(null)}>×</button>
+                      </Show>
+                    </span>
+                  )}
+                </Show>
+                <Show when={!ro()}>
+                  <input
+                    class="assignee-input"
+                    type="text"
+                    list={`assignee-choices-${props.id}`}
+                    aria-label="Assign to"
+                    placeholder={detail()?.assignee ? "reassign…" : "assign to…"}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter") return;
+                      e.preventDefault();
+                      const v = e.currentTarget.value;
+                      if (v.trim() === "") return;
+                      e.currentTarget.value = "";
+                      void changeAssignee(v);
+                    }}
+                    onInput={(e) => {
+                      // A name picked from the list (not typed) assigns at once.
+                      const v = e.currentTarget.value;
+                      const kind = (e as InputEvent).inputType; // a pick: insertReplacementText (or no type, Safari)
+                      if (kind !== undefined && kind !== "insertReplacementText") return;
+                      if (!(props.assigneeChoices?.() ?? []).includes(v)) return;
+                      e.currentTarget.value = "";
+                      void changeAssignee(v);
+                    }}
+                  />
+                  <datalist id={`assignee-choices-${props.id}`}>
+                    <For each={props.assigneeChoices?.() ?? []}>{(n) => <option value={n} />}</For>
+                  </datalist>
+                </Show>
+              </div>
+
               <h3 class="detail-label">Tags</h3>
               <div class="detail-tags">
                 <For each={detail()?.tags ?? []}>
@@ -503,6 +703,7 @@ export function CardDetail(props: {
                         path={path}
                         name={name}
                         canInsert={!ro() && isInlineImageName(name)}
+                        canDelete={!ro()}
                         onInsert={() => onDescInput(appendImageLink(description(), name))}
                         onDeleted={() => void load()}
                       />

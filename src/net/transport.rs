@@ -10,8 +10,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{Buf, BytesMut};
-use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::endpoint::{presets, Connection, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl};
+use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
+use url::Url;
 use tokio::io::AsyncWriteExt;
 
 use crate::net::{anyerr, Counters, Link, Result};
@@ -33,9 +35,95 @@ fn quic_config() -> QuicTransportConfig {
         .build()
 }
 
+/// iroh's portmapper (UPnP / PCP / NAT-PMP probes of the gateway every ~20–26 s, 2–4 sockets
+/// each time) for every endpoint riftpipe binds: on by default, off with
+/// `RIFTPIPE_PORTMAPPER=off` (or `0`/`false`/`no`/`disabled`). A server install (a pod) has no
+/// UPnP/PCP gateway, so the probes are pure cost there; a home host behind a UPnP router keeps
+/// the default to get direct-path port mappings.
+pub fn portmapper_config() -> PortmapperConfig {
+    portmapper_from(std::env::var("RIFTPIPE_PORTMAPPER").ok().as_deref())
+}
+
+fn portmapper_from(v: Option<&str>) -> PortmapperConfig {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "false" | "no" | "disabled") => PortmapperConfig::Disabled,
+        _ => PortmapperConfig::default(),
+    }
+}
+
+/// Where an endpoint's relay and address lookup point. The default (both `None`) is n0's: its public
+/// relays and its DNS. [`IrohNet::from_env`] reads it from the environment, so a whole process — and
+/// every `riftpipe` it spawns — can run without n0; the gate does (`deploy/ci/hermetic-net.sh`, docs/ci.md).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrohNet {
+    /// `RIFTPIPE_IROH_RELAY`: the only iroh relay endpoints use (no QUIC address discovery).
+    pub relay: Option<RelayUrl>,
+    /// `RIFTPIPE_IROH_PKARR`: the pkarr relay endpoints publish their address at and resolve
+    /// others' at, in place of n0's DNS.
+    pub pkarr: Option<Url>,
+}
+
+impl IrohNet {
+    pub fn from_env() -> Self {
+        Self::from_vars(
+            std::env::var("RIFTPIPE_IROH_RELAY").ok().as_deref(),
+            std::env::var("RIFTPIPE_IROH_PKARR").ok().as_deref(),
+        )
+    }
+
+    /// Unset, empty or blank = `None`; a value that isn't an `http(s)://` URL is ignored with a warning.
+    fn from_vars(relay: Option<&str>, pkarr: Option<&str>) -> Self {
+        IrohNet {
+            relay: http_url("RIFTPIPE_IROH_RELAY", relay).map(RelayUrl::from),
+            pkarr: http_url("RIFTPIPE_IROH_PKARR", pkarr),
+        }
+    }
+
+    /// An endpoint builder with its crypto provider, relays and address lookup (the caller adds the
+    /// rest). `lookup` = publish our address and resolve peers' by EndpointId: the `n0`/`both`
+    /// discovery modes, and share/join.
+    /// - Nothing set: `presets::N0` if `lookup`, else `presets::Minimal` with n0's relays.
+    /// - `relay` set: that relay only; else n0's relays.
+    /// - `lookup` and `pkarr` set: a pkarr publisher + resolver at `pkarr`. `lookup` with a `relay` but
+    ///   no `pkarr`: no address lookup (a local relay never pairs with n0's DNS).
+    pub fn builder(&self, lookup: bool) -> iroh::endpoint::Builder {
+        if self.relay.is_none() && self.pkarr.is_none() {
+            return if lookup {
+                Endpoint::builder(presets::N0)
+            } else {
+                Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
+            };
+        }
+        let relays = match &self.relay {
+            Some(url) => RelayMode::Custom(RelayMap::from(RelayConfig::new(url.clone(), None))),
+            None => iroh::endpoint::default_relay_mode(),
+        };
+        let mut b = Endpoint::builder(presets::Minimal).relay_mode(relays);
+        if let (true, Some(pkarr)) = (lookup, &self.pkarr) {
+            b = b
+                .address_lookup(PkarrPublisher::builder(pkarr.clone()))
+                .address_lookup(PkarrResolver::builder(pkarr.clone()));
+        }
+        b
+    }
+}
+
+/// `v` as an `http(s)://` URL; `None` if unset or blank, and (with a warning naming `var`) if not one.
+fn http_url(var: &str, v: Option<&str>) -> Option<Url> {
+    let v = v.map(str::trim).filter(|v| !v.is_empty())?;
+    match Url::parse(v) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => Some(u),
+        _ => {
+            eprintln!("[riftpipe] ignoring {var}={v}: not an http(s) URL");
+            None
+        }
+    }
+}
+
 /// Bind an endpoint that accepts incoming riftpipe connections.
 pub async fn bind_accept() -> Result<Endpoint> {
-    Endpoint::builder(presets::N0)
+    IrohNet::from_env().builder(true)
+        .portmapper_config(portmapper_config())
         .alpns(vec![ALPN.to_vec()])
         .transport_config(quic_config())
         .bind()
@@ -45,7 +133,8 @@ pub async fn bind_accept() -> Result<Endpoint> {
 
 /// Bind an endpoint used to dial out.
 pub async fn bind_connect() -> Result<Endpoint> {
-    Endpoint::builder(presets::N0)
+    IrohNet::from_env().builder(true)
+        .portmapper_config(portmapper_config())
         .transport_config(quic_config())
         .bind()
         .await
@@ -243,6 +332,55 @@ impl Link for IrohLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RIFTPIPE_PORTMAPPER`: unset or anything else keeps iroh's default (on); `off` and its
+    /// spellings turn it off.
+    #[test]
+    fn portmapper_is_on_unless_switched_off() {
+        for v in [None, Some(""), Some("on"), Some("1"), Some("yes")] {
+            assert!(matches!(portmapper_from(v), PortmapperConfig::Enabled { .. }), "{v:?}");
+        }
+        for v in ["off", "OFF", " 0 ", "false", "no", "disabled"] {
+            assert!(matches!(portmapper_from(Some(v)), PortmapperConfig::Disabled), "{v:?}");
+        }
+    }
+
+
+    /// `RIFTPIPE_IROH_RELAY` / `RIFTPIPE_IROH_PKARR`: blank = unset; only http(s) URLs count.
+    #[test]
+    fn iroh_net_reads_http_urls_only() {
+        assert_eq!(IrohNet::from_vars(None, None), IrohNet::default());
+        assert_eq!(IrohNet::from_vars(Some(""), Some("  ")), IrohNet::default());
+        let n = IrohNet::from_vars(Some("http://127.0.0.1:3340"), Some(" http://127.0.0.1:8791 "));
+        assert_eq!(n.relay.as_ref().map(|u| u.to_string()).as_deref(), Some("http://127.0.0.1:3340/"));
+        assert_eq!(n.pkarr.as_ref().map(|u| u.as_str()), Some("http://127.0.0.1:8791/"));
+        assert_eq!(IrohNet::from_vars(Some("ftp://x"), Some("not a url")), IrohNet::default());
+    }
+
+    /// The pkarr publisher + resolver replace n0's DNS only when asked for a lookup, and a local relay
+    /// without a pkarr URL gets no lookup at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn iroh_net_lookup_follows_relay_and_pkarr() {
+        let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
+        let pkarr: Url = "http://127.0.0.1:9".parse().unwrap();
+        let services = |net: IrohNet, lookup: bool| async move {
+            let ep = net
+                .builder(lookup)
+                .relay_mode(RelayMode::Disabled)
+                .address_lookup(iroh::address_lookup::MemoryLookup::new())
+                .bind()
+                .await
+                .expect("bind");
+            let n = ep.address_lookup().expect("open").len();
+            ep.close().await;
+            n
+        };
+        let both = IrohNet { relay: Some(relay.clone()), pkarr: Some(pkarr) };
+        assert_eq!(services(both.clone(), true).await, 3, "MemoryLookup + pkarr publisher + resolver");
+        assert_eq!(services(both, false).await, 1, "no lookup asked for: only the MemoryLookup");
+        let relay_only = IrohNet { relay: Some(relay), pkarr: None };
+        assert_eq!(services(relay_only, true).await, 1, "a local relay never pairs with n0's DNS");
+    }
 
     /// Frames reassemble across arbitrary chunk boundaries — including a split
     /// inside the length prefix — and nothing is consumed until a frame is

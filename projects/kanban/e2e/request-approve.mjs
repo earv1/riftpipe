@@ -115,13 +115,13 @@ try {
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
   await a.locator(".lock-btn").click();
   if (!(await poll(async () => (await authState(a)).isAuthor, 10000, 250))) fail("A should become the author after Claim");
   const aDevice = (await authState(a)).device;
   await addCard(a, "owner-secret");
   await a.waitForSelector("text=owner-secret", { timeout: 10000 });
-  const href = await a.evaluate(() => location.href);
+  const href = await a.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
   console.log(`✓ A hosts + claimed (device ${aDevice.slice(0, 10)}…) and wrote owner-secret`);
 
   const J = join(WORK, "j1");

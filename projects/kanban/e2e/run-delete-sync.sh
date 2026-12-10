@@ -12,10 +12,10 @@ export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-$(brew --prefix l
 export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-$(brew --prefix llvm)/bin/llvm-ar}"
 
 echo "== build wasm + bundle + native =="
-( cd projects/kanban/wasm && wasm-pack build --target web --out-dir pkg ) >/tmp/del-wasm.log 2>&1 || { echo "wasm build failed"; tail -8 /tmp/del-wasm.log; exit 1; }
-( cd projects/kanban && deno task build ) >/tmp/del-build.log 2>&1 || { echo "bundle build failed"; tail -10 /tmp/del-build.log; exit 1; }
-( cd projects/kanban/e2e && [ -d node_modules ] || { npm install --no-audit --no-fund && npx playwright install chromium; } ) >/tmp/del-npm.log 2>&1 || { echo "npm install failed"; tail -8 /tmp/del-npm.log; exit 1; }
-cargo build --quiet --bin riftpipe || exit 1
+[ -n "${E2E_PREBUILT:-}" ] || ( cd projects/kanban/wasm && wasm-pack build --target web --out-dir pkg ) >/tmp/del-wasm.log 2>&1 || { echo "wasm build failed"; tail -8 /tmp/del-wasm.log; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || ( cd projects/kanban && deno task build ) >/tmp/del-build.log 2>&1 || { echo "bundle build failed"; tail -10 /tmp/del-build.log; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || ( cd projects/kanban/e2e && [ -d node_modules ] || { npm install --no-audit --no-fund && npx playwright install chromium; } ) >/tmp/del-npm.log 2>&1 || { echo "npm install failed"; tail -8 /tmp/del-npm.log; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || cargo build --quiet --bin riftpipe || exit 1
 
 echo "== serve dist on $PORT =="
 # Another checkout's preview on this port would silently serve ITS bundle.

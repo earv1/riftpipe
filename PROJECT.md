@@ -271,6 +271,12 @@ kanban board uses in the browser.
   comments, inline images from the card's own `attachments/` (blob URLs), and
   `riftboard attach`. Details: `projects/kanban/docs/planned.md` Status.
 
+- **Sync state for the CLI** (branch `pi/sync-state`, tk_7e33c614): every mesh session keeps
+  `<dir>/.riftpipe-sync.json` (`sync::status`: neighbors, since when, when it last had one, and why local edits
+  are held, from `TreePeer::write_block`), written only on change and "stopped" at session end. riftboard prints
+  one line on stderr after each write (`sync: connected …` / `saved here; not synced yet: <why>`), and
+  `riftboard boards [--json]` and `riftpipe boards status` show each board's link. Plan: `plan-sync-state.md`.
+
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is
   [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). Each
@@ -331,7 +337,9 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
     `setDiscovery`) default from `n0` to `dht` (or `both` first) after a
     real-network soak of the board record; then the `share`/`join` and legacy
     browser bind sites, unpublish on clean shutdown (roadmap item 3 *Remaining*).
-12. **Provenance phase 2** — per-op device signatures for LWW/records/WAL/images/Delete
+12. **Fast loop + periodic tier** (docs/ci.md): ship with `deploy/fastloop.sh`; check
+    `deploy/ci/periodic-status.sh` before starting, and file a card for a periodic failure that has none.
+13. **Provenance phase 2** — per-op device signatures for LWW/records/WAL/images/Delete
     (wire v8), see plan-provenance.md § Out of scope.
 Older/parallel: file-mirror reconnection;
 verify connect-anywhere on real networks (§14.1); verify reconnection on real

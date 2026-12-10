@@ -2,7 +2,7 @@
 // loaded from one or more projects' boards (cli/riftboard.ts does the loading).
 import type { Card } from "../src/boardFormat.ts";
 
-export type CardRow = Card & { project: string; updated: string | null };
+export type CardRow = Card & { project: string; updated: string | null; archived?: boolean };
 
 export interface Filter {
   projects: string[] | null;
@@ -10,12 +10,15 @@ export interface Filter {
   tags: string[];
   noTags: string[];
   done: boolean | null;
+  /** Cards assigned to one of these names (exact, after `cleanAssignee`); empty = any. */
+  assignees: string[];
 }
 
 export type SortBy = "board" | "position" | "updated" | "title";
 
 /** Cards matching ALL of: in one of `projects` (null = any), in one of `columns` (exact name;
- *  empty = any), carrying every tag in `tags`, none in `noTags`, and `done` (null = either). */
+ *  empty = any), carrying every tag in `tags`, none in `noTags`, `done` (null = either), and
+ *  assigned to one of `assignees` (empty = any). */
 export function filterCards(rows: CardRow[], f: Filter): CardRow[] {
   return rows.filter((r) => {
     if (f.projects !== null && !f.projects.includes(r.project)) return false;
@@ -23,6 +26,7 @@ export function filterCards(rows: CardRow[], f: Filter): CardRow[] {
     if (!f.tags.every((t) => r.tags.includes(t))) return false;
     if (f.noTags.some((t) => r.tags.includes(t))) return false;
     if (f.done !== null && r.done !== f.done) return false;
+    if (f.assignees.length > 0 && (r.assignee === null || !f.assignees.includes(r.assignee))) return false;
     return true;
   });
 }
@@ -76,12 +80,17 @@ export function sortCards(rows: CardRow[], by: SortBy, desc: boolean, columnOrde
   return out.reverse();
 }
 
-/** One line: `alpha/tk_1234abcd  [Todo]  ·  Fix login  #bug  #ungroomed` (✓ for done). */
+/** One line: `alpha/tk_1234abcd  [Todo]  ·  Fix login  [3/7]  @unseen  #bug  #ungroomed` (✓ for
+ *  done; `[done/total]` only when the description has subtasks, `@<assignee>` only when assigned).
+ *  An archived card:
+ *  `alpha/tk_1234abcd  [Done · archived]  ✓  Old task`. */
 export function formatCardLine(r: CardRow): string {
-  return `${r.project}/${r.id}  [${r.column}]  ${r.done ? "✓" : "·"}  ${r.title}` + r.tags.map((t) => "  #" + t).join("");
+  const subtasks = r.subtasks.total > 0 ? `  [${r.subtasks.done}/${r.subtasks.total}]` : "";
+  const assignee = r.assignee === null ? "" : `  @${r.assignee}`;
+  return `${r.project}/${r.id}  [${r.column}${r.archived ? " · archived" : ""}]  ${r.done ? "✓" : "·"}  ${r.title}${subtasks}${assignee}` + r.tags.map((t) => "  #" + t).join("");
 }
 
-/** The JSON shape of a card row. */
+/** The JSON shape of a card row (`assignee` null when unassigned). */
 export function cardJson(r: CardRow): Record<string, unknown> {
-  return { project: r.project, id: r.id, title: r.title, column: r.column, position: r.position, done: r.done, tags: r.tags, updated: r.updated };
+  return { project: r.project, id: r.id, title: r.title, column: r.column, position: r.position, done: r.done, tags: r.tags, assignee: r.assignee, subtasks: r.subtasks, updated: r.updated, archived: r.archived === true };
 }

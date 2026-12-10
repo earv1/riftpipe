@@ -14,7 +14,9 @@ use std::time::Duration;
 use riftpipe::net::pkarr_relay::LocalPkarrRelay;
 use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, DiscoveryMode};
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
+use riftpipe::sync::status::read_sync_status;
 use riftpipe::sync::tree::TreePeer;
+use riftpipe_core::reconnect::PeerBook;
 
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -51,6 +53,7 @@ async fn native_peers_converge_over_gossip_mesh() {
         addr
     };
     assert!(!host_addr.addrs.is_empty(), "host never got a dialable address");
+    let ep_a = host.endpoint().clone();
 
     // A has a file before B arrives (NeighborUp catch-up must ship it) …
     std::fs::create_dir_all(da.join("tickets/tk_1")).unwrap();
@@ -95,7 +98,52 @@ async fn native_peers_converge_over_gossip_mesh() {
         "B's structural file arrives on A via LWW",
     );
 
+    // Both sessions record their neighbor in `.riftpipe-sync.json` …
+    fn connected(d: &std::path::Path) -> bool {
+        read_sync_status(d).is_some_and(|s| {
+            s.state == "connected" && s.peers >= 1 && s.connected_since.is_some() && s.blocked.is_none()
+        })
+    }
+    tokio::time::timeout(BUDGET, async {
+        while !(connected(&da) && connected(&db)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both .riftpipe-sync.json say connected");
+
+    // … and leave it alone while nothing changes: the once-a-second control tick doesn't rewrite it.
+    let snapshot = |d: &std::path::Path| {
+        let f = d.join(riftpipe::sync::status::SYNC_FILE);
+        (std::fs::metadata(&f).and_then(|m| m.modified()).unwrap(), std::fs::read(&f).unwrap())
+    };
+    let (idle_a, idle_b) = (snapshot(&da), snapshot(&db));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(snapshot(&da) == idle_a && snapshot(&db) == idle_b, "an idle session rewrote .riftpipe-sync.json");
+
+    // A session that ends says so, with when it last had a peer …
     a_task.abort();
+    let _ = a_task.await;
+    ep_a.close().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !read_sync_status(&da).is_some_and(|s| s.state == "stopped" && s.peers == 0 && s.last_peer_at.is_some()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("A's .riftpipe-sync.json says stopped once its session ended");
+
+    // … and the peer it left behind is reconnecting, since when it last had one.
+    tokio::time::timeout(BUDGET, async {
+        while !read_sync_status(&db).is_some_and(|s| {
+            s.state == "reconnecting" && s.peers == 0 && s.connected_since.is_none() && s.last_peer_at.is_some()
+        }) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("B's .riftpipe-sync.json says reconnecting once A left");
+
     b_task.abort();
     std::fs::remove_dir_all(&da).ok();
     std::fs::remove_dir_all(&db).ok();
@@ -444,17 +492,52 @@ async fn restricted_mesh_request_then_approve_via_control_file() {
     std::fs::remove_dir_all(&df).ok();
     std::fs::remove_dir_all(&dj).ok();
 }
+/// No address lookup beyond our own: no n0 DNS, no board record. Peers reach each
+/// other only through the bootstrap (ticket) address and the peer book's addresses.
+fn no_discovery() -> DiscoveryConfig {
+    DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), direct_dht: false }
+}
+
+/// Wait until the host's `.riftpipe-peers` in `dh` holds an address for its newest
+/// peer (the only joiner), which the restarted host dials.
+async fn wait_book_addr(dh: &std::path::Path, topic: [u8; 32], what: &str) {
+    let peers_file = dh.join(".riftpipe-peers");
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let book = PeerBook::decode(topic, &std::fs::read(&peers_file).unwrap_or_default());
+            if book.ids().first().is_some_and(|id| book.addr(*id).is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect(what);
+}
+
 /// RESTART end-to-end over the real mesh: a native host's persisted identity +
 /// board secret (`load_or_create_host`) make a restart the SAME board; durable
 /// sync records (`TreePeer::seed`) resume its history instead of re-priming;
 /// and the restarted host's `NeighborUp` Hello pulls back the joiner's gap
 /// edits — made to existing AND brand-new files while the host was down.
+/// With discovery off: the restarted host (on a new port) reaches the joiner
+/// through the address its peer book kept, not n0 DNS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_host_restart_resyncs_gap_edits() {
+    host_restart_resyncs_gap_edits("rs", no_discovery()).await;
+}
+
+/// [`mesh_host_restart_resyncs_gap_edits`] with the default n0 discovery on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_host_restart_resyncs_gap_edits_with_n0_discovery() {
+    host_restart_resyncs_gap_edits("rs-n0", DiscoveryConfig::default()).await;
+}
+
+async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
     const RESTART_BUDGET: Duration = Duration::from_secs(90);
 
-    let dh = dir("rs-host");
-    let dj = dir("rs-joiner");
+    let dh = dir(&format!("{tag}-host"));
+    let dj = dir(&format!("{tag}-joiner"));
     std::fs::write(dh.join("a.md"), "# v1\n").unwrap();
     std::fs::write(dh.join("m.toml"), "col = 1\n").unwrap();
 
@@ -466,7 +549,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk.clone()),
         peers: load_peer_book(&dh, topic),
-        discovery: Default::default(),
+        discovery: discovery.clone(),
     })
     .await
     .expect("host join");
@@ -485,27 +568,24 @@ async fn mesh_host_restart_resyncs_gap_edits() {
     });
 
     let (tx_j, mut rx_j) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
-    let (dj_task, addr_j) = (dj.clone(), addr.clone());
+    let (dj_task, addr_j, discovery_j) = (dj.clone(), addr.clone(), discovery.clone());
     let joiner_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_j, &dj_task, &mut peer, &mut rx_j, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr_j, discovery_j, &dj_task, &mut peer, &mut rx_j, false)
+            .await;
     });
 
     wait_for(&[dj.join("a.md"), dj.join("m.toml")], "joiner gets the host's tree").await;
-    let peers_file = dh.join(".riftpipe-peers");
-    tokio::time::timeout(BUDGET, async {
-        while !peers_file.is_file() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("host never noted the joiner in its PeerBook");
+    wait_book_addr(&dh, topic, "host never noted the joiner's address in its PeerBook").await;
 
     // Stop host 1 WITHOUT tearing down the joiner — a real restart, not a
-    // clean shutdown the joiner also sees.
+    // clean shutdown the joiner also sees. Wait for its session to end (not a
+    // fixed sleep): a slow-to-drop session would still hold the peer lock when
+    // host 2 starts on the same dir.
     let _ = stop1.send(());
+    host_task1.await.expect("host 1 stopped");
     ep1.close().await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!riftpipe::sync::control::peer_running(&dh), "host 1's session released the peer lock");
 
     // Gap edits on the joiner while the host is down: one existing text file,
     // one existing LWW file, and one brand-new file.
@@ -526,7 +606,7 @@ async fn mesh_host_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk2),
         peers: load_peer_book(&dh, topic),
-        discovery: Default::default(),
+        discovery,
     })
     .await
     .expect("host restart join");
@@ -557,7 +637,6 @@ async fn mesh_host_restart_resyncs_gap_edits() {
     assert_eq!(std::fs::read(dj.join("a.md")).unwrap(), b"# v1\ngap line\n", "joiner not regressed");
     assert_eq!(std::fs::read(dj.join("m.toml")).unwrap(), b"col = 2\n", "joiner not regressed");
 
-    host_task1.abort();
     host_task2.abort();
     joiner_task.abort();
     std::fs::remove_dir_all(&dh).ok();
@@ -571,7 +650,8 @@ async fn mesh_host_restart_resyncs_gap_edits() {
 /// hyparview's stale `pending_neighbor_requests` entry then suppressed the
 /// joiner's `Neighbor` reply, so the host never got a NeighborUp and needed our
 /// `SwapRejoin` workaround; since 0.102 the `Join` is answered, the host gets its
-/// NeighborUp, and its `Hello` pulls the gap edits.
+/// NeighborUp, and its `Hello` pulls the gap edits. The joiner and the restarted
+/// host run with discovery off: the host reaches the joiner through its peer book.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_host_crash_restart_resyncs_gap_edits() {
     const RESTART_BUDGET: Duration = Duration::from_secs(90);
@@ -615,22 +695,17 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
     let dj_task = dj.clone();
     let joiner_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dj_task, &mut peer, &mut rx_j, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr, no_discovery(), &dj_task, &mut peer, &mut rx_j, false)
+            .await;
     });
     wait_for(&[dj.join("a.md")], "joiner gets the CLI host's tree").await;
-    let peers_file = dh.join(".riftpipe-peers");
-    tokio::time::timeout(BUDGET, async {
-        while !peers_file.is_file() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("CLI host never noted the joiner in its PeerBook");
+    wait_book_addr(&dh, topic, "CLI host never noted the joiner's address in its PeerBook").await;
 
     // Crash: SIGKILL, no graceful close — the joiner keeps the dead connection.
     cli.kill().unwrap();
     let _ = cli.wait();
     let _ = std::fs::remove_file(&ticket_file);
+    assert!(!riftpipe::sync::control::peer_running(&dh), "the killed CLI host left no peer lock held");
 
     std::fs::write(dj.join("a.md"), "# v1\ngap line\n").unwrap();
     tx_j.send(dj.join("a.md")).unwrap();
@@ -644,7 +719,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
         bootstrap: None,
         secret_key: Some(sk),
         peers: load_peer_book(&dh, topic),
-        discovery: Default::default(),
+        discovery: no_discovery(),
     })
     .await
     .expect("host restart join");
@@ -1526,6 +1601,12 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
     });
 
     wait_for(&[db.join("v1.bin"), dc.join("v1.bin")], "both members read").await;
+    // Anyone with the link reads a Viewer board, so reading v1.bin doesn't mean the founder has
+    // wrapped epoch 1 to a member yet. The revoke rotates only away from an epoch C holds, so
+    // wait until both hold it (on a loaded machine C's wrap can trail its first read).
+    for (d, what) in [(&db, "B holds epoch 1"), (&dc, "C holds epoch 1")] {
+        wait_state(d, what, |s| s["epoch"].as_u64() >= Some(1)).await;
+    }
 
     riftpipe::sync::control::append(&df, "revoke", &hex(&c_id)).unwrap();
     wait_state(&df, "the revoke rotated (viewer mode too)", |s| s["epoch"].as_u64() >= Some(2)).await;
@@ -1700,6 +1781,82 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     std::fs::remove_dir_all(&dj2).ok();
 }
 
+/// One board member as `--discovery dht` runs it (no address lookup but its
+/// MemoryLookup, the board record on `cfg`'s pkarr relay), on the iroh relays in
+/// `relays` (a test relay's self-signed cert is accepted).
+struct RecordPeer {
+    endpoint: iroh::Endpoint,
+    receiver: iroh_gossip::GossipReceiver,
+    _router: iroh::protocol::Router,
+    _rendezvous: riftpipe::net::rendezvous::Rendezvous,
+}
+
+/// `relay_only` drops the IP transports: the peer reaches others only through a relay, like
+/// a joiner on another network that can't dial the LAN addresses a host lists.
+async fn record_peer(secret: [u8; 32], cfg: &DiscoveryConfig, relays: iroh::RelayMap, relay_only: bool) -> RecordPeer {
+    let lookup = iroh::address_lookup::MemoryLookup::new();
+    let mut b = riftpipe::net::rendezvous::endpoint_builder(cfg)
+        .relay_mode(iroh::RelayMode::Custom(relays))
+        .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        .address_lookup(lookup.clone());
+    if relay_only {
+        b = b.clear_ip_transports();
+    }
+    let endpoint = b.bind().await.expect("bind");
+    let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
+    let router = iroh::protocol::Router::builder(endpoint.clone()).accept(iroh_gossip::ALPN, gossip.clone()).spawn();
+    let topic = iroh_gossip::TopicId::from_bytes(riftpipe_core::crypto::topic_from_secret(&secret));
+    let (sender, receiver) = gossip.subscribe(topic, vec![]).await.expect("subscribe").split();
+    let rendezvous = riftpipe::net::rendezvous::Rendezvous::spawn(endpoint.clone(), lookup, sender, secret, cfg)
+        .expect("board record task");
+    RecordPeer { endpoint, receiver, _router: router, _rendezvous: rendezvous }
+}
+
+/// tk_8deb01b7: a joiner on another network with no ticket, arriving right after the host
+/// starts, resolves a record that lists only the host's LAN addresses (the host had no relay
+/// yet). The host republishes as soon as it gets its relay, and the joiner looks again 2, 5,
+/// 10 s later instead of 30 s, so it connects within 20 s of the host starting. Hermetic: a
+/// local iroh relay (given to the host only after its first record is up) and a local pkarr relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_starts() {
+    use futures_util::StreamExt;
+    let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&pkarr);
+    let (relay_map, relay_url, _relay_server) = iroh::test_utils::run_relay_server().await.expect("local iroh relay");
+    let relay_config = relay_map.get(&relay_url).expect("the relay's config");
+    let secret = riftpipe_core::crypto::generate_secret();
+
+    let started = std::time::Instant::now();
+    let host = record_peer(secret, &cfg, iroh::RelayMap::empty(), false).await;
+    let host_id = host.endpoint.id();
+    wait_listed(&pkarr, &secret, host_id, "host publishes its first board record").await;
+    let rec = pkarr.get(&board_key(&secret).public()).and_then(|p| open_packet(&secret, &p)).expect("the record");
+    let first = rec.entries.iter().find(|e| e.id == *host_id.as_bytes()).and_then(riftpipe::net::rendezvous::addr_of);
+    let first = first.expect("the host's entry");
+    assert!(first.addrs.iter().all(|a| a.is_ip()), "the first record lists only IPs: {first:?}");
+    host.endpoint.insert_relay(relay_url, relay_config).await;
+
+    let mut joiner = record_peer(secret, &cfg, relay_map, true).await;
+    // It connects at ~6.5 s, on the joiner's 5 s retry; a loaded machine that misses that retry
+    // gets the next one (10 s later), so 20 s. Without the fix a join takes 30-60 s, so 20 s
+    // still fails it.
+    let budget = Duration::from_secs(20).saturating_sub(started.elapsed());
+    let up = tokio::time::timeout(budget, async {
+        while let Some(ev) = joiner.receiver.next().await {
+            if let Ok(iroh_gossip::Event::NeighborUp(id)) = ev {
+                return Some(id);
+            }
+        }
+        None
+    })
+    .await;
+    let took = started.elapsed();
+    assert_eq!(up.ok().flatten(), Some(host_id), "joiner connects to the host within 20 s of its start ({took:?})");
+    eprintln!("joiner connected {took:?} after the host started");
+    joiner.endpoint.close().await;
+    host.endpoint.close().await;
+}
+
 /// `connect --discovery dht`: after the CLI host exits, a new CLI joiner holding
 /// only its (now dead) ticket finds an earlier joiner through the board record
 /// on a local pkarr relay — and gets the host's file from it.
@@ -1842,4 +1999,69 @@ fn cli_host_and_joiner_never_log_the_ticket() {
     for l in &logs {
         std::fs::remove_file(l).ok();
     }
+}
+
+/// A native joiner keeps its endpoint key in `<dir>/.riftpipe-endpoint`, so a rejoin (a
+/// restarted `connect` / `boards run` session) dials out as the SAME EndpointId: the host's
+/// peer book keeps one live id for it instead of one dead id per session, and the rejoined
+/// session still catches up on what changed while it was away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
+    use riftpipe::sync::mesh::ENDPOINT_KEY_FILE;
+    let dh = dir("rejoin-id-host");
+    let dj = dir("rejoin-id-joiner");
+    std::fs::write(dh.join("a.md"), "# a\n").unwrap();
+    let secret = riftpipe_core::crypto::generate_secret();
+    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let host = MeshConn::join(secret, None).await.expect("host join");
+    let addr = dialable_addr(&host).await;
+    let (tx_h, mut rx_h) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    tx_h.send(dh.join("a.md")).unwrap();
+    let dh_task = dh.clone();
+    let host_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        let _ = riftpipe::sync::mesh::run(host, &dh_task, &mut peer, &mut rx_h, false).await;
+    });
+
+    let session = |n: u8| {
+        let (dj, addr) = (dj.clone(), addr.clone());
+        tokio::spawn(async move {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+            let mut peer = TreePeer::new();
+            let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dj, &mut peer, &mut rx, false).await;
+            n
+        })
+    };
+    let host_book = || load_peer_book(&dh, topic).ids().to_vec();
+
+    let s1 = session(1);
+    wait_for(&[dj.join("a.md")], "first session syncs").await;
+    let key_file = dj.join(ENDPOINT_KEY_FILE);
+    let key1 = std::fs::read(&key_file).expect("the joiner persisted its endpoint key");
+    tokio::time::timeout(BUDGET, async {
+        while host_book().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("host never noted the joiner");
+    let first_id = host_book();
+    assert_eq!(first_id.len(), 1);
+    s1.abort();
+    let _ = s1.await;
+
+    // A change while the joiner is away, then the joiner comes back on the same dir.
+    std::fs::write(dh.join("gap.md"), "# made while away\n").unwrap();
+    tx_h.send(dh.join("gap.md")).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let s2 = session(2);
+    wait_for(&[dj.join("gap.md")], "the rejoined session catches up").await;
+    assert_eq!(std::fs::read(&key_file).unwrap(), key1, "the key file isn't re-minted");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host_book(), first_id, "one id for the joiner across sessions, not one per session");
+
+    s2.abort();
+    host_task.abort();
+    std::fs::remove_dir_all(&dh).ok();
+    std::fs::remove_dir_all(&dj).ok();
 }

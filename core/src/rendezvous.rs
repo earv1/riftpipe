@@ -10,11 +10,11 @@
 //!     ([`signing_seed`]). Publishing resolves, merges self in, prunes stale
 //!     entries, keeps the newest few, and seals the result
 //!     ([`Record::upsert`], [`seal_txt`]). [`PublishSchedule`] paces publishes
-//!     (periodic, plus a minimum gap after an address change) and backs off on
-//!     failure.
+//!     (periodic, plus a minimum gap after an address change, but at once when
+//!     our address first gets a relay URL) and backs off on failure.
 //!   * **Resolving** is paced by [`ResolveGate`]: once at session start, then
 //!     whenever the caller has lost its neighbours, backing off while nothing
-//!     new turns up.
+//!     new turns up; sooner while the record lists no peer with a relay URL.
 //!   * **Modes** ([`DiscoveryMode`]) select whether a peer talks to n0 DNS,
 //!     publishes/resolves the board record, or both — see `net::rendezvous`
 //!     (native) and `web::rendezvous` (browser) for the I/O that drives this
@@ -76,6 +76,9 @@ pub const TICK_MS: u64 = 1_000;
 pub const RESOLVE_MIN_GAP_MS: u64 = 30_000;
 /// Resolve gap backs off to this while nothing new turns up.
 pub const RESOLVE_MAX_GAP_MS: u64 = 300_000;
+/// The gaps before the next resolves while the record lists no peer with a relay URL
+/// ([`ResolveGate::on_record_dialable`]); after them, [`RESOLVE_MIN_GAP_MS`] as usual.
+pub const RESOLVE_UNDIALABLE_GAPS_MS: [u64; 3] = [2_000, 5_000, 10_000];
 /// Per-backend timeout for a resolve or publish.
 pub const BACKEND_TIMEOUT_MS: u64 = 10_000;
 
@@ -326,7 +329,8 @@ pub fn relays_or_default(r: &Option<Vec<String>>) -> Vec<String> {
 }
 
 /// Paces publishing the board record: periodic, plus a minimum gap after an
-/// address change, with exponential backoff on failure.
+/// address change (none when our address first gets a relay URL), with
+/// exponential backoff on failure.
 #[derive(Debug, Clone)]
 pub struct PublishSchedule {
     next_at: u64,
@@ -334,11 +338,32 @@ pub struct PublishSchedule {
     last_fp: Option<u64>,
     retry: u64,
     rng: u64,
+    relay_seen: bool,
 }
 
 impl PublishSchedule {
     pub fn new(now: u64, seed: u64) -> Self {
-        PublishSchedule { next_at: now, last_ok_at: None, last_fp: None, retry: PUBLISH_RETRY_MIN_MS, rng: seed | 1 }
+        PublishSchedule {
+            next_at: now,
+            last_ok_at: None,
+            last_fp: None,
+            retry: PUBLISH_RETRY_MIN_MS,
+            rng: seed | 1,
+            relay_seen: false,
+        }
+    }
+
+    /// Call before [`PublishSchedule::due`] with whether our address has a relay URL.
+    /// The first time it does after a successful publish, that publish listed only
+    /// direct addresses (often LAN-only, which a joiner on another network can't dial),
+    /// so the next publish is due at once instead of after `PUBLISH_MIN_GAP_MS`.
+    pub fn on_relay(&mut self, now: u64, has_relay: bool) {
+        if has_relay && !self.relay_seen {
+            self.relay_seen = true;
+            if self.last_ok_at.is_some() {
+                self.next_at = self.next_at.min(now);
+            }
+        }
     }
 
     /// `fp` is our current address fingerprint, or `None` if we have no
@@ -395,11 +420,16 @@ fn jitter(base: u64, rng: &mut u64) -> u64 {
 
 /// Paces resolving the board record: once at session start, then backing off
 /// while nothing new turns up, resetting to the minimum as soon as something
-/// does.
+/// does; sooner while the record lists no peer with a relay URL
+/// ([`ResolveGate::on_record_dialable`]).
 #[derive(Debug, Clone)]
 pub struct ResolveGate {
     last_at: Option<u64>,
     gap: u64,
+    /// How many of `RESOLVE_UNDIALABLE_GAPS_MS` the current undialable run has used.
+    quick: usize,
+    /// The current gap is a quick one: [`ResolveGate::retry_due`] reports when it ends.
+    retry: bool,
 }
 
 impl Default for ResolveGate {
@@ -410,7 +440,7 @@ impl Default for ResolveGate {
 
 impl ResolveGate {
     pub fn new() -> Self {
-        ResolveGate { last_at: None, gap: RESOLVE_MIN_GAP_MS }
+        ResolveGate { last_at: None, gap: RESOLVE_MIN_GAP_MS, quick: 0, retry: false }
     }
 
     /// `false` if the last resolve was within the current gap; otherwise
@@ -426,9 +456,37 @@ impl ResolveGate {
     }
 
     /// Call after a resolve with how many *new* peers it found: resets the gap
-    /// to the minimum if any, otherwise doubles it up to the maximum.
+    /// to the minimum if any, otherwise doubles it (at least the minimum) up to
+    /// the maximum.
     pub fn on_found(&mut self, new_peers: usize) {
-        self.gap = if new_peers > 0 { RESOLVE_MIN_GAP_MS } else { (self.gap * 2).min(RESOLVE_MAX_GAP_MS) };
+        self.gap = if new_peers > 0 {
+            RESOLVE_MIN_GAP_MS
+        } else {
+            (self.gap * 2).clamp(RESOLVE_MIN_GAP_MS, RESOLVE_MAX_GAP_MS)
+        };
+    }
+
+    /// Call after [`ResolveGate::on_found`] with whether the record listed another peer
+    /// with a relay URL, so dialable from any network. If it didn't (it's empty, or its
+    /// host published before it had a relay and lists only LAN addresses), the next
+    /// resolves come `RESOLVE_UNDIALABLE_GAPS_MS` apart (2, 5, 10 s, then the usual gap),
+    /// and [`ResolveGate::retry_due`] says when each is due. A dialable record ends the
+    /// run, so a later undialable one starts it over.
+    pub fn on_record_dialable(&mut self, dialable: bool) {
+        self.retry = false;
+        if dialable {
+            self.quick = 0;
+        } else if let Some(&gap) = RESOLVE_UNDIALABLE_GAPS_MS.get(self.quick) {
+            self.quick += 1;
+            self.gap = gap;
+            self.retry = true;
+        }
+    }
+
+    /// `true` once a quick gap ([`ResolveGate::on_record_dialable`]) has passed: the
+    /// driver resolves then without waiting for the caller to ask.
+    pub fn retry_due(&self, now: u64) -> bool {
+        self.retry && self.last_at.is_some_and(|last| now >= last + self.gap)
     }
 }
 
@@ -685,5 +743,67 @@ mod tests {
         assert!(gate.allow(RESOLVE_MIN_GAP_MS * 2), "doubled gap has passed");
         gate.on_found(3);
         assert!(gate.allow(RESOLVE_MIN_GAP_MS * 2 + RESOLVE_MIN_GAP_MS), "gap reset to the minimum");
+    }
+
+    /// A publish that went out before our relay URL is redone as soon as the relay
+    /// appears, not after PUBLISH_MIN_GAP_MS; later address changes keep the gap.
+    #[test]
+    fn publish_schedule_republishes_on_the_first_relay() {
+        let now = 1_000u64;
+        let mut sched = PublishSchedule::new(now, 3);
+        sched.on_relay(now, false);
+        assert!(sched.due(now, Some(1)));
+        sched.on_result(now, Some(1), true);
+        sched.on_relay(now + 500, false);
+        assert!(!sched.due(now + 500, Some(1)), "no relay yet: nothing new to publish");
+        sched.on_relay(now + 1_000, true);
+        assert!(sched.due(now + 1_000, Some(2)), "the first relay URL is published at once");
+        sched.on_result(now + 1_000, Some(2), true);
+        sched.on_relay(now + 2_000, true);
+        assert!(!sched.due(now + 2_000, Some(3)), "a later change waits out the min gap");
+    }
+
+    /// A first publish that already lists the relay isn't followed by another one.
+    #[test]
+    fn publish_schedule_with_a_relay_from_the_start_publishes_once() {
+        let now = 1_000u64;
+        let mut sched = PublishSchedule::new(now, 5);
+        sched.on_relay(now, true);
+        assert!(sched.due(now, Some(1)));
+        sched.on_result(now, Some(1), true);
+        sched.on_relay(now + 1_000, true);
+        assert!(!sched.due(now + 1_000, Some(1)));
+    }
+
+    /// While the record lists no peer with a relay URL, resolves come 2, 5, then 10 s
+    /// apart and `retry_due` reports each; then the usual gap (no self-driven retry).
+    /// A dialable record ends the run; a later undialable one starts it over.
+    #[test]
+    fn resolve_gate_retries_sooner_while_the_record_is_undialable() {
+        let mut gate = ResolveGate::new();
+        let mut t = 0;
+        assert!(gate.allow(t));
+        gate.on_found(1);
+        gate.on_record_dialable(false);
+        for gap in RESOLVE_UNDIALABLE_GAPS_MS {
+            assert!(!gate.retry_due(t + gap - 1), "not before {gap} ms");
+            assert!(gate.retry_due(t + gap), "due after {gap} ms");
+            t += gap;
+            assert!(gate.allow(t));
+            gate.on_found(0);
+            gate.on_record_dialable(false);
+        }
+        assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS), "the quick retries are used up");
+        assert!(!gate.allow(t + RESOLVE_MIN_GAP_MS - 1), "back to the usual gap");
+        assert!(gate.allow(t + RESOLVE_MIN_GAP_MS));
+        t += RESOLVE_MIN_GAP_MS;
+        gate.on_found(0);
+        gate.on_record_dialable(true);
+        assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS));
+        t += RESOLVE_MIN_GAP_MS * 2;
+        assert!(gate.allow(t));
+        gate.on_found(0);
+        gate.on_record_dialable(false);
+        assert!(gate.retry_due(t + RESOLVE_UNDIALABLE_GAPS_MS[0]), "a new undialable run starts at 2 s");
     }
 }

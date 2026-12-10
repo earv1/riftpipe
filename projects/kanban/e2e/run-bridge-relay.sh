@@ -16,8 +16,8 @@ TURN_URL="turn:127.0.0.1:$TURNPORT"
 ROOM="brelay-$(openssl rand -hex 4)"
 
 echo "== building native + wasm pkg =="
-cargo build --quiet --bin riftpipe || exit 1
-( cd projects/kanban/wasm && wasm-pack build --target web --out-dir pkg ) >/tmp/br-wasm.log 2>&1 || { echo "wasm build failed"; tail -5 /tmp/br-wasm.log; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || cargo build --quiet --bin riftpipe || exit 1
+[ -n "${E2E_PREBUILT:-}" ] || ( cd projects/kanban/wasm && wasm-pack build --target web --out-dir pkg ) >/tmp/br-wasm.log 2>&1 || { echo "wasm build failed"; tail -5 /tmp/br-wasm.log; exit 1; }
 
 echo "== starting coturn + signaling + static server =="
 # Newer coturn (4.18) dropped --no-dtls (DTLS is off unless --dtls) and
@@ -25,7 +25,7 @@ echo "== starting coturn + signaling + static server =="
 NO_DTLS=""; case "$(turnserver --help 2>&1)" in *--no-dtls*) NO_DTLS="--no-dtls";; esac
 turnserver -n --lt-cred-mech --user "$TURN_USER:$TURN_PASS" --realm riftpipe \
   --listening-ip 127.0.0.1 --listening-port $TURNPORT --no-tls $NO_DTLS \
-  --allow-loopback-peers --min-port 49200 --max-port 49260 \
+  --allow-loopback-peers --no-cli --min-port 49200 --max-port 49260 \
   --log-file=/tmp/turn.log --simple-log --no-stdout-log >/dev/null 2>&1 &
 TURN=$!
 ( python3 -m http.server $PORT --bind 127.0.0.1 ) >/tmp/br-http.log 2>&1 &

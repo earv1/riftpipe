@@ -60,8 +60,8 @@ try {
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, null, { timeout: 40000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 40000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   await addCard(a, "seed-" + r);
   console.log(`A hosts (${ticket.length}c) + made seed-${r}`);
 

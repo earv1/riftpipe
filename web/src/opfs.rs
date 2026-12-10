@@ -99,7 +99,8 @@ pub async fn write_text(dir: &FileSystemDirectoryHandle, name: &str, content: &s
     write_bytes(dir, name, content.as_bytes()).await
 }
 
-/// Write bytes to a file in `dir` (created if absent).
+/// Write bytes to a file in `dir` (created if absent). A failed write aborts its stream, so it
+/// leaves no browser swap file ([`is_browser_swap_file`]) behind.
 pub async fn write_bytes(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(true);
@@ -107,6 +108,14 @@ pub async fn write_bytes(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u
         JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await?.unchecked_into();
     let w: FileSystemWritableFileStream =
         JsFuture::from(handle.create_writable()).await?.unchecked_into();
+    let written = write_and_close(&w, bytes).await;
+    if written.is_err() {
+        let _ = JsFuture::from(w.abort()).await;
+    }
+    written
+}
+
+async fn write_and_close(w: &FileSystemWritableFileStream, bytes: &[u8]) -> Result<(), JsValue> {
     JsFuture::from(w.write_with_u8_array(bytes)?).await?;
     JsFuture::from(w.close()).await?;
     Ok(())
@@ -308,8 +317,25 @@ pub(crate) async fn list_path_in(topic: &[u8; 32], path: &str) -> Vec<String> {
     list(&dir).await
 }
 
-/// Entry names in a directory (drives the OPFS `keys()` async iterator).
+/// Suffix of the swap file Chrome writes a `createWritable()` stream into (`<name>.crswap`) until
+/// `close()` moves it over `<name>` (or `abort()` deletes it).
+const BROWSER_SWAP_SUFFIX: &str = ".crswap";
+
+/// Is `name` a browser's swap file for an in-flight write? Never a file of the tree: [`list`]
+/// skips it, so no listing, tree walk ([`tree_files`]) or sync ever sees one.
+fn is_browser_swap_file(name: &str) -> bool {
+    name.ends_with(BROWSER_SWAP_SUFFIX)
+}
+
+/// Entry names in a directory, minus browser swap files ([`is_browser_swap_file`]).
 pub async fn list(dir: &FileSystemDirectoryHandle) -> Vec<String> {
+    let mut names = entry_names(dir).await;
+    names.retain(|name| !is_browser_swap_file(name));
+    names
+}
+
+/// Every entry name in a directory, as OPFS reports it (drives the `keys()` async iterator).
+async fn entry_names(dir: &FileSystemDirectoryHandle) -> Vec<String> {
     let mut names = Vec::new();
     let iter = dir.keys();
     while let Ok(promise) = iter.next() {
@@ -744,7 +770,8 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
 /// Every syncable file under `root` as `(path, bytes)`. Iterative DFS (a name is
 /// a file if it reads as one, else a subdirectory to descend into).
 /// Dot-prefixed entries are machine-local (`.site`, editor droppings) and must
-/// never cross the wire — the native tree driver's `hidden()` rule.
+/// never cross the wire — the native tree driver's `hidden()` rule. An in-flight write's
+/// browser swap file is skipped by [`list`] already.
 pub async fn tree_files(root: FileSystemDirectoryHandle) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut stack = vec![(root, String::new())];
@@ -886,18 +913,7 @@ async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest:
 
 /// Write `bytes` to OPFS file `name` at the root (created if absent).
 pub async fn opfs_write(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
-    let dir = opfs_root().await?;
-    let opts = FileSystemGetFileOptions::new();
-    opts.set_create(true);
-    let handle = JsFuture::from(dir.get_file_handle_with_options(name, &opts))
-        .await?
-        .unchecked_into::<FileSystemFileHandle>();
-    let writable = JsFuture::from(handle.create_writable())
-        .await?
-        .unchecked_into::<FileSystemWritableFileStream>();
-    JsFuture::from(writable.write_with_u8_array(bytes)?).await?;
-    JsFuture::from(writable.close()).await?;
-    Ok(())
+    write_bytes(&opfs_root().await?, name, bytes).await
 }
 
 /// Read OPFS file `name` at the root, or `None` if it doesn't exist.
@@ -983,6 +999,35 @@ mod tests {
         assert!(read_path("att/blob.png").await.is_none(), "not UTF-8: the text read yields nothing");
         let files = tree_files(board_root(&board).await.unwrap()).await;
         assert_eq!(files, vec![("att/blob.png".to_string(), bytes)]);
+    }
+
+    /// Chrome writes a `createWritable()` stream into `<name>.crswap` until it closes: neither
+    /// that in-flight swap file nor a stray `*.crswap` is ever listed or walked for sync, and
+    /// aborting the stream removes its swap file.
+    #[wasm_bindgen_test]
+    async fn browser_swap_files_are_never_listed_or_synced() {
+        let board = riftpipe_core::crypto::generate_secret();
+        set_active_board(board);
+        write_path("att/pic.png", b"png").await.unwrap();
+        let att = subdir(&board_root(&board).await.unwrap(), "att", false).await.unwrap();
+        assert_eq!(entry_names(&att).await, vec!["pic.png".to_string()], "a finished write leaves no swap file");
+        write_bytes(&att, "old.png.crswap", b"stray").await.unwrap();
+
+        let handle: FileSystemFileHandle = JsFuture::from(att.get_file_handle("pic.png")).await.unwrap().unchecked_into();
+        let w: FileSystemWritableFileStream = JsFuture::from(handle.create_writable()).await.unwrap().unchecked_into();
+        JsFuture::from(w.write_with_u8_array(b"newer").unwrap()).await.unwrap();
+        assert!(
+            entry_names(&att).await.contains(&"pic.png.crswap".to_string()),
+            "precondition: Chrome holds the in-flight write in pic.png.crswap"
+        );
+        assert_eq!(list_path("att").await, vec!["pic.png".to_string()]);
+        assert_eq!(list_path_in(&board, "att").await, vec!["pic.png".to_string()]);
+        let walked: Vec<String> = tree_files(board_root(&board).await.unwrap()).await.into_iter().map(|(p, _)| p).collect();
+        assert_eq!(walked, vec!["att/pic.png".to_string()], "no swap file is synced");
+
+        JsFuture::from(w.abort()).await.unwrap();
+        assert!(!entry_names(&att).await.contains(&"pic.png.crswap".to_string()), "an aborted write leaves no swap file");
+        assert_eq!(read_path_bytes("att/pic.png").await.as_deref(), Some(&b"png"[..]), "and keeps the file as it was");
     }
 
     /// The claimed marker is per board and never part of the synced tree.

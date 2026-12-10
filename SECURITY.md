@@ -69,6 +69,18 @@ the link never reaches an argument list. `boards join '<link>'` still works but 
 and `riftpipe connect '<link>' <dir>` / `join <ticket> <file>` take it only as an
 argument: `ps` shows it for as long as they run.
 
+**Card links carry the fingerprint, not the secret.** A card's shared link (the web app's
+Copy link, `riftboard link`) is `?b=<slug>&fp=<fingerprint>&card=<id>`: it names the board by
+the sender's slug and by the same fingerprint the logs use, so the receiving device opens the
+unique board with that fingerprint even if the sender's slug is not valid in the browser. The
+fingerprint is 32 of the topic's 256 bits: it doesn't let anyone find, join or read the board,
+but two card links with the same fingerprint may refer to the same board. A link whose fingerprint
+matches none of a device's boards never opens a card, even when a board there has the link's slug;
+the device says the link's board isn't there. If the 32-bit fingerprint matches multiple boards,
+the app doesn't guess by slug or list
+order. It names the local candidates and asks the user to choose from the board list. Only a
+link without `fp` falls back to the slug; an empty, malformed or repeated `fp` is rejected.
+
 ### The rendezvous id is derived from the secret
 
 A board is an [iroh-gossip](https://github.com/n0-computer/iroh-gossip) topic, and
@@ -174,6 +186,10 @@ picks it; `n0` is the default.
 - **Discovery settings are per peer, not per link.** A CLI joining a browser's
   `?discovery=dht` share link ignores those query parameters and uses its own
   `--discovery` (default `n0`) — pass `--discovery dht` to keep n0 DNS out.
+- **n0's relays and DNS can be replaced** (`RIFTPIPE_IROH_RELAY` / `RIFTPIPE_IROH_PKARR`; browser
+  `setIrohNet`). With both set, n0 sees nothing. The replacement relay sees what n0's relays would (which ids
+  connect, and when), and the pkarr relay sees each endpoint's id and relay URL, as n0's DNS would. A relay set
+  without a pkarr relay turns EndpointId lookup off, rather than falling back to n0's DNS.
 - **`?pkarr=` on a link can be rewritten** by whoever forwards the link. The record
   stays sealed (the relay can't read or forge members), but the substituted relay
   learns the IPs of the members that use it and when they're online — the same
@@ -568,6 +584,15 @@ same board. None of it ever syncs (dot-paths are machine-local):
   `boards run` resumes it like any restart. It founds only a host file it just
   minted, never one already in the dir: an existing board without a trust log
   stays refused.
+- **`<dir>/.riftpipe-endpoint`** (CLI joiner: `connect <link> <dir>`, `boards join`)
+  holds the joiner's iroh secret key, so every session on that dir dials out as
+  the same EndpointId, as a browser keeps `riftpipe:iroh_sk`. It is not a board
+  secret and grants no access to the board (the link does; on a restricted board
+  the `.device` key does), but whoever reads it can impersonate this device's
+  endpoint address to peers. It is handled like `.device`: mode `0600`, sealed in
+  a sealed dir (`boards`-managed), and a sealed copy that won't open is an error,
+  never minted over (that session joins with a one-off id). Deleting it just
+  gives the next session a new id.
 - **`<dir>/.riftpipe-sync/<hex topic>/auth.state`** (restricted CLI host or joiner):
   - It holds the trust log and the epoch announces this peer accepted, **never
     a raw epoch key**. Wraps are ciphertext to each recipient, and this device
@@ -602,7 +627,14 @@ same board. None of it ever syncs (dot-paths are machine-local):
   - Not wire-visible; `PROTOCOL_VERSION` is unchanged.
 - **`<dir>/.riftpipe-peers`** and the browser's `riftpipe:peers:<topic>`
   localStorage key hold a per-board list of recently seen peer EndpointIds —
-  public ids only, no secrets.
+  public ids, no secrets. The native file also keeps each id's last-seen
+  time (unix seconds, so it shows roughly when each peer was last around) and,
+  for a direct neighbor, its last-known address: one relay URL and up to 3 IP
+  addresses with ports (so a restarted host re-dials its joiners without n0
+  DNS). Those IPs say where each peer connected from, so the file is written
+  mode `0600` (tmp file + rename); like every dot-path it never syncs. Ids
+  unseen for `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7) are dropped, their
+  addresses with them. The browser's copy holds ids only.
 - **`.riftpipe-sync/`** (natively `<dir>/.riftpipe-sync/<hex topic>/`, in OPFS per board) holds each
   path's CRDT history / LWW version in plaintext, next to the plaintext files it
   materializes — no more sensitive than the tree itself (though history can retain

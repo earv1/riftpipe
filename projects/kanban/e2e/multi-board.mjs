@@ -2,13 +2,12 @@
 // first one; New board keeps the first on the list; `?b=<slug>` and the `.board-select` switcher
 // pick the live board (linkable, back/forward); the All view lists every board, the others
 // read-only.
-import { chromium } from "playwright";
+import { launchBrowser } from "./boards.mjs";
 const PORT = process.env.PORT || "8164";
 const base = `http://127.0.0.1:${PORT}/`;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 const answers = []; // queued prompt() answers
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const p = await (await browser.newContext()).newPage();
   p.on("dialog", (d) => d.type() === "prompt" ? d.accept(answers.shift() ?? "") : d.accept());
@@ -93,9 +92,11 @@ try {
   const tag = (await p.locator(".card", { hasText: "alpha card" }).locator(".project-tag").textContent())?.trim();
   if (tag !== "Alpha Renamed") fail(`alpha card's board chip = ${tag}`);
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").uncheck();
-  await wait(300);
-  if ((await titles()).includes("beta card")) fail("unchecking Beta should hide its cards");
+  if (!new URL(p.url()).searchParams.getAll("hideboard").includes("beta")) fail(`hiding Beta should put hideboard=beta in the URL: ${p.url()}`);
+  await p.waitForFunction(() => ![...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === "beta card"), null, { timeout: 8000 })
+    .catch(() => fail("unchecking Beta should hide its cards"));
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").check();
+  if (new URL(p.url()).searchParams.has("hideboard")) fail(`showing Beta again should drop hideboard from the URL: ${p.url()}`);
   await hasTitle("beta card");
   console.log("✓ board chips + filter");
 
@@ -109,9 +110,9 @@ try {
 
   await p.locator(".activity-toggle").click();
   await p.waitForSelector(".activity .event-row", { timeout: 8000 });
-  await wait(500);
+  await p.waitForFunction(() => [...document.querySelectorAll(".activity .event-what")].some((e) => e.textContent?.includes("beta card")), null, { timeout: 8000 })
+    .catch(() => fail("beta activity misses its own card"));
   const lines = await p.$$eval(".activity .event-what", (els) => els.map((e) => e.textContent ?? ""));
-  if (!lines.some((l) => l.includes("beta card"))) fail("beta activity misses its own card");
   if (lines.some((l) => l.includes("alpha card"))) fail(`beta activity leaks: ${JSON.stringify(lines)}`);
   console.log("✓ activity is the live board's own log");
 

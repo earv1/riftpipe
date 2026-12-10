@@ -46,16 +46,14 @@ Deno.test("codePlugin.hydrate makes the block a named keyboard-focusable region"
   }
 });
 
-const stub = attachmentImagePlugin({ read: () => Promise.resolve(null), watch: () => () => {} });
-
 Deno.test("attachmentImagePlugin.resolveImage accepts only this card's inline images", () => {
-  assert.deepEqual(stub.resolveImage!("attachments/a.png"), { kind: "attachment", name: "a.png" });
-  assert.equal(stub.resolveImage!("https://x/a.png"), null);
-  assert.equal(stub.resolveImage!("attachments/a.svg"), null);
+  assert.deepEqual(attachmentImagePlugin.resolveImage!("attachments/a.png"), { kind: "attachment", name: "a.png" });
+  assert.equal(attachmentImagePlugin.resolveImage!("https://x/a.png"), null);
+  assert.equal(attachmentImagePlugin.resolveImage!("attachments/a.svg"), null);
 });
 
 Deno.test("createRenderer with the attachment plugin renders src-less images and remote links", () => {
-  const render = createRenderer([stub, codePlugin]);
+  const render = createRenderer([attachmentImagePlugin, codePlugin]);
   assert.ok(
     render("![a](attachments/a.png)").includes(
       '<img class="md-img" data-md="attachment" data-attachment="a.png" alt="a">',

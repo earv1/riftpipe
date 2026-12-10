@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onMount, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
   cleanLeftovers,
@@ -15,16 +15,30 @@ import {
   meshStatus,
   onMeshStatus,
   historyEvents,
+  historyNow,
+  startHistory,
   knownTitles,
+  lastChangeByCard,
+  staleness,
+  absoluteTime,
+  relativeTime,
   listQuarantine,
   restoreQuarantine,
   boardId,
   getAllBoards,
-  getBoard,
+  loadBoard,
+  patchBoard,
+  cardsToReread,
+  type LoadedBoard,
+  type ProjectBoard,
   boardName,
   backfillBoardName,
   renameBoard,
   initBoard,
+  addColumn,
+  renameColumn,
+  moveColumn,
+  removeColumn,
   setBoards,
   linkTopic,
   ready,
@@ -33,12 +47,17 @@ import {
   viewSearch,
   parseCardParam,
   cardSearch,
+  boardInviteLink,
+  cardShareLink,
+  linkFingerprint,
+  withoutFingerprint,
+  BOARD_FP_PARAM,
   cardKey,
   unionColumns,
   projectHue,
   UNGROOMED,
   allTags,
-  matchesTagFilter,
+  assigneeChoices,
   type View,
   type CardRef,
   type ProjectInfo,
@@ -49,19 +68,46 @@ import {
   type Card,
   type MeshStatus,
   type Viewer,
+  archiveDone,
+  isDoneColumn,
+  isArchived,
 } from "./api.ts";
+import { archiveSearch, parseArchiveParam } from "./archive.ts";
+import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
+import { placeLostCards } from "./columnEdit.ts";
+import {
+  columnFilterLabel,
+  filterSearch,
+  FILTER_URL_MS,
+  isFilterActive,
+  matchesTags,
+  NO_FILTER,
+  parseFilterParams,
+  tagChoice,
+  type ViewFilter,
+  withBoardHidden,
+  withColumnHidden,
+  withTag,
+} from "./viewFilter.ts";
+import { isChanged, lastChangeByOthers, loadSeen, markSeen, readSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
+import { isDoingColumn, lastActivity, notAfter } from "./worker.ts";
+import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, SHORTCUTS_LAYOUT_NOTE, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
+import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
 import { isCanvasPath } from "./canvas.ts";
 import { CardDetail } from "./CardDetail.tsx";
 import { ActivityPanel } from "./ActivityPanel.tsx";
+import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
 import {
   addEntry,
+  boardFingerprint,
   BOARD_LIST_KEY,
   byTopic,
   bySlug,
   emptyList,
   freeSlug,
+  linkedBoard,
   loadList,
   migrateList,
   proposedSlug,
@@ -73,32 +119,135 @@ import {
   type BoardList,
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
+import { measured } from "./perfTrace.ts";
+import { boardReload } from "./boardReload.ts";
 import { cleanBoardName } from "./boardName.ts";
 import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
 /** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
  *  key. `readonly`: another board's card, read from its local copy (only the live board is
  *  open for changes). */
-type ProjCard = Card & { project: string; key: string; readonly: boolean };
+/** A card as the board shows it; `lostColumn`: the column its row holds, gone from its board (`placeLostCards`). */
+type ProjCard = Card & { project: string; key: string; readonly: boolean; lostColumn?: string };
 
 /** The ws transport's live board: a signaling room, not on the board list. */
 const WS_BOARD = "board";
 
 /** A request to the Add-board dialog: a link and a label to start from; `resolve` (startup: a
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
-type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
+type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void; isCurrent?: () => boolean };
+
+type BoardRoute = { key: string; pending: boolean };
+
+/** Route identity ignores view filters but keeps the invite or room and every fingerprint value. */
+function boardRouteKey(href: string): string {
+  const { origin, pathname, hash, searchParams } = new URL(href);
+  const params = ["b", "view", BOARD_FP_PARAM, "card", "archive", "transport", "discovery", "pkarr"];
+  return JSON.stringify([origin, pathname, hash, ...params.map((name) => searchParams.getAll(name))]);
+}
+
+type BoardLinkNotice =
+  | { kind: "missing"; slug: string | null; clash: boolean }
+  | { kind: "ambiguous"; candidates: { slug: string; label: string }[] }
+  | { kind: "invalid" };
+
+function boardLinkNoticeText(notice: BoardLinkNotice) {
+  if (notice.kind === "invalid") {
+    return "This card link has an invalid board fingerprint. Ask the sender for a new card link.";
+  }
+  if (notice.kind === "ambiguous") {
+    return <>This card link is ambiguous: its fingerprint matches {notice.candidates.map((b) => b.label).join(", ")}. Choose the intended board from the board list.</>;
+  }
+  if (notice.slug === null) return "You don't have this link's board on this device. Ask its owner for an invite.";
+  const slug = <b class="missing-board-slug">{notice.slug}</b>;
+  return notice.clash
+    ? <>You don't have this link's board on this device: your board {slug} is a different one. Ask its owner for an invite.</>
+    : <>You don't have board {slug} on this device. Ask its owner for an invite.</>;
+}
+
+/** The drag data type of a column's title (column reorder), apart from a card's `text/plain` key. */
+const COLUMN_DRAG_TYPE = "application/x-riftboard-column";
+
+/** Close `<details>` menu `menu`, the focus back on its summary. */
+function closeMenu(menu: HTMLDetailsElement): void {
+  menu.open = false;
+  menu.querySelector("summary")?.focus();
+}
+
+/** Close the `<details>` menu the clicked element sits in, the focus back on its summary. */
+function closeDetails(e: Event): void {
+  const menu = (e.currentTarget as HTMLElement | null)?.closest("details");
+  if (menu) closeMenu(menu);
+}
+
+/** A `<details>` menu's keydown: Esc closes it, the focus back on its summary (and nothing else sees the Esc). */
+function menuKeyDown(e: KeyboardEvent & { currentTarget: HTMLDetailsElement }): void {
+  if (e.key !== "Escape" || !e.currentTarget.open) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeMenu(e.currentTarget);
+}
+
+/** A `<details>` menu's focusout: the focus went outside it, so it closes (one menu open at a time). Its list
+ *  has tabindex -1, so a click inside it keeps the focus inside. */
+function menuFocusOut(e: FocusEvent & { currentTarget: HTMLDetailsElement }): void {
+  const to = e.relatedTarget;
+  if (to instanceof Node && e.currentTarget.contains(to)) return;
+  e.currentTarget.open = false;
+}
 
 export function App() {
+  // The ws transport (native bridge) puts a signaling room in the hash, and every URL the app
+  // writes keeps it. In iroh mode a hash is a board link (its secret) on its way out of the
+  // address bar: a URL the app writes never copies it.
+  const wsMode = transport() === "ws";
+  const keptHash = () => (wsMode ? location.hash : "");
+  // The view filter (`viewFilter.ts`): the search text, wanted and excluded tags, hidden columns and (All view)
+  // hidden boards. It lives in the URL next to `b` and `card` (q, tag, notag, hide, hideboard), so a bookmark or
+  // a link opens the same view. A change rewrites the current history entry; typing in the search box waits
+  // for a pause first.
+  const [viewFilter, setViewFilter] = createSignal<ViewFilter>(parseFilterParams(location.search));
+  let filterUrlTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Write the filter into the URL now, rewriting the current history entry. */
+  const writeFilterUrl = () => {
+    clearTimeout(filterUrlTimer);
+    filterUrlTimer = undefined;
+    const search = filterSearch(location.search, viewFilter());
+    if (search !== location.search) history.replaceState(null, "", location.pathname + search + keptHash());
+  };
+  /** A write still waiting for a pause in typing lands now, before a new history entry copies the URL. */
+  const flushFilterUrl = () => {
+    if (filterUrlTimer !== undefined) writeFilterUrl();
+  };
+  /** Show filter `next` and put it in the URL; `typing` (the search box) waits FILTER_URL_MS for a pause. */
+  const updateFilter = (next: ViewFilter, typing = false) => {
+    setViewFilter(next);
+    clearTimeout(filterUrlTimer);
+    filterUrlTimer = undefined;
+    if (typing) filterUrlTimer = setTimeout(writeFilterUrl, FILTER_URL_MS);
+    else writeFilterUrl();
+  };
+  /** Show the filter the URL holds (startup, Back/Forward, a switch); a write still waiting is dropped. */
+  const filterFromUrl = () => {
+    clearTimeout(filterUrlTimer);
+    filterUrlTimer = undefined;
+    setViewFilter(parseFilterParams(location.search));
+  };
+  /** The board search's text (`matchesBoardSearch`). */
+  const boardQuery = () => viewFilter().query;
   const [theme, setThemeSig] = createSignal<ThemeChoice>(parseThemeChoice(localStorage.getItem(THEME_KEY)));
   const setTheme = (c: ThemeChoice) => { setThemeSig(c); localStorage.setItem(THEME_KEY, c); applyTheme(c, document.documentElement); };
   const [board, setBoard] = createStore<{
     title: string;
     columns: string[];
     colsOf: Record<string, string[]>;
+    /** Each shown board's GitHub repo (board.md's `repo:`), or null. */
+    repoOf: Record<string, string | null>;
     cards: ProjCard[];
     leftovers: { project: string; id: string }[];
+    archived: number;
     loaded: boolean;
-  }>({ title: "", columns: [], colsOf: {}, cards: [], leftovers: [], loaded: false });
+  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
   /** `open()`, changing only when another card (or none) is open: the key of the card view. */
@@ -107,18 +256,32 @@ export function App() {
   });
   // The URL's `card`, waiting for the live board to list it (on a fresh tab its cards sync in
   // after the connect). Any card opened or closed, or a board switch, drops the wait.
-  let pendingCard: CardRef | null = null;
+  let pendingCard: { card: CardRef; route: BoardRoute } | null = null;
   /** Show card `c` (null: close the drawer) and name it in the URL's `card` param: opening one is
    *  a new history entry (Back closes it); switching cards, closing, or `replace` rewrite the
    *  current entry. */
   const showCard = (c: CardRef | null, replace = false) => {
+    flushFilterUrl();
     pendingCard = null;
     const wasOpen = open() !== null;
     setOpen(c);
     const search = cardSearch(location.search, c);
     if (search === location.search) return;
-    const url = location.pathname + search + location.hash;
+    const url = location.pathname + search + keptHash();
     if (c !== null && !wasOpen && !replace) history.pushState(null, "", url);
+    else history.replaceState(null, "", url);
+  };
+  // The archive page (`archive=1` in the URL): replaces the columns of the board view.
+  const [archiveOpen, setArchiveOpen] = createSignal(parseArchiveParam(location.search));
+  /** Open (a new history entry) or close (rewrites the entry) the archive page; closes the drawer. */
+  const showArchive = (open: boolean) => {
+    if (open === archiveOpen()) return;
+    flushFilterUrl();
+    setOpen(null);
+    pendingCard = null;
+    setArchiveOpen(open);
+    const url = location.pathname + archiveSearch(cardSearch(location.search, null), open) + keptHash();
+    if (open) history.pushState(null, "", url);
     else history.replaceState(null, "", url);
   };
   const [detailTick, setDetailTick] = createSignal(0);
@@ -225,8 +388,12 @@ export function App() {
   // Drag-and-drop: which card is being dragged (by key), and which column is hovered.
   const [draggedId, setDraggedId] = createSignal<string | null>(null);
   const [dragOverCol, setDragOverCol] = createSignal<string | null>(null);
+  // Column reorder: which column's title is being dragged (board view, `columnEdit.ts`).
+  const [draggedCol, setDraggedCol] = createSignal<string | null>(null);
   // The board-wide Activity panel, and this device's id (for "You" labels).
   const [showActivity, setShowActivity] = createSignal(false);
+  // The keyboard shortcuts' help (`?`, or the top bar's ? button).
+  const [showHelp, setShowHelp] = createSignal(false);
   const [myId, setMyId] = createSignal("");
   // Files a pre-board-scoping version left in the quarantine (.legacy-root/): listed in a small
   // "Recovered files" panel; restoring moves them into the board tree, where an old root board
@@ -255,16 +422,13 @@ export function App() {
     void refresh();
   };
 
-  // Board reloads so far — exposed for e2e to prove events/* changes don't
-  // trigger them.
-  let refreshCount = 0;
-
   // ── The board list (this browser's, never synced) and the one live board ──
-  // The live board is the one whose link is in `location.hash`: the wasm's active tree holds its
-  // files at the root. Every other board on the list is read from its local copy, read-only.
-  // The ws transport (native bridge) puts a signaling room in the hash, not a link: no list,
-  // one unlisted board.
-  const wsMode = transport() === "ws";
+  // The live board is the one the page connected to (`liveLink`, from the list): the wasm's active
+  // tree holds its files at the root. Every other board on the list is read from its local copy,
+  // read-only. The address bar names a board by its slug (`?b=`) and never holds its link (the
+  // board's secret): a link arriving in the hash (a first join, an invite) is stored, then dropped
+  // from the URL. The ws transport (native bridge) puts a signaling room in the hash, not a link:
+  // no list, one unlisted board, and the hash stays.
   const [boardList, setBoardList] = createSignal<BoardList>(emptyList());
   /** Change the stored list: re-read first (another tab may have changed it), save, show. */
   const updateBoards = (f: (l: BoardList) => BoardList): BoardList => {
@@ -275,11 +439,13 @@ export function App() {
     return next;
   };
   const [liveBoard, setLiveBoard] = createSignal<{ slug: string; topic: string } | null>(null);
+  let historyStarted = false;
   setBoards(liveBoard, (slug) => bySlug(boardList(), slug)?.topic ?? null);
   /** No board on this browser yet: the first-board form replaces the columns. */
   const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
   /** Startup couldn't open this browser's own (pre-upgrade) board. */
   const [startError, setStartError] = createSignal("");
+  const [boardLinkNotice, setBoardLinkNotice] = createSignal<BoardLinkNotice | null>(null);
   // Boards whose riftpipe-board.toml this session already backfilled (or found present).
   const backfilled = new Set<string>();
 
@@ -291,44 +457,82 @@ export function App() {
   /** The board the board view shows ("" in the All view). */
   const project = (): string => { const v = view(); return v.kind === "board" ? v.project : ""; };
   const projectTitle = (slug: string) => projects().find((p) => p.slug === slug)?.title ?? slug;
+  const boardPickerLabel = (board: ProjectInfo) => {
+    const notice = boardLinkNotice();
+    return (notice?.kind === "ambiguous" ? notice.candidates.find((b) => b.slug === board.slug)?.label : null) ?? board.title;
+  };
+  /** Listed board `slug`'s fingerprint (what its card links carry as `fp=`), or null when it isn't listed. */
+  const fingerprintOf = (slug: string): string | null => {
+    const e = bySlug(boardList(), slug);
+    return e ? boardFingerprint(e.topic) : null;
+  };
   const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
-  // All view only: which boards' cards are hidden (checkbox filter).
-  const [hiddenProjects, setHiddenProjects] = createSignal<string[]>([]);
-  // The tag filter (both views): "" = any, "<tag>" = has it, "!<tag>" = doesn't.
-  const [tagFilter, setTagFilter] = createSignal("");
+  // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
+  let boardSearchInput: HTMLInputElement | undefined;
 
-  // Reload the whole board (cheap — it's local OPFS) and nudge an open card. Nothing is read
-  // before a board is live: reading the tree with no link would mint a board secret.
-  let refreshSeq = 0;
-  const refresh = async () => {
-    const n = ++refreshSeq;
-    const lv = liveBoard();
-    if (lv === null) return;
-    try {
-      refreshCount++;
-      const v = view();
-      const boards = v.kind === "all"
+  // Reload the board and nudge an open card (`boardReload.ts`): after a change, only the changed
+  // cards' files are reread and patched into the board the last reload read; a full reload when
+  // the board opens, the view changes, a user action asks for one, or a change can't be patched
+  // (board.md, the board's name, the All view). Nothing is read before a board is live: reading
+  // the tree with no link would mint a board secret.
+  /** What one reload read: the boards to show (the live one, or every one in the All view), the
+   *  live board's name, and (board view) the live board as `patchBoard` patches it. */
+  type Reloaded = { boards: ProjectBoard[]; live: LoadedBoard | null; name: string | null };
+  const reload = boardReload<[{ slug: string; topic: string }, View], Reloaded>({
+    scope: () => {
+      const lv = liveBoard();
+      return lv === null ? null : [lv, view()];
+    },
+    load: async ([lv, v]) => {
+      const live = v.kind === "all" ? null : await loadBoard(lv.slug);
+      const boards = live === null
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
-        : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
-      const name = await boardName(lv.slug);
-      if (n !== refreshSeq) return; // a newer refresh (or a view switch) superseded this one
+        : [{ project: lv.slug, ...live.board }];
+      return { boards, live, name: await boardName(lv.slug) };
+    },
+    patch: async ([lv], prev, paths) => {
+      const ids = prev.live === null ? null : cardsToReread(prev.live, paths);
+      if (prev.live === null || ids === null) return null;
+      const live = await patchBoard(lv.slug, prev.live, ids);
+      return { boards: [{ project: lv.slug, ...live.board }], live, name: prev.name };
+    },
+    paint: async ([lv, v], { boards, name }) => {
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
+      setBoard("repoOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.repo]))));
       setBoard(
         "cards",
         reconcile(
-          boards.flatMap((b) => b.cards.map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
+          boards.flatMap((b) => placeLostCards(b.cards, b.columns).map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
           { key: "key" },
         ),
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
+      setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
       setBoard("loaded", true);
+      // The tiles' staleness reads the history store: start it once a board has painted (not
+      // before one is live: reading the log would open a tree).
+      if (!historyStarted) {
+        historyStarted = true;
+        requestAnimationFrame(() => setTimeout(startHistory, 0));
+      }
       if (open()) setDetailTick((x) => x + 1);
-      const want = pendingCard;
-      if (want !== null && !noAccess() && board.cards.some((c) => c.key === cardKey(want.project, want.id) && !c.readonly)) {
-        pendingCard = null;
-        setOpen(want);
+      const waiting = pendingCard;
+      if (waiting !== null && isCurrentRoute(waiting.route) && !noAccess()) {
+        const { card } = waiting;
+        if (board.cards.some((c) => c.key === cardKey(card.project, card.id) && !c.readonly)) {
+          pendingCard = null;
+          setOpen(card);
+        } else if (card.project === lv.slug) {
+          // A link to an archived card: the board doesn't list it; open it (read-only) if the archive does.
+          void isArchived(card.project, card.id).then((a) => {
+            if (a && pendingCard === waiting && isCurrentRoute(waiting.route)) {
+              pendingCard = null;
+              setOpen(card);
+            }
+          });
+        }
       }
       if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
         updateBoards((l) => updateEntry(l, lv.slug, { name }));
@@ -338,7 +542,8 @@ export function App() {
         backfilled.add(lv.slug);
         try { await backfillBoardName(lv.slug); } catch { /* the board's access changed — next session */ }
       }
-    } catch (_e) {
+    },
+    failed: () => {
       // Transient once loaded — the next event retries. But if the very first
       // load fails, storage is broken: show no board + warning rather than an
       // eternal spinner.
@@ -346,17 +551,24 @@ export function App() {
         setBoard("title", "");
         setBoard("columns", reconcile([]));
         setBoard("colsOf", {});
+        setBoard("repoOf", {});
         setBoard("cards", reconcile([], { key: "key" }));
         setBoard("loaded", true);
         setStorageBroken(true);
       }
-    }
-  };
+    },
+  });
+  /** Reload the whole board. */
+  const refresh = () => reload.full();
 
   const navigate = (next: View) => {
     void flushPendingEdits();
-    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + location.hash);
+    setBoardLinkNotice(null);
+    flushFilterUrl();
+    history.pushState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER) + keptHash());
+    filterFromUrl(); // another view starts unfiltered; Back brings this one's filter back
     setView(next);
+    setArchiveOpen(false);
     setOpen(null);
     pendingCard = null;
     void refresh();
@@ -371,43 +583,71 @@ export function App() {
     return run;
   };
 
-  // Connect P2P to the board whose link is in the URL hash. Merges arrive via `watch`.
-  let lastHash: string | null = null; // null => never connected (empty hash is valid)
+  let currentRoute: BoardRoute | null = null;
+  const isCurrentRoute = (route: BoardRoute) => currentRoute === route && boardRouteKey(location.href) === route.key;
+  const replaceRouteUrl = (route: BoardRoute, url: string) => {
+    history.replaceState(null, "", url);
+    route.key = boardRouteKey(location.href); // This attempt's own rewrite, not a new navigation.
+  };
+
+  // Connect P2P to the live board by its link. Merges arrive via `watch`.
+  /** The live board's link: the one it connected with, or the ticket this browser hosts it on.
+   *  Null before the first connect. The Share dialog's invite is built from it. */
+  const [liveLink, setLiveLink] = createSignal<string | null>(null);
   /** Connected, with the auth state read since: whether this device may write is known. */
   const [liveReady, setLiveReady] = createSignal(false);
-  const connect = async (): Promise<{ connected: boolean; hostTicket: string | null } | null> => {
-    const hash = location.hash;
-    if (hash === lastHash) return null; // the board is already live
-    lastHash = hash;
+  /** Connect to the board `link` names ("": this browser hosts — its own board, or a fresh one
+   *  after `startNewBoard`). Nothing reads the tree before the first connect: until it enters a
+   *  board, the wasm would look for a link in the URL, which no longer has one. */
+  const connect = async (link: string): Promise<{ connected: boolean; hostTicket: string | null } | null> => {
+    if (link === liveLink()) return null; // the board is already live
+    setLiveLink(link);
     setLiveReady(false);
     // A board switch is coming: settle pending card.edit events on the board
     // they were typed on (they're dropped if it has already switched).
     await flushPendingEdits();
     let res = { connected: false, hostTicket: null as string | null };
     try {
-      res = await connectPeer(hash);
+      res = await connectPeer(link);
     } catch (_e) {
       // no peer / signaling unavailable — runs fine solo
     }
-    // A host has just put its ticket in the hash; don't re-trigger. (Not any other hash change:
-    // that is a navigation that came in while this connected, and it still has to connect.)
-    if (res.hostTicket && location.hash === "#" + res.hostTicket) lastHash = location.hash;
+    // A host answers on its own ticket: that is the board's link now.
+    if (res.hostTicket && liveLink() === link) setLiveLink(res.hostTicket);
     refreshAuth();
     return res;
   };
 
-  /** Make listed board `slug` live (its link is already in the hash): connect, note what the
-   *  connect learned (a host's ticket), remember it as the last board, and show it. */
-  const goLive = async (slug: string) => {
+  /** A board this browser hosts got its relay address after the connect handed out a link
+   *  without one (`riftpipe:host-ticket`): `ticket` replaces the live link and the listed one,
+   *  if it is still the live board's. */
+  const adoptHostTicket = async (ticket: string) => {
+    const link = liveLink();
+    if (!link || link === ticket) return;
+    const [was, now] = [await linkTopic(link), await linkTopic(ticket)];
+    if (was === null || was !== now || liveLink() !== link) return;
+    setLiveLink(ticket);
+    const lv = liveBoard();
+    if (lv !== null && lv.topic === now && bySlug(loadList(secretKV()), lv.slug)?.hosted) {
+      updateBoards((l) => updateEntry(l, lv.slug, { link: ticket }));
+    }
+  };
+
+  /** Make listed board `slug` live over `link`: connect, note what the connect learned (a host's
+   *  ticket), remember it as the last board, and show it. */
+  const goLive = async (route: BoardRoute, slug: string, link: string) => {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return;
     setNeedFirstBoard(false);
     setLiveBoard({ slug, topic: entry.topic });
-    const res = await connect();
+    const res = await connect(link);
+    if (!isCurrentRoute(route)) return;
+    // The live link, not res.hostTicket: a relay address may have arrived since.
+    const hostLink = res?.hostTicket ? (liveLink() ?? res.hostTicket) : null;
     updateBoards((l) => {
       let next = setLast(l, slug);
-      if (res?.hostTicket && (res.hostTicket !== entry.link || !entry.hosted)) {
-        next = updateEntry(next, slug, { link: res.hostTicket, hosted: true });
+      if (hostLink && (hostLink !== entry.link || !entry.hosted)) {
+        next = updateEntry(next, slug, { link: hostLink, hosted: true });
       }
       return next;
     });
@@ -417,11 +657,11 @@ export function App() {
     await refresh();
   };
 
-  /** `?b=<slug>` (or the All view, when the URL asks for it) and `#<link>`, replacing this entry
-   *  (a `card` param stays). */
-  const replaceRoute = (slug: string, link: string) => {
-    const next: View = parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + viewSearch(location.search, next) + "#" + link);
+  /** `?b=<slug>` (or the All view, unless this is a fingerprint card link), replacing this
+   *  entry (a `card` param stays; a link in the hash is dropped). */
+  const replaceRoute = (route: BoardRoute, slug: string, fingerprintLink = false) => {
+    const next: View = !fingerprintLink && parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
+    replaceRouteUrl(route, location.pathname + viewSearch(location.search, next));
     setView(next);
   };
 
@@ -431,30 +671,35 @@ export function App() {
   const switchBoard = (slug: string): Promise<void> => {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return Promise.resolve();
+    setBoardLinkNotice(null);
     const next: View = { kind: "board", project: slug };
-    if (liveBoard()?.slug === slug && location.hash === "#" + entry.link) {
+    if (liveBoard()?.slug === slug && liveLink() === entry.link) {
       if (view().kind !== "board") navigate(next);
       return Promise.resolve();
     }
-    history.pushState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + "#" + entry.link);
+    flushFilterUrl();
+    history.pushState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER));
+    filterFromUrl();
     setView(next);
+    setArchiveOpen(false);
     setOpen(null);
-    return inBoardOrder(applyRoute);
+    return queueRoute();
   };
 
   // ── Add board (a link from someone else) ──
   const [addBoardReq, setAddBoardReq] = createSignal<AddBoardRequest | null>(null);
   /** The Add-board dialog, prefilled; resolves to the slug added, or null when cancelled. */
-  const askAddBoard = (link: string, slug: string) =>
+  const askAddBoard = (route: BoardRoute, link: string, slug: string) =>
     new Promise<string | null>((resolve) => {
       setBoard("loaded", true); // the dialog shows over the (empty) page, not the loading screen
-      setAddBoardReq({ link, slug, resolve });
+      setAddBoardReq({ link, slug, resolve, isCurrent: () => isCurrentRoute(route) });
     });
   /** Put the board `link` names on the list as `slug`. Returns the error to show, or null. A board
    *  already on the list returns `{ known }`. */
-  const addBoardFromLink = async (link: string, slug: string): Promise<{ error: string; known?: string } | null> => {
+  const addBoardFromLink = async (link: string, slug: string, isCurrent?: () => boolean): Promise<AddBoardResult> => {
     const ticket = link.slice(link.lastIndexOf("#") + 1).trim();
     const topic = ticket ? await linkTopic(ticket) : null;
+    if (isCurrent?.() === false) return { error: "The board invite is no longer current." };
     if (topic === null) return { error: "that isn't a board link" };
     const known = byTopic(loadList(secretKV()), topic);
     if (known) return { error: `this board is already here as “${known.slug}”`, known: known.slug };
@@ -485,19 +730,24 @@ export function App() {
     await flushPendingEdits();
     startNewBoard();
     setLiveBoard(null);
-    await connect(); // an empty hash: this browser hosts a fresh board; the hash becomes its ticket
-    const ticket = location.hash.slice(1);
+    const ticket = (await connect(""))?.hostTicket ?? ""; // this browser hosts a fresh board
     const topic = ticket ? await linkTopic(ticket) : null;
     if (topic === null) return "couldn't start a board here (offline?) — reload and try again";
-    updateBoards((l) => setLast(addEntry(l, { slug, topic, link: ticket, hosted: true, name }), slug));
-    setLiveBoard({ slug, topic });
-    setNeedFirstBoard(false);
-    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
+    const link = liveLink() || ticket; // a relay address may have arrived since the connect
+    updateBoards((l) => setLast(addEntry(l, { slug, topic, link, hosted: true, name }), slug));
+    // Publish the new route before exposing the live board: initBoard's watched writes
+    // can paint its columns before initBoard returns.
     const next: View = { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + cardSearch(viewSearch(location.search, next), null) + "#" + ticket);
+    history.replaceState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER));
+    filterFromUrl();
     setView(next);
+    setArchiveOpen(false);
     setOpen(null);
     pendingCard = null;
+    setLiveBoard({ slug, topic });
+    setNeedFirstBoard(false);
+    setBoardLinkNotice(null);
+    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
@@ -505,56 +755,112 @@ export function App() {
     return null;
   });
 
-  /** The board the URL names, its link put in the hash and its slug in `?b=` — or "host" (a
-   *  pre-upgrade browser's own board: connect with no link), or null (no board yet). A link this
-   *  list doesn't know is added (asking for a label when its slug is taken). */
-  const resolveStart = async (): Promise<string | "host" | null> => {
+  /** Reject a card link without opening a board or leaving its card in the URL. */
+  const rejectCardLink = (route: BoardRoute, notice: BoardLinkNotice): "blocked" => {
+    setBoardLinkNotice(notice);
+    const q = new URLSearchParams(filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
+    q.delete("b");
+    q.delete("view");
+    const current = liveBoard();
+    if (current) {
+      if (view().kind === "all") q.set("view", "all");
+      else q.set("b", current.slug);
+    }
+    const search = q.toString();
+    replaceRouteUrl(route, location.pathname + (search ? `?${search}` : "") + keptHash());
+    filterFromUrl();
+    if (!current) {
+      setView({ kind: "board", project: "" });
+      setNeedFirstBoard(!wsMode && boardList().boards.length === 0);
+      setBoard("loaded", true);
+    }
+    return "blocked";
+  };
+
+  /** The board the URL names, with the link to connect over — or "host" (a pre-upgrade browser's
+   *  own board: connect with no link), or null (no board yet). A link in the hash is stored (a
+   *  link this list doesn't know is added, asking for a label when its slug is taken) and then
+   *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` (and `fp=`, which wins) this
+   *  list lacks shows a message, and the last board opens instead (without the URL's card).
+   *  An ambiguous or malformed fingerprint blocks the card link without opening a board. */
+  const resolveStart = async (route: BoardRoute, fp: string | null): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
     setBoardList(list);
     const hash = location.hash.slice(1);
-    if (hash) {
+    if (hash && fp === null) {
       const topic = await linkTopic(hash);
+      if (!isCurrentRoute(route)) return "blocked";
       if (topic === null) {
         console.warn("the URL's #… isn't a board link; ignoring it");
-        history.replaceState(null, "", location.pathname + location.search);
+        replaceRouteUrl(route, location.pathname + location.search);
       } else {
         const known = byTopic(list, topic);
         if (known) {
-          replaceRoute(known.slug, hash);
-          return known.slug;
+          // A joined board's newer link (another peer's address) replaces the stored one, so a
+          // reload and the switcher use it too. A board this device hosts keeps its own link.
+          if (!known.hosted && known.link !== hash) updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
+          replaceRoute(route, known.slug);
+          return { slug: known.slug, link: hash };
         }
         let slug: string | null = proposedSlug(location.search, topic);
-        if (bySlug(list, slug)) slug = await askAddBoard(hash, freeSlug(list, slug));
-        else {
-          const err = await addBoardFromLink(hash, slug);
-          if (err) slug = await askAddBoard(hash, freeSlug(loadList(kv), slug));
+        if (bySlug(list, slug)) {
+          slug = await askAddBoard(route, hash, freeSlug(list, slug));
+          if (!isCurrentRoute(route)) return "blocked";
+        } else {
+          const err = await addBoardFromLink(hash, slug, () => isCurrentRoute(route));
+          if (!isCurrentRoute(route)) return "blocked";
+          if (err) {
+            slug = await askAddBoard(route, hash, freeSlug(loadList(kv), slug));
+            if (!isCurrentRoute(route)) return "blocked";
+          }
         }
         if (slug !== null) {
-          replaceRoute(slug, hash);
-          return slug;
+          replaceRoute(route, slug);
+          return { slug, link: hash };
         }
-        history.replaceState(null, "", location.pathname + location.search); // cancelled: no link
+        replaceRouteUrl(route, location.pathname + location.search); // cancelled: no link
       }
     }
     const v = parseView(location.search);
     const fresh = loadList(kv);
-    const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
+    // A fingerprint selects the board even when the sender's slug isn't valid here (e.g. MyBoard).
+    // Resolve before rewriting b= to the local slug and parsing the card ID (tk_3d6aad83).
+    const slug = v?.kind === "board" ? v.project : null;
+    const fromUrl = fp !== null || slug !== null ? linkedBoard(fresh, slug, fp) : null;
+    if (fromUrl?.kind === "ambiguous") {
+      const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
+        .map((b) => ({ slug: b.slug, label: b.name ? `${b.name} (${b.slug})` : b.slug }));
+      return rejectCardLink(route, { kind: "ambiguous", candidates });
+    }
+    const named = fromUrl?.kind === "matched" ? fromUrl.entry : null;
+    if (fromUrl?.kind === "missing") {
+      const notice = { kind: "missing", slug, clash: fromUrl.clash } as const;
+      if (slug === null) return rejectCardLink(route, notice);
+      setBoardLinkNotice(notice);
+      // The last board opens instead, without the URL's card, fingerprint or view filter: they were the missing board's.
+      const q = new URLSearchParams(location.search);
+      if (q.has("card") || q.has(BOARD_FP_PARAM) || isFilterActive(parseFilterParams(location.search))) {
+        replaceRouteUrl(route, location.pathname + filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
+        filterFromUrl();
+      }
+    }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
     if (target) {
-      replaceRoute(target.slug, target.link);
-      return target.slug;
+      replaceRoute(route, target.slug, fp !== null);
+      return { slug: target.slug, link: target.link };
     }
     if (hostsOwnBoard()) return "host";
     return null;
   };
 
-  /** A pre-upgrade browser's own hosted board: connect as before (an empty hash hosts it), then
+  /** A pre-upgrade browser's own hosted board: connect as before (an empty link hosts it), then
    *  put it on the list. */
-  const openOwnBoard = async () => {
-    await connect();
-    const ticket = location.hash.slice(1);
+  const openOwnBoard = async (route: BoardRoute) => {
+    const ticket = (await connect(""))?.hostTicket ?? "";
+    if (!isCurrentRoute(route)) return;
     const topic = ticket ? await linkTopic(ticket) : null;
+    if (!isCurrentRoute(route)) return;
     if (topic === null) {
       setStartError("This browser's board couldn't be opened (offline?) — reload to try again.");
       setBoard("loaded", true);
@@ -563,63 +869,101 @@ export function App() {
     const kv = secretKV();
     const known = byTopic(loadList(kv), topic);
     const slug = known?.slug ?? freeSlug(loadList(kv), "my-board");
-    if (!known) updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: true, name: null }));
-    replaceRoute(slug, ticket);
-    awaitUrlCard(slug);
-    await goLive(slug);
+    const link = liveLink() || ticket; // a relay address may have arrived since the connect
+    if (!known) updateBoards((l) => addEntry(l, { slug, topic, link, hosted: true, name: null }));
+    replaceRoute(route, slug);
+    awaitUrlCard(route, slug);
+    await goLive(route, slug, link);
   };
 
   /** Open the URL's card once live board `slug` lists it. A `card` naming another board, or
    *  malformed, is dropped from the URL; one the board doesn't list (yet) just never opens. */
-  const awaitUrlCard = (slug: string) => {
+  const awaitUrlCard = (route: BoardRoute, slug: string) => {
     const c = parseCardParam(location.search);
-    pendingCard = c !== null && c.project === slug ? c : null;
+    pendingCard = c !== null && c.project === slug ? { card: c, route } : null;
     if (pendingCard === null && new URLSearchParams(location.search).has("card")) {
-      history.replaceState(null, "", location.pathname + cardSearch(location.search, null) + location.hash);
+      replaceRouteUrl(route, location.pathname + cardSearch(location.search, null) + keptHash());
     }
   };
 
   /** Open the board the URL names (startup, back/forward, a pasted link), and its card. */
-  const applyRoute = async () => {
+  const applyRoute = async (route: BoardRoute) => {
+    setArchiveOpen(parseArchiveParam(location.search));
     setOpen(null);
     pendingCard = null;
+    setBoardLinkNotice(null);
+    const fp = linkFingerprint(location.search);
+    // A bridge room has no local board fingerprint to match. Only fingerprint-free links work there.
+    if (fp.kind === "invalid" || (wsMode && fp.kind !== "absent")) {
+      rejectCardLink(route, { kind: "invalid" });
+      return;
+    }
     if (wsMode) {
       setView({ kind: "board", project: WS_BOARD });
       setLiveBoard({ slug: WS_BOARD, topic: boardId() });
-      awaitUrlCard(WS_BOARD);
-      await connect();
+      awaitUrlCard(route, WS_BOARD);
+      await connect(location.hash.slice(1));
+      if (!isCurrentRoute(route)) return;
       setLiveReady(true);
       setMesh(meshStatus());
       void refreshQuarantine();
       await refresh();
       return;
     }
-    const slug = await resolveStart();
-    if (slug === "host") return openOwnBoard();
-    if (slug === null) {
+    const start = await resolveStart(route, fp.kind === "valid" ? fp.value : null);
+    if (!isCurrentRoute(route) || start === "blocked") return;
+    if (start === "host") return openOwnBoard(route);
+    if (start === null) {
       if (liveBoard() === null) {
         setNeedFirstBoard(true);
         setBoard("loaded", true);
       }
       return;
     }
-    awaitUrlCard(slug);
-    await goLive(slug);
+    awaitUrlCard(route, start.slug);
+    await goLive(route, start.slug, start.link);
   };
-  // Popstate and hashchange can both fire for one navigation: the second finds the board live.
-  const onRoute = () => void inBoardOrder(applyRoute).catch(() => {});
+  const queueRoute = () => {
+    const key = boardRouteKey(location.href);
+    // Back can emit both popstate and hashchange for the same route.
+    if (currentRoute?.pending && currentRoute.key === key) return boardChain.then(() => {});
+    const route: BoardRoute = { key, pending: true };
+    currentRoute = route;
+    return inBoardOrder(async () => {
+      try {
+        if (isCurrentRoute(route)) await applyRoute(route);
+      } finally {
+        route.pending = false;
+      }
+    });
+  };
+  const onRoute = (event?: Event) => {
+    // A delayed hashchange may arrive after popstate already normalized the address bar.
+    if (event instanceof HashChangeEvent && (!event.newURL || boardRouteKey(event.newURL) !== boardRouteKey(location.href))) return;
+    filterFromUrl(); // Back/Forward or a pasted link: the filter that entry's URL holds
+    void queueRoute().catch(() => {});
+  };
 
   onMount(() => {
-    (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
+    (globalThis as any).riftpipe.boardRefreshes = () => reload.passes();
+    // The live board's link, which the address bar no longer shows (console / e2e use).
+    (globalThis as any).riftpipe.boardLink = () => liveLink();
+    // The live board's fingerprint: the `fp=` its card links carry (console / e2e use).
+    (globalThis as any).riftpipe.boardFingerprint = () => {
+      const lv = liveBoard();
+      return lv === null || wsMode ? null : boardFingerprint(lv.topic);
+    };
+    // The Share dialog's invite to the live board (`?b=<slug>#<link>`).
+    (globalThis as any).riftpipe.shareLink = () => shareLink();
 
     // One subscription for every change to the synced tree — our own edits, a
     // peer's merged edit, or another tab in this profile. All funnel through the
-    // file API's `watch`; each re-reads the board. The event log lives under
-    // events/ and doesn't affect the board view, so skip those. No SSE, no server.
+    // file API's `watch`; each rereads the changed card (`reload.changed`). The event log lives
+    // under events/ and doesn't affect the board view, so skip those. No SSE, no server.
     // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
     watch((path) => {
       if (isEventLogPath(path) || isCanvasPath(path)) return;
-      void refresh();
+      void reload.changed(path);
     });
 
     // Live connection status for the header pill.
@@ -643,6 +987,15 @@ export function App() {
     // Another tab changed this browser's board list (added a board, saw a new name).
     window.addEventListener("storage", (e) => {
       if (e.key === BOARD_LIST_KEY) setBoardList(loadList(secretKV()));
+      // Another tab opened a card of the live board: its dot goes here too.
+      const lv = liveBoard();
+      if (lv !== null && e.key === seenKey(lv.topic)) setSeen(loadSeen(localStorage, lv.topic, new Date().toISOString()));
+    });
+
+    // A hosted board's link with its relay address, once the endpoint reached a relay.
+    window.addEventListener("riftpipe:host-ticket", (e) => {
+      const ticket = (e as CustomEvent<string>).detail;
+      if (typeof ticket === "string" && ticket) void adoptHostTicket(ticket);
     });
 
     // The library fires this when a peer speaks a different protocol version.
@@ -658,6 +1011,7 @@ export function App() {
     // Escape closes a dialog, else the Activity panel (not while a card drawer is on top).
     window.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
+      if (showHelp()) return void setShowHelp(false);
       if (showShare()) return void setShowShare(false);
       if (showNewBoard()) return void setShowNewBoard(false);
       const req = addBoardReq();
@@ -667,6 +1021,37 @@ export function App() {
         return;
       }
       if (showActivity() && !open()) closeActivity();
+    });
+
+    // `/` focuses the board search — not while typing in a field, or with a dialog or a card open.
+    window.addEventListener("keydown", (e) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      const t = e.target;
+      if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select"))) return;
+      if (open() || showShare() || showNewBoard() || addBoardReq() || showHelp() || !boardSearchInput?.isConnected) return;
+      e.preventDefault();
+      boardSearchInput.focus();
+      boardSearchInput.select();
+    });
+
+    // The board's shortcuts (`shortcuts.ts`; `?` lists them): never while typing in a field, nor with a card or a
+    // dialog open (the help itself still toggles with `?`).
+    window.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented || isTypingTarget(e.target)) return;
+      const action = shortcutFor(e);
+      if (action === null || open() || showShare() || showNewBoard() || addBoardReq()) return;
+      if (action === "help") {
+        e.preventDefault();
+        setShowHelp((v) => !v);
+        return;
+      }
+      if (showHelp() || liveBoard() === null || noAccess() || archiveShown()) return;
+      // Arrows only from a card, or with nothing focused: elsewhere (the Activity panel, a list) they scroll.
+      const t = e.target;
+      if (isDir(action) && t !== document.body && !(t instanceof Element && t.closest("article.card"))) return;
+      // A held [ or ] would queue the same move again before the board repaints.
+      if (e.repeat && (action === "move-left" || action === "move-right")) return;
+      if (runShortcut(action)) e.preventDefault();
     });
   });
 
@@ -680,25 +1065,91 @@ export function App() {
   // History: titles of cards that no longer exist (or were renamed) come from
   // the log itself; live cards use their current title.
   const pastTitles = createMemo(() => knownTitles(historyEvents()));
+  // When each card last changed (its newest event, on any peer): the tiles' staleness.
+  const lastChange = createMemo(() => lastChangeByCard(historyEvents()));
+  const staleOf = (card: ProjCard) => {
+    if (card.done || card.readonly) return null;
+    const ts = lastChange().get(card.id);
+    const s = staleness(ts, historyNow());
+    return s && ts ? { ...s, ts } : null;
+  };
+  // ── What this device has seen (`seen.ts`): per board, in localStorage; never synced ──
+  const [seen, setSeen] = createSignal<SeenState | null>(null);
+  createEffect(() => {
+    const lv = liveBoard();
+    setSeen(lv === null ? null : loadSeen(localStorage, lv.topic, new Date().toISOString()));
+  });
+  /** When each card last changed on another device: the changed dot's clock. */
+  const othersChange = createMemo(() => lastChangeByOthers(historyEvents(), myId()));
+  /** Whether `card` (the live board's) changed on another device since this device last opened it. */
+  const changedSince = (card: ProjCard): boolean => {
+    const s = seen();
+    return s !== null && !card.readonly && isChanged(s, card.id, othersChange().get(card.id));
+  };
+  /** Mark live-board card `id` seen now (`markSeen`), dropping entries of cards no longer on the board.
+   *  Built on what is stored, not this tab's copy: another tab's mark whose `storage` event hasn't
+   *  arrived yet stays. */
+  const markCardSeen = (id: string) => untrack(() => {
+    const lv = liveBoard();
+    const mine = seen();
+    if (lv === null || mine === null) return;
+    const s = readSeen(localStorage, lv.topic) ?? mine;
+    const keep = new Set(board.cards.filter((c) => c.project === lv.slug).map((c) => c.id));
+    const next = markSeen(s, id, new Date().toISOString(), othersChange().get(id), keep);
+    saveSeen(localStorage, lv.topic, next);
+    setSeen(next);
+  });
+  // Opening a card marks it seen, and so does closing it (what changed while it was open was seen too).
+  let seenOpen: CardRef | null = null;
+  createEffect(() => {
+    const c = openCard();
+    const lv = untrack(liveBoard);
+    for (const r of [seenOpen, c]) if (r !== null && lv !== null && r.project === lv.slug) markCardSeen(r.id);
+    seenOpen = c;
+  });
+  // The tab title: the board and how many of its cards wait in Review, e.g. "(3) riftpipe"; index.html's
+  // title while the board has none.
+  createEffect(() => {
+    if (!board.loaded) return;
+    document.title = tabTitle(board.title, noAccess() ? 0 : reviewCount(board.cards));
+  });
   const titleOf = (id: string) => board.cards.find((c) => c.id === id)?.title ?? pastTitles().get(id) ?? id;
   const viewer = (): Viewer => ({ me: myId(), owner: authState().author });
 
-  const cardsIn = (col: string): ProjCard[] =>
-    board.cards
-      .filter((c) => c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)) && matchesTagFilter(c.tags, tagFilter()))
+  const cardsIn = (col: string): ProjCard[] => {
+    const f = viewFilter();
+    return board.cards
+      .filter((c) =>
+        c.column === col && !(view().kind === "all" && f.hiddenBoards.includes(c.project)) &&
+        matchesTags(c.tags, f) && matchesBoardSearch(c, f.query)
+      )
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
-
-  const toggleDone = async (card: ProjCard) => {
-    if (readOnly() || card.readonly) return;
-    // SSE round-trip (file write → watchFs → event) delivers the update.
-    await patchCard(card.project, card.id, { done: !card.done });
   };
+  /** The columns the view filter leaves on the board, in board order. */
+  const visibleColumns = createMemo(() => board.columns.filter((c) => !viewFilter().hiddenColumns.includes(c)));
+  /** The cards the filters leave on the board, every shown column: what the board search's status counts. */
+  const shownCount = createMemo(() => visibleColumns().reduce((n, col) => n + cardsIn(col).length, 0));
+  /** Whether the view filter wants or excludes any tag. */
+  const tagFiltered = () => viewFilter().tags.length > 0 || viewFilter().noTags.length > 0;
+  /** The tags the Tag select offers: every tag on the shown cards that isn't in the filter yet. */
+  const tagChoices = createMemo(() =>
+    allTags(board.cards).filter((t) => !viewFilter().tags.includes(t) && !viewFilter().noTags.includes(t))
+  );
+  /** Its "Cards without" choices: `ungroomed` first and always (groomed only), then the rest. */
+  const withoutChoices = createMemo(() =>
+    [UNGROOMED, ...tagChoices().filter((t) => t !== UNGROOMED)]
+      .filter((t) => !viewFilter().tags.includes(t) && !viewFilter().noTags.includes(t))
+  );
+  /** The archive page is shown in place of the columns (it has its own search). */
+  const archiveShown = () => archiveOpen() && view().kind === "board" && liveBoard() !== null && !noAccess();
+  /** The board search is there whenever the columns show cards. */
+  const boardSearchShown = () => liveBoard() !== null && !noAccess() && !archiveShown();
 
   // Drop a card into a column: move it (and append to the bottom of that column).
   const moveToColumn = async (key: string, col: string) => {
     if (readOnly()) return;
     const card = board.cards.find((c) => c.key === key);
-    if (!card || card.readonly || card.column === col) return;
+    if (!card || card.readonly || (card.column === col && card.lostColumn === undefined)) return;
     if (!(board.colsOf[card.project] ?? []).includes(col)) {
       alert(`“${projectTitle(card.project)}” has no “${col}” column — the card stays in “${card.column}”.`);
       return;
@@ -707,6 +1158,103 @@ export function App() {
       .filter((c) => c.project === card.project && c.column === col)
       .reduce((m, c) => Math.max(m, c.position), 0) + 1;
     await patchCard(card.project, card.id, { column: col, position: end });
+  };
+  /** Focus card `key`'s title (in `column`, when given), retrying while a reload paints it (up to ~3 s). */
+  const focusCard = (key: string, column?: string, tries = 60) => {
+    const inCol = column === undefined ? "" : `section.column[data-column="${CSS.escape(column)}"] `;
+    // The user went on to type somewhere while the card repainted: leave the focus there.
+    if (isTypingTarget(document.activeElement)) return;
+    const el = document.querySelector<HTMLElement>(`${inCol}article.card[data-card-key="${CSS.escape(key)}"] .title-link`);
+    if (el) {
+      el.focus();
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else if (tries > 0) setTimeout(() => focusCard(key, column, tries - 1), 50);
+  };
+  /** Run board shortcut `action` (`shortcuts.ts`); whether it did anything (then the key's default is prevented). */
+  const runShortcut = (action: Exclude<ShortcutAction, "help">): boolean => {
+    if (action === "new") {
+      const col = readOnly() ? null : newCardColumn(board.columns, visibleColumns());
+      const input = col === null ? null : document.querySelector<HTMLInputElement>(`section.column[data-column="${CSS.escape(col)}"] .add-card input[type=text]`);
+      input?.focus();
+      return input != null;
+    }
+    const current = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("article.card[data-card-key]")?.dataset.cardKey ?? null;
+    if (action === "move-left" || action === "move-right") {
+      const card = current === null ? undefined : board.cards.find((c) => c.key === current);
+      if (!card || card.readonly || readOnly()) return false;
+      const cols = (board.colsOf[card.project] ?? board.columns).filter((c) => !viewFilter().hiddenColumns.includes(c));
+      const to = neighbourColumn(cols, card.column, action === "move-left" ? -1 : 1);
+      if (to === null) return false;
+      void moveToColumn(card.key, to).then(() => focusCard(card.key, to));
+      return true;
+    }
+    const grid = [...document.querySelectorAll<HTMLElement>("main.columns section.column")]
+      .map((s) => [...s.querySelectorAll<HTMLElement>("article.card[data-card-key]")].map((a) => a.dataset.cardKey ?? ""));
+    const next = stepFocus(grid, current === null ? null : findPos(grid, current), action);
+    if (next === null) return false;
+    focusCard(grid[next.col][next.row]);
+    return true;
+  };
+  const [archiving, setArchiving] = createSignal(false);
+  /** "Archive done cards": every card in the Done column `col` of the live board, after a confirm. */
+  const archiveDoneCards = async (col: string) => {
+    const lv = liveBoard();
+    if (lv === null || readOnly() || archiving()) return;
+    const n = board.cards.filter((c) => c.column === col && c.project === lv.slug).length;
+    if (n === 0) return;
+    if (!confirm(`Archive the ${n === 1 ? "card" : `${n} cards`} in ${col}? ${n === 1 ? "It moves" : "They move"} to the board's archive on every device; Reopen there brings one back.`)) return;
+    const o = open();
+    if (o !== null && board.cards.some((c) => c.project === o.project && c.id === o.id && c.column === col)) showCard(null, true);
+    setArchiving(true);
+    try {
+      await archiveDone(lv.slug);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setArchiving(false);
+    }
+    void refresh();
+  };
+
+  // ── Column edits (`columnEdit.ts`, written to board.md like the CLI writes it) ──
+  /** Columns can be edited: the board view of a live board this device may write, not the archive page. */
+  const canEditColumns = () => view().kind === "board" && liveBoard() !== null && !readOnly() && !noAccess() && !archiveShown();
+  /** Run column edit `op` on the live board; its error (a taken name, a column that still holds cards) is shown. */
+  const editColumns = async (op: (slug: string) => Promise<unknown>) => {
+    const lv = liveBoard();
+    if (lv === null || !canEditColumns()) return;
+    try {
+      await op(lv.slug);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    }
+    void refresh();
+  };
+  /** "+ Add column": ask for a name; the column goes before Done. */
+  const addColumnPrompt = () => {
+    const name = prompt("New column name:");
+    if (name === null || !name.trim()) return;
+    void editColumns((slug) => addColumn(slug, name));
+  };
+  /** The column menu's "Rename…": ask for the new name; the column's cards follow. */
+  const renameColumnPrompt = (col: string) => {
+    const name = prompt(`Rename the column “${col}”:`, col);
+    if (name === null || !name.trim() || name.trim() === col) return;
+    void editColumns((slug) => renameColumn(slug, col, name));
+  };
+  /** Move column `col` to index `to` of the live board's columns. */
+  const moveColumnTo = (col: string, to: number) => void editColumns((slug) => moveColumn(slug, col, to));
+  /** The shown column next to `col` (`dir` -1 left, 1 right), or null at that end: Move left/right skip hidden ones. */
+  const shownNeighbour = (col: string, dir: -1 | 1) => neighbourColumn(visibleColumns(), col, dir);
+  /** The menu's Move left/right: `col` takes the place of its shown neighbour that way (past any hidden column). */
+  const moveColumnPast = (col: string, dir: -1 | 1) => {
+    const to = shownNeighbour(col, dir);
+    if (to !== null) moveColumnTo(col, board.columns.indexOf(to));
+  };
+  /** Whether live-board column `col` holds no card (then its Remove is offered). */
+  const columnEmpty = (col: string) => {
+    const lv = liveBoard();
+    return lv !== null && !board.cards.some((c) => c.project === lv.slug && c.column === col);
   };
 
   /** Another board's card (All view): open that board, then the card. */
@@ -730,9 +1278,10 @@ export function App() {
     void refresh();
   };
 
-  /** The link to share the live board: its slug (a joiner's proposed label) and its ticket. */
+  /** The invite to the live board: its slug (a joiner's proposed label) and its link — the
+   *  board's secret, put in a URL on purpose (the address bar never shows it). */
   const shareLink = () =>
-    wsMode ? location.href : location.origin + location.pathname + "?b=" + (liveBoard()?.slug ?? "") + location.hash;
+    wsMode ? location.href : boardInviteLink(location.href, liveBoard()?.slug ?? "", liveLink() ?? "");
 
   return (
     <Show when={board.loaded} fallback={<div class="loading">loading…</div>}>
@@ -755,7 +1304,7 @@ export function App() {
       </Show>
       <header classList={{ topbar: true, "with-activity": showActivity() }}>
         <h1>{board.title}</h1>
-        <Show when={!wsMode && liveBoard() !== null}>
+        <Show when={!wsMode && projects().length > 0}>
           <select
             class="board-select"
             title="Board"
@@ -765,10 +1314,13 @@ export function App() {
               else void switchBoard(val.slice(2));
             }}
           >
+            <Show when={liveBoard() === null}><option value="" selected disabled>Choose a board</option></Show>
             <For each={projects()}>
-              {(pr) => <option value={`b:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{pr.title}</option>}
+              {(pr) => <option value={`b:${pr.slug}`} selected={view().kind === "board" && project() === pr.slug}>{boardPickerLabel(pr)}</option>}
             </For>
-            <option value="all" selected={view().kind === "all"}>All boards</option>
+            <Show when={liveBoard() !== null}>
+              <option value="all" selected={view().kind === "all"}>All boards</option>
+            </Show>
           </select>
         </Show>
         <Show when={mesh().state !== "idle"}>
@@ -814,6 +1366,7 @@ export function App() {
               Add board
             </button>
           </Show>
+          <button class="shortcuts-btn" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" title="Keyboard shortcuts (?)" onClick={() => setShowHelp(true)}>?</button>
           <select class="theme-select" aria-label="Theme" title="Theme (this device only)"
             onChange={(e) => setTheme(parseThemeChoice(e.currentTarget.value))}>
             <option value="system" selected={theme() === "system"}>Theme: System</option>
@@ -859,6 +1412,9 @@ export function App() {
           </div>
         </>
       </Show>
+      <Show when={showHelp()}>
+        <ShortcutsHelp onClose={() => setShowHelp(false)} />
+      </Show>
       <Show when={showNewBoard()}>
         <>
           <div class="new-board-backdrop" onClick={() => setShowNewBoard(false)} />
@@ -870,31 +1426,33 @@ export function App() {
           </div>
         </>
       </Show>
-      <Show when={addBoardReq()}>
-        {(req) => (
-          <AddBoardDialog
-            request={req()}
-            add={addBoardFromLink}
-            propose={proposedLabel}
-            onAdded={(slug) => {
-              const { resolve } = req(); // read before clearing: the <Show> drops `req` with it
-              setAddBoardReq(null);
-              if (resolve) resolve(slug);
-              else void switchBoard(slug);
-            }}
-            onSwitch={(slug) => {
-              const { resolve } = req();
-              setAddBoardReq(null);
-              resolve?.(null);
-              void switchBoard(slug);
-            }}
-            onCancel={() => {
-              const { resolve } = req();
-              setAddBoardReq(null);
-              resolve?.(null);
-            }}
-          />
-        )}
+      <Show when={addBoardReq()} keyed>
+        {(req) => {
+          const isCurrent = () => addBoardReq() === req && req.isCurrent?.() !== false;
+          const cancel = () => {
+            setAddBoardReq(null);
+            req.resolve?.(null);
+          };
+          return (
+            <AddBoardDialog
+              request={req}
+              isCurrent={isCurrent}
+              add={(link, slug) => addBoardFromLink(link, slug, isCurrent)}
+              propose={proposedLabel}
+              onAdded={(slug) => {
+                setAddBoardReq(null);
+                if (req.resolve) req.resolve(slug);
+                else void switchBoard(slug);
+              }}
+              onSwitch={(slug) => {
+                const current = isCurrent();
+                cancel();
+                if (current) void switchBoard(slug);
+              }}
+              onCancel={cancel}
+            />
+          );
+        }}
       </Show>
       <Show when={liveBoard() !== null}>
         <div classList={{ "auth-bar": true, "with-activity": showActivity() }}>
@@ -1036,6 +1594,14 @@ export function App() {
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
+      <Show when={boardLinkNotice()}>
+        {(notice) => (
+          <div class="missing-board" role="status">
+            <span>{boardLinkNoticeText(notice())}</span>
+            <button type="button" class="missing-board-dismiss" aria-label="Dismiss" title="Dismiss" onClick={() => setBoardLinkNotice(null)}>×</button>
+          </div>
+        )}
+      </Show>
       <Show when={needFirstBoard()}>
         <div class="first-board">
           <h2>Name your first board</h2>
@@ -1052,8 +1618,8 @@ export function App() {
               <label class="project-filter-item">
                 <input
                   type="checkbox"
-                  checked={!hiddenProjects().includes(pr.slug)}
-                  onChange={(e) => setHiddenProjects(e.currentTarget.checked ? hiddenProjects().filter((s) => s !== pr.slug) : [...hiddenProjects(), pr.slug])}
+                  checked={!viewFilter().hiddenBoards.includes(pr.slug)}
+                  onChange={(e) => updateFilter(withBoardHidden(viewFilter(), pr.slug, !e.currentTarget.checked))}
                 />
                 <span class="project-tag" style={{ "--project-hue": String(projectHue(pr.slug)) }}>{pr.title}</span>
               </label>
@@ -1061,22 +1627,131 @@ export function App() {
           </For>
         </div>
       </Show>
-      <Show when={liveBoard() !== null && (allTags(board.cards).length > 0 || tagFilter() !== "")}>
-        <div class="tag-filter-bar">
-          <label>Tag{" "}
-            <select class="tag-filter" value={tagFilter()} onChange={(e) => setTagFilter(e.currentTarget.value)}>
-              <option value="">any</option>
-              <option value={`!${UNGROOMED}`}>groomed only (no #{UNGROOMED})</option>
-              <For each={allTags(board.cards)}>{(t) => <option value={t}>#{t}</option>}</For>
-            </select>
-          </label>
+      <Show when={boardSearchShown() || (liveBoard() !== null && (allTags(board.cards).length > 0 || tagFiltered()))}>
+        <div class="filter-bar">
+          <Show when={boardSearchShown()}>
+            <div class="board-search-box" role="search">
+              <input
+                ref={boardSearchInput}
+                class="board-search"
+                type="search"
+                placeholder="Search cards"
+                aria-label="Search cards by title, description or tag"
+                aria-keyshortcuts="/"
+                title="Search cards by title, description or tag (press / to focus, Esc to clear)"
+                value={boardQuery()}
+                onInput={(e) => updateFilter({ ...viewFilter(), query: e.currentTarget.value }, true)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  if (boardQuery() === "") return void e.currentTarget.blur();
+                  e.preventDefault();
+                  e.stopPropagation();
+                  updateFilter({ ...viewFilter(), query: "" });
+                }}
+              />
+              <kbd class="board-search-key" aria-hidden="true">/</kbd>
+            </div>
+          </Show>
+          <Show when={allTags(board.cards).length > 0 || tagFiltered()}>
+            <label>Tag{" "}
+              <select
+                class="tag-filter"
+                aria-label="Add a tag filter"
+                value=""
+                onChange={(e) => {
+                  const choice = tagChoice(e.currentTarget.value);
+                  e.currentTarget.value = "";
+                  if (choice !== null) updateFilter(withTag(viewFilter(), choice.tag, choice.mode));
+                }}
+              >
+                <option value="">add…</option>
+                <optgroup label="Cards with">
+                  <For each={tagChoices()}>{(t) => <option value={t}>#{t}</option>}</For>
+                </optgroup>
+                <optgroup label="Cards without">
+                  <For each={withoutChoices()}>
+                    {(t) => <option value={`!${t}`}>{t === UNGROOMED ? `groomed only (no #${UNGROOMED})` : `not #${t}`}</option>}
+                  </For>
+                </optgroup>
+              </select>
+            </label>
+            <For each={viewFilter().tags}>
+              {(t) => (
+                <button
+                  type="button"
+                  class="filter-chip"
+                  data-filter={`tag:${t}`}
+                  aria-label={`Drop the filter: with #${t}`}
+                  title={`Showing cards with #${t}: click to drop this filter`}
+                  onClick={() => updateFilter(withTag(viewFilter(), t, null))}
+                >
+                  #{t} <span aria-hidden="true">×</span>
+                </button>
+              )}
+            </For>
+            <For each={viewFilter().noTags}>
+              {(t) => (
+                <button
+                  type="button"
+                  class="filter-chip without"
+                  data-filter={`notag:${t}`}
+                  aria-label={`Drop the filter: without #${t}`}
+                  title={`Showing cards without #${t}: click to drop this filter`}
+                  onClick={() => updateFilter(withTag(viewFilter(), t, null))}
+                >
+                  not #{t} <span aria-hidden="true">×</span>
+                </button>
+              )}
+            </For>
+          </Show>
+          <Show when={boardSearchShown() && board.columns.length > 0}>
+            <details class="column-filter" onKeyDown={menuKeyDown} onFocusOut={menuFocusOut}>
+              <summary>{columnFilterLabel(board.columns, viewFilter())}</summary>
+              <div class="column-filter-list" tabIndex={-1}>
+                <For each={board.columns}>
+                  {(c) => (
+                    <label class="column-filter-item">
+                      <input
+                        type="checkbox"
+                        data-column={c}
+                        checked={!viewFilter().hiddenColumns.includes(c)}
+                        onChange={(e) => updateFilter(withColumnHidden(viewFilter(), c, !e.currentTarget.checked))}
+                      />
+                      {c}
+                    </label>
+                  )}
+                </For>
+              </div>
+            </details>
+          </Show>
+          <span classList={{ "board-search-status": true, nomatch: shownCount() === 0 }} role="status">
+            {boardSearchShown() ? boardFilterStatus(shownCount(), boardQuery(), viewFilter()) : ""}
+          </span>
+          <Show when={boardSearchShown() && shownCount() === 0 && boardQuery().trim() !== ""}>
+            <button
+              type="button"
+              class="board-search-clear"
+              onClick={() => { updateFilter({ ...viewFilter(), query: "" }); boardSearchInput?.focus(); }}
+            >
+              Clear search
+            </button>
+          </Show>
+          <Show when={isFilterActive(viewFilter())}>
+            <button type="button" class="clear-filters" onClick={() => updateFilter(NO_FILTER)}>
+              Clear filters
+            </button>
+          </Show>
         </div>
       </Show>
+      <Show
+        when={archiveShown()}
+        fallback={
       <main classList={{ columns: true, "with-activity": showActivity() }}>
-        <For each={board.columns}>
+        <For each={visibleColumns()}>
           {(col) => (
             <section
               classList={{ column: true, "drag-over": dragOverCol() === col }}
+              data-column={col}
               onDragOver={(e) => {
                 e.preventDefault(); // allow drop
                 setDragOverCol(col);
@@ -1089,6 +1764,14 @@ export function App() {
               }}
               onDrop={(e) => {
                 e.preventDefault();
+                const movedCol = draggedCol();
+                if (movedCol !== null) {
+                  // A column's title dropped here: it takes this column's place.
+                  setDraggedCol(null);
+                  setDragOverCol(null);
+                  if (movedCol !== col) moveColumnTo(movedCol, board.columns.indexOf(col));
+                  return;
+                }
                 if (readOnly()) return;
                 const key = e.dataTransfer?.getData("text/plain") || draggedId();
                 setDragOverCol(null);
@@ -1096,7 +1779,85 @@ export function App() {
                 if (key) moveToColumn(key, col);
               }}
             >
-              <h2 class="column-title">{col}</h2>
+              <div class="column-head">
+                <h2
+                  class="column-title"
+                  draggable={canEditColumns()}
+                  title={canEditColumns() ? "Drag onto another column to move this one there" : undefined}
+                  onDragStart={(e) => {
+                    if (!canEditColumns()) return;
+                    e.stopPropagation();
+                    setDraggedCol(col);
+                    e.dataTransfer?.setData(COLUMN_DRAG_TYPE, col);
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragEnd={() => {
+                    setDraggedCol(null);
+                    setDragOverCol(null);
+                  }}
+                >
+                  {col}
+                </h2>
+                <Show when={canEditColumns()}>
+                  <details class="column-menu" onKeyDown={menuKeyDown} onFocusOut={menuFocusOut}>
+                    <summary class="column-menu-btn" aria-label={`Column “${col}”: rename, move or remove`} title="Column actions">⋯</summary>
+                    <div class="column-menu-list" tabIndex={-1}>
+                      <button type="button" class="column-rename" onClick={(e) => { closeDetails(e); renameColumnPrompt(col); }}>
+                        Rename…
+                      </button>
+                      <button
+                        type="button"
+                        class="column-left"
+                        disabled={shownNeighbour(col, -1) === null}
+                        onClick={(e) => { closeDetails(e); moveColumnPast(col, -1); }}
+                      >
+                        Move left
+                      </button>
+                      <button
+                        type="button"
+                        class="column-right"
+                        disabled={shownNeighbour(col, 1) === null}
+                        onClick={(e) => { closeDetails(e); moveColumnPast(col, 1); }}
+                      >
+                        Move right
+                      </button>
+                      <button
+                        type="button"
+                        class="column-remove"
+                        disabled={!columnEmpty(col) || board.columns.length <= 1}
+                        title={columnEmpty(col) ? undefined : "Only an empty column can be removed: move or archive its cards first"}
+                        onClick={(e) => { closeDetails(e); void editColumns((slug) => removeColumn(slug, col)); }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </details>
+                </Show>
+              </div>
+              <Show when={view().kind === "board" && liveBoard() !== null && !noAccess() && isDoneColumn(board.columns, col)}>
+                <div class="archive-bar">
+                  <Show when={!readOnly() && board.cards.some((c) => c.column === col)}>
+                    <button
+                      type="button"
+                      class="archive-done"
+                      disabled={archiving()}
+                      title="Move every card in this column to the board's archive (Reopen there brings one back)"
+                      onClick={() => void archiveDoneCards(col)}
+                    >
+                      Archive done cards
+                    </button>
+                  </Show>
+                  <Show when={board.archived > 0}>
+                    <a
+                      class="archive-link"
+                      href={location.pathname + archiveSearch(cardSearch(location.search, null), true) + keptHash()}
+                      onClick={(e) => { e.preventDefault(); showArchive(true); }}
+                    >
+                      Archive ({board.archived})
+                    </a>
+                  </Show>
+                </div>
+              </Show>
               <div class="cards">
                 <For each={noAccess() ? [] : cardsIn(col)}>
                   {(card) => (
@@ -1107,6 +1868,7 @@ export function App() {
                         dragging: draggedId() === card.key,
                         readonly: card.readonly,
                       }}
+                      data-card-key={card.key}
                       draggable={!readOnly() && !card.readonly}
                       title={card.readonly ? `On “${projectTitle(card.project)}” — click to open that board` : undefined}
                       onClick={() => { if (card.readonly) void openOtherCard(card); }}
@@ -1125,14 +1887,8 @@ export function App() {
                           <span class="project-tag" style={{ "--project-hue": String(projectHue(card.project)) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
                       </Show>
-                      <Show when={!card.readonly}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Done: ${card.title}`}
-                          checked={card.done}
-                          disabled={readOnly()}
-                          onChange={() => toggleDone(card)}
-                        />
+                      <Show when={changedSince(card)}>
+                        <span class="changed-dot" role="img" aria-label="Changed since you last opened it" title="Changed since you last opened it" />
                       </Show>
                       <span
                         class="title title-link"
@@ -1148,8 +1904,47 @@ export function App() {
                       >
                         {card.title}
                       </span>
-                      <Show when={card.tags.length > 0}>
+                      <Show when={card.lostColumn}>
+                        {(lost) => (
+                          <div class="lost-column" title="Renamed or removed while this card was in it: move the card to a column">
+                            column “{lost()}” no longer exists
+                          </div>
+                        )}
+                      </Show>
+                      <Show when={isDoingColumn(card.column) ? card.worker : undefined}>
+                        {(w) => {
+                          const last = createMemo(() => lastActivity(w(), card.id, historyEvents()));
+                          return (
+                            <div class="card-worker" title={`${w().who} picked this up ${absoluteTime(w().startedAt)}; last wrote to it ${absoluteTime(last())}`}>
+                              <span class="worker-chip"><span class="visually-hidden">On it: </span>{w().who}</span>
+                              <span class="worker-age"><span class="visually-hidden">last wrote </span>{relativeTime(notAfter(last(), historyNow()), historyNow())}</span>
+                            </div>
+                          );
+                        }}
+                      </Show>
+                      <Show when={card.subtasks.total > 0 || staleOf(card)}>
+                        <div class="card-meta">
+                          <Show when={card.subtasks.total > 0}>
+                            <SubtaskProgressBar progress={card.subtasks} />
+                          </Show>
+                          <Show when={staleOf(card)}>
+                            {(s) => (
+                              <span
+                                classList={{ stale: true, very: s().very }}
+                                title={`No change for ${s().days} days (last: ${absoluteTime(s().ts)})`}
+                              >
+                                <span aria-hidden="true">{s().days}d</span>
+                                <span class="visually-hidden">no change for {s().days} days</span>
+                              </span>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
+                      <Show when={card.tags.length > 0 || card.assignee !== null}>
                         <div class="card-tags">
+                          <Show when={card.assignee}>
+                            {(a) => <span class="assignee-chip" title={`Assigned to ${a()}`}>@{a()}</span>}
+                          </Show>
                           <For each={card.tags}>{(t) => <span classList={{ "tag-chip": true, ungroomed: t === UNGROOMED }}>#{t}</span>}</For>
                         </div>
                       </Show>
@@ -1167,7 +1962,26 @@ export function App() {
             </section>
           )}
         </For>
+        <Show when={canEditColumns()}>
+          <div class="add-column">
+            <button type="button" class="add-column-btn" onClick={() => addColumnPrompt()}>
+              + Add column
+            </button>
+          </div>
+        </Show>
       </main>
+        }
+      >
+        <ArchivePage
+          project={liveBoard()?.slug ?? ""}
+          readOnly={readOnly}
+          withActivity={showActivity}
+          onBack={() => showArchive(false)}
+          onChanged={() => void refresh()}
+          onOpen={(id) => showCard({ project: liveBoard()?.slug ?? "", id })}
+          cardHref={(id) => location.pathname + cardSearch(location.search, { project: liveBoard()?.slug ?? "", id }) + keptHash()}
+        />
+      </Show>
       <Show when={showActivity()}>
         <ActivityPanel
           viewer={viewer}
@@ -1190,6 +2004,14 @@ export function App() {
           viewer={viewer}
           titleOf={titleOf}
           readOnly={readOnly}
+          onReopened={() => void refresh()}
+          links={{
+            repo: board.repoOf[c.project] ?? null,
+            cardHref: (id) => location.pathname + cardSearch(location.search, { project: c.project, id }) + keptHash(),
+            openCard: (id) => showCard({ project: c.project, id }),
+          }}
+          shareLink={wsMode ? undefined : cardShareLink(location.href, c.project, c.id, fingerprintOf(c.project))}
+          assigneeChoices={() => assigneeChoices(projects().map((p) => p.title))}
         />}
       </Show>
     </Show>
@@ -1217,9 +2039,17 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     const title = text().trim();
     const t = target();
     if (!title || t === null) return; // All view: the required <select> blocks this anyway
-    // The new card arrives via SSE; no manual refresh needed.
-    await addCard(t, props.col, title);
+    // The new card arrives via the reload its files' changes start. The box clears now, not once
+    // addCard resolves: the card shows as soon as its card.md is reread, before addCard writes
+    // row.toml and logs the event, and a title typed in that time mustn't be wiped. On a failure
+    // the title comes back, unless something new was typed.
     setText("");
+    try {
+      await measured("add:total", () => addCard(t, props.col, title));
+    } catch (err) {
+      if (text() === "") setText(title);
+      throw err;
+    }
   };
 
   return (
@@ -1265,11 +2095,70 @@ function NewBoardForm(props: { submit: (name: string) => Promise<string | null>;
   );
 }
 
+/** The keyboard shortcuts' help (`?`): a modal `<dialog>` like the card view. Esc, Close or a click on the
+ *  backdrop closes it, and focus goes back to what had it (a focused card stays focused). */
+function ShortcutsHelp(props: { onClose: () => void }) {
+  let dlg!: HTMLDialogElement;
+  let closeBtn!: HTMLButtonElement;
+  let downOnBackdrop = false;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  onMount(() => {
+    dlg.showModal();
+    closeBtn.focus();
+  });
+  onCleanup(() => {
+    if (dlg.open) dlg.close();
+    if (opener?.isConnected) opener.focus();
+  });
+  return (
+    <dialog
+      ref={dlg}
+      class="shortcuts-dialog"
+      aria-label="Keyboard shortcuts"
+      onCancel={(e) => {
+        e.preventDefault();
+        props.onClose();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || e.defaultPrevented) return;
+        e.preventDefault();
+        // Keep App's window Esc handler from also closing the Activity panel under the help.
+        e.stopPropagation();
+        props.onClose();
+      }}
+      onPointerDown={(e) => {
+        downOnBackdrop = e.target === dlg;
+      }}
+      onClick={(e) => {
+        if (e.target === dlg && downOnBackdrop) props.onClose();
+        downOnBackdrop = false;
+      }}
+    >
+      <div class="shortcuts-body">
+        <h3>Keyboard shortcuts</h3>
+        <dl class="shortcuts-list">
+          <For each={SHORTCUTS}>
+            {(s) => (
+              <>
+                <dt><For each={s.keys}>{(k) => <kbd>{k}</kbd>}</For></dt>
+                <dd>{s.what}</dd>
+              </>
+            )}
+          </For>
+        </dl>
+        <p class="shortcuts-note">{SHORTCUTS_LAYOUT_NOTE}</p>
+        <button type="button" class="shortcuts-close" ref={closeBtn} onClick={() => props.onClose()}>Close</button>
+      </div>
+    </dialog>
+  );
+}
+
 type AddBoardResult = { error: string; known?: string } | null;
 
 /** The Add-board dialog: a link and this device's label for it (proposed from the link). */
 function AddBoardDialog(props: {
   request: AddBoardRequest;
+  isCurrent: () => boolean;
   add: (link: string, slug: string) => Promise<AddBoardResult>;
   propose: (link: string) => Promise<string>;
   onAdded: (slug: string) => void;
@@ -1287,12 +2176,13 @@ function AddBoardDialog(props: {
     setKnown(null);
     if (labelEdited) return;
     const proposed = await props.propose(v);
-    if (link() === v && !labelEdited) setSlug(proposed);
+    if (props.isCurrent() && link() === v && !labelEdited) setSlug(proposed);
   };
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
     const label = slug().trim();
     const err = await props.add(link(), label);
+    if (!props.isCurrent()) return;
     if (err) {
       setError(err.error);
       setKnown(err.known ?? null);

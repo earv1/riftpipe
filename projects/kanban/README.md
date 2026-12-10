@@ -68,6 +68,37 @@ riftpipe query board tickets --where column=Todo --sort position   # JSON lines
 ```
 See the planning & design docs in [`docs/`](docs/planned.md).
 
+### Done follows the column
+
+A card is done when it sits in the board's Done column: the column named
+"Done" (any case), else the last column. There is no done checkbox. Moving a
+card into that column (drag, `riftboard move`/`done`, `create --column`) writes
+`done = true` to its `row.toml`, and moving it out writes `done = false`, so
+older peers and row queries (`--where done=true`) agree; the app and
+`riftboard` read done from the column, so a card whose stored flag disagrees
+(written by an older version) shows by its column and isn't rewritten.
+"Archive done cards" in the Done column moves its cards to the board's archive ("Archive (N)" opens it; a card there opens read-only, also from its link; Reopen brings one back).
+
+### Subtasks and staleness
+
+Subtasks are GitHub-style task items in a card's description (`- [ ] item` /
+`- [x] item`), conventionally under a `## Subtasks` heading; every task item
+in the description counts (none inside code). The card view renders them as
+checkboxes: a writer ticks one and only that line of the description changes.
+The tick is applied to the description as stored when it's written (the item
+found by its number and text in the text the writer saw), the way
+`riftboard subtask done` applies one, so an edit that synced in meanwhile, or
+a tick still being written, is kept. A tile
+shows the progress (a thin bar and `3/7`), and so does the Subtasks heading in
+the card view. `riftboard subtask` lists, adds, ticks and unticks them
+([docs/riftboard-cli.md](docs/riftboard-cli.md)).
+
+A tile in any column but Done shows how long since the card last changed
+(`5d`) once that's more than 2 days, more strongly after 7. "Last changed" is
+the card's newest event in the board's synced history (create, edit, move,
+comment, tag, attachment; from any peer or `riftboard`); a card with no events
+shows none.
+
 ### Tags
 
 A tag is a row field: `tag-<name> = true` in `row.toml`; removing a tag deletes
@@ -83,8 +114,9 @@ web UI start with none. Groom a card — remove `ungroomed` — from the card vi
 ```
 <board>/                # one synced tree = one board (e.g. ~/boards/<slug>/)
   riftpipe-board.toml   # synced board name (`name = "..."`)
-  board.md              # columns + board title (follows riftpipe-board.toml)
+  board.md              # columns + board title (follows riftpipe-board.toml), optional `repo: owner/name`
   tickets/              # cards (card.md, row.toml, comments/, attachments/, canvas/)
+  archive/              # archived cards, same layout as tickets/ (the Done column's "Archive done cards")
   events/               # board history (<device>.jsonl)
 ```
 
@@ -107,15 +139,55 @@ to the board:
   keychain or `<config>/keys/master`. `riftpipe boards run` syncs every listed
   board in one process (one OS thread per board).
 
+**The address bar never shows a board's link** (its secret). A link arriving in
+the hash — a first join, an invite from **Share** — is stored on the board list
+(a newer link for a board already listed replaces its stored one, unless this
+device hosts it) and then dropped from the URL (`history.replaceState`); the URL names the board by
+its slug, `?b=<slug>`, and a reload opens it from the list. **Share** still builds
+the full invite (`?b=<slug>#<link>`) from the stored link, keeping only the
+URL's `?discovery=` / `?pkarr=` (how to find the board's peers; card links keep
+them too). (The `?transport=ws`
+bridge mode keeps its signaling room in the hash: it has no list.)
+
 **Card links:** the open card is in the URL too, so the address bar is a link
-straight to it — `?b=<slug>&card=<card id>#<link>`, the id as the CLI shows
-it (`tk_…`), e.g. `?b=riftpipe&card=tk_3f9a01c2#<link>`. In the All view,
-which names no board, the card carries its board: `?view=all&card=<slug>/<card
-id>` (written `%2F`). Opening a card is a new history entry, so **Back** closes
-it; closing it, or switching to another card, rewrites the entry. A
-link opens its card once the board lists it — on a fresh tab, after the cards
-sync in. A card the board doesn't have (deleted, or not synced) just leaves the
-board showing; a `card` naming another board is dropped from the URL.
+straight to it — `?b=<slug>&card=<card id>`, the id as the CLI shows it
+(`tk_` + 8 hex; a new card's id is drawn again if the board has a card with it
+— in the web app, also if it had one that was deleted; the CLI doesn't see
+deleted cards, so it could reuse one's id, a 1-in-2³² chance), e.g. `?b=riftpipe&card=tk_3f9a01c2`. The card pop-up's **Copy link**
+copies that link with the board's fingerprint added —
+`?b=<slug>&fp=<fingerprint>&card=<card id>`, the fingerprint being the first 8
+hex of the board's topic, which riftpipe's logs name it by — and
+`riftboard link <board> <id>` prints the same when the board's `.riftpipe-sync/`
+directory contains exactly one topic directory. The CLI omits `fp` if there are
+no topic directories, several, or `.riftpipe-sync/` can't be read. The link holds
+no secret: it opens the card on a device that already has a unique fingerprint
+match, even if the sender's slug isn't valid in the browser. The address bar
+then names the board by the local slug. On a device without the board it says
+"You don't have board <slug> on this device. Ask its owner for an invite." —
+creating nothing — or, when that
+device has another board under the link's slug, "You don't have this link's
+board on this device: your board
+<slug> is a different one. Ask its owner for an invite." If several local
+boards share the fingerprint, no card opens: the message names the candidates
+so you can choose from the board list, where the candidates are labeled with
+their slugs. A link without `fp=` (an older one)
+finds the board by slug. If `fp` is present, it must appear once and be exactly
+eight lowercase hex characters; otherwise the app rejects the link. Native
+bridge links must omit `fp` because a bridge room has no board fingerprint.
+In the All
+view, which names no board, the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
+Opening a card is a new history entry, so **Back** closes it; closing it, or
+switching to another card, rewrites the entry. A link opens its card once the
+board lists it — on a fresh tab, after the cards sync in. A card the board
+doesn't have (deleted, or not synced) just leaves the board showing; a `card`
+naming another board is dropped from the URL.
+
+**Artifact links:** in a card's rendered description and comments, a card id
+(`tk_` + 8 hex) links to that card on the same board, opening it in place (same
+tab, no reload). When `board.md` names the board's GitHub repo with a
+`repo: owner/name` line, `PR #123` and commit hashes (7–40 hex) on a line
+starting `Code:` link to GitHub. None of these link inside code spans or
+blocks. Older versions ignore the `repo:` line (only `- ` lines are columns).
 
 Cards have no 👍 vote button any more (the Activity log covers it): a board's
 `votes.wal` from an older version stays in the tree, still syncs, and nothing

@@ -10,8 +10,8 @@ const browser = await chromium.launch({ headless: true });
 const a = await (await browser.newContext({ viewport: { width: 1100, height: 720 } })).newPage();
 await a.goto(base, { waitUntil: "load" });
 await openBoard(a, { timeout: 20000 });
-await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-const ticket = await a.evaluate(() => location.hash.slice(1));
+await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
 
 const b = await (await browser.newContext({ viewport: { width: 1100, height: 720 } })).newPage();
 await b.goto(base + "#" + ticket, { waitUntil: "load" });

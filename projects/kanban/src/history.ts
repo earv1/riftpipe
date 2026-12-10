@@ -11,7 +11,7 @@ export type Viewer = { me: string; owner: string };
 
 /** Event kinds that belong to a single card (have a card `id` field). */
 export const CARD_KINDS = ["card.create", "card.move", "card.check", "card.edit", "comment.add",
-  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag"];
+  "card.delete", "comment.delete", "attachment.add", "attachment.delete", "card.tag", "card.assign", "card.archive", "card.unarchive"];
 
 export const ADJECTIVES = [
   "amber", "brisk", "calm", "dusky", "eager", "fern", "gilded", "hazy",
@@ -227,6 +227,20 @@ export function describe(
       if (inCard) return "deleted the card";
       return `deleted ${q(typeof e.title === "string" ? e.title : titleOf(id))}`;
     }
+    case "card.assign": {
+      if (typeof e.assignee !== "string") return inCard ? "unassigned the card" : `unassigned ${T}`;
+      const to = q(e.assignee);
+      return inCard ? `assigned to ${to}` : `assigned ${T} to ${to}`;
+    }
+    case "card.archive": {
+      if (inCard) return "archived the card";
+      return `archived ${q(typeof e.title === "string" ? e.title : titleOf(id))}`;
+    }
+    case "card.unarchive": {
+      const to = str(e.to);
+      if (inCard) return `brought back from the archive to ${to}`;
+      return `brought ${q(typeof e.title === "string" ? e.title : titleOf(id))} back from the archive to ${to}`;
+    }
     case "comment.delete":
       return inCard ? "deleted a comment" : `deleted a comment on ${T}`;
     case "attachment.add": {
@@ -251,6 +265,14 @@ export function describe(
       }
       return inCard ? s : s === "groomed" ? `groomed ${T}` : `${s} on ${T}`;
     }
+    case "column.add":
+      return `added the column ${q(str(e.column))}`;
+    case "column.rename":
+      return `renamed the column ${q(str(e.from))} to ${q(str(e.to))}`;
+    case "column.move":
+      return `moved the column ${q(str(e.column))}${typeof e.to === "number" ? ` to position ${e.to + 1}` : ""}`;
+    case "column.remove":
+      return `removed the column ${q(str(e.column))}`;
     case "project.create":
       return `created this board, ${q(str(e.title))}`;
     case "project.rename":
@@ -276,4 +298,38 @@ export function describe(
     default:
       return e.kind;
   }
+}
+
+/** Card id → the `ts` of its newest per-card event (what last changed it, on any peer). */
+export function lastChangeByCard(evs: HistoryEvent[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const newest = new Map<string, number>();
+  for (const e of evs) {
+    if (!isCardEvent(e)) continue;
+    const t = Date.parse(e.ts);
+    if (Number.isNaN(t)) continue;
+    const id = e.id as string;
+    if (t > (newest.get(id) ?? -Infinity)) {
+      newest.set(id, t);
+      out.set(id, e.ts);
+    }
+  }
+  return out;
+}
+
+const DAY_MS = 86_400_000;
+/** A card unchanged for more than this many days shows how long on its tile… */
+export const STALE_AFTER_DAYS = 2;
+/** …and more strongly after this many. */
+export const VERY_STALE_AFTER_DAYS = 7;
+
+/** How stale a card last changed at `ts` is at `nowMs`: whole days, and whether it's past
+ *  `VERY_STALE_AFTER_DAYS`; null when it's changed within `STALE_AFTER_DAYS` (or `ts` is
+ *  missing or doesn't parse). */
+export function staleness(ts: string | undefined, nowMs: number): { days: number; very: boolean } | null {
+  const t = ts === undefined ? NaN : Date.parse(ts);
+  if (Number.isNaN(t)) return null;
+  const age = nowMs - t;
+  if (age <= STALE_AFTER_DAYS * DAY_MS) return null;
+  return { days: Math.floor(age / DAY_MS), very: age > VERY_STALE_AFTER_DAYS * DAY_MS };
 }

@@ -2,13 +2,16 @@
 //! holds the record format, crypto and pacing policy; this module does the I/O).
 //!
 //! In `--discovery dht|both`, every mesh peer:
-//!   * resolves the board's sealed record from each backend at session start and
+//!   * resolves the board's sealed record from each backend at session start,
 //!     whenever its mesh has lost all neighbours ([`Rendezvous::want_peers`]),
+//!     and 2, 5 and 10 s after a resolve that found no peer with a relay URL,
 //!     seeds the listed addresses into the endpoint's `MemoryLookup` and asks
 //!     gossip to join them;
 //!   * publishes itself into the record (resolve → merge self first → seal →
 //!     PUT everywhere), re-checks ~3 s later that a concurrent publisher didn't
-//!     overwrite it, and repeats every ~5 min or when its address changes.
+//!     overwrite it, and repeats every ~5 min, when its address changes, and at
+//!     once when it first gets a relay URL (its first record may list only LAN
+//!     addresses).
 //!
 //! The record lives under a key derived from the board secret, never under an
 //! EndpointId, so in `dht` mode nothing about this endpoint reaches n0's DNS.
@@ -21,7 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
-use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, TransportAddr};
 use iroh_dns::pkarr::{SignedPacket, Timestamp};
 use iroh_gossip::GossipSender;
@@ -60,15 +62,14 @@ impl DiscoveryConfig {
     }
 }
 
-/// The endpoint builder for `cfg.mode`: `n0`/`both` = `presets::N0` (publish +
-/// resolve via n0 DNS); `dht` = no address lookup service at all, but still the
-/// default (n0) relays for NAT traversal.
+/// The endpoint builder for `cfg.mode`: `n0`/`both` publish and resolve EndpointIds (at n0's DNS, or
+/// at `RIFTPIPE_IROH_PKARR`); `dht` has no address lookup service. Relays: n0's, or
+/// `RIFTPIPE_IROH_RELAY` ([`super::transport::IrohNet`]).
+/// `RIFTPIPE_PORTMAPPER=off` turns iroh's portmapper off ([`super::transport::portmapper_config`]).
 pub fn endpoint_builder(cfg: &DiscoveryConfig) -> iroh::endpoint::Builder {
-    if cfg.mode.uses_n0() {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
-    }
+    super::transport::IrohNet::from_env()
+        .builder(cfg.mode.uses_n0())
+        .portmapper_config(super::transport::portmapper_config())
 }
 
 /// The key the board record is signed and stored under (derived from the board
@@ -77,19 +78,32 @@ pub fn board_key(secret: &[u8; 32]) -> SecretKey {
     SecretKey::from_bytes(&signing_seed(secret))
 }
 
-/// Our record entry: the first relay URL, then up to 3 IP addresses (custom
-/// transports never enter the record), trimmed from the end (IPs first, then
-/// the relay) until the encoding fits `MAX_ENTRY_ADDR_LEN`.
+/// Our record entry: `addr`'s addresses as [`encode_addrs`] trims them.
 pub fn entry_of(addr: &EndpointAddr, now_ms: u64) -> Entry {
-    let relay = addr.addrs.iter().filter(|a| a.is_relay()).take(1);
-    let ips = addr.addrs.iter().filter(|a| a.is_ip()).take(3);
+    Entry { id: *addr.id.as_bytes(), addr: encode_addrs(addr.addrs.iter()), seen_ms: now_ms }
+}
+
+/// postcard of the first relay URL and the first 3 IP addresses in `addrs` (custom
+/// transports are left out), trimmed from the end (IPs first, then the relay) until the
+/// encoding fits `MAX_ENTRY_ADDR_LEN`. The board record's entries and the peer book
+/// (`PeerBook::addr`) both store this.
+pub fn encode_addrs<'a>(addrs: impl Iterator<Item = &'a TransportAddr> + Clone) -> Vec<u8> {
+    let relay = addrs.clone().filter(|a| a.is_relay()).take(1);
+    let ips = addrs.filter(|a| a.is_ip()).take(3);
     let mut addrs: Vec<TransportAddr> = relay.chain(ips).cloned().collect();
     let mut bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
     while bytes.len() > MAX_ENTRY_ADDR_LEN {
         addrs.pop();
         bytes = postcard::to_allocvec(&addrs).unwrap_or_default();
     }
-    Entry { id: *addr.id.as_bytes(), addr: bytes, seen_ms: now_ms }
+    bytes
+}
+
+/// The dialable address of `id` at [`encode_addrs`] bytes (`None` if malformed or empty).
+pub fn decode_addrs(id: &[u8; 32], bytes: &[u8]) -> Option<EndpointAddr> {
+    let id = EndpointId::from_bytes(id).ok()?;
+    let addrs: Vec<TransportAddr> = postcard::from_bytes(bytes).ok()?;
+    (!addrs.is_empty()).then(|| EndpointAddr::from_parts(id, addrs))
 }
 
 /// The dialable address an entry describes (`None` if malformed).
@@ -330,8 +344,10 @@ impl Rendezvous {
                         let rec = resolve_once(&backends, &secret).await;
                         let mut ids = Vec::new();
                         let mut new = 0;
+                        let mut dialable = false;
                         for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
                             if let Some(addr) = addr_of(e) {
+                                dialable |= addr.addrs.iter().any(TransportAddr::is_relay);
                                 ids.push(addr.id);
                                 lookup.add_endpoint_info(addr);
                                 if known.insert(e.id) {
@@ -340,6 +356,7 @@ impl Rendezvous {
                             }
                         }
                         gate.on_found(new);
+                        gate.on_record_dialable(dialable);
                         if !ids.is_empty() {
                             eprintln!("[rendezvous] found {} peer(s) in the board record", ids.len());
                             if let Err(e) = sender.join_peers(ids).await {
@@ -368,7 +385,11 @@ impl Rendezvous {
                         if backends.is_empty() {
                             continue;
                         }
+                        if gate.retry_due(now_ms()) {
+                            let _ = rewant.send(());
+                        }
                         let addr = endpoint.addr();
+                        sched.on_relay(now_ms(), addr.addrs.iter().any(TransportAddr::is_relay));
                         let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
                         if !sched.due(now_ms(), fp) {
                             continue;
@@ -412,6 +433,7 @@ impl Rendezvous {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::endpoint::presets;
     use crate::net::pkarr_relay::LocalPkarrRelay;
     use riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS;
 
@@ -549,6 +571,29 @@ mod tests {
         let short: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh-canary.iroh.link./".parse().unwrap();
         let addr = EndpointAddr::from_parts(id, [TransportAddr::Relay(short), ip]);
         assert_eq!(addr_of(&entry_of(&addr, 1)), Some(addr));
+    }
+
+    /// `encode_addrs` keeps the first relay and the first 3 IPs in the order given (the peer
+    /// book passes the addresses in active use first), and `decode_addrs` reads them back.
+    #[test]
+    fn encode_addrs_keeps_one_relay_and_the_first_three_ips() {
+        let id = SecretKey::generate().public();
+        let relays: Vec<TransportAddr> = ["https://a.example.com/", "https://b.example.com/"]
+            .iter()
+            .map(|u| TransportAddr::Relay(u.parse().unwrap()))
+            .collect();
+        let ips: Vec<TransportAddr> =
+            (1..=5).map(|i| TransportAddr::Ip(format!("10.0.0.{i}:1000").parse().unwrap())).collect();
+        let given: Vec<TransportAddr> = [ips[4].clone(), relays[1].clone()]
+            .into_iter()
+            .chain(relays[..1].iter().cloned())
+            .chain(ips[..4].iter().cloned())
+            .collect();
+        let back = decode_addrs(id.as_bytes(), &encode_addrs(given.iter())).expect("decodes");
+        let want = [relays[1].clone(), ips[4].clone(), ips[0].clone(), ips[1].clone()];
+        assert_eq!(back, EndpointAddr::from_parts(id, want));
+        assert_eq!(decode_addrs(id.as_bytes(), &encode_addrs([].iter())), None, "no addresses");
+        assert_eq!(decode_addrs(id.as_bytes(), &[0xff, 0xff]), None, "malformed");
     }
 
     /// A full record (6 members, realistic relay + 3 IPv4/IPv6 addresses each)

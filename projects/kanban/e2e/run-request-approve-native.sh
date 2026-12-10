@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT"
 BIN="$ROOT/target/debug/riftpipe"
 
-cargo build --quiet --bin riftpipe || { echo "build failed"; exit 1; }
+[ -n "${E2E_PREBUILT:-}" ] || cargo build --quiet --bin riftpipe || { echo "build failed"; exit 1; }
 
 WORK="$(mktemp -d)"
 FOUNDER="$WORK/founder"; JOINER="$WORK/joiner"

@@ -30,6 +30,20 @@ Companion design docs (co-located here):
 A working vertical slice over a board *directory* (no SQLite, no new sync engine):
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
+- **Board reload:** every change to the tree (this tab's, a sibling tab's, a peer's) reloads the board.
+  A change to a card's files (`tickets/<id>/…`, `archive/<id>/…`) rereads only that card and patches
+  the board the last reload read (`src/boardReload.ts`, tk_76692241); a full reload runs when the board
+  opens, the view changes, a user action asks for one, a change touches anything else (board.md, the
+  board's name), the All view shows, more than max(16, half the board's) cards changed at once, or the
+  last reload failed. One reload runs at a time and a finished one always paints; changes that land
+  meanwhile queue one more, which rereads them all. A full reload reads 16 cards at once. Before, a
+  newer change discarded the running reload, so under CPU load, with changes arriving faster than a
+  reload took, a card a tab had just added didn't show for 60+ s (tk_4d7772ed). `e2e/run-tab-add.sh`
+  times two same-profile tabs adding cards while a peer types. A page that sets
+  `globalThis.__riftpipePerf = true` before the app loads records User Timing measures for the add
+  path, the reload (`refresh:full`, `refresh:patch`, `refresh:stale`, `refresh:painted`) and the file
+  API; `e2e/addTiming.mjs` reads them.
+- **Archive:** "Archive done cards" in the Done column moves every Done card to `archive/<id>/`; "Archive (N)" opens the archive page (newest first, search, Reopen); an archived card opens read-only in the card pop-up, also from its link; `riftboard archive`. See [`data-model.md`](data-model.md#archive).
 - **Card view:** the card opens as a wide centred modal (`<dialog>`; Esc,
   backdrop click or Back closes it, focus returns to the card). Description
   and comments render as sanitised markdown (GFM, code blocks highlighted by a
@@ -96,16 +110,74 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   kanban code.
 - **Card links:** the open card is in the URL (`?b=<slug>&card=<id>`, in the
   All view `card=<slug>/<id>`), so the address bar links straight to it; a
-  reload or a fresh tab opens it once the board lists it, Back closes it
-  (`e2e/run-card-links.sh`). See the
+  reload or a fresh tab opens it once the board lists it, Back closes it. The
+  address bar never holds the board's link (stored on the list, then dropped);
+  **Copy link** in the card pop-up and `riftboard link` give the secret-free
+  card link, which also names the board by its fingerprint (`fp=`, the first 8
+  hex of its topic): it opens the right board whatever slug each device gave
+  it, and says so on a device without the board, also when that device has
+  another board under the link's slug. If several local boards match, it
+  names them without opening any (`e2e/run-card-links.sh`,
+  `e2e/run-link-fingerprint.sh`). Card ids, `PR #n` and `Code:` commit hashes in card
+  markdown link (`repo:` in `board.md`; `e2e/run-artifact-links.sh`). See the
   [README](../README.md#boards-one-tree-per-board).
 - **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
   merge, so concurrent tag edits never clobber unless they touch the same
   tag); `ungroomed` is a reserved tag new CLI cards get, removed via "Mark
   groomed" or `riftboard edit --groomed`.
+- **Board search:** a search box above the columns, next to the tag filter,
+  narrows every column (both views) to the cards whose title, description or
+  `#tags` hold every typed term, any case, together with the tag filter. It
+  filters the cards the board already holds (no writes, nothing synced); a
+  status line counts the matches or says none match, with Clear search. `/`
+  focuses it, Esc clears it (`src/boardSearch.ts`, `e2e/board-search.mjs`).
+- **Tab title and changed dots:** the tab title shows how many cards wait in
+  a Review column, e.g. "(3) riftpipe". A card another device changed since
+  this device last opened it (its newest card event from another device) gets
+  a small dot until it is opened. What this device has seen is kept per board
+  in localStorage (`riftboard:seen:<topic>`): never synced, and a first visit
+  starts clean (`src/seen.ts`, `e2e/card-seen.mjs`).
+- **Who is on a Doing card:** a card in a Doing column shows who picked it
+  up (the author of its newest comment starting `started:`) and how long
+  since they last wrote to it: the newest of their comments on the card and
+  the card's history events carrying their name (the CLI's `author`). Read
+  from what agents already write; no new fields (`src/worker.ts`,
+  `e2e/card-worker.mjs`).
+- **Keyboard shortcuts:** `n` starts a card in Todo, `/` searches, the arrow
+  keys move between cards, `[` / `]` move the focused card a column left or
+  right, Enter opens it, `?` (or the top bar's ? button) lists them, Esc closes.
+  One keydown handler; none fire while typing in a field or with a card or
+  dialog open (`src/shortcuts.ts`, `e2e/shortcuts.mjs`). None fire with
+  Ctrl, Meta or Alt held, so on layouts that need AltGr or Option for `[`,
+  `]` or `?` (German, Nordic, many on macOS) those three don't work; the
+  help says so.
+- **View filters in the URL:** the filter bar combines the search, several
+  tags (a card needs every wanted tag and none of the excluded ones; the Tag
+  select adds one, its chip drops it), hidden columns (the Columns
+  checklist) and, in the All view, hidden boards. They live in the address
+  bar next to `b` and `card` (`q`, `tag`, `notag`, `hide`, `hideboard`), so a
+  bookmark or a link opens the same view, and reload and Back keep it. A
+  filter change rewrites the current history entry; switching boards starts
+  unfiltered; Clear filters drops them all (`src/viewFilter.ts`,
+  `e2e/view-filters.mjs`).
+- **Columns in the browser:** in the board view a column's ⋯ menu renames
+  it (its cards follow), moves it left or right, and removes it when no
+  card is in it; dragging a column's title onto another column moves it
+  there; + Add column adds one before the Done column. An edit that would
+  change which column is Done is refused (edit `board.md` for that). Each
+  rewrites only `board.md`'s `- ` lines (the title, `repo:` and the rest
+  are kept), so every device and the CLI read the change, and logs
+  `column.add`, `column.rename`, `column.move` or `column.remove`
+  (`src/columnEdit.ts`, `e2e/column-edit.mjs`).
+- **Assignee:** one `assignee` row field per card (its own LWW register): a
+  board name (that project's agent picks it up), `everyone`, or any name. The
+  card pop-up's Assignee picker offers `everyone` + this device's boards and
+  takes free text; the card shows an `@name` chip; `riftboard create/edit
+  --assign <name>` / `--unassign`, `list --assignee <name>`, `assignee` in
+  `--json`; logs `card.assign`. See [`data-model.md`](data-model.md#assignee).
 - **`riftboard` CLI:** a Deno CLI for coding agents (`boards`, `list`, `show`,
   `create`, `edit`, `move`, `done`/`reopen`, `tag`/`untag`, `comment`,
-  `rename`) over the same board code the browser uses, finding boards under
+  `rename`, `archive`) over the same board code the browser uses, finding boards under
   `~/boards/` or on `~/.config/riftpipe/boards.toml`. See
   [`riftboard-cli.md`](riftboard-cli.md).
 

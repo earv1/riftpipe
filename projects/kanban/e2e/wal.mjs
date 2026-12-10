@@ -39,9 +39,9 @@ try {
   await page.locator(".first-board button[type=submit]").click();
   await page.waitForSelector(".add-card input", { timeout: 20000 });
 
-  // The host publishes its ticket into the URL hash once it has a relay address.
-  await page.waitForFunction(() => location.hash.length > 1, null, { timeout: 60000 });
-  const href = await page.evaluate(() => location.href);
+  // The host has its ticket (its board link) once it has a relay address.
+  await page.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 60000 });
+  const href = await page.evaluate(() => globalThis.riftpipe.shareLink()); // the Share dialog's invite
   console.log("share link:", href.slice(0, 60) + "...");
 
   // The CLI joins the share link — no signaling, straight onto the gossip mesh.

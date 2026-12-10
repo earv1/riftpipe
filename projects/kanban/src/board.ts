@@ -7,6 +7,7 @@
 import { read, readBytes, write, writeBytes, list, remove, isDeleted, isFile, boardId, readIn, readBytesIn, listIn, isFileIn } from "./fs.ts";
 import { logEvent, setLiveScope } from "./events.ts";
 import { createBoard, type BoardFs } from "./boardCore.ts";
+export { cardsToReread, type LoadedBoard } from "./boardCore.ts";
 import { readOnlyFs, ReadOnlyBoardError, type ReadSide } from "./readOnlyFs.ts";
 export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";
@@ -62,9 +63,10 @@ const api = createBoard({
   boardId,
 });
 export const {
-  getBoard, getCard, getCardDetail, addCard, patchCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,
-  cleanLeftovers, listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
-  getAllBoards, boardName, backfillBoardName, renameBoard, initBoard,
+  getBoard, loadBoard, patchBoard, getCard, getCardDetail, addCard, patchCard, editCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,
+  cleanLeftovers, isArchived, listArchive, getArchivedCardDetail, archiveCard, archiveDone, unarchiveCard,
+  listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
+  getAllBoards, boardName, backfillBoardName, renameBoard, initBoard, addColumn, renameColumn, moveColumn, removeColumn,
 } = api;
 
 if (typeof window !== "undefined") {

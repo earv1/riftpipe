@@ -9,7 +9,7 @@
 # Testing index) and invoke the test runner directly with it.
 #
 # Prereqs: rustup `wasm32-unknown-unknown` target, `wasm-pack` (it installs the
-# version-matched test runner), Google Chrome, python3, curl/unzip. macOS arm64.
+# version-matched test runner), python3, curl/unzip. macOS arm64 (Google Chrome), or Linux with CHROMEDRIVER set (deploy/dev.Dockerfile).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -17,46 +17,63 @@ cd "$(dirname "$0")"
 export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-$(brew --prefix llvm)/bin/clang}"
 export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-$(brew --prefix llvm)/bin/llvm-ar}"
 
-CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-PLATFORM="mac-arm64"
+# Linux (the riftpipe-dev container): Debian's chromium + chromium-driver match; CHROMEDRIVER points at it.
+if [ -n "${CHROMEDRIVER:-}" ] && [ -x "$CHROMEDRIVER" ]; then
+  DRIVER="$CHROMEDRIVER"
+  "$DRIVER" --version
+else
+  CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  PLATFORM="mac-arm64"
 
-# 1. This machine's Chrome build (major.minor.build — chromedriver matches on this).
-VER=$("$CHROME" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
-BUILD=$(echo "$VER" | cut -d. -f1-3)
-echo "Chrome $VER (build $BUILD)"
+  # 1. This machine's Chrome build (major.minor.build — chromedriver matches on this).
+  VER=$("$CHROME" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
+  BUILD=$(echo "$VER" | cut -d. -f1-3)
+  echo "Chrome $VER (build $BUILD)"
 
-# 2. Matching chromedriver, cached under .chromedriver/. A cached driver whose
-#    major version no longer matches Chrome (Chrome auto-updated) is replaced.
-DRIVER="$PWD/.chromedriver/chromedriver-$PLATFORM/chromedriver"
-if [ -x "$DRIVER" ]; then
-  CACHED_MAJOR=$("$DRIVER" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | cut -d. -f1)
-  if [ "$CACHED_MAJOR" != "$(echo "$VER" | cut -d. -f1)" ]; then
-    echo "cached chromedriver is v${CACHED_MAJOR:-?}, Chrome is v$(echo "$VER" | cut -d. -f1) — re-downloading"
-    rm -rf .chromedriver
+  # 2. Matching chromedriver, cached under .chromedriver/. A cached driver whose
+  #    major version no longer matches Chrome (Chrome auto-updated) is replaced.
+  DRIVER="$PWD/.chromedriver/chromedriver-$PLATFORM/chromedriver"
+  if [ -x "$DRIVER" ]; then
+    CACHED_MAJOR=$("$DRIVER" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | cut -d. -f1)
+    if [ "$CACHED_MAJOR" != "$(echo "$VER" | cut -d. -f1)" ]; then
+      echo "cached chromedriver is v${CACHED_MAJOR:-?}, Chrome is v$(echo "$VER" | cut -d. -f1) — re-downloading"
+      rm -rf .chromedriver
+    fi
   fi
+  if [ ! -x "$DRIVER" ]; then
+    echo "fetching chromedriver for build $BUILD..."
+    URL=$(curl -fsSL 'https://googlechromelabs.github.io/chrome-for-testing/latest-patch-versions-per-build-with-downloads.json' \
+      | python3 -c "import json,sys; d=json.load(sys.stdin); b=d['builds']['$BUILD']; print(next(x['url'] for x in b['downloads']['chromedriver'] if x['platform']=='$PLATFORM'))")
+    mkdir -p .chromedriver
+    curl -fsSL "$URL" -o .chromedriver/cd.zip
+    unzip -oq .chromedriver/cd.zip -d .chromedriver
+    xattr -d com.apple.quarantine "$DRIVER" 2>/dev/null || true
+    chmod +x "$DRIVER"
+  fi
+  "$DRIVER" --version
 fi
-if [ ! -x "$DRIVER" ]; then
-  echo "fetching chromedriver for build $BUILD..."
-  URL=$(curl -fsSL 'https://googlechromelabs.github.io/chrome-for-testing/latest-patch-versions-per-build-with-downloads.json' \
-    | python3 -c "import json,sys; d=json.load(sys.stdin); b=d['builds']['$BUILD']; print(next(x['url'] for x in b['downloads']['chromedriver'] if x['platform']=='$PLATFORM'))")
-  mkdir -p .chromedriver
-  curl -fsSL "$URL" -o .chromedriver/cd.zip
-  unzip -oq .chromedriver/cd.zip -d .chromedriver
-  xattr -d com.apple.quarantine "$DRIVER" 2>/dev/null || true
-  chmod +x "$DRIVER"
-fi
-"$DRIVER" --version
 
 # 3. The wasm-bindgen test runner wasm-pack installed for the crate's exact
 #    wasm-bindgen version (from Cargo.lock) — a runner of another version rejects
 #    the test binary, so a cached older one must not be picked.
 WBG_VER=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-RUNNER="$HOME/Library/Caches/.wasm-pack/wasm-bindgen-cargo-install-$WBG_VER/wasm-bindgen-test-runner"
-if [ ! -x "$RUNNER" ]; then
+# macOS: wasm-pack installs it at a fixed, wasm-bindgen-version-keyed path. Linux (wasm-pack's cache
+# layout differs there): search by the runner's own --version output instead.
+find_runner() {
+  RUNNER="$HOME/Library/Caches/.wasm-pack/wasm-bindgen-cargo-install-$WBG_VER/wasm-bindgen-test-runner"
+  [ -x "$RUNNER" ] && return 0
+  RUNNER=""
+  while IFS= read -r r; do
+    "$r" --version 2>/dev/null | grep -q "$WBG_VER" && { RUNNER="$r"; return 0; }
+  done < <(find "$HOME/.cache/.wasm-pack" -name wasm-bindgen-test-runner -type f 2>/dev/null)
+  return 1
+}
+if ! find_runner; then
   echo "priming the wasm-bindgen $WBG_VER test runner via wasm-pack (one-time; its own driver may fail — that's fine)..."
   wasm-pack test --headless --chrome >/dev/null 2>&1 || true
+  find_runner || true
 fi
-[ -x "$RUNNER" ] || { echo "could not locate wasm-bindgen-test-runner $WBG_VER"; exit 1; }
+[ -n "$RUNNER" ] && [ -x "$RUNNER" ] || { echo "could not locate wasm-bindgen-test-runner $WBG_VER"; exit 1; }
 
 # 4. Start the native signaling server on :9011 for the end-to-end signaling test.
 echo "starting signaling server (riftpipe signal) on :9011..."

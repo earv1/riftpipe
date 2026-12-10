@@ -1,8 +1,7 @@
 // Card modal e2e: a card opens as a wide centred <dialog> (:modal, focus kept inside), Esc,
 // a backdrop click or Back closes it, a drag out of it doesn't, focus returns to the card's
 // title, at phone width it takes the full screen, and a save in flight on close stays in its card.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8168";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -18,7 +17,7 @@ const step = async (name, fn) => {
   }
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const column = (page, name) =>
     page.locator(".column", { has: page.locator(".column-title", { hasText: name }) });

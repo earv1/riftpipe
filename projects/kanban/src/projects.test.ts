@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import {
+  BOARD_FP_PARAM,
   cardKey,
   cardSearch,
+  boardInviteLink,
+  cardShareLink,
   eventInCardScope,
   eventInView,
   eventProject,
   isValidProjectSlug,
+  linkFingerprint,
   parseCardParam,
   parseColumnList,
   parseView,
@@ -14,6 +18,7 @@ import {
   slugifyProjectName,
   unionColumns,
   viewSearch,
+  withoutFingerprint,
 } from "./projects.ts";
 
 Deno.test("slugifyProjectName", () => {
@@ -156,4 +161,56 @@ Deno.test("cardSearch", () => {
 Deno.test("viewSearch keeps the card param", () => {
   assert.equal(viewSearch("?b=a&card=tk_1", { kind: "board", project: "a" }), "?b=a&card=tk_1");
   assert.equal(viewSearch("?view=all&card=a%2Ftk_1", { kind: "all" }), "?view=all&card=a%2Ftk_1");
+});
+
+Deno.test("cardShareLink — ?b=<board>&card=<id> on the app's URL; its query and any fragment (a board link) dropped", () => {
+  assert.equal(cardShareLink("https://riftboard.rat-catfish.ts.net", "riftpipe", "tk_1b2c3d4e"), "https://riftboard.rat-catfish.ts.net/?b=riftpipe&card=tk_1b2c3d4e");
+  assert.equal(cardShareLink("http://127.0.0.1:8167/", "a-b", "tk_00000001"), "http://127.0.0.1:8167/?b=a-b&card=tk_00000001");
+  assert.equal(cardShareLink("https://x.example/app/?b=old&card=tk_00000002#secret", "new", "tk_00000003"), "https://x.example/app/?b=new&card=tk_00000003");
+  // It reads back as the card it names.
+  const link = new URL(cardShareLink("https://x.example/", "riftpipe", "tk_1b2c3d4e"));
+  assert.deepEqual(parseCardParam(link.search), { project: "riftpipe", id: "tk_1b2c3d4e" });
+  assert.equal(link.hash, "");
+});
+
+Deno.test("boardInviteLink / cardShareLink — keep only ?discovery= and ?pkarr= from the app's URL", () => {
+  const app = "http://127.0.0.1:8150/?view=all&discovery=dht&card=x%2Ftk_00000001&pkarr=http%3A%2F%2F127.0.0.1%3A9%2F&transport=ws#old";
+  assert.equal(boardInviteLink(app, "alpha", "LINK"), "http://127.0.0.1:8150/?discovery=dht&pkarr=http%3A%2F%2F127.0.0.1%3A9%2F&b=alpha#LINK");
+  assert.equal(cardShareLink(app, "alpha", "tk_1b2c3d4e"), "http://127.0.0.1:8150/?discovery=dht&pkarr=http%3A%2F%2F127.0.0.1%3A9%2F&b=alpha&card=tk_1b2c3d4e");
+  // Without them: the plain forms.
+  assert.equal(boardInviteLink("https://x.example/app/?b=old&card=tk_00000002#secret", "new", "L"), "https://x.example/app/?b=new#L");
+  const u = new URL(boardInviteLink(app, "alpha", "LINK"));
+  assert.equal(u.searchParams.get("discovery"), "dht");
+  assert.equal(u.searchParams.get("pkarr"), "http://127.0.0.1:9/");
+  for (const k of ["view", "card", "transport"]) assert.equal(u.searchParams.has(k), false, k);
+});
+
+Deno.test("cardShareLink — fp=<fingerprint> between b= and card= when given and well-formed", () => {
+  assert.equal(
+    cardShareLink("https://riftboard.rat-catfish.ts.net", "riftpipe", "tk_1b2c3d4e", "e7c05b0d"),
+    "https://riftboard.rat-catfish.ts.net/?b=riftpipe&fp=e7c05b0d&card=tk_1b2c3d4e",
+  );
+  assert.equal(cardShareLink("https://x.example/", "a", "tk_00000001", null), "https://x.example/?b=a&card=tk_00000001");
+  assert.equal(cardShareLink("https://x.example/", "a", "tk_00000001", "NOTHEX12"), "https://x.example/?b=a&card=tk_00000001");
+  // It reads back: the card, and the fingerprint.
+  const link = new URL(cardShareLink("https://x.example/?fp=00000000", "riftpipe", "tk_1b2c3d4e", "e7c05b0d"));
+  assert.deepEqual(parseCardParam(link.search), { project: "riftpipe", id: "tk_1b2c3d4e" });
+  assert.deepEqual(linkFingerprint(link.search), { kind: "valid", value: "e7c05b0d" });
+  assert.equal(link.searchParams.getAll(BOARD_FP_PARAM).length, 1);
+});
+
+Deno.test("linkFingerprint — absent, one well-formed value, or invalid", () => {
+  assert.deepEqual(linkFingerprint("?b=a"), { kind: "absent" });
+  assert.deepEqual(linkFingerprint("?b=a&fp=e7c05b0d&card=tk_1"), { kind: "valid", value: "e7c05b0d" });
+  for (const param of ["fp", "fp=", "fp=E7C05B0D", "fp=e7c05b0", "fp=e7c05b0d%0A", "fp=e7c05b0d&fp=e7c05b0d"]) {
+    assert.deepEqual(linkFingerprint(`?b=a&${param}`), { kind: "invalid" });
+  }
+});
+
+Deno.test("withoutFingerprint / viewSearch — fp= is dropped", () => {
+  assert.equal(withoutFingerprint("?b=a&fp=e7c05b0d&card=tk_1"), "?b=a&card=tk_1");
+  assert.equal(withoutFingerprint("?fp=e7c05b0d"), "");
+  assert.equal(viewSearch("?b=a&fp=e7c05b0d&card=tk_1", { kind: "board", project: "b" }), "?b=b&card=tk_1");
+  assert.equal(viewSearch("?b=a&fp=e7c05b0d", { kind: "all" }), "?view=all");
+  assert.deepEqual(parseCardParam("?b=alpha&fp=e7c05b0d&card=tk_0a1b2c3d"), { project: "alpha", id: "tk_0a1b2c3d" });
 });

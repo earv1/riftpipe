@@ -5,11 +5,12 @@
 //
 //   board.md                 "# Title", then "- Column" per column (ordered)
 //   tickets/<id>/card.md      "# Card Title\n\n<markdown description>"
-//   tickets/<id>/row.toml     column (str), position (int), done (bool) — per-field merge
+//   tickets/<id>/row.toml     column (str), position (int), done (bool), tag-<name>, assignee (str) — per-field merge
 //                             (riftpipe rows); legacy meta.toml still read
 //   tickets/<id>/comments/<ts>__<author>.md
 //   tickets/<id>/attachments/<name>    binary uploads (a `.png` tile-merges)
 //   tickets/<id>/canvas/<writer>.md    per-writer sketch stroke logs (`canvas.ts`)
+//   archive/<id>/…            an archived card, laid out like tickets/<id>/ (row.toml + archived-at)
 //
 // (This was previously Rust — `kanban-wasm`'s handler.rs/format.rs. It moved here
 // so the wasm bundle stays a generic file-sync library with nothing kanban-
@@ -17,9 +18,11 @@
 //
 // Pure format helpers — parse/serialize the on-disk text (no I/O), a faithful
 // port of the old Rust `format` module. Kept exported so they're unit-testable.
-// No I/O, only pure imports from other no-I/O modules (tags.ts): boardCore.ts (the ops over an
+// No I/O, only pure imports from other no-I/O modules (tags.ts, subtasks.ts): boardCore.ts (the ops over an
 // injected file API) and board.ts (the browser wiring) both build on this.
 import { tagsFromRow } from "./tags.ts";
+import { ASSIGNEE_FIELD } from "./assignee.ts";
+import { subtaskProgress, type SubtaskProgress } from "./subtasks.ts";
 
 export interface Card {
   id: string;
@@ -28,6 +31,23 @@ export interface Card {
   position: number;
   done: boolean;
   tags: string[];
+  /** Who the card is assigned to (`assignee.ts`): a board name, `everyone`, a session name; null = nobody. */
+  assignee: string | null;
+  /** card.md below the title heading (`splitCardMd`): what the board's search matches. */
+  description: string;
+  /** The description's task items (`- [ ]` / `- [x]`): how many are ticked, of how many. */
+  subtasks: SubtaskProgress;
+  /** Doing cards only (`worker.ts`): who picked it up (the author of its newest comment starting
+   *  "started:") and when. Absent elsewhere, or when no comment says so. */
+  worker?: CardWorker;
+}
+/** Who is on a Doing card (`worker.ts`). `who` is the comment file's author (sanitized); times are ISO 8601. */
+export interface CardWorker {
+  who: string;
+  /** When that "started:" comment was written. */
+  startedAt: string;
+  /** That author's newest comment on the card (the "started:" one at the earliest). */
+  lastCommentAt: string;
 }
 export interface Comment {
   id: string;
@@ -38,12 +58,18 @@ export interface Comment {
 export interface Board {
   title: string;
   columns: string[];
+  /** The board's GitHub repo (`owner/name`, from board.md's `repo:` line), or null. */
+  repo: string | null;
   cards: Card[];
   /** Ids of `tickets/<id>/` dirs that hold files but whose `card.md` is DELETED (tombstoned): a
    *  deleted card whose other files a concurrent edit kept (edit beats delete, per file). Shown
    *  for the user to clean up, never swept automatically. A dir whose `card.md` is merely
    *  missing (not tombstoned) is a card still arriving and is not listed. */
   leftovers: string[];
+  /** How many cards the board's archive holds (`archive/<id>/` dirs with a `card.md`). Their ids are
+   *  skipped in `tickets/` (as cards and as leftovers); the cards themselves are read only by
+   *  `listArchive`. */
+  archived: number;
 }
 export interface ProjectInfo {
   slug: string;
@@ -57,12 +83,23 @@ export interface Attachment {
   path: string;
 }
 export interface CardDetail extends Card {
-  description: string;
   comments: Comment[];
   attachments: Attachment[];
 }
 
 export const DEFAULT_COLUMNS = ["Todo", "Doing", "Done"];
+
+/** The board's Done column: the one named "Done" (any case), else the last; undefined when the
+ *  board has no columns. A card is done exactly when it sits there (`isDoneColumn`); the stored
+ *  `done` field follows each move (written so older peers and row queries agree) and is not read. */
+export function doneColumn(columns: string[]): string | undefined {
+  return columns.find((c) => c.toLowerCase() === "done") ?? columns[columns.length - 1];
+}
+
+/** Whether `column` is `columns`' Done column. */
+export function isDoneColumn(columns: string[], column: string): boolean {
+  return column === doneColumn(columns);
+}
 
 /** First markdown `# ` heading, trimmed; `null` if none. */
 export function firstHeading(text: string): string | null {
@@ -76,18 +113,29 @@ export function firstHeading(text: string): string | null {
   return null;
 }
 
-/** Parse `board.md` → title + ordered columns. Robust to a missing/blank file. */
-export function parseBoardMd(text: string): { title: string; columns: string[] } {
+/** A GitHub repository, `owner/name`, as GitHub allows them. */
+export function isValidRepo(s: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/.test(s) && !/\/\.{1,2}$/.test(s);
+}
+
+/** Parse `board.md` → title, ordered columns, and the board's GitHub repo: an optional
+ *  `repo: owner/name` line (null when absent or not a valid repo). Robust to a missing/blank file.
+ *  Every other line is ignored, so older versions skip the `repo:` line. A column listed twice, in any case (two
+ *  devices moved it, or added `review` and `Review`, at once), counts once, as and where it first appears. */
+export function parseBoardMd(text: string): { title: string; columns: string[]; repo: string | null } {
   const title = firstHeading(text) ?? "Board";
   const columns: string[] = [];
+  let repo: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.replace(/\s+$/, "");
     if (line.startsWith("- ")) {
       const c = line.slice(2).trim();
-      if (c) columns.push(c);
+      if (c && !columns.some((k) => k.toLowerCase() === c.toLowerCase())) columns.push(c);
     }
+    const r = /^repo:\s*(\S+)$/.exec(line);
+    if (repo === null && r && isValidRepo(r[1])) repo = r[1];
   }
-  return { title, columns };
+  return { title, columns, repo };
 }
 
 /** Serialize title + columns → `board.md` text. */
@@ -131,11 +179,13 @@ export function appendSection(description: string, text: string, heading?: strin
   return base ? `${base}\n\n${block}` : block;
 }
 
-/** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, three scalar fields. */
-export function parseMeta(text: string): { column: string | null; position: number; done: boolean } {
+/** Parse a card's `row.toml` (or legacy `meta.toml`) — a tiny `key = value` reader, four scalar
+ *  fields (an empty `assignee` reads as null). */
+export function parseMeta(text: string): { column: string | null; position: number; done: boolean; assignee: string | null } {
   let column: string | null = null;
   let position = 0;
   let done = false;
+  let assignee: string | null = null;
   for (const line of text.split("\n")) {
     const idx = line.indexOf("=");
     if (idx < 0) continue;
@@ -149,9 +199,12 @@ export function parseMeta(text: string): { column: string | null; position: numb
       position = Number.isNaN(n) ? 0 : n;
     } else if (k === "done") {
       done = v === "true";
+    } else if (k === ASSIGNEE_FIELD) {
+      const s = unquote(v);
+      assignee = s === "" ? null : s;
     }
   }
-  return { column, position, done };
+  return { column, position, done, assignee };
 }
 
 /** Strip surrounding quotes from a TOML basic string and unescape `\\` / `\"`. */
@@ -172,16 +225,22 @@ function unquote(v: string): string {
   return out;
 }
 
-/** A card from its files' text (defaults for any missing/blank piece). */
-export function cardFromFiles(id: string, cardMdText: string, metaText: string, defaultColumn: string): Card {
+/** A card from its files' text on a board with `columns` (defaults for any missing/blank piece;
+ *  no column = the first). `done` comes from the column (`isDoneColumn`), not the stored flag. */
+export function cardFromFiles(id: string, cardMdText: string, metaText: string, columns: string[]): Card {
   const meta = parseMeta(metaText);
+  const column = meta.column ?? columns[0] ?? "Todo";
+  const { description } = splitCardMd(cardMdText);
   return {
     id,
     title: firstHeading(cardMdText) ?? id,
-    column: meta.column ?? defaultColumn,
+    column,
     position: meta.position,
-    done: meta.done,
+    done: isDoneColumn(columns, column),
     tags: tagsFromRow(metaText),
+    assignee: meta.assignee,
+    description,
+    subtasks: subtaskProgress(description),
   };
 }
 

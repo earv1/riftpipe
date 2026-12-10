@@ -250,7 +250,7 @@ layout a native `riftpipe connect` working copy shows as real files.
 A board's peers (browser tabs and `riftpipe connect` CLIs) share one
 iroh-gossip topic. When one of them reloads or restarts, it comes back as the
 *same* peer on the *same* board: its key and board secret persist (localStorage,
-or `<dir>/.riftpipe-host`), and its per-path sync history persists in the
+or `<dir>/.riftpipe-host`; a CLI joiner's key in `<dir>/.riftpipe-endpoint`), and its per-path sync history persists in the
 never-synced `.riftpipe-sync/` dir and is restored before the mesh starts. A
 restricted peer likewise restores its trust log and verified epoch announces
 (`auth.state`) first, so a revoked device stays revoked. A swarm-wide `Hello` on
@@ -258,7 +258,12 @@ every `NeighborUp` makes a one-sided reconnect pull what the other side has and
 we lack. A neighbor that re-dials us after a same-key restart is swapped in
 silently by iroh-gossip (no NeighborDown/Up on our side); the restarted side's
 `Join` is answered (iroh-gossip ≥ 0.102), so it gets its NeighborUp and sends
-that `Hello`. Policy (backoff, peer book, link state) lives in `core::reconnect`;
+that `Hello`. A host nobody is connected to backs off its re-dials to 5 min (its
+joiners re-dial it every ≤16 s), and the native peer book drops ids unseen for 7
+days. The native book also keeps each direct neighbor's last-known address (relay
++ up to 3 IPs) and seeds the endpoint's address lookup from it on start and on
+each re-dial: a restarted host binds a new port, so its joiners' memory of it is
+stale, but it reaches them at their remembered addresses without n0 DNS. Policy (backoff, peer book, link state) lives in `core::reconnect`;
 both drivers (`src/sync/mesh.rs`, `web/src/gossip.rs`) apply it.
 
 **Anti-entropy.** Between reconnects, any broadcast gossip drops is repaired
@@ -280,7 +285,7 @@ sequenceDiagram
     Note over J,H: synced on the board's topic · each side's PeerBook notes the other
     Note over H: H reloads / restarts — J keeps editing (gap edits)
     Note over H: restore the Syncer from .riftpipe-sync records<br/>(same CRDT history + LWW versions) · same key ⇒ same EndpointId · same secret ⇒ same topic
-    H->>J: subscribe with its PeerBook ⇒ dial J by id
+    H->>J: subscribe with its PeerBook ⇒ dial J at its remembered address
     Note over J: gossip silently swaps in H's new connection<br/>(no NeighborDown/Up on J)
     J->>H: Neighbor (reply to H's Join) ⇒ NeighborUp on H
     H->>J: Hello, swarm-wide (version vectors + LWW inventory) + full_state
@@ -327,10 +332,11 @@ sequenceDiagram
     P->>L: add_endpoint_info(Q's address)
     P->>G: join_peers([Q])
     G->>Q: dial Q via the seeded address
-    Note over P: first tick, then every ~5 min or on an address change
+    Note over P: first tick, then every ~5 min, on an address change, or at once on P's first relay URL
     P->>R: GET, merge self first, prune > 30 min, keep 6, seal, PUT
     P->>R: GET again after 3 s — our entry gone means clobbered, so retry with backoff
     Note over P,G: total neighbor loss (Rejoin due) ⇒ want_peers ⇒ resolve again (≥ 30 s apart)
+    Note over P,R: record lists no peer with a relay URL ⇒ resolve again after 2, 5, 10 s
 ```
 
 ## Multi-board & key stores

@@ -12,7 +12,7 @@ code. (For why not SQLite/cr-sqlite, see
 <board>/                          # one synced tree = one board (e.g. ~/boards/<slug>/)
   riftpipe.toml                   # optional manifest (globs -> algorithm; native folder mode only)
   riftpipe-board.toml             # synced board name (`name = "..."`; generic riftpipe, LWW)
-  board.md                        # columns: names + order, board title (follows riftpipe-board.toml)
+  board.md                        # columns: names + order, board title (follows riftpipe-board.toml), optional `repo: owner/name`
   tickets/
     <ticket-id>/                  # one folder per ticket (card)
       card.md                     # title + markdown description (prose)
@@ -24,6 +24,9 @@ code. (For why not SQLite/cr-sqlite, see
         <whatever>                # arbitrary attached files (a .png tile-merges)
       canvas/
         <writer>.md               # one sketch stroke log per writer (page session)
+  archive/
+    <ticket-id>/                  # an archived card: its tickets/<id>/ folder moved whole
+      card.md, row.toml, …        # row.toml also has archived-at = "<ISO 8601>"
   events/
     <device-id>.jsonl             # the board's history, one log per device
 ```
@@ -68,7 +71,7 @@ They want **opposite** merge behavior, and we already have both algorithms:
 |---|---|---|---|
 | `card.md` | title + description (prose) | **text-crdt** | concurrent edits *merge* char-level |
 | `comments/*.md` | one comment each | **text-crdt** | + each is its own file → **conflict-free** |
-| `row.toml` | scalars: `column`, `position`, `done`, `tag-<name>` (one bool field per tag) | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
+| `row.toml` | scalars: `column`, `position`, `done`, `tag-<name>` (one bool field per tag), `assignee` | **per-field LWW** (riftpipe rows) | char-merging `column="doing"` vs `"todo"` = garbage; want last-writer-wins *per field* |
 | `attachments/*.png` | images | **image** (per-tile LWW) | concurrent edits to different 64×64 tiles both survive |
 | `attachments/**` (other) | binaries/opaque | **rsync** | efficient block transfer |
 | `canvas/<writer>.md` | sketch strokes: header + one JSON record per line | **text-crdt** | one writer per file → appends never race; every peer folds all files in Lamport order |
@@ -123,10 +126,10 @@ read, and is migrated to `row.toml` the first time the card is patched.
 ```toml
 column   = "doing"     # which column this card is in (a "move" edits this)
 position = "an"        # fractional index within the column (ordering)
-done     = false
+done     = false       # follows the column: written on every move (true in the Done column)
 tag-bug  = true        # tags are one bool field per tag: tag-<name> = true
 tag-p1   = true
-assignee = "ann"
+assignee = "riftpipe"  # who should pick it up: a board name, "everyone", or any name (absent = nobody)
 created  = "2026-06-27T10:00:00Z"
 ```
 
@@ -154,12 +157,46 @@ reserved tag: `riftboard create` adds it unless `--groomed` is passed; cards
 made in the web UI get none. Grooming a card removes `ungroomed`, via the
 card view's "Mark groomed" button or `riftboard edit … --groomed`.
 
+## Assignee
+
+`assignee` is one `row.toml` string field: who should pick the card up — a
+board name (a project agent watching that board), `everyone` (anyone free),
+or any other name (a session, a person). A board is named by its synced name
+(`riftpipe-board.toml`'s `name`, the second column of `riftboard boards`), not
+its slug: a slug is this device's own folder name and can differ elsewhere. There is no registry of assignees; the
+name is free text, trimmed with inner whitespace runs as one space, 1–64 chars,
+no control characters (`src/assignee.ts`). Unassigning deletes the field, so a
+card with nobody on it has no `assignee` line. Being one field, it is its own
+LWW register: a concurrent assign on one peer and a move, tag or rename on
+another both survive; two concurrent assigns resolve last-writer-wins.
+One assignee per card, not several (decided for tk_48694ef0): several done
+right would be one field per name (`assignee-<name> = true`, like tags, so
+concurrent adds both survive), and free-text names don't fit a field key the
+way `[a-z0-9-]` tag names do, so it would cost key escaping plus a new picker
+and filter shape. `everyone` already covers "anyone of several".
+Assigning logs `card.assign` (`{ id, assignee }`, `assignee: null` when
+unassigned); a card created with one carries `assignee` in its `card.create`.
+Set it with `riftboard create/edit --assign <name>` / `edit --unassign`, filter
+with `riftboard list --assignee <name>`, or in the card pop-up's Assignee picker
+(it offers `everyone` and the boards on this device, and takes free text).
+
 ## Card membership lives on the card, not the board
 
-`board.md` only defines the **columns** (names + order); it does *not* list which
+`board.md` defines the **columns** (one per `- ` line, in order), the title (`# `),
+and optionally the board's GitHub repo (a `repo: owner/name` line: card markdown
+links `PR #n` and `Code:` commit hashes to it). Every other line is ignored, so
+older versions skip `repo:`. It does *not* list which
 cards are in each column. A column's cards = "every ticket whose `row.toml`
 `column ==` this one, ordered by `position`." This keeps moves isolated to one
 small file and keeps `board.md` quiet (low-conflict).
+
+The web app edits columns by rewriting only the `- ` lines (`src/columnEdit.ts`): a new column goes
+before the Done column, a renamed column's cards get the new `column` in their `row.toml`, and only an
+empty column can be removed. An edit that would change which column is Done (removing or renaming it,
+or, with no column named Done, moving the last one) is refused: that takes editing `board.md` by hand.
+Two devices editing columns at once merge as text; a column listed twice counts once. A card whose
+`row.toml` names a column the board no longer has (another device put it there before a rename or remove
+reached it) shows in the web app's first column, marked, until it is moved; its row is not rewritten.
 
 ## Deletes
 
@@ -182,7 +219,23 @@ still arriving (its other files synced first) and is never listed. Nothing is
 swept automatically: an automatic cascade would undo the concurrent edit that
 just won. Deleting a card or
 a comment asks for confirmation first.
-There is no archive lane or undo.
+There is no undo; to get finished cards off the board, archive them (below).
+
+## Archive
+
+The Done column's "Archive done cards" (and `riftboard archive <board> [<id>]`) moves each Done
+card's folder from `tickets/<id>/` to `archive/<id>/` (other files first, then `row.toml` with
+`archived-at`, `card.md` last; then `tickets/<id>/` is deleted card.md first, row.toml last).
+Nothing is archived automatically; a card is archived exactly when `archive/<id>/card.md` exists,
+so the board lists `archive/` (names only) and skips those ids, and the archive page reads the
+cards only when it opens; an archived card opens read-only in the card pop-up (from the archive
+page or a card link, the same Viewer-mode switch hiding every control); Reopen moves the folder
+back to the bottom of the first column that isn't Done. The late-edit rule (edit-wins) brings a
+late edit back as `tickets/<id>/…`: the board hides it (its id is also under `archive/`), the
+archived card reads through it, and Reopen keeps it; it isn't moved automatically because two
+devices moving it at once would duplicate the text, and a late move (a peer dragging the card out
+of Done while it was archived) is dropped. The known limit: two devices archiving or reopening the
+same card at the same moment can duplicate its text.
 
 ## Conflict semantics users will see
 

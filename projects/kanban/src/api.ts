@@ -12,6 +12,7 @@ import {
   configureIce,
   irohConnect,
   setDiscovery,
+  setIrohNet,
   connectedPeers,
   routingMap,
   deviceId,
@@ -39,6 +40,7 @@ import { logEvent, readEvents } from "./events.ts";
 export * from "./board.ts";
 export * from "./projects.ts";
 export * from "./tags.ts";
+export * from "./assignee.ts";
 // The file-tree change subscription: fires on local writes, remote merges, and
 // sibling-tab edits. The app calls `watch(() => refresh())` once.
 export { watch, read as readFile, write as writeFile, list as listDir, remove as deleteFile, listQuarantine, restoreQuarantine, boardId, readBytes, writeBytes, isFile, linkTopic, ready } from "./fs.ts";
@@ -65,6 +67,7 @@ export function onMeshStatus(cb: (s: MeshStatus) => void): void {
 // pure history helpers (labels, relative time, describe, filters) it's built on.
 export { events as historyEvents, now as historyNow, startHistory } from "./historyStore.ts";
 export * from "./history.ts";
+import { sanitizeMarkdownHtml } from "./sanitize.ts";
 
 // The auth surface, backed entirely by the lib (wasm). Also on window.riftpipe
 // for console use:
@@ -142,6 +145,8 @@ export const auth = {
   claimWithPasskey: () => claimWithPasskey(),
   linkWithPasskey: () => linkWithPasskey(),
   meshStatus: () => meshStatus(),
+  // Whether this browser has a board secret (hosts a board of its own).
+  hostsOwnBoard: () => hostsOwnBoard(),
   // Anti-entropy + outbound-queue counters (diagnostics; see the lib's `meshStats`).
   meshStats: () => JSON.parse(wasmMeshStats()),
   logEvent: (kind: string, data: Record<string, unknown> = {}, project?: string) => logEvent(kind, data, project),
@@ -154,6 +159,8 @@ export const auth = {
   restoreQuarantine: (paths: string[]) => restoreQuarantine(paths),
   walAppend: (p: string, s: string) => walAppend(p, s),
   walEntries: (p: string) => walEntries(p),
+  // The card view's markdown sanitiser, for the e2e (card-markdown.mjs) to probe directly.
+  sanitizeMarkdownHtml: (html: string) => sanitizeMarkdownHtml(html),
 };
 
 // Build-time config (Vite env). Set these for a deployed/cross-network build:
@@ -201,22 +208,20 @@ function signalUrl(): string {
  * so connecting needs no callback; the caller just `watch`es.
  *
  * Default transport is **iroh** — no signaling server, no host you run (traffic
- * rides n0's free relays). The URL hash carries the host's ticket; an empty hash
- * means *this* tab is the host, and we write its ticket into the URL (with
- * `history.replaceState`: no hashchange) so it's shareable. `?transport=ws` (or
+ * rides n0's free relays). `ticket` is the board's link (the app keeps it on the
+ * board list, never in the address bar); an empty `ticket` means *this* tab hosts
+ * (this browser's own board, minting it when there's none). `?transport=ws` (or
  * `VITE_TRANSPORT=ws`) selects the WebSocket-signaling + WebRTC path instead (used
- * by the native bridge). Resolves to whether it connected and, when this tab hosts
- * the board, the ticket it published. `hash` is the URL hash the caller is connecting for
- * (`location.hash` when it started); the ticket is published only while the URL still has it,
- * so a navigation made while this connected isn't overwritten.
+ * by the native bridge; its room id is the URL hash, and `ticket` is unused).
+ * Resolves to whether it connected and, when this tab hosts the board, the ticket
+ * it now answers on (the board's link to share and store).
  */
-export async function connectPeer(hash = location.hash): Promise<{ connected: boolean; hostTicket: string | null }> {
+export async function connectPeer(ticket: string): Promise<{ connected: boolean; hostTicket: string | null }> {
   await ready();
   // The lib nudges the app on every merge via `riftpipe:file-changed`; connect
   // just needs a callback argument, so pass a no-op.
   const noop = () => {};
   if (transport() === "iroh") {
-    const ticket = hash.slice(1);
     // Discovery must be set before the page's endpoint binds (in irohConnect).
     const q = new URLSearchParams(location.search);
     try {
@@ -224,13 +229,17 @@ export async function connectPeer(hash = location.hash): Promise<{ connected: bo
     } catch (e) {
       console.warn("bad discovery config; using n0:", e);
     }
+    // The e2e harness's local relays (e2e/boards.mjs launchBrowser; docs/ci.md → Hermetic network): set before
+    // the app loads, they replace n0's relays and DNS. Unset in a normal page.
+    const net = (globalThis as any).riftpipeIrohNet as { relay?: string; pkarr?: string } | undefined;
+    try {
+      setIrohNet(net?.relay ?? "", net?.pkarr ?? "");
+    } catch (e) {
+      console.warn("bad riftpipeIrohNet; using n0's relays and DNS:", e);
+    }
     try {
       const result = await irohConnect(ticket, noop);
-      // Host: publish the returned ticket to the URL to share.
-      if (typeof result === "string" && result) {
-        if (location.hash === hash) history.replaceState(history.state, "", location.pathname + location.search + "#" + result);
-        return { connected: true, hostTicket: result };
-      }
+      if (typeof result === "string" && result) return { connected: true, hostTicket: result };
       return { connected: true, hostTicket: null };
     } catch (e) {
       console.warn("iroh connect failed; working solo:", e);
@@ -252,7 +261,7 @@ export async function connectPeer(hash = location.hash): Promise<{ connected: bo
   return { connected: true, hostTicket: null };
 }
 
-/** The transport this page connects with: `iroh` (a share ticket in the hash), or `ws` (a
+/** The transport this page connects with: `iroh` (a board link from the board list), or `ws` (a
  *  signaling room id in the hash — the native bridge; no board list). */
 export function transport(): string {
   return env.VITE_TRANSPORT ?? new URLSearchParams(location.search).get("transport") ?? "iroh";
@@ -265,8 +274,8 @@ export function hostsOwnBoard(): boolean {
 
 /**
  * Prepare to host a fresh board: drop the board secret (the next connect with an
- * empty hash mints a new one ⇒ a new topic and a brand-new, unrelated share link)
- * and clear the URL hash. No reload — the caller connects. The iroh identity
+ * empty ticket mints a new one ⇒ a new topic and a brand-new, unrelated share link).
+ * No reload — the caller connects. The iroh identity
  * (`riftpipe:iroh_sk`) is KEPT: every board this browser hosts shares its
  * EndpointId, and the link's address tells host from joiner per board. Each
  * board's files live in their own OPFS directory (keyed by topic), so the new
@@ -284,5 +293,4 @@ export function startNewBoard(): void {
   // owner-only) if this device reopens it with nobody else online. Cost: one
   // small localStorage entry per board ever claimed/joined.
   localStorage.removeItem("riftpipe:trust");
-  history.replaceState(history.state, "", location.pathname + location.search);
 }

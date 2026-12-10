@@ -1,6 +1,6 @@
 // Two real browsers collaborate on a kanban board over **iroh** — no signaling
 // server, no host you run (traffic rides n0's public relays). Browser A opens the
-// app fresh and becomes the host (its ticket lands in the URL hash); browser B
+// app fresh and becomes the host (its ticket is the board link, riftpipe.boardLink()); browser B
 // opens that #ticket link and joins. A card created in A must appear in B.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
@@ -11,16 +11,16 @@ const base = `http://127.0.0.1:${PORT}/`;
 const browser = await chromium.launch();
 let code = 1;
 try {
-  // A: host. Opening with no hash makes this tab the host; its ticket is written
-  // into location.hash for sharing.
+  // A: host. Opening with no hash makes this tab the host; its ticket (the board
+  // link) is what it shares.
   const a = await (await browser.newContext()).newPage();
   a.on("console", (m) => { if (m.type() === "error") console.log("A console:", m.text()); });
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
   console.log("A loaded; waiting for it to host (ticket in URL)...");
-  await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   console.log(`host ticket acquired (${ticket.length} chars)`);
 
   // B: joins via the ticket link.

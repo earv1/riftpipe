@@ -11,8 +11,9 @@ server, no STUN/TURN, no backend. Just publish the page and share a link.
 Already enabled (Source: **GitHub Actions**, set via `gh api … -f
 build_type=workflow` — the UI equivalent is Settings → Pages → Source).
 The workflow `.github/workflows/pages.yml` builds the app's wasm crate
-(`projects/kanban/wasm`, iroh included) + the SolidJS bundle and deploys on
-every push to `main`, plus manual runs via workflow_dispatch. The board lives at `https://earv1.github.io/riftpipe/`.
+(`projects/kanban/wasm`, iroh included) + the SolidJS bundle and deploys it. It runs by hand only,
+from the Actions tab ("Deploy kanban to GitHub Pages" → Run workflow) or `gh workflow run pages.yml`;
+pushing the trunk doesn't deploy. The board lives at `https://earv1.github.io/riftpipe/`.
 
 (The build compiles iroh to WebAssembly, which needs a wasm-capable clang — the
 workflow installs it. Nothing for you to configure.)
@@ -67,5 +68,5 @@ For browser-to-browser sharing you don't need any of this — iroh is the defaul
 
 The owner's homeserver runs the same bundle at `https://riftboard.rat-catfish.ts.net` (tailnet only), next to
 an always-on `riftpipe connect --accept /data/boards --access restricted` host, so the board outlives every
-browser. The image is `deploy/riftboard.Dockerfile`, built and pushed by `deploy/riftboard-build.sh <tag>`;
+browser. The image is `deploy/riftboard.Dockerfile`, built from the gate's artifacts and deployed by `deploy/fastloop.sh` (docs/ci.md);
 operations (link, approving devices, backups) are in the homeserver repo's `docs/riftboard.md`.

@@ -22,7 +22,7 @@ async function host(browser, tag) {
   pg.on("pageerror", (e) => console.log(`${tag} pageerror:`, e.message));
   await pg.goto(base, { waitUntil: "load" });
   await openBoard(pg, { timeout: 20000 });
-  await pg.waitForFunction(() => location.hash.length > 1, null, { timeout: 40000 });
+  await pg.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 40000 });
   return pg;
 }
 
@@ -33,10 +33,10 @@ let code = 1;
 try {
   const r = rnd();
   const a = await host(browser, "A");
-  const ticketA = await a.evaluate(() => location.hash.slice(1));
+  const ticketA = await a.evaluate(() => globalThis.riftpipe.boardLink());
   await addCard(a, "a-own-" + r);
   const c = await host(browser, "C");
-  const ticketC = await c.evaluate(() => location.hash.slice(1));
+  const ticketC = await c.evaluate(() => globalThis.riftpipe.boardLink());
   await addCard(c, "c-card-" + r);
   console.log("A and C each host their own board");
 
@@ -48,6 +48,8 @@ try {
   if (label !== "my-board-2") throw new Error(`the Add-board dialog should propose my-board-2, got ${JSON.stringify(label)}`);
   await a.locator(".add-board-dialog button[type=submit]").click();
   await a.waitForURL(/[?&]b=my-board-2/, { timeout: 20000 });
+  // The pasted link is stored, then dropped from the address bar.
+  if (new URL(a.url()).hash !== "" || a.url().includes(ticketC)) throw new Error(`board C's link left in the URL: ${a.url()}`);
   await a.waitForSelector(`text=c-card-${r}`, { timeout: 45000 });
   await addCard(a, "a-in-c-" + r);
   await c.waitForSelector(`text=a-in-c-${r}`, { timeout: 45000 });
@@ -55,7 +57,9 @@ try {
 
   // A → back to board A, same tab, from the switcher.
   await a.selectOption(".board-select", "b:my-board");
-  await a.waitForURL((u) => u.hash === "#" + ticketA, { timeout: 20000 });
+  await a.waitForURL(/[?&]b=my-board(&|$)/, { timeout: 20000 });
+  await a.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticketA, { timeout: 20000 });
+  if (new URL(a.url()).hash !== "") throw new Error(`a board link in the URL: ${a.url()}`);
   await a.waitForSelector(`text=a-own-${r}`, { timeout: 30000 });
   await a.waitForTimeout(3000);
   const leaked = await a.locator(`text=c-card-${r}`).count();

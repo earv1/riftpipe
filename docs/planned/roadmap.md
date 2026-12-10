@@ -106,12 +106,18 @@ sense to do it, not strict priority.
     switch drops the old `GossipTreeSync` (stop channel → topic left) and
     re-subscribes on the same `Node`, so the key is never rebound in-tab.
   - *Backoff rejoin (D2):* `core::reconnect::Rejoin` (1 s doubling to 16 s, reset on
-    any neighbor, `online` ⇒ retry now) re-dials the bootstrap plus a persisted
+    any neighbor or a peer-book change, `online` ⇒ retry now) re-dials the bootstrap plus a persisted
     **PeerBook** (≤16 recently seen ids per board: `<dir>/.riftpipe-peers`,
-    localStorage `riftpipe:peers:<topic>`).
+    localStorage `riftpipe:peers:<topic>`). A native host nobody is connected to
+    backs off to 5 min (its joiners dial it; `ticket-peer-idle.md` step 3); the
+    native book records last-seen times and drops ids unseen for
+    `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7); a native joiner keeps its endpoint
+    key in `<dir>/.riftpipe-endpoint`, so its id survives restarts.
   - *Host finds its joiners (D3):* a restarted host dials its PeerBook at subscribe
-    time, and every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided
-    reconnect still pulls the other side's gap edits.
+    time — natively at each joiner's last-known address (relay + up to 3 IPs, kept in
+    the book and seeded into the address lookup), so no n0 DNS lookup is needed — and
+    every `NeighborUp` also sends a `SyncMsg::Hello`, so a one-sided reconnect still
+    pulls the other side's gap edits.
   - *Swapped-connection re-Join (removed):* up to iroh-gossip 0.101 a peer that
     restarted under the same key and re-dialed within the QUIC idle timeout never
     got a NeighborUp: gossip swapped the connection in silently, and a stale
@@ -371,11 +377,20 @@ over riftpipe's wasm file API). What remains:
   the transport never reports a close, and every heartbeat (5s) opens with a
   `Version` frame so an idle-but-alive, empty workspace still proves it's
   there. The WebRTC transport also now surfaces death directly: a data
-  channel's `on_close` and the peer connection reaching
+  channel's close (`DataChannelEvent::OnClose`) and the peer connection reaching
   Failed/Closed both latch recv to end in `None` (link EOF), and ICE
   timeouts are tightened (disconnected 3s / failed 7s / keepalive 1s, down
   from webrtc-rs's 5s/25s/2s defaults) so a vanished direct peer is detected
-  faster at the transport layer too.
+  faster at the transport layer too. The transport is on webrtc-rs 0.21.3
+  (tk_96205e6e, up from 0.17.3, whose DTLS/SCTP setup stalled after ICE in
+  ~1/3,500 connects). Its driver sends the SCTP INIT and the channel's DCEP
+  open only at its next wake, which after ICE connects is the 1 s keep-alive
+  tick (webrtc-rs #986, no upstream fix yet), so the channel opened ~2.2 s
+  into a connect. `net::webrtc` now wakes the driver every 5 ms from ICE
+  connected until the channel opens (tk_adb7834f): over 1,000 connects on hal
+  the channel opens at p50 0.30 s (was 2.26 s), ~10 ms after DTLS connects.
+  A connect that still has no open channel 15 s after ICE
+  connected fails, naming the ICE/DTLS/SCTP states (`CHANNEL_OPEN_DEADLINE`).
 - **Folder deletes sync** — *done.* `riftpipe_core::sync::SyncMsg` gained an
   APPENDED `StratDelete { path, ids, seen }` variant (wire index 7;
   `PROTOCOL_VERSION` 3 → 4 — one bump shared with the epoch-key mesh seal —

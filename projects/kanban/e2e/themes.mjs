@@ -1,8 +1,7 @@
 // Theme switcher e2e: default is System (Classic in light, Graphite & Ice in dark), the topbar
 // select changes it, it is saved per device (localStorage, survives a reload, not shared with a
 // fresh context), and it reaches the card modal too.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8171";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -18,7 +17,7 @@ const step = async (name, fn) => {
   }
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const column = (page, name) =>
     page.locator(".column", { has: page.locator(".column-title", { hasText: name }) });

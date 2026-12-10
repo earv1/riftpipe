@@ -1,0 +1,24 @@
+# Test tiers (docs/ci.md). `cargo nextest run` = the gate's set minus quarantine; deploy/ci/gate.sh adds the
+# quarantine exclusion (deploy/ci/quarantine.sh rust-filter); deploy/ci/periodic.sh runs everything with
+# --ignore-default-filter --run-ignored all.
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 8 }
+fail-fast = false
+# Periodic-only: the 10 slow anti-entropy sims (> 40 s each on hal) and the two tests that need n0's public relays/DNS.
+default-filter = "not ((binary_id(=riftpipe-core::anti_entropy_sim) and test(/^(hellos_during_sustained_activity_are_bounded|control_without_anti_entropy_tail_loss_persists|lazy_edges_still_converge|lazy_isolated_peer_converges|lossy_burst_converges_within_k_rounds|lossy_delete_recreate_delete_ends_deleted|lossy_deletes_converge_and_go_silent|lossy_edits_overtaken_by_their_delete_end_deleted|wal_catch_up_larger_than_the_queue_converges|shedding_queues_still_converge)$/)) or (binary_id(=riftpipe::networking) and test(=capability_negotiation_over_real_iroh)) or (binary_id(=riftpipe::mesh) and test(=mesh_host_restart_resyncs_gap_edits_with_n0_discovery)))"
+
+# The gate (deploy/ci/gate.sh): one retry absorbs a load flake, and the gate reports it (FLAKY) so it gets
+# quarantined; 6 threads leave room for the gate's other two lanes on hal's 8 CPUs.
+[profile.gate]
+retries = 1
+test-threads = 6
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+# The periodic tier (deploy/ci/periodic.sh): no retries (a flake must show), JUnit for deploy/ci/periodic-status.sh.
+[profile.periodic]
+retries = 0
+test-threads = "num-cpus"
+
+[profile.periodic.junit]
+path = "junit.xml"

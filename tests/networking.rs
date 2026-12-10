@@ -36,9 +36,12 @@ const BUDGET: Duration = Duration::from_secs(60);
 /// Capability negotiation runs over the real iroh link and both ends agree: two
 /// native peers pick WebRTC, with exactly one designated as the offerer.
 ///
-/// Rides the real n0 relay, which occasionally severs a fresh stream mid-caps
-/// ("peer sent no capabilities") — so the whole connect→auth→caps sequence
-/// retries with fresh endpoints up to 3 times before the test fails.
+/// Each side keeps its link until both sides have their outcome: dropping the
+/// last handle closes the QUIC connection at once, discarding sent-but-undelivered
+/// data, so a side that finished first used to cut off its own caps on their way
+/// to the slower side ("peer sent no capabilities"; riftpipe tk_f3dc488f).
+/// The whole connect→auth→caps sequence still retries with fresh endpoints up to
+/// 3 times, for a bad window on the real n0 relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn capability_negotiation_over_real_iroh() {
     type Outcome = riftpipe::net::negotiate::Outcome;
@@ -49,19 +52,24 @@ async fn capability_negotiation_over_real_iroh() {
         let _ = tokio::time::timeout(Duration::from_secs(10), client.online()).await;
         let addr = local_addr(&server).await;
 
-        // Each side: connect/accept → auth → caps, as one concurrent sequence.
+        // Each side: connect/accept → auth → caps, as one concurrent sequence. Each
+        // returns its link with the outcome, so neither closes the connection
+        // before the other has read its caps.
         let server_side = async {
             let mut la = accept_link(&server).await.map_err(|e| e.to_string())?;
             authenticate(&mut la, &SECRET).await.map_err(|e| e.to_string())?;
-            exchange_caps(&mut la, &Caps::native()).await.map_err(|e| e.to_string())
+            let outcome = exchange_caps(&mut la, &Caps::native()).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((outcome, la))
         };
         let client_side = async {
             let mut lb = connect_link(&client, addr).await.map_err(|e| e.to_string())?;
             authenticate(&mut lb, &SECRET).await.map_err(|e| e.to_string())?;
-            exchange_caps(&mut lb, &Caps::native()).await.map_err(|e| e.to_string())
+            let outcome = exchange_caps(&mut lb, &Caps::native()).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((outcome, lb))
         };
-        let (oa, ob) = tokio::join!(server_side, client_side);
-        Ok((oa?, ob?))
+        let (sa, sb) = tokio::join!(server_side, client_side);
+        let ((oa, _la), (ob, _lb)) = (sa?, sb?);
+        Ok((oa, ob))
     }
 
     let (oa, ob) = tokio::time::timeout(BUDGET, async {
@@ -232,7 +240,7 @@ async fn tree_sync_over_real_iroh_converges() {
 /// to a native peer the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_peers_bridge_via_signaling_server() {
-    use riftpipe::net::webrtc::connect_via_signaling;
+    use riftpipe::net::webrtc::{connect_via_signaling_with_phases, SignalingPhases};
     use riftpipe::net::Link;
     use tokio::net::TcpListener;
 
@@ -242,11 +250,19 @@ async fn native_peers_bridge_via_signaling_server() {
     let url = format!("ws://{addr}/");
     let room = "native-bridge-it";
 
-    let (ra, rb) = tokio::time::timeout(BUDGET, async {
-        tokio::join!(connect_via_signaling(&url, room), connect_via_signaling(&url, room))
+    // On a timeout, the phases say where each peer stalled (signaling, ICE, or DTLS/SCTP).
+    let start = std::time::Instant::now();
+    let (pa, pb) = (SignalingPhases::default(), SignalingPhases::default());
+    let connected = tokio::time::timeout(BUDGET, async {
+        tokio::join!(
+            connect_via_signaling_with_phases(&url, room, &pa),
+            connect_via_signaling_with_phases(&url, room, &pb)
+        )
     })
-    .await
-    .expect("connect via signaling within budget");
+    .await;
+    let phases = format!("peer A: {}\npeer B: {}", pa.report(start), pb.report(start));
+    eprintln!("{phases}");
+    let (ra, rb) = connected.unwrap_or_else(|_| panic!("connect via signaling within budget\n{phases}"));
     let (mut la, mut lb) = (ra.expect("peer A"), rb.expect("peer B"));
 
     la.send(b"native over signaling".to_vec()).await.unwrap();

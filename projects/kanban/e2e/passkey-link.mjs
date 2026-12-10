@@ -76,8 +76,8 @@ try {
   const va = await addAuthenticator(a);
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => location.hash.length > 1, { timeout: 40000 });
-  const ticket = await a.evaluate(() => location.hash.slice(1));
+  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
   console.log(`A hosting (${ticket.length}-char ticket)`);
   if (!(await a.evaluate(() => window.riftpipe.passkeySupported()))) fail("passkeys should be supported on http://localhost");
 
