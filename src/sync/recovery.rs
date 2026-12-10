@@ -522,13 +522,9 @@ impl TextRecovery {
                     if projection.is_some() {
                         remove_orphan_stage(full, p.id())?;
                     }
-                    // An active cut not advanced by this intent may have landed after Plan.
-                    // Keep the checkout reserved across this Finish until a checked rescan.
-                    if state.cuts().iter().any(|(device, cut)| {
-                        intent.cut_updates().get(device).is_none_or(|update| update.revoke_id != cut.revoke_id)
-                    }) {
-                        self.set_cut_reconciliation(records, path, true)?;
-                    }
+                    // A revoke may snapshot the old committed view after an ambiguous
+                    // Finish. Hold even without cuts until import and reconciliation.
+                    self.set_cut_reconciliation(records, path, true)?;
                     state.finish(path, intent.id(), p.id(), &record).map_err(storage_error)?;
                     save(records, state)?;
                     self.checkpoint(path, Barrier::Finished)?;

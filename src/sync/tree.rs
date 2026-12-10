@@ -6438,4 +6438,31 @@ mod tests {
         b.recover_auth(&d).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    #[test]
+    fn recovery_native_ambiguous_finish_then_revoke_blocks_namespace_switch() {
+        let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("ambiguous-finish-then-revoke");
+        let path = "card.md";
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+        founder.text.faults.insert((path.into(), Barrier::Finished));
+        for msg in save_text(&mut revokee, &dc, "world\n") {
+            founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+        }
+        let state = founder.load_recovery(&df).unwrap();
+        assert!(state.text_intents().is_empty() && state.cuts().is_empty());
+        assert_eq!(std::fs::read_to_string(df.join(path)).unwrap(), "world\n");
+        assert!(founder.text_busy(path));
+        assert!(!founder.revoke_device(removed, &df).is_empty());
+        assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.is_empty());
+        drop(founder);
+        let mut link = TreePeer::new();
+        let error = link.lock_recovery_namespace(&df).expect_err("unimported Finish must survive the later revoke");
+        assert!(error.to_string().contains(path));
+        drop(link);
+        let fresh = restart_founder(&df);
+        assert_eq!(assert_text_record(&df, &[]), "hello world\n");
+        drop(fresh);
+        for d in [df, dm, dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
 }
