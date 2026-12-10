@@ -1667,8 +1667,6 @@ impl Syncer {
             Some(bytes.clone())
         } else if let Some(text) = self.wal_text(path) {
             Some(text.into_bytes())
-        } else if is_text_path(path) && self.superseded.get(path).is_some_and(|ids| !ids.is_empty()) {
-            None // committed standalone Restore: no file, no Delete to publish
         } else {
             return Applied::default();
         };
@@ -2272,7 +2270,11 @@ impl Syncer {
             return Err("invalid recovery text path".into());
         }
         let original = self.durable(path);
-        let tracked = original.is_some() || self.past.contains_key(path) || self.superseded.contains_key(path);
+        // Resolved Restore history is metadata, not a live text checkout or active tomb.
+        let empty_file_allowed = match &original {
+            Some(record) => recovery::is_restore_metadata(record),
+            None => !self.past.contains_key(path) && !self.superseded.contains_key(path),
+        };
         let agent = if matches!(input, DraftTextInput::LocalSnapshot(_) | DraftTextInput::SavedSnapshot(_))
             && self.tombs.contains_key(path)
         {
@@ -2289,8 +2291,8 @@ impl Syncer {
             VisibleBase::Present { .. } => {
                 scratch.visible_doc_frontier(path, &visible)?;
             }
-            VisibleBase::EmptyUntracked if tracked => {
-                return Err("an untracked empty file cannot cover committed text or tomb history".into());
+            VisibleBase::EmptyUntracked if !empty_file_allowed => {
+                return Err("an untracked empty file cannot cover live text or an active tomb".into());
             }
             VisibleBase::Missing if scratch.docs.contains_key(path) => {
                 return Err("live text record has no proven installed checkout".into());
@@ -2314,8 +2316,8 @@ impl Syncer {
             }
             DraftTextInput::LocalSnapshot(text) | DraftTextInput::SavedSnapshot(text) => {
                 if text.is_empty() && !matches!(visible, VisibleBase::Present { .. }) {
-                    if tracked {
-                        return Err("an untracked empty save cannot replace committed tomb history".into());
+                    if !empty_file_allowed {
+                        return Err("an untracked empty save cannot replace live text or an active tomb".into());
                     }
                     return Ok(
                         if matches!(input, DraftTextInput::LocalSnapshot(_)) && matches!(visible, VisibleBase::Missing)

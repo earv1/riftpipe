@@ -108,41 +108,44 @@ impl MeshText {
         if self.session.strong_count() == 0 {
             return Ok(!remove || removed);
         }
-        let (record, mut replies, resync, saved, reflect_sibling) = match outcome {
-            TextOutcome::Committed {
-                record,
-                notify: land,
-                resync,
-                observe_again,
-            } => {
-                if !local && !observe_again {
-                    notify.push(Delivery::Text(land));
+        let (record, mut replies, resync, saved, reflect_sibling, scan_after_restore) =
+            match outcome {
+                TextOutcome::Committed {
+                    record,
+                    notify: land,
+                    resync,
+                    observe_again,
+                } => {
+                    let metadata_only = land.is_none();
+                    if !local && !observe_again {
+                        notify.extend(land.map(Delivery::Text));
+                    }
+                    (
+                        Some(record),
+                        Vec::new(),
+                        resync || was_blocked,
+                        !remove || removed,
+                        false,
+                        metadata_only,
+                    )
                 }
-                (
-                    Some(record),
-                    Vec::new(),
-                    resync || was_blocked,
-                    !remove || removed,
-                    false,
-                )
-            }
-            TextOutcome::NoChange {
-                record,
-                replies,
-                saved,
-                pending,
-            } => {
-                if pending {
+                TextOutcome::NoChange {
+                    record,
+                    replies,
+                    saved,
+                    pending,
+                } => {
+                    if pending {
+                        self.work.borrow_mut().retry.insert(path.to_owned());
+                        return Ok(saved);
+                    }
+                    (record, replies, was_blocked, saved, !local, false)
+                }
+                TextOutcome::Blocked(e) => {
                     self.work.borrow_mut().retry.insert(path.to_owned());
-                    return Ok(saved);
+                    return Err(storage_error(&e));
                 }
-                (record, replies, was_blocked, saved, !local)
-            }
-            TextOutcome::Blocked(e) => {
-                self.work.borrow_mut().retry.insert(path.to_owned());
-                return Err(storage_error(&e));
-            }
-        };
+            };
         let changed_record = if let Some(record) = record {
             let mut sy = self.sy.borrow_mut();
             let changed = sy.durable(path).as_ref() != Some(&record);
@@ -160,6 +163,11 @@ impl MeshText {
             false
         };
         self.work.borrow_mut().retry.remove(path);
+        if scan_after_restore {
+            // Finish is durable and the untombing record is live. Only now may
+            // we interpret a file that survived or appeared during Restore.
+            Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
+        }
         if changed_record && reflect_sibling {
             if let Some(change) = self.sy.borrow().current_path_write(path).change {
                 notify.push(Delivery::Text(change));
@@ -654,6 +662,89 @@ mod tests {
         message.path() == Some(CARD)
             || matches!(message, SyncMsg::Hello { versions, lww_versions }
             if versions.iter().any(|(path, _)| path == CARD) || lww_versions.iter().any(|(path, _)| path == CARD))
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_restore_keeps_empty_checkout_and_history() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let device = key.id();
+        let mut receiver = Syncer::new(device_gossip_agent(&key));
+        receiver.local_text(CARD, OLD).unwrap();
+        let mut peer = Syncer::new("peer");
+        peer.receive(delta(&receiver));
+        peer.receive(receiver.local_delete(CARD).unwrap());
+        peer.local_text(CARD, "recreated\n").unwrap();
+        let restore = peer
+            .current_path_reply(CARD)
+            .into_iter()
+            .find(|m| matches!(m, SyncMsg::Restore { .. }))
+            .unwrap();
+        let tomb = receiver.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(lock.read_visible_text(device, CARD).await?.is_none());
+            opfs::write_record_checked(&topic, &tomb).await
+        })
+        .await
+        .unwrap();
+        let tab = Tab::new(topic, key, receiver);
+        stop_after(topic, CARD, TextBarrier::Record);
+        tab.event(Some(restore), Publish::None).await;
+        assert!(tab.lane.sy.borrow().is_tombstoned(CARD));
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(lock
+                .load_or_new(device)
+                .await?
+                .text_intents()
+                .contains_key(CARD));
+            opfs::write_text_path_checked(&topic, CARD, "").await
+        })
+        .await
+        .unwrap();
+        tab.lane.clone().retry(false).await;
+        assert!(!tab.lane.sy.borrow().is_tombstoned(CARD));
+        assert!(
+            tab.changes.borrow().is_empty(),
+            "Restore did not install or remove a file"
+        );
+        let metadata = tab.lane.sy.borrow().durable(CARD).unwrap();
+        assert!(
+            matches!(&metadata.kind, DurableKind::TextReborn { ops, superseded, .. }
+            if ops.is_empty() && !superseded.is_empty())
+        );
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found(String::new())
+        );
+
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Remove)
+            .await
+            .unwrap());
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Missing
+        );
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save(String::new()))
+            .await
+            .unwrap());
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found(String::new())
+        );
+        assert_eq!(
+            opfs::read_record_checked(&topic, CARD).await,
+            Lookup::Found(metadata)
+        );
+        assert!(tab
+            .drain()
+            .into_iter()
+            .all(|m| !matches!(m, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. })));
     }
 
     #[wasm_bindgen_test]

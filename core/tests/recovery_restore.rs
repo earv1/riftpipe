@@ -134,24 +134,29 @@ mod journal {
                         assert_eq!(p.after(), &VisibleBase::Missing);
                         assert_eq!(intent.checkout(p.after(), &record).unwrap(), None);
                     }
-                    let guard = ();
-                    let fence = ReadyFence::new(&guard);
-                    let TextEffect::MarkReady(before) =
-                        next_text_effect(Some(intent), Lookup::Found(record.clone()), None, Some((&observed, &fence)))
-                    else {
-                        panic!("expected the checked before checkout");
-                    };
-                    journal
-                        .ready(PATH, id, revision, ReadyAck { record: &record, native_parent: None, before })
-                        .unwrap();
-                    journal
-                        .visible(
-                            PATH,
-                            id,
-                            revision,
-                            VisibleAck { record: &record, witness: ProjectionWitness::Installed },
-                        )
-                        .unwrap();
+                    if next_text_effect(Some(intent), Lookup::Found(record.clone()), None, None) != TextEffect::Finish {
+                        let guard = ();
+                        let fence = ReadyFence::new(&guard);
+                        let TextEffect::MarkReady(before) = next_text_effect(
+                            Some(intent),
+                            Lookup::Found(record.clone()),
+                            None,
+                            Some((&observed, &fence)),
+                        ) else {
+                            panic!("expected the checked before checkout");
+                        };
+                        journal
+                            .ready(PATH, id, revision, ReadyAck { record: &record, native_parent: None, before })
+                            .unwrap();
+                        journal
+                            .visible(
+                                PATH,
+                                id,
+                                revision,
+                                VisibleAck { record: &record, witness: ProjectionWitness::Installed },
+                            )
+                            .unwrap();
+                    }
                     journal.finish(PATH, id, revision, &record).unwrap();
                     let mut reopened = Syncer::new(self.syncer.agent());
                     reopened.import_committed_text(&record).unwrap();
@@ -164,6 +169,170 @@ mod journal {
         }
     }
 
+    fn plan_restore(syncer: &Syncer, restore: SyncMsg) -> RecoveryState {
+        let TextDraft::Planned(intent) = syncer
+            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), &BTreeMap::new(), false, [6; 16])
+            .unwrap()
+        else {
+            panic!("expected a standalone Restore plan");
+        };
+        let mut journal = RecoveryState::new([4; 32], [5; 32]);
+        journal.plan(*intent).unwrap();
+        journal
+    }
+
+    fn finish_restore_racing_checkout(initial_file: Option<&str>, final_file: Option<&str>) {
+        let (mut plain, mut a, _) = deleted();
+        let (restore, _) = rebirth(&plain, &mut a);
+        let (mut journaled, _, _) = deleted();
+        let mut journal = plan_restore(&journaled, copy_msg(&restore));
+        let lookup = |file: Option<&str>| file.map_or(Lookup::Missing, |s| Lookup::Found(s.into()));
+        let to_stage = |observed| {
+            stage_text(&journal.text_intents()[PATH], observed, [7; 16], journaled.agent())
+                .expect("standalone Restore stages without importing or rejecting the user's file")
+        };
+        let p = to_stage(lookup(initial_file));
+        let (id, revision, record) = ([6; 16], p.id(), p.candidate().clone());
+        journal.stage(PATH, id, p).unwrap();
+        let mut journal = RecoveryState::decode(&journal.encode(), &[4; 32], &[5; 32]).unwrap();
+        let intent = &journal.text_intents()[PATH];
+        let (tomb, _, _) = deleted();
+        assert_eq!(
+            next_text_effect(Some(intent), Lookup::Found(tomb.durable(PATH).unwrap()), None, None),
+            TextEffect::WriteRecord
+        );
+        assert!(journal.finish(PATH, id, revision, &tomb.durable(PATH).unwrap()).is_err());
+
+        let ordinary = plain.receive(restore);
+        assert!(ordinary.change.is_none() && ordinary.replies.is_empty());
+        assert!(!plain.is_tombstoned(PATH));
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
+        let observed = lookup(final_file);
+        let effect = next_text_effect(
+            Some(&journal.text_intents()[PATH]),
+            Lookup::Found(record.clone()),
+            None,
+            Some((&observed, &fence)),
+        );
+        assert_eq!(effect, TextEffect::Finish, "Restore must finish without touching the latest checkout");
+        journal.finish(PATH, id, revision, &record).unwrap();
+        assert!(journal.text_intents().is_empty(), "Restore no longer blocks this path");
+        journaled.import_committed_text(&record).unwrap();
+        assert!(!journaled.is_tombstoned(PATH));
+        let applied = journaled.current_path_write(PATH);
+        assert!(
+            applied.change.is_none() && applied.replies.is_empty(),
+            "Restore neither writes nor deletes the user's file"
+        );
+        assert!(journaled.current_path_reply(PATH).is_empty());
+
+        // The latest observation now chooses the ordinary local edit, not part of Restore.
+        if let Some(saved) = final_file {
+            plain.local_text(PATH, saved).unwrap();
+            let TextDraft::Planned(saved_intent) = journaled
+                .draft_text(
+                    PATH,
+                    VisibleBase::Missing,
+                    DraftTextInput::SavedSnapshot(saved),
+                    &BTreeMap::new(),
+                    false,
+                    [8; 16],
+                )
+                .unwrap()
+            else {
+                panic!("the later save should plan as a normal edit");
+            };
+            journaled.import_committed_text(saved_intent.initial()).unwrap();
+            assert_eq!(text(&journaled), text(&plain));
+        } else {
+            assert!(plain.local_delete(PATH).is_none());
+            assert!(matches!(journaled.draft_text(PATH, VisibleBase::Missing, DraftTextInput::SavedDelete,
+                &BTreeMap::new(), false, [8; 16]).unwrap(), TextDraft::Unchanged { replies } if replies.is_empty()));
+        }
+    }
+
+    #[test]
+    fn restore_finishes_when_a_user_creates_the_file_after_staging() {
+        finish_restore_racing_checkout(None, Some("my new content"));
+    }
+
+    #[test]
+    fn restore_finishes_when_a_user_deletes_the_file_while_pending() {
+        finish_restore_racing_checkout(Some("transient local file"), None);
+    }
+
+    #[test]
+    fn committed_restore_allows_file_only_empty_create() {
+        let (mut plain, mut a, _) = deleted();
+        let (restore, _) = rebirth(&plain, &mut a);
+        let (journaled, _, _) = deleted();
+        let mut journaled = Receiver::new(journaled);
+        journaled.receive(copy_msg(&restore));
+        assert!(plain.receive(restore).change.is_none());
+        assert!(plain.local_text(PATH, "").is_none() && !plain.is_tombstoned(PATH));
+        let record = journaled.syncer.durable(PATH).unwrap();
+        let draft = journaled.syncer.draft_text(
+            PATH,
+            VisibleBase::Missing,
+            DraftTextInput::LocalSnapshot(""),
+            &BTreeMap::new(),
+            false,
+            [8; 16],
+        );
+        assert!(matches!(draft, Ok(TextDraft::CreateUntrackedEmpty)), "zero-byte create after Restore is file-only");
+        assert_eq!(journaled.syncer.durable(PATH), Some(record));
+        assert!(journaled.syncer.current_path_reply(PATH).is_empty());
+    }
+
+    #[test]
+    fn committed_restore_accepts_checked_empty_file_and_retains_history() {
+        let (rx, mut a, _) = deleted();
+        let (restore, _) = rebirth(&rx, &mut a);
+        let mut rx = Receiver::new(rx);
+        rx.receive(restore);
+        let record = rx.syncer.durable(PATH).unwrap();
+        for input in [DraftTextInput::StartupScan, DraftTextInput::SavedSnapshot("")] {
+            let draft =
+                rx.syncer.draft_text(PATH, VisibleBase::EmptyUntracked, input, &BTreeMap::new(), false, [8; 16]);
+            assert!(
+                matches!(draft, Ok(TextDraft::Unchanged { replies }) if replies.is_empty()),
+                "a checked zero-byte file neither blocks nor produces ops after Restore"
+            );
+        }
+        assert!(matches!(
+            rx.syncer.draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::LocalDelete,
+                &BTreeMap::new(),
+                false,
+                [8; 16]
+            ),
+            Ok(TextDraft::RemoveUntrackedEmpty)
+        ));
+        assert_eq!(rx.syncer.durable(PATH).as_ref(), Some(&record));
+        assert!(rx.syncer.current_path_reply(PATH).is_empty());
+        let TextDraft::Planned(intent) = rx
+            .syncer
+            .draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::LocalSnapshot("first insert"),
+                &BTreeMap::new(),
+                false,
+                [8; 16],
+            )
+            .unwrap()
+        else {
+            panic!("typing into a checked empty file after Restore should plan an insert");
+        };
+        let p = stage_text(&intent, Lookup::Found(String::new()), [9; 16], rx.syncer.agent()).unwrap();
+        assert!(matches!((&record.kind, &p.candidate().kind),
+            (DurableKind::TextReborn { superseded, past, .. }, DurableKind::TextReborn { ops, superseded: kept, past: kept_past })
+                if !ops.is_empty() && superseded == kept && past == kept_past));
+        assert_eq!(intent.checkout(p.after(), p.candidate()).unwrap().as_deref(), Some("first insert"));
+    }
     #[test]
     fn restore_stands_alone_before_same_signer_echo() {
         let (rx, mut a, _) = deleted();

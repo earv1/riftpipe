@@ -301,7 +301,7 @@ use riftpipe_core::{
         ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck, ReadyFence,
         TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
     },
-    sync::{Change, DurablePath, SyncMsg, Syncer},
+    sync::{Change, DurableKind, DurablePath, SyncMsg, Syncer},
 };
 
 pub(crate) enum TextInput {
@@ -318,7 +318,7 @@ pub(crate) enum TextInput {
 pub(crate) enum TextOutcome {
     Committed {
         record: DurablePath,
-        notify: Change,
+        notify: Option<Change>,
         resync: bool,
         observe_again: bool,
     },
@@ -341,6 +341,11 @@ fn observed_text(observed: Lookup<String>) -> Result<Option<String>, JsValue> {
         Lookup::Missing => Ok(None),
         Lookup::Unreadable(e) => Err(error(&e)),
     }
+}
+
+fn standalone_restore(record: &DurablePath) -> bool {
+    // The executor only uses this after core validated the record or journal.
+    matches!(&record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())
 }
 
 fn checked_record(record: Lookup<DurablePath>) -> Result<Option<DurablePath>, JsValue> {
@@ -386,7 +391,8 @@ impl RecoveryLock {
         }
         let state = self.load_or_new(device).await?;
         if let Some(intent) = state.text_intents().get(path) {
-            if matches!(input, TextInput::Save(_) | TextInput::Remove) {
+            let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
+            if local && !standalone_restore(intent.initial()) {
                 let base = self.fence_producer(device, path, intent).await?;
                 if base == VisibleBase::Missing && matches!(input, TextInput::Save(_)) {
                     return Err(error("recovery file is not installed yet"));
@@ -394,6 +400,9 @@ impl RecoveryLock {
                 return self.save_while_pending(path, input).await;
             }
             if let Some(mut committed) = self.resume_intent(device, writer, path).await? {
+                if local {
+                    return Box::pin(self.run_text(device, writer, path, input, lease)).await;
+                }
                 if let TextOutcome::Committed { resync, .. } = &mut committed {
                     *resync = true;
                 }
@@ -414,7 +423,7 @@ impl RecoveryLock {
             scratch.import_committed_text(record).map_err(error)?;
         }
         let mut base = scratch.committed_text_base(path);
-        if record.is_none() && observed.as_deref() == Some("") {
+        if record.as_ref().is_none_or(standalone_restore) && observed.as_deref() == Some("") {
             base = VisibleBase::EmptyUntracked;
         }
         let projected = match scratch.current_path_write(path).change {
@@ -509,11 +518,11 @@ impl RecoveryLock {
             TextDraft::Unchanged { .. } => Ok(None),
             TextDraft::CreateUntrackedEmpty => {
                 opfs::write_text_path_checked(&self.topic, path, "").await?;
-                Ok(Some(no_change(None, true)))
+                Ok(Some(no_change(scratch.durable(path), true)))
             }
             TextDraft::RemoveUntrackedEmpty => {
                 let removed = opfs::remove_text_path_checked(&self.topic, path).await?;
-                Ok(Some(no_change(None, removed)))
+                Ok(Some(no_change(scratch.durable(path), removed)))
             }
         }
     }
@@ -717,18 +726,25 @@ impl RecoveryLock {
                 }
                 TextEffect::Finish => {
                     let p = projection()?;
-                    let installed = intent.checkout(p.after(), p.candidate()).map_err(error)?;
-                    let current =
-                        observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
-                    let observe_again = current != installed;
-                    let notify = match installed {
-                        Some(text) => Change::Write {
-                            path: path_owned.clone(),
-                            bytes: text.into_bytes(),
-                        },
-                        None => Change::Remove {
-                            path: path_owned.clone(),
-                        },
+                    let (notify, observe_again) = if standalone_restore(p.candidate()) {
+                        // No checkout was installed. Observe it only after committing and
+                        // importing the metadata so the save has the correct causal base.
+                        (None, true)
+                    } else {
+                        let installed = intent.checkout(p.after(), p.candidate()).map_err(error)?;
+                        let current =
+                            observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+                        let observe_again = current != installed;
+                        let notify = match installed {
+                            Some(text) => Change::Write {
+                                path: path_owned.clone(),
+                                bytes: text.into_bytes(),
+                            },
+                            None => Change::Remove {
+                                path: path_owned.clone(),
+                            },
+                        };
+                        (Some(notify), observe_again)
                     };
                     let rev = p.id();
                     let record = found()?;
