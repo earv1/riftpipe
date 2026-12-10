@@ -94,8 +94,8 @@ fn syncer_restore_reordering_reference() {
 mod journal {
     use super::*;
     use riftpipe_core::recovery::{
-        next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, RecoveryState, TextDraft,
-        TextEffect, VisibleAck, VisibleBase,
+        next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RecoveryState,
+        TextDraft, TextEffect, VisibleAck, VisibleBase,
     };
     use std::collections::BTreeMap;
 
@@ -134,8 +134,10 @@ mod journal {
                         assert_eq!(p.after(), &VisibleBase::Missing);
                         assert_eq!(intent.checkout(p.after(), &record).unwrap(), None);
                     }
+                    let guard = ();
+                    let fence = ReadyFence::new(&guard);
                     let TextEffect::MarkReady(before) =
-                        next_text_effect(Some(intent), Lookup::Found(record.clone()), None, Some(&observed))
+                        next_text_effect(Some(intent), Lookup::Found(record.clone()), None, Some((&observed, &fence)))
                     else {
                         panic!("expected the checked before checkout");
                     };

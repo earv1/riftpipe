@@ -5,7 +5,8 @@
 //! transition before executing the next effect. A canonical record must never be partially
 //! exposed: install it atomically (including first creation); a decode error is not Missing.
 //! `MarkReady` requires a fresh checked `before` match after verifying the record, in the same
-//! fenced operation as `ready`. If it changed, durably restage from the previous `before`. Native
+//! fenced operation as `ready`; bind the observation to a `ReadyFence` scoped inside that
+//! operation. If it changed, durably restage from the previous `before`. Native
 //! passes Missing only after confirming removal and separately rechecks just before projection.
 //! Resolve the Ready witness before `visible` or `reset_ready`; use `Projection::before` for
 //! uninstalled saves and `after` once installed, never a tip fallback. Publish only after durable
@@ -27,6 +28,8 @@
 //! journal, or publishable ops. Typing at that base inserts, never deletes unseen text.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -199,13 +202,36 @@ pub enum ProjectionWitness {
     Installed,
 }
 
+/// A pre-Ready epoch borrowing the adapter's active operation guard. Create it inside the
+/// lock and hold it through the Ready write. Moving a proof into an async storage callback
+/// does not keep the epoch alive after the lock operation returns.
+pub struct ReadyFence<'operation> {
+    epoch: Arc<()>,
+    _guard: PhantomData<&'operation ()>,
+}
+
+impl<'operation> ReadyFence<'operation> {
+    pub fn new<Guard: ?Sized>(_guard: &'operation Guard) -> Self {
+        Self { epoch: Arc::new(()), _guard: PhantomData }
+    }
+}
+
 /// A checked match for this intent/revision's staged `before`; not an installation witness.
-/// Obtain it from `MarkReady` and consume it without crossing an operation fence or visible-file write.
-#[derive(Debug, PartialEq, Eq)]
+/// Consume it in the same fence, without an intervening visible-file write.
+#[derive(Debug)]
 pub struct CheckedBefore {
     intent: IntentId,
     revision: ProjectionId,
+    epoch: Weak<()>,
 }
+
+impl PartialEq for CheckedBefore {
+    fn eq(&self, other: &Self) -> bool {
+        self.intent == other.intent && self.revision == other.revision && self.epoch.ptr_eq(&other.epoch)
+    }
+}
+
+impl Eq for CheckedBefore {}
 
 /// Issued only after checking the canonical record and file and preparing any native stage witness.
 pub struct ReadyAck<'a> {
@@ -360,7 +386,9 @@ impl RecoveryState {
             return Err("projection is not Staged");
         };
         if p.id != revision
-            || ack.before != (CheckedBefore { intent: id, revision })
+            || ack.before.intent != id
+            || ack.before.revision != revision
+            || ack.before.epoch.upgrade().is_none()
             || !record_proves_intent(ack.record, intent, p)
         {
             return Err("unproven Staged record or before observation");
@@ -774,7 +802,7 @@ pub fn next_text_effect(
     intent: Option<&TextIntent>,
     record: Lookup<DurablePath>,
     witness: Option<ProjectionWitness>,
-    observed_before: Option<&Lookup<String>>,
+    observed_before: Option<(&Lookup<String>, &ReadyFence<'_>)>,
 ) -> TextEffect {
     let Some(intent) = intent else {
         return TextEffect::Done;
@@ -795,16 +823,20 @@ pub fn next_text_effect(
             if !record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
                 return TextEffect::WriteRecord;
             }
-            let observed = match observed_before {
-                None => return TextEffect::CheckBefore,
-                Some(Lookup::Missing) => None,
-                Some(Lookup::Found(text)) => Some(text.as_str()),
-                Some(Lookup::Unreadable(error)) => return TextEffect::Blocked(error.clone()),
+            let Some((observed, fence)) = observed_before else {
+                return TextEffect::CheckBefore;
+            };
+            let observed = match observed {
+                Lookup::Missing => None,
+                Lookup::Found(text) => Some(text.as_str()),
+                Lookup::Unreadable(error) => return TextEffect::Blocked(error.clone()),
             };
             match intent.checkout(&p.before, &p.candidate) {
-                Ok(before) if before.as_deref() == observed => {
-                    TextEffect::MarkReady(CheckedBefore { intent: intent.id, revision: p.id })
-                }
+                Ok(before) if before.as_deref() == observed => TextEffect::MarkReady(CheckedBefore {
+                    intent: intent.id,
+                    revision: p.id,
+                    epoch: Arc::downgrade(&fence.epoch),
+                }),
                 Ok(_) => TextEffect::Stage,
                 Err(error) => TextEffect::Blocked(error.into()),
             }
@@ -990,13 +1022,40 @@ mod tests {
         assert!(doc.resolve_frontier(&duplicate).is_none());
     }
 
-    fn checked_before(intent: &TextIntent, p: &Projection, text: &str) -> CheckedBefore {
-        let TextEffect::MarkReady(token) =
-            next_text_effect(Some(intent), Lookup::Found(p.candidate.clone()), None, Some(&Lookup::Found(text.into())))
-        else {
+    fn observe_before(intent: &TextIntent, p: &Projection, text: &str, fence: &ReadyFence<'_>) -> CheckedBefore {
+        let TextEffect::MarkReady(token) = next_text_effect(
+            Some(intent),
+            Lookup::Found(p.candidate.clone()),
+            None,
+            Some((&Lookup::Found(text.into()), fence)),
+        ) else {
             panic!("expected matching before observation");
         };
         token
+    }
+
+    #[test]
+    fn recovery_ready_rejects_a_proof_from_an_ended_fence() {
+        let (mut state, intent, projection, _, _) = fixture();
+        state.plan(intent).unwrap();
+        state.stage(PATH, ID, projection.clone()).unwrap();
+        let before = {
+            let operation = ();
+            let fence = ReadyFence::new(&operation);
+            observe_before(&state.text_intents()[PATH], &projection, "x", &fence)
+        };
+        let next_operation = ();
+        let next_fence = ReadyFence::new(&next_operation);
+        let ack = ReadyAck { record: &projection.candidate, native_parent: None, before };
+        assert!(
+            state.ready(PATH, ID, REVISION, ack).is_err(),
+            "an ended fence cannot authorize Ready for the same revision"
+        );
+        assert!(matches!(state.text_intents()[PATH].phase(), ProjectionPhase::Staged(_)));
+        let before = observe_before(&state.text_intents()[PATH], &projection, "x", &next_fence);
+        state
+            .ready(PATH, ID, REVISION, ReadyAck { record: &projection.candidate, native_parent: None, before })
+            .unwrap();
     }
 
     #[test]
@@ -1031,6 +1090,8 @@ mod tests {
 
     #[test]
     fn recovery_journal_transitions() {
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
         let (mut state, intent, p, stale, removed) = fixture();
         let device = state.device;
         let roundtrip = |s: &RecoveryState| RecoveryState::decode(&s.encode(), &TOPIC, &device).unwrap();
@@ -1040,9 +1101,9 @@ mod tests {
         assert!(state.plan(TextIntent { id: [5; 16], ..intent }).is_err());
         state.stage(PATH, ID, p.clone()).unwrap();
         state = roundtrip(&state);
-        let before = checked_before(&state.text_intents()[PATH], &p, "x");
+        let before = observe_before(&state.text_intents()[PATH], &p, "x", &fence);
         assert!(state.ready(PATH, ID, REVISION, ReadyAck { record: &stale, native_parent: None, before }).is_err());
-        let before = checked_before(&state.text_intents()[PATH], &p, "x");
+        let before = observe_before(&state.text_intents()[PATH], &p, "x", &fence);
         state
             .ready(
                 PATH,
@@ -1102,7 +1163,6 @@ mod planning_tests {
     use super::*;
     use crate::identity::DeviceKey;
     use crate::provenance::device_agent;
-    use crate::sync::Change;
 
     const PATH: &str = "card.md";
     const OLD: &str = "hello world\n";
@@ -1207,6 +1267,8 @@ mod planning_tests {
 
     #[test]
     fn recovery_draft_does_not_publish() {
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
         let (mut r, mut c, _, mut state, removed) = board();
         r.local_text("other.md", "other").unwrap();
         r.local_lww("row.toml", b"x=2\n".to_vec(), 1);
@@ -1253,9 +1315,12 @@ mod planning_tests {
         let i = &state.text_intents()[PATH];
         assert_eq!(next_text_effect(Some(i), Lookup::Found(old_record.clone()), None, None), TextEffect::WriteRecord);
         assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, None), TextEffect::CheckBefore);
-        let TextEffect::MarkReady(observed) =
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some(&Lookup::Found(OLD.into())))
-        else {
+        let TextEffect::MarkReady(observed) = next_text_effect(
+            Some(i),
+            Lookup::Found(p.candidate.clone()),
+            None,
+            Some((&Lookup::Found(OLD.into()), &fence)),
+        ) else {
             panic!("expected MarkReady after a fresh before match");
         };
         state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None, before: observed }).unwrap();
@@ -1288,6 +1353,8 @@ mod planning_tests {
 
     #[test]
     fn recovery_ready_rechecks_staged_before() {
+        let guard = ();
+        let fence = ReadyFence::new(&guard);
         let mut receiver = Syncer::new("receiver");
         receiver.local_text(PATH, "x").unwrap();
         let mut sender = Syncer::new("sender");
@@ -1317,15 +1384,18 @@ mod planning_tests {
             next_text_effect(Some(i), Lookup::Found(receiver.durable(PATH).unwrap()), None, None),
             TextEffect::WriteRecord
         );
-        let TextEffect::MarkReady(stale_before) =
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some(&Lookup::Found("x".into())))
-        else {
+        let TextEffect::MarkReady(stale_before) = next_text_effect(
+            Some(i),
+            Lookup::Found(p.candidate.clone()),
+            None,
+            Some((&Lookup::Found("x".into()), &fence)),
+        ) else {
             panic!("expected token for the first revision");
         };
         let file = Lookup::Found("xy".into());
         assert_eq!(i.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some("xy"));
         assert_eq!(
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some(&file)),
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some((&file, &fence))),
             TextEffect::Stage,
             "must restage the user save before Ready, even when it matches after"
         );
@@ -1348,15 +1418,16 @@ mod planning_tests {
             .is_err());
         let i = &state.text_intents()[PATH];
         assert_eq!(
-            next_text_effect(Some(i), Lookup::Found(p.candidate), None, Some(&Lookup::Found("xy".into()))),
+            next_text_effect(Some(i), Lookup::Found(p.candidate), None, Some((&Lookup::Found("xy".into()), &fence))),
             TextEffect::WriteRecord
         );
         let record = Lookup::Found(restaged.candidate.clone());
         assert_eq!(
-            next_text_effect(Some(i), record.clone(), None, Some(&Lookup::Unreadable("file read".into()))),
+            next_text_effect(Some(i), record.clone(), None, Some((&Lookup::Unreadable("file read".into()), &fence))),
             TextEffect::Blocked("file read".into())
         );
-        let TextEffect::MarkReady(before) = next_text_effect(Some(i), record, None, Some(&Lookup::Found("xy".into())))
+        let TextEffect::MarkReady(before) =
+            next_text_effect(Some(i), record, None, Some((&Lookup::Found("xy".into()), &fence)))
         else {
             panic!("expected re-staged before checkout to match the saved file");
         };
