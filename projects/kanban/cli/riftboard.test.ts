@@ -793,6 +793,27 @@ Deno.test("riftboard link — a missing card or board, a bad app URL, or missing
   });
 });
 
+Deno.test("riftboard link — fp=<the first 8 hex of the topic> when riftpipe keeps exactly one topic in the board dir", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const topic = "0123456789abcdef".repeat(4);
+    await Deno.mkdir(`${dir}/alpha/.riftpipe-sync/${topic}`, { recursive: true });
+    const one = await runCli(dir, ["link", "alpha", ids.a1]);
+    assert.equal(one.code, 0, one.err.join("\n"));
+    assert.deepEqual(one.out, [`https://riftboard.rat-catfish.ts.net/?b=alpha&fp=01234567&card=${ids.a1}`]);
+    const json = await runCli(dir, ["--json", "link", "alpha", ids.a1]);
+    assert.deepEqual(JSON.parse(json.out[0]), {
+      board: "alpha",
+      id: ids.a1,
+      url: `https://riftboard.rat-catfish.ts.net/?b=alpha&fp=01234567&card=${ids.a1}`,
+    });
+    // beta has no records dir: no fp.
+    assert.deepEqual((await runCli(dir, ["link", "beta", ids.b1])).out, [`https://riftboard.rat-catfish.ts.net/?b=beta&card=${ids.b1}`]);
+    // Two topics (the dir held another board once): which is current is unknown, so no fp.
+    await Deno.mkdir(`${dir}/alpha/.riftpipe-sync/${"f".repeat(64)}`);
+    assert.deepEqual((await runCli(dir, ["link", "alpha", ids.a1])).out, [`https://riftboard.rat-catfish.ts.net/?b=alpha&card=${ids.a1}`]);
+  });
+});
+
 Deno.test("riftboard archive — every Done card; list/--done, show, boards and reopen read the archive", async () => {
   await withFixture(async ({ dir, ids: { a3 } }) => {
     const archived = await runCli(dir, ["archive", "alpha", "--author", "agent-1"]);
