@@ -25,9 +25,10 @@
 //! the actual file after durable `finish` and import, before admitting more text for the path.
 //! Do not correlate a companion. Resync refetches Restore and full live state when present.
 //!
-//! `EmptyUntracked` is a checked zero-byte file with neither a committed record nor tomb history.
-//! Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as file-only operations: no record,
-//! journal, or publishable ops. Typing at that base inserts, never deletes unseen text.
+//! `EmptyUntracked` is a checked zero-byte file with no live text or active tomb. It can coexist
+//! with an empty-op Restore record. Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as
+//! file-only operations: no record or journal changes and no publishable ops. Keep the Restore
+//! history; typing at that base inserts, never deletes unseen text.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -885,9 +886,9 @@ pub enum TextDraft {
     Unchanged {
         replies: Vec<SyncMsg>,
     },
-    /// No CRDT state, so an explicit zero-byte app create needs only the operation fence.
+    /// Create a zero-byte file under the operation fence; leave any Restore record intact.
     CreateUntrackedEmpty,
-    /// Explicit removal of a checked zero-byte file with no record or tomb history. No wire delete.
+    /// Remove a checked zero-byte file without emitting a wire delete or changing Restore history.
     RemoveUntrackedEmpty,
 }
 

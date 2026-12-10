@@ -263,6 +263,77 @@ mod journal {
     }
 
     #[test]
+    fn committed_restore_allows_file_only_empty_create() {
+        let (mut plain, mut a, _) = deleted();
+        let (restore, _) = rebirth(&plain, &mut a);
+        let (journaled, _, _) = deleted();
+        let mut journaled = Receiver::new(journaled);
+        journaled.receive(copy_msg(&restore));
+        assert!(plain.receive(restore).change.is_none());
+        assert!(plain.local_text(PATH, "").is_none() && !plain.is_tombstoned(PATH));
+        let record = journaled.syncer.durable(PATH).unwrap();
+        let draft = journaled.syncer.draft_text(
+            PATH,
+            VisibleBase::Missing,
+            DraftTextInput::LocalSnapshot(""),
+            &BTreeMap::new(),
+            false,
+            [8; 16],
+        );
+        assert!(matches!(draft, Ok(TextDraft::CreateUntrackedEmpty)), "zero-byte create after Restore is file-only");
+        assert_eq!(journaled.syncer.durable(PATH), Some(record));
+        assert!(journaled.syncer.current_path_reply(PATH).is_empty());
+    }
+
+    #[test]
+    fn committed_restore_accepts_checked_empty_file_and_retains_history() {
+        let (rx, mut a, _) = deleted();
+        let (restore, _) = rebirth(&rx, &mut a);
+        let mut rx = Receiver::new(rx);
+        rx.receive(restore);
+        let record = rx.syncer.durable(PATH).unwrap();
+        for input in [DraftTextInput::StartupScan, DraftTextInput::SavedSnapshot("")] {
+            let draft =
+                rx.syncer.draft_text(PATH, VisibleBase::EmptyUntracked, input, &BTreeMap::new(), false, [8; 16]);
+            assert!(
+                matches!(draft, Ok(TextDraft::Unchanged { replies }) if replies.is_empty()),
+                "a checked zero-byte file neither blocks nor produces ops after Restore"
+            );
+        }
+        assert!(matches!(
+            rx.syncer.draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::LocalDelete,
+                &BTreeMap::new(),
+                false,
+                [8; 16]
+            ),
+            Ok(TextDraft::RemoveUntrackedEmpty)
+        ));
+        assert_eq!(rx.syncer.durable(PATH).as_ref(), Some(&record));
+        assert!(rx.syncer.current_path_reply(PATH).is_empty());
+        let TextDraft::Planned(intent) = rx
+            .syncer
+            .draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::LocalSnapshot("first insert"),
+                &BTreeMap::new(),
+                false,
+                [8; 16],
+            )
+            .unwrap()
+        else {
+            panic!("typing into a checked empty file after Restore should plan an insert");
+        };
+        let p = stage_text(&intent, Lookup::Found(String::new()), [9; 16], rx.syncer.agent()).unwrap();
+        assert!(matches!((&record.kind, &p.candidate().kind),
+            (DurableKind::TextReborn { superseded, past, .. }, DurableKind::TextReborn { ops, superseded: kept, past: kept_past })
+                if !ops.is_empty() && superseded == kept && past == kept_past));
+        assert_eq!(intent.checkout(p.after(), p.candidate()).unwrap().as_deref(), Some("first insert"));
+    }
+    #[test]
     fn restore_stands_alone_before_same_signer_echo() {
         let (rx, mut a, _) = deleted();
         let echo = old_echo(&mut a);
