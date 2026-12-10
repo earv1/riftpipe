@@ -293,6 +293,567 @@ impl RecoveryLock {
     }
 }
 
+use crate::opfs;
+use riftpipe_core::{
+    crypto::generate_secret,
+    recovery::{
+        next_text_effect, record_proves_intent, stage_text, valid_text_path, AdmissionSource,
+        DraftTextInput, ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck,
+        RestoreHint, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
+    },
+    sync::{Change, DurablePath, SyncMsg, Syncer},
+};
+
+pub(crate) enum TextInput {
+    Admitted {
+        source: AdmissionSource,
+        message: SyncMsg,
+        restore: Option<RestoreHint>,
+    },
+    Save(String),
+    Remove,
+    Scan,
+    Retry,
+}
+
+pub(crate) enum TextOutcome {
+    Committed {
+        record: DurablePath,
+        notify: Change,
+        resync: bool,
+        observe_again: bool,
+    },
+    NoChange {
+        record: Option<DurablePath>,
+        replies: Vec<SyncMsg>,
+        hint: Option<RestoreHint>,
+        saved: bool,
+        pending: bool,
+    },
+    Blocked(String),
+}
+
+fn new_id() -> [u8; 16] {
+    generate_secret()[..16].try_into().expect("16-byte ID")
+}
+
+fn observed_text(observed: Lookup<String>) -> Result<Option<String>, JsValue> {
+    match observed {
+        Lookup::Found(s) => Ok(Some(s)),
+        Lookup::Missing => Ok(None),
+        Lookup::Unreadable(e) => Err(error(&e)),
+    }
+}
+
+fn checked_record(record: Lookup<DurablePath>) -> Result<Option<DurablePath>, JsValue> {
+    match record {
+        Lookup::Found(record) => Ok(Some(record)),
+        Lookup::Missing => Ok(None),
+        Lookup::Unreadable(e) => Err(error(&e)),
+    }
+}
+
+impl RecoveryLock {
+    pub(crate) async fn load_or_new(&self, device: DeviceId) -> Result<RecoveryState, JsValue> {
+        match self.load(device).await {
+            Lookup::Found(s) => Ok(s),
+            Lookup::Missing => Ok(RecoveryState::new(self.topic, device)),
+            Lookup::Unreadable(e) => Err(error(&e)),
+        }
+    }
+
+    pub(crate) async fn resume_text_locked(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        input: TextInput,
+        lease: bool,
+    ) -> TextOutcome {
+        self.run_text(device, writer, path, input, lease)
+            .await
+            .unwrap_or_else(|e| TextOutcome::Blocked(describe_error(&e)))
+    }
+
+    async fn run_text(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        input: TextInput,
+        lease: bool,
+    ) -> Result<TextOutcome, JsValue> {
+        if !valid_text_path(path) {
+            return Err(error("invalid recovery text path"));
+        }
+        let state = self.load_or_new(device).await?;
+        if let Some(intent) = state.text_intents().get(path) {
+            if matches!(input, TextInput::Save(_) | TextInput::Remove) {
+                let base = self.fence_producer(device, path, intent).await?;
+                if base == VisibleBase::Missing && matches!(input, TextInput::Save(_)) {
+                    return Err(error("recovery file is not installed yet"));
+                }
+                return self.save_while_pending(path, input).await;
+            }
+            if let Some(mut committed) = self.resume_intent(device, writer, path).await? {
+                if let TextOutcome::Committed { resync, .. } = &mut committed {
+                    *resync = true;
+                }
+                return Ok(committed);
+            }
+        }
+        let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
+        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let mut scratch = Syncer::new(writer);
+        if let Some(record) = &record {
+            scratch.import_committed_text(record).map_err(error)?;
+        }
+        let mut base = scratch.committed_text_base(path);
+        if record.is_none() && observed.as_deref() == Some("") {
+            base = VisibleBase::EmptyUntracked;
+        }
+        let projected = match scratch.current_path_write(path).change {
+            Some(Change::Write { bytes, .. }) => {
+                Some(String::from_utf8(bytes).map_err(|e| error(&e.to_string()))?)
+            }
+            _ if base == VisibleBase::EmptyUntracked => Some(String::new()),
+            _ => None,
+        };
+        // A detached scan imports offline saves before a new peer delta can choose a base.
+        let changed = observed != projected;
+        let plan = if changed {
+            let draft = match &observed {
+                Some(s) => DraftTextInput::SavedSnapshot(s),
+                None => DraftTextInput::SavedDelete,
+            };
+            self.plan_text(
+                device,
+                writer,
+                path,
+                &scratch,
+                base.clone(),
+                draft,
+                &state,
+                lease,
+            )
+            .await?
+        } else {
+            None
+        };
+        if let Some(mut outcome) = plan {
+            match input {
+                TextInput::Save(_) | TextInput::Remove => {
+                    // Observe the app edit again at the installed checkout from that scan.
+                    return Box::pin(self.run_text(device, writer, path, input, lease)).await;
+                }
+                TextInput::Admitted { .. } => {
+                    if let TextOutcome::Committed { resync, .. } = &mut outcome {
+                        *resync = true;
+                    }
+                    return Ok(outcome);
+                }
+                TextInput::Scan | TextInput::Retry => return Ok(outcome),
+            }
+        }
+        let draft = match &input {
+            TextInput::Admitted {
+                source,
+                message,
+                restore: Some(hint),
+            } if matches!(message, SyncMsg::TextDelta { .. }) => DraftTextInput::AfterRestore {
+                source: *source,
+                hint,
+                delta: message.clone(),
+            },
+            TextInput::Admitted {
+                source, message, ..
+            } => DraftTextInput::Admitted {
+                source: *source,
+                msg: message.clone(),
+            },
+            TextInput::Save(text) => DraftTextInput::LocalSnapshot(text),
+            TextInput::Remove => DraftTextInput::LocalDelete,
+            TextInput::Scan | TextInput::Retry => DraftTextInput::StartupScan,
+        };
+        Ok(self
+            .plan_text(device, writer, path, &scratch, base, draft, &state, lease)
+            .await?
+            .unwrap_or_else(|| no_change(record, matches!(input, TextInput::Save(_)))))
+    }
+
+    async fn plan_text(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        scratch: &Syncer,
+        base: VisibleBase,
+        draft: DraftTextInput<'_>,
+        state: &RecoveryState,
+        lease: bool,
+    ) -> Result<Option<TextOutcome>, JsValue> {
+        match scratch
+            .draft_text(path, base, draft, state.cuts(), lease, new_id())
+            .map_err(|e| error(&e))?
+        {
+            TextDraft::Planned(intent) => {
+                self.update(device, move |s| s.plan(*intent).map_err(error))
+                    .await?;
+                checkpoint(self.topic, path, TextBarrier::Planned)?;
+                self.resume_intent(device, writer, path).await
+            }
+            TextDraft::Unchanged { replies } if !replies.is_empty() => {
+                Ok(Some(TextOutcome::NoChange {
+                    record: scratch.durable(path),
+                    replies,
+                    hint: None,
+                    saved: false,
+                    pending: false,
+                }))
+            }
+            TextDraft::Unchanged { .. } => Ok(None),
+            TextDraft::AwaitingRestore { hint, request } => Ok(Some(TextOutcome::NoChange {
+                record: scratch.durable(path),
+                replies: vec![request],
+                hint: Some(hint),
+                saved: false,
+                pending: false,
+            })),
+            TextDraft::CreateUntrackedEmpty => {
+                opfs::write_text_path_checked(&self.topic, path, "").await?;
+                Ok(Some(no_change(None, true)))
+            }
+            TextDraft::RemoveUntrackedEmpty => {
+                let removed = opfs::remove_text_path_checked(&self.topic, path).await?;
+                Ok(Some(no_change(None, removed)))
+            }
+        }
+    }
+
+    async fn fence_producer(
+        &self,
+        device: DeviceId,
+        path: &str,
+        intent: &TextIntent,
+    ) -> Result<VisibleBase, JsValue> {
+        let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
+        match intent.phase() {
+            ProjectionPhase::Planned { previous } => Ok(previous
+                .as_ref()
+                .map_or(intent.initial_visible(), |p| p.before())
+                .clone()),
+            ProjectionPhase::Staged(p) => Ok(p.before().clone()),
+            ProjectionPhase::Visible(p) => {
+                if !record
+                    .as_ref()
+                    .is_some_and(|rec| record_proves_intent(rec, intent, p))
+                {
+                    return Err(error("installed record failed producer verification"));
+                }
+                Ok(p.after().clone())
+            }
+            ProjectionPhase::Ready { projection: p, .. } => {
+                let record =
+                    record.ok_or_else(|| error("Ready record missing during producer fence"))?;
+                let id = intent.id();
+                let rev = p.id();
+                for _ in 0..2 {
+                    let observed = opfs::read_text_path_checked(&self.topic, path).await;
+                    let (path_owned, record) = (path.to_owned(), record.clone());
+                    let base = self
+                        .update(device, move |s| {
+                            s.normalize_for_producer(&path_owned, id, rev, &record, &observed)
+                                .map_err(|e| error(&e))
+                        })
+                        .await?;
+                    match base {
+                        ProducerBase::Before => {
+                            checkpoint(self.topic, path, TextBarrier::ProducerFence)?;
+                            return Ok(p.before().clone());
+                        }
+                        ProducerBase::After => {
+                            checkpoint(self.topic, path, TextBarrier::ProducerFence)?;
+                            return Ok(p.after().clone());
+                        }
+                        ProducerBase::IncompleteCreate => {
+                            opfs::remove_text_path_checked(&self.topic, path).await?;
+                        }
+                    }
+                }
+                Err(error("could not clear incomplete recovery file"))
+            }
+        }
+    }
+
+    async fn save_while_pending(
+        &self,
+        path: &str,
+        input: TextInput,
+    ) -> Result<TextOutcome, JsValue> {
+        // Only Planned/Staged (not installed), or a proven Visible projection, can reach here.
+        observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let saved = match input {
+            TextInput::Save(text) => {
+                opfs::write_text_path_checked(&self.topic, path, &text).await?;
+                true
+            }
+            TextInput::Remove => opfs::remove_text_path_checked(&self.topic, path).await?,
+            _ => return Err(error("unexpected recovery producer")),
+        };
+        Ok(TextOutcome::NoChange {
+            record: None,
+            replies: Vec::new(),
+            hint: None,
+            saved,
+            pending: true,
+        })
+    }
+
+    async fn resume_intent(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+    ) -> Result<Option<TextOutcome>, JsValue> {
+        for _ in 0..16 {
+            let state = self.load_or_new(device).await?;
+            let Some(intent) = state.text_intents().get(path) else {
+                return Ok(None);
+            };
+            let record = opfs::read_record_checked(&self.topic, path).await;
+            let witness = if let (
+                ProjectionPhase::Ready {
+                    projection,
+                    native_parent: None,
+                },
+                Lookup::Found(rec),
+            ) = (intent.phase(), &record)
+            {
+                if record_proves_intent(rec, intent, projection) {
+                    Some(self.observe_ready(path, intent, projection).await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut effect = next_text_effect(Some(intent), record.clone(), witness, None);
+            let id = intent.id();
+            let projection = || {
+                intent
+                    .phase()
+                    .projection()
+                    .ok_or_else(|| error("no staged text revision"))
+            };
+            let found =
+                || checked_record(record.clone())?.ok_or_else(|| error("no checked text record"));
+            let mut checked_before = None;
+            if effect == TextEffect::CheckBefore {
+                checked_before = Some(opfs::read_text_path_checked(&self.topic, path).await);
+                effect = next_text_effect(
+                    Some(intent),
+                    record.clone(),
+                    witness,
+                    checked_before.as_ref(),
+                );
+            }
+            let path_owned = path.to_owned();
+            match effect {
+                TextEffect::Stage => {
+                    let observed = match checked_before {
+                        Some(observed) => observed,
+                        None => opfs::read_text_path_checked(&self.topic, path).await,
+                    };
+                    let staged =
+                        stage_text(intent, observed, new_id(), writer).map_err(|e| error(&e))?;
+                    self.update(device, move |s| {
+                        s.stage(&path_owned, id, staged).map_err(error)
+                    })
+                    .await?;
+                    checkpoint(self.topic, path, TextBarrier::Staged)?;
+                }
+                TextEffect::WriteRecord => {
+                    opfs::write_record_checked(&self.topic, projection()?.candidate()).await?;
+                    checkpoint(self.topic, path, TextBarrier::Record)?;
+                }
+                TextEffect::CheckBefore => return Err(error("missing checked before observation")),
+                TextEffect::MarkReady(before) => {
+                    let rev = projection()?.id();
+                    let record = found()?;
+                    self.update(device, move |s| {
+                        s.ready(
+                            &path_owned,
+                            id,
+                            rev,
+                            ReadyAck {
+                                record: &record,
+                                native_parent: None,
+                                before,
+                            },
+                        )
+                        .map_err(error)
+                    })
+                    .await?;
+                    checkpoint(self.topic, path, TextBarrier::Ready)?;
+                }
+                TextEffect::Project => {
+                    let p = projection()?;
+                    let after = intent.checkout(p.after(), p.candidate()).map_err(error)?;
+                    match after {
+                        Some(text) => {
+                            opfs::write_text_path_checked(&self.topic, path, &text).await?
+                        }
+                        None => {
+                            opfs::remove_text_path_checked(&self.topic, path).await?;
+                        }
+                    }
+                    checkpoint(self.topic, path, TextBarrier::Project)?;
+                }
+                TextEffect::MarkVisible => {
+                    let rev = projection()?.id();
+                    let record = found()?;
+                    self.update(device, move |s| {
+                        s.visible(
+                            &path_owned,
+                            id,
+                            rev,
+                            VisibleAck {
+                                record: &record,
+                                witness: ProjectionWitness::Installed,
+                            },
+                        )
+                        .map_err(error)
+                    })
+                    .await?;
+                    checkpoint(self.topic, path, TextBarrier::Visible)?;
+                }
+                TextEffect::Finish => {
+                    let p = projection()?;
+                    let installed = intent.checkout(p.after(), p.candidate()).map_err(error)?;
+                    let current =
+                        observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+                    let observe_again = current != installed;
+                    let notify = match installed {
+                        Some(text) => Change::Write {
+                            path: path_owned.clone(),
+                            bytes: text.into_bytes(),
+                        },
+                        None => Change::Remove {
+                            path: path_owned.clone(),
+                        },
+                    };
+                    let rev = p.id();
+                    let record = found()?;
+                    let record = self
+                        .update(device, move |s| {
+                            s.finish(&path_owned, id, rev, &record).map_err(error)?;
+                            Ok(record)
+                        })
+                        .await?;
+                    checkpoint(self.topic, path, TextBarrier::Finish)?;
+                    return Ok(Some(TextOutcome::Committed {
+                        record,
+                        notify,
+                        resync: false,
+                        observe_again,
+                    }));
+                }
+                TextEffect::Blocked(e) => return Err(error(&e)),
+                TextEffect::Done => return Ok(None),
+            }
+        }
+        Err(error("recovery transition batch exhausted"))
+    }
+
+    async fn observe_ready(
+        &self,
+        path: &str,
+        intent: &TextIntent,
+        p: &Projection,
+    ) -> Result<ProjectionWitness, JsValue> {
+        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let before = intent.checkout(p.before(), p.candidate()).map_err(error)?;
+        let after = intent.checkout(p.after(), p.candidate()).map_err(error)?;
+        if observed == after {
+            Ok(ProjectionWitness::Installed)
+        } else if observed == before || (before.is_none() && observed.as_deref() == Some("")) {
+            Ok(ProjectionWitness::NotInstalled)
+        } else {
+            Err(error("file matches neither recovery checkout"))
+        }
+    }
+
+    /// Bounded work ordered by path, rotating past the most recent attempt.
+    pub(crate) async fn resume_known_paths_locked(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, TextOutcome)>, JsValue> {
+        let state = self.load_or_new(device).await?;
+        let names = state.text_intents().keys();
+        let mut completed = Vec::new();
+        for path in names
+            .clone()
+            .filter(|p| cursor.is_none_or(|cursor| p.as_str() > cursor))
+            .chain(names.filter(|p| cursor.is_some_and(|cursor| p.as_str() <= cursor)))
+            .take(limit)
+        {
+            let outcome = self
+                .resume_text_locked(device, writer, path, TextInput::Retry, false)
+                .await;
+            completed.push((path.clone(), outcome));
+        }
+        Ok(completed)
+    }
+}
+
+fn no_change(record: Option<DurablePath>, saved: bool) -> TextOutcome {
+    TextOutcome::NoChange {
+        record,
+        replies: Vec::new(),
+        hint: None,
+        saved,
+        pending: false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextBarrier {
+    Planned,
+    Staged,
+    Record,
+    Ready,
+    Project,
+    Visible,
+    Finish,
+    ProducerFence,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STOP_AFTER: RefCell<Option<([u8; 32], String, TextBarrier)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn stop_after(topic: [u8; 32], path: &str, barrier: TextBarrier) {
+    STOP_AFTER.with(|s| assert!(s.replace(Some((topic, path.to_owned(), barrier))).is_none()));
+}
+
+fn checkpoint(_topic: [u8; 32], _path: &str, _barrier: TextBarrier) -> Result<(), JsValue> {
+    #[cfg(test)]
+    if STOP_AFTER.with(|s| {
+        let mut s = s.borrow_mut();
+        s.as_ref()
+            .is_some_and(|(t, p, b)| (*t, p.as_str(), *b) == (_topic, _path, _barrier))
+            && s.take().is_some()
+    }) {
+        return Err(error(&format!("interrupted after {_barrier:?}")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_WRITE: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
@@ -319,7 +880,7 @@ mod tests {
     use crate::opfs;
     use riftpipe_core::{
         crypto::generate_secret,
-        identity::DeviceKey,
+        identity::{DeviceKey, TrustLog},
         recovery::{LateCut, RevokeIntent},
     };
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -342,7 +903,9 @@ mod tests {
     ) -> Result<[u8; 32], JsValue> {
         let intent = cut_intent(key, target, nonce);
         let id = intent.id;
-        state.prepare_revoke(intent).map_err(error)?;
+        state
+            .prepare_revoke(intent, &TrustLog::new())
+            .map_err(error)?;
         state.finish_revoke(id).map_err(error)?;
         Ok(id)
     }
@@ -522,6 +1085,180 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    const CARD: &str = "card.md";
+    const OLD: &str = "hello world\n";
+
+    async fn run(
+        topic: [u8; 32],
+        device: DeviceId,
+        writer: &str,
+        input: TextInput,
+        lease: bool,
+    ) -> TextOutcome {
+        let writer = writer.to_owned();
+        with_recovery_lock(topic, move |lock| async move {
+            Ok(lock
+                .resume_text_locked(device, &writer, CARD, input, lease)
+                .await)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn delta(s: &Syncer) -> SyncMsg {
+        s.current_path_reply(CARD)
+            .into_iter()
+            .find(|m| matches!(m, SyncMsg::TextDelta { .. }))
+            .unwrap()
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_two_revisions_reuse_undo() {
+        use riftpipe_core::{provenance::device_agent, sync::DurableKind, text::EgWalkerText};
+        for fault in [opfs::RecoveryIo::WriteRecord, opfs::RecoveryIo::WriteText] {
+            let topic = generate_secret();
+            let key = DeviceKey::generate();
+            let device = key.id();
+            let removed = DeviceKey::generate().id();
+            let writer = device_agent(&device, 1);
+            let mut r = Syncer::new(&writer);
+            let mut c = Syncer::new(device_agent(&removed, 2));
+            let mut b = Syncer::new("teammate");
+            r.local_text(CARD, OLD).unwrap();
+            b.receive(delta(&r));
+            c.receive(delta(&r));
+            c.local_text(CARD, "world\n").unwrap();
+            b.local_text(CARD, "hello world\nteammate\n").unwrap();
+            b.receive(delta(&c));
+            let old = r.durable(CARD).unwrap();
+            let intent =
+                RevokeIntent::new(key.revoke(removed, [1; 16]), r.snapshot_revoked(removed));
+            with_recovery_lock(topic, move |lock| async move {
+                opfs::write_record_checked(&topic, &old).await?;
+                opfs::write_text_path_checked(&topic, CARD, OLD).await?;
+                lock.update(device, move |s| {
+                    let id = intent.id;
+                    s.prepare_revoke(intent, &TrustLog::new()).map_err(error)?;
+                    s.finish_revoke(id).map_err(error)
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            opfs::inject_recovery_io(topic, CARD, fault);
+            let first = run(
+                topic,
+                device,
+                &writer,
+                TextInput::Admitted {
+                    source: AdmissionSource::VerifiedSigner(removed),
+                    message: delta(&b),
+                    restore: None,
+                },
+                true,
+            )
+            .await;
+            assert!(matches!(first, TextOutcome::Blocked(_)));
+            let original = with_recovery_lock(topic, move |lock| async move {
+                assert_eq!(
+                    opfs::read_text_path_checked(&topic, CARD).await,
+                    Lookup::Found(OLD.into())
+                );
+                let s = lock.load_or_new(device).await?;
+                assert!(!s.text_intents()[CARD].undo().is_empty());
+                Ok(s.text_intents()[CARD].undo().to_vec())
+            })
+            .await
+            .unwrap();
+
+            if fault == opfs::RecoveryIo::WriteText {
+                stop_after(topic, CARD, TextBarrier::ProducerFence);
+                assert!(matches!(
+                    run(
+                        topic,
+                        device,
+                        &writer,
+                        TextInput::Save("not saved".into()),
+                        false
+                    )
+                    .await,
+                    TextOutcome::Blocked(_)
+                ));
+                assert_eq!(
+                    opfs::read_text_path_checked(&topic, CARD).await,
+                    Lookup::Found(OLD.into())
+                );
+            }
+            let save = run(
+                topic,
+                device,
+                &writer,
+                TextInput::Save("hello world\nmy work\n".into()),
+                false,
+            )
+            .await;
+            assert!(matches!(
+                save,
+                TextOutcome::NoChange {
+                    saved: true,
+                    pending: true,
+                    ..
+                }
+            ));
+            stop_after(topic, CARD, TextBarrier::Visible);
+            let new_writer = device_agent(&device, 9);
+            assert!(matches!(
+                run(topic, device, &new_writer, TextInput::Retry, false).await,
+                TextOutcome::Blocked(_)
+            ));
+            let visible = observed_text(opfs::read_text_path_checked(&topic, CARD).await)
+                .unwrap()
+                .unwrap();
+            assert!(visible.contains("teammate") && visible.contains("my work"));
+            let saved_again = run(
+                topic,
+                device,
+                &new_writer,
+                TextInput::Save(format!("{visible}second save\n")),
+                false,
+            )
+            .await;
+            assert!(matches!(
+                saved_again,
+                TextOutcome::NoChange {
+                    saved: true,
+                    pending: true,
+                    ..
+                }
+            ));
+            let first_commit = run(topic, device, &new_writer, TextInput::Retry, false).await;
+            assert!(matches!(
+                first_commit,
+                TextOutcome::Committed {
+                    observe_again: true,
+                    ..
+                }
+            ));
+            let outcome = run(topic, device, &new_writer, TextInput::Scan, false).await;
+            let TextOutcome::Committed { record, .. } = outcome else {
+                panic!("save after Visible was not committed")
+            };
+            let DurableKind::Text { ops } = &record.kind else {
+                panic!("text record")
+            };
+            let mut decoded = EgWalkerText::new("proof");
+            assert!(decoded.merge(ops));
+            assert!(decoded.contains_op_spans(&original));
+            let text = decoded.content();
+            assert!(
+                text.contains("teammate")
+                    && text.contains("my work")
+                    && text.contains("second save")
+            );
+            assert_eq!(text.matches("hello").count(), 1);
+        }
     }
 
     #[wasm_bindgen_test]
