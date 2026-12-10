@@ -35,6 +35,10 @@ import {
   backfillBoardName,
   renameBoard,
   initBoard,
+  addColumn,
+  renameColumn,
+  moveColumn,
+  removeColumn,
   setBoards,
   linkTopic,
   ready,
@@ -125,6 +129,14 @@ const WS_BOARD = "board";
 /** A request to the Add-board dialog: a link and a label to start from; `resolve` (startup: a
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
+
+/** The drag data type of a column's title (column reorder), apart from a card's `text/plain` key. */
+const COLUMN_DRAG_TYPE = "application/x-riftboard-column";
+
+/** Close the `<details>` menu the clicked element sits in. */
+function closeDetails(e: Event): void {
+  (e.currentTarget as HTMLElement | null)?.closest("details")?.removeAttribute("open");
+}
 
 export function App() {
   // The ws transport (native bridge) puts a signaling room in the hash, and every URL the app
@@ -318,6 +330,8 @@ export function App() {
   // Drag-and-drop: which card is being dragged (by key), and which column is hovered.
   const [draggedId, setDraggedId] = createSignal<string | null>(null);
   const [dragOverCol, setDragOverCol] = createSignal<string | null>(null);
+  // Column reorder: which column's title is being dragged (board view, `columnEdit.ts`).
+  const [draggedCol, setDraggedCol] = createSignal<string | null>(null);
   // The board-wide Activity panel, and this device's id (for "You" labels).
   const [showActivity, setShowActivity] = createSignal(false);
   // The keyboard shortcuts' help (`?`, or the top bar's ? button).
@@ -1048,6 +1062,40 @@ export function App() {
     void refresh();
   };
 
+  // ── Column edits (`columnEdit.ts`, written to board.md like the CLI writes it) ──
+  /** Columns can be edited: the board view of a live board this device may write, not the archive page. */
+  const canEditColumns = () => view().kind === "board" && liveBoard() !== null && !readOnly() && !noAccess() && !archiveShown();
+  /** Run column edit `op` on the live board; its error (a taken name, a column that still holds cards) is shown. */
+  const editColumns = async (op: (slug: string) => Promise<unknown>) => {
+    const lv = liveBoard();
+    if (lv === null || !canEditColumns()) return;
+    try {
+      await op(lv.slug);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    }
+    void refresh();
+  };
+  /** "+ Add column": ask for a name; the column goes before Done. */
+  const addColumnPrompt = () => {
+    const name = prompt("New column name:");
+    if (name === null || !name.trim()) return;
+    void editColumns((slug) => addColumn(slug, name));
+  };
+  /** The column menu's "Rename…": ask for the new name; the column's cards follow. */
+  const renameColumnPrompt = (col: string) => {
+    const name = prompt(`Rename the column “${col}”:`, col);
+    if (name === null || !name.trim() || name.trim() === col) return;
+    void editColumns((slug) => renameColumn(slug, col, name));
+  };
+  /** Move column `col` to index `to` of the live board's columns. */
+  const moveColumnTo = (col: string, to: number) => void editColumns((slug) => moveColumn(slug, col, to));
+  /** Whether live-board column `col` holds no card (then its Remove is offered). */
+  const columnEmpty = (col: string) => {
+    const lv = liveBoard();
+    return lv !== null && !board.cards.some((c) => c.project === lv.slug && c.column === col);
+  };
+
   /** Another board's card (All view): open that board, then the card. */
   const openOtherCard = async (card: ProjCard) => {
     await switchBoard(card.project);
@@ -1549,6 +1597,14 @@ export function App() {
               }}
               onDrop={(e) => {
                 e.preventDefault();
+                const movedCol = draggedCol();
+                if (movedCol !== null) {
+                  // A column's title dropped here: it takes this column's place.
+                  setDraggedCol(null);
+                  setDragOverCol(null);
+                  if (movedCol !== col) moveColumnTo(movedCol, board.columns.indexOf(col));
+                  return;
+                }
                 if (readOnly()) return;
                 const key = e.dataTransfer?.getData("text/plain") || draggedId();
                 setDragOverCol(null);
@@ -1556,7 +1612,61 @@ export function App() {
                 if (key) moveToColumn(key, col);
               }}
             >
-              <h2 class="column-title">{col}</h2>
+              <div class="column-head">
+                <h2
+                  class="column-title"
+                  draggable={canEditColumns()}
+                  title={canEditColumns() ? "Drag onto another column to move this one there" : undefined}
+                  onDragStart={(e) => {
+                    if (!canEditColumns()) return;
+                    e.stopPropagation();
+                    setDraggedCol(col);
+                    e.dataTransfer?.setData(COLUMN_DRAG_TYPE, col);
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragEnd={() => {
+                    setDraggedCol(null);
+                    setDragOverCol(null);
+                  }}
+                >
+                  {col}
+                </h2>
+                <Show when={canEditColumns()}>
+                  <details class="column-menu">
+                    <summary class="column-menu-btn" aria-label={`Column “${col}”: rename, move or remove`} title="Column actions">⋯</summary>
+                    <div class="column-menu-list">
+                      <button type="button" class="column-rename" onClick={(e) => { closeDetails(e); renameColumnPrompt(col); }}>
+                        Rename…
+                      </button>
+                      <button
+                        type="button"
+                        class="column-left"
+                        disabled={board.columns.indexOf(col) <= 0}
+                        onClick={(e) => { closeDetails(e); moveColumnTo(col, board.columns.indexOf(col) - 1); }}
+                      >
+                        Move left
+                      </button>
+                      <button
+                        type="button"
+                        class="column-right"
+                        disabled={board.columns.indexOf(col) >= board.columns.length - 1}
+                        onClick={(e) => { closeDetails(e); moveColumnTo(col, board.columns.indexOf(col) + 1); }}
+                      >
+                        Move right
+                      </button>
+                      <button
+                        type="button"
+                        class="column-remove"
+                        disabled={!columnEmpty(col) || board.columns.length <= 1}
+                        title={columnEmpty(col) ? undefined : "Only an empty column can be removed: move or archive its cards first"}
+                        onClick={(e) => { closeDetails(e); void editColumns((slug) => removeColumn(slug, col)); }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </details>
+                </Show>
+              </div>
               <Show when={view().kind === "board" && liveBoard() !== null && !noAccess() && isDoneColumn(board.columns, col)}>
                 <div class="archive-bar">
                   <Show when={!readOnly() && board.cards.some((c) => c.column === col)}>
@@ -1678,6 +1788,13 @@ export function App() {
             </section>
           )}
         </For>
+        <Show when={canEditColumns()}>
+          <div class="add-column">
+            <button type="button" class="add-column-btn" onClick={() => addColumnPrompt()}>
+              + Add column
+            </button>
+          </div>
+        </Show>
       </main>
         }
       >

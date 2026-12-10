@@ -1,0 +1,103 @@
+// Column edits e2e (columnEdit.ts): + Add column puts the new one before Done; a taken name is refused;
+// Rename moves the column's cards along; dragging a title and the menu's Move right reorder; Remove only
+// when empty. Each rewrites board.md's - lines and shows in Activity; the All view offers none of it.
+import { launchBrowser, openBoard } from "./boards.mjs";
+const PORT = process.env.PORT || "8190";
+const TIMEOUT = 20000;
+const base = `http://127.0.0.1:${PORT}/`;
+const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
+const browser = await launchBrowser({ headless: true });
+try {
+  const p = await (await browser.newContext()).newPage();
+  const answers = [];
+  const alerts = [];
+  p.on("dialog", (d) => {
+    if (d.type() === "prompt") return d.accept(answers.shift() ?? "");
+    if (d.type() === "alert") alerts.push(d.message());
+    return d.accept();
+  });
+
+  const column = (name) => p.locator(`section.column[data-column="${name}"]`);
+  const colNames = () => p.$$eval("main.columns .column-title", (els) => els.map((e) => e.textContent?.trim()));
+  const waitColumns = async (want, what) => {
+    const w = JSON.stringify(want);
+    await p.waitForFunction((w) => JSON.stringify([...document.querySelectorAll("main.columns .column-title")].map((e) => e.textContent?.trim())) === w, w, { timeout: TIMEOUT })
+      .catch(async () => fail(`${what}: columns ${JSON.stringify(await colNames())}, want ${w}`));
+  };
+  const boardMd = () => p.evaluate(() => window.riftpipe.readFile("board.md"));
+  const mdIs = async (want, what) => { const md = await boardMd(); if (md !== want) fail(`${what}: board.md = ${JSON.stringify(md)}, want ${JSON.stringify(want)}`); };
+  const menu = async (col, action) => { await column(col).locator(".column-menu summary").click(); await column(col).locator(`.${action}`).click(); };
+  const waitAlert = async (re, what) => {
+    for (let i = 0; i < 80; i++) { if (alerts.some((m) => re.test(m))) return; await p.waitForTimeout(100); }
+    fail(`${what}: no alert matching ${re}; alerts ${JSON.stringify(alerts)}`);
+  };
+
+  await p.goto(base, { waitUntil: "load" });
+  await openBoard(p);
+  const slug = new URL(p.url()).searchParams.get("b");
+  await waitColumns(["Todo", "Doing", "Done"], "a new board");
+
+  answers.push("Review");
+  await p.locator(".add-column-btn").click();
+  await waitColumns(["Todo", "Doing", "Review", "Done"], "after + Add column");
+  await mdIs("# My Board\n\n- Todo\n- Doing\n- Review\n- Done\n", "after + Add column");
+  console.log("✓ + Add column puts the new column before Done, in board.md");
+
+  answers.push("review");
+  await p.locator(".add-column-btn").click();
+  await waitAlert(/there is already a column “Review”/, "a taken name");
+  if (JSON.stringify(await colNames()) !== JSON.stringify(["Todo", "Doing", "Review", "Done"])) {
+    fail(`a taken name should change nothing: columns ${JSON.stringify(await colNames())}`);
+  }
+  console.log("✓ a name already taken (any case) is refused");
+
+  const add = column("Doing").locator(".add-card input");
+  await add.fill("Busy card");
+  await add.press("Enter");
+  await column("Doing").locator(".card", { hasText: "Busy card" }).waitFor({ timeout: TIMEOUT });
+  const [id] = await p.evaluate(() => window.riftpipe.listDir("tickets"));
+  answers.push("In progress");
+  await menu("Doing", "column-rename");
+  await waitColumns(["Todo", "In progress", "Review", "Done"], "after Rename");
+  await column("In progress").locator(".card", { hasText: "Busy card" }).waitFor({ timeout: TIMEOUT });
+  if (!(await p.evaluate((id) => window.riftpipe.readFile(`tickets/${id}/row.toml`), id))?.includes('column = "In progress"')) {
+    fail("Rename should move the card's row.toml to the new column");
+  }
+  await mdIs("# My Board\n\n- Todo\n- In progress\n- Review\n- Done\n", "after Rename");
+  console.log("✓ Rename renames the column and moves its cards along");
+
+  await column("Review").locator(".column-title").dragTo(column("Todo"));
+  await waitColumns(["Review", "Todo", "In progress", "Done"], "after dragging Review onto Todo");
+  await mdIs("# My Board\n\n- Review\n- Todo\n- In progress\n- Done\n", "after the drag");
+  await menu("Review", "column-right");
+  await waitColumns(["Todo", "Review", "In progress", "Done"], "after Move right");
+  console.log("✓ dragging a column's title and Move right reorder the columns");
+
+  await column("In progress").locator(".column-menu summary").click();
+  if (!(await column("In progress").locator(".column-remove").isDisabled())) fail("a column with a card can't be removed");
+  await column("In progress").locator(".column-menu summary").click();
+  await menu("Review", "column-remove");
+  await waitColumns(["Todo", "In progress", "Done"], "after Remove");
+  await mdIs("# My Board\n\n- Todo\n- In progress\n- Done\n", "after Remove");
+  console.log("✓ Remove only for an empty column");
+
+  await p.locator(".activity-toggle").click();
+  await p.waitForSelector(".activity .event-what", { timeout: TIMEOUT });
+  for (const t of ["added the column “Review”", "renamed the column “Doing” to “In progress”", "removed the column “Review”"]) {
+    await p.waitForFunction((t) => [...document.querySelectorAll(".activity .event-what")].some((e) => e.textContent?.includes(t)), t, { timeout: TIMEOUT }).catch(() => fail(`Activity misses “${t}”`));
+  }
+  await p.locator(".activity-toggle").click();
+  console.log("✓ the column edits show in Activity");
+
+  await p.goto(base + "?view=all", { waitUntil: "load" });
+  await p.locator("main.columns .column-title", { hasText: "In progress" }).waitFor({ timeout: TIMEOUT });
+  if ((await p.locator(".add-column-btn, .column-menu").count()) > 0) fail("the All view offers no column edits");
+  await p.goto(`${base}?b=${slug}`, { waitUntil: "load" });
+  await openBoard(p);
+  await waitColumns(["Todo", "In progress", "Done"], "after a reload");
+  console.log("✓ none in the All view; the board keeps its columns");
+
+  console.log("\nPASS — column edits work");
+} finally {
+  await browser.close();
+}

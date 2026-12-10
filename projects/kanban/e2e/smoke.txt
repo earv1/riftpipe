@@ -9,6 +9,7 @@ card-seen
 card-worker
 shortcuts
 view-filters
+column-edit
 assignee
 artifact-links
 subtasks
