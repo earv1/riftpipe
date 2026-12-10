@@ -120,7 +120,8 @@ export function isValidRepo(s: string): boolean {
 
 /** Parse `board.md` → title, ordered columns, and the board's GitHub repo: an optional
  *  `repo: owner/name` line (null when absent or not a valid repo). Robust to a missing/blank file.
- *  Every other line is ignored, so older versions skip the `repo:` line. */
+ *  Every other line is ignored, so older versions skip the `repo:` line. A column listed twice, in any case (two
+ *  devices moved it, or added `review` and `Review`, at once), counts once, as and where it first appears. */
 export function parseBoardMd(text: string): { title: string; columns: string[]; repo: string | null } {
   const title = firstHeading(text) ?? "Board";
   const columns: string[] = [];
@@ -129,7 +130,7 @@ export function parseBoardMd(text: string): { title: string; columns: string[]; 
     const line = raw.replace(/\s+$/, "");
     if (line.startsWith("- ")) {
       const c = line.slice(2).trim();
-      if (c) columns.push(c);
+      if (c && !columns.some((k) => k.toLowerCase() === c.toLowerCase())) columns.push(c);
     }
     const r = /^repo:\s*(\S+)$/.exec(line);
     if (repo === null && r && isValidRepo(r[1])) repo = r[1];

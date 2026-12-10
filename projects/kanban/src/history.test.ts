@@ -239,6 +239,14 @@ Deno.test("describe — tags and projects", () => {
     describeEvent(e("project.migrate", { title: "My Board", cards: 3 }), titleOf, v, false),
     "moved the old single board “My Board” here",
   );
+  assert.equal(describeEvent(e("column.add", { column: "Review" }), titleOf, v, false), "added the column “Review”");
+  assert.equal(
+    describeEvent(e("column.rename", { from: "Doing", to: "In progress", cards: 2 }), titleOf, v, false),
+    "renamed the column “Doing” to “In progress”",
+  );
+  assert.equal(describeEvent(e("column.move", { column: "Review", to: 1 }), titleOf, v, false), "moved the column “Review” to position 2");
+  assert.equal(describeEvent(e("column.move", { column: "Review" }), titleOf, v, false), "moved the column “Review”");
+  assert.equal(describeEvent(e("column.remove", { column: "Review" }), titleOf, v, false), "removed the column “Review”");
 
   assert.equal(
     eventWho({ ts: "t", device: "me", kind: "k", author: "agent-1" }, v),

@@ -147,6 +147,24 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   Ctrl, Meta or Alt held, so on layouts that need AltGr or Option for `[`,
   `]` or `?` (German, Nordic, many on macOS) those three don't work; the
   help says so.
+- **View filters in the URL:** the filter bar combines the search, several
+  tags (a card needs every wanted tag and none of the excluded ones; the Tag
+  select adds one, its chip drops it), hidden columns (the Columns
+  checklist) and, in the All view, hidden boards. They live in the address
+  bar next to `b` and `card` (`q`, `tag`, `notag`, `hide`, `hideboard`), so a
+  bookmark or a link opens the same view, and reload and Back keep it. A
+  filter change rewrites the current history entry; switching boards starts
+  unfiltered; Clear filters drops them all (`src/viewFilter.ts`,
+  `e2e/view-filters.mjs`).
+- **Columns in the browser:** in the board view a column's ⋯ menu renames
+  it (its cards follow), moves it left or right, and removes it when no
+  card is in it; dragging a column's title onto another column moves it
+  there; + Add column adds one before the Done column. An edit that would
+  change which column is Done is refused (edit `board.md` for that). Each
+  rewrites only `board.md`'s `- ` lines (the title, `repo:` and the rest
+  are kept), so every device and the CLI read the change, and logs
+  `column.add`, `column.rename`, `column.move` or `column.remove`
+  (`src/columnEdit.ts`, `e2e/column-edit.mjs`).
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and

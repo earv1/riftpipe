@@ -265,6 +265,14 @@ export function describe(
       }
       return inCard ? s : s === "groomed" ? `groomed ${T}` : `${s} on ${T}`;
     }
+    case "column.add":
+      return `added the column ${q(str(e.column))}`;
+    case "column.rename":
+      return `renamed the column ${q(str(e.from))} to ${q(str(e.to))}`;
+    case "column.move":
+      return `moved the column ${q(str(e.column))}${typeof e.to === "number" ? ` to position ${e.to + 1}` : ""}`;
+    case "column.remove":
+      return `removed the column ${q(str(e.column))}`;
     case "project.create":
       return `created this board, ${q(str(e.title))}`;
     case "project.rename":

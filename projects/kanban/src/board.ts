@@ -66,7 +66,7 @@ export const {
   getBoard, loadBoard, patchBoard, getCard, getCardDetail, addCard, patchCard, editCard, moveCard, setTags, flushPendingEdits, addComment, deleteCard,
   cleanLeftovers, isArchived, listArchive, getArchivedCardDetail, archiveCard, archiveDone, unarchiveCard,
   listAttachments, addAttachment, readAttachment, deleteAttachment, deleteComment,
-  getAllBoards, boardName, backfillBoardName, renameBoard, initBoard,
+  getAllBoards, boardName, backfillBoardName, renameBoard, initBoard, addColumn, renameColumn, moveColumn, removeColumn,
 } = api;
 
 if (typeof window !== "undefined") {

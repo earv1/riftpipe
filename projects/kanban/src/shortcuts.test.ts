@@ -42,6 +42,10 @@ Deno.test("newCardColumn", () => {
   assert.equal(newCardColumn(["Done", "Next", "Later"]), "Next");
   assert.equal(newCardColumn(["Done"]), null);
   assert.equal(newCardColumn([]), null);
+  // Only Doing shown on a board whose Done column is Shipped: Doing still takes the card.
+  assert.equal(newCardColumn(["Backlog", "Doing", "Shipped"], ["Doing"]), "Doing");
+  assert.equal(newCardColumn(["Backlog", "Doing", "Shipped"], ["Doing", "Shipped"]), "Doing");
+  assert.equal(newCardColumn(["Backlog", "Doing", "Shipped"], ["Shipped"]), null);
 });
 
 Deno.test("neighbourColumn", () => {

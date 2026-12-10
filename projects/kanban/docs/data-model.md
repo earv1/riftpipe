@@ -190,6 +190,14 @@ cards are in each column. A column's cards = "every ticket whose `row.toml`
 `column ==` this one, ordered by `position`." This keeps moves isolated to one
 small file and keeps `board.md` quiet (low-conflict).
 
+The web app edits columns by rewriting only the `- ` lines (`src/columnEdit.ts`): a new column goes
+before the Done column, a renamed column's cards get the new `column` in their `row.toml`, and only an
+empty column can be removed. An edit that would change which column is Done (removing or renaming it,
+or, with no column named Done, moving the last one) is refused: that takes editing `board.md` by hand.
+Two devices editing columns at once merge as text; a column listed twice counts once. A card whose
+`row.toml` names a column the board no longer has (another device put it there before a rename or remove
+reached it) shows in the web app's first column, marked, until it is moved; its row is not rewritten.
+
 ## Deletes
 
 "Delete card" is a real delete of `tickets/<id>/` through the file API's

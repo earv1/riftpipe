@@ -67,7 +67,7 @@ try {
   await search.fill("login");
   await shows(["Fix Login bug"], "“login” with #bug");
   if ((await status()) !== "1 card matches “login” with #bug") fail(`status with #bug = ${JSON.stringify(await status())}`);
-  await p.selectOption(".tag-filter", "");
+  await p.locator('.filter-chip[data-filter="tag:bug"]').click();
   await shows(["Fix Login bug", "Release notes"], "“login” after the tag filter is cleared");
   console.log("✓ the search works together with the tag filter");
 

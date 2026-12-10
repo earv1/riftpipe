@@ -35,6 +35,10 @@ import {
   backfillBoardName,
   renameBoard,
   initBoard,
+  addColumn,
+  renameColumn,
+  moveColumn,
+  removeColumn,
   setBoards,
   linkTopic,
   ready,
@@ -50,7 +54,6 @@ import {
   projectHue,
   UNGROOMED,
   allTags,
-  matchesTagFilter,
   assigneeChoices,
   type View,
   type CardRef,
@@ -68,6 +71,21 @@ import {
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
+import { placeLostCards } from "./columnEdit.ts";
+import {
+  columnFilterLabel,
+  filterSearch,
+  FILTER_URL_MS,
+  isFilterActive,
+  matchesTags,
+  NO_FILTER,
+  parseFilterParams,
+  tagChoice,
+  type ViewFilter,
+  withBoardHidden,
+  withColumnHidden,
+  withTag,
+} from "./viewFilter.ts";
 import { isChanged, lastChangeByOthers, loadSeen, markSeen, readSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
 import { isDoingColumn, lastActivity, notAfter } from "./worker.ts";
 import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, SHORTCUTS_LAYOUT_NOTE, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
@@ -104,7 +122,8 @@ import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } fro
 /** A card, tagged with the board (`project` = its slug) it came from and a cross-board-unique
  *  key. `readonly`: another board's card, read from its local copy (only the live board is
  *  open for changes). */
-type ProjCard = Card & { project: string; key: string; readonly: boolean };
+/** A card as the board shows it; `lostColumn`: the column its row holds, gone from its board (`placeLostCards`). */
+type ProjCard = Card & { project: string; key: string; readonly: boolean; lostColumn?: string };
 
 /** The ws transport's live board: a signaling room, not on the board list. */
 const WS_BOARD = "board";
@@ -113,12 +132,76 @@ const WS_BOARD = "board";
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
 
+/** The drag data type of a column's title (column reorder), apart from a card's `text/plain` key. */
+const COLUMN_DRAG_TYPE = "application/x-riftboard-column";
+
+/** Close `<details>` menu `menu`, the focus back on its summary. */
+function closeMenu(menu: HTMLDetailsElement): void {
+  menu.open = false;
+  menu.querySelector("summary")?.focus();
+}
+
+/** Close the `<details>` menu the clicked element sits in, the focus back on its summary. */
+function closeDetails(e: Event): void {
+  const menu = (e.currentTarget as HTMLElement | null)?.closest("details");
+  if (menu) closeMenu(menu);
+}
+
+/** A `<details>` menu's keydown: Esc closes it, the focus back on its summary (and nothing else sees the Esc). */
+function menuKeyDown(e: KeyboardEvent & { currentTarget: HTMLDetailsElement }): void {
+  if (e.key !== "Escape" || !e.currentTarget.open) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeMenu(e.currentTarget);
+}
+
+/** A `<details>` menu's focusout: the focus went outside it, so it closes (one menu open at a time). Its list
+ *  has tabindex -1, so a click inside it keeps the focus inside. */
+function menuFocusOut(e: FocusEvent & { currentTarget: HTMLDetailsElement }): void {
+  const to = e.relatedTarget;
+  if (to instanceof Node && e.currentTarget.contains(to)) return;
+  e.currentTarget.open = false;
+}
+
 export function App() {
   // The ws transport (native bridge) puts a signaling room in the hash, and every URL the app
   // writes keeps it. In iroh mode a hash is a board link (its secret) on its way out of the
   // address bar: a URL the app writes never copies it.
   const wsMode = transport() === "ws";
   const keptHash = () => (wsMode ? location.hash : "");
+  // The view filter (`viewFilter.ts`): the search text, wanted and excluded tags, hidden columns and (All view)
+  // hidden boards. It lives in the URL next to `b` and `card` (q, tag, notag, hide, hideboard), so a bookmark or
+  // a link opens the same view. A change rewrites the current history entry; typing in the search box waits
+  // for a pause first.
+  const [viewFilter, setViewFilter] = createSignal<ViewFilter>(parseFilterParams(location.search));
+  let filterUrlTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Write the filter into the URL now, rewriting the current history entry. */
+  const writeFilterUrl = () => {
+    clearTimeout(filterUrlTimer);
+    filterUrlTimer = undefined;
+    const search = filterSearch(location.search, viewFilter());
+    if (search !== location.search) history.replaceState(null, "", location.pathname + search + keptHash());
+  };
+  /** A write still waiting for a pause in typing lands now, before a new history entry copies the URL. */
+  const flushFilterUrl = () => {
+    if (filterUrlTimer !== undefined) writeFilterUrl();
+  };
+  /** Show filter `next` and put it in the URL; `typing` (the search box) waits FILTER_URL_MS for a pause. */
+  const updateFilter = (next: ViewFilter, typing = false) => {
+    setViewFilter(next);
+    clearTimeout(filterUrlTimer);
+    filterUrlTimer = undefined;
+    if (typing) filterUrlTimer = setTimeout(writeFilterUrl, FILTER_URL_MS);
+    else writeFilterUrl();
+  };
+  /** Show the filter the URL holds (startup, Back/Forward, a switch); a write still waiting is dropped. */
+  const filterFromUrl = () => {
+    clearTimeout(filterUrlTimer);
+    filterUrlTimer = undefined;
+    setViewFilter(parseFilterParams(location.search));
+  };
+  /** The board search's text (`matchesBoardSearch`). */
+  const boardQuery = () => viewFilter().query;
   const [theme, setThemeSig] = createSignal<ThemeChoice>(parseThemeChoice(localStorage.getItem(THEME_KEY)));
   const setTheme = (c: ThemeChoice) => { setThemeSig(c); localStorage.setItem(THEME_KEY, c); applyTheme(c, document.documentElement); };
   const [board, setBoard] = createStore<{
@@ -145,6 +228,7 @@ export function App() {
    *  a new history entry (Back closes it); switching cards, closing, or `replace` rewrite the
    *  current entry. */
   const showCard = (c: CardRef | null, replace = false) => {
+    flushFilterUrl();
     pendingCard = null;
     const wasOpen = open() !== null;
     setOpen(c);
@@ -159,6 +243,7 @@ export function App() {
   /** Open (a new history entry) or close (rewrites the entry) the archive page; closes the drawer. */
   const showArchive = (open: boolean) => {
     if (open === archiveOpen()) return;
+    flushFilterUrl();
     setOpen(null);
     pendingCard = null;
     setArchiveOpen(open);
@@ -270,6 +355,8 @@ export function App() {
   // Drag-and-drop: which card is being dragged (by key), and which column is hovered.
   const [draggedId, setDraggedId] = createSignal<string | null>(null);
   const [dragOverCol, setDragOverCol] = createSignal<string | null>(null);
+  // Column reorder: which column's title is being dragged (board view, `columnEdit.ts`).
+  const [draggedCol, setDraggedCol] = createSignal<string | null>(null);
   // The board-wide Activity panel, and this device's id (for "You" labels).
   const [showActivity, setShowActivity] = createSignal(false);
   // The keyboard shortcuts' help (`?`, or the top bar's ? button).
@@ -339,12 +426,7 @@ export function App() {
   const project = (): string => { const v = view(); return v.kind === "board" ? v.project : ""; };
   const projectTitle = (slug: string) => projects().find((p) => p.slug === slug)?.title ?? slug;
   const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
-  // All view only: which boards' cards are hidden (checkbox filter).
-  const [hiddenProjects, setHiddenProjects] = createSignal<string[]>([]);
-  // The tag filter (both views): "" = any, "<tag>" = has it, "!<tag>" = doesn't.
-  const [tagFilter, setTagFilter] = createSignal("");
-  // The board search (both views, `boardSearch.ts`): "" = every card. `/` focuses its box, Esc clears it.
-  const [boardQuery, setBoardQuery] = createSignal("");
+  // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
   let boardSearchInput: HTMLInputElement | undefined;
 
   // Reload the board and nudge an open card (`boardReload.ts`): after a change, only the changed
@@ -381,7 +463,7 @@ export function App() {
       setBoard(
         "cards",
         reconcile(
-          boards.flatMap((b) => b.cards.map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
+          boards.flatMap((b) => placeLostCards(b.cards, b.columns).map((c) => ({ ...c, project: b.project, key: cardKey(b.project, c.id), readonly: b.project !== lv.slug }))),
           { key: "key" },
         ),
       );
@@ -438,7 +520,9 @@ export function App() {
   const navigate = (next: View) => {
     void flushPendingEdits();
     setMissingBoard(null);
-    history.pushState(null, "", location.pathname + archiveSearch(cardSearch(viewSearch(location.search, next), null), false) + keptHash());
+    flushFilterUrl();
+    history.pushState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER) + keptHash());
+    filterFromUrl(); // another view starts unfiltered; Back brings this one's filter back
     setView(next);
     setArchiveOpen(false);
     setOpen(null);
@@ -541,7 +625,9 @@ export function App() {
       if (view().kind !== "board") navigate(next);
       return Promise.resolve();
     }
-    history.pushState(null, "", location.pathname + archiveSearch(cardSearch(viewSearch(location.search, next), null), false));
+    flushFilterUrl();
+    history.pushState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER));
+    filterFromUrl();
     setView(next);
     setArchiveOpen(false);
     setOpen(null);
@@ -601,7 +687,8 @@ export function App() {
     setMissingBoard(null);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     const next: View = { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + archiveSearch(cardSearch(viewSearch(location.search, next), null), false));
+    history.replaceState(null, "", location.pathname + filterSearch(archiveSearch(cardSearch(viewSearch(location.search, next), null), false), NO_FILTER));
+    filterFromUrl();
     setView(next);
     setArchiveOpen(false);
     setOpen(null);
@@ -655,8 +742,10 @@ export function App() {
     const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
     if (v?.kind === "board" && named === null) {
       setMissingBoard(v.project);
-      if (new URLSearchParams(location.search).has("card")) {
-        history.replaceState(null, "", location.pathname + cardSearch(location.search, null));
+      // The last board opens instead, without the URL's card or view filter: they were the missing board's.
+      if (new URLSearchParams(location.search).has("card") || isFilterActive(parseFilterParams(location.search))) {
+        history.replaceState(null, "", location.pathname + filterSearch(cardSearch(location.search, null), NO_FILTER));
+        filterFromUrl();
       }
     }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
@@ -728,7 +817,10 @@ export function App() {
     await goLive(start.slug, start.link);
   };
   // Popstate and hashchange can both fire for one navigation: the second finds the board live.
-  const onRoute = () => void inBoardOrder(applyRoute).catch(() => {});
+  const onRoute = () => {
+    filterFromUrl(); // Back/Forward or a pasted link: the filter that entry's URL holds
+    void inBoardOrder(applyRoute).catch(() => {});
+  };
 
   onMount(() => {
     (globalThis as any).riftpipe.boardRefreshes = () => reload.passes();
@@ -897,15 +989,30 @@ export function App() {
   const titleOf = (id: string) => board.cards.find((c) => c.id === id)?.title ?? pastTitles().get(id) ?? id;
   const viewer = (): Viewer => ({ me: myId(), owner: authState().author });
 
-  const cardsIn = (col: string): ProjCard[] =>
-    board.cards
+  const cardsIn = (col: string): ProjCard[] => {
+    const f = viewFilter();
+    return board.cards
       .filter((c) =>
-        c.column === col && !(view().kind === "all" && hiddenProjects().includes(c.project)) &&
-        matchesTagFilter(c.tags, tagFilter()) && matchesBoardSearch(c, boardQuery())
+        c.column === col && !(view().kind === "all" && f.hiddenBoards.includes(c.project)) &&
+        matchesTags(c.tags, f) && matchesBoardSearch(c, f.query)
       )
       .sort((a, b) => a.position - b.position || a.project.localeCompare(b.project));
-  /** The cards the filters leave on the board, every column: what the board search's status counts. */
-  const shownCount = createMemo(() => board.columns.reduce((n, col) => n + cardsIn(col).length, 0));
+  };
+  /** The columns the view filter leaves on the board, in board order. */
+  const visibleColumns = createMemo(() => board.columns.filter((c) => !viewFilter().hiddenColumns.includes(c)));
+  /** The cards the filters leave on the board, every shown column: what the board search's status counts. */
+  const shownCount = createMemo(() => visibleColumns().reduce((n, col) => n + cardsIn(col).length, 0));
+  /** Whether the view filter wants or excludes any tag. */
+  const tagFiltered = () => viewFilter().tags.length > 0 || viewFilter().noTags.length > 0;
+  /** The tags the Tag select offers: every tag on the shown cards that isn't in the filter yet. */
+  const tagChoices = createMemo(() =>
+    allTags(board.cards).filter((t) => !viewFilter().tags.includes(t) && !viewFilter().noTags.includes(t))
+  );
+  /** Its "Cards without" choices: `ungroomed` first and always (groomed only), then the rest. */
+  const withoutChoices = createMemo(() =>
+    [UNGROOMED, ...tagChoices().filter((t) => t !== UNGROOMED)]
+      .filter((t) => !viewFilter().tags.includes(t) && !viewFilter().noTags.includes(t))
+  );
   /** The archive page is shown in place of the columns (it has its own search). */
   const archiveShown = () => archiveOpen() && view().kind === "board" && liveBoard() !== null && !noAccess();
   /** The board search is there whenever the columns show cards. */
@@ -915,7 +1022,7 @@ export function App() {
   const moveToColumn = async (key: string, col: string) => {
     if (readOnly()) return;
     const card = board.cards.find((c) => c.key === key);
-    if (!card || card.readonly || card.column === col) return;
+    if (!card || card.readonly || (card.column === col && card.lostColumn === undefined)) return;
     if (!(board.colsOf[card.project] ?? []).includes(col)) {
       alert(`“${projectTitle(card.project)}” has no “${col}” column — the card stays in “${card.column}”.`);
       return;
@@ -939,7 +1046,7 @@ export function App() {
   /** Run board shortcut `action` (`shortcuts.ts`); whether it did anything (then the key's default is prevented). */
   const runShortcut = (action: Exclude<ShortcutAction, "help">): boolean => {
     if (action === "new") {
-      const col = readOnly() ? null : newCardColumn(board.columns);
+      const col = readOnly() ? null : newCardColumn(board.columns, visibleColumns());
       const input = col === null ? null : document.querySelector<HTMLInputElement>(`section.column[data-column="${CSS.escape(col)}"] .add-card input[type=text]`);
       input?.focus();
       return input != null;
@@ -948,7 +1055,8 @@ export function App() {
     if (action === "move-left" || action === "move-right") {
       const card = current === null ? undefined : board.cards.find((c) => c.key === current);
       if (!card || card.readonly || readOnly()) return false;
-      const to = neighbourColumn(board.colsOf[card.project] ?? board.columns, card.column, action === "move-left" ? -1 : 1);
+      const cols = (board.colsOf[card.project] ?? board.columns).filter((c) => !viewFilter().hiddenColumns.includes(c));
+      const to = neighbourColumn(cols, card.column, action === "move-left" ? -1 : 1);
       if (to === null) return false;
       void moveToColumn(card.key, to).then(() => focusCard(card.key, to));
       return true;
@@ -979,6 +1087,47 @@ export function App() {
       setArchiving(false);
     }
     void refresh();
+  };
+
+  // ── Column edits (`columnEdit.ts`, written to board.md like the CLI writes it) ──
+  /** Columns can be edited: the board view of a live board this device may write, not the archive page. */
+  const canEditColumns = () => view().kind === "board" && liveBoard() !== null && !readOnly() && !noAccess() && !archiveShown();
+  /** Run column edit `op` on the live board; its error (a taken name, a column that still holds cards) is shown. */
+  const editColumns = async (op: (slug: string) => Promise<unknown>) => {
+    const lv = liveBoard();
+    if (lv === null || !canEditColumns()) return;
+    try {
+      await op(lv.slug);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    }
+    void refresh();
+  };
+  /** "+ Add column": ask for a name; the column goes before Done. */
+  const addColumnPrompt = () => {
+    const name = prompt("New column name:");
+    if (name === null || !name.trim()) return;
+    void editColumns((slug) => addColumn(slug, name));
+  };
+  /** The column menu's "Rename…": ask for the new name; the column's cards follow. */
+  const renameColumnPrompt = (col: string) => {
+    const name = prompt(`Rename the column “${col}”:`, col);
+    if (name === null || !name.trim() || name.trim() === col) return;
+    void editColumns((slug) => renameColumn(slug, col, name));
+  };
+  /** Move column `col` to index `to` of the live board's columns. */
+  const moveColumnTo = (col: string, to: number) => void editColumns((slug) => moveColumn(slug, col, to));
+  /** The shown column next to `col` (`dir` -1 left, 1 right), or null at that end: Move left/right skip hidden ones. */
+  const shownNeighbour = (col: string, dir: -1 | 1) => neighbourColumn(visibleColumns(), col, dir);
+  /** The menu's Move left/right: `col` takes the place of its shown neighbour that way (past any hidden column). */
+  const moveColumnPast = (col: string, dir: -1 | 1) => {
+    const to = shownNeighbour(col, dir);
+    if (to !== null) moveColumnTo(col, board.columns.indexOf(to));
+  };
+  /** Whether live-board column `col` holds no card (then its Remove is offered). */
+  const columnEmpty = (col: string) => {
+    const lv = liveBoard();
+    return lv !== null && !board.cards.some((c) => c.project === lv.slug && c.column === col);
   };
 
   /** Another board's card (All view): open that board, then the card. */
@@ -1336,8 +1485,8 @@ export function App() {
               <label class="project-filter-item">
                 <input
                   type="checkbox"
-                  checked={!hiddenProjects().includes(pr.slug)}
-                  onChange={(e) => setHiddenProjects(e.currentTarget.checked ? hiddenProjects().filter((s) => s !== pr.slug) : [...hiddenProjects(), pr.slug])}
+                  checked={!viewFilter().hiddenBoards.includes(pr.slug)}
+                  onChange={(e) => updateFilter(withBoardHidden(viewFilter(), pr.slug, !e.currentTarget.checked))}
                 />
                 <span class="project-tag" style={{ "--project-hue": String(projectHue(pr.slug)) }}>{pr.title}</span>
               </label>
@@ -1345,7 +1494,7 @@ export function App() {
           </For>
         </div>
       </Show>
-      <Show when={boardSearchShown() || (liveBoard() !== null && (allTags(board.cards).length > 0 || tagFilter() !== ""))}>
+      <Show when={boardSearchShown() || (liveBoard() !== null && (allTags(board.cards).length > 0 || tagFiltered()))}>
         <div class="filter-bar">
           <Show when={boardSearchShown()}>
             <div class="board-search-box" role="search">
@@ -1358,37 +1507,105 @@ export function App() {
                 aria-keyshortcuts="/"
                 title="Search cards by title, description or tag (press / to focus, Esc to clear)"
                 value={boardQuery()}
-                onInput={(e) => setBoardQuery(e.currentTarget.value)}
+                onInput={(e) => updateFilter({ ...viewFilter(), query: e.currentTarget.value }, true)}
                 onKeyDown={(e) => {
                   if (e.key !== "Escape") return;
                   if (boardQuery() === "") return void e.currentTarget.blur();
                   e.preventDefault();
                   e.stopPropagation();
-                  setBoardQuery("");
+                  updateFilter({ ...viewFilter(), query: "" });
                 }}
               />
               <kbd class="board-search-key" aria-hidden="true">/</kbd>
             </div>
           </Show>
-          <Show when={allTags(board.cards).length > 0 || tagFilter() !== ""}>
+          <Show when={allTags(board.cards).length > 0 || tagFiltered()}>
             <label>Tag{" "}
-              <select class="tag-filter" value={tagFilter()} onChange={(e) => setTagFilter(e.currentTarget.value)}>
-                <option value="">any</option>
-                <option value={`!${UNGROOMED}`}>groomed only (no #{UNGROOMED})</option>
-                <For each={allTags(board.cards)}>{(t) => <option value={t}>#{t}</option>}</For>
+              <select
+                class="tag-filter"
+                aria-label="Add a tag filter"
+                value=""
+                onChange={(e) => {
+                  const choice = tagChoice(e.currentTarget.value);
+                  e.currentTarget.value = "";
+                  if (choice !== null) updateFilter(withTag(viewFilter(), choice.tag, choice.mode));
+                }}
+              >
+                <option value="">add…</option>
+                <optgroup label="Cards with">
+                  <For each={tagChoices()}>{(t) => <option value={t}>#{t}</option>}</For>
+                </optgroup>
+                <optgroup label="Cards without">
+                  <For each={withoutChoices()}>
+                    {(t) => <option value={`!${t}`}>{t === UNGROOMED ? `groomed only (no #${UNGROOMED})` : `not #${t}`}</option>}
+                  </For>
+                </optgroup>
               </select>
             </label>
+            <For each={viewFilter().tags}>
+              {(t) => (
+                <button
+                  type="button"
+                  class="filter-chip"
+                  data-filter={`tag:${t}`}
+                  aria-label={`Drop the filter: with #${t}`}
+                  title={`Showing cards with #${t}: click to drop this filter`}
+                  onClick={() => updateFilter(withTag(viewFilter(), t, null))}
+                >
+                  #{t} <span aria-hidden="true">×</span>
+                </button>
+              )}
+            </For>
+            <For each={viewFilter().noTags}>
+              {(t) => (
+                <button
+                  type="button"
+                  class="filter-chip without"
+                  data-filter={`notag:${t}`}
+                  aria-label={`Drop the filter: without #${t}`}
+                  title={`Showing cards without #${t}: click to drop this filter`}
+                  onClick={() => updateFilter(withTag(viewFilter(), t, null))}
+                >
+                  not #{t} <span aria-hidden="true">×</span>
+                </button>
+              )}
+            </For>
+          </Show>
+          <Show when={boardSearchShown() && board.columns.length > 0}>
+            <details class="column-filter" onKeyDown={menuKeyDown} onFocusOut={menuFocusOut}>
+              <summary>{columnFilterLabel(board.columns, viewFilter())}</summary>
+              <div class="column-filter-list" tabIndex={-1}>
+                <For each={board.columns}>
+                  {(c) => (
+                    <label class="column-filter-item">
+                      <input
+                        type="checkbox"
+                        data-column={c}
+                        checked={!viewFilter().hiddenColumns.includes(c)}
+                        onChange={(e) => updateFilter(withColumnHidden(viewFilter(), c, !e.currentTarget.checked))}
+                      />
+                      {c}
+                    </label>
+                  )}
+                </For>
+              </div>
+            </details>
           </Show>
           <span classList={{ "board-search-status": true, nomatch: shownCount() === 0 }} role="status">
-            {boardSearchShown() ? boardFilterStatus(shownCount(), boardQuery(), tagFilter()) : ""}
+            {boardSearchShown() ? boardFilterStatus(shownCount(), boardQuery(), viewFilter()) : ""}
           </span>
           <Show when={boardSearchShown() && shownCount() === 0 && boardQuery().trim() !== ""}>
             <button
               type="button"
               class="board-search-clear"
-              onClick={() => { setBoardQuery(""); boardSearchInput?.focus(); }}
+              onClick={() => { updateFilter({ ...viewFilter(), query: "" }); boardSearchInput?.focus(); }}
             >
               Clear search
+            </button>
+          </Show>
+          <Show when={isFilterActive(viewFilter())}>
+            <button type="button" class="clear-filters" onClick={() => updateFilter(NO_FILTER)}>
+              Clear filters
             </button>
           </Show>
         </div>
@@ -1397,7 +1614,7 @@ export function App() {
         when={archiveShown()}
         fallback={
       <main classList={{ columns: true, "with-activity": showActivity() }}>
-        <For each={board.columns}>
+        <For each={visibleColumns()}>
           {(col) => (
             <section
               classList={{ column: true, "drag-over": dragOverCol() === col }}
@@ -1414,6 +1631,14 @@ export function App() {
               }}
               onDrop={(e) => {
                 e.preventDefault();
+                const movedCol = draggedCol();
+                if (movedCol !== null) {
+                  // A column's title dropped here: it takes this column's place.
+                  setDraggedCol(null);
+                  setDragOverCol(null);
+                  if (movedCol !== col) moveColumnTo(movedCol, board.columns.indexOf(col));
+                  return;
+                }
                 if (readOnly()) return;
                 const key = e.dataTransfer?.getData("text/plain") || draggedId();
                 setDragOverCol(null);
@@ -1421,7 +1646,61 @@ export function App() {
                 if (key) moveToColumn(key, col);
               }}
             >
-              <h2 class="column-title">{col}</h2>
+              <div class="column-head">
+                <h2
+                  class="column-title"
+                  draggable={canEditColumns()}
+                  title={canEditColumns() ? "Drag onto another column to move this one there" : undefined}
+                  onDragStart={(e) => {
+                    if (!canEditColumns()) return;
+                    e.stopPropagation();
+                    setDraggedCol(col);
+                    e.dataTransfer?.setData(COLUMN_DRAG_TYPE, col);
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragEnd={() => {
+                    setDraggedCol(null);
+                    setDragOverCol(null);
+                  }}
+                >
+                  {col}
+                </h2>
+                <Show when={canEditColumns()}>
+                  <details class="column-menu" onKeyDown={menuKeyDown} onFocusOut={menuFocusOut}>
+                    <summary class="column-menu-btn" aria-label={`Column “${col}”: rename, move or remove`} title="Column actions">⋯</summary>
+                    <div class="column-menu-list" tabIndex={-1}>
+                      <button type="button" class="column-rename" onClick={(e) => { closeDetails(e); renameColumnPrompt(col); }}>
+                        Rename…
+                      </button>
+                      <button
+                        type="button"
+                        class="column-left"
+                        disabled={shownNeighbour(col, -1) === null}
+                        onClick={(e) => { closeDetails(e); moveColumnPast(col, -1); }}
+                      >
+                        Move left
+                      </button>
+                      <button
+                        type="button"
+                        class="column-right"
+                        disabled={shownNeighbour(col, 1) === null}
+                        onClick={(e) => { closeDetails(e); moveColumnPast(col, 1); }}
+                      >
+                        Move right
+                      </button>
+                      <button
+                        type="button"
+                        class="column-remove"
+                        disabled={!columnEmpty(col) || board.columns.length <= 1}
+                        title={columnEmpty(col) ? undefined : "Only an empty column can be removed: move or archive its cards first"}
+                        onClick={(e) => { closeDetails(e); void editColumns((slug) => removeColumn(slug, col)); }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </details>
+                </Show>
+              </div>
               <Show when={view().kind === "board" && liveBoard() !== null && !noAccess() && isDoneColumn(board.columns, col)}>
                 <div class="archive-bar">
                   <Show when={!readOnly() && board.cards.some((c) => c.column === col)}>
@@ -1492,6 +1771,13 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <Show when={card.lostColumn}>
+                        {(lost) => (
+                          <div class="lost-column" title="Renamed or removed while this card was in it: move the card to a column">
+                            column “{lost()}” no longer exists
+                          </div>
+                        )}
+                      </Show>
                       <Show when={isDoingColumn(card.column) ? card.worker : undefined}>
                         {(w) => {
                           const last = createMemo(() => lastActivity(w(), card.id, historyEvents()));
@@ -1543,6 +1829,13 @@ export function App() {
             </section>
           )}
         </For>
+        <Show when={canEditColumns()}>
+          <div class="add-column">
+            <button type="button" class="add-column-btn" onClick={() => addColumnPrompt()}>
+              + Add column
+            </button>
+          </div>
+        </Show>
       </main>
         }
       >

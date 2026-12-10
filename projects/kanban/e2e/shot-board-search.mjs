@@ -64,7 +64,7 @@ try {
         await p.waitForTimeout(300);
         await p.screenshot({ path: `${OUT}/query-and-tag-${tag}.png`, fullPage: vp.name === "phone" });
 
-        await p.selectOption(".tag-filter", "");
+        await p.locator(".filter-chip").first().click();
         await p.locator(".board-search").fill("nothing like this");
         await p.waitForTimeout(300);
         await p.screenshot({ path: `${OUT}/nomatch-${tag}.png`, fullPage: vp.name === "phone" });

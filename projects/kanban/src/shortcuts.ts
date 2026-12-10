@@ -45,9 +45,11 @@ export function isTypingTarget(target: unknown): boolean {
   return typeof el.closest === "function" && el.closest("input, textarea, select") !== null;
 }
 
-/** The column `n` adds a card to: the one named Todo (any case), else the first that isn't Done; null with none. */
-export function newCardColumn(columns: readonly string[]): string | null {
-  return columns.find((c) => c.trim().toLowerCase() === "todo") ?? columns.find((c) => !isDoneColumn([...columns], c)) ?? null;
+/** The column `n` adds a card to: of the `shown` columns (default: every one of `columns`), the one named Todo
+ *  (any case), else the first that isn't `columns`' Done column (so hiding columns doesn't make another Done);
+ *  null with none. */
+export function newCardColumn(columns: readonly string[], shown: readonly string[] = columns): string | null {
+  return shown.find((c) => c.trim().toLowerCase() === "todo") ?? shown.find((c) => !isDoneColumn([...columns], c)) ?? null;
 }
 
 /** The column next to `current` in `columns` (`dir` -1 left, 1 right), or null at the edge or when `current` isn't there. */
