@@ -89,6 +89,7 @@ export interface CardDetail extends Card {
   attachments: Attachment[];
 }
 
+// Keep in sync with write_board_md_if_absent in src/boards/meta.rs.
 export const DEFAULT_COLUMNS = ["Todo", "Doing", "Done"];
 
 /** The board's Done column: the one named "Done" (any case), else the last; undefined when the

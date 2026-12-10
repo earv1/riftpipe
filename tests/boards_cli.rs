@@ -57,6 +57,16 @@ fn boards_host_initializes_board_md_without_overwriting_existing_columns() {
     let (_, err, code) = boards(&cfg, &root, &["host", "existing"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     assert_eq!(std::fs::read_to_string(root.join("existing/board.md")).unwrap(), custom);
+
+    let legacy = root.join("legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("riftpipe-board.toml"), "name = \"Kept Name\"\n").unwrap();
+    let (_, err, code) = boards(&cfg, &root, &["host", "legacy", "--name", "Ignored Name"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("board.md")).unwrap(),
+        "# Kept Name\n\n- Todo\n- Doing\n- Done\n",
+    );
     std::fs::remove_dir_all(base).unwrap();
 }
 

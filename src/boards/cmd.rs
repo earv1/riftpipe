@@ -403,7 +403,9 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }
-    if let Err(e) = write_name_if_absent(&dir, &name).and_then(|_| write_board_md_if_absent(&dir, &name)) {
+    if let Err(e) = write_name_if_absent(&dir, &name).and_then(|_| {
+        write_board_md_if_absent(&dir, &read_name(&dir).unwrap_or(name))
+    }) {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }

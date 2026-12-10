@@ -49,6 +49,7 @@ pub fn write_name_if_absent(dir: &Path, name: &str) -> std::io::Result<bool> {
 pub fn write_board_md_if_absent(dir: &Path, name: &str) -> std::io::Result<bool> {
     write_if_absent(
         &dir.join("board.md"),
+        // Keep the columns in sync with DEFAULT_COLUMNS in projects/kanban/src/boardFormat.ts.
         &format!("# {name}\n\n- Todo\n- Doing\n- Done\n"),
     )
 }
