@@ -30,6 +30,10 @@ the propagation window (while some member still accepts the revoked key). Those 
 legitimate and survive. This is the same window that exists today. Closing it needs per-op device
 signatures, which is Phase 2.
 
+This also limits rebirth ordering: a stored op's agent name is not evidence that the local
+writer allocated its generation. A writer's in-memory counter advances only on its own
+rebirth allocations and is never inferred from received ops or tombstones.
+
 Also not covered in Phase 1:
 - a revoked device running a build older than this change (its ops have random agent names);
 - LWW files, records (`row.toml`), `.wal` logs, images, and `Delete` tombstones (Phase 2).
