@@ -398,7 +398,10 @@ impl RecoveryLock {
                 }
                 return self.save_while_pending(path, input).await;
             }
-            if let Some(mut committed) = self.resume_intent(device, writer, path).await? {
+            if let Some(mut committed) = self
+                .resume_intent(device, writer, path, Some(lease))
+                .await?
+            {
                 if local {
                     return Box::pin(self.run_text(device, writer, path, input, lease)).await;
                 }
@@ -504,7 +507,7 @@ impl RecoveryLock {
                 self.update(device, move |s| s.plan(*intent).map_err(error))
                     .await?;
                 checkpoint(self.topic, path, TextBarrier::Planned)?;
-                self.resume_intent(device, writer, path).await
+                self.resume_intent(device, writer, path, None).await
             }
             TextDraft::Unchanged { replies } if !replies.is_empty() => {
                 Ok(Some(TextOutcome::NoChange {
@@ -609,6 +612,7 @@ impl RecoveryLock {
         device: DeviceId,
         writer: &str,
         path: &str,
+        redo_lease: Option<bool>,
     ) -> Result<Option<TextOutcome>, JsValue> {
         for _ in 0..16 {
             let state = self.load_or_new(device).await?;
@@ -747,13 +751,42 @@ impl RecoveryLock {
                     };
                     let rev = p.id();
                     let record = found()?;
-                    let record = self
+                    let writer = writer.to_owned();
+                    let (record, reconciles) = self
                         .update(device, move |s| {
                             s.finish(&path_owned, id, rev, &record).map_err(error)?;
-                            Ok(record)
+                            // Check cuts after crediting the exact redo. Keep the path reserved
+                            // across crashes by committing a follow-up in the same IDB update.
+                            if let Some(lease) = redo_lease.filter(|_| !s.cuts().is_empty()) {
+                                let mut committed = Syncer::new(writer);
+                                committed.import_committed_text(&record).map_err(error)?;
+                                let draft = committed
+                                    .draft_text(
+                                        &path_owned,
+                                        committed.committed_text_base(&path_owned),
+                                        DraftTextInput::StartupScan,
+                                        s.cuts(),
+                                        true,
+                                        new_id(),
+                                    )
+                                    .map_err(|e| error(&e))?;
+                                if let TextDraft::Planned(next) = draft {
+                                    if !lease {
+                                        return Err(error(
+                                            "redo awaits the compensator for a newer revoke cut",
+                                        ));
+                                    }
+                                    s.plan(*next).map_err(error)?;
+                                    return Ok((record, true));
+                                }
+                            }
+                            Ok((record, false))
                         })
                         .await?;
                     checkpoint(self.topic, path, TextBarrier::Finish)?;
+                    if reconciles {
+                        continue;
+                    }
                     return Ok(Some(TextOutcome::Committed {
                         record,
                         notify,

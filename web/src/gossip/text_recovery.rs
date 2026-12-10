@@ -915,6 +915,55 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_redo_reconciles_new_revoke_cut() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        let device = DeviceKey::from_seed(&seed).id();
+        let cut = with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |s| {
+                let (&target, active) = s.cuts().first_key_value().unwrap();
+                let cut = active.cut.clone();
+                assert!(s.drop_cut(&target, active.revoke_id));
+                Ok(cut)
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
+        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        stop_after(topic, CARD, TextBarrier::Ready);
+        tab.event(Some(incoming), Publish::None).await;
+        assert!(!tab.drain().iter().any(contains_card));
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |s| {
+                let revoke =
+                    RevokeIntent::new(DeviceKey::from_seed(&seed).revoke(cut.device, [3; 16]), cut);
+                let id = revoke.id;
+                s.prepare_revoke(revoke, &TrustLog::new())
+                    .map_err(storage_error)?;
+                s.finish_revoke(id).map_err(storage_error)
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        tab.lane.clone().retry(false).await;
+        let mut sent_text = false;
+        for msg in tab.drain() {
+            if let SyncMsg::TextDelta { ops, .. } = msg {
+                let mut doc = EgWalkerText::new("reader");
+                assert!(doc.merge(&ops));
+                assert!(
+                    doc.content().contains("hello"),
+                    "redo published text beyond the newly active revoke cutoff"
+                );
+                sent_text = true;
+            }
+        }
+        assert!(sent_text, "corrected text must eventually publish");
+    }
+
+    #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
         let (topic, seed, cache, incoming) = fixture(true, false).await;
         assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
