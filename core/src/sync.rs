@@ -594,11 +594,17 @@ const RESYNC_FAILURES_PER_RETRY: u8 = 2;
 const MAX_RESYNC_REQUESTS: u8 = 3;
 
 /// Progress of one path's full-resync recovery (see [`Syncer::resync`]).
+#[derive(Clone, Copy)]
 struct ResyncState {
     /// Resync requests sent so far for this path.
     requests: u8,
     /// Failed merges since the most recent request.
     failures: u8,
+}
+
+struct DraftResync {
+    pending: Option<ResyncState>,
+    parked: bool,
 }
 
 /// Most fingerprints a tree tombstone keeps in `seen` (oldest dropped).
@@ -2260,11 +2266,63 @@ impl Syncer {
     pub fn draft_text(
         &self,
         path: &str,
+        visible: VisibleBase,
+        input: DraftTextInput<'_>,
+        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        can_plan_undo: bool,
+        id: IntentId,
+    ) -> Result<TextDraft, String> {
+        self.draft_text_inner(path, visible, input, cuts, can_plan_undo, id, None)
+    }
+
+    /// As [`Self::draft_text`], but preserve the admitted path's ephemeral full-resync
+    /// budget across detached decode attempts. No ops, peer vectors or cuts are installed.
+    pub fn draft_text_with_resync(
+        &mut self,
+        path: &str,
+        visible: VisibleBase,
+        input: DraftTextInput<'_>,
+        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        can_plan_undo: bool,
+        id: IntentId,
+    ) -> Result<TextDraft, String> {
+        let mut progress = self.text_resync(path);
+        let result = self.draft_text_inner(path, visible, input, cuts, can_plan_undo, id, Some(&mut progress));
+        self.set_text_resync(path, progress);
+        result
+    }
+
+    /// Transfer only this path's retry counters between a checked adapter scratch and its cache.
+    pub fn copy_text_resync(&mut self, path: &str, from: &Syncer) {
+        self.set_text_resync(path, from.text_resync(path));
+    }
+
+    fn text_resync(&self, path: &str) -> DraftResync {
+        DraftResync { pending: self.resync.get(path).copied(), parked: self.parked.contains(path) }
+    }
+
+    fn set_text_resync(&mut self, path: &str, progress: DraftResync) {
+        if let Some(pending) = progress.pending {
+            self.resync.insert(path.into(), pending);
+        } else {
+            self.resync.remove(path);
+        }
+        if progress.parked {
+            self.parked.insert(path.into());
+        } else {
+            self.parked.remove(path);
+        }
+    }
+
+    fn draft_text_inner(
+        &self,
+        path: &str,
         mut visible: VisibleBase,
         input: DraftTextInput<'_>,
         cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
         can_plan_undo: bool,
         id: IntentId,
+        resync: Option<&mut DraftResync>,
     ) -> Result<TextDraft, String> {
         if !recovery::valid_text_path(path) {
             return Err("invalid recovery text path".into());
@@ -2308,7 +2366,13 @@ impl Syncer {
                 {
                     return Err("message is not an admitted mutation for this text path".into());
                 }
+                if let Some(progress) = resync.as_deref() {
+                    scratch.set_text_resync(path, DraftResync { pending: progress.pending, parked: progress.parked });
+                }
                 let applied = scratch.receive_inner(msg, &|_| false);
+                if let Some(progress) = resync {
+                    *progress = scratch.text_resync(path);
+                }
                 replies = applied.replies;
                 // A failed decoder can leave scratch partially changed. Do not persist it.
                 if applied.save.is_none() {
