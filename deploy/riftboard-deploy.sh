@@ -13,6 +13,9 @@ HS="${HOMESERVER_RELEASE_DIR:-$HOME/Documents/git/personal/homeserver/riftboard-
 FLUX="${FLUX:-$HOME/bin/flux}"
 APPS="$HS/kubernetes/yaml/apps"
 [ -d "$APPS" ] || { echo "no homeserver release worktree at $HS (see this script's header)" >&2; exit 1; }
+# tsc's build cache is tracked in homeserver and the pre-commit synth rewrites it on every deploy: drop that change
+# (only that file) so the last deploy doesn't block the next one.
+git -C "$HS" checkout -q -- kubernetes/yaml/apps/tsconfig.tsbuildinfo 2>/dev/null || true
 [ -z "$(git -C "$HS" status --porcelain)" ] || { echo "$HS has uncommitted changes" >&2; exit 1; }
 LOCK="${TMPDIR:-/tmp}/riftboard-deploy.lock"
 mkdir "$LOCK" 2>/dev/null || { echo "another riftboard deploy is running (remove $LOCK if not)" >&2; exit 1; }
