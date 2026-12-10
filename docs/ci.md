@@ -59,6 +59,11 @@ Measurement knobs (for the A/B below, still to be rerun on a quiet hal): `GATE_S
 (what smoke also waits for; default `release`), `GATE_NICE=1` (the cargo compiles under `nice -n 10`),
 `SMOKE_JOBS` (spec parallelism, default 6).
 
+Network knobs: `GATE_NETLOG=1` (`deploy/hal-check.sh -- 'GATE_NETLOG=1 deploy/ci/gate.sh'`) samples the gate
+container's off-machine TCP connections every 0.5 s for the whole run (`deploy/ci/netlog.py`) and prints them at
+the end, one line per remote address with its connection count, then a total. `HAL_NETWORK=none
+deploy/hal-check.sh …` runs the container with no network but loopback.
+
 The gate's container gets **4 CPUs**, not hal's 8: hal-check's containers run inside the in-cluster docker pod
 (namespace `docker`), which has `limits.cpu: 4` (cgroup `cpu.max` 400000/100000; `nproc` still says 8) and
 `requests.cpu: 100m`, so when hal is busy the gate gets a small share of even those.

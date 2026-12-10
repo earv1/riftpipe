@@ -21,6 +21,7 @@
 # riftpipe-src-<name>, riftpipe-target-root-<name>, … — its first run builds from cold.
 # The image is riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>, built here when hal lacks it.
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
+# HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
 set -euo pipefail
 hc_orig=("$@")
 DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
@@ -58,6 +59,7 @@ fi
 hc_inner+="$*"
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | docker --context hal run --rm -i --init --name "$HC_NAME" \
   --shm-size=2g \
+  ${HAL_NETWORK:+--network "$HAL_NETWORK"} \
   -v "riftpipe-src$S:/src" \
   -v riftpipe-cargo-registry:/usr/local/cargo/registry \
   -v "riftpipe-target-root$S:/src/target" \
