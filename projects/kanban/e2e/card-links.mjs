@@ -338,6 +338,35 @@ try {
     }
   });
 
+  await step("7d card and archive pushes carry Search without copying a held invite", async () => {
+    await a.evaluate(async () => {
+      const dir = "archive/tk_2450fdf1";
+      await globalThis.riftpipe.writeFile(`${dir}/row.toml`, 'column = "Done"\ndone = true\nposition = 1\n');
+      await globalThis.riftpipe.writeFile(`${dir}/card.md`, "# Archived fixture\n");
+    });
+    const alternate = ticket.slice(0, 128) + "00";
+    const lostSearch = [];
+    for (const [name, target] of [
+      ["card", b.locator(".card .title-link", { hasText: "c1" })],
+      ["archive", b.locator(".archive-link")],
+    ]) {
+      await b.goto(`${base}?b=alpha`, { waitUntil: "load" });
+      await target.waitFor({ timeout: TIMEOUT });
+      const marker = `${name}PushSealHeld`;
+      await b.evaluate(interceptInviteSeal, { ticket: alternate, marker });
+      await b.evaluate((invite) => { location.hash = invite; }, alternate);
+      await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      await b.locator(".board-search").fill("c1");
+      await target.click();
+      if (name === "card") await drawerShows(b, "c1");
+      else await b.locator(".archive-page").waitFor({ timeout: TIMEOUT });
+      if (params(b).get("q") !== "c1") lostSearch.push(name);
+      await noSecret(b);
+      // The next full navigation discards the held write, leaving the original invite stored.
+    }
+    if (lostSearch.length) throw new Error(`${lostSearch.join(" and ")} discarded the deferred Search`);
+  });
+
   await step("8 the copied card link opens the card on a device that has the board", async () => {
     await b.goto(cardLink, { waitUntil: "load" });
     await drawerShows(b, "c1");

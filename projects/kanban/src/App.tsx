@@ -268,7 +268,7 @@ export function App() {
     flushFilterUrl();
     pendingCard = null;
     setOpen(c);
-    const search = cardSearch(location.search, c);
+    const search = filterSearch(cardSearch(location.search, c), viewFilter());
     if (search === location.search) return;
     const url = location.pathname + search + keptHash();
     if (push) history.pushState(null, "", url);
@@ -276,6 +276,10 @@ export function App() {
   };
   // The archive page (`archive=1` in the URL): replaces the columns of the board view.
   const [archiveOpen, setArchiveOpen] = createSignal(parseArchiveParam(location.search));
+  const archiveUrl = (open: boolean) => {
+    const search = filterSearch(archiveSearch(cardSearch(location.search, null), open), viewFilter());
+    return location.pathname + search + keptHash();
+  };
   /** Open (a new history entry) or close (rewrites the entry) the archive page; closes the drawer. */
   const showArchive = (open: boolean) => {
     if (open === archiveOpen() || (!open && hasIncomingInvite())) return;
@@ -283,7 +287,7 @@ export function App() {
     setOpen(null);
     pendingCard = null;
     setArchiveOpen(open);
-    const url = location.pathname + archiveSearch(cardSearch(location.search, null), open) + keptHash();
+    const url = archiveUrl(open);
     if (open) history.pushState(null, "", url);
     else history.replaceState(null, "", url);
   };
@@ -1899,7 +1903,7 @@ export function App() {
                   <Show when={board.archived > 0}>
                     <a
                       class="archive-link"
-                      href={location.pathname + archiveSearch(cardSearch(location.search, null), true) + keptHash()}
+                      href={archiveUrl(true)}
                       onClick={(e) => { e.preventDefault(); showArchive(true); }}
                     >
                       Archive ({board.archived})
