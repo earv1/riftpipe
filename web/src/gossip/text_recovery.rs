@@ -5,11 +5,8 @@ use crate::{
     opfs,
     recovery::{self, TextOutcome},
 };
-use riftpipe_core::{
-    recovery::RestoreHint,
-    sync::{is_text_path, is_wal_path, Change, DurablePath},
-};
-use std::collections::{BTreeMap, BTreeSet};
+use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath};
+use std::collections::BTreeSet;
 
 pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
     match msg {
@@ -27,7 +24,6 @@ pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
 #[derive(Default)]
 struct Work {
     retry: BTreeSet<String>,
-    hints: BTreeMap<String, RestoreHint>,
     cursor: Option<String>,
 }
 
@@ -105,25 +101,6 @@ impl MeshText {
         } else {
             false
         };
-        let old_hint = matches!(input, TextInput::Admitted { .. })
-            .then(|| self.work.borrow_mut().hints.remove(path))
-            .flatten();
-        let refetch_restore = matches!(&input, TextInput::Admitted { source, message: SyncMsg::TextDelta { .. }, .. }
-            if old_hint.as_ref().is_some_and(|hint| *source == AdmissionSource::Unattributed || hint.source() != *source));
-        let input = match input {
-            TextInput::Admitted {
-                source,
-                message,
-                defer_conflicts,
-                ..
-            } => TextInput::Admitted {
-                source,
-                message,
-                restore: old_hint.clone(),
-                defer_conflicts,
-            },
-            other => other,
-        };
         let was_blocked = self.work.borrow().retry.contains(path);
         let outcome = lock
             .resume_text_locked(device, &writer, path, input, self.lease())
@@ -141,11 +118,10 @@ impl MeshText {
                 if !local && !observe_again {
                     notify.push(Delivery::Text(land));
                 }
-                self.work.borrow_mut().hints.remove(path);
                 (
                     Some(record),
                     Vec::new(),
-                    resync || was_blocked || refetch_restore,
+                    resync || was_blocked,
                     !remove || removed,
                     false,
                 )
@@ -153,7 +129,6 @@ impl MeshText {
             TextOutcome::NoChange {
                 record,
                 replies,
-                hint,
                 saved,
                 pending,
             } => {
@@ -161,17 +136,6 @@ impl MeshText {
                     self.work.borrow_mut().retry.insert(path.to_owned());
                     return Ok(saved);
                 }
-                let replies = if let Some(hint) = hint {
-                    let same = old_hint.as_ref() == Some(&hint);
-                    self.work.borrow_mut().hints.insert(path.to_owned(), hint);
-                    if same {
-                        Vec::new()
-                    } else {
-                        replies
-                    }
-                } else {
-                    replies
-                };
                 (record, replies, was_blocked, saved, !local)
             }
             TextOutcome::Blocked(e) => {
@@ -314,7 +278,7 @@ impl MeshText {
     async fn apply_locked(
         &self,
         lock: &RecoveryLock,
-        mut acc: Accepted,
+        acc: Accepted,
         direct: Option<[u8; 32]>,
         notify: &mut Vec<Delivery>,
     ) -> Result<Vec<riftpipe_core::sync::HelloCmp>, JsValue> {
@@ -325,7 +289,7 @@ impl MeshText {
         let mut comparisons = Vec::new();
         let defer = self.au.borrow().view_only();
         self.sy.borrow_mut().set_defer_conflicts(defer);
-        for (index, msg) in acc.apply.into_iter().enumerate() {
+        for msg in acc.apply {
             // A wrong channel or noncanonical alias may not mutate a text
             // path through the ordinary file/record queue.
             if !msg.is_read_request()
@@ -338,18 +302,12 @@ impl MeshText {
                 continue;
             }
             if let Some(path) = mutation_path(&msg).map(str::to_owned) {
-                let source = acc
-                    .text_sources
-                    .remove(&index)
-                    .unwrap_or(AdmissionSource::Unattributed);
                 if let Err(e) = self
                     .path_locked(
                         lock,
                         &path,
                         TextInput::Admitted {
-                            source,
                             message: msg,
-                            restore: None,
                             defer_conflicts: defer,
                         },
                         notify,
@@ -422,19 +380,7 @@ impl MeshText {
                     return Ok((false, Vec::new(), Vec::new(), false));
                 }
                 if let Some(incoming) = incoming {
-                    let mut data = this.au.borrow_mut().accept(incoming);
-                    if let Some(from) = direct {
-                        // A direct envelope supplies a transport source only for its
-                        // own unsigned Sync, never for messages released from the epoch buffer.
-                        if publish == Publish::DirectUnsigned {
-                            for source in data.text_sources.values_mut() {
-                                if *source == AdmissionSource::Unattributed {
-                                    *source = AdmissionSource::DirectPeer(from);
-                                }
-                            }
-                        }
-                    }
-                    acc.merge(data);
+                    acc.merge(this.au.borrow_mut().accept(incoming));
                 }
                 let mut notify = Vec::new();
                 let prev = this.sy.borrow().generation();
@@ -508,7 +454,6 @@ impl MeshText {
                 if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
                     warn(&e);
                 }
-                this.work.borrow_mut().hints.clear();
             }
             let prev = this.sy.borrow().generation();
             let mut notify = Vec::new();
@@ -576,7 +521,6 @@ impl MeshText {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Publish {
     None,
-    DirectUnsigned,
     Hello(Scope),
     Neighbor([u8; 32]),
 }
@@ -719,9 +663,7 @@ mod tests {
             assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
             let original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
             stop_after(topic, CARD, TextBarrier::Planned);
-            original
-                .event(Some(incoming), Publish::DirectUnsigned)
-                .await;
+            original.event(Some(incoming), Publish::None).await;
             assert!(original.drain().is_empty() && original.changes.borrow().is_empty());
             assert_eq!(
                 opfs::read_record_checked(&topic, CARD).await,
@@ -766,7 +708,7 @@ mod tests {
         let (topic, seed, cache, incoming) = fixture(false, true).await;
         let old = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         stop_after(topic, CARD, TextBarrier::Ready);
-        old.event(Some(incoming), Publish::DirectUnsigned).await;
+        old.event(Some(incoming), Publish::None).await;
         let id = DeviceKey::from_seed(&seed).id();
         with_recovery_lock(topic, move |lock| async move {
             // Simulate createWritable's file handle surviving without close().
@@ -794,9 +736,7 @@ mod tests {
         assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
         let original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         inject_recovery_io(topic, CARD, RecoveryIo::WriteText);
-        original
-            .event(Some(incoming), Publish::DirectUnsigned)
-            .await;
+        original.event(Some(incoming), Publish::None).await;
         assert_eq!(
             opfs::read_text_path_checked(&topic, CARD).await,
             Lookup::Found(OLD.into())
@@ -831,20 +771,17 @@ mod tests {
         let old = cache.durable(CARD).unwrap();
         let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
-        tab.event(Some(incoming), Publish::DirectUnsigned).await;
+        tab.event(Some(incoming), Publish::None).await;
         tab.event(None, Publish::Neighbor([1; 32])).await;
         tab.event(None, Publish::Hello(Scope::Swarm)).await;
-        tab.event(
-            Some(SyncMsg::Resync { path: CARD.into() }),
-            Publish::DirectUnsigned,
-        )
-        .await;
+        tab.event(Some(SyncMsg::Resync { path: CARD.into() }), Publish::None)
+            .await;
         tab.event(
             Some(SyncMsg::Hello {
                 versions: Vec::new(),
                 lww_versions: Vec::new(),
             }),
-            Publish::DirectUnsigned,
+            Publish::None,
         )
         .await;
         with_recovery_lock(topic, {

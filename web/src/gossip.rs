@@ -248,7 +248,7 @@ use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthRese
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
-use riftpipe_core::recovery::{AdmissionSource, Lookup, RecoveryState, RevokeIntent};
+use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
 use crate::recovery::{with_recovery_lock, RecoveryLock, TextInput};
 mod text_recovery;
 use text_recovery::{MeshText, Publish};
@@ -277,7 +277,6 @@ const EPOCH_STORE_PREFIX: &str = "riftpipe:epochs:";
 #[derive(Default)]
 struct Accepted {
     apply: Vec<SyncMsg>,
-    text_sources: std::collections::BTreeMap<usize, AdmissionSource>,
     /// Read requests from a reader that may not write: answered via Syncer::receive_untrusted_read, never applied.
     read_only: Vec<SyncMsg>,
     send: Vec<MeshMsg>,
@@ -286,8 +285,6 @@ struct Accepted {
 
 impl Accepted {
     fn merge(&mut self, o: Accepted) {
-        let offset = self.apply.len();
-        self.text_sources.extend(o.text_sources.into_iter().map(|(i, source)| (i + offset, source)));
         self.apply.extend(o.apply);
         self.read_only.extend(o.read_only);
         self.send.extend(o.send);
@@ -754,22 +751,17 @@ impl Auth {
     /// (`AccessMode::admit`): into `acc.apply`, into `acc.read_only`, or dropped. A
     /// signed write whose signature doesn't verify is dropped.
     fn admit_into(&self, gm: MeshMsg, acc: &mut Accepted) {
-        let (msg, writer, source) = match gm {
-            MeshMsg::Sync(s) => (s, Writer::Unsigned, AdmissionSource::Unattributed),
+        let (msg, writer) = match gm {
+            MeshMsg::Sync(s) => (s, Writer::Unsigned),
             MeshMsg::SignedSync(sw) => {
                 let Some(author) = sw.author_verified() else { return };
                 let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) }, AdmissionSource::VerifiedSigner(author))
+                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) })
             }
             _ => return,
         };
         match self.mode().admit(&msg, writer) {
-            Admit::Apply => {
-                if text_recovery::mutation_path(&msg).is_some() {
-                    acc.text_sources.insert(acc.apply.len(), source);
-                }
-                acc.apply.push(msg);
-            }
+            Admit::Apply => acc.apply.push(msg),
             Admit::ReadOnly => acc.read_only.push(msg),
             Admit::Drop => {}
         }
@@ -1878,8 +1870,7 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                let publish = if matches!(other, Some(MeshMsg::Sync(_))) { Publish::DirectUnsigned } else { Publish::None };
-                                let Ok((_, comparisons)) = lane.clone().process(action, other, direct.then_some(from), publish).await else { continue };
+                                let Ok((_, comparisons)) = lane.clone().process(action, other, direct.then_some(from), Publish::None).await else { continue };
                                 for cmp in comparisons {
                                     ae.on_hello(js_sys::Date::now() as u64, from, cmp);
                                 }

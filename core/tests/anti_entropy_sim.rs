@@ -205,8 +205,13 @@ fn text_of(s: &Syncer, path: &str) -> String {
     let Some(rec) = s.durable(path) else {
         return String::new();
     };
-    let (DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. }) = rec.kind else {
-        panic!("{path} is not a live text doc")
+    let ops = match rec.kind {
+        DurableKind::TextReborn { ops, .. } if ops.is_empty() => {
+            assert_eq!(rec.disk, [0; 32], "an empty Restore record projects absence");
+            return String::new();
+        }
+        DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } => ops,
+        _ => panic!("{path} is not a live text doc"),
     };
     let mut doc = EgWalkerText::new("viewer");
     assert!(doc.merge(&ops));

@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::image::{ImageSv, TileImage};
 use crate::record::{self, Field, Fields};
 use crate::recovery::{
-    self, ActiveCut, AdmissionSource, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase,
-    RestoreHint, TextDraft, TextIntent, VisibleBase,
+    self, ActiveCut, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase, TextDraft,
+    TextIntent, VisibleBase,
 };
 use crate::text::EgWalkerText;
 
@@ -101,7 +101,8 @@ pub enum DurableKind {
     /// `Syncer::past`).
     Deleted { tomb: TreeTombstone, ops: Vec<u8>, past: Vec<PastTomb> },
     /// APPENDED: a text doc re-created after deletion(s) `superseded` (which it overrules); `past`
-    /// as for `Deleted`.
+    /// as for `Deleted`. Empty `ops` with a zero disk digest represents a standalone Restore:
+    /// the path is untombed, but has no document or file yet.
     TextReborn { ops: Vec<u8>, superseded: Vec<u64>, past: Vec<PastTomb> },
     /// APPENDED: an LWW file re-created after deletion(s) `superseded`.
     LwwReborn { version: u64, superseded: Vec<u64> },
@@ -1576,6 +1577,14 @@ impl Syncer {
                 disk: [0; 32],
             });
         }
+        // Standalone Restore leaves only the overruled IDs and earlier-round history.
+        if let Some(superseded) = superseded.filter(|_| is_text_path(path)) {
+            return Some(DurablePath {
+                path: path.into(),
+                kind: DurableKind::TextReborn { ops: Vec::new(), superseded, past },
+                disk: [0; 32],
+            });
+        }
         None
     }
 
@@ -1597,7 +1606,7 @@ impl Syncer {
                 self.install_text_live(path, doc.expect("checked text history"), Vec::new(), Vec::new())
             }
             DurableKind::TextReborn { superseded, past, .. } => {
-                self.install_text_live(path, doc.expect("checked text history"), superseded.clone(), past.clone());
+                self.install_text_reborn(path, doc, superseded.clone(), past.clone());
             }
             DurableKind::Deleted { tomb, past, .. } => self.install_text_tomb(path, tomb.clone(), doc, past.clone()),
             _ => unreachable!("checked text record kind"),
@@ -1607,13 +1616,21 @@ impl Syncer {
     }
 
     fn install_text_live(&mut self, path: &str, doc: EgWalkerText, superseded: Vec<u64>, past: Vec<PastTomb>) {
+        self.install_text_reborn(path, Some(doc), superseded, past);
+    }
+
+    fn install_text_reborn(
+        &mut self, path: &str, doc: Option<EgWalkerText>, superseded: Vec<u64>, past: Vec<PastTomb>,
+    ) {
         if !superseded.is_empty() {
             self.superseded.insert(path.into(), superseded);
         }
         if !past.is_empty() {
             self.past.insert(path.into(), past);
         }
-        self.docs.insert(path.into(), doc);
+        if let Some(doc) = doc {
+            self.docs.insert(path.into(), doc);
+        }
     }
 
     fn install_text_tomb(&mut self, path: &str, tomb: TreeTombstone, doc: Option<EgWalkerText>, past: Vec<PastTomb>) {
@@ -1650,6 +1667,8 @@ impl Syncer {
             Some(bytes.clone())
         } else if let Some(text) = self.wal_text(path) {
             Some(text.into_bytes())
+        } else if is_text_path(path) && self.superseded.get(path).is_some_and(|ids| !ids.is_empty()) {
+            None // committed standalone Restore: no file, no Delete to publish
         } else {
             return Applied::default();
         };
@@ -1661,7 +1680,7 @@ impl Syncer {
     }
 
     /// Fresh full path state, including a Restore before a recreated doc's full state.
-    /// In the new driver this also answers Resync, so a lost Restore hint is refetched.
+    /// In the recovery drivers this also answers Resync, including a dropped Restore.
     pub fn current_path_reply(&self, path: &str) -> Vec<SyncMsg> {
         if self.tombs.contains_key(path) {
             return vec![self.tomb_msg(path)];
@@ -1697,6 +1716,16 @@ impl Syncer {
             || self.tombs.contains_key(&rec.path)
         {
             return Restored::Unusable;
+        }
+        if matches!(&rec.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()) {
+            if self.import_committed_text(&rec).is_err() {
+                return Restored::Unusable;
+            }
+            // Missing is the committed projection, not an offline deletion. If a local file
+            // was created since, retain the overruled IDs as it starts an ordinary text doc.
+            return file.filter(|bytes| !bytes.is_empty())
+                .and_then(|bytes| self.local_text(&rec.path, &String::from_utf8_lossy(bytes)))
+                .map_or(Restored::Clean, Restored::Changed);
         }
         match rec.kind {
             DurableKind::Text { ops } => self.restore_text(rec.path, ops, Vec::new(), Vec::new(), rec.disk, file),
@@ -2269,77 +2298,15 @@ impl Syncer {
             _ => {}
         }
         let mut replies = Vec::new();
-        let (input, retry_restore) = match input {
-            DraftTextInput::AfterRestore { source, hint, delta: delta @ SyncMsg::TextDelta { .. } }
-                if source == AdmissionSource::Unattributed || source != hint.source =>
-            {
-                // Act on B's message as if there were no hint from A: in particular the tomb's
-                // seen check still applies. Re-request Restore + text now or on journal release.
-                (DraftTextInput::Admitted { source, msg: delta }, true)
-            }
-            other => (other, false),
-        };
         match input {
-            DraftTextInput::Admitted { source, msg: SyncMsg::Restore { path: target, mut ids } } => {
-                if target != path || ids.len() > TREE_SUPERSEDED_CAP || ids.is_empty() {
-                    return Err("invalid text Restore".into());
-                }
-                ids.sort_unstable();
-                ids.dedup();
-                if let Some(t) = scratch.tombs.get(path).filter(|t| t.t.ids.iter().all(|id| ids.contains(id))) {
-                    return Ok(TextDraft::AwaitingRestore {
-                        hint: RestoreHint { path: path.into(), ids, source, tomb: t.t.clone() },
-                        request: SyncMsg::Resync { path: path.into() },
-                    });
-                }
-                return Ok(TextDraft::Unchanged { replies });
-            }
-            DraftTextInput::AfterRestore { hint, delta, .. } => {
-                let resync = || TextDraft::Unchanged { replies: vec![SyncMsg::Resync { path: path.into() }] };
-                let SyncMsg::TextDelta { path: target, ops, vv, origin } = delta else {
-                    return Ok(resync());
-                };
-                let Some(t) = scratch.tombs.get(path).filter(|t| t.t == hint.tomb) else {
-                    return Ok(resync());
-                };
-                if hint.path != path || target != path {
-                    return Ok(resync());
-                }
-                let mut full = EgWalkerText::new(scratch.agent());
-                if !full.merge(&ops) {
-                    // A compatible patch may depend on the history kept in this same-origin tomb.
-                    // Reframe the exact merged operations before the scratch Restore drops it.
-                    let Some(kept) = t.doc.as_ref().filter(|d| d.origin() == origin) else {
-                        return Ok(resync());
-                    };
-                    full = EgWalkerText::new(scratch.agent());
-                    if !full.merge(&kept.encode_full()) || !full.merge(&ops) {
-                        return Ok(resync());
-                    }
-                }
-                if full.origin().is_none()
-                    || full.origin() != origin
-                    || (t.t.origin == origin && seen_by(&full, &t.t.vv))
-                    || scratch.past_delete_covering(path, &full).is_some()
+            DraftTextInput::Admitted(msg) => {
+                if msg.path() != Some(path)
+                    || !matches!(msg, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. } | SyncMsg::Restore { .. })
                 {
-                    return Ok(resync());
-                }
-                scratch.receive_inner(SyncMsg::Restore { path: path.into(), ids: hint.ids.clone() }, &|_| false);
-                let applied =
-                    scratch.receive_inner(SyncMsg::TextDelta { path: target, ops: full.encode_full(), vv, origin }, &|_| false);
-                if applied.save.is_none() {
-                    return Ok(resync());
-                }
-            }
-            DraftTextInput::Admitted { msg, .. } => {
-                if msg.path() != Some(path) || !matches!(msg, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. }) {
                     return Err("message is not an admitted mutation for this text path".into());
                 }
                 let applied = scratch.receive_inner(msg, &|_| false);
                 replies = applied.replies;
-                if retry_restore && !replies.iter().any(|r| matches!(r, SyncMsg::Resync { .. })) {
-                    replies.push(SyncMsg::Resync { path: path.into() });
-                }
                 // A failed decoder can leave scratch partially changed. Do not persist it.
                 if applied.save.is_none() {
                     return Ok(TextDraft::Unchanged { replies });
@@ -5664,7 +5631,9 @@ mod tests {
         // A peer the revival's Restore left holding nothing keeps the round-1 Delete.
         let restore = SyncMsg::Restore { path: "x.md".into(), ids: p[3].superseded["x.md"].clone() };
         assert!(p[0].receive(dup(&restore)).save.is_some());
-        assert!(p[0].durable("x.md").is_none(), "a holds nothing");
+        assert!(!p[0].is_tombstoned("x.md") && text_of(&p[0], "x.md").is_none(), "a holds no live content");
+        assert!(matches!(p[0].durable("x.md").unwrap().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()));
+        assert!(p[0].current_path_reply("x.md").is_empty(), "no content-less Restore");
         let r = p[0].receive(dup(&d1));
         assert!(r.replies.is_empty(), "no content-less Restore");
         assert!(p[0].is_tombstoned("x.md"));

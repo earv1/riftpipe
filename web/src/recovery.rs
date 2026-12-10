@@ -297,18 +297,16 @@ use crate::opfs;
 use riftpipe_core::{
     crypto::generate_secret,
     recovery::{
-        next_text_effect, record_proves_intent, stage_text, valid_text_path, AdmissionSource,
-        DraftTextInput, ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck,
-        RestoreHint, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
+        next_text_effect, record_proves_intent, stage_text, valid_text_path, DraftTextInput,
+        ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck, ReadyFence,
+        TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
     },
     sync::{Change, DurablePath, SyncMsg, Syncer},
 };
 
 pub(crate) enum TextInput {
     Admitted {
-        source: AdmissionSource,
         message: SyncMsg,
-        restore: Option<RestoreHint>,
         defer_conflicts: bool,
     },
     Save(String),
@@ -327,7 +325,6 @@ pub(crate) enum TextOutcome {
     NoChange {
         record: Option<DurablePath>,
         replies: Vec<SyncMsg>,
-        hint: Option<RestoreHint>,
         saved: bool,
         pending: bool,
     },
@@ -465,27 +462,8 @@ impl RecoveryLock {
         }
         let saved = matches!(input, TextInput::Save(_));
         let snapshot;
-        let hint;
         let draft = match input {
-            TextInput::Admitted {
-                source,
-                message: delta @ SyncMsg::TextDelta { .. },
-                restore: Some(restore),
-                ..
-            } => {
-                hint = restore;
-                DraftTextInput::AfterRestore {
-                    source,
-                    hint: &hint,
-                    delta,
-                }
-            }
-            TextInput::Admitted {
-                source, message, ..
-            } => DraftTextInput::Admitted {
-                source,
-                msg: message,
-            },
+            TextInput::Admitted { message, .. } => DraftTextInput::Admitted(message),
             TextInput::Save(text) => {
                 snapshot = text;
                 DraftTextInput::LocalSnapshot(&snapshot)
@@ -524,19 +502,11 @@ impl RecoveryLock {
                 Ok(Some(TextOutcome::NoChange {
                     record: scratch.durable(path),
                     replies,
-                    hint: None,
                     saved: false,
                     pending: false,
                 }))
             }
             TextDraft::Unchanged { .. } => Ok(None),
-            TextDraft::AwaitingRestore { hint, request } => Ok(Some(TextOutcome::NoChange {
-                record: scratch.durable(path),
-                replies: vec![request],
-                hint: Some(hint),
-                saved: false,
-                pending: false,
-            })),
             TextDraft::CreateUntrackedEmpty => {
                 opfs::write_text_path_checked(&self.topic, path, "").await?;
                 Ok(Some(no_change(None, true)))
@@ -621,7 +591,6 @@ impl RecoveryLock {
         Ok(TextOutcome::NoChange {
             record: None,
             replies: Vec::new(),
-            hint: None,
             saved,
             pending: true,
         })
@@ -665,6 +634,7 @@ impl RecoveryLock {
             };
             let found =
                 || checked_record(record.clone())?.ok_or_else(|| error("no checked text record"));
+            let fence = ReadyFence::new(self);
             let mut checked_before = None;
             if effect == TextEffect::CheckBefore {
                 checked_before = Some(opfs::read_text_path_checked(&self.topic, path).await);
@@ -672,7 +642,7 @@ impl RecoveryLock {
                     Some(intent),
                     record.clone(),
                     witness,
-                    checked_before.as_ref(),
+                    checked_before.as_ref().map(|observed| (observed, &fence)),
                 );
             }
             let path_owned = path.to_owned();
@@ -938,7 +908,6 @@ fn no_change(record: Option<DurablePath>, saved: bool) -> TextOutcome {
     TextOutcome::NoChange {
         record,
         replies: Vec::new(),
-        hint: None,
         saved,
         pending: false,
     }
@@ -1278,9 +1247,7 @@ mod tests {
                 device,
                 &writer,
                 TextInput::Admitted {
-                    source: AdmissionSource::VerifiedSigner(removed),
                     message: delta(&b),
-                    restore: None,
                     defer_conflicts: false,
                 },
                 true,
