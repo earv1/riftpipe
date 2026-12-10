@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ARCHIVED_AT } from "./archive.ts";
-import { columnForDone, createBoard } from "./boardCore.ts";
+import { cardsToReread, changedCardIds, columnForDone, createBoard, type LoadedBoard } from "./boardCore.ts";
 import { doneColumn, isDoneColumn } from "./boardFormat.ts";
 import { subdirFs } from "./boardFs.ts";
 import { isValidProjectSlug } from "./projects.ts";
@@ -887,4 +887,159 @@ Deno.test("archiveCard — archive/<id>/ files an interrupted reopen left, which
   assert.equal(fs.files.has(stale), false);
   assert.deepEqual((await b.getArchivedCardDetail("alpha", c.id))!.comments, []);
   assert.ok(fs.files.has(`alpha/archive/${c.id}/row.toml`));
+});
+
+// ── patchBoard: a reload after a change rereads only the changed cards (tk_76692241) ──
+
+/** A board `alpha` with `n` cards, and the board-relative paths each write or delete since the
+ *  last `take()` (what the app's `watch` hears). */
+const watched = async (n: number) => {
+  const { fs, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const ids: string[] = [];
+  for (let i = 0; i < n; i++) ids.push((await b.addCard("alpha", "Todo", `card ${i}`)).id);
+  let paths: string[] = [];
+  for (const op of ["write", "writeBytes", "remove"] as const) {
+    const f = fs[op].bind(fs) as (p: string, x?: never) => Promise<never>;
+    (fs as unknown as Record<string, unknown>)[op] = (p: string, x?: never) => {
+      paths.push(p.slice("alpha/".length));
+      return f(p, x);
+    };
+  }
+  const take = () => {
+    const out = paths;
+    paths = [];
+    return out;
+  };
+  return { fs, b, ids, take };
+};
+
+/** A loaded board with its cards in id order (`patchBoard` appends a new card; a reload lists
+ *  them as the directory does). */
+const byId = (l: LoadedBoard) => ({ ...l, board: { ...l.board, cards: [...l.board.cards].sort((x, y) => x.id.localeCompare(y.id)) } });
+
+/** Patch `loaded` with the changes `take()` returns, as the app's reload does, and check it reads
+ *  as a full reload would. */
+const patchAndCompare = async (b: ReturnType<typeof mk>["b"], loaded: LoadedBoard, paths: string[]) => {
+  const ids = cardsToReread(loaded, paths);
+  assert.ok(ids !== null, `patchable: ${paths.join(", ")}`);
+  const patched = await b.patchBoard("alpha", loaded, ids);
+  assert.deepEqual(byId(patched), byId(await b.loadBoard("alpha")));
+  return patched;
+};
+
+Deno.test("changedCardIds — a card's files name its id; anything else is a full reload", () => {
+  assert.deepEqual(changedCardIds(["tickets/tk_1/card.md", "tickets/tk_1/row.toml", "archive/tk_2/card.md", "tickets/tk_3/comments/x.md"]), new Set(["tk_1", "tk_2", "tk_3"]));
+  assert.deepEqual(changedCardIds([]), new Set());
+  for (const p of ["board.md", "riftpipe-board.toml", "", "tickets/tk_1", "tickets/.tmp/x", "tickets//card.md", "other/tk_1/card.md"]) {
+    assert.equal(changedCardIds(["tickets/tk_1/card.md", p]), null, p);
+  }
+});
+
+Deno.test("cardsToReread — up to 16 cards or half the board; more is a full reload (a resync's batch)", async () => {
+  const { b } = await watched(40);
+  const loaded = await b.loadBoard("alpha");
+  const paths = (n: number) => Array.from({ length: n }, (_, i) => `tickets/tk_${i}/card.md`);
+  assert.equal(cardsToReread(loaded, paths(20))?.size, 20);
+  assert.equal(cardsToReread(loaded, paths(21)), null);
+  const small = await (await watched(2)).b.loadBoard("alpha");
+  assert.equal(cardsToReread(small, paths(16))?.size, 16);
+  assert.equal(cardsToReread(small, paths(17)), null);
+});
+
+Deno.test("patchBoard — an edited card is reread, the others kept as they were, `loaded` untouched", async () => {
+  const { b, ids, take } = await watched(3);
+  const loaded = await b.loadBoard("alpha");
+  take();
+  await b.patchCard("alpha", ids[1], { title: "renamed", description: "- [x] a\n- [ ] b\n" });
+  const patched = await patchAndCompare(b, loaded, take());
+  const card = patched.board.cards.find((c) => c.id === ids[1])!;
+  assert.equal(card.title, "renamed");
+  assert.deepEqual(card.subtasks, { done: 1, total: 2 });
+  assert.equal(patched.board.cards.find((c) => c.id === ids[0]), loaded.board.cards.find((c) => c.id === ids[0]), "an unchanged card is the same object");
+  assert.equal(loaded.board.cards.find((c) => c.id === ids[1])!.title, "card 1");
+});
+
+Deno.test("patchBoard — a new card shows; one whose row.toml hasn't landed yet shows too, then moves to its row", async () => {
+  const { fs, b, take } = await watched(2);
+  let loaded = await b.loadBoard("alpha");
+  take();
+  const c = await b.addCard("alpha", "Doing", "new");
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.equal(loaded.board.cards.find((x) => x.id === c.id)!.column, "Doing");
+
+  // A peer's add lands card.md first, row.toml after: each is its own change.
+  const row = fs.files.get(`alpha/tickets/${c.id}/row.toml`) as string;
+  await b.deleteCard("alpha", c.id);
+  loaded = await patchAndCompare(b, loaded, take());
+  await fs.write(`alpha/tickets/${c.id}/card.md`, "# from a peer\n");
+  loaded = await patchAndCompare(b, loaded, take());
+  await fs.write(`alpha/tickets/${c.id}/row.toml`, row);
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.equal(loaded.board.cards.find((x) => x.id === c.id)!.column, "Doing");
+});
+
+Deno.test("patchBoard — moves between columns and within one: column, position and done follow row.toml", async () => {
+  const { b, ids, take } = await watched(3);
+  let loaded = await b.loadBoard("alpha");
+  take();
+  await b.moveCard("alpha", ids[0], "Done");
+  const paths = take();
+  assert.deepEqual(paths.filter((p) => !p.startsWith("events/")), [`tickets/${ids[0]}/row.toml`]);
+  loaded = await patchAndCompare(b, loaded, paths);
+  const moved = loaded.board.cards.find((c) => c.id === ids[0])!;
+  assert.equal(moved.column, "Done");
+  assert.equal(moved.done, true);
+  await b.patchCard("alpha", ids[2], { position: -1 });
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.equal(loaded.board.cards.find((c) => c.id === ids[2])!.position, -1);
+  await b.editCard("alpha", ids[0], { done: false, addTags: ["perf"] });
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.deepEqual(loaded.board.cards.find((c) => c.id === ids[0])!.tags, ["perf"]);
+});
+
+Deno.test("patchBoard — a delete drops the card after each of its files' changes; a kept file makes it a leftover until cleaned", async () => {
+  const { fs, b, ids, take } = await watched(3);
+  let loaded = await b.loadBoard("alpha");
+  take();
+  // Every step of the delete, patched one change at a time (card.md goes first).
+  await b.addComment("alpha", ids[0], "hi", "me");
+  loaded = await patchAndCompare(b, loaded, take());
+  await b.deleteCard("alpha", ids[0]);
+  for (const p of take()) loaded = await patchAndCompare(b, loaded, [p]);
+  assert.equal(loaded.board.cards.some((c) => c.id === ids[0]), false);
+  assert.deepEqual(loaded.board.leftovers, []);
+
+  // A concurrent comment kept by edit-beats-delete: a leftover, dropped once it is cleaned.
+  await fs.remove(`alpha/tickets/${ids[1]}/card.md`);
+  await fs.write(`alpha/tickets/${ids[1]}/comments/late.md`, "late");
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.deepEqual(loaded.board.leftovers, [ids[1]]);
+  assert.equal(loaded.board.cards.some((c) => c.id === ids[1]), false);
+  await b.cleanLeftovers("alpha", ids[1]);
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.deepEqual(loaded.board.leftovers, []);
+  assert.deepEqual(loaded.board.cards.map((c) => c.id), [ids[2]]);
+});
+
+Deno.test("patchBoard — archive and reopen: the card leaves and comes back, the archived count follows", async () => {
+  const { b, ids, take } = await watched(2);
+  let loaded = await b.loadBoard("alpha");
+  take();
+  await b.moveCard("alpha", ids[0], "Done");
+  await b.archiveCard("alpha", ids[0]);
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.equal(loaded.board.archived, 1);
+  assert.equal(loaded.board.cards.some((c) => c.id === ids[0]), false);
+  await b.unarchiveCard("alpha", ids[0]);
+  loaded = await patchAndCompare(b, loaded, take());
+  assert.equal(loaded.board.archived, 0);
+  assert.equal(loaded.board.cards.find((c) => c.id === ids[0])!.column, "Todo");
+});
+
+Deno.test("patchBoard — a card this board never had (a sibling tab on another board) changes nothing", async () => {
+  const { b } = await watched(2);
+  const loaded = await b.loadBoard("alpha");
+  const patched = await b.patchBoard("alpha", loaded, ["tk_00000000"]);
+  assert.deepEqual(patched, loaded);
 });
