@@ -1667,8 +1667,6 @@ impl Syncer {
             Some(bytes.clone())
         } else if let Some(text) = self.wal_text(path) {
             Some(text.into_bytes())
-        } else if is_text_path(path) && self.superseded.get(path).is_some_and(|ids| !ids.is_empty()) {
-            None // committed standalone Restore: no file, no Delete to publish
         } else {
             return Applied::default();
         };
