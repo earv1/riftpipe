@@ -21,7 +21,8 @@ export async function traceA2Open(page) {
       emit(phase, detail);
     };
     globalThis.riftpipeBoardOpenTrace = once;
-    once("document:init", `visibility=${document.visibilityState}`);
+    const navigation = performance.getEntriesByType("navigation")[0];
+    once("document:init", `visibility=${document.visibilityState} ttfb=${navigation?.responseStart ? Math.round(navigation.responseStart) : "unknown"}`);
     document.addEventListener("DOMContentLoaded", () => once("document:dom-content-loaded"), { once: true });
     addEventListener("load", () => {
       const nav = performance.getEntriesByType("navigation")[0];
@@ -63,9 +64,26 @@ export async function traceA2Open(page) {
     });
     observer.observe(document, { childList: true, subtree: true, attributes: true });
   }, started);
+
+  // Observe the original selector calls without adding a browser round trip or changing the wait.
+  const waitForSelector = page.waitForSelector;
+  let attempts = 0;
+  page.waitForSelector = async function (selector, options) {
+    const attempt = ++attempts;
+    stamp(`selector:start attempt=${attempt} selector=${JSON.stringify(selector)}`);
+    try {
+      const handle = await waitForSelector.call(this, selector, options);
+      stamp(`selector:result attempt=${attempt} status=${handle ? "visible" : "no-handle"}`);
+      return handle;
+    } catch (error) {
+      stamp(`selector:result attempt=${attempt} status=${error.name === "TimeoutError" ? "timeout" : "error"}`);
+      throw error;
+    }
+  };
   return {
     stamp,
     done() {
+      page.waitForSelector = waitForSelector;
       eventLoop.disable();
       stamp(`event-loop delay p99/max=${Math.round(eventLoop.percentile(99) / 1e6)}/${Math.round(eventLoop.max / 1e6)}ms`);
     },
