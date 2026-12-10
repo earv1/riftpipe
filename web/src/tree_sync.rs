@@ -147,6 +147,16 @@ async fn page_node(sk: iroh::SecretKey) -> Result<crate::gossip::Node, String> {
     Ok(node)
 }
 
+pub(crate) fn trace_board_open(phase: &str) {
+    use wasm_bindgen::JsCast as _;
+    let global = js_sys::global();
+    if let Ok(f) = js_sys::Reflect::get(&global, &"riftpipeBoardOpenTrace".into()) {
+        if let Some(trace) = f.dyn_ref::<js_sys::Function>() {
+            let _ = trace.call1(&JsValue::UNDEFINED, &phase.into());
+        }
+    }
+}
+
 /// Connect + sync a file tree over **iroh** — no signaling server, no host you run
 /// (traffic rides n0's relays). With an empty `ticket`, this peer becomes the
 /// host: it binds, returns its ticket at once (put it in the share link; one with
@@ -185,10 +195,15 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     }
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
+    trace_board_open("opfs:enter:start");
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
     let on_merged = opfs_on_merged(on_change, topic);
+    trace_board_open("opfs:restore:start");
     let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::gossip_agent()).await;
+    trace_board_open("opfs:restore:end");
+    trace_board_open("iroh:bind:start");
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
+    trace_board_open("iroh:bind:end");
     // Peers seen on this board before: dialed now too (a reloaded host has no
     // bootstrap of its own — this is how it finds its joiners again).
     let known: Vec<iroh::EndpointId> = crate::gossip::load_peer_book(&topic)
@@ -197,6 +212,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         .filter_map(|b| iroh::EndpointId::from_bytes(b).ok())
         .collect();
 
+    trace_board_open("iroh:join:start");
     let (mesh, my_ticket) = if is_host {
         let mesh = node.join(secret, None, &known).await.map_err(|e| JsValue::from_str(&e))?;
         // The board is usable before the endpoint reaches a relay (offline, or a slow relay):
@@ -212,6 +228,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         let mesh = node.join(secret, Some(addr), &known).await.map_err(|e| JsValue::from_str(&e))?;
         (mesh, None)
     };
+    trace_board_open("iroh:join:end");
 
     // Device-linking auth: always carry this device's identity + the trust log
     // and epoch announces persisted for this board (its topic). The board is
@@ -223,7 +240,9 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     }
     // Under the board's `.wal` lock: read the `.wal` files, go live, then re-observe them —
     // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
+    trace_board_open("opfs:local-wal-lock:start");
     let wal_lock = crate::opfs::wal_lock(topic).await;
+    trace_board_open("opfs:local-wal-lock:acquired");
     let wal_files = crate::opfs::wal_files(topic).await;
     // Files written or deleted with no session up (after the restore read the tree) join the
     // Syncer before any merge can land; no await between this and going live.
@@ -233,6 +252,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
     drop(wal_lock);
+    trace_board_open("iroh:session:ready");
 
     Ok(my_ticket.map(|t| JsValue::from_str(&t)).unwrap_or(JsValue::NULL))
 }

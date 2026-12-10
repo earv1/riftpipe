@@ -119,7 +119,7 @@ import {
   type BoardList,
 } from "./boardList.ts";
 import { secretKV, secretSetPersisted } from "./fs.ts";
-import { measured } from "./perfTrace.ts";
+import { measured, traceBoardOpen } from "./perfTrace.ts";
 import { boardReload } from "./boardReload.ts";
 import { cleanBoardName } from "./boardName.ts";
 import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
@@ -511,6 +511,7 @@ export function App() {
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
       setBoard("loaded", true);
+      traceBoardOpen("board:rendered");
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
       if (!historyStarted) {
@@ -984,6 +985,7 @@ export function App() {
       await ready();
       migrateList(localStorage, secretKV());
       setBoardList(loadList(secretKV()));
+      traceBoardOpen("shared-storage:board-list:loaded");
       setMyId(auth.deviceId());
       refreshAuth();
       // Poll the lib's auth state — it changes as the board is locked or as

@@ -203,8 +203,18 @@ try {
   // must find out via BroadcastChannel, not a manual refresh.
   const a2 = await a.context().newPage();
   a2.on("pageerror", (e) => console.log("A2 pageerror:", e.message));
-  await a2.goto(base, { waitUntil: "load" });
-  await openBoard(a2, { timeout: 20000 });
+  const a2Trace = process.env.TRACE_A2_OPEN === "1"
+    ? await (await import("./trace-a2-open.mjs")).traceA2Open(a2)
+    : null;
+  try {
+    a2Trace?.stamp("navigation:start");
+    await a2.goto(base, { waitUntil: "load" });
+    a2Trace?.stamp("navigation:end, openBoard:start");
+    await openBoard(a2, { timeout: 20000 });
+    a2Trace?.stamp("openBoard:end");
+  } finally {
+    a2Trace?.done();
+  }
   const tTab = "A2-tab-" + rnd();
   let tabFailures = 0;
   let since = Date.now();

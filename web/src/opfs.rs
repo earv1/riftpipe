@@ -692,7 +692,9 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     let mut syncer = Syncer::new(agent);
     // Held until the `.wal` rewrites below have landed: an offline append racing them would
     // otherwise be erased (or framed twice).
+    crate::tree_sync::trace_board_open("opfs:restore:local-wal-lock:start");
     let _wal = wal_lock(topic).await;
+    crate::tree_sync::trace_board_open("opfs:restore:local-wal-lock:acquired");
     writes_settled(topic, None).await;
     let Ok(root) = board_root(&topic).await else { return syncer };
     let mut recs: std::collections::HashMap<String, DurablePath> = std::collections::HashMap::new();

@@ -21,3 +21,8 @@ export async function measured<T>(name: string, f: () => Promise<T>): Promise<T>
     measureSince(name, start);
   }
 }
+
+/** Board-open milestones, collected only when a browser diagnostic installs the observer. */
+export function traceBoardOpen(phase: string): void {
+  (globalThis as { riftpipeBoardOpenTrace?: (phase: string) => void }).riftpipeBoardOpenTrace?.(phase);
+}

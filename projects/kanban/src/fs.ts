@@ -9,7 +9,7 @@
 // `board.ts`, exactly as any other file-based app would build its own.
 import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet, secretSetPersisted } from "../wasm/pkg/kanban_wasm.js";
 import type { KV } from "./boardList.ts";
-import { measured } from "./perfTrace.ts";
+import { measured, traceBoardOpen } from "./perfTrace.ts";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
 // (board.ts and up) never touch init. Then unlock the sealed secrets (device key, iroh key,
@@ -17,7 +17,13 @@ import { measured } from "./perfTrace.ts";
 // in localStorage, before anything reads them.
 let _ready: Promise<unknown> | null = null;
 export function ready(): Promise<unknown> {
-  return (_ready ??= init().then(() => unlockSecrets()));
+  return (_ready ??= (async () => {
+    traceBoardOpen("wasm:init:start");
+    await init();
+    traceBoardOpen("wasm:init:end");
+    await unlockSecrets();
+    traceBoardOpen("shared-storage:unlocked");
+  })());
 }
 
 // Cross-tab bridge: tabs in one browser profile share one OPFS tree but not one
@@ -37,7 +43,11 @@ if (typeof window !== "undefined" && bc) {
 /** Read a file as text, or `null` if it doesn't exist. */
 export async function read(path: string): Promise<string | null> {
   await ready();
-  return await measured("fs:read", async () => (await readFile(path)) ?? null);
+  if (path !== "board.md") return await measured("fs:read", async () => (await readFile(path)) ?? null);
+  traceBoardOpen("board.md:read:start");
+  const text = await measured("fs:read", async () => (await readFile(path)) ?? null);
+  traceBoardOpen("board.md:read:end");
+  return text;
 }
 
 /** Read a file as raw bytes (binary-safe), or `null` if it doesn't exist. */
