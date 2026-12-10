@@ -2323,6 +2323,20 @@ impl Syncer {
         result
     }
 
+    /// Copy only this path's ephemeral resync budget between an adapter cache and its scratch Syncer.
+    pub fn copy_text_resync(&mut self, path: &str, from: &Syncer) {
+        if let Some(pending) = from.resync.get(path).copied() {
+            self.resync.insert(path.into(), pending);
+        } else {
+            self.resync.remove(path);
+        }
+        if from.parked.contains(path) {
+            self.parked.insert(path.into());
+        } else {
+            self.parked.remove(path);
+        }
+    }
+
     fn draft_text_inner(
         &self,
         path: &str,
@@ -4447,6 +4461,39 @@ mod tests {
             assert_eq!(receiver.parked_paths().iter().any(|path| path == PATH), attempt >= park_at);
             assert!(receiver.durable(PATH).is_none(), "a detached draft cannot install text");
         }
+    }
+
+    #[test]
+    fn copy_text_resync_transfers_only_the_requested_paths_budget() {
+        const PATH: &str = "note.md";
+        const OTHER: &str = "other.md";
+        let mut cache = Syncer::new("cache");
+        cache.local_text(PATH, "committed\n");
+        let record = cache.durable(PATH).unwrap();
+        let mut scratch = Syncer::new("scratch");
+        scratch.import_committed_text(&record).unwrap();
+        assert!(cache.merge_failed_should_request(OTHER));
+        assert!(cache.merge_failed_should_request(PATH));
+        assert!(!cache.merge_failed_should_request(PATH));
+
+        scratch.copy_text_resync(PATH, &cache);
+        assert!(!scratch.resync.contains_key(OTHER));
+        assert!(scratch.merge_failed_should_request(PATH), "pending failure count carries over");
+        assert_eq!(cache.resync[PATH].requests, 1, "copying does not change the source");
+
+        for _ in 0..MAX_RESYNC_REQUESTS * RESYNC_FAILURES_PER_RETRY {
+            scratch.merge_failed_should_request(PATH);
+        }
+        cache.copy_text_resync(PATH, &scratch);
+        assert!(cache.parked.contains(PATH));
+        assert!(!cache.resync.contains_key(PATH));
+        assert!(!cache.merge_failed_should_request(PATH), "a copied parked path stays quiet");
+        assert!(cache.resync.contains_key(OTHER));
+
+        cache.copy_text_resync(PATH, &Syncer::new("fresh"));
+        assert!(!cache.parked.contains(PATH), "an absent source budget clears the destination");
+        assert!(cache.merge_failed_should_request(PATH));
+        assert_eq!(cache.durable(PATH).as_ref(), Some(&record));
     }
 
     #[test]
