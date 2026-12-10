@@ -89,6 +89,9 @@ async fn produce_text(
                 Some(text) => crate::tree_sync::push_text(&path, &text),
                 None => crate::tree_sync::delete(&path),
             }
+        } else if let Some(result) = crate::tree_sync::try_observe_pair_text(topic, path.clone()).await {
+            // The pair went live while this saved through the offline lane.
+            if let Err(e) = result { web_sys::console::warn_1(&e); }
         } else {
             // A connecting mesh may have read the tree before this save. If it
             // just went live, scan the saved checkout; never replay our bytes.

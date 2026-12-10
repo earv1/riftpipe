@@ -590,8 +590,8 @@ pub async fn board_claimed(topic: &[u8; 32]) -> bool {
     }
 }
 
-/// Prime non-text channels after the pair link is installed. Text is seeded
-/// before its receive task starts, from checked storage instead.
+/// Prime non-text channels after the pair link is installed. The link observes
+/// text separately from checked storage under the operation lock.
 pub(crate) async fn prime_pair_nontext(topic: [u8; 32]) {
     let Ok(root) = board_root(&topic).await else { return };
     for (path, bytes) in tree_files(root).await {

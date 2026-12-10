@@ -37,24 +37,10 @@ pub async fn connect_and_sync(
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
-    let mut syncer = Syncer::new(make_agent());
-    for path in crate::opfs::recovery_text_paths(board).await? {
-        let writer = syncer.agent().to_owned();
-        let device = load_or_create_device().id();
-        let seeded = crate::recovery::with_recovery_lock(board, move |lock| async move {
-            lock.require_unreserved_text(device, &path).await?;
-            let (scratch, _) = pair_text_base(board, &path, writer, None).await?;
-            Ok(scratch.durable(&path))
-        }).await;
-        match seeded {
-            Ok(Some(record)) => syncer.import_committed_text(&record).map_err(JsValue::from_str)?,
-            Ok(None) => {}
-            Err(e) => web_sys::console::warn_1(&e),
-        }
-    }
-    let session = TreeSync::webrtc(link, syncer, opfs_on_merged(on_change, board, true), Some(board));
+    let session = TreeSync::webrtc(link, Syncer::new(make_agent()), opfs_on_merged(on_change, board, true), Some(board));
     SYNC.with(|c| *c.borrow_mut() = Some(session));
-    wasm_bindgen_futures::spawn_local(crate::opfs::prime_pair_nontext(board));
+    // As in the ordinary pair startup, saves can push before priming awaits OPFS.
+    wasm_bindgen_futures::spawn_local(TreeSync::prime_pair(board));
     Ok(())
 }
 
@@ -881,6 +867,36 @@ pub(crate) fn link_sync_up() -> bool {
     SYNC.with(|c| c.borrow().is_some())
 }
 
+/// Observe the current checkout when a save straddles pair activation, or
+/// when priming a live pair. Never replay bytes captured before the board lock.
+pub(crate) async fn try_observe_pair_text(
+    board: [u8; 32], path: String,
+) -> Option<Result<(), JsValue>> {
+    let (syncer, outbound) = SYNC.with(|c| {
+        let active = c.borrow();
+        let session = active.as_ref().filter(|s| s.board == Some(board))?;
+        Some((session.syncer.clone(), session.outbound.clone()))
+    })?;
+    let device = load_or_create_device().id();
+    Some(crate::recovery::with_recovery_lock(board, move |lock| async move {
+        lock.require_unreserved_text(device, &path).await?;
+        let checkout = crate::opfs::read_text_path_checked(&board, &path).await;
+        let still_live = SYNC.with(|c| {
+            c.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(&s.syncer, &syncer))
+        });
+        if !still_live || crate::opfs::active_board() != board { return Ok(()); }
+        let message = match checkout {
+            Lookup::Found(text) => syncer.borrow_mut().local_text(&path, &text),
+            Lookup::Missing => syncer.borrow_mut().local_delete(&path),
+            Lookup::Unreadable(e) => return Err(JsValue::from_str(&e)),
+        };
+        if let Some(bytes) = message.and_then(|msg| postcard::to_allocvec(&msg).ok()) {
+            let _ = outbound.unbounded_send(bytes);
+        }
+        Ok(())
+    }).await)
+}
+
 /// 64 random bits from two `Math.random` draws (32 bits each). Session agents use it: they
 /// are also WAL writer ids, which stay in a log forever, so two sessions colliding (an
 /// accidental equivocation) must be negligible.
@@ -902,6 +918,7 @@ fn make_agent() -> String {
 pub struct TreeSync {
     outbound: UnboundedSender<Vec<u8>>,
     syncer: Rc<RefCell<Syncer>>,
+    board: Option<[u8; 32]>,
     /// Lands a local stale image re-save's merged bytes (as a merge would).
     on_merged: OnChange,
 }
@@ -938,7 +955,18 @@ impl TreeSync {
             }
         });
         Self::greet(&syncer, &outbound);
-        TreeSync { outbound, syncer, on_merged: keep }
+        TreeSync { outbound, syncer, board, on_merged: keep }
+    }
+
+    async fn prime_pair(board: [u8; 32]) {
+        match crate::opfs::recovery_text_paths(board).await {
+            Ok(paths) => for path in paths {
+                let Some(result) = try_observe_pair_text(board, path).await else { return };
+                if let Err(e) = result { web_sys::console::warn_1(&e); }
+            },
+            Err(e) => web_sys::console::warn_1(&e),
+        }
+        crate::opfs::prime_pair_nontext(board).await;
     }
 
     /// Over a relay-brokered iroh link (no signaling server, no host).
@@ -965,7 +993,7 @@ impl TreeSync {
             }
         });
         Self::greet(&syncer, &outbound);
-        TreeSync { outbound, syncer, on_merged: keep }
+        TreeSync { outbound, syncer, board: None, on_merged: keep }
     }
 
     /// Send the connect handshake — advertises our version vectors so the peer
@@ -1218,6 +1246,49 @@ mod tests {
         TreeSync::apply_board_inbound(topic, &Rc::new(RefCell::new(pair)), incoming, &notify, &out).await.unwrap();
         assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(recreated),
             "a pair projection must not replace the sibling's mesh history");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_primes_a_save_made_after_startup_read() {
+        use futures_util::FutureExt;
+        crate::gossip::clear_active();
+        let previous = SYNC.with(|c| c.borrow_mut().take());
+        for straddles_activation in [false, true] {
+            let topic = riftpipe_core::crypto::generate_secret();
+            let path = "card.md";
+            crate::opfs::set_active_board(topic);
+            crate::opfs::write_text_path_checked(&topic, path, "old\n").await.unwrap();
+            let mut seeded = Syncer::new("pair");
+            let mut peer = Syncer::new("peer");
+            peer.receive(seeded.local_text(path, "old\n").unwrap());
+            let (outbound, mut sent) = unbounded();
+            let pair = TreeSync {
+                outbound,
+                board: Some(topic),
+                syncer: Rc::new(RefCell::new(seeded)),
+                on_merged: Rc::new(|_| {}),
+            };
+            let mut save = Box::pin(crate::file::write_file(path.into(), "old\nsaved during startup\n".into()));
+            if straddles_activation {
+                // The save chose the offline lane; the connection becomes live
+                // before it returns. Do not give it a second chance by priming.
+                assert!(futures_util::poll!(&mut save).is_pending());
+                SYNC.with(|c| *c.borrow_mut() = Some(pair));
+                save.await.unwrap();
+            } else {
+                save.await.unwrap();
+                SYNC.with(|c| *c.borrow_mut() = Some(pair));
+                TreeSync::prime_pair(topic).await;
+            }
+            SYNC.with(|c| c.borrow_mut().take());
+            while let Some(Some(bytes)) = sent.next().now_or_never() {
+                peer.receive(postcard::from_bytes::<SyncMsg>(&bytes).unwrap());
+            }
+            let Some(Change::Write { bytes, .. }) = peer.current_path_write(path).change else { panic!("peer lost the card") };
+            assert_eq!(String::from_utf8(bytes).unwrap(), "old\nsaved during startup\n",
+                "pair startup must publish the save, including when activation races it: {straddles_activation}");
+        }
+        SYNC.with(|c| *c.borrow_mut() = previous);
     }
 
     /// The legacy-root decision: adopt only where no other device's claim was
