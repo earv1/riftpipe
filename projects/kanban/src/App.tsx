@@ -135,7 +135,7 @@ const WS_BOARD = "board";
 
 /** A request to the Add-board dialog: a link and a label to start from; `resolve` (startup: a
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
-type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void; isCurrent?: () => boolean };
+type AddBoardRequest = { link: string; slug: string; error?: string; resolve?: (slug: string | null) => void; isCurrent?: () => boolean };
 
 type BoardRoute = { key: string; pending: boolean };
 
@@ -430,12 +430,16 @@ export function App() {
   // from the URL. The ws transport (native bridge) puts a signaling room in the hash, not a link:
   // no list, one unlisted board, and the hash stays.
   const [boardList, setBoardList] = createSignal<BoardList>(emptyList());
-  /** Change the stored list: re-read first (another tab may have changed it), save, show. */
+  // Read after the preceding write commits, so a failed save doesn't leave a board that looks
+  // joined in this tab, and a background update can't overwrite a still-pending first join.
+  let boardListWrite = Promise.resolve();
   const updateBoards = (f: (l: BoardList) => BoardList): Promise<void> => {
-    const kv = secretKV();
-    const next = f(loadList(kv));
-    const write = saveList(kv, next);
-    setBoardList(next);
+    const write = boardListWrite.then(async () => {
+      const next = f(loadList(secretKV()));
+      await saveList({ setItem: secretSetPersisted }, next);
+      setBoardList(next);
+    });
+    boardListWrite = write.catch((e) => console.warn("couldn't save the board list on this device:", e));
     return write;
   };
   const [liveBoard, setLiveBoard] = createSignal<{ slug: string; topic: string } | null>(null);
@@ -535,7 +539,7 @@ export function App() {
         }
       }
       if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
-        updateBoards((l) => updateEntry(l, lv.slug, { name }));
+        void updateBoards((l) => updateEntry(l, lv.slug, { name }));
       }
       // A board without riftpipe-board.toml gets one from board.md's title (once its access is known).
       if (name !== null && liveReady() && !readOnly() && !backfilled.has(lv.slug)) {
@@ -629,7 +633,7 @@ export function App() {
     setLiveLink(ticket);
     const lv = liveBoard();
     if (lv !== null && lv.topic === now && bySlug(loadList(secretKV()), lv.slug)?.hosted) {
-      updateBoards((l) => updateEntry(l, lv.slug, { link: ticket }));
+      void updateBoards((l) => updateEntry(l, lv.slug, { link: ticket }));
     }
   };
 
@@ -644,7 +648,7 @@ export function App() {
     if (!isCurrentRoute(route)) return;
     // The live link, not res.hostTicket: a relay address may have arrived since.
     const hostLink = res?.hostTicket ? (liveLink() ?? res.hostTicket) : null;
-    updateBoards((l) => {
+    void updateBoards((l) => {
       let next = setLast(l, slug);
       if (hostLink && (hostLink !== entry.link || !entry.hosted)) {
         next = updateEntry(next, slug, { link: hostLink, hosted: true });
@@ -689,10 +693,10 @@ export function App() {
   // ── Add board (a link from someone else) ──
   const [addBoardReq, setAddBoardReq] = createSignal<AddBoardRequest | null>(null);
   /** The Add-board dialog, prefilled; resolves to the slug added, or null when cancelled. */
-  const askAddBoard = (route: BoardRoute, link: string, slug: string) =>
+  const askAddBoard = (route: BoardRoute, link: string, slug: string, error?: string) =>
     new Promise<string | null>((resolve) => {
       setBoard("loaded", true); // the dialog shows over the (empty) page, not the loading screen
-      setAddBoardReq({ link, slug, resolve, isCurrent: () => isCurrentRoute(route) });
+      setAddBoardReq({ link, slug, error, resolve, isCurrent: () => isCurrentRoute(route) });
     });
   /** Put the board `link` names on the list as `slug`. Returns the error to show, or null. A board
    *  already on the list returns `{ known }`. */
@@ -704,7 +708,8 @@ export function App() {
     const known = byTopic(loadList(secretKV()), topic);
     if (known) return { error: `this board is already here as “${known.slug}”`, known: known.slug };
     try {
-      updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: false, name: null }));
+      await updateBoards((l) => addEntry(l, { slug, topic, link: ticket, hosted: false, name: null }));
+      if (isCurrent?.() === false) return { error: "The board invite is no longer current." };
     } catch (e) {
       return { error: e instanceof Error ? e.message : String(e) };
     }
@@ -736,11 +741,8 @@ export function App() {
     const link = liveLink() || ticket; // a relay address may have arrived since the connect
     // Once the URL names this board, a reload must be able to find it in the sealed list.
     try {
-      const list = setLast(addEntry(loadList(secretKV()), { slug, topic, link, hosted: true, name }), slug);
-      await saveList({ setItem: secretSetPersisted }, list);
-      setBoardList(list);
-    } catch (e) {
-      console.warn("couldn't save the new board on this device:", e);
+      await updateBoards((l) => setLast(addEntry(l, { slug, topic, link, hosted: true, name }), slug));
+    } catch {
       return "couldn't save the new board on this device";
     }
     // Publish the new route before exposing the live board: initBoard's watched writes
@@ -755,7 +757,7 @@ export function App() {
     setLiveBoard({ slug, topic });
     // A relay address may have arrived while the list was being persisted.
     const latestLink = liveLink();
-    if (latestLink && latestLink !== link) updateBoards((l) => updateEntry(l, slug, { link: latestLink }));
+    if (latestLink && latestLink !== link) void updateBoards((l) => updateEntry(l, slug, { link: latestLink }));
     setNeedFirstBoard(false);
     setBoardLinkNotice(null);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
@@ -809,10 +811,18 @@ export function App() {
         const known = byTopic(list, topic);
         if (known) {
           // A joined board's newer link replaces the stored one. Keep the invite in the URL
-          // until the write settles: a reload must find it here or in the sealed list.
+          // until the write commits: a reload must find it here or in the sealed list.
           // A board this device hosts keeps its own link.
           if (!known.hosted && known.link !== hash) {
-            await updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
+            try {
+              await updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
+            } catch {
+              if (isCurrentRoute(route)) {
+                setStartError("Couldn't save the updated board link on this device — reload to try again.");
+                setBoard("loaded", true);
+              }
+              return "blocked";
+            }
             if (!isCurrentRoute(route)) return "blocked";
           }
           replaceRoute(route, known.slug);
@@ -826,7 +836,7 @@ export function App() {
           const err = await addBoardFromLink(hash, slug, () => isCurrentRoute(route));
           if (!isCurrentRoute(route)) return "blocked";
           if (err) {
-            slug = await askAddBoard(route, hash, freeSlug(loadList(kv), slug));
+            slug = await askAddBoard(route, hash, freeSlug(loadList(kv), slug), err.error);
             if (!isCurrentRoute(route)) return "blocked";
           }
         }
@@ -885,7 +895,18 @@ export function App() {
     const known = byTopic(loadList(kv), topic);
     const slug = known?.slug ?? freeSlug(loadList(kv), "my-board");
     const link = liveLink() || ticket; // a relay address may have arrived since the connect
-    if (!known) updateBoards((l) => addEntry(l, { slug, topic, link, hosted: true, name: null }));
+    if (!known) {
+      try {
+        await updateBoards((l) => addEntry(l, { slug, topic, link, hosted: true, name: null }));
+      } catch {
+        if (isCurrentRoute(route)) {
+          setStartError("Couldn't save this browser's board on this device — reload to try again.");
+          setBoard("loaded", true);
+        }
+        return;
+      }
+      if (!isCurrentRoute(route)) return;
+    }
     replaceRoute(route, slug);
     awaitUrlCard(route, slug);
     await goLive(route, slug, link);
@@ -903,6 +924,7 @@ export function App() {
 
   /** Open the board the URL names (startup, back/forward, a pasted link), and its card. */
   const applyRoute = async (route: BoardRoute) => {
+    setStartError("");
     setArchiveOpen(parseArchiveParam(location.search));
     setOpen(null);
     pendingCard = null;
@@ -1286,7 +1308,7 @@ export function App() {
     if (!name || !name.trim()) return;
     try {
       const clean = await renameBoard(lv.slug, name);
-      if (!wsMode) updateBoards((l) => updateEntry(l, lv.slug, { name: clean }));
+      if (!wsMode) void updateBoards((l) => updateEntry(l, lv.slug, { name: clean }));
     } catch (e) {
       alert(e instanceof Error ? e.message : String(e));
     }
@@ -2179,7 +2201,7 @@ function AddBoardDialog(props: {
 }) {
   const [link, setLink] = createSignal(props.request.link);
   const [slug, setSlug] = createSignal(props.request.slug);
-  const [error, setError] = createSignal("");
+  const [error, setError] = createSignal(props.request.error ?? "");
   const [known, setKnown] = createSignal<string | null>(null);
   let labelEdited = false;
   const onLink = async (v: string) => {

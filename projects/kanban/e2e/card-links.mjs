@@ -18,6 +18,23 @@ const step = async (name, fn) => {
   }
 };
 
+// Intercept only this invite's first seal; a reload or a retry can write it.
+function interceptInviteSeal({ ticket, marker, fail }) {
+  if (sessionStorage.getItem(marker)) return;
+  const encrypt = SubtleCrypto.prototype.encrypt;
+  const decoder = new TextDecoder();
+  SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
+    if (algorithm.additionalData && decoder.decode(algorithm.additionalData) === "riftpipe-secrets:riftboard:boards" &&
+        JSON.parse(decoder.decode(data)).boards.some((entry) => entry.slug === "alpha" && entry.link === ticket)) {
+      sessionStorage.setItem(marker, "1");
+      SubtleCrypto.prototype.encrypt = encrypt;
+      if (fail) throw new Error("Synthetic board list seal failure");
+      await new Promise(() => {});
+    }
+    return encrypt.call(this, algorithm, key, data);
+  };
+}
+
 const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
@@ -145,8 +162,16 @@ try {
   });
 
   await step("7 a fresh browser opens an invite with a card: the link is stored, then dropped from the URL", async () => {
+    const marker = "firstInviteSealHeld";
+    await b.addInitScript(interceptInviteSeal, { ticket, marker });
     await b.goto(`${base}?b=alpha&card=${cardId}#${ticket}`, { waitUntil: "load" });
-    await drawerShows(b, "c1");
+    await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+    await b.reload({ waitUntil: "load" });
+    const reopened = await b.waitForFunction(() => {
+      if (document.querySelector(".first-board")) return "missing";
+      return document.querySelector(".drawer .detail-title")?.value === "c1" ? "joined" : null;
+    }, null, { timeout: TIMEOUT });
+    if (await reopened.jsonValue() === "missing") throw new Error("reload during the first invite's sealed write lost the joined board");
     if (params(b).get("card") !== cardId || params(b).get("b") !== "alpha") throw new Error("card or board lost");
     await noSecret(b);
     if ((await boardLink(b)) !== ticket) throw new Error("b isn't live on the invite's board");
@@ -158,6 +183,28 @@ try {
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
     await noSecret(b);
+  });
+
+  await step("7a the first invite reports a failed seal and can be retried", async () => {
+    const ctx = await browser.newContext();
+    try {
+      const checkConsole = recordCardLinkConsole(ctx);
+      const page = await ctx.newPage();
+      await page.addInitScript(interceptInviteSeal, { ticket, marker: "firstInviteSealFailed", fail: true });
+      await page.goto(`${base}?b=alpha&card=${cardId}#${ticket}`, { waitUntil: "load" });
+      const dialog = page.locator(".add-board-dialog");
+      const error = await dialog.locator(".form-error").textContent({ timeout: TIMEOUT });
+      if (!error?.includes("Synthetic board list seal failure")) throw new Error("the failed first seal was not reported");
+      if (new URL(page.url()).hash !== `#${ticket}`) throw new Error("the failed seal removed the invite");
+      if (await boardLink(page)) throw new Error("a failed seal opened the board");
+      await dialog.getByRole("button", { name: "Add board" }).click();
+      await drawerShows(page, "c1");
+      if (params(page).get("b") !== "alpha") throw new Error("the failed seal left a board entry behind");
+      await noSecret(page);
+      checkConsole(secrets);
+    } finally {
+      await ctx.close();
+    }
   });
 
   await step("7b a newer link for a board B joined, under another ?b=: it opens alpha and is stored", async () => {
@@ -184,20 +231,10 @@ try {
     await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, other, { timeout: TIMEOUT });
     // Restore the original invite and reload while its sealed board-list write is still pending.
     // The new document must see the invite either in the URL or in the committed list.
-    await b.evaluate((original) => {
-      const encrypt = SubtleCrypto.prototype.encrypt;
-      const decoder = new TextDecoder();
-      SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
-        if (algorithm.additionalData && decoder.decode(algorithm.additionalData) === "riftpipe-secrets:riftboard:boards" &&
-            JSON.parse(decoder.decode(data)).boards.some((entry) => entry.slug === "alpha" && entry.link === original)) {
-          globalThis.inviteSealHeld = true;
-          await new Promise(() => {}); // The reload discards this document and its pending write.
-        }
-        return encrypt.call(this, algorithm, key, data);
-      };
-    }, ticket);
+    const marker = "refreshedInviteSealHeld";
+    await b.evaluate(interceptInviteSeal, { ticket, marker });
     await b.goto(`${base}?b=alpha#${ticket}`, { waitUntil: "load" });
-    await b.waitForFunction(() => globalThis.inviteSealHeld === true, null, { timeout: TIMEOUT });
+    await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
     const restored = await boardLink(b);
