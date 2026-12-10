@@ -139,6 +139,7 @@ try {
 
   await step("1 A hosts, B and C join, A claims, B asks and is approved", async () => {
     a = await newPage(browser, "A");
+    await a.clock.install();
     await a.goto(base, { waitUntil: "load" });
     await openBoard(a, { timeout: 20000 });
     await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 40000 });
@@ -173,7 +174,7 @@ try {
     await a.locator(".attachment-insert").click();
     await a.locator(".detail-edit").click();
     const cur = await a.locator(".detail-description").inputValue();
-    await a.locator(".detail-description").fill(`${cur}\n\n![remote](http://127.0.0.1:${T}/remote.png)\n`);
+    await a.locator(".detail-description").fill(`${cur}\n\n- [ ] A task\n\n![remote](http://127.0.0.1:${T}/remote.png)\n`);
     await a.locator(".detail-edit-done").click();
     await a.waitForSelector(".detail-description-view", { timeout: TIMEOUT });
   });
@@ -198,7 +199,15 @@ try {
     if (JSON.stringify(r.att) !== "[]") throw new Error(`C's attachments: ${JSON.stringify(r.att)}`);
   });
 
-  await step("6 replacing an image revokes the old URL; closing revokes the displayed URL", async () => {
+  await step("6a auth refresh with unchanged permissions keeps the displayed blob URL", async () => {
+    const before = await waitWidth(a, 15000);
+    await a.clock.fastForward(2000); // App's auth poll, without sleeping.
+    const after = await waitWidth(a, 15000);
+    if (before !== after) throw new Error("auth refresh rebuilt the unchanged image");
+    if (!(await fetchBlob(a, after))) throw new Error("auth refresh revoked the unchanged image");
+  });
+
+  await step("6b replacing an image revokes the old URL; closing revokes the displayed URL", async () => {
     const oldSrc = await waitWidth(a, 15000);
     await b.setInputFiles(".attach-input", {
       name: "pic.png", mimeType: "image/png",

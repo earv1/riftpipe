@@ -68,11 +68,12 @@ export function Markdown(props: {
 }) {
   let el!: HTMLDivElement;
   const text = createMemo(() => props.text); // a refresh with the same text doesn't re-render
+  // Auth refreshes can re-evaluate the handler without changing whether tasks are editable.
+  const tasksEnabled = createMemo(() => props.onToggleTask !== undefined);
   createEffect(() => {
     const src = text();
     const project = props.project;
     const cardId = props.cardId;
-    const tasksEnabled = props.onToggleTask !== undefined;
     const links = props.links;
     // Rebuilding the HTML (after a tick, say) drops the focus: a keyboard user's focused box is
     // focused again, by its index among the task items.
@@ -105,7 +106,7 @@ export function Markdown(props: {
     // Set here because the sanitiser keeps no aria attributes.
     for (const box of el.querySelectorAll<HTMLInputElement>("input.md-task-box")) {
       box.setAttribute("aria-label", taskText(box));
-      box.disabled = !tasksEnabled;
+      box.disabled = !tasksEnabled();
       if (box.dataset.task === focusedTask) box.focus({ preventScroll: true });
     }
     const heading = props.description ? el.querySelector<HTMLElement>(".md-subtasks-heading") : null;
