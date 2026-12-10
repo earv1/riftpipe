@@ -2,11 +2,15 @@
 //! only Missing permits initialization. Draft from a committed text record using
 //! `Syncer::import_committed_text` and `draft_text` without mutating the publishing Syncer.
 //! Persist `plan`, then use `next_text_effect` and `stage_text`, persisting each successful
-//! transition before executing the next effect. A Ready adapter witness must be resolved before
-//! `visible` or `reset_ready`; use `Projection::before` for uninstalled saves and `after` once
-//! installed, not a tip fallback. Publish only after durable `finish`, fresh import and
-//! `SyncMsg::without_blocked_paths`. Use `current_path_reply`/`current_path_write` and queue only
-//! path IDs; a retry must re-read the journal, record and file, never saved bytes or frames.
+//! transition before executing the next effect. A canonical record must never be partially
+//! exposed: install it atomically (including first creation); a decode error is not Missing.
+//! `MarkReady` requires a fresh checked `before` match after verifying the record, in the same
+//! fenced operation as `ready`. If it changed, durably restage from the previous `before`. Native
+//! passes Missing only after confirming removal and separately rechecks just before projection.
+//! Resolve the Ready witness before `visible` or `reset_ready`; use `Projection::before` for
+//! uninstalled saves and `after` once installed, never a tip fallback. Publish only after durable
+//! `finish`, fresh import and `SyncMsg::without_blocked_paths`. Queue only path IDs and use
+//! `current_path_reply`/`current_path_write`; re-read journal, record and file on retry.
 //!
 //! Text Restore can return a `RestoreHint`, not a journal entry. Keep it only in memory keyed
 //! by path and Restore identity; consume with the next admitted text delta (even in one batch),
@@ -153,10 +157,19 @@ pub enum ProjectionWitness {
     Installed,
 }
 
-/// Issued only after checking the canonical record and (native) preparing the stage witness.
+/// A checked match for this intent/revision's staged `before`; not an installation witness.
+/// Obtain it from `MarkReady` and consume it without crossing an operation fence or file write.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedBefore {
+    intent: IntentId,
+    revision: ProjectionId,
+}
+
+/// Issued only after checking the canonical record and file and preparing any native stage witness.
 pub struct ReadyAck<'a> {
     pub record: &'a DurablePath,
     pub native_parent: Option<NativeParent>,
+    pub before: CheckedBefore,
 }
 
 /// Issued only after verifying a completed projection against its storage adapter.
@@ -299,8 +312,11 @@ impl RecoveryState {
         let ProjectionPhase::Staged(p) = &intent.phase else {
             return Err("projection is not Staged");
         };
-        if p.id != revision || !record_proves_intent(ack.record, intent, p) {
-            return Err("unproven Staged record");
+        if p.id != revision
+            || ack.before != (CheckedBefore { intent: id, revision })
+            || !record_proves_intent(ack.record, intent, p)
+        {
+            return Err("unproven Staged record or before observation");
         }
         intent.phase = ProjectionPhase::Ready { projection: p.clone(), native_parent: ack.native_parent };
         Ok(())
@@ -680,7 +696,8 @@ pub enum TextDraft {
 pub enum TextEffect {
     Stage,
     WriteRecord,
-    MarkReady,
+    CheckBefore,
+    MarkReady(CheckedBefore),
     Project,
     MarkVisible,
     Finish,
@@ -688,13 +705,16 @@ pub enum TextEffect {
     Done,
 }
 
-/// Drives a single effect from the latest persisted phase. For Ready, first prove the record;
-/// the adapter then supplies a checked witness. Project must recheck the observation against
-/// `before`; if changed and still NotInstalled, persist `reset_ready` and observe again.
+/// Drives a single effect from the latest persisted phase. In Staged, check the exact record
+/// before supplying an observation freshly read for `CheckBefore`. If `Stage` is returned, use
+/// that observation to restage and persist the revision before rechecking the record and file.
+/// For Ready, prove the record and supply the checked witness. Project must recheck the file
+/// against `before`; if changed and still NotInstalled, persist `reset_ready` and observe again.
 pub fn next_text_effect(
     intent: Option<&TextIntent>,
     record: Lookup<DurablePath>,
     witness: Option<ProjectionWitness>,
+    observed_before: Option<&Lookup<String>>,
 ) -> TextEffect {
     let Some(intent) = intent else {
         return TextEffect::Done;
@@ -712,10 +732,21 @@ pub fn next_text_effect(
     match &intent.phase {
         ProjectionPhase::Planned { .. } => TextEffect::Stage,
         ProjectionPhase::Staged(p) => {
-            if record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
-                TextEffect::MarkReady
-            } else {
-                TextEffect::WriteRecord
+            if !record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
+                return TextEffect::WriteRecord;
+            }
+            let observed = match observed_before {
+                None => return TextEffect::CheckBefore,
+                Some(Lookup::Missing) => None,
+                Some(Lookup::Found(text)) => Some(text.as_str()),
+                Some(Lookup::Unreadable(error)) => return TextEffect::Blocked(error.clone()),
+            };
+            match intent.checkout(&p.before, &p.candidate) {
+                Ok(before) if before.as_deref() == observed => {
+                    TextEffect::MarkReady(CheckedBefore { intent: intent.id, revision: p.id })
+                }
+                Ok(_) => TextEffect::Stage,
+                Err(error) => TextEffect::Blocked(error.into()),
             }
         }
         ProjectionPhase::Ready { projection: p, .. } | ProjectionPhase::Visible(p) => {
@@ -899,6 +930,15 @@ mod tests {
         assert!(doc.resolve_frontier(&duplicate).is_none());
     }
 
+    fn checked_before(intent: &TextIntent, p: &Projection, text: &str) -> CheckedBefore {
+        let TextEffect::MarkReady(token) =
+            next_text_effect(Some(intent), Lookup::Found(p.candidate.clone()), None, Some(&Lookup::Found(text.into())))
+        else {
+            panic!("expected matching before observation");
+        };
+        token
+    }
+
     #[test]
     fn recovery_journal_transitions() {
         let (mut state, intent, p, stale, removed) = fixture();
@@ -910,13 +950,15 @@ mod tests {
         assert!(state.plan(TextIntent { id: [5; 16], ..intent }).is_err());
         state.stage(PATH, ID, p.clone()).unwrap();
         state = roundtrip(&state);
-        assert!(state.ready(PATH, ID, REVISION, ReadyAck { record: &stale, native_parent: None }).is_err());
+        let before = checked_before(&state.text_intents()[PATH], &p, "x");
+        assert!(state.ready(PATH, ID, REVISION, ReadyAck { record: &stale, native_parent: None, before }).is_err());
+        let before = checked_before(&state.text_intents()[PATH], &p, "x");
         state
             .ready(
                 PATH,
                 ID,
                 REVISION,
-                ReadyAck { record: &p.candidate, native_parent: Some(NativeParent { dev: 1, ino: 2 }) },
+                ReadyAck { record: &p.candidate, native_parent: Some(NativeParent { dev: 1, ino: 2 }), before },
             )
             .unwrap();
         state = roundtrip(&state);
@@ -1110,30 +1152,35 @@ mod planning_tests {
         assert!(delta(&r).without_blocked_paths(gate).is_none());
         state.plan(i).unwrap();
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None), TextEffect::Stage);
+        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None, None), TextEffect::Stage);
         assert!(matches!(
-            next_text_effect(Some(i), Lookup::Unreadable("read fault".into()), None),
+            next_text_effect(Some(i), Lookup::Unreadable("read fault".into()), None, None),
             TextEffect::Blocked(_)
         ));
         let p = stage_text(i, Lookup::Found(OLD.into()), [2; 16], r.agent()).unwrap();
         assert_eq!(old_record.disk, p.candidate.disk);
         state.stage(PATH, ID, p.clone()).unwrap();
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Found(old_record.clone()), None), TextEffect::WriteRecord);
-        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None), TextEffect::MarkReady);
-        state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None }).unwrap();
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(old_record.clone()), None, None), TextEffect::WriteRecord);
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, None), TextEffect::CheckBefore);
+        let TextEffect::MarkReady(observed) =
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some(&Lookup::Found(OLD.into())))
+        else {
+            panic!("expected MarkReady after a fresh before match");
+        };
+        state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None, before: observed }).unwrap();
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None), TextEffect::WriteRecord);
+        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None, None), TextEffect::WriteRecord);
         assert!(matches!(
-            next_text_effect(Some(i), Lookup::Found(old_record), Some(ProjectionWitness::Installed)),
+            next_text_effect(Some(i), Lookup::Found(old_record), Some(ProjectionWitness::Installed), None),
             TextEffect::Blocked(_)
         ));
         assert_eq!(
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::NotInstalled)),
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::NotInstalled), None),
             TextEffect::Project
         );
         assert_eq!(
-            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::Installed)),
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::Installed), None),
             TextEffect::MarkVisible
         );
         state
@@ -1141,12 +1188,91 @@ mod planning_tests {
             .unwrap();
         assert!(state.cuts()[&removed].cut.paths.is_empty());
         let i = &state.text_intents()[PATH];
-        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None), TextEffect::Finish);
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, None), TextEffect::Finish);
         state.finish(PATH, ID, p.id, &p.candidate).unwrap();
         assert_eq!(state.cuts()[&removed].cut.paths[PATH].ends[c.agent()], 2);
         r.import_committed_text(&p.candidate).unwrap();
         assert_ne!(before, hello(&r));
-        assert_eq!(next_text_effect(state.text_intents().get(PATH), Lookup::Missing, None), TextEffect::Done);
+        assert_eq!(next_text_effect(state.text_intents().get(PATH), Lookup::Missing, None, None), TextEffect::Done);
+    }
+
+    #[test]
+    fn recovery_ready_rechecks_staged_before() {
+        let mut receiver = Syncer::new("receiver");
+        receiver.local_text(PATH, "x").unwrap();
+        let mut sender = Syncer::new("sender");
+        sender.receive(delta(&receiver));
+        sender.local_text(PATH, "xy").unwrap();
+        let mut state = RecoveryState::new(TOPIC, [1; 32]);
+        let i = planned(
+            receiver
+                .draft_text(
+                    PATH,
+                    receiver.committed_text_base(PATH),
+                    DraftTextInput::Admitted(delta(&sender)),
+                    state.cuts(),
+                    false,
+                    ID,
+                )
+                .unwrap(),
+        );
+        state.plan(i).unwrap();
+        let p = stage_text(&state.text_intents()[PATH], Lookup::Found("x".into()), [2; 16], receiver.agent()).unwrap();
+        state.stage(PATH, ID, p.clone()).unwrap();
+
+        // The first record write fails. A producer independently saves the exact expected after.
+        // On retry the record is installed, but Ready must not let a restart mistake the save for projection.
+        let i = &state.text_intents()[PATH];
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(receiver.durable(PATH).unwrap()), None, None),
+            TextEffect::WriteRecord
+        );
+        let TextEffect::MarkReady(stale_before) =
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some(&Lookup::Found("x".into())))
+        else {
+            panic!("expected token for the first revision");
+        };
+        let file = Lookup::Found("xy".into());
+        assert_eq!(i.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some("xy"));
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None, Some(&file)),
+            TextEffect::Stage,
+            "must restage the user save before Ready, even when it matches after"
+        );
+        let restaged = stage_text(i, file, [3; 16], receiver.agent()).unwrap();
+        let doc = record_history(&restaged.candidate, "").unwrap().unwrap();
+        assert!(
+            doc.next_seq(&recovery_agent(receiver.agent(), 'r', [3; 16])) > 0,
+            "the user insert gets its own identity"
+        );
+        assert!(doc.next_seq(sender.agent()) > 0, "the sender's insert is still present");
+        state.stage(PATH, ID, restaged.clone()).unwrap();
+        let mut state = RecoveryState::decode(&state.encode(), &TOPIC, &[1; 32]).unwrap();
+        assert!(state
+            .ready(
+                PATH,
+                ID,
+                restaged.id,
+                ReadyAck { record: &restaged.candidate, native_parent: None, before: stale_before }
+            )
+            .is_err());
+        let i = &state.text_intents()[PATH];
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(p.candidate), None, Some(&Lookup::Found("xy".into()))),
+            TextEffect::WriteRecord
+        );
+        let record = Lookup::Found(restaged.candidate.clone());
+        assert_eq!(
+            next_text_effect(Some(i), record.clone(), None, Some(&Lookup::Unreadable("file read".into()))),
+            TextEffect::Blocked("file read".into())
+        );
+        let TextEffect::MarkReady(before) = next_text_effect(Some(i), record, None, Some(&Lookup::Found("xy".into())))
+        else {
+            panic!("expected re-staged before checkout to match the saved file");
+        };
+        state
+            .ready(PATH, ID, restaged.id, ReadyAck { record: &restaged.candidate, native_parent: None, before })
+            .unwrap();
     }
 
     #[test]
