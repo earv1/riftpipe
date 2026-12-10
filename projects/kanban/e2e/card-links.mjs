@@ -182,12 +182,32 @@ try {
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
     await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, other, { timeout: TIMEOUT });
-    // The invite's link again: stored back, so B syncs with A on it.
+    // Restore the original invite and reload while its sealed board-list write is still pending.
+    // The new document must see the invite either in the URL or in the committed list.
+    await b.evaluate((original) => {
+      const encrypt = SubtleCrypto.prototype.encrypt;
+      const decoder = new TextDecoder();
+      SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
+        if (algorithm.additionalData && decoder.decode(algorithm.additionalData) === "riftpipe-secrets:riftboard:boards" &&
+            JSON.parse(decoder.decode(data)).boards.some((entry) => entry.slug === "alpha" && entry.link === original)) {
+          globalThis.inviteSealHeld = true;
+          await new Promise(() => {}); // The reload discards this document and its pending write.
+        }
+        return encrypt.call(this, algorithm, key, data);
+      };
+    }, ticket);
     await b.goto(`${base}?b=alpha#${ticket}`, { waitUntil: "load" });
-    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticket, { timeout: TIMEOUT });
+    await b.waitForFunction(() => globalThis.inviteSealHeld === true, null, { timeout: TIMEOUT });
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
-    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticket, { timeout: TIMEOUT });
+    const restored = await boardLink(b);
+    if (restored === other) throw new Error("reload during the sealed write reopened the alternate invite");
+    if (restored !== ticket) throw new Error("reload during the sealed write did not open the original invite");
+    await noSecret(b);
+    // Once the hash is gone, a clean URL must reopen the committed original invite too.
+    await b.reload({ waitUntil: "load" });
+    await hasTitle(b, "c2");
+    if (await boardLink(b) !== ticket) throw new Error("the restored invite was removed before it was durable");
   });
 
   await step("8 the copied card link opens the card on a device that has the board", async () => {

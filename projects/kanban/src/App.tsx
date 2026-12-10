@@ -431,12 +431,12 @@ export function App() {
   // no list, one unlisted board, and the hash stays.
   const [boardList, setBoardList] = createSignal<BoardList>(emptyList());
   /** Change the stored list: re-read first (another tab may have changed it), save, show. */
-  const updateBoards = (f: (l: BoardList) => BoardList): BoardList => {
+  const updateBoards = (f: (l: BoardList) => BoardList): Promise<void> => {
     const kv = secretKV();
     const next = f(loadList(kv));
-    saveList(kv, next);
+    const write = saveList(kv, next);
     setBoardList(next);
-    return next;
+    return write;
   };
   const [liveBoard, setLiveBoard] = createSignal<{ slug: string; topic: string } | null>(null);
   let historyStarted = false;
@@ -808,9 +808,13 @@ export function App() {
       } else {
         const known = byTopic(list, topic);
         if (known) {
-          // A joined board's newer link (another peer's address) replaces the stored one, so a
-          // reload and the switcher use it too. A board this device hosts keeps its own link.
-          if (!known.hosted && known.link !== hash) updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
+          // A joined board's newer link replaces the stored one. Keep the invite in the URL
+          // until the write settles: a reload must find it here or in the sealed list.
+          // A board this device hosts keeps its own link.
+          if (!known.hosted && known.link !== hash) {
+            await updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
+            if (!isCurrentRoute(route)) return "blocked";
+          }
           replaceRoute(route, known.slug);
           return { slug: known.slug, link: hash };
         }
