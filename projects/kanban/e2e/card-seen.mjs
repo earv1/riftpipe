@@ -73,13 +73,13 @@ try {
   await column("Todo").locator(".add-card input").fill("My own card");
   await p.keyboard.press("Enter");
   await tile("My own card").waitFor({ timeout: TIMEOUT });
-  await p.waitForTimeout(1500);
-  await noDot("My own card", "this device's own new card");
-  console.log("✓ this device's own changes get no dot");
 
   await peerEvents([{ ts: new Date().toISOString(), kind: "comment.add", id: "tk_seen0004", comment: "x" }]);
   await dot("Quiet card").waitFor({ timeout: TIMEOUT });
   console.log("✓ a later change on another card still shows");
+  // The dot above means the history was reread after this device's own card.create went in.
+  await noDot("My own card", "this device's own new card");
+  console.log("✓ this device's own changes get no dot");
 
   console.log("\nPASS — tab title and changed dots work");
 } finally {

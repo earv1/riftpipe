@@ -39,16 +39,17 @@ try {
   await say("tk_work0002", 60 * MIN, "agent-a", "started: too early");
   await say("tk_work0003", 60 * MIN, "agent-a", "just a comment");
   await shows("Agent card", "agent-a", "3 h ago", "started 3 h ago");
-  await p.waitForTimeout(1000);
-  if (await tile("Todo card").locator(".card-worker").count()) fail("a Todo card must not show a worker chip");
-  if (await tile("Nobody on it").locator(".card-worker").count()) fail("a Doing card with no \"started:\" comment must not show a worker chip");
   const chipTitle = await tile("Agent card").locator(".card-worker").getAttribute("title");
   if (!chipTitle || !chipTitle.startsWith("agent-a picked this up ")) fail(`card-worker title ${JSON.stringify(chipTitle)}`);
-  console.log("✓ a Doing card shows who started it; Todo cards and Doing cards with no \"started:\" don't");
+  console.log("✓ a Doing card shows who started it");
 
   await say("tk_work0001", 10 * MIN, "agent-a", "progress");
   await shows("Agent card", "agent-a", "10 min ago", "a newer comment by the worker");
   console.log("✓ the worker's newer comment updates the age");
+  // That comment was written after the Todo and Nobody cards' ones, so the board has read those too.
+  if (await tile("Todo card").locator(".card-worker").count()) fail("a Todo card must not show a worker chip");
+  if (await tile("Nobody on it").locator(".card-worker").count()) fail("a Doing card with no \"started:\" comment must not show a worker chip");
+  console.log("✓ Todo cards and Doing cards with no \"started:\" show no chip");
 
   const DEVICE = "feedface".repeat(8);
   await p.evaluate(([d, text]) => window.riftpipe.writeFile(`events/${d}.jsonl`, text), [DEVICE, JSON.stringify({ ts: new Date(Date.now() - 2 * MIN).toISOString(), device: DEVICE, kind: "card.edit", id: "tk_work0001", field: "title", value: "Agent card", author: "agent-a" }) + "\n"]);
@@ -56,7 +57,6 @@ try {
   console.log("✓ the worker's history events count as activity");
 
   await say("tk_work0001", 5 * MIN, "agent-b", "started: taking over");
-  await p.waitForTimeout(1000);
   await shows("Agent card", "agent-b", "5 min ago", "a newer started: by another author");
   console.log("✓ the newest \"started:\" names the worker");
 
