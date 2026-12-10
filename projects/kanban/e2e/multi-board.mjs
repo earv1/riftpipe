@@ -92,9 +92,11 @@ try {
   const tag = (await p.locator(".card", { hasText: "alpha card" }).locator(".project-tag").textContent())?.trim();
   if (tag !== "Alpha Renamed") fail(`alpha card's board chip = ${tag}`);
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").uncheck();
+  if (!new URL(p.url()).searchParams.getAll("hideboard").includes("beta")) fail(`hiding Beta should put hideboard=beta in the URL: ${p.url()}`);
   await p.waitForFunction(() => ![...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === "beta card"), null, { timeout: 8000 })
     .catch(() => fail("unchecking Beta should hide its cards"));
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").check();
+  if (new URL(p.url()).searchParams.has("hideboard")) fail(`showing Beta again should drop hideboard from the URL: ${p.url()}`);
   await hasTitle("beta card");
   console.log("✓ board chips + filter");
 

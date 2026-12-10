@@ -8,6 +8,7 @@ board-search
 card-seen
 card-worker
 shortcuts
+view-filters
 assignee
 artifact-links
 subtasks

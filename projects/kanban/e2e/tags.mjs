@@ -83,9 +83,10 @@ try {
 
   await p.selectOption(".tag-filter", "bug");
   if (JSON.stringify(await titles()) !== JSON.stringify(["tag me"])) fail(`#bug filter = ${JSON.stringify(await titles())}`);
+  await p.locator('.filter-chip[data-filter="tag:bug"]').click();
   await p.selectOption(".tag-filter", "!ungroomed");
   { const ts = await titles(); if (!ts.includes("tag me") || ts.includes("agent card")) fail(`groomed-only filter = ${JSON.stringify(ts)}`); }
-  await p.selectOption(".tag-filter", "");
+  await p.locator('.filter-chip[data-filter="notag:ungroomed"]').click();
   { const ts = await titles(); if (!ts.includes("tag me") || !ts.includes("agent card")) fail(`cleared filter = ${JSON.stringify(ts)}`); }
   console.log("✓ tag filter: #bug, groomed-only, and cleared");
 

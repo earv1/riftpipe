@@ -1078,6 +1078,16 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
 .board-search-status.nomatch { color: var(--text); font-weight: 600; }
 .board-search-clear { font: inherit; padding: 0.2rem 0.6rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); cursor: pointer; }
 .board-search-clear:hover { border-color: var(--link); color: var(--link); }
+/* The view filter (viewFilter.ts): a chip per wanted or excluded tag (a click drops it), the Columns checklist, Clear filters. */
+.filter-chip { font: inherit; display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.1rem 0.5rem; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--card); color: var(--text); cursor: pointer; }
+.filter-chip.without { border-style: dashed; }
+.filter-chip:hover { border-color: var(--link); color: var(--link); }
+.column-filter { position: relative; }
+.column-filter > summary { cursor: pointer; color: var(--text); }
+.column-filter-list { position: absolute; z-index: 20; top: calc(100% + 0.25rem); left: 0; display: flex; flex-direction: column; gap: 0.25rem; min-width: 10rem; padding: 0.5rem 0.75rem; background: var(--card); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 4px 12px rgb(0 0 0 / 0.15); }
+.column-filter-item { display: flex; align-items: center; gap: 0.4rem; color: var(--text); cursor: pointer; white-space: nowrap; }
+.clear-filters { font: inherit; padding: 0.2rem 0.6rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); cursor: pointer; }
+.clear-filters:hover { border-color: var(--link); color: var(--link); }
 .card { flex-wrap: wrap; }
 /* All view: another board's card (read from its local copy) — click to open that board. */
 .card.readonly { cursor: pointer; opacity: .85; }
