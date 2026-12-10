@@ -84,10 +84,13 @@ export function Markdown(props: {
     const focusedTask = active instanceof HTMLInputElement && active.classList.contains("md-task-box") && el.contains(active)
       ? active.dataset.task
       : undefined;
-    const template = document.createElement("template");
-    template.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src, { repo: links?.repo ?? null }));
-    images.reconcile(template.content, project, cardId);
-    el.replaceChildren(template.content);
+    // Keep the fragment in this document: adopting an image into a template's inert document clears currentSrc.
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const html = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src, { repo: links?.repo ?? null }));
+    const fragment = range.createContextualFragment(html);
+    images.reconcile(fragment, project, cardId);
+    el.replaceChildren(fragment);
     // A card link's href is set here, after the sanitiser (which keeps only http(s)/mailto hrefs):
     // the app's own URL for a well-formed id.
     for (const a of el.querySelectorAll<HTMLAnchorElement>("a.md-card-link")) {
