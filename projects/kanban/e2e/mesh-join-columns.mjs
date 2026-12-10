@@ -26,7 +26,10 @@ try {
   };
   const [a, b] = await Promise.all([join(), join()]);
   for (const pg of [a, b]) {
-    await pg.waitForFunction(() => globalThis.riftpipe?.meshStatus().peers === 1 && globalThis.riftpipe.meshStats().aeSent >= 2, null, { timeout: 60000 });
+    // The JS bridge is registered before WASM initializes. Use the rendered
+    // board as the boot barrier without requiring its add form to be enabled.
+    await pg.waitForSelector('section[data-column="Done"]');
+    await pg.waitForFunction(() => globalThis.riftpipe.meshStatus().peers === 1 && globalThis.riftpipe.meshStats().aeSent >= 2, null, { timeout: 60000 });
   }
   await a.evaluate(async (id) => {
     await globalThis.riftpipe.writeFile(`tickets/${id}/card.md`, "# Early card\n");
