@@ -111,44 +111,61 @@ impl MeshText {
         if self.session.strong_count() == 0 {
             return Ok(!remove || removed);
         }
-        let (record, mut replies, resync, saved, reflect_sibling, scan_after_metadata) =
-            match outcome {
-                TextOutcome::Committed {
-                    record,
-                    notify: land,
-                    resync,
-                    observe_again,
-                } => {
-                    let metadata_only = land.is_none();
-                    if !local && !observe_again {
-                        notify.extend(land.map(Delivery::Text));
-                    }
-                    (
-                        Some(record),
-                        Vec::new(),
-                        resync || was_blocked,
-                        !remove || removed,
-                        false,
-                        metadata_only,
-                    )
+        let (
+            record,
+            resync_for_record,
+            mut replies,
+            resync,
+            saved,
+            reflect_sibling,
+            scan_after_metadata,
+        ) = match outcome {
+            TextOutcome::Committed {
+                record,
+                notify: land,
+                resync,
+                observe_again,
+            } => {
+                let metadata_only = land.is_none();
+                if !local && !observe_again {
+                    notify.extend(land.map(Delivery::Text));
                 }
-                TextOutcome::NoChange {
-                    record,
-                    replies,
-                    saved,
-                    pending,
-                } => {
-                    if pending {
-                        self.work.borrow_mut().retry.insert(path.to_owned());
-                        return Ok(saved);
-                    }
-                    (record, replies, was_blocked, saved, !local, false)
-                }
-                TextOutcome::Blocked(e) => {
+                (
+                    Some(record),
+                    None,
+                    Vec::new(),
+                    resync || was_blocked,
+                    !remove || removed,
+                    false,
+                    metadata_only,
+                )
+            }
+            TextOutcome::NoChange {
+                record,
+                resync_for_record,
+                replies,
+                saved,
+                pending,
+            } => {
+                if pending {
                     self.work.borrow_mut().retry.insert(path.to_owned());
-                    return Err(storage_error(&e));
+                    return Ok(saved);
                 }
-            };
+                (
+                    record,
+                    resync_for_record,
+                    replies,
+                    was_blocked,
+                    saved,
+                    !local,
+                    false,
+                )
+            }
+            TextOutcome::Blocked(e) => {
+                self.work.borrow_mut().retry.insert(path.to_owned());
+                return Err(storage_error(&e));
+            }
+        };
         let changed_record = if let Some(record) = record {
             let mut sy = self.sy.borrow_mut();
             let changed = sy.durable(path).as_ref() != Some(&record);
@@ -165,6 +182,11 @@ impl MeshText {
         } else {
             false
         };
+        if let Some(progress) = resync_for_record {
+            // Importing a changed record clears all old per-path retry state.
+            // These counters came from decoding against the exact checked record.
+            self.sy.borrow_mut().copy_text_resync(path, &progress);
+        }
         self.work.borrow_mut().retry.remove(path);
         if scan_after_metadata {
             // The metadata is durable and imported. Only now may we interpret
@@ -1321,6 +1343,55 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_review_resync_budget_follows_checked_record() {
+        let (topic, seed, cache, _) = fixture(false, false).await;
+        let old = cache.durable(CARD).unwrap();
+        let DurableKind::Text { ops } = &old.kind else {
+            panic!("live text fixture")
+        };
+        let mut source = EgWalkerText::new("sibling");
+        assert!(source.merge(ops));
+        source.edit_to("checked sibling\n");
+        let mut sibling = Syncer::new("sibling");
+        sibling.receive(SyncMsg::TextDelta {
+            path: CARD.into(),
+            ops: source.encode_full(),
+            vv: source.version_vector(),
+            origin: source.origin(),
+        });
+        let newer = sibling.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &newer).await?;
+            opfs::write_text_path_checked(&topic, CARD, "checked sibling\n").await
+        })
+        .await
+        .unwrap();
+        source.edit_to("unseen dependency\n");
+        let before = source.version();
+        source.edit_to("dependent delta\n");
+        let gap = postcard::to_allocvec(&SyncMsg::TextDelta {
+            path: CARD.into(),
+            ops: source.encode_delta(&before),
+            vv: source.version_vector(),
+            origin: source.origin(),
+        })
+        .unwrap();
+        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        for expected in [1, 0] {
+            tab.event(Some(postcard::from_bytes(&gap).unwrap()), Publish::None)
+                .await;
+            assert_eq!(
+                tab.drain()
+                    .iter()
+                    .filter(|msg| matches!(msg, SyncMsg::Resync { path } if path == CARD))
+                    .count(),
+                expected,
+                "refreshing the checked record must not renew the first Resync"
+            );
+        }
     }
 
     #[wasm_bindgen_test]

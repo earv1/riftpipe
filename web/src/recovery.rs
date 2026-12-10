@@ -324,6 +324,7 @@ pub(crate) enum TextOutcome {
     },
     NoChange {
         record: Option<DurablePath>,
+        resync_for_record: Option<Box<Syncer>>,
         replies: Vec<SyncMsg>,
         saved: bool,
         pending: bool,
@@ -538,15 +539,12 @@ impl RecoveryLock {
         lease: bool,
         resync_cache: Option<Rc<RefCell<Syncer>>>,
     ) -> Result<Option<TextOutcome>, JsValue> {
-        let planned = if let Some(cache) = resync_cache {
-            let mut cache = cache.borrow_mut();
+        let planned = if let Some(cache) = &resync_cache {
+            let cache = cache.borrow();
             if scratch.durable(path) == cache.durable(path) {
                 scratch.copy_text_resync(path, &cache);
             }
-            let result =
-                scratch.draft_text_with_resync(path, base, draft, state.cuts(), lease, new_id());
-            cache.copy_text_resync(path, scratch);
-            result
+            scratch.draft_text_with_resync(path, base, draft, state.cuts(), lease, new_id())
         } else {
             scratch.draft_text(path, base, draft, state.cuts(), lease, new_id())
         };
@@ -557,9 +555,15 @@ impl RecoveryLock {
                 checkpoint(self.topic, path, TextBarrier::Planned)?;
                 self.resume_intent(device, writer, path, None).await
             }
-            TextDraft::Unchanged { replies } if !replies.is_empty() => {
+            TextDraft::Unchanged { replies } if resync_cache.is_some() || !replies.is_empty() => {
+                let resync_for_record = resync_cache.map(|_| {
+                    let mut progress = Box::new(Syncer::new(writer));
+                    progress.copy_text_resync(path, scratch);
+                    progress
+                });
                 Ok(Some(TextOutcome::NoChange {
                     record: scratch.durable(path),
+                    resync_for_record,
                     replies,
                     saved: false,
                     pending: false,
@@ -1022,6 +1026,7 @@ impl Drop for WakeListener {
 fn pending_save(saved: bool) -> TextOutcome {
     TextOutcome::NoChange {
         record: None,
+        resync_for_record: None,
         replies: Vec::new(),
         saved,
         pending: true,
@@ -1031,6 +1036,7 @@ fn pending_save(saved: bool) -> TextOutcome {
 fn no_change(record: Option<DurablePath>, saved: bool) -> TextOutcome {
     TextOutcome::NoChange {
         record,
+        resync_for_record: None,
         replies: Vec::new(),
         saved,
         pending: false,
