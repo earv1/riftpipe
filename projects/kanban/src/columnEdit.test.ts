@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { parseBoardMd } from "./boardFormat.ts";
 import {
   addColumnTo,
+  checkDoneKept,
   cleanColumnName,
   MAX_COLUMN_NAME,
   moveColumnIn,
@@ -62,4 +63,25 @@ Deno.test("replaceBoardColumns — the column lines replaced where they were; ev
   assert.equal(replaceBoardColumns("", ["Todo"]), "- Todo\n");
   // What it writes reads back as those columns.
   assert.deepEqual(parseBoardMd(replaceBoardColumns(md, ["X", "Y"])).columns, ["X", "Y"]);
+});
+
+Deno.test("checkDoneKept — an edit that changes which column is Done throws; a rename of Done itself is fine", () => {
+  const done = /would make “(.+)” the Done column instead of “(.+)”/;
+  // Removing Done leaves Doing last: it would become the Done column.
+  assert.throws(() => checkDoneKept(["Todo", "Doing", "Done"], ["Todo", "Doing"]), /would make “Doing” the Done column instead of “Done”/);
+  // Renaming Done on a board with a column after it: Later, the last, would take over.
+  assert.throws(() => checkDoneKept(["Todo", "Done", "Later"], ["Todo", "Finished", "Later"], { from: "Done", to: "Finished" }), done);
+  // No column named Done: the last is Done, so moving it, or another column behind it, changes it.
+  assert.throws(() => checkDoneKept(["Backlog", "Shipped"], ["Shipped", "Backlog"]), /would make “Backlog” the Done column instead of “Shipped”/);
+  assert.throws(() => checkDoneKept(["Backlog", "Now", "Shipped"], ["Backlog", "Shipped", "Now"]), done);
+  // A column named Done added (or renamed into) on such a board takes over.
+  assert.throws(() => checkDoneKept(["Backlog", "Shipped"], ["Backlog", "Done", "Shipped"]), /would make “Done” the Done column instead of “Shipped”/);
+  assert.throws(() => checkDoneKept(["Backlog", "Now", "Shipped"], ["Backlog", "Done", "Shipped"], { from: "Now", to: "Done" }), done);
+  // Kept: Done renamed (as the last, or in another case), a named Done moved, a column added or removed elsewhere.
+  checkDoneKept(["Todo", "Done"], ["Todo", "Finished"], { from: "Done", to: "Finished" });
+  checkDoneKept(["Todo", "Done", "Later"], ["Todo", "done", "Later"], { from: "Done", to: "done" });
+  checkDoneKept(["Todo", "Doing", "Done"], ["Done", "Todo", "Doing"]);
+  checkDoneKept(["Todo", "Done"], ["Todo", "Review", "Done"]);
+  checkDoneKept(["Todo", "Review", "Done"], ["Todo", "Done"]);
+  checkDoneKept([], ["Todo"]);
 });

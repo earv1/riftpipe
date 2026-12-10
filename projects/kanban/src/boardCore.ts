@@ -40,7 +40,7 @@ import { ASSIGNEE_FIELD, cleanAssignee } from "./assignee.ts";
 import { measured } from "./perfTrace.ts";
 import { mapLimited } from "./mapLimited.ts";
 import { commentFiles, isDoingColumn, isStartedComment, workerFrom } from "./worker.ts";
-import { addColumnTo, cleanColumnName, moveColumnIn, removeColumnFrom, renameColumnIn, replaceBoardColumns } from "./columnEdit.ts";
+import { addColumnTo, checkDoneKept, cleanColumnName, moveColumnIn, removeColumnFrom, renameColumnIn, replaceBoardColumns } from "./columnEdit.ts";
 
 /** How many cards a board reload reads at once (`mapLimited`). */
 const READS_AT_ONCE = 16;
@@ -823,11 +823,13 @@ export function createBoard(deps: BoardDeps) {
   };
 
   /** Add column `raw` (`cleanColumnName`) to `project`, before its Done column; logs column.add. Returns the
-   *  new columns. Throws, writing nothing, on a bad or taken name. */
+   *  new columns. Throws, writing nothing, on a bad or taken name, or a name that would take over as the Done
+   *  column (`checkDoneKept`: a column named Done on a board whose Done column is the last). */
   const addColumn = async (project: string, raw: string): Promise<string[]> => {
     const name = cleanColumnName(raw);
     const { text, columns } = await columnsOf(project);
     const next = addColumnTo(columns, name);
+    checkDoneKept(columns, next);
     await writeColumns(project, text, next);
     await deps.logEvent("column.add", { column: name }, project);
     return next;
@@ -835,12 +837,14 @@ export function createBoard(deps: BoardDeps) {
 
   /** Rename `project`'s column `from` to `raw` (cleaned): board.md, then each live card in it (its row's
    *  `column`, and `done` as the new columns read it; no card.move each). Logs column.rename with how many
-   *  cards moved. Returns the new columns; the same name writes nothing. */
+   *  cards moved. Returns the new columns; the same name writes nothing. Throws, writing nothing, when the
+   *  rename would change which column is Done (`checkDoneKept`). */
   const renameColumn = async (project: string, from: string, raw: string): Promise<string[]> => {
     const name = cleanColumnName(raw);
     const { text, columns } = await columnsOf(project);
     const next = renameColumnIn(columns, from, name);
     if (name === from) return next;
+    checkDoneKept(columns, next, { from, to: name });
     const moving = (await allCards(project, columns)).cards.filter((c) => c.column === from);
     await writeColumns(project, text, next);
     const done = isDoneColumn(next, name);
@@ -853,21 +857,24 @@ export function createBoard(deps: BoardDeps) {
   };
 
   /** Move `project`'s column `column` to index `to` (`moveColumnIn`: clamped); logs column.move with the
-   *  index it landed at. Returns the new columns; the same order writes nothing. */
+   *  index it landed at. Returns the new columns; the same order writes nothing. Throws, writing nothing, when
+   *  the move would change which column is Done (`checkDoneKept`: the last, on a board with no column named Done). */
   const moveColumn = async (project: string, column: string, to: number): Promise<string[]> => {
     const { text, columns } = await columnsOf(project);
     const next = moveColumnIn(columns, column, to);
     if (next.every((c, i) => c === columns[i])) return next;
+    checkDoneKept(columns, next);
     await writeColumns(project, text, next);
     await deps.logEvent("column.move", { column, to: next.indexOf(column) }, project);
     return next;
   };
 
   /** Remove `project`'s column `column`: only an empty one (no live card in it; archived cards don't count)
-   *  and never the last. Logs column.remove. Returns the new columns. */
+   *  and never the last or the Done column (`checkDoneKept`). Logs column.remove. Returns the new columns. */
   const removeColumn = async (project: string, column: string): Promise<string[]> => {
     const { text, columns } = await columnsOf(project);
     const next = removeColumnFrom(columns, column);
+    checkDoneKept(columns, next);
     const n = (await allCards(project, columns)).cards.filter((c) => c.column === column).length;
     if (n > 0) {
       throw new Error(`“${column}” still holds ${n === 1 ? "a card: move or archive it first" : `${n} cards: move or archive them first`}`);

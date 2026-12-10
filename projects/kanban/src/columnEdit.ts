@@ -67,6 +67,20 @@ export function removeColumnFrom(columns: readonly string[], column: string): st
   return columns.filter((_, j) => j !== i);
 }
 
+/** Throws unless `next`, an edit of `columns`, keeps the same Done column (`doneColumn`: the one named Done,
+ *  else the last), the column `renamed` counting as the one it was:
+ *  Error(`that would make “<it>” the Done column instead of “<Done>” …`). A column edit never changes which
+ *  cards are done; that takes editing board.md by hand. */
+export function checkDoneKept(columns: readonly string[], next: readonly string[], renamed?: { from: string; to: string }): void {
+  const before = doneColumn([...columns]);
+  const after = doneColumn([...next]);
+  const want = renamed !== undefined && before === renamed.from ? renamed.to : before;
+  if (after === want || before === undefined) return;
+  throw new Error(
+    `that would make “${after}” the Done column instead of “${before}” (the Done column is the one named Done, else the last); to change which column is Done, edit board.md`,
+  );
+}
+
 /** `board.md` text with its column lines (`- <name>`, as `parseBoardMd` reads them) replaced by `columns`, one
  *  `- <name>` line each, where the first column line was; every other line is kept byte-for-byte. With no
  *  column lines, they are appended after a blank line. */

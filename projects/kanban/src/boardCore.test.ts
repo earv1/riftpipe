@@ -1126,3 +1126,27 @@ Deno.test("column edits — no board.md yet (still syncing): each throws and wri
   assert.equal(fs.files.size, 0);
   assert.deepEqual(events, []);
 });
+
+Deno.test("column edits — one that would change which column is Done is refused, writing nothing", async () => {
+  const doneMoves = /the Done column instead of “(Done|Shipped)”/;
+  const refused = async (md: string, edit: (b: ReturnType<typeof mk>["b"]) => Promise<unknown>, what: string) => {
+    const { fs, events, b } = mk({ "alpha/board.md": md });
+    await assert.rejects(() => edit(b), doneMoves, what);
+    assert.equal(fs.files.get("alpha/board.md"), md, what);
+    assert.deepEqual(events, [], what);
+  };
+  // Removing the empty Done column: Doing, now last, would be Done (and its cards with it).
+  await refused("# A\n\n- Todo\n- Doing\n- Done\n", (b) => b.removeColumn("alpha", "Done"), "remove Done");
+  // Renaming Done when a column follows it: that one, the last, would be Done.
+  await refused("# A\n\n- Todo\n- Done\n- Later\n", (b) => b.renameColumn("alpha", "Done", "Finished"), "rename Done");
+  // No column named Done (the last is Done): moving the last column, or another behind it.
+  await refused("# A\n\n- Backlog\n- Now\n- Shipped\n", (b) => b.moveColumn("alpha", "Shipped", 0), "move the last");
+  await refused("# A\n\n- Backlog\n- Now\n- Shipped\n", (b) => b.moveColumn("alpha", "Now", 2), "move behind the last");
+  await refused("# A\n\n- Backlog\n- Now\n- Shipped\n", (b) => b.removeColumn("alpha", "Shipped"), "remove the last");
+  // …and a column named Done, added or renamed, would take over from Shipped.
+  await refused("# A\n\n- Backlog\n- Shipped\n", (b) => b.addColumn("alpha", "done"), "add Done");
+  await refused("# A\n\n- Backlog\n- Now\n- Shipped\n", (b) => b.renameColumn("alpha", "Now", "Done"), "rename into Done");
+  // Renaming the Done column where it is the last keeps it Done.
+  const { b } = mk({ "alpha/board.md": "# A\n\n- Todo\n- Done\n" });
+  assert.deepEqual(await b.renameColumn("alpha", "Done", "Finished"), ["Todo", "Finished"]);
+});

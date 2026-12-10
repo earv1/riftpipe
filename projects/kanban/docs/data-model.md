@@ -192,8 +192,9 @@ small file and keeps `board.md` quiet (low-conflict).
 
 The web app edits columns by rewriting only the `- ` lines (`src/columnEdit.ts`): a new column goes
 before the Done column, a renamed column's cards get the new `column` in their `row.toml`, and only an
-empty column can be removed. Two devices editing columns at once merge as text; a column listed twice
-counts once.
+empty column can be removed. An edit that would change which column is Done (removing or renaming it,
+or, with no column named Done, moving the last one) is refused: that takes editing `board.md` by hand.
+Two devices editing columns at once merge as text; a column listed twice counts once.
 
 ## Deletes
 

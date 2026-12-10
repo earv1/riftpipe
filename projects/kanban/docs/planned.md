@@ -159,11 +159,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
 - **Columns in the browser:** in the board view a column's ⋯ menu renames
   it (its cards follow), moves it left or right, and removes it when no
   card is in it; dragging a column's title onto another column moves it
-  there; + Add column adds one before the Done column. Each rewrites only
-  `board.md`'s `- ` lines (the title, `repo:` and the rest are kept), so
-  every device and the CLI read the change, and logs `column.add`,
-  `column.rename`, `column.move` or `column.remove` (`src/columnEdit.ts`,
-  `e2e/column-edit.mjs`).
+  there; + Add column adds one before the Done column. An edit that would
+  change which column is Done is refused (edit `board.md` for that). Each
+  rewrites only `board.md`'s `- ` lines (the title, `repo:` and the rest
+  are kept), so every device and the CLI read the change, and logs
+  `column.add`, `column.rename`, `column.move` or `column.remove`
+  (`src/columnEdit.ts`, `e2e/column-edit.mjs`).
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and
