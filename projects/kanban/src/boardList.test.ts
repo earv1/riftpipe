@@ -3,12 +3,15 @@ import {
   addEntry,
   BOARD_LIST_KEY,
   type BoardEntry,
+  boardFingerprint,
   bySlug,
   byTopic,
   emptyList,
   freeSlug,
+  isBoardFingerprint,
   isValidBoardSlug,
   type KV,
+  linkedBoard,
   loadList,
   MAX_BOARD_SLUG,
   migrateList,
@@ -246,4 +249,37 @@ Deno.test("migrateList", () => {
   const dropTo: KV = { getItem: () => null, setItem: () => {} };
   migrateList(dropFrom, dropTo);
   assert.equal(dropFrom.getItem(BOARD_LIST_KEY), raw);
+});
+
+Deno.test("boardFingerprint / isBoardFingerprint — the topic's first 8 hex", () => {
+  assert.equal(boardFingerprint("0123456789abcdef".repeat(4)), "01234567");
+  assert.equal(boardFingerprint(T2), "11111111");
+  assert.equal(isBoardFingerprint("01234567"), true);
+  for (const bad of ["", "0123456", "012345678", "0123456g", "0123456A", "e7c05b0d "]) {
+    assert.equal(isBoardFingerprint(bad), false, bad);
+  }
+});
+
+Deno.test("linkedBoard — the fingerprint wins over the slug; no fingerprint, the slug", () => {
+  const l = {
+    ...emptyList(),
+    boards: [entry({ slug: "alpha", topic: T1 }), entry({ slug: "beta", topic: T2 }), entry({ slug: "my-board", topic: T3 })],
+  };
+  // No fp (an older link): by slug.
+  assert.equal(linkedBoard(l, "alpha", null).entry?.slug, "alpha");
+  assert.deepEqual(linkedBoard(l, "nope", null), { entry: null, clash: false });
+  // Another device's slug for beta.
+  assert.equal(linkedBoard(l, "elsewhere", "11111111").entry?.slug, "beta");
+  // Our "alpha" is another board than the link's: the fingerprint wins.
+  assert.equal(linkedBoard(l, "alpha", "11111111").entry?.slug, "beta");
+  // No board has the fingerprint: none, and a clash when one is named like the link's.
+  assert.deepEqual(linkedBoard(l, "alpha", "33333333"), { entry: null, clash: true });
+  assert.deepEqual(linkedBoard(l, "nope", "33333333"), { entry: null, clash: false });
+  // Two boards sharing a fingerprint: the slug breaks the tie, else the first in list order.
+  const twins = {
+    ...emptyList(),
+    boards: [entry({ slug: "x-one", topic: "abcdef01" + "0".repeat(56) }), entry({ slug: "x-two", topic: "abcdef01" + "1".repeat(56) })],
+  };
+  assert.equal(linkedBoard(twins, "x-two", "abcdef01").entry?.slug, "x-two");
+  assert.equal(linkedBoard(twins, "other", "abcdef01").entry?.slug, "x-one");
 });

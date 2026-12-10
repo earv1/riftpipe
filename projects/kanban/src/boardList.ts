@@ -117,11 +117,34 @@ export function byTopic(l: BoardList, topic: string): BoardEntry | null {
   return l.boards.find((b) => b.topic === topic) ?? null;
 }
 
+/** A board's fingerprint: the first 8 hex chars of its topic. The same string riftpipe's logs name
+ *  a board by (`mesh::board_fingerprint`). Not secret: 32 of the topic's 256 bits. Card links carry
+ *  it (`fp=`) so a device finds the board whatever slug it gave it. */
+export function boardFingerprint(topic: string): string {
+  return topic.slice(0, 8);
+}
+
+/** Whether `s` is a well-formed board fingerprint (8 lowercase hex). */
+export function isBoardFingerprint(s: string): boolean {
+  return /^[0-9a-f]{8}$/.test(s);
+}
+
+/** The listed board a card link names by `?b=<slug>` and maybe `fp=<fingerprint>`.
+ *  - `fp` null: the entry named `slug`, or none.
+ *  - `fp` given: among the entries with that fingerprint, the one named `slug`, else the first in list order.
+ *    None has it → no entry, even when one is named `slug`: that's a different board (`clash` true). */
+export function linkedBoard(l: BoardList, slug: string, fp: string | null): { entry: BoardEntry | null; clash: boolean } {
+  if (fp === null) return { entry: bySlug(l, slug), clash: false };
+  const matches = l.boards.filter((b) => boardFingerprint(b.topic) === fp);
+  if (matches.length > 0) return { entry: matches.find((b) => b.slug === slug) ?? matches[0], clash: false };
+  return { entry: null, clash: bySlug(l, slug) !== null };
+}
+
 /** The slug a link proposes: `?b=` of `search` when valid, else `board-<topic.slice(0, 8)>`. */
 export function proposedSlug(search: string, topic: string): string {
   const b = new URLSearchParams(search).get("b");
   if (b !== null && isValidBoardSlug(b)) return b;
-  return `board-${topic.slice(0, 8)}`;
+  return `board-${boardFingerprint(topic)}`;
 }
 
 /** `slug` when free, else the first free of `<base>-2`, `<base>-3`, … where base is `slug` cut so the

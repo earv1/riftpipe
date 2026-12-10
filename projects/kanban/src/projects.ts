@@ -1,7 +1,7 @@
 // Board & view helpers — pure, no I/O (unit-tested in projects.test.ts).
 
 import { isValidId } from "../../../npm/src/rows.ts";
-import { isValidBoardSlug } from "./boardList.ts";
+import { isBoardFingerprint, isValidBoardSlug } from "./boardList.ts";
 
 export const MAX_PROJECT_SLUG = 40;
 
@@ -50,11 +50,12 @@ export function parseView(search: string): View | null {
   return null;
 }
 
-/** `search` with the view params set for `view` (other params kept; an old `p` dropped): "?…"
+/** `search` with the view params set for `view` (other params kept; an old `p` and a card link's `fp` dropped): "?…"
  *  or "". A board is `b=<slug>`, the All view `view=all`. */
 export function viewSearch(search: string, view: View): string {
   const q = new URLSearchParams(search);
   q.delete("p");
+  q.delete(BOARD_FP_PARAM);
   // set() keeps a param where it was, so a `card` after `b` stays after it.
   if (view.kind === "board") {
     q.delete("view");
@@ -117,6 +118,23 @@ export function cardSearch(search: string, card: CardRef | null): string {
   return s ? `?${s}` : "";
 }
 
+/** The URL param a card link names its board's fingerprint in (`boardFingerprint`). */
+export const BOARD_FP_PARAM = "fp";
+
+/** The board fingerprint a URL query string carries (`fp=`), or null when absent or malformed. */
+export function linkFingerprint(search: string): string | null {
+  const fp = new URLSearchParams(search).get(BOARD_FP_PARAM);
+  return fp !== null && isBoardFingerprint(fp) ? fp : null;
+}
+
+/** `search` without `fp=` (other params kept): "?…" or "". */
+export function withoutFingerprint(search: string): string {
+  const q = new URLSearchParams(search);
+  q.delete(BOARD_FP_PARAM);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
 /** The query params a shared link keeps from the app's URL: how to find the board's peers
  *  (`?discovery=dht&pkarr=<relay>`), which the person opening it needs and which aren't secret.
  *  Everything else (the view, the open card, a transport) is dropped. */
@@ -138,13 +156,14 @@ export function boardInviteLink(app: string, slug: string, link: string): string
   return u.href + "#" + link;
 }
 
-/** Card `id`'s share link on board `project`: `<app>?b=<board>&card=<id>` on the app's URL `app`
- *  (its SHARED_URL_PARAMS kept, everything else and the fragment dropped). It names the board by
- *  its slug and never carries the board's link (its secret): it opens the card on a device that
- *  already has the board. */
-export function cardShareLink(app: string, project: string, id: string): string {
+/** Card `id`'s share link on board `project`: `<app>?b=<board>&fp=<fingerprint>&card=<id>` on the app's
+ *  URL `app` (its SHARED_URL_PARAMS kept, everything else and the fragment dropped). It names the board
+ *  by its slug and, when `fp` is a well-formed fingerprint, by its fingerprint (else no `fp=`), and never
+ *  carries the board's link (its secret): it opens the card on a device that already has the board. */
+export function cardShareLink(app: string, project: string, id: string, fp: string | null = null): string {
   const u = sharedAppUrl(app);
   u.searchParams.set("b", project);
+  if (fp !== null && isBoardFingerprint(fp)) u.searchParams.set(BOARD_FP_PARAM, fp);
   u.searchParams.set("card", id);
   return u.href;
 }
