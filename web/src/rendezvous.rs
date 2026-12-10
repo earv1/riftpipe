@@ -15,7 +15,7 @@ use std::future::Future;
 
 use futures_util::future::Either;
 use futures_util::{FutureExt, StreamExt};
-use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
+use iroh::address_lookup::{MemoryLookup, PkarrPublisher, PkarrRelayClient, PkarrResolver};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use iroh_dns::pkarr::{SignedPacket, Timestamp};
@@ -35,6 +35,11 @@ pub struct WebDiscovery {
     pub mode: DiscoveryMode,
     /// `None` = `DEFAULT_PKARR_RELAYS`; `Some(vec![])` = no relays.
     pub pkarr_relays: Option<Vec<String>>,
+    /// The only iroh relay the page's endpoint uses (`setIrohNet`); `None` = n0's relays.
+    pub iroh_relay: Option<iroh::RelayUrl>,
+    /// The pkarr relay the endpoint publishes and resolves EndpointIds at in `n0`/`both` mode, in place of
+    /// n0's DNS (`setIrohNet`).
+    pub iroh_pkarr: Option<url::Url>,
 }
 
 impl WebDiscovery {
@@ -61,18 +66,66 @@ pub fn set_discovery(mode: &str, relays: &str) -> Result<(), JsValue> {
     let mode = DiscoveryMode::parse(mode)
         .ok_or_else(|| JsValue::from_str(&format!("unknown discovery mode {mode} (expected n0|dht|both)")))?;
     let pkarr_relays = parse_relays(relays).map_err(|p| JsValue::from_str(&format!("bad pkarr relay {p}")))?;
-    CONFIG.with(|c| *c.borrow_mut() = WebDiscovery { mode, pkarr_relays });
+    CONFIG.with(|c| {
+        let mut c = c.borrow_mut();
+        c.mode = mode;
+        c.pkarr_relays = pkarr_relays;
+    });
     Ok(())
 }
 
-/// The endpoint builder for `cfg.mode`: `n0`/`both` = `presets::N0`; `dht` = no
-/// address lookup service, but still the default (n0) relays.
-pub fn endpoint_builder(cfg: &WebDiscovery) -> iroh::endpoint::Builder {
-    if cfg.mode.uses_n0() {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
+/// Point the page's endpoint at an iroh relay and a pkarr relay instead of n0's relays and DNS (the
+/// e2e harness does, for a hermetic gate: docs/ci.md → Hermetic network). Each is an `http(s)://` URL,
+/// or `""` for n0's. Call before `irohConnect`, like `setDiscovery`. The rules are the native
+/// `net::transport::IrohNet`'s: a relay without a pkarr URL means no EndpointId lookup at all.
+#[wasm_bindgen(js_name = setIrohNet)]
+pub fn set_iroh_net(relay: &str, pkarr: &str) -> Result<(), JsValue> {
+    let relay = http_url(relay).map_err(|v| JsValue::from_str(&format!("bad iroh relay {v}")))?;
+    let pkarr = http_url(pkarr).map_err(|v| JsValue::from_str(&format!("bad pkarr url {v}")))?;
+    CONFIG.with(|c| {
+        let mut c = c.borrow_mut();
+        c.iroh_relay = relay.map(iroh::RelayUrl::from);
+        c.iroh_pkarr = pkarr;
+    });
+    Ok(())
+}
+
+/// `""` (or blank) = `None`; an `http(s)://` URL; anything else = `Err(the value)`.
+fn http_url(v: &str) -> Result<Option<url::Url>, String> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(None);
     }
+    match url::Url::parse(v) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => Ok(Some(u)),
+        _ => Err(v.to_string()),
+    }
+}
+
+/// The endpoint builder for `cfg`, by the native `net::transport::IrohNet` rules. Nothing from
+/// `setIrohNet`: `n0`/`both` = `presets::N0`, `dht` = no address lookup + n0's relays. Otherwise
+/// relays: `iroh_relay` only (or n0's), and `n0`/`both` publish + resolve at `iroh_pkarr` (none
+/// without it).
+pub fn endpoint_builder(cfg: &WebDiscovery) -> iroh::endpoint::Builder {
+    let lookup = cfg.mode.uses_n0();
+    if cfg.iroh_relay.is_none() && cfg.iroh_pkarr.is_none() {
+        return if lookup {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
+        };
+    }
+    let relays = match &cfg.iroh_relay {
+        Some(url) => iroh::RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(url.clone(), None))),
+        None => iroh::endpoint::default_relay_mode(),
+    };
+    let mut b = Endpoint::builder(presets::Minimal).relay_mode(relays);
+    if let (true, Some(pkarr)) = (lookup, &cfg.iroh_pkarr) {
+        b = b
+            .address_lookup(PkarrPublisher::builder(pkarr.clone()))
+            .address_lookup(PkarrResolver::builder(pkarr.clone()));
+    }
+    b
 }
 
 /// The key the board record is signed and stored under (shared by every link holder).
@@ -389,5 +442,22 @@ mod tests {
         set_discovery("", "").expect("reset");
         assert_eq!(current().mode, DiscoveryMode::N0);
         assert_eq!(current().pkarr_relays, None);
+    }
+
+    #[wasm_bindgen_test]
+    fn set_iroh_net_parses_and_keeps_discovery() {
+        set_discovery("dht", "none").expect("dht");
+        set_iroh_net("http://127.0.0.1:3340", "http://127.0.0.1:8791/").expect("relay + pkarr");
+        let c = current();
+        assert_eq!(c.iroh_relay.as_ref().map(|u| u.to_string()).as_deref(), Some("http://127.0.0.1:3340/"));
+        assert_eq!(c.iroh_pkarr.as_ref().map(|u| u.as_str()), Some("http://127.0.0.1:8791/"));
+        assert_eq!(c.mode, DiscoveryMode::Dht, "setIrohNet leaves the discovery mode");
+        set_discovery("", "").expect("reset discovery");
+        assert!(current().iroh_relay.is_some(), "setDiscovery leaves the iroh relay");
+        assert!(set_iroh_net("ftp://x", "").is_err());
+        assert!(set_iroh_net("", "not a url").is_err());
+        assert!(current().iroh_relay.is_some(), "a bad call changes nothing");
+        set_iroh_net("", "").expect("reset");
+        assert!(current().iroh_relay.is_none() && current().iroh_pkarr.is_none());
     }
 }
