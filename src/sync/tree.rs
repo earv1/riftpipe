@@ -6526,4 +6526,28 @@ mod tests {
         TreePeer::new().lock_recovery_namespace(&d).unwrap();
         std::fs::remove_dir_all(d).unwrap();
     }
+
+    #[test]
+    fn recovery_native_folder_workspace_refuses_pending_tree_namespace() {
+        use crate::sync::{manifest::Manifest, workspace::Workspace};
+        let d = dir("pending-tree-folder-switch");
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        mesh.lock_recovery_namespace(&d).unwrap();
+        mesh.text.faults.insert(("card.md".into(), Barrier::Projected));
+        assert!(save_text(&mut mesh, &d, "projected\n").is_empty());
+        drop(mesh);
+        let error = Workspace::new(&d, Manifest::default(), false).err().expect("folder open must refuse a pending tree journal");
+        assert!(error.to_string().contains("card.md"));
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        mesh.lock_recovery_namespace(&d).unwrap();
+        mesh.seed(&d);
+        drop(mesh);
+        let workspace = Workspace::new(&d, Manifest::default(), false).unwrap();
+        assert!(TreePeer::new().lock_recovery_namespace(&d).is_err(), "the folder session keeps the shared lock");
+        drop(workspace);
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }
