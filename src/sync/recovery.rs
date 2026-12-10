@@ -1,10 +1,15 @@
 //! Checked native storage for write-ahead recovery.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use riftpipe_core::recovery::{Lookup, RecoveryState};
+use riftpipe_core::recovery::{
+    next_text_effect, stage_text, valid_text_path, Lookup, NativeParent, ProjectionId, ProjectionPhase,
+    ProjectionWitness, ReadyAck, RecoveryState, RestoreHint, TextEffect, TextIntent, VisibleAck,
+};
+use riftpipe_core::sync::DurablePath;
 
 pub(super) const RECOVERY_FILE: &str = "recovery.bin";
 const LOCK_FILE: &str = "late.lock";
@@ -29,7 +34,11 @@ pub(super) fn sync_dir(_path: &Path) -> io::Result<()> {
 
 fn ensure_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => Ok(()),
+        Ok(m) if m.is_dir() => {
+            // An earlier attempt may have created this directory but failed to sync its entry.
+            if let Ok(parent) = parent(path) { sync_dir(parent)?; }
+            Ok(())
+        }
         Ok(_) => Err(storage_error(format!("{} is not a directory", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let parent = parent(path)?;
@@ -44,10 +53,6 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent(path)?;
     ensure_dir(dir)?;
-    // Reconfirm the directory entry even when a previous creation was ambiguous.
-    if let Ok(ancestor) = parent(dir) {
-        sync_dir(ancestor)?;
-    }
     let tmp = crate::secrets::unique_tmp_path(path);
     crate::secrets::create_owner_only(&tmp, bytes)?;
     if let Err(e) = fs::rename(&tmp, path) {
@@ -102,17 +107,251 @@ pub(super) fn save(records: &Path, state: &RecoveryState) -> io::Result<()> {
     write_private(&records.join(RECOVERY_FILE), &state.encode())
 }
 
-#[cfg(all(unix, test))]
-pub(super) use projection::Stage;
+/// Check directories separately: a symlink or wrong type is not a missing checkout.
+pub(super) fn tree_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    if !valid_text_path(rel) {
+        return Err(storage_error("invalid text recovery path"));
+    }
+    let mut full = root.to_path_buf();
+    let mut names = rel.split('/').peekable();
+    while let Some(name) = names.next() {
+        full.push(name);
+        if names.peek().is_some() {
+            match fs::symlink_metadata(&full) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(storage_error(format!("{} is not a directory", full.display()))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(full)
+}
 
-#[cfg(all(unix, test))]
+pub(super) fn read_text(path: &Path) -> Lookup<String> {
+    read_checked(path, |p| fs::read_to_string(p))
+}
+
+pub(super) fn file_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+pub(super) fn read_record(path: &Path, rel: &str) -> Lookup<DurablePath> {
+    read_checked(path, |p| {
+        let record: DurablePath = postcard::from_bytes(&fs::read(p)?).map_err(|e| storage_error(e.to_string()))?;
+        if record.path != rel {
+            return Err(storage_error("canonical record names another path"));
+        }
+        Ok(record)
+    })
+}
+
+fn projection_path(full: &Path, id: ProjectionId) -> PathBuf {
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    full.with_file_name(format!(".riftpipe-projection-{hex}.tmp"))
+}
+
+fn remove_orphan_stage(full: &Path, id: ProjectionId) -> io::Result<()> {
+    let tmp = projection_path(full, id);
+    match fs::symlink_metadata(&tmp) {
+        Ok(m) if m.is_file() => {
+            fs::remove_file(tmp)?;
+            sync_dir(parent(full)?)
+        }
+        Ok(_) => Err(storage_error("orphan projection stage is not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TextRecovery {
+    pub(super) unknown: bool,
+    pub(super) reserved: HashSet<String>,
+    pub(super) drafts: HashMap<String, TextIntent>,
+    pub(super) blocked: HashSet<String>,
+    pub(super) deferred: HashSet<String>,
+    pub(super) follow_up: HashSet<String>,
+    pub(super) restores: HashMap<String, RestoreHint>,
+    pub(super) confirmed_missing: HashSet<String>,
+    pub(super) releases: u64,
+    #[cfg(test)]
+    pub(super) faults: HashSet<(String, Barrier)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Barrier {
+    WriteIntent,
+    Planned,
+    Staged,
+    WriteRecord,
+    Record,
+    Ready,
+    Project,
+    Projected,
+    Visible,
+    Finish,
+    Finished,
+}
+
+pub(super) struct CommittedText {
+    pub(super) record: DurablePath,
+    pub(super) installed: Option<String>,
+    pub(super) observe_again: bool,
+}
+
+impl TextRecovery {
+    pub(super) fn blocks(&self, path: &str) -> bool {
+        (self.unknown && valid_text_path(path)) || self.reserved.contains(path) || self.blocked.contains(path)
+            || self.drafts.contains_key(path)
+    }
+
+    pub(super) fn checkpoint(&mut self, path: &str, barrier: Barrier) -> io::Result<()> {
+        #[cfg(test)]
+        if self.faults.remove(&(path.to_owned(), barrier)) {
+            return Err(storage_error(format!("injected at {barrier:?}")));
+        }
+        let _ = (path, barrier);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn resume(
+        &mut self, records: &Path, record_path: &Path, full: &Path, path: &str, state: &mut RecoveryState, writer: &str,
+    ) -> io::Result<Option<CommittedText>> {
+        for _ in 0..16 {
+            let Some(intent) = state.text_intents().get(path).cloned() else { return Ok(None) };
+            let record = read_record(record_path, path);
+            let ready = if let (ProjectionPhase::Ready { projection, native_parent }, Lookup::Found(rec)) = (&intent.phase, &record) {
+                if !riftpipe_core::recovery::record_proves_intent(rec, &intent, projection) {
+                    None
+                } else {
+                    let before = intent.checkout(&projection.before, &projection.candidate).map_err(storage_error)?;
+                    let after = intent.checkout(&projection.after, &projection.candidate).map_err(storage_error)?;
+                    let parent = native_parent.ok_or_else(|| storage_error("Ready lacks its native parent identity"))?;
+                    let stage = Stage::open(full, projection.id, parent, before.as_deref(), after.as_deref())?;
+                    let witness = stage.witness()?;
+                    Some((stage, witness, before))
+                }
+            } else {
+                None
+            };
+            let effect = next_text_effect(Some(&intent), record.clone(), ready.as_ref().map(|(_, witness, _)| *witness));
+            let observe = |confirmed: bool, before: &Option<String>| -> io::Result<Lookup<String>> {
+                let observed = read_text(full);
+                if matches!(observed, Lookup::Missing) && before.is_some() && !confirmed {
+                    return Err(storage_error("waiting for a second observation of the missing checkout"));
+                }
+                Ok(observed)
+            };
+            if matches!(effect, TextEffect::Stage | TextEffect::WriteRecord | TextEffect::MarkReady)
+                && matches!(intent.phase, ProjectionPhase::Planned { .. } | ProjectionPhase::Staged(_))
+            {
+                let previous = intent.phase.projection();
+                let (base, from) = previous.map_or((&intent.initial_visible, &intent.initial), |p| (&p.before, &p.candidate));
+                let before = intent.checkout(base, from).map_err(storage_error)?;
+                let observation = observe(self.confirmed_missing.contains(path), &before)?;
+                let staged = stage_text(&intent, observation, rand::random(), writer).map_err(storage_error)?;
+                if !matches!(&intent.phase, ProjectionPhase::Staged(p) if p == &staged) {
+                    if let Some(old) = previous {
+                        remove_orphan_stage(full, old.id)?; // only Planned/Staged can reach this point
+                    }
+                    state.stage(path, intent.id, staged).map_err(storage_error)?;
+                    save(records, state)?;
+                    self.checkpoint(path, Barrier::Staged)?;
+                    continue;
+                }
+            }
+            let projection = || intent.phase.projection().ok_or_else(|| storage_error("missing staged projection"));
+            let checked_record = || match &record {
+                Lookup::Found(r) => Ok(r),
+                _ => Err(storage_error("missing checked canonical text record")),
+            };
+            match effect {
+                TextEffect::Stage => unreachable!("stage processed above"),
+                TextEffect::WriteRecord => {
+                    let p = projection()?;
+                    self.checkpoint(path, Barrier::WriteRecord)?;
+                    write_private(record_path, &postcard::to_allocvec(&p.candidate).expect("encode canonical text record"))?;
+                    self.checkpoint(path, Barrier::Record)?;
+                }
+                TextEffect::MarkReady => {
+                    let p = projection()?;
+                    // A matching record from an ambiguous replacement still needs confirmation.
+                    File::open(record_path)?.sync_all()?;
+                    sync_dir(records)?;
+                    let before = intent.checkout(&p.before, &p.candidate).map_err(storage_error)?;
+                    let after = intent.checkout(&p.after, &p.candidate).map_err(storage_error)?;
+                    let stage = Stage::prepare(full, p.id, before.as_deref(), after.as_deref())?;
+                    state.ready(path, intent.id, p.id, ReadyAck { record: checked_record()?, native_parent: Some(stage.parent_identity()) })
+                        .map_err(storage_error)?;
+                    save(records, state)?;
+                    self.checkpoint(path, Barrier::Ready)?;
+                }
+                TextEffect::Project => {
+                    let p = projection()?;
+                    let (stage, witness, before) = ready.ok_or_else(|| storage_error("missing native witness"))?;
+                    let observed = observe(self.confirmed_missing.contains(path), &before)?;
+                    if observed_text(observed)? != before {
+                        state.reset_ready(path, intent.id, p.id, witness).map_err(storage_error)?;
+                        save(records, state)?;
+                        stage.cleanup()?;
+                        continue;
+                    }
+                    self.checkpoint(path, Barrier::Project)?;
+                    stage.project()?;
+                    self.checkpoint(path, Barrier::Projected)?;
+                }
+                TextEffect::MarkVisible => {
+                    let p = projection()?;
+                    observed_text(read_text(full))?; // a later save is allowed, a read error is not
+                    let (_, witness, _) = ready.ok_or_else(|| storage_error("missing native witness"))?;
+                    state.visible(path, intent.id, p.id, VisibleAck { record: checked_record()?, witness }).map_err(storage_error)?;
+                    save(records, state)?;
+                    self.checkpoint(path, Barrier::Visible)?;
+                }
+                TextEffect::Finish => {
+                    let p = projection()?;
+                    let installed = intent.checkout(&p.after, &p.candidate).map_err(storage_error)?;
+                    let observe_again = observed_text(read_text(full))? != installed;
+                    let record = checked_record()?.clone();
+                    self.checkpoint(path, Barrier::Finish)?;
+                    remove_orphan_stage(full, p.id)?;
+                    state.finish(path, intent.id, p.id, &record).map_err(storage_error)?;
+                    save(records, state)?;
+                    self.checkpoint(path, Barrier::Finished)?;
+                    return Ok(Some(CommittedText { record, installed, observe_again }));
+                }
+                TextEffect::Blocked(e) => return Err(storage_error(e)),
+                TextEffect::Done => return Ok(None),
+            }
+        }
+        Err(storage_error("checkout kept changing during recovery; retrying on the next tick"))
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn resume(
+        &mut self, _records: &Path, _record_path: &Path, _full: &Path, _path: &str, _state: &mut RecoveryState, _writer: &str,
+    ) -> io::Result<Option<CommittedText>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "native text recovery requires UNIX projection witnesses"))
+    }
+}
+
+pub(super) fn observed_text(observed: Lookup<String>) -> io::Result<Option<String>> {
+    match observed {
+        Lookup::Found(text) => Ok(Some(text)),
+        Lookup::Missing => Ok(None),
+        Lookup::Unreadable(e) => Err(storage_error(e)),
+    }
+}
+
+#[cfg(unix)]
+use projection::Stage;
+
+#[cfg(unix)]
 mod projection {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::PathBuf;
-
-    use riftpipe_core::recovery::{NativeParent, ProjectionId, ProjectionWitness};
-
     use super::*;
 
     pub(in crate::sync) struct Stage {
@@ -161,8 +400,7 @@ mod projection {
         }
 
         pub(crate) fn open(full: &Path, id: ProjectionId, parent: NativeParent, before: Option<&str>, after: Option<&str>) -> io::Result<Self> {
-            let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-            let tmp = full.with_file_name(format!(".riftpipe-projection-{id}.tmp"));
+            let tmp = projection_path(full, id);
             let stage = Self { full: full.into(), tmp, parent, delete: after.is_none(), absent: before.is_none() };
             stage.checked_dir()?;
             Ok(stage)
@@ -205,6 +443,18 @@ mod projection {
             if self.delete {
                 fs::rename(&self.full, &self.tmp)?;
             } else {
+                match fs::symlink_metadata(&self.full) {
+                    Ok(m) if m.is_file() => {
+                        let staged = File::open(&self.tmp)?;
+                        if staged.metadata()?.permissions() != m.permissions() {
+                            staged.set_permissions(m.permissions())?;
+                            staged.sync_all()?;
+                        }
+                    }
+                    Ok(_) => return Err(storage_error("projection destination is not a regular file")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
                 fs::rename(&self.tmp, &self.full)?;
             }
             self.checked_dir()
