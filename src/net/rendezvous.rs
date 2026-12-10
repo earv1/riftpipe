@@ -5,8 +5,8 @@
 //!   * resolves the board's sealed record from each backend at session start,
 //!     whenever its mesh has lost all neighbours ([`Rendezvous::want_peers`]),
 //!     and 2, 5 and 10 s after a resolve that found no peer with a relay URL,
-//!     seeds the listed addresses into the endpoint's `MemoryLookup` and asks
-//!     gossip to join them;
+//!     seeds the listed addresses into the endpoint's [`MeshAddressLookup`] and asks
+//!     gossip to join them. The lookup feeds a newly learned relay to a pending dial;
 //!   * publishes itself into the record (resolve → merge self first → seal →
 //!     PUT everywhere), re-checks ~3 s later that a concurrent publisher didn't
 //!     overwrite it, and repeats every ~5 min, when its address changes, and at
@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
+use iroh::address_lookup::PkarrRelayClient;
 use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, TransportAddr};
 use iroh_dns::pkarr::{SignedPacket, Timestamp};
 use iroh_gossip::GossipSender;
@@ -38,6 +38,7 @@ use riftpipe_core::rendezvous::{
 };
 
 use super::dht::DirectDht;
+use super::mesh_address_lookup::MeshAddressLookup;
 use super::{anyerr, Result};
 
 /// A DHT get/put walks the network (tens of hops), so it gets longer than a relay.
@@ -282,7 +283,7 @@ impl Rendezvous {
     /// record or no backend is usable. Resolves once immediately.
     pub fn spawn(
         endpoint: Endpoint,
-        lookup: MemoryLookup,
+        lookup: MeshAddressLookup,
         sender: GossipSender,
         secret: [u8; 32],
         cfg: &DiscoveryConfig,
@@ -349,7 +350,7 @@ impl Rendezvous {
                             if let Some(addr) = addr_of(e) {
                                 dialable |= addr.addrs.iter().any(TransportAddr::is_relay);
                                 ids.push(addr.id);
-                                lookup.add_endpoint_info(addr);
+                                lookup.add_endpoint_addr(addr);
                                 if known.insert(e.id) {
                                     new += 1;
                                 }
@@ -433,6 +434,7 @@ impl Rendezvous {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::address_lookup::AddressLookup;
     use iroh::endpoint::presets;
     use crate::net::pkarr_relay::LocalPkarrRelay;
     use riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS;
@@ -635,18 +637,18 @@ mod tests {
         while ep.addr().addrs.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let lookup = MemoryLookup::new();
+        let lookup = MeshAddressLookup::new(true);
         let cfg = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![relay.url().into()]), ..Default::default() };
         let _r = Rendezvous::spawn(ep.clone(), lookup.clone(), sender, s, &cfg).expect("spawns");
         let deadline = std::time::Instant::now() + Duration::from_millis(VERIFY_DELAY_MS / 2);
-        while lookup.get_endpoint_info(peer.id()).is_none() {
+        while lookup.resolve(peer.id()).is_none() {
             assert!(std::time::Instant::now() < deadline, "the first resolve waited behind a publish");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
     /// `dht` mode's endpoint has exactly one address-lookup service — our
-    /// MemoryLookup — so nothing publishes to or resolves via n0 DNS; `n0`
+    /// MeshAddressLookup — so nothing publishes to or resolves via n0 DNS; `n0`
     /// mode adds n0's pkarr publisher and DNS resolver on top.
     #[tokio::test(flavor = "multi_thread")]
     async fn dht_mode_binds_no_n0_lookup_services() {
@@ -654,7 +656,7 @@ mod tests {
             let cfg = DiscoveryConfig { mode, ..Default::default() };
             let ep = endpoint_builder(&cfg)
                 .relay_mode(iroh::RelayMode::Disabled)
-                .address_lookup(MemoryLookup::new())
+                .address_lookup(MeshAddressLookup::new(mode.uses_rendezvous()))
                 .bind()
                 .await
                 .expect("bind");
@@ -662,7 +664,7 @@ mod tests {
             ep.close().await;
             n
         };
-        assert_eq!(services(DiscoveryMode::Dht).await, 1, "only the MemoryLookup");
+        assert_eq!(services(DiscoveryMode::Dht).await, 1, "only the mesh address lookup");
         assert!(services(DiscoveryMode::N0).await > 1, "n0 mode adds n0's lookup services");
     }
 
@@ -693,8 +695,8 @@ mod tests {
         let topic = gossip.subscribe(iroh_gossip::TopicId::from_bytes([7; 32]), vec![]).await.unwrap();
         let (sender, _receiver) = topic.split();
         let n0 = DiscoveryConfig::default();
-        assert!(Rendezvous::spawn(ep.clone(), MemoryLookup::new(), sender.clone(), secret(), &n0).is_none());
+        assert!(Rendezvous::spawn(ep.clone(), MeshAddressLookup::new(false), sender.clone(), secret(), &n0).is_none());
         let none = DiscoveryConfig { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), ..Default::default() };
-        assert!(Rendezvous::spawn(ep.clone(), MemoryLookup::new(), sender, secret(), &none).is_none());
+        assert!(Rendezvous::spawn(ep.clone(), MeshAddressLookup::new(true), sender, secret(), &none).is_none());
     }
 }

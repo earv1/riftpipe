@@ -8,6 +8,7 @@
 
 pub mod dht;
 pub mod link;
+pub mod mesh_address_lookup;
 pub mod negotiate;
 pub mod pkarr_relay;
 pub mod rendezvous;

@@ -1782,7 +1782,7 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
 }
 
 /// One board member as `--discovery dht` runs it (no address lookup but its
-/// MemoryLookup, the board record on `cfg`'s pkarr relay), on the iroh relays in
+/// MeshAddressLookup, the board record on `cfg`'s pkarr relay), on the iroh relays in
 /// `relays` (a test relay's self-signed cert is accepted).
 struct RecordPeer {
     endpoint: iroh::Endpoint,
@@ -1794,7 +1794,7 @@ struct RecordPeer {
 /// `relay_only` drops the IP transports: the peer reaches others only through a relay, like
 /// a joiner on another network that can't dial the LAN addresses a host lists.
 async fn record_peer(secret: [u8; 32], cfg: &DiscoveryConfig, relays: iroh::RelayMap, relay_only: bool) -> RecordPeer {
-    let lookup = iroh::address_lookup::MemoryLookup::new();
+    let lookup = riftpipe::net::mesh_address_lookup::MeshAddressLookup::new(cfg.mode.uses_rendezvous());
     let mut b = riftpipe::net::rendezvous::endpoint_builder(cfg)
         .relay_mode(iroh::RelayMode::Custom(relays))
         .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
@@ -1855,6 +1855,84 @@ async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_start
     eprintln!("joiner connected {took:?} after the host started");
     joiner.endpoint.close().await;
     host.endpoint.close().await;
+}
+
+/// tk_87f092e1: keep IP transports enabled and prove the first dial is on the wire
+/// before publishing the relay URL. The bound UDP sink simulates an unreachable
+/// LAN path without relying on routing, firewall rules, or public services.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rendezvous_relay_address_unblocks_pending_lan_dial() {
+    use futures_util::StreamExt;
+    use riftpipe::net::rendezvous::{publish_once, relay_backends};
+
+    let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let cfg = dht_discovery(&pkarr);
+    let (relay_map, relay_url, _relay_server) = iroh::test_utils::run_relay_server().await.expect("local iroh relay");
+    let secret = riftpipe_core::crypto::generate_secret();
+    let host = riftpipe::net::rendezvous::endpoint_builder(&cfg)
+        .relay_mode(iroh::RelayMode::Custom(relay_map.clone()))
+        .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        .clear_ip_transports()
+        .bind()
+        .await
+        .expect("bind host");
+    let gossip = iroh_gossip::Gossip::builder().spawn(host.clone());
+    let _router = iroh::protocol::Router::builder(host.clone()).accept(iroh_gossip::ALPN, gossip.clone()).spawn();
+    let _topic = gossip.subscribe(riftpipe::sync::mesh::topic_of(&secret), vec![]).await.expect("host subscribes");
+    tokio::time::timeout(Duration::from_secs(10), host.online()).await.expect("host relay is ready");
+
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP sink");
+    let lan_only = iroh::EndpointAddr::new(host.id()).with_ip_addr(sink.local_addr().unwrap());
+    let backends = relay_backends(&host, &[pkarr.url().into()]);
+    publish_once(&backends, &secret, &lan_only).await.expect("publish LAN-only record");
+
+    let started = std::time::Instant::now();
+    let mut joiner = record_peer(secret, &cfg, relay_map, false).await;
+    let mut packet = [0; 2048];
+    tokio::time::timeout(Duration::from_secs(10), sink.recv_from(&mut packet))
+        .await
+        .expect("LAN dial starts")
+        .expect("receive LAN dial packet");
+    eprintln!("LAN dial started after {:?}", started.elapsed());
+    wait_listed(&pkarr, &secret, joiner.endpoint.id(), "joiner publishes before the host updates its entry").await;
+    // The host doesn't run rendezvous, so it cannot join in the other direction.
+    publish_once(&backends, &secret, &lan_only.with_relay_url(relay_url))
+        .await
+        .expect("publish the relay URL");
+    let relay_published = std::time::Instant::now();
+    let lookup = joiner.endpoint.address_lookup().expect("joiner address lookup");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut result = std::pin::pin!(lookup.resolve(host.id()));
+            if matches!(result.next().await, Some(Ok(Ok(item))) if item.relay_urls().next().is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("joiner learns the relay URL");
+    let relay_learned = std::time::Instant::now();
+    eprintln!("joiner learned the relay URL {:?} after publication", relay_published.elapsed());
+    // Measure the handshake separately from rendezvous pacing. Before the fix
+    // NeighborUp took ~34 s after the lookup already knew the relay.
+    let up = tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(ev) = joiner.receiver.next().await {
+            if let Ok(iroh_gossip::Event::NeighborUp(id)) = ev {
+                return Some(id);
+            }
+        }
+        None
+    })
+    .await;
+    eprintln!(
+        "joiner result {up:?} after {:?} since start, {:?} since relay learned",
+        started.elapsed(),
+        relay_learned.elapsed(),
+    );
+    assert_eq!(up.ok().flatten(), Some(host.id()), "joiner did not reach the host within 6 s of learning the relay");
+    joiner.endpoint.close().await;
+    host.close().await;
 }
 
 /// `connect --discovery dht`: after the CLI host exits, a new CLI joiner holding

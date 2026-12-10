@@ -42,7 +42,7 @@ sense to do it, not strict priority.
      `derive_key("riftpipe board rendezvous key v1", board secret)`, so only link
      holders can find it, and nothing is published under any EndpointId (in `dht`
      mode nothing at all goes to n0 DNS — `presets::Minimal` + the default relays
-     + a `MemoryLookup`). Content: ≤ 6 peers `{id, ≤1 relay, ≤3 IPs, seen_ms}`,
+     + an in-memory address lookup). Content: ≤ 6 peers `{id, ≤1 relay, ≤3 IPs, seen_ms}`,
      postcard, sealed with XChaCha20-Poly1305 under a separate
      `derive_key("riftpipe board rendezvous aead v1", secret)`, base64url in
      index-prefixed `_rp` TXT strings of a pkarr `SignedPacket` (also a valid
@@ -52,8 +52,10 @@ sense to do it, not strict priority.
      backoff if a concurrent publish clobbered us; republish every 5 min ±20% or
      on an address change (≥ 30 s apart). **Resolve** at session start and on
      the mesh's total-neighbour-loss `Rejoin` (≥ 30 s apart, backing off to
-     5 min while nothing new turns up); found peers go into the `MemoryLookup`
+     5 min while nothing new turns up); found peers go into the address lookup
      and `join_peers` — which also makes PeerBook ids dialable in `dht` mode.
+     Native `MeshAddressLookup` supplies a newly learned relay URL to an existing
+     IP-only dial, without waiting for its handshake to time out.
    - **Backends:** pkarr relays over HTTP on both platforms (defaults
      `pkarr.pubky.app`, `relay.pkarr.org` — DHT-backed, not n0; `--pkarr-relay
      <url>|none`), plus — opt-in, native only — a client-only BitTorrent-DHT
