@@ -1815,24 +1815,36 @@ impl TreePeer {
         &mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool,
     ) -> std::io::Result<(Vec<SyncMsg>, VisibleBase)> {
         self.hydrate_text(dir, path, false)?;
+        let mut replies = Vec::new();
+        if self.text.confirmed_deletes.contains(path) {
+            // The second successful missing stat is the local deletion event. Do not
+            // let a recreation replace that evidence before planning the tombstone.
+            let base = self.syncer.committed_text_base(path);
+            let draft = self.plan_text(path, state, base, DraftTextInput::SavedDelete)?;
+            self.text.confirmed_deletes.remove(path);
+            if let TextDraft::Planned(intent) = draft {
+                self.text.drafts.insert(path.into(), *intent);
+                replies.extend(self.retry_text(dir, path, state)?);
+            }
+        }
         let (observed, mut base, differs) = self.text_observation(dir, path)?;
         let untracked_empty = base == VisibleBase::EmptyUntracked;
-        let replies;
+        let observed_replies;
         match observed.as_deref() {
             Some(text) if differs => {
-                replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::SavedSnapshot(text))?;
+                observed_replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::SavedSnapshot(text))?;
                 base = self.syncer.committed_text_base(path);
             }
             None if differs => {
                 if !startup && !self.text.confirmed_missing.contains(path) {
                     return Err(recovery::storage_error("waiting for confirmed local removal"));
                 }
-                replies = self.draft_text(dir, path, state, base, DraftTextInput::SavedDelete)?;
+                observed_replies = self.draft_text(dir, path, state, base, DraftTextInput::SavedDelete)?;
                 base = self.syncer.committed_text_base(path);
             }
             _ if startup || self.text.blocked.contains(path) => {
                 self.note_installed(path, observed.as_deref());
-                replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::StartupScan)?;
+                observed_replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::StartupScan)?;
                 base = self.syncer.committed_text_base(path);
                 if base == VisibleBase::Missing && untracked_empty {
                     base = VisibleBase::EmptyUntracked;
@@ -1840,9 +1852,10 @@ impl TreePeer {
             }
             _ => {
                 self.note_installed(path, observed.as_deref());
-                replies = self.release_text(path, Vec::new());
+                observed_replies = self.release_text(path, Vec::new());
             }
         }
+        replies.extend(observed_replies);
         Ok((replies, base))
     }
 
@@ -2024,6 +2037,7 @@ impl TreePeer {
         let mut out = Vec::new();
         if self.text.unknown || !self.text.reserved.is_empty() || !self.text.blocked.is_empty()
             || !self.text.drafts.is_empty() || !self.text.follow_up.is_empty() || !self.text.deferred.is_empty()
+            || !self.text.confirmed_deletes.is_empty()
         {
             if self.text_state(dir).is_ok() {
                 for path in self.text_retry_paths() {
@@ -2048,7 +2062,8 @@ impl TreePeer {
 
     fn text_retry_paths(&self) -> HashSet<String> {
         self.text.reserved.iter().chain(self.text.blocked.iter()).chain(self.text.drafts.keys())
-            .chain(self.text.follow_up.iter()).chain(self.text.deferred.iter()).cloned().collect()
+            .chain(self.text.follow_up.iter()).chain(self.text.deferred.iter())
+            .chain(self.text.confirmed_deletes.iter()).cloned().collect()
     }
 
     fn retry_current_write(&mut self, dir: &Path, path: String) -> Vec<SyncMsg> {
@@ -2334,10 +2349,7 @@ impl TreePeer {
         let mut out = Vec::new();
         for rel in confirmed {
             if is_text_path(&rel) {
-                self.text.confirmed_missing.insert(rel.clone());
-                if !self.text_busy(&rel) {
-                    out.extend(self.local_text_change(dir, &rel));
-                }
+                out.extend(self.confirm_text_removal(dir, &rel));
                 continue;
             }
             if is_wal_path(&rel) {
@@ -2357,6 +2369,16 @@ impl TreePeer {
             }
         }
         out
+    }
+
+    fn confirm_text_removal(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
+        self.text.confirmed_missing.insert(path.to_owned());
+        if self.text_busy(path) {
+            Vec::new()
+        } else {
+            self.text.confirmed_deletes.insert(path.to_owned());
+            self.local_text_change(dir, path)
+        }
     }
 
     /// Load every file already on disk into the syncer — the native mirror of
@@ -6125,6 +6147,26 @@ mod tests {
         member.apply_and_persist(state.next().unwrap(), &dm);
         assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "recreated\n");
         for d in [&df, &dm] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_confirmed_absence_precedes_recreation() {
+        for recreated in ["original\n", "different bytes\n"] {
+            let d = dir("recreation-after-confirmed-stat");
+            let path = "card.md";
+            let card = d.join(path);
+            let mut peer = TreePeer::new();
+            let original = text_origin(&save_text(&mut peer, &d, "original\n"), path).unwrap();
+            std::fs::remove_file(&card).unwrap();
+            assert!(peer.detect_missing(&d).is_empty());
+            assert!(recovery::file_missing(&card), "the second stat confirms removal");
+            std::fs::write(&card, recreated).unwrap();
+            let replies = peer.confirm_text_removal(&d, path);
+            assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "must record the confirmed deletion before treating the file as a recreation: {replies:?}");
+            assert_ne!(text_origin(&replies, path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), recreated);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     #[test]

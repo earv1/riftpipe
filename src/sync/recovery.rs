@@ -282,6 +282,8 @@ pub(super) struct TextRecovery {
     pub(super) deferred: HashSet<String>,
     pub(super) follow_up: HashSet<String>,
     pub(super) confirmed_missing: HashSet<String>,
+    /// Confirmed removals not yet drafted, even if the checkout has since reappeared.
+    pub(super) confirmed_deletes: HashSet<String>,
     pub(super) releases: u64,
     #[cfg(test)]
     pub(super) faults: HashSet<(String, Barrier)>,
@@ -338,7 +340,7 @@ impl TextRecovery {
     }
 
     pub(super) fn held_paths(&self) -> impl Iterator<Item = &String> {
-        self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys())
+        self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys()).chain(self.confirmed_deletes.iter())
     }
 
     pub(super) fn checkpoint(&mut self, path: &str, barrier: Barrier) -> io::Result<()> {
