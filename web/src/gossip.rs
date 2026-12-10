@@ -992,7 +992,9 @@ fn late_write_held(topic: [u8; 32], path: &str) -> bool {
 }
 
 fn hold_late_write(topic: [u8; 32], path: String, base: Option<riftpipe_core::sync::TextEditBase>) {
-    LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().entry(path).or_insert(base));
+    LATE_HELD.with(|h| {
+        h.borrow_mut().entry(topic).or_default().entry(path).or_insert(base);
+    });
 }
 
 fn edit_held_text(topic: [u8; 32], sy: &SyncerCell, path: &str, content: &str) -> bool {
