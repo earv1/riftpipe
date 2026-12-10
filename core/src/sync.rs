@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::image::{ImageSv, TileImage};
 use crate::record::{self, Field, Fields};
 use crate::recovery::{
-    self, ActiveCut, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase, RestoreHint,
-    TextDraft, TextIntent, VisibleBase,
+    self, ActiveCut, AdmissionSource, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase,
+    RestoreHint, TextDraft, TextIntent, VisibleBase,
 };
 use crate::text::EgWalkerText;
 
@@ -2250,8 +2250,18 @@ impl Syncer {
             _ => {}
         }
         let mut replies = Vec::new();
+        let (input, retry_restore) = match input {
+            DraftTextInput::AfterRestore { source, hint, delta: delta @ SyncMsg::TextDelta { .. } }
+                if source == AdmissionSource::Unattributed || source != hint.source =>
+            {
+                // Act on B's message as if there were no hint from A: in particular the tomb's
+                // seen check still applies. Re-request Restore + text now or on journal release.
+                (DraftTextInput::Admitted { source, msg: delta }, true)
+            }
+            other => (other, false),
+        };
         match input {
-            DraftTextInput::Admitted(SyncMsg::Restore { path: target, mut ids }) => {
+            DraftTextInput::Admitted { source, msg: SyncMsg::Restore { path: target, mut ids } } => {
                 if target != path || ids.len() > TREE_SUPERSEDED_CAP || ids.is_empty() {
                     return Err("invalid text Restore".into());
                 }
@@ -2259,13 +2269,13 @@ impl Syncer {
                 ids.dedup();
                 if let Some(t) = scratch.tombs.get(path).filter(|t| t.t.ids.iter().all(|id| ids.contains(id))) {
                     return Ok(TextDraft::AwaitingRestore {
-                        hint: RestoreHint { path: path.into(), ids, tomb: t.t.clone() },
+                        hint: RestoreHint { path: path.into(), ids, source, tomb: t.t.clone() },
                         request: SyncMsg::Resync { path: path.into() },
                     });
                 }
                 return Ok(TextDraft::Unchanged { replies });
             }
-            DraftTextInput::AfterRestore { hint, delta } => {
+            DraftTextInput::AfterRestore { hint, delta, .. } => {
                 let resync = || TextDraft::Unchanged { replies: vec![SyncMsg::Resync { path: path.into() }] };
                 let SyncMsg::TextDelta { path: target, ops, vv, origin } = delta else {
                     return Ok(resync());
@@ -2302,16 +2312,19 @@ impl Syncer {
                     return Ok(resync());
                 }
             }
-            DraftTextInput::Admitted(msg) => {
+            DraftTextInput::Admitted { msg, .. } => {
                 if msg.path() != Some(path) || !matches!(msg, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. }) {
                     return Err("message is not an admitted mutation for this text path".into());
                 }
                 let applied = scratch.receive_inner(msg);
+                replies = applied.replies;
+                if retry_restore && !replies.iter().any(|r| matches!(r, SyncMsg::Resync { .. })) {
+                    replies.push(SyncMsg::Resync { path: path.into() });
+                }
                 // A failed decoder can leave scratch partially changed. Do not persist it.
                 if applied.save.is_none() {
-                    return Ok(TextDraft::Unchanged { replies: applied.replies });
+                    return Ok(TextDraft::Unchanged { replies });
                 }
-                replies = applied.replies;
             }
             DraftTextInput::LocalSnapshot(text) | DraftTextInput::SavedSnapshot(text) => {
                 if text.is_empty() && !matches!(visible, VisibleBase::Present { .. }) {

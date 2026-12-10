@@ -13,10 +13,11 @@
 //! `current_path_reply`/`current_path_write`; re-read journal, record and file on retry.
 //!
 //! Text Restore can return a `RestoreHint`, not a journal entry. Keep it only in memory keyed
-//! by path and Restore identity; consume with the next admitted text delta (even in one batch),
-//! drop it on an incompatible delta, a newer delete/tomb, restart, or takeover. Resync fetches
-//! both Restore and full state via `current_path_reply`; never publish a draft or drop a live
-//! tomb on the hint alone. `EmptyUntracked` is only a checked, visible zero-byte file with no
+//! by path and Restore identity. Match its admission source to the companion delta (even in one
+//! batch); unrelated deltas still follow normal tomb rules. Drop the hint on an incompatible
+//! delta, a newer delete/tomb, restart, or takeover. Resync fetches Restore and full state via
+//! `current_path_reply` (request it on release if the unrelated delta was journaled); never
+//! publish a draft or drop a live tomb on the hint alone. `EmptyUntracked` is only a checked, visible zero-byte file with no
 //! text history. A local create can produce `CreateUntrackedEmpty`: fence the explicit empty
 //! save without a .rec or publishable ops. Typing at that base inserts, never deletes unseen text.
 
@@ -647,11 +648,23 @@ pub fn record_proves_intent(record: &DurablePath, intent: &TextIntent, projectio
     record == &projection.candidate && intent.valid_projection(projection)
 }
 
+/// Origin metadata retained by the adapter after admission; not part of `SyncMsg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionSource {
+    /// The verified author of a signed message, even when delivered via a relay.
+    VerifiedSigner(DeviceId),
+    /// An authenticated transport peer for a message known to originate directly there.
+    DirectPeer([u8; 32]),
+    /// No trustworthy origin (e.g. unsigned relayed content). Never matches a hint.
+    Unattributed,
+}
+
 /// A validated standalone Restore, held only until the next matching admitted text message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RestoreHint {
     pub(crate) path: String,
     pub(crate) ids: Vec<u64>,
+    pub(crate) source: AdmissionSource,
     pub(crate) tomb: TreeTombstone,
 }
 
@@ -662,11 +675,18 @@ impl RestoreHint {
     pub fn ids(&self) -> &[u64] {
         &self.ids
     }
+    pub fn source(&self) -> AdmissionSource {
+        self.source
+    }
 }
 
 pub enum DraftTextInput<'a> {
-    Admitted(SyncMsg),
+    Admitted {
+        source: AdmissionSource,
+        msg: SyncMsg,
+    },
     AfterRestore {
+        source: AdmissionSource,
         hint: &'a RestoreHint,
         delta: SyncMsg,
     },
@@ -1015,6 +1035,7 @@ mod planning_tests {
     use crate::sync::Change;
 
     const PATH: &str = "card.md";
+    const SENDER: AdmissionSource = AdmissionSource::VerifiedSigner([7; 32]);
     const OLD: &str = "hello world\n";
     const TOPIC: [u8; 32] = [53; 32];
     const ID: IntentId = [1; 16];
@@ -1057,7 +1078,7 @@ mod planning_tests {
             r.draft_text(
                 PATH,
                 r.committed_text_base(PATH),
-                DraftTextInput::Admitted(delta(&b)),
+                DraftTextInput::Admitted { source: SENDER, msg: delta(&b) },
                 state.cuts(),
                 true,
                 ID,
@@ -1101,7 +1122,7 @@ mod planning_tests {
             r.draft_text(
                 PATH,
                 r.committed_text_base(PATH),
-                DraftTextInput::Admitted(delta(&foreign)),
+                DraftTextInput::Admitted { source: SENDER, msg: delta(&foreign) },
                 state.cuts(),
                 true,
                 [6; 16],
@@ -1131,7 +1152,7 @@ mod planning_tests {
             r.draft_text(
                 PATH,
                 r.committed_text_base(PATH),
-                DraftTextInput::Admitted(delta(&c)),
+                DraftTextInput::Admitted { source: SENDER, msg: delta(&c) },
                 state.cuts(),
                 true,
                 ID,
@@ -1209,7 +1230,7 @@ mod planning_tests {
                 .draft_text(
                     PATH,
                     receiver.committed_text_base(PATH),
-                    DraftTextInput::Admitted(delta(&sender)),
+                    DraftTextInput::Admitted { source: SENDER, msg: delta(&sender) },
                     state.cuts(),
                     false,
                     ID,
@@ -1285,7 +1306,14 @@ mod planning_tests {
         let mut batch = sender.current_path_reply(PATH).into_iter();
         let restore = batch.next().unwrap();
         let TextDraft::AwaitingRestore { hint: _, request } = receiver
-            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), state.cuts(), false, ID)
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted { source: SENDER, msg: restore },
+                state.cuts(),
+                false,
+                ID,
+            )
             .unwrap()
         else {
             panic!("expected restore hint");
@@ -1304,7 +1332,7 @@ mod planning_tests {
             .draft_text(
                 PATH,
                 VisibleBase::Missing,
-                DraftTextInput::Admitted(batch.next().unwrap()),
+                DraftTextInput::Admitted { source: SENDER, msg: batch.next().unwrap() },
                 state.cuts(),
                 false,
                 ID,
@@ -1319,7 +1347,7 @@ mod planning_tests {
                 .draft_text(
                     PATH,
                     VisibleBase::Missing,
-                    DraftTextInput::AfterRestore { hint: &hint, delta: batch.next().unwrap() },
+                    DraftTextInput::AfterRestore { source: SENDER, hint: &hint, delta: batch.next().unwrap() },
                     state.cuts(),
                     false,
                     ID,
@@ -1344,14 +1372,21 @@ mod planning_tests {
         restorer.local_text(PATH, OLD).unwrap();
         let restore = restorer.current_path_reply(PATH).remove(0);
         let TextDraft::AwaitingRestore { hint, .. } = receiver
-            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), state.cuts(), false, ID)
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted { source: SENDER, msg: restore },
+                state.cuts(),
+                false,
+                ID,
+            )
             .unwrap()
         else {
             panic!("expected restore hint");
         };
         let request = |s: &Syncer, delta| {
             assert!(matches!(
-                s.draft_text(PATH, VisibleBase::Missing, DraftTextInput::AfterRestore { hint: &hint, delta }, state.cuts(), false, ID).unwrap(),
+                s.draft_text(PATH, VisibleBase::Missing, DraftTextInput::AfterRestore { source: SENDER, hint: &hint, delta }, state.cuts(), false, ID).unwrap(),
                 TextDraft::Unchanged { replies } if matches!(replies.as_slice(), [SyncMsg::Resync { .. }])
             ));
         };
@@ -1360,6 +1395,90 @@ mod planning_tests {
         receiver.receive(old_peer.local_delete(PATH).unwrap());
         request(&receiver, delta(&restorer)); // a newer independent delete invalidated the hint
         assert!(receiver.is_tombstoned(PATH));
+    }
+
+    #[test]
+    fn recovery_restore_does_not_authorize_interleaved_sender() {
+        let mut receiver = Syncer::new("receiver");
+        receiver.local_text(PATH, "x").unwrap();
+        let mut a = Syncer::new("restorer-a");
+        let mut b = Syncer::new("old-peer-b");
+        a.receive(delta(&receiver));
+        b.receive(delta(&receiver));
+        receiver.receive(a.local_delete(PATH).unwrap());
+        a.local_text(PATH, "x").unwrap();
+        let mut a_reply = a.current_path_reply(PATH).into_iter();
+        let cuts = BTreeMap::new();
+        let source_a = AdmissionSource::VerifiedSigner([1; 32]);
+        let source_b = AdmissionSource::VerifiedSigner([2; 32]);
+        let TextDraft::AwaitingRestore { hint, .. } = receiver
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted { source: source_a, msg: a_reply.next().unwrap() },
+                &cuts,
+                false,
+                ID,
+            )
+            .unwrap()
+        else {
+            panic!("expected A's Restore hint");
+        };
+        assert_eq!(hint.source(), source_a);
+        b.local_text(PATH, "x!").unwrap();
+        b.local_text(PATH, "x").unwrap();
+        let TextDraft::Planned(i) = receiver
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::AfterRestore { source: source_b, hint: &hint, delta: delta(&b) },
+                &cuts,
+                false,
+                ID,
+            )
+            .unwrap()
+        else {
+            panic!("B's merge must journal its new ops into the tomb");
+        };
+        assert!(
+            matches!(i.initial.kind, DurableKind::Deleted { .. }),
+            "B's old-origin x→x!→x must obey the tomb's seen check"
+        );
+        receiver.import_committed_text(&i.initial).unwrap();
+        // B is now fully represented by the tomb. Both reassert the delete and ask for a pair.
+        let after_hint = |hint: &RestoreHint, source, delta| {
+            receiver
+                .draft_text(
+                    PATH,
+                    VisibleBase::Missing,
+                    DraftTextInput::AfterRestore { source, hint, delta },
+                    &cuts,
+                    false,
+                    ID,
+                )
+                .unwrap()
+        };
+        assert!(matches!(after_hint(&hint, source_b, delta(&b)), TextDraft::Unchanged { replies }
+            if replies.iter().any(|r| matches!(r, SyncMsg::Delete { .. }))
+                && replies.iter().any(|r| matches!(r, SyncMsg::Resync { .. }))));
+        let Ok([restore, text]): Result<[SyncMsg; 2], _> = a.current_path_reply(PATH).try_into() else {
+            panic!("expected A to offer Restore plus text");
+        };
+        let TextDraft::AwaitingRestore { hint, .. } = receiver
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted { source: source_a, msg: restore },
+                &cuts,
+                false,
+                ID,
+            )
+            .unwrap()
+        else {
+            panic!("Resync should recover a compatible pair from A");
+        };
+        assert!(matches!(after_hint(&hint, source_a, text), TextDraft::Planned(i)
+            if matches!(i.initial.kind, DurableKind::TextReborn { .. })));
     }
 
     #[test]
@@ -1392,7 +1511,7 @@ mod planning_tests {
                 .draft_text(
                     PATH,
                     VisibleBase::EmptyUntracked,
-                    DraftTextInput::Admitted(delta(&member)),
+                    DraftTextInput::Admitted { source: SENDER, msg: delta(&member) },
                     &cuts,
                     true,
                     ID,
