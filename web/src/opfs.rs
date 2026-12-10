@@ -618,6 +618,7 @@ enum RecordOp {
 #[derive(Default)]
 struct PendingWrite {
     file: Option<FileOp>,
+    pair_before: Option<Lookup<String>>,
     record: Option<RecordOp>,
     after: Vec<Box<dyn FnOnce()>>,
 }
@@ -665,6 +666,27 @@ pub(crate) fn queue_merged_file(topic: [u8; 32], path: String, bytes: Vec<u8>, a
     }
     enqueue((topic, path), |e, _| {
         e.file = Some(FileOp::Write(bytes));
+        e.after.push(Box::new(after));
+    });
+}
+
+pub(crate) fn queue_pair_text(
+    topic: [u8; 32], change: riftpipe_core::sync::Change, base: Lookup<String>, after: impl FnOnce() + 'static,
+) {
+    let (path, file) = match change {
+        riftpipe_core::sync::Change::Write { path, bytes } => (path, FileOp::Write(bytes)),
+        riftpipe_core::sync::Change::Remove { path } => (path, FileOp::Remove),
+    };
+    enqueue((topic, path), |e, _| {
+        let extends_queued = e.pair_before.is_some() && match (&e.file, &base) {
+            (Some(FileOp::Write(bytes)), Lookup::Found(text)) => bytes == text.as_bytes(),
+            (Some(FileOp::Remove), Lookup::Missing) => true,
+            _ => false,
+        };
+        if !extends_queued {
+            e.pair_before = Some(base);
+        }
+        e.file = Some(file);
         e.after.push(Box::new(after));
     });
 }
@@ -774,6 +796,12 @@ async fn drain_writes() {
             let device = crate::tree_sync::load_or_create_device().id();
             let result = with_recovery_lock(topic, move |lock| async move {
                 lock.require_unreserved_text(device, &path).await?;
+                if let Some(before) = &w.pair_before {
+                    let current = read_text_path_checked(&topic, &path).await;
+                    if &current != before || matches!(current, Lookup::Unreadable(_)) {
+                        return Err(JsValue::from_str("queued pair merge has a stale checkout"));
+                    }
+                }
                 match w.file {
                     Some(FileOp::Write(bytes)) => write_path_in(&topic, &path, &bytes).await?,
                     Some(FileOp::Remove) => { remove_path_in(&topic, &path).await?; }
@@ -1719,6 +1747,20 @@ mod tests {
         let rec = s.durable(path).expect("a tombstone record");
         assert!(matches!(rec.kind, riftpipe_core::sync::DurableKind::Deleted { .. }));
         rec
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_stale_pair_queue_preserves_new_checkout() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        with_recovery_lock(topic, move |_| async move {
+            write_text_path_checked(&topic, path, "old").await?;
+            queue_pair_text(topic, riftpipe_core::sync::Change::Write { path: path.into(), bytes: b"pair edit".to_vec() }, Lookup::Found("old".into()), || {});
+            write_text_path_checked(&topic, path, "mesh edit").await
+        }).await.unwrap();
+        flush_records().await;
+        assert_eq!(read_text_path_checked(&topic, path).await, Lookup::Found("mesh edit".into()),
+            "queued pair write must not overwrite a new mesh checkout");
     }
 
     /// A queued removal and its tombstone record land in order: file gone, then record.

@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::StreamExt;
-use riftpipe_core::sync::{Change, SyncMsg, Syncer};
+use riftpipe_core::{recovery::Lookup, sync::{Change, SyncMsg, Syncer}};
 use wasm_bindgen::prelude::*;
 
 use crate::WebrtcLink;
@@ -36,22 +36,23 @@ pub async fn connect_and_sync(
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
-    SYNC.with(|c| *c.borrow_mut() = Some(TreeSync::new(link, opfs_on_merged(on_change, board, false))));
+    SYNC.with(|c| *c.borrow_mut() = Some(TreeSync::webrtc(link, opfs_on_merged(on_change, board, false))));
     wasm_bindgen_futures::spawn_local(crate::opfs::prime_all(board));
     Ok(())
 }
 
 /// A merge handler: lands a peer's [`Change`] (a merged write or a delete).
 pub type OnChange = Rc<dyn Fn(Change)>;
+type PairChange = Rc<dyn Fn(Change, Option<Lookup<String>>)>;
 
 /// A merge handler that lands the change in board `board`'s OPFS tree (the board
 /// the link syncs — even if the page has switched since): writes the merged file or
 /// removes the peer-deleted one, fires a per-path `riftpipe:file-changed` event (the
 /// file API's `watch`), and nudges the UI to refetch via the legacy `on_change`
 /// callback.
-fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> OnChange {
+fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> PairChange {
     let on_change = Rc::new(on_change);
-    Rc::new(move |change: Change| {
+    Rc::new(move |change: Change, pair_before| {
         let cb = on_change.clone();
         match change {
             Change::Write { path, bytes } => {
@@ -81,6 +82,10 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> O
                     after(); // Mesh text is already projected and committed.
                     return;
                 }
+                if let Some(base) = pair_before {
+                    crate::opfs::queue_pair_text(board, Change::Write { path, bytes }, base, after);
+                    return;
+                }
                 // Queued (not spawned) so the path's record, queued right after by the
                 // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
                 crate::opfs::queue_merged_file(board, path, bytes, after);
@@ -93,7 +98,9 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> O
                     let _ = cb.call0(&JsValue::NULL);
                 };
                 if mesh && riftpipe_core::sync::is_text_path(&path) { after(); }
-                else { crate::opfs::queue_removed_file(board, path, after); }
+                else if let Some(base) = pair_before {
+                    crate::opfs::queue_pair_text(board, Change::Remove { path }, base, after);
+                } else { crate::opfs::queue_removed_file(board, path, after); }
             }
         }
     })
@@ -191,7 +198,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
-    let on_merged = opfs_on_merged(on_change, topic, true);
+    let land = opfs_on_merged(on_change, topic, true);
+    let on_merged: OnChange = Rc::new(move |change| land(change, None));
     // Device-linking auth: always carry this device's identity + the trust log
     // and epoch announces persisted for this board (its topic). The board is
     // "open" until someone locks it (adds a genesis); `lockBoard()` does that
@@ -861,8 +869,13 @@ pub struct TreeSync {
 impl TreeSync {
     /// Over a WebRTC link.
     pub fn new(link: WebrtcLink, on_merged: OnChange) -> TreeSync {
+        Self::webrtc(link, Rc::new(move |change, _| on_merged(change)))
+    }
+
+    fn webrtc(link: WebrtcLink, on_merged: PairChange) -> TreeSync {
         let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
         let keep = on_merged.clone();
+        let keep: OnChange = Rc::new(move |change| keep(change, None));
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let sender = link.sender();
         wasm_bindgen_futures::spawn_local(async move {
@@ -889,6 +902,7 @@ impl TreeSync {
     ) -> TreeSync {
         let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
         let keep = on_merged.clone();
+        let on_merged: PairChange = Rc::new(move |change, _| on_merged(change));
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let (mut sink, mut source) = link.into_halves();
         wasm_bindgen_futures::spawn_local(async move {
@@ -919,15 +933,21 @@ impl TreeSync {
     fn apply_inbound(
         syncer: &Rc<RefCell<Syncer>>,
         bytes: &[u8],
-        on_merged: &OnChange,
+        on_merged: &PairChange,
         outbound: &UnboundedSender<Vec<u8>>,
     ) {
         let Ok(msg) = postcard::from_bytes::<SyncMsg>(bytes) else {
             return;
         };
+        let before = msg.path().filter(|path| riftpipe_core::sync::is_text_path(path)).map(|path| {
+            match syncer.borrow().current_path_write(path).change {
+                Some(Change::Write { bytes, .. }) => Lookup::Found(String::from_utf8(bytes).expect("text checkout")),
+                _ => Lookup::Missing,
+            }
+        });
         let a = syncer.borrow_mut().receive(msg);
         if let Some(c) = a.change {
-            on_merged(c);
+            on_merged(c, before);
         }
         for reply in a.replies {
             if let Ok(bytes) = postcard::to_allocvec(&reply) {
