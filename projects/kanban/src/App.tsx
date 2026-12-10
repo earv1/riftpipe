@@ -70,7 +70,7 @@ import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
 import { isChanged, lastChangeByOthers, loadSeen, markSeen, readSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
 import { isDoingColumn, lastActivity, notAfter } from "./worker.ts";
-import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
+import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, SHORTCUTS_LAYOUT_NOTE, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
@@ -830,6 +830,8 @@ export function App() {
       // Arrows only from a card, or with nothing focused: elsewhere (the Activity panel, a list) they scroll.
       const t = e.target;
       if (isDir(action) && t !== document.body && !(t instanceof Element && t.closest("article.card"))) return;
+      // A held [ or ] would queue the same move again before the board repaints.
+      if (e.repeat && (action === "move-left" || action === "move-right")) return;
       if (runShortcut(action)) e.preventDefault();
     });
   });
@@ -926,6 +928,8 @@ export function App() {
   /** Focus card `key`'s title (in `column`, when given), retrying while a reload paints it (up to ~3 s). */
   const focusCard = (key: string, column?: string, tries = 60) => {
     const inCol = column === undefined ? "" : `section.column[data-column="${CSS.escape(column)}"] `;
+    // The user went on to type somewhere while the card repainted: leave the focus there.
+    if (isTypingTarget(document.activeElement)) return;
     const el = document.querySelector<HTMLElement>(`${inCol}article.card[data-card-key="${CSS.escape(key)}"] .title-link`);
     if (el) {
       el.focus();
@@ -1716,6 +1720,7 @@ function ShortcutsHelp(props: { onClose: () => void }) {
             )}
           </For>
         </dl>
+        <p class="shortcuts-note">{SHORTCUTS_LAYOUT_NOTE}</p>
         <button type="button" class="shortcuts-close" ref={closeBtn} onClick={() => props.onClose()}>Close</button>
       </div>
     </dialog>

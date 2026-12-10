@@ -18,6 +18,9 @@ export const SHORTCUTS: { keys: string[]; what: string }[] = [
   { keys: ["Esc"], what: "Close the card or a dialog; clear the search" },
 ];
 
+/** The help's note under the list: why `[`, `]` and `?` may do nothing (`shortcutFor` skips Alt). */
+export const SHORTCUTS_LAYOUT_NOTE = "On keyboard layouts that need AltGr or Option for [, ] or ?, those keys don't work as shortcuts.";
+
 const ARROWS: Record<string, Dir> = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 
 /** Whether `a` is an arrow key's focus move. */

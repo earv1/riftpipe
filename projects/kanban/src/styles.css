@@ -1026,6 +1026,7 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
 .shortcuts-list dt { display: flex; gap: 0.25rem; }
 .shortcuts-list dd { margin: 0; }
 .shortcuts-list kbd { padding: 0 0.35rem; border: 1px solid var(--border-strong); border-radius: 3px; font: 0.8rem/1.4 ui-monospace, monospace; }
+.shortcuts-note { margin: 0; font-size: 0.8rem; color: var(--muted); }
 .shortcuts-close { align-self: flex-end; }
 .form-error { flex-basis: 100%; margin: 0.25rem 0 0; color: var(--danger); font-size: 0.85rem; }
 .share-link { display: flex; gap: 6px; }
