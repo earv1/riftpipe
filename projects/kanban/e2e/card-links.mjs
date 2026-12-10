@@ -328,9 +328,22 @@ try {
       .catch(() => { throw new Error("no card= in the ws address bar"); });
     if (new URL(w.url()).hash !== `#${room}`) throw new Error("the room left the URL");
     if (await w.locator(".drawer .copy-card-link").count()) throw new Error("ws mode shows Copy link");
+    const wsCardId = params(w).get("card");
+    const wsCardLink = `${base}?transport=ws&b=board&card=${wsCardId}`;
+    await w.goto(`${wsCardLink}#${room}`, { waitUntil: "load" });
+    await drawerShows(w, "w1"); // Legacy (fingerprint-free) bridge links still open persisted cards.
     await w.locator(".drawer-close").click();
     await drawerClosed(w);
     if (new URL(w.url()).hash !== `#${room}`) throw new Error("the room left the URL after closing");
+    for (const fingerprint of ["fp=", "fp=abcdef01"]) {
+      await w.goto(`${wsCardLink}&${fingerprint}#${room}`, { waitUntil: "load" });
+      await w.waitForSelector(".missing-board, .drawer", { timeout: TIMEOUT });
+      if (await w.locator(".drawer, .add-card input").count()) throw new Error("a fingerprint link opened the bridge board or card");
+      const notice = await w.locator(".missing-board span").textContent();
+      if (!notice?.includes("invalid board fingerprint")) throw new Error("bridge fingerprint link was not rejected");
+      if (params(w).has("card") || params(w).has("fp")) throw new Error("a rejected bridge link kept card= or fp=");
+      if (new URL(w.url()).hash !== `#${room}`) throw new Error("rejecting the bridge link removed the room");
+    }
     await w.context().close();
   });
 

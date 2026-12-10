@@ -754,11 +754,11 @@ export function App() {
       else q.set("b", current.slug);
     }
     const search = q.toString();
-    replaceRouteUrl(route, location.pathname + (search ? `?${search}` : ""));
+    replaceRouteUrl(route, location.pathname + (search ? `?${search}` : "") + keptHash());
     filterFromUrl();
     if (!current) {
       setView({ kind: "board", project: "" });
-      setNeedFirstBoard(boardList().boards.length === 0);
+      setNeedFirstBoard(!wsMode && boardList().boards.length === 0);
       setBoard("loaded", true);
     }
     return "blocked";
@@ -770,14 +770,12 @@ export function App() {
    *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` (and `fp=`, which wins) this
    *  list lacks shows a message, and the last board opens instead (without the URL's card).
    *  An ambiguous or malformed fingerprint blocks the card link without opening a board. */
-  const resolveStart = async (route: BoardRoute): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
+  const resolveStart = async (route: BoardRoute, fp: string | null): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
     setBoardList(list);
-    const fp = linkFingerprint(location.search);
-    if (fp.kind === "invalid") return rejectCardLink(route, { kind: "invalid" });
     const hash = location.hash.slice(1);
-    if (hash && fp.kind === "absent") {
+    if (hash && fp === null) {
       const topic = await linkTopic(hash);
       if (!isCurrentRoute(route)) return "blocked";
       if (topic === null) {
@@ -816,7 +814,7 @@ export function App() {
     // A fingerprint selects the board even when the sender's slug isn't valid here (e.g. MyBoard).
     // Resolve before rewriting b= to the local slug and parsing the card ID (tk_3d6aad83).
     const slug = v?.kind === "board" ? v.project : null;
-    const fromUrl = fp.kind === "valid" || slug !== null ? linkedBoard(fresh, slug, fp.kind === "valid" ? fp.value : null) : null;
+    const fromUrl = fp !== null || slug !== null ? linkedBoard(fresh, slug, fp) : null;
     if (fromUrl?.kind === "ambiguous") {
       const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
         .map((b) => b.name ? `${b.name} (${b.slug})` : b.slug);
@@ -836,7 +834,7 @@ export function App() {
     }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
     if (target) {
-      replaceRoute(route, target.slug, fp.kind === "valid");
+      replaceRoute(route, target.slug, fp !== null);
       return { slug: target.slug, link: target.link };
     }
     if (hostsOwnBoard()) return "host";
@@ -881,6 +879,12 @@ export function App() {
     setOpen(null);
     pendingCard = null;
     setBoardLinkNotice(null);
+    const fp = linkFingerprint(location.search);
+    // A bridge room has no local board fingerprint to match. Only fingerprint-free links work there.
+    if (fp.kind === "invalid" || (wsMode && fp.kind !== "absent")) {
+      rejectCardLink(route, { kind: "invalid" });
+      return;
+    }
     if (wsMode) {
       setView({ kind: "board", project: WS_BOARD });
       setLiveBoard({ slug: WS_BOARD, topic: boardId() });
@@ -893,7 +897,7 @@ export function App() {
       await refresh();
       return;
     }
-    const start = await resolveStart(route);
+    const start = await resolveStart(route, fp.kind === "valid" ? fp.value : null);
     if (!isCurrentRoute(route) || start === "blocked") return;
     if (start === "host") return openOwnBoard(route);
     if (start === null) {

@@ -169,7 +169,9 @@ board on this device: your board
 boards share the fingerprint, no card opens: the message names the candidates
 so you can choose from the board list. A link without `fp=` (an older one)
 finds the board by slug. If `fp` is present, it must appear once and be exactly
-eight lowercase hex characters; otherwise the app rejects the link. In the All
+eight lowercase hex characters; otherwise the app rejects the link. Native
+bridge links must omit `fp` because a bridge room has no board fingerprint.
+In the All
 view, which names no board, the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
 Opening a card is a new history entry, so **Back** closes it; closing it, or
 switching to another card, rewrites the entry. A link opens its card once the

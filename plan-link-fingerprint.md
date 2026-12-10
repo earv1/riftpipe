@@ -103,6 +103,8 @@ NAS (`HAL_TARGET=nas`), retry a queue timeout (75), then push the feature branch
 
 An invite route checks that it is still current after each asynchronous step, including returning from Add Board.
 Back during that dialog, followed by Cancel, leaves the newer route in charge of validating and opening a card.
+Fingerprint validation also happens before opening cards in native bridge (WebSocket) mode. Bridge rooms have
+no board fingerprint, so those links must omit `fp`; fingerprint-free bridge links and the room hash are unchanged.
 
 ## Rules for every worker (read first)
 
