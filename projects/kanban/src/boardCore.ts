@@ -245,9 +245,10 @@ export function createBoard(deps: BoardDeps) {
 
   /** `project`'s board, read whole, with what `patchBoard` needs to patch it later. */
   async function loadBoard(project: string): Promise<LoadedBoard> {
-    const { title, columns, repo } = parseBoardMd(await boardText(project));
+    const text = await deps.fsOf(project).read("board.md");
+    const { title, columns, repo } = parseBoardMd(text ?? boardMd(project, DEFAULT_COLUMNS));
     const { cards, leftovers, archivedIds } = await allCards(project, columns);
-    return { board: { title, columns, repo, cards, leftovers, archived: archivedIds.size }, archivedIds };
+    return { board: { title, columns, hasBoardMd: text !== null, repo, cards, leftovers, archived: archivedIds.size }, archivedIds };
   }
 
   async function getBoard(project: string): Promise<Board> {

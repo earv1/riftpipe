@@ -58,6 +58,8 @@ export interface Comment {
 export interface Board {
   title: string;
   columns: string[];
+  /** Whether the columns came from board.md, not the fallback for an absent file. */
+  hasBoardMd: boolean;
   /** The board's GitHub repo (`owner/name`, from board.md's `repo:` line), or null. */
   repo: string | null;
   cards: Card[];

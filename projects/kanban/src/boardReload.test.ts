@@ -170,3 +170,23 @@ Deno.test("boardReload — nothing is read while there's no scope (no live board
   await s.reload.changed("tickets/tk_1/card.md");
   assert.deepEqual(s.log, ["full"]);
 });
+
+Deno.test("boardReload — an incoming card paints before board.md and survives the real columns arriving", async () => {
+  const s = boardSource();
+  await s.reload.full();
+  assert.equal(s.painted.at(-1)!.board.hasBoardMd, false);
+  const id = "tk_incoming";
+  await s.fs.write(`alpha/${cardMd(id)}`, "# incoming\n");
+  await s.reload.changed(cardMd(id));
+  assert.deepEqual(s.titles(), ["incoming"]);
+  assert.equal(s.painted.at(-1)!.board.hasBoardMd, false);
+
+  await s.fs.write("alpha/board.md", "# Alpha\n\n- Backlog\n- Done\n");
+  await s.reload.changed("board.md");
+  const { columns, hasBoardMd, cards } = s.painted.at(-1)!.board;
+  assert.deepEqual(s.log, ["full", `patch ${id}`, "full"]);
+  assert.deepEqual(columns, ["Backlog", "Done"]);
+  assert.equal(hasBoardMd, true);
+  assert.equal(cards[0].column, "Backlog");
+  assert.deepEqual(s.titles(), ["incoming"]);
+});

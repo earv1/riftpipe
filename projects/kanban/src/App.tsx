@@ -246,8 +246,9 @@ export function App() {
     cards: ProjCard[];
     leftovers: { project: string; id: string }[];
     archived: number;
+    liveColumns: { topic: string; hasBoardMd: boolean } | null;
     loaded: boolean;
-  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, loaded: false });
+  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, liveColumns: null, loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
   /** `open()`, changing only when another card (or none) is open: the key of the card view. */
@@ -467,6 +468,13 @@ export function App() {
     return e ? boardFingerprint(e.topic) : null;
   };
   const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
+  // A fresh join can receive cards before board.md. Show them using the fallback columns,
+  // but don't let anyone add against a column list that hasn't arrived (or belongs to the previous board).
+  const columnsSynced = () => {
+    const lv = liveBoard();
+    return liveReady() && lv !== null && board.liveColumns?.topic === lv.topic
+      && (wsMode || bySlug(boardList(), lv.slug)?.hosted === true || board.liveColumns.hasBoardMd);
+  };
   // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
   let boardSearchInput: HTMLInputElement | undefined;
 
@@ -481,14 +489,14 @@ export function App() {
   const reload = boardReload<[{ slug: string; topic: string }, View], Reloaded>({
     scope: () => {
       const lv = liveBoard();
-      return lv === null ? null : [lv, view()];
+      return lv === null || !liveReady() ? null : [lv, view()];
     },
     load: async ([lv, v]) => {
-      const live = v.kind === "all" ? null : await loadBoard(lv.slug);
+      const [live, name] = await Promise.all([v.kind === "all" ? null : loadBoard(lv.slug), boardName(lv.slug)]);
       const boards = live === null
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...live.board }];
-      return { boards, live, name: await boardName(lv.slug) };
+      return { boards, live, name };
     },
     patch: async ([lv], prev, paths) => {
       const ids = prev.live === null ? null : cardsToReread(prev.live, paths);
@@ -510,6 +518,7 @@ export function App() {
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
+      setBoard("liveColumns", { topic: lv.topic, hasBoardMd: boards.find((b) => b.project === lv.slug)?.hasBoardMd ?? false });
       setBoard("loaded", true);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
@@ -608,7 +617,7 @@ export function App() {
     await flushPendingEdits();
     let res = { connected: false, hostTicket: null as string | null };
     try {
-      res = await connectPeer(link);
+      res = await measured("open:connect", () => connectPeer(link));
     } catch (_e) {
       // no peer / signaling unavailable — runs fine solo
     }
@@ -639,6 +648,7 @@ export function App() {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return;
     setNeedFirstBoard(false);
+    setLiveReady(false);
     setLiveBoard({ slug, topic: entry.topic });
     const res = await connect(link);
     if (!isCurrentRoute(route)) return;
@@ -654,7 +664,7 @@ export function App() {
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
-    await refresh();
+    await measured("open:reload", refresh);
   };
 
   /** `?b=<slug>` (or the All view, unless this is a fingerprint card link), replacing this
@@ -758,11 +768,11 @@ export function App() {
     if (latestLink && latestLink !== link) updateBoards((l) => updateEntry(l, slug, { link: latestLink }));
     setNeedFirstBoard(false);
     setBoardLinkNotice(null);
-    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
+    try { await measured("open:initBoard", () => initBoard(slug, name)); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
-    await refresh();
+    await measured("open:reload", refresh);
     return null;
   });
 
@@ -921,7 +931,7 @@ export function App() {
       await refresh();
       return;
     }
-    const start = await resolveStart(route, fp.kind === "valid" ? fp.value : null);
+    const start = await measured("open:route", () => resolveStart(route, fp.kind === "valid" ? fp.value : null));
     if (!isCurrentRoute(route) || start === "blocked") return;
     if (start === "host") return openOwnBoard(route);
     if (start === null) {
@@ -981,7 +991,7 @@ export function App() {
     onMeshStatus(setMesh);
 
     void (async () => {
-      await ready();
+      await measured("open:ready", ready);
       migrateList(localStorage, secretKV());
       setBoardList(loadList(secretKV()));
       setMyId(auth.deviceId());
@@ -1229,7 +1239,7 @@ export function App() {
 
   // ── Column edits (`columnEdit.ts`, written to board.md like the CLI writes it) ──
   /** Columns can be edited: the board view of a live board this device may write, not the archive page. */
-  const canEditColumns = () => view().kind === "board" && liveBoard() !== null && !readOnly() && !noAccess() && !archiveShown();
+  const canEditColumns = () => view().kind === "board" && columnsSynced() && !readOnly() && !noAccess() && !archiveShown();
   /** Run column edit `op` on the live board; its error (a taken name, a column that still holds cards) is shown. */
   const editColumns = async (op: (slug: string) => Promise<unknown>) => {
     const lv = liveBoard();
@@ -1602,6 +1612,9 @@ export function App() {
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
+      <Show when={liveReady() && board.liveColumns?.topic === liveBoard()?.topic && !columnsSynced() && !noAccess()}>
+        <p class="board-columns-syncing" role="status">Waiting for this board’s columns to sync…</p>
+      </Show>
       <Show when={boardLinkNotice()}>
         {(notice) => (
           <div class="missing-board" role="status">
@@ -1780,7 +1793,7 @@ export function App() {
                   if (movedCol !== col) moveColumnTo(movedCol, board.columns.indexOf(col));
                   return;
                 }
-                if (readOnly()) return;
+                if (readOnly() || !columnsSynced()) return;
                 const key = e.dataTransfer?.getData("text/plain") || draggedId();
                 setDragOverCol(null);
                 setDraggedId(null);
@@ -1960,7 +1973,7 @@ export function App() {
                   )}
                 </For>
               </div>
-              <Show when={!readOnly() && liveBoard() !== null}>
+              <Show when={!readOnly() && columnsSynced() && (board.colsOf[liveBoard()?.slug ?? ""] ?? []).includes(col)}>
                 <AddCard
                   col={col}
                   project={view().kind === "all" ? null : project()}
@@ -2028,6 +2041,7 @@ export function App() {
 
 function AddCard(props: { col: string; project: string | null; choices: () => ProjectInfo[] }) {
   const [text, setText] = createSignal("");
+  const [error, setError] = createSignal("");
   const [pick, setPick] = createSignal(""); // "" = not chosen yet; else "p:<slug>"
   // A picked project that no longer has this column (its board.md changed) is un-picked.
   createEffect(() => {
@@ -2052,11 +2066,12 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     // row.toml and logs the event, and a title typed in that time mustn't be wiped. On a failure
     // the title comes back, unless something new was typed.
     setText("");
+    setError("");
     try {
       await measured("add:total", () => addCard(t, props.col, title));
     } catch (err) {
       if (text() === "") setText(title);
-      throw err;
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -2075,6 +2090,7 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
         onInput={(e) => setText(e.currentTarget.value)}
       />
       <button type="submit">+</button>
+      <Show when={error()}><p class="form-error" role="alert">{error()}</p></Show>
     </form>
   );
 }
