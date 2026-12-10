@@ -81,6 +81,8 @@ Run from the worktree root. Before implementation run `deploy/ci/periodic-status
 
    **Revoke replay (step-2 review):** `prepare_revoke(intent, &TrustLog)` accepts fresh requests only against checked authoritative trust and rejects entries that already applied, including after a re-grant. After a crash between auth persistence and finalization, resume the exact `prepared_revoke`, confirm it in authoritative trust, and `finish_revoke` before later trust changes.
 
+   **Core ownership and inbound gate (step-2 review):** `TextIntent` and `Projection` come from the core planner/stager and expose read-only getters. Route admitted inbound Hello through `Syncer::receive_with_blocked_paths`: blocked paths contribute neither their advertised tips nor optimistic reply tips. Outbound filtering is still required at publication.
+
    **Red → green:** `recovery_stage_uses_visible_frontier` stages `hello world\n` plus a late delete and teammate append against a user save from the old bytes, and proves teammate IDs, user IDs and exact undo IDs survive repeat staging; missing/foreign base blocks instead of tip-diff. `recovery_draft_does_not_publish` checks draft isolation (including Hello vector) and no-op cut persistence.
 
    **Check:** `HAL_TARGET=hal deploy/hal-check.sh . -- 'cargo test -p riftpipe-core'`; core suites, including delete/origin and equal-character regressions, pass.

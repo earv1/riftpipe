@@ -9,7 +9,8 @@
 //! passes Missing only after confirming removal and separately rechecks just before projection.
 //! Resolve the Ready witness before `visible` or `reset_ready`; use `Projection::before` for
 //! uninstalled saves and `after` once installed, never a tip fallback. Publish only after durable
-//! `finish`, fresh import and `SyncMsg::without_blocked_paths`. Queue only path IDs and use
+//! `finish`, fresh import and `SyncMsg::without_blocked_paths`. Apply admitted Hello using
+//! `Syncer::receive_with_blocked_paths` so peer vectors stay gated too. Queue only path IDs and use
 //! `current_path_reply`/`current_path_write`; re-read journal, record and file on retry.
 //!
 //! Prepare a new revoke against checked authoritative trust. Resume a journaled revoke via
@@ -110,13 +111,40 @@ pub enum VisibleBase {
     Present { origin: OpId, frontier: Frontier },
 }
 
+/// The recovery core owns this candidate; adapters can only inspect it.
+///
+/// ```compile_fail
+/// use riftpipe_core::{recovery::Projection, sync::DurablePath};
+///
+/// fn substitute(value: &mut Projection, record: DurablePath) {
+///     value.candidate = record;
+/// }
+/// ```
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Projection {
-    pub id: ProjectionId,
-    pub before: VisibleBase,
-    pub after: VisibleBase,
-    pub candidate: DurablePath,
-    pub target_frontier: Frontier,
+    pub(crate) id: ProjectionId,
+    pub(crate) before: VisibleBase,
+    pub(crate) after: VisibleBase,
+    pub(crate) candidate: DurablePath,
+    pub(crate) target_frontier: Frontier,
+}
+
+impl Projection {
+    pub fn id(&self) -> ProjectionId {
+        self.id
+    }
+    pub fn before(&self) -> &VisibleBase {
+        &self.before
+    }
+    pub fn after(&self) -> &VisibleBase {
+        &self.after
+    }
+    pub fn candidate(&self) -> &DurablePath {
+        &self.candidate
+    }
+    pub fn target_frontier(&self) -> &Frontier {
+        &self.target_frontier
+    }
 }
 
 /// Native Ready also binds its witness to the exact destination parent. Browser Ready has no
@@ -144,18 +172,27 @@ impl ProjectionPhase {
     }
 }
 
+/// The recovery core owns this candidate; adapters can only inspect it.
+///
+/// ```compile_fail
+/// use riftpipe_core::{recovery::TextIntent, sync::DurablePath};
+///
+/// fn substitute(value: &mut TextIntent, record: DurablePath) {
+///     value.initial = record;
+/// }
+/// ```
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TextIntent {
-    pub id: IntentId,
-    pub path: String,
-    pub initial_visible: VisibleBase,
-    pub initial: DurablePath,
-    pub target_frontier: Frontier,
+    pub(crate) id: IntentId,
+    pub(crate) path: String,
+    pub(crate) initial_visible: VisibleBase,
+    pub(crate) initial: DurablePath,
+    pub(crate) target_frontier: Frontier,
     /// Needed only when `initial` cannot resolve `initial_visible` (e.g. an origin replacement).
-    pub prior_visible: Option<DurablePath>,
-    pub undo: Vec<OpSpan>,
-    pub cut_updates: BTreeMap<DeviceId, CutUpdate>,
-    pub phase: ProjectionPhase,
+    pub(crate) prior_visible: Option<DurablePath>,
+    pub(crate) undo: Vec<OpSpan>,
+    pub(crate) cut_updates: BTreeMap<DeviceId, CutUpdate>,
+    pub(crate) phase: ProjectionPhase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +202,7 @@ pub enum ProjectionWitness {
 }
 
 /// A checked match for this intent/revision's staged `before`; not an installation witness.
-/// Obtain it from `MarkReady` and consume it without crossing an operation fence or file write.
+/// Obtain it from `MarkReady` and consume it without crossing an operation fence or visible-file write.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedBefore {
     intent: IntentId,
@@ -576,6 +613,34 @@ pub(crate) fn resolve_visible(base: &VisibleBase, doc: Option<&EgWalkerText>) ->
 }
 
 impl TextIntent {
+    pub fn id(&self) -> IntentId {
+        self.id
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn initial_visible(&self) -> &VisibleBase {
+        &self.initial_visible
+    }
+    pub fn initial(&self) -> &DurablePath {
+        &self.initial
+    }
+    pub fn target_frontier(&self) -> &Frontier {
+        &self.target_frontier
+    }
+    pub fn prior_visible(&self) -> Option<&DurablePath> {
+        self.prior_visible.as_ref()
+    }
+    pub fn undo(&self) -> &[OpSpan] {
+        &self.undo
+    }
+    pub fn cut_updates(&self) -> &BTreeMap<DeviceId, CutUpdate> {
+        &self.cut_updates
+    }
+    pub fn phase(&self) -> &ProjectionPhase {
+        &self.phase
+    }
+
     /// Retrieve exact previously visible bytes (or absence) from self-contained journal history.
     pub fn checkout(&self, base: &VisibleBase, record: &DurablePath) -> Result<Option<String>, &'static str> {
         if record.path != self.path {
