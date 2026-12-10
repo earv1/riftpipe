@@ -12,6 +12,7 @@ import {
   configureIce,
   irohConnect,
   setDiscovery,
+  setIrohNet,
   connectedPeers,
   routingMap,
   deviceId,
@@ -227,6 +228,14 @@ export async function connectPeer(ticket: string): Promise<{ connected: boolean;
       setDiscovery(q.get("discovery") ?? env.VITE_DISCOVERY ?? "", q.get("pkarr") ?? env.VITE_PKARR_RELAYS ?? "");
     } catch (e) {
       console.warn("bad discovery config; using n0:", e);
+    }
+    // The e2e harness's local relays (e2e/boards.mjs launchBrowser; docs/ci.md → Hermetic network): set before
+    // the app loads, they replace n0's relays and DNS. Unset in a normal page.
+    const net = (globalThis as any).riftpipeIrohNet as { relay?: string; pkarr?: string } | undefined;
+    try {
+      setIrohNet(net?.relay ?? "", net?.pkarr ?? "");
+    } catch (e) {
+      console.warn("bad riftpipeIrohNet; using n0's relays and DNS:", e);
     }
     try {
       const result = await irohConnect(ticket, noop);
