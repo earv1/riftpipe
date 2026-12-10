@@ -6691,4 +6691,22 @@ mod tests {
             "the rename save during projection preflight must be observed, not overwritten");
         for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_unreadable_subtree_does_not_hold_reconciled_card() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let unreadable = d.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::read_dir(&unreadable).is_err());
+        let fresh = restart_founder(&d);
+        let held = fresh.text.blocks("card.md");
+        let published = fresh.full_state().iter().any(|msg| msg.path() == Some("card.md"));
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        assert!(!held && published, "an inconclusive alias sweep must not hold the reconciled card");
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }

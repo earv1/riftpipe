@@ -505,8 +505,11 @@ impl TextRecovery {
             hold.projections.remove(&current);
         }
         let mut missing = hold.projections.clone();
-        find_visible_projections(root, &mut missing)?;
-        hold.projections.retain(|id| !missing.contains(id));
+        if find_visible_projections(root, &mut missing).is_ok() {
+            hold.projections.retain(|id| !missing.contains(id));
+        }
+        // An inconclusive sweep retains the inode holds, not the reservation on
+        // the already reconciled canonical path.
         if hold.projections.is_empty() { holds.0.remove(path); }
         self.save_checkout_holds(records, holds)
     }
