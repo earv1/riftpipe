@@ -741,6 +741,24 @@ impl TextRecovery {
     }
 }
 
+#[cfg(unix)]
+pub(super) fn installed_text_checkout(full: &Path, intent: &TextIntent) -> io::Result<bool> {
+    let (projection, parent) = match intent.phase() {
+        ProjectionPhase::Visible(projection) => (projection, None),
+        ProjectionPhase::Ready { projection, native_parent: Some(parent) } => (projection, Some(*parent)),
+        _ => return Ok(false),
+    };
+    let after = intent.checkout(projection.after(), projection.candidate()).map_err(storage_error)?;
+    if after.is_none() { return Ok(false); }
+    let Some(parent) = parent else { return Ok(true) };
+    let before = intent.checkout(projection.before(), projection.candidate()).map_err(storage_error)?;
+    let stage = Stage::open(full, projection.id(), parent, before.as_deref(), after.as_deref())?;
+    Ok(stage.witness()? == ProjectionWitness::Installed)
+}
+
+#[cfg(not(unix))]
+pub(super) fn installed_text_checkout(_full: &Path, _intent: &TextIntent) -> io::Result<bool> { Ok(false) }
+
 pub(super) fn observed_text(observed: Lookup<String>) -> io::Result<Option<String>> {
     match observed {
         Lookup::Found(text) => Ok(Some(text)),

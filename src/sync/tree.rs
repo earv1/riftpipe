@@ -2463,12 +2463,19 @@ impl TreePeer {
 
     fn confirm_text_removal(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
         self.text.confirmed_missing.insert(path.to_owned());
-        // Reserved paths are stat'ed even for a first remote create. Its mere
-        // absence is useful to redo, but cannot be evidence of a local deletion.
+        // A first create may not be in the committed view yet. Only its checked
+        // install (not merely a staged candidate) proves there was a checkout.
         if !self.seen.contains_key(path)
             && !matches!(self.syncer.committed_text_base(path), VisibleBase::Present { .. })
         {
-            return Vec::new();
+            let installed = (|| {
+                let state = self.text_state(dir)?;
+                let Some(intent) = state.text_intents().get(path) else { return Ok(false) };
+                recovery::installed_text_checkout(&recovery::tree_path(dir, path)?, intent)
+            })();
+            if !installed.unwrap_or(false) {
+                return Vec::new();
+            }
         }
         self.text.confirmed_deletes.insert(path.to_owned());
         if self.text_busy(path) {
@@ -6686,6 +6693,35 @@ mod tests {
         assert_eq!(text_origin(&peer.full_state(), path).unwrap(), original,
             "a stalled first create must retain the remote origin after two misses");
         for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_identical_recreation_after_stalled_first_projection_rebirths() {
+        for barrier in [Barrier::Projected, Barrier::Finish] {
+            let d = dir("stalled-first-projection");
+            let remote_dir = dir("stalled-first-projection-remote");
+            let path = "card.md";
+            let card = d.join(path);
+            let body = "first checkout\n";
+            let mut peer = TreePeer::new();
+            let mut remote = TreePeer::new();
+            let create = save_text(&mut remote, &remote_dir, body);
+            let original = text_origin(&create, path).unwrap();
+            peer.text.faults.insert((path.into(), barrier));
+            for msg in create { peer.apply_and_persist(msg, &d); }
+            assert!(peer.text_busy(path) && !peer.seen.contains_key(path));
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), body);
+            std::fs::remove_file(&card).unwrap();
+            assert!(peer.detect_missing_in(&d, true).is_empty());
+            assert!(peer.detect_missing_in(&d, true).is_empty());
+            std::fs::write(&card, body).unwrap();
+            let replies = peer.retry_tick(&d, None);
+            assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })),
+                "a projected checkout existed before the confirmed delete: {barrier:?}");
+            assert_ne!(text_origin(&replies, path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), body);
+            for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+        }
     }
 
     #[test]
