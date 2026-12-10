@@ -340,16 +340,20 @@ pub(crate) fn get(key: &str) -> Option<String> {
     local_storage()?.get_item(key).ok().flatten()
 }
 
+fn set_plain(key: &str, val: &str) -> Result<(), JsValue> {
+    if mode() == Mode::Locked {
+        warn_locked(key);
+    }
+    local_storage()
+        .ok_or_else(|| JsValue::from_str("localStorage unavailable"))?
+        .set_item(key, val)
+}
+
 /// Store secret `key`: in the cache now, sealed in the background (other tabs are told once it is
 /// stored); in localStorage when there is no sealed store.
 pub(crate) fn set(key: &str, val: &str) {
     if mode() != Mode::Sealed {
-        if mode() == Mode::Locked {
-            warn_locked(key);
-        }
-        if let Some(s) = local_storage() {
-            let _ = s.set_item(key, val);
-        }
+        let _ = set_plain(key, val);
         return;
     }
     CACHE.with(|c| c.borrow_mut().insert(key.to_string(), val.to_string()));
@@ -396,6 +400,19 @@ pub fn secret_get(key: String) -> Option<String> {
 #[wasm_bindgen(js_name = secretSet)]
 pub fn secret_set(key: String, val: String) {
     set(&key, &val)
+}
+
+/// JS: store a secret, resolving only after it can be read by a new document. Call after
+/// `unlockSecrets()`; unlike [`secret_set`], a failed write leaves the cached value unchanged.
+#[wasm_bindgen(js_name = secretSetPersisted)]
+pub async fn secret_set_persisted(key: String, val: String) -> Result<(), JsValue> {
+    if mode() != Mode::Sealed {
+        return set_plain(&key, &val);
+    }
+    JsFuture::from(seal_put(&key, &val)).await?;
+    seal_announce(&key);
+    CACHE.with(|c| c.borrow_mut().insert(key, val));
+    Ok(())
 }
 
 /// JS: remove secret `key` (see [`remove`]); call after `unlockSecrets()`.

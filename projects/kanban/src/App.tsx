@@ -118,7 +118,7 @@ import {
   updateEntry,
   type BoardList,
 } from "./boardList.ts";
-import { secretKV } from "./fs.ts";
+import { secretKV, secretSetPersisted } from "./fs.ts";
 import { measured } from "./perfTrace.ts";
 import { boardReload } from "./boardReload.ts";
 import { cleanBoardName } from "./boardName.ts";
@@ -734,7 +734,15 @@ export function App() {
     const topic = ticket ? await linkTopic(ticket) : null;
     if (topic === null) return "couldn't start a board here (offline?) — reload and try again";
     const link = liveLink() || ticket; // a relay address may have arrived since the connect
-    updateBoards((l) => setLast(addEntry(l, { slug, topic, link, hosted: true, name }), slug));
+    // Once the URL names this board, a reload must be able to find it in the sealed list.
+    try {
+      const list = setLast(addEntry(loadList(secretKV()), { slug, topic, link, hosted: true, name }), slug);
+      await saveList({ setItem: secretSetPersisted }, list);
+      setBoardList(list);
+    } catch (e) {
+      console.warn("couldn't save the new board on this device:", e);
+      return "couldn't save the new board on this device";
+    }
     // Publish the new route before exposing the live board: initBoard's watched writes
     // can paint its columns before initBoard returns.
     const next: View = { kind: "board", project: slug };
@@ -745,6 +753,9 @@ export function App() {
     setOpen(null);
     pendingCard = null;
     setLiveBoard({ slug, topic });
+    // A relay address may have arrived while the list was being persisted.
+    const latestLink = liveLink();
+    if (latestLink && latestLink !== link) updateBoards((l) => updateEntry(l, slug, { link: latestLink }));
     setNeedFirstBoard(false);
     setBoardLinkNotice(null);
     try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
