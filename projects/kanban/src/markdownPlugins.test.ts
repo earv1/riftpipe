@@ -46,16 +46,14 @@ Deno.test("codePlugin.hydrate makes the block a named keyboard-focusable region"
   }
 });
 
-const stub = attachmentImagePlugin({ read: () => Promise.resolve(null), watch: () => () => {} });
-
 Deno.test("attachmentImagePlugin.resolveImage accepts only this card's inline images", () => {
-  assert.deepEqual(stub.resolveImage!("attachments/a.png"), { kind: "attachment", name: "a.png" });
-  assert.equal(stub.resolveImage!("https://x/a.png"), null);
-  assert.equal(stub.resolveImage!("attachments/a.svg"), null);
+  assert.deepEqual(attachmentImagePlugin.resolveImage!("attachments/a.png"), { kind: "attachment", name: "a.png" });
+  assert.equal(attachmentImagePlugin.resolveImage!("https://x/a.png"), null);
+  assert.equal(attachmentImagePlugin.resolveImage!("attachments/a.svg"), null);
 });
 
 Deno.test("createRenderer with the attachment plugin renders src-less images and remote links", () => {
-  const render = createRenderer([stub, codePlugin]);
+  const render = createRenderer([attachmentImagePlugin, codePlugin]);
   assert.ok(
     render("![a](attachments/a.png)").includes(
       '<img class="md-img" data-md="attachment" data-attachment="a.png" alt="a">',
@@ -63,28 +61,4 @@ Deno.test("createRenderer with the attachment plugin renders src-less images and
   );
   assert.equal(render("![a](attachments/a.png)").includes("src="), false);
   assert.ok(render("![r](https://x/r.png)").includes('class="md-remote-img"'));
-});
-
-Deno.test("attachmentImagePlugin.hydrate — an archived card's image is read from archive/<id>/attachments/", async () => {
-  const reads: string[] = [];
-  const plugin = attachmentImagePlugin({
-    read: (_project, path) => {
-      reads.push(path);
-      return Promise.resolve(path.startsWith("archive/") ? new Uint8Array([137, 80, 78, 71]) : null);
-    },
-    watch: () => () => {},
-  });
-  const classes = new Set<string>();
-  const img = {
-    dataset: { attachment: "a.png" },
-    src: "",
-    title: "",
-    classList: { add: (c: string) => void classes.add(c), remove: (c: string) => void classes.delete(c) },
-    removeAttribute: () => {},
-  };
-  const ctx = { project: "p", cardId: "tk_00000001", signal: new AbortController().signal, onCleanup: () => {} };
-  await plugin.hydrate!(img as unknown as HTMLElement, ctx);
-  assert.deepEqual(reads, ["tickets/tk_00000001/attachments/a.png", "archive/tk_00000001/attachments/a.png"]);
-  assert.ok(img.src.startsWith("blob:"), img.src);
-  assert.equal(classes.has("md-img-missing"), false);
 });

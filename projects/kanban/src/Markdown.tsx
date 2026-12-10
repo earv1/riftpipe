@@ -2,12 +2,13 @@ import { createEffect, createMemo, onCleanup } from "solid-js";
 import { render as mount } from "solid-js/web";
 import { CARD_ID_RE, createRenderer, type HydrateContext, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
 import { readAttachment, watch } from "./api.ts";
+import { createAttachmentImages } from "./attachmentImages.ts";
 import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
 import { sanitizeMarkdownHtml } from "./sanitize.ts";
 import { subtaskProgress } from "./subtasks.ts";
 import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
 
-export const CARD_PLUGINS: MarkdownPlugin[] = [attachmentImagePlugin({ read: readAttachment, watch }), codePlugin];
+export const CARD_PLUGINS: MarkdownPlugin[] = [attachmentImagePlugin, codePlugin];
 const render = createRenderer(CARD_PLUGINS);
 const renderWithLines = createRenderer(CARD_PLUGINS, { sourceLines: true });
 
@@ -67,6 +68,8 @@ export function Markdown(props: {
   onToggleTask?: (index: number, done: boolean) => void;
 }) {
   let el!: HTMLDivElement;
+  const images = createAttachmentImages({ read: readAttachment, watch });
+  onCleanup(images.dispose);
   const text = createMemo(() => props.text); // a refresh with the same text doesn't re-render
   // Auth refreshes can re-evaluate the handler without changing whether tasks are editable.
   const tasksEnabled = createMemo(() => props.onToggleTask !== undefined);
@@ -81,7 +84,13 @@ export function Markdown(props: {
     const focusedTask = active instanceof HTMLInputElement && active.classList.contains("md-task-box") && el.contains(active)
       ? active.dataset.task
       : undefined;
-    el.innerHTML = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src, { repo: links?.repo ?? null }));
+    // Keep the fragment in this document: adopting an image into a template's inert document clears currentSrc.
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const html = sanitizeMarkdownHtml((props.description ? renderWithLines : render)(src, { repo: links?.repo ?? null }));
+    const fragment = range.createContextualFragment(html);
+    images.reconcile(fragment, project, cardId);
+    el.replaceChildren(fragment);
     // A card link's href is set here, after the sanitiser (which keeps only http(s)/mailto hrefs):
     // the app's own URL for a well-formed id.
     for (const a of el.querySelectorAll<HTMLAnchorElement>("a.md-card-link")) {
