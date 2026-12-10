@@ -198,14 +198,14 @@ export function createBoard(deps: BoardDeps) {
 
 
   /** Who is on the card whose folder is `base` (`tickets/<id>`): the author of its newest comment
-   *  starting "started:" (`worker.ts`), or null. Reads comment texts newest first, up to that one. */
+   *  starting "started:" (`worker.ts`), or null. Reads the comment texts overlapped (`mapLimited`): agents
+   *  write "started:" first, so on a busy card it is usually the oldest of many. */
   async function readWorker(project: string, base: string): Promise<CardWorker | null> {
     const bfs = deps.fsOf(project);
     const files = commentFiles(await bfs.list(`${base}/comments`));
-    for (const f of files) {
-      if (isStartedComment((await bfs.read(`${base}/comments/${f.stem}.md`)) ?? "")) return workerFrom(files, f);
-    }
-    return null;
+    const texts = await mapLimited(files, READS_AT_ONCE, (f) => bfs.read(`${base}/comments/${f.stem}.md`));
+    const i = texts.findIndex((t) => isStartedComment(t ?? ""));
+    return i < 0 ? null : workerFrom(files, files[i]);
   }
 
   /** What `tickets/<id>/` shows on the board, for a card that isn't archived: the card, else
