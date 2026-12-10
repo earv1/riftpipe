@@ -321,7 +321,20 @@ export function App() {
     setMembers(auth.members());
     setCanPasskey(auth.passkeySupported());
   };
-  const lock = () => { auth.lockBoard(); refreshAuth(); };
+  const [authError, setAuthError] = createSignal("");
+  const [removing, setRemoving] = createSignal<ReadonlySet<string>>(new Set());
+  const authAction = async (change: () => Promise<boolean>) => {
+    setAuthError("");
+    try {
+      const ok = await change();
+      refreshAuth();
+      return ok;
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  };
+  const lock = () => authAction(auth.lockBoard);
   // The display name our access request is signed with (shown to the owner, like the CLI's --name).
   const [requestName, setRequestName] = createSignal(savedDeviceName());
   const askForAccess = () => { saveDeviceName(requestName().trim()); auth.requestAccess(requestName()); refreshAuth(); };
@@ -351,8 +364,16 @@ export function App() {
       <button class={p.askClass} onClick={askForAccess}>{p.askLabel}</button>
     </Show>
   );
-  const approve = (device: string) => { auth.grantDevice(device); refreshAuth(); };
-  const revoke = (device: string) => { auth.revokeDevice(device); refreshAuth(); };
+  const approve = (device: string) => authAction(() => auth.grantDevice(device));
+  const revoke = async (device: string) => {
+    if (removing().has(device)) return;
+    setRemoving((current) => new Set([...current, device]));
+    try {
+      await authAction(() => auth.revokeDevice(device));
+    } finally {
+      setRemoving((current) => new Set([...current].filter((id) => id !== device)));
+    }
+  };
   // A non-member of a claimed board (a Viewer-board link-holder, or no access at all on a
   // Restricted one): the board and the card drawer are read-only (the lib wouldn't send
   // its edits anyway).
@@ -364,7 +385,7 @@ export function App() {
   const [showShare, setShowShare] = createSignal(false);
   // `false` when the lib refused (not an Admin, already that mode): the caller puts the
   // dropdown back on the board's real setting.
-  const setAccess = (m: AccessMode): boolean => { const ok = auth.setAccess(m); refreshAuth(); return ok; };
+  const setAccess = (m: AccessMode) => authAction(() => auth.setAccess(m));
   const accessLabel = (a: AccessMode) =>
     ({
       restricted: "Restricted — only people you approve",
@@ -1399,9 +1420,9 @@ export function App() {
               <select
                 class="access-select"
                 disabled={!(authState().locked && authState().isAdmin)}
-                onChange={(e) => {
+                onChange={async (e) => {
                   const select = e.currentTarget;
-                  if (!setAccess(select.value as AccessMode)) select.value = authState().access;
+                  if (!(await setAccess(select.value as AccessMode))) select.value = authState().access;
                 }}
               >
                 <option value="restricted" selected={authState().access === "restricted"}>Restricted — only people you approve can open</option>
@@ -1512,7 +1533,7 @@ export function App() {
                   <span class="member">
                     <span class="req-id" title={`device ${m.device}`}>{m.device.slice(0, 8)}… · {m.role}</span>
                     <Show when={!m.founder}>
-                      <button class="revoke-btn" title="Remove this device — it can't read anything new. Its card edits this device hasn't received yet are undone, so sync first" onClick={() => revoke(m.device)}>Remove</button>
+                      <button class="revoke-btn" title="Remove this device — it can't read anything new. Its card edits this device hasn't received yet are undone, so sync first" disabled={removing().has(m.device)} onClick={() => revoke(m.device)}>Remove</button>
                     </Show>
                   </span>
                 )}
@@ -1543,6 +1564,7 @@ export function App() {
             <span class="auth-status link-editor">🔗 Anyone with the link can edit</span>
           </Show>
           <Show when={passkeyMsg()}><span class="auth-hint passkey-msg">{passkeyMsg()}</span></Show>
+          <Show when={authError()}><span class="auth-hint" role="alert">{authError()}</span></Show>
           <span class="device-id" title="this browser's device id">
             id: {authState().device.slice(0, 10)}…
           </span>

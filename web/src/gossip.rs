@@ -248,7 +248,11 @@ use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthRese
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
-use riftpipe_core::provenance::LateMarks;
+use riftpipe_core::provenance::{LateMark, LateMarks};
+use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
+use crate::recovery::{with_recovery_lock, RecoveryLock};
+use std::{cell::RefCell, rc::{Rc, Weak}};
+use wasm_bindgen::JsValue;
 use riftpipe_core::sync::{Applied, Change, SyncMsg};
 
 /// localStorage key prefix: `riftpipe:trust:v2:<hex topic>` = `hex(postcard(Vec<TrustEntry>))`.
@@ -328,17 +332,17 @@ pub struct Auth {
     access_resend: AccessResend,
     /// The mode last acted on (see note_mode_change).
     last_mode: AccessMode,
+    deferred_trust: Vec<TrustEntry>,
+    #[cfg(test)]
+    legacy_test_storage: bool,
 }
 
 impl Auth {
-    /// Build from this device's identity, restoring the trust log and epoch
-    /// announces persisted for `topic` (the board's gossip topic), so a claimed
-    /// board stays claimed — and readable — across reloads.
-    pub fn load(identity: DeviceKey, topic: [u8; 32]) -> Self {
+    fn new(identity: DeviceKey, topic: [u8; 32]) -> Self {
         let epochs = EpochBook::new(&identity);
         let mut trust = TrustLog::new();
         trust.set_board(topic);
-        let mut a = Auth {
+        Auth {
             identity,
             topic,
             trust,
@@ -352,8 +356,17 @@ impl Auth {
             auth_resend: AuthResend::new(),
             access_resend: AccessResend::new(),
             last_mode: AccessMode::LinkEditor,
-        };
-        for e in load_trust_entries(&topic, &a.identity.id()) {
+            deferred_trust: Vec::new(),
+            #[cfg(test)]
+            legacy_test_storage: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn load(identity: DeviceKey, topic: [u8; 32]) -> Self {
+        let mut a = Self::new(identity, topic);
+        a.legacy_test_storage = true;
+        for e in load_trust_entries(&topic, &a.identity.id(), true) {
             a.add_trust(e);
         }
         for an in load_epochs(&topic) {
@@ -375,14 +388,14 @@ impl Auth {
         }
         // Only applied entries are stored, persisted and re-sent: one still waiting for
         // its signer stays in the (capped) trust-log buffer until it applies.
-        let mut fresh = false;
         if self.trust.apply(e.clone()) {
-            fresh |= self.store_entry(e);
+            self.store_entry(e);
         }
         for d in self.trust.take_newly_applied() {
-            fresh |= self.store_entry(d);
+            self.store_entry(d);
         }
-        if fresh {
+        #[cfg(test)]
+        if self.legacy_test_storage {
             persist_trust_entries(&self.topic, &self.entries);
         }
         // A grant may have resolved pending asks: drop any request whose device
@@ -495,6 +508,7 @@ impl Auth {
 
     /// Become the board's author (lock it) if it has none yet, minting epoch 1.
     /// Returns the genesis + epoch announce to broadcast.
+    #[cfg(test)]
     fn lock_as_author(&mut self) -> Option<Accepted> {
         if self.locked() {
             return None;
@@ -509,6 +523,7 @@ impl Auth {
 
     /// Grant `device` Member access (we must be an Admin) and wrap it into the
     /// current epoch if we know its encryption key. Returns what to broadcast.
+    #[cfg(test)]
     fn make_grant(&mut self, device: [u8; 32]) -> Option<Accepted> {
         if !self.is_admin() {
             return None;
@@ -523,11 +538,16 @@ impl Auth {
     /// Remove `device` (we must be an Admin; never the founder, never ourselves):
     /// a signed revoke, then a rotation to a new epoch it isn't wrapped into, so it
     /// can't read anything new. Returns what to broadcast.
-    fn make_revoke(&mut self, device: [u8; 32]) -> Option<Accepted> {
+    fn prepare_revoke(&self, device: [u8; 32]) -> Option<TrustEntry> {
         if !self.is_admin() || self.trust.founder() == Some(device) || device == self.my_id() {
             return None;
         }
-        let e = self.identity.revoke(device, Self::fresh_nonce());
+        Some(self.identity.revoke(device, Self::fresh_nonce()))
+    }
+
+    #[cfg(test)]
+    fn make_revoke(&mut self, device: [u8; 32]) -> Option<Accepted> {
+        let e = self.prepare_revoke(device)?;
         self.add_trust(e.clone());
         let mut acc = self.maintain();
         acc.send.insert(0, MeshMsg::Trust(e));
@@ -537,6 +557,7 @@ impl Auth {
     /// Move the general-access dial to `mode` (we must be an Admin of a claimed board): a
     /// signed `Access` entry; entering Restricted from a link mode also rotates the epoch.
     /// `None` if we can't, or it's already `mode`.
+    #[cfg(test)]
     fn set_access(&mut self, mode: AccessMode) -> Option<Accepted> {
         if !self.is_admin() || self.mode() == mode {
             return None;
@@ -561,6 +582,7 @@ impl Auth {
     /// Register `cred` as a board passkey conferring Admin (we must be an Admin): a
     /// device of ours presenting an assertion from it later joins with no approve click.
     /// `None` if we can't, or it's already registered.
+    #[cfg(test)]
     fn register_passkey(&mut self, cred: PasskeyCredential) -> Option<Accepted> {
         if !self.is_admin() || self.trust.passkeys().iter().any(|(c, _)| c.id == cred.id) {
             return None;
@@ -573,6 +595,7 @@ impl Auth {
     /// "Claim with passkey": claim the board if unclaimed, then register `cred`.
     /// `(registered, what to broadcast)` — broadcast even when registration fails
     /// (the claim itself must still go out).
+    #[cfg(test)]
     fn claim_with_passkey(&mut self, cred: PasskeyCredential) -> (bool, Accepted) {
         let mut acc = Accepted::default();
         if !self.locked() {
@@ -615,6 +638,7 @@ impl Auth {
     /// changes — but not sent. On success: the `PasskeyLink` entry, then our read
     /// request (so an online Admin wraps us into the current epoch). `None` unless
     /// it authorized us.
+    #[cfg(test)]
     fn link_by_passkey(&mut self, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion) -> Option<Accepted> {
         let founder = self.trust.founder()?;
         let (cred, _) = self.trust.passkeys().into_iter().find(|(c, _)| c.id == cred_id)?;
@@ -821,6 +845,7 @@ impl Auth {
     /// `Sealed` content is accepted, and only if we hold its epoch key.
     fn accept(&mut self, gm: MeshMsg) -> Accepted {
         match gm {
+            #[cfg(test)]
             MeshMsg::Trust(e) => {
                 let (was_authorized, was_held) = (self.authorized(), self.writes_held());
                 self.add_trust(e);
@@ -884,6 +909,7 @@ impl Auth {
     /// `key` = `value`): feed it in as if it arrived over gossip, so a tab opened
     /// before a claim / grant / revoke / rotation in a sibling tab picks it up
     /// (and stops writing plaintext) without waiting for the swarm.
+    #[cfg(test)]
     fn sync_from_storage(&mut self, key: &str, value: &str) -> Accepted {
         let mut acc = Accepted::default();
         if key == trust_store_key(&self.topic) {
@@ -913,6 +939,231 @@ impl Auth {
         }
         acc
     }
+}
+
+const SAVE_AUTH_ERROR: &str = "Unable to save board access. Check browser storage and retry.";
+const SAVE_REVOKE_ERROR: &str = "Unable to save removal. Check browser storage and retry.";
+
+fn storage_error(message: &str) -> JsValue { JsValue::from_str(message) }
+
+impl Auth {
+    pub(crate) async fn load_authoritative(identity: DeviceKey, topic: [u8; 32], claimed: bool) -> Result<Self, JsValue> {
+        with_recovery_lock(topic, move |lock| async move {
+            let mut a = Self::new(identity, topic);
+            if claimed { a.set_claimed_hint(); }
+            let state = load_trust_locked(&lock, topic, a.my_id()).await?;
+            ordered_auth(topic, a.identity.seed(), state.accepted_trust().expect("initialized trust"))?;
+            a.install_trust(&state, Vec::new(), false);
+            Ok(a)
+        }).await.map_err(|e| {
+            web_sys::console::warn_1(&e);
+            storage_error(SAVE_AUTH_ERROR)
+        })
+    }
+
+    fn install_trust(&mut self, state: &RecoveryState, deferred: Vec<TrustEntry>, rotate: bool) -> Accepted {
+        let (was_authorized, was_held) = (self.authorized(), self.writes_held());
+        // The ledger is append-only: iterating in accepted order preserves access and re-grants.
+        for e in state.accepted_trust().expect("initialized trust") {
+            if !self.trust.holds(e) { self.add_trust(e.clone()); }
+        }
+        self.deferred_trust = deferred;
+        let mut ing = self.epochs.retry_pending(&self.trust);
+        for an in load_epochs(&self.topic) { ing.absorb(self.epochs.ingest(an, &self.trust)); }
+        let mut acc = Accepted::default();
+        if rotate && self.mode() == AccessMode::Restricted {
+            if let Some(a) = self.epochs.rotate(&self.identity, &self.trust) {
+                persist_epochs(&self.topic, self.epochs.announces());
+                acc.send.push(MeshMsg::Epoch(a));
+            }
+        }
+        acc.merge(self.followups(ing));
+        self.release_if_unheld(was_held, &mut acc);
+        if !was_authorized && self.authorized() { acc.send.extend(self.read_request()); }
+        self.note_mode_change(&mut acc);
+        acc
+    }
+}
+
+fn ordered_auth(topic: [u8; 32], seed: [u8; 32], entries: &[TrustEntry]) -> Result<Auth, JsValue> {
+    let mut a = Auth::new(DeviceKey::from_seed(&seed), topic);
+    for e in entries {
+        let n = a.entries.len();
+        a.add_trust(e.clone());
+        if a.entries.len() != n + 1 || !a.trust.holds(e) {
+            return Err(storage_error("invalid authoritative trust entry order"));
+        }
+    }
+    Ok(a)
+}
+
+/// Finish an already accepted revoke before doing anything with a newer trust entry.
+async fn load_trust_locked(lock: &RecoveryLock, topic: [u8; 32], device: [u8; 32]) -> Result<RecoveryState, JsValue> {
+    let mut state = match lock.load(device).await {
+        Lookup::Found(s) => s,
+        Lookup::Missing => RecoveryState::new(topic, device),
+        Lookup::Unreadable(e) => return Err(storage_error(&e)),
+    };
+    if state.accepted_trust().is_none() {
+        // Seed once from supported localStorage trust; the v1 text journal is not migrated.
+        let mut a = Auth::new(DeviceKey::from_seed(&[0; 32]), topic);
+        for e in load_trust_entries(&topic, &device, false) { a.add_trust(e); }
+        state = lock.update(device, move |s| {
+            s.set_accepted_trust(a.entries).map_err(storage_error)?;
+            Ok(s.clone())
+        }).await?;
+    }
+    if let Some(intent) = state.prepared_revoke() {
+        let intent = intent.clone();
+        state = lock.update(device, move |s| {
+            let mut a = ordered_auth(topic, [0; 32], s.accepted_trust().expect("initialized trust"))?;
+            a.add_trust(intent.entry.clone());
+            if !a.trust.holds(&intent.entry) { return Err(storage_error("prepared revoke not authorized")); }
+            s.set_accepted_trust(a.entries).map_err(storage_error)?;
+            s.finish_revoke(intent.id).map_err(storage_error)?;
+            Ok(s.clone())
+        }).await?;
+    }
+    // Notification mirror only. Rewriting the same value sends no storage event.
+    store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
+    mirror_settled_legacy_cuts(topic, &state);
+    Ok(state)
+}
+
+// Transitional bridge, only until browser text has switched to the v2 executor.
+// Preserve a v1 watermark for the same cut; don't import v1 into authoritative state.
+fn mirror_settled_legacy_cuts(topic: [u8; 32], state: &RecoveryState) {
+    let mut marks = load_late(&topic);
+    marks.marks.retain(|m| state.cuts().contains_key(&m.device));
+    for (device, active) in state.cuts() {
+        if marks.marks.iter().any(|m| m.device == *device) { continue; }
+        marks.marks.push(LateMark {
+            device: *device,
+            held: active.cut.paths.iter().map(|(p, c)| (p.clone(), c.ends.clone())).collect(),
+            origins: active.cut.paths.iter().map(|(p, c)| (p.clone(), c.origin.clone())).collect(),
+            pending: Vec::new(),
+        });
+    }
+    store_late(&topic, &marks);
+}
+
+enum TrustAction {
+    Refresh,
+    Receive(TrustEntry),
+    Claim,
+    Grant([u8; 32]),
+    Revoke([u8; 32]),
+    Access(AccessMode),
+    ClaimPasskey(PasskeyCredential),
+    LinkPasskey { cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+}
+
+async fn update_trust_locked(
+    lock: &RecoveryLock, topic: [u8; 32], au: &RefCell<Auth>, sy: &SyncerCell,
+    action: TrustAction, session: &Weak<()>,
+) -> Result<(bool, Accepted), JsValue> {
+    let (seed, device, claimed, pending) = {
+        let a = au.borrow();
+        (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone())
+    };
+    let mut state = load_trust_locked(lock, topic, device).await?;
+    if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
+    let entries = state.accepted_trust().expect("initialized trust");
+    let mut draft = ordered_auth(topic, seed, entries)?;
+    draft.claimed_hint = claimed;
+    let n = entries.len();
+    let mut ok = false;
+    let mut rotate = false;
+    let mut deferred = pending;
+    let mut sent: Vec<_> = entries.iter().filter(|e| {
+        matches!(e, TrustEntry::Revoke { by, .. } if by == &device) && !au.borrow().trust.holds(e)
+    }).cloned().map(MeshMsg::Trust).collect();
+    let mut proposed = Vec::new();
+    if let TrustAction::Revoke(target) = action {
+        if let Some(entry) = draft.prepare_revoke(target).filter(|_| draft.trust.is_authorized(&target)) {
+            let intent = RevokeIntent::new(entry.clone(), sy.borrow().snapshot_revoked(target));
+            let id = intent.id;
+            if let Err(e) = lock.update(device, move |s| s.prepare_revoke(intent).map_err(storage_error)).await {
+                // A committed but ambiguously acknowledged prepare still uses the same signed entry.
+                if !matches!(lock.load(device).await, Lookup::Found(s) if s.prepared_revoke().is_some_and(|r| r.id == id)) {
+                    return Err(e);
+                }
+            }
+            state = load_trust_locked(lock, topic, device).await?;
+            sent.push(MeshMsg::Trust(entry));
+            ok = true;
+        }
+    } else {
+        match action {
+            TrustAction::Claim if !draft.locked() => proposed.push(draft.identity.genesis()),
+            TrustAction::Grant(target) if draft.is_admin() => proposed.push(draft.identity.grant(target, Role::Member, Auth::fresh_nonce())),
+            TrustAction::Access(mode) if draft.is_admin() && draft.mode() != mode => {
+                if let Some(clock) = draft.trust.next_access_clock() {
+                    rotate = mode == AccessMode::Restricted && draft.mode() != AccessMode::Restricted;
+                    proposed.push(draft.identity.set_access(mode, clock, Auth::fresh_nonce()));
+                }
+            }
+            TrustAction::ClaimPasskey(cred) => {
+                if !draft.locked() {
+                    let genesis = draft.identity.genesis();
+                    draft.add_trust(genesis.clone());
+                    proposed.push(genesis);
+                }
+                if draft.is_admin() && !draft.trust.passkeys().iter().any(|(c, _)| c.id == cred.id) {
+                    proposed.push(draft.identity.register_passkey(cred, Role::Admin, Auth::fresh_nonce()));
+                }
+            }
+            TrustAction::LinkPasskey { cred_id, nonce, assertion } => {
+                proposed.push(TrustEntry::PasskeyLink { device, cred_id, nonce, assertion });
+            }
+            TrustAction::Receive(entry) => {
+                let id = trust_entry_id(&entry);
+                if !draft.trust.holds(&entry) && !deferred.iter().any(|e| trust_entry_id(e) == id) {
+                    if deferred.len() >= 256 { deferred.remove(0); }
+                    deferred.push(entry);
+                }
+            }
+            _ => {}
+        }
+        for e in deferred.iter().chain(&proposed) { draft.add_trust(e.clone()); }
+        deferred.retain(|e| !draft.trust.holds(e));
+        ok = proposed.last().is_some_and(|e| draft.trust.holds(e));
+        sent.extend(proposed.into_iter().filter(|e| draft.trust.holds(e)).map(MeshMsg::Trust));
+        if draft.entries.len() != n {
+            state = lock.update(device, move |s| {
+                // A newly accepted grant is the only authority to clear this exact cut.
+                for entry in &draft.entries[n..] {
+                    let target = match entry {
+                        TrustEntry::Grant { device, .. } | TrustEntry::PasskeyLink { device, .. } => device,
+                        _ => continue,
+                    };
+                    if let Some(id) = s.cuts().get(target).map(|c| c.revoke_id) { s.drop_cut(target, id); }
+                }
+                s.set_accepted_trust(draft.entries).map_err(storage_error)?;
+                Ok(s.clone())
+            }).await?;
+            store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
+            mirror_settled_legacy_cuts(topic, &state);
+        }
+    }
+    if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
+    let mut a = au.borrow_mut();
+    let mut acc = a.install_trust(&state, deferred, rotate);
+    sent.append(&mut acc.send);
+    acc.send = sent;
+    Ok((ok, acc))
+}
+
+async fn trust_action(
+    topic: [u8; 32], au: Rc<RefCell<Auth>>, sy: Rc<SyncerCell>, session: Weak<()>, action: TrustAction,
+) -> Result<(bool, Accepted), JsValue> {
+    let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
+    with_recovery_lock(topic, move |lock| async move {
+        update_trust_locked(&lock, topic, &au, &sy, action, &session).await
+    }).await.map_err(|e| {
+        web_sys::console::warn_1(&e);
+        storage_error(public_error)
+    })
 }
 
 fn local_storage() -> Option<web_sys::Storage> {
@@ -1216,7 +1467,7 @@ fn persist_trust_entries(topic: &[u8; 32], entries: &[TrustEntry]) {
 /// board this device claimed); any other founder's log could lock the host out
 /// of its own board, so it's dropped and gossip restores the real one. Either
 /// way the legacy key is removed. Else empty.
-fn load_trust_entries(topic: &[u8; 32], me: &[u8; 32]) -> Vec<TrustEntry> {
+fn load_trust_entries(topic: &[u8; 32], me: &[u8; 32], migrate: bool) -> Vec<TrustEntry> {
     if let Some(entries) = load_hex_postcard::<Vec<TrustEntry>>(&trust_store_key(topic)) {
         return entries;
     }
@@ -1228,17 +1479,18 @@ fn load_trust_entries(topic: &[u8; 32], me: &[u8; 32]) -> Vec<TrustEntry> {
     let Some(entries) = load_hex_postcard::<Vec<TrustEntry>>(LEGACY_TRUST_STORE_KEY) else {
         return Vec::new();
     };
-    if let Some(store) = local_storage() {
-        let _ = store.remove_item(LEGACY_TRUST_STORE_KEY);
+    if migrate {
+        if let Some(store) = local_storage() { let _ = store.remove_item(LEGACY_TRUST_STORE_KEY); }
     }
     let mut legacy = TrustLog::new();
+    legacy.set_board(*topic);
     for e in &entries {
         legacy.apply(e.clone());
     }
     if legacy.founder() != Some(*me) {
         return Vec::new();
     }
-    persist_trust_entries(topic, &entries);
+    if migrate { persist_trust_entries(topic, &entries); }
     entries
 }
 
@@ -1302,6 +1554,8 @@ pub struct GossipTreeSync {
     /// Device-linking auth (shared with the recv task): signs pushes and gates
     /// incoming writes.
     auth: std::rc::Rc<std::cell::RefCell<Auth>>,
+    session: Rc<()>,
+    on_merged: crate::tree_sync::OnChange,
     /// Feeds sibling tabs' persisted trust/epoch changes into `auth`.
     _storage: Option<StorageListener>,
     /// The page's endpoint this sync's topic is subscribed on (kept bound past it).
@@ -1474,6 +1728,7 @@ fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applie
 }
 
 /// A trust change may have re-granted a revoked device: drop its marks (store + compensator).
+#[cfg(test)]
 fn retain_late_marks(topic: [u8; 32], sy: &SyncerCell, au: &std::cell::RefCell<Auth>) {
     if !late_unsaved(&topic) {
         load_late_into(topic, &mut sy.borrow_mut());
@@ -1486,6 +1741,7 @@ fn retain_late_marks(topic: [u8; 32], sy: &SyncerCell, au: &std::cell::RefCell<A
 
 /// We signed a revoke of `device`: snapshot what this tab holds of it into the board's marks
 /// (the store's, or — unsaved here — the compensator's own) and store them.
+#[cfg(test)]
 fn mark_revoked_in_store(topic: [u8; 32], sy: &SyncerCell, device: [u8; 32]) {
     if !late_unsaved(&topic) {
         load_late_into(topic, &mut sy.borrow_mut());
@@ -1534,7 +1790,6 @@ fn apply_and_broadcast(
     on_merged: &dyn Fn(Change),
     out: &Out,
 ) {
-    retain_late_marks(topic, sy, au);
     let mut msgs = acc.send;
     let defer = au.borrow().view_only();
     sy.borrow_mut().set_defer_conflicts(defer);
@@ -1780,7 +2035,10 @@ impl GossipTreeSync {
         let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
         let topic = auth.topic;
         let on_merged_storage = on_merged.clone();
+        let on_merged_session = on_merged.clone();
         let auth = Rc::new(RefCell::new(auth));
+        let session = Rc::new(());
+        let recv_session = Rc::downgrade(&session);
         {
             let (sy, on_merged, topic) = (syncer.clone(), on_merged.clone(), topic);
             wasm_bindgen_futures::spawn_local(async move {
@@ -1935,6 +2193,9 @@ impl GossipTreeSync {
                             seen_shed = shed;
                             ae.on_loss(now);
                         }
+                        let Ok((_, acc)) = trust_action(topic, au.clone(), sy.clone(), recv_session.clone(), TrustAction::Refresh).await else { continue };
+                        if recv_session.strong_count() == 0 { break; }
+                        apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
                         // Neighbors-only, or swarm-wide once a neighbor stayed
@@ -2001,12 +2262,14 @@ impl GossipTreeSync {
                             // signed (and sealed) on the way back out. Sends only
                             // queue (no `.await`), so no borrow spans one.
                             other => {
-                                let was_trust = matches!(other, MeshMsg::Trust(_));
-                                let acc = au.borrow_mut().accept(other);
+                                let (action, other) = match other {
+                                    MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
+                                    other => (TrustAction::Refresh, Some(other)),
+                                };
+                                let Ok((_, mut acc)) = trust_action(topic, au.clone(), sy.clone(), recv_session.clone(), action).await else { continue };
+                                if recv_session.strong_count() == 0 { break; }
+                                if let Some(other) = other { acc.merge(au.borrow_mut().accept(other)); }
                                 mark_claimed_if_due(&au, topic);
-                                if was_trust {
-                                    retain_late_marks(topic, &sy, &au);
-                                }
                                 for m in &acc.send {
                                     out.swarm(m);
                                 }
@@ -2066,6 +2329,9 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
+                        let Ok((_, acc)) = trust_action(topic, au.clone(), sy.clone(), recv_session.clone(), TrustAction::Refresh).await else { continue };
+                        if recv_session.strong_count() == 0 { break; }
+                        apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
                         let batch = neighbor_up_catchup(&au.borrow(), &sy.borrow(), my_id);
                         for (scope, key, m) in batch {
                             out.push(scope, key, &m);
@@ -2133,13 +2399,19 @@ impl GossipTreeSync {
         // the listener must not keep a torn-down sync alive.
         let storage = {
             let (wsy, wau) = (Rc::downgrade(&syncer), Rc::downgrade(&auth));
-            let (out, on_merged) = (out.clone(), on_merged_storage);
+            let (out, on_merged, session) = (out.clone(), on_merged_storage, Rc::downgrade(&session));
             StorageListener::add(move |ev: web_sys::StorageEvent| {
-                let (Some(key), Some(value)) = (ev.key(), ev.new_value()) else { return };
+                let Some(key) = ev.key() else { return };
+                if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
                 let (Some(sy), Some(au)) = (wsy.upgrade(), wau.upgrade()) else { return };
-                let acc = au.borrow_mut().sync_from_storage(&key, &value);
-                mark_claimed_if_due(&au, topic);
-                apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
+                let (out, on_merged, session) = (out.clone(), on_merged.clone(), session.clone());
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok((_, acc)) = trust_action(topic, au.clone(), sy.clone(), session.clone(), TrustAction::Refresh).await {
+                        if session.strong_count() == 0 { return; }
+                        mark_claimed_if_due(&au, topic);
+                        apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
+                    }
+                });
             })
         };
 
@@ -2152,6 +2424,8 @@ impl GossipTreeSync {
             routing,
             versions,
             auth,
+            session,
+            on_merged: on_merged_session,
             _storage: storage,
             _node: node,
             _stop: stop_tx,
@@ -2279,94 +2553,6 @@ impl GossipTreeSync {
         }
     }
 
-    /// Lock (claim) the board: become its author (genesis) if it has none, mint
-    /// epoch 1, and broadcast both live so every peer starts enforcing. `false`
-    /// if already locked.
-    pub fn lock(&self) -> bool {
-        // Bind first so the auth borrow is released before `dispatch` re-borrows.
-        let acc = self.auth.borrow_mut().lock_as_author();
-        match acc {
-            Some(acc) => {
-                let topic = self.auth.borrow().topic;
-                mark_claimed_if_due(&self.auth, topic);
-                self.dispatch(acc);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Grant `device` write access (we must be the author/Admin), wrap it into
-    /// the current epoch, and broadcast it live. `false` if we can't grant.
-    pub fn grant_device(&self, device: [u8; 32]) -> bool {
-        let acc = self.auth.borrow_mut().make_grant(device);
-        match acc {
-            Some(acc) => {
-                self.dispatch(acc);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Move the board's general-access dial to `mode` (we must be an Admin), broadcast
-    /// live with our full state in the new mode's format. `false` if we can't, or it's
-    /// already `mode`.
-    pub fn set_access(&self, mode: AccessMode) -> bool {
-        let acc = self.auth.borrow_mut().set_access(mode);
-        match acc {
-            Some(acc) => {
-                self.dispatch(acc);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Remove `device` (we must be the author/Admin; never the founder): a signed
-    /// revoke plus a read-key rotation, broadcast live — it can't decrypt anything
-    /// new. `false` if we can't revoke it.
-    pub fn revoke_device(&self, device: [u8; 32]) -> bool {
-        let acc = self.auth.borrow_mut().make_revoke(device);
-        match acc {
-            Some(acc) => {
-                mark_revoked_in_store(self.topic, &self.syncer, device);
-                self.dispatch(acc);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// "Claim with passkey": claim the board if unclaimed, then register `cred` as a
-    /// board passkey. `false` if we can't (not unclaimed-by-us, or already registered).
-    pub fn claim_with_passkey(&self, cred: PasskeyCredential) -> bool {
-        // Bind first so the auth borrow is released before `dispatch` re-borrows.
-        let (ok, acc) = self.auth.borrow_mut().claim_with_passkey(cred);
-        let topic = self.auth.borrow().topic;
-        mark_claimed_if_due(&self.auth, topic);
-        self.dispatch(acc);
-        ok
-    }
-
-    /// What a passkey-link ceremony needs on this board: `(challenge, nonce,
-    /// credentials to allow)` for relying party `rp_id`.
-    pub fn passkey_link_ask(&self, rp_id: &str) -> Option<([u8; 32], [u8; 16], Vec<PasskeyCredential>)> {
-        self.auth.borrow().passkey_link_ask(rp_id)
-    }
-
-    /// Join with a passkey assertion against credential `cred_id`, broadcasting the
-    /// link live. `false` if it doesn't verify or authorize us.
-    pub fn link_by_passkey(&self, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion) -> bool {
-        let acc = self.auth.borrow_mut().link_by_passkey(cred_id, nonce, assertion);
-        match acc {
-            Some(acc) => {
-                self.dispatch(acc);
-                true
-            }
-            None => false,
-        }
-    }
 
     /// Ask to become a writer on a locked board — broadcast a join request
     /// signed with display name `name`, so the owner sees it and can approve.
@@ -2451,18 +2637,6 @@ impl GossipTreeSync {
             "passkeyHere": !a.passkeys_for(&host).is_empty(),
         })
         .to_string()
-    }
-
-    /// Broadcast what an auth action produced: its messages, then (if asked) our
-    /// full state, signed and sealed. Auth actions never yield content to apply.
-    fn dispatch(&self, acc: Accepted) {
-        let mut msgs = acc.send;
-        if acc.send_full_state {
-            let full = publishable_full_state(self.topic, &self.syncer.borrow());
-            let a = self.auth.borrow();
-            msgs.extend(full.into_iter().filter_map(|m| a.sign(m)));
-        }
-        self.out.swarm_all(msgs);
     }
 
     /// Direct neighbors in the swarm (this peer's connected peers), as hex ids.
@@ -2635,24 +2809,35 @@ pub(crate) fn try_held_disk(topic: [u8; 32], path: &str) -> Option<Option<[u8; 3
     })
 }
 
-/// Lock the active board (become its author) — the login/auth surface.
-pub(crate) fn active_lock() -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.lock()).unwrap_or(false))
+pub(crate) fn active_session() -> Weak<()> {
+    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| Rc::downgrade(&bs.session)).unwrap_or_default())
 }
 
-/// Grant a device (hex id) write access on the active board.
-pub(crate) fn active_grant(device: [u8; 32]) -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.grant_device(device)).unwrap_or(false))
+async fn active_trust(session: Weak<()>, action: TrustAction) -> Result<bool, JsValue> {
+    let captured = GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| session.ptr_eq(&Rc::downgrade(&bs.session)))
+        .map(|bs| (bs.topic, bs.auth.clone(), bs.syncer.clone(), bs.on_merged.clone(), bs.out.clone())));
+    let Some((topic, au, sy, on_merged, out)) = captured else { return Ok(false) };
+    let (ok, acc) = trust_action(topic, au.clone(), sy.clone(), session.clone(), action).await?;
+    if session.strong_count() == 0 { return Ok(false); }
+    mark_claimed_if_due(&au, topic);
+    apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
+    Ok(ok)
 }
 
-/// Move the active board's general-access dial (Admin only).
-pub(crate) fn active_set_access(mode: AccessMode) -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.set_access(mode)).unwrap_or(false))
+pub(crate) async fn active_lock() -> Result<bool, JsValue> {
+    active_trust(active_session(), TrustAction::Claim).await
 }
 
-/// Remove a device (hex id) from the active board: revoke + read-key rotation.
-pub(crate) fn active_revoke(device: [u8; 32]) -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.revoke_device(device)).unwrap_or(false))
+pub(crate) async fn active_grant(device: [u8; 32]) -> Result<bool, JsValue> {
+    active_trust(active_session(), TrustAction::Grant(device)).await
+}
+
+pub(crate) async fn active_set_access(mode: AccessMode) -> Result<bool, JsValue> {
+    active_trust(active_session(), TrustAction::Access(mode)).await
+}
+
+pub(crate) async fn active_revoke(device: [u8; 32]) -> Result<bool, JsValue> {
+    active_trust(active_session(), TrustAction::Revoke(device)).await
 }
 
 /// Authorized devices on the active board (JSON array).
@@ -2672,19 +2857,19 @@ pub(crate) fn active_pending_requests() -> String {
 
 /// "Claim with passkey" on the active board: claims it if unclaimed, then
 /// registers `cred`. `false` when not connected.
-pub(crate) fn active_claim_with_passkey(cred: PasskeyCredential) -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.claim_with_passkey(cred)).unwrap_or(false))
+pub(crate) async fn active_claim_with_passkey(session: Weak<()>, cred: PasskeyCredential) -> Result<bool, JsValue> {
+    active_trust(session, TrustAction::ClaimPasskey(cred)).await
 }
 
 /// What a passkey-link ceremony needs on the active board for relying party
 /// `rp_id`. `None` when not connected.
 pub(crate) fn active_passkey_link_ask(rp_id: &str) -> Option<([u8; 32], [u8; 16], Vec<PasskeyCredential>)> {
-    GOSSIP.with(|c| c.borrow().as_ref().and_then(|bs| bs.passkey_link_ask(rp_id)))
+    GOSSIP.with(|c| c.borrow().as_ref().and_then(|bs| bs.auth.borrow().passkey_link_ask(rp_id)))
 }
 
 /// Join the active board with a passkey assertion. `false` when not connected.
-pub(crate) fn active_link_by_passkey(cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion) -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.link_by_passkey(cred_id, nonce, assertion)).unwrap_or(false))
+pub(crate) async fn active_link_by_passkey(session: Weak<()>, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion) -> Result<bool, JsValue> {
+    active_trust(session, TrustAction::LinkPasskey { cred_id, nonce, assertion }).await
 }
 
 /// Auth state of the active board (JSON), or a safe default when not connected.
@@ -3838,19 +4023,60 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn recovery_web_revoke_crash() {
-        let topic = riftpipe_core::crypto::generate_secret();
+    async fn recovery_web_revoke_crash() {
+        use riftpipe_core::{crypto::generate_secret, provenance::device_agent, sync::Syncer};
+        let topic = generate_secret();
         let seed = [87; 32];
-        let mut signer = Auth::load(DeviceKey::from_seed(&seed), topic);
+        let device = DeviceKey::from_seed(&seed).id();
         let target = DeviceKey::from_seed(&[88; 32]).id();
-        signer.lock_as_author().unwrap();
-        signer.make_grant(target).unwrap();
-        // Stop at the browser's existing auth-write/snapshot boundary, before dispatch.
-        let _undelivered = signer.make_revoke(target).unwrap();
-        drop(signer);
-        let restarted = Auth::load(DeviceKey::from_seed(&seed), topic);
-        assert!(!restarted.trust.is_revoked(&target) || load_late(&topic).marks.iter().any(|m| m.device == target),
-            "a durable revoke survived without its cut");
+        let mut other = Syncer::new(device_agent(&target, 1));
+        let mut sy = Syncer::new(device_agent(&device, 1));
+        sy.receive(other.local_text("cut.md", "before removal\n").unwrap());
+        let original_cut = sy.snapshot_revoked(target);
+        let sy = Rc::new(RefCell::new(sy));
+        let signer = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&seed), topic, false).await.unwrap()));
+        let session = Rc::new(());
+        for action in [TrustAction::Claim, TrustAction::Grant(target)] {
+            assert!(trust_action(topic, signer.clone(), sy.clone(), Rc::downgrade(&session), action).await.unwrap().0);
+        }
+        let old_mirror = local_storage().unwrap().get_item(&trust_store_key(&topic)).unwrap().unwrap();
+        let old_epochs = signer.borrow().epochs.announces().len();
+        crate::recovery::abort_next_write(topic);
+        let refused = trust_action(topic, signer.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Revoke(target)).await;
+        assert!(matches!(refused, Err(e) if e.as_string().as_deref() == Some(SAVE_REVOKE_ERROR)));
+        assert!(signer.borrow().trust.is_authorized(&target));
+        assert_eq!(signer.borrow().epochs.announces().len(), old_epochs, "refused revoke cannot rotate or dispatch");
+
+        let intent = RevokeIntent::new(signer.borrow().prepare_revoke(target).unwrap(), original_cut.clone());
+        let exact = trust_entry_id(&intent.entry);
+        let id = intent.id;
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |s| s.prepare_revoke(intent).map_err(storage_error)).await
+        }).await.unwrap(); // stop after prepare, before the mirror and dispatch
+        drop((session, signer));
+        assert_eq!(local_storage().unwrap().get_item(&trust_store_key(&topic)).unwrap().as_deref(), Some(old_mirror.as_str()));
+
+        with_recovery_lock(topic, move |lock| async move {
+            let state = load_trust_locked(&lock, topic, device).await?;
+            assert_eq!(state.cuts()[&target].revoke_id, id);
+            assert_eq!(state.cuts()[&target].cut, original_cut);
+            assert!(state.accepted_trust().unwrap().iter().any(|e| trust_entry_id(e) == exact));
+            Ok(())
+        }).await.unwrap(); // stop again after updating the mirror, before any dispatch
+        let waiting = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&seed), topic, true).await.unwrap()));
+        assert!(waiting.borrow().trust.is_revoked(&target));
+        let session = Rc::new(());
+        assert!(trust_action(topic, waiting.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Grant(target)).await.unwrap().0);
+        // A lagged storage notice carries no authority over the ordered IDB log.
+        local_storage().unwrap().set_item(&trust_store_key(&topic), &old_mirror).unwrap();
+        trust_action(topic, waiting.clone(), sy, Rc::downgrade(&session), TrustAction::Refresh).await.unwrap();
+        assert!(waiting.borrow().trust.is_authorized(&target));
+        with_recovery_lock(topic, move |lock| async move {
+            let Lookup::Found(s) = lock.load(device).await else { panic!("missing board") };
+            assert!(!s.cuts().contains_key(&target));
+            assert_eq!(s.accepted_trust().unwrap().iter().filter(|e| trust_entry_id(e) == exact).count(), 1);
+            Ok(())
+        }).await.unwrap();
     }
 
     const LP: &str = "card.md";

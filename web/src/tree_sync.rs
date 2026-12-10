@@ -217,10 +217,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // and epoch announces persisted for this board (its topic). The board is
     // "open" until someone locks it (adds a genesis); `lockBoard()` does that
     // live. See `web::gossip::Auth`.
-    let mut auth = crate::gossip::Auth::load(load_or_create_device(), topic);
-    if crate::opfs::board_claimed(&topic).await {
-        auth.set_claimed_hint();
-    }
+    let claimed = crate::opfs::board_claimed(&topic).await;
+    let auth = crate::gossip::Auth::load_authoritative(load_or_create_device(), topic, claimed).await?;
     // Under the board's `.wal` lock: read the `.wal` files, go live, then re-observe them —
     // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
     let wal_lock = crate::opfs::wal_lock(topic).await;
@@ -362,28 +360,28 @@ pub fn device_id() -> String {
 /// the genesis live so every peer starts enforcing. Returns `true` if it locked,
 /// `false` if the board already has an author.
 #[wasm_bindgen(js_name = lockBoard)]
-pub fn lock_board() -> bool {
-    let ok = crate::gossip::active_lock();
+pub async fn lock_board() -> Result<bool, JsValue> {
+    let ok = crate::gossip::active_lock().await?;
     if ok {
         crate::events::log("auth.claim", serde_json::json!({}));
     }
-    ok
+    Ok(ok)
 }
 
 /// **Grant** a device (its hex id) write access on this board. Only the author
 /// (Admin) can; broadcasts the grant live. `false` if we can't grant or the id
 /// is malformed.
 #[wasm_bindgen(js_name = grantDevice)]
-pub fn grant_device(hex_id: String) -> bool {
+pub async fn grant_device(hex_id: String) -> Result<bool, JsValue> {
     match hex32(&hex_id) {
         Some(id) => {
-            let ok = crate::gossip::active_grant(id);
+            let ok = crate::gossip::active_grant(id).await?;
             if ok {
                 crate::events::log("auth.grant", serde_json::json!({ "target": hex_id }));
             }
-            ok
+            Ok(ok)
         }
-        None => false,
+        None => Ok(false),
     }
 }
 
@@ -391,16 +389,16 @@ pub fn grant_device(hex_id: String) -> bool {
 /// anything new. Owner/Admin only; the founder can't be removed. `false` if we
 /// can't remove it or the id is malformed.
 #[wasm_bindgen(js_name = revokeDevice)]
-pub fn revoke_device(hex_id: String) -> bool {
+pub async fn revoke_device(hex_id: String) -> Result<bool, JsValue> {
     match hex32(&hex_id) {
         Some(id) => {
-            let ok = crate::gossip::active_revoke(id);
+            let ok = crate::gossip::active_revoke(id).await?;
             if ok {
                 crate::events::log("auth.revoke", serde_json::json!({ "target": hex_id }));
             }
-            ok
+            Ok(ok)
         }
-        None => false,
+        None => Ok(false),
     }
 }
 
@@ -409,13 +407,13 @@ pub fn revoke_device(hex_id: String) -> bool {
 /// `"editor"` (anyone with the link reads and writes). Admin only; `"restricted"` from a
 /// link mode rotates the read key. `false` if we can't or `mode` is unknown.
 #[wasm_bindgen(js_name = setBoardAccess)]
-pub fn set_board_access(mode: String) -> bool {
-    let Some(m) = riftpipe_core::epoch::AccessMode::parse(&mode) else { return false };
-    let ok = crate::gossip::active_set_access(m);
+pub async fn set_board_access(mode: String) -> Result<bool, JsValue> {
+    let Some(m) = riftpipe_core::epoch::AccessMode::parse(&mode) else { return Ok(false) };
+    let ok = crate::gossip::active_set_access(m).await?;
     if ok {
         crate::events::log("auth.access", serde_json::json!({ "mode": m.as_str() }));
     }
-    ok
+    Ok(ok)
 }
 
 /// Authorized devices as JSON `[{device, role, founder, me}]` (`role` is

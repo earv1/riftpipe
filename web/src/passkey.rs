@@ -127,10 +127,11 @@ pub async fn claim_with_passkey() -> Result<bool, JsValue> {
         return Ok(false);
     }
     let rp_id = hostname();
+    let session = crate::gossip::active_session();
     let Some(cred) = passkey_for_claim(&rp_id).await else {
         return Ok(false);
     };
-    let ok = crate::gossip::active_claim_with_passkey(cred);
+    let ok = crate::gossip::active_claim_with_passkey(session, cred).await?;
     if ok {
         crate::events::log("auth.passkey.register", serde_json::json!({ "rpId": rp_id }));
     }
@@ -148,6 +149,7 @@ pub async fn link_with_passkey() -> Result<bool, JsValue> {
         return Ok(false);
     }
     let rp_id = hostname();
+    let session = crate::gossip::active_session();
     let Some((challenge, nonce, creds)) = crate::gossip::active_passkey_link_ask(&rp_id) else {
         return Ok(false);
     };
@@ -167,7 +169,7 @@ pub async fn link_with_passkey() -> Result<bool, JsValue> {
         return Ok(false);
     };
     let assertion = PasskeyAssertion { authenticator_data, client_data_json, signature };
-    let ok = crate::gossip::active_link_by_passkey(id.clone(), nonce, assertion);
+    let ok = crate::gossip::active_link_by_passkey(session, id.clone(), nonce, assertion).await?;
     if ok {
         if let Some(cred) = creds.into_iter().find(|c| c.id == id) {
             crate::gossip::store_hex_postcard(PASSKEY_STORE_KEY, &cred);
