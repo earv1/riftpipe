@@ -15,3 +15,4 @@ offline-board
 board-list
 card-links
 card-images
+board-isolation
