@@ -265,6 +265,17 @@ impl SyncMsg {
     pub fn is_read_request(&self) -> bool {
         matches!(self, SyncMsg::Hello { .. } | SyncMsg::Resync { .. })
     }
+
+    /// The single path this message names, if any.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::TextDelta { path, .. } | Self::Resync { path } | Self::Lww { path, .. }
+            | Self::StratAdvert { path, .. } | Self::StratDelta { path, .. } | Self::StratDelete { path, .. }
+            | Self::Delete { path, .. } | Self::Restore { path, .. } | Self::WalFrames { path, .. }
+            | Self::Record { path, .. } => Some(path),
+            Self::Hello { .. } | Self::Version { .. } => None,
+        }
+    }
 }
 
 /// How a peer's `Hello` compares to our state (anti-entropy).
@@ -953,6 +964,23 @@ impl Syncer {
     pub fn late_marks(&self) -> &crate::provenance::LateMarks {
         &self.late
     }
+    pub fn has_pending_compensation(&self, path: &str) -> bool {
+        self.late.marks.iter().any(|m| m.pending.iter().any(|p| p.path == path))
+    }
+
+    /// Current materialization and self-contained state of a deferred text write.
+    pub fn current_text_write(&self, path: &str) -> Applied {
+        let change = if let Some(doc) = self.docs.get(path) {
+            Change::Write { path: path.into(), bytes: doc.content().into_bytes() }
+        } else if self.tombs.contains_key(path) {
+            Change::Remove { path: path.into() }
+        } else {
+            return Applied::default();
+        };
+        let replies = if self.tombs.contains_key(path) { vec![self.tomb_msg(path)] } else { self.full_msgs(path) };
+        Applied { change: Some(change), replies, save: Some(path.into()) }
+    }
+
     /// Whether the marks changed since the last call — the driver persists them when `true`,
     /// BEFORE writing any file/record or sending anything.
     pub fn take_late_dirty(&mut self) -> bool {

@@ -292,11 +292,10 @@ pub struct TreePeer {
     late_lock: Option<std::fs::File>,
     /// `ensure_late` already ran.
     late_loaded: bool,
-    /// The syncer's late marks changed but `late.bin` couldn't be written: until it is, no merged
-    /// file, record or reply goes out (it could carry a compensation the marks don't cover).
+    /// The syncer's late marks changed but `late.bin` couldn't be written.
     late_unsaved: bool,
-    /// Replies held back while `late_unsaved`, sent once the marks save.
-    late_held_replies: Vec<SyncMsg>,
+    /// Paths whose compensation couldn't land while the marks were unsaved.
+    late_held_writes: HashSet<String>,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -373,7 +372,7 @@ impl TreePeer {
             late_lock: None,
             late_loaded: false,
             late_unsaved: false,
-            late_held_replies: Vec::new(),
+            late_held_writes: HashSet::new(),
         }
     }
 
@@ -1430,7 +1429,7 @@ impl TreePeer {
         match res {
             Ok(()) => self.late_unsaved = false,
             Err(e) => eprintln!(
-                "[provenance] saving {}: {e} — holding merged writes and replies until it saves",
+                "[provenance] saving {}: {e} — holding the affected text writes",
                 path.display()
             ),
         }
@@ -1455,6 +1454,25 @@ impl TreePeer {
         self.persist_late(dir);
     }
 
+    fn release_late_writes(&mut self, dir: &Path) -> Vec<SyncMsg> {
+        if !self.persist_late(dir) {
+            return Vec::new();
+        }
+        let mut replies = Vec::new();
+        for path in std::mem::take(&mut self.late_held_writes) {
+            // The watcher may not yet have reported a save made during the outage.
+            self.local_changes(&dir.join(&path), dir);
+            let latest = self.syncer.current_text_write(&path);
+            match latest.change {
+                Some(Change::Write { path, bytes }) => self.write_merged(dir, path, bytes),
+                Some(Change::Remove { path }) => { self.remove_merged(dir, path); }
+                None => continue,
+            }
+            replies.extend(latest.replies);
+        }
+        replies
+    }
+
     /// Write `rel`'s durable sync record under [`records_dir`](Self::records_dir), replacing any
     /// existing one for that path (tmp file + rename, so a crash never leaves a
     /// half-written record), or remove it when `rel` no longer has durable state (a
@@ -1462,8 +1480,8 @@ impl TreePeer {
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
     fn save_record(&mut self, dir: &Path, rel: &str) {
-        if !self.persist_late(dir) {
-            return; // see `late_unsaved`; the path's next change saves it
+        if (self.late_held_writes.contains(rel) || self.syncer.has_pending_compensation(rel)) && !self.persist_late(dir) {
+            return;
         }
         let records = self.records_dir(dir);
         let path = record_path(&records, rel);
@@ -1486,7 +1504,7 @@ impl TreePeer {
     /// `DELETED:{path}` on a persisted remove. A failed write or remove is retried before every
     /// later apply. Returns the replies to send back out.
     pub(crate) fn apply_and_persist(&mut self, msg: SyncMsg, dir: &Path) -> Vec<SyncMsg> {
-        let mut replies = Vec::new();
+        let mut replies = self.release_late_writes(dir);
         for (path, bytes) in std::mem::take(&mut self.failed_writes) {
             if is_wal_path(&path) {
                 replies.extend(self.write_wal_merged(dir, path));
@@ -1533,15 +1551,17 @@ impl TreePeer {
             }
         }
         let Applied { change, replies: merged, save } = self.syncer.receive(msg);
-        if self.persist_late(dir) {
-            replies.append(&mut self.late_held_replies);
-            replies.extend(merged);
-        } else {
-            self.late_held_replies.extend(merged);
+        let marks_saved = self.persist_late(dir);
+        if !marks_saved {
+            if let Some(path) = save.as_ref().filter(|p| self.syncer.has_pending_compensation(p)) {
+                self.late_held_writes.insert(path.clone());
+            }
         }
+        replies.extend(merged.into_iter().filter(|m| m.path().is_none_or(|p| !self.late_held_writes.contains(p))));
         self.report_parked();
         let mut saved_by_change = None;
         match change {
+            Some(Change::Write { ref path, .. } | Change::Remove { ref path }) if self.late_held_writes.contains(path) => {}
             Some(Change::Write { path, .. }) if self.undecodable.contains(&path) => {
                 // The user's file there isn't a decodable PNG: keep it; the merged image lands
                 // once a decodable version is saved (its observe merges with this state).
@@ -1574,11 +1594,10 @@ impl TreePeer {
     /// Write merged bytes to disk, then their record. On failure the file keeps
     /// its old bytes, so neither `seen` (the poll would push the old bytes back
     /// as a local edit) nor the record (a restart would restore a state the
-    /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry — as they do
-    /// while the late marks are unsaved (`late_unsaved`).
+    /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry.
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
-        if !self.persist_late(dir) {
-            self.failed_writes.insert(path, bytes);
+        if self.syncer.has_pending_compensation(&path) && !self.persist_late(dir) {
+            self.late_held_writes.insert(path);
             return;
         }
         let full = dir.join(&path);

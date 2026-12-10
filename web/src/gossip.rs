@@ -974,16 +974,18 @@ pub(crate) fn store_late(topic: &[u8; 32], marks: &LateMarks) -> bool {
 type SyncerCell = std::cell::RefCell<riftpipe_core::sync::Syncer>;
 
 thread_local! {
-    /// Boards whose syncer's late marks changed but couldn't be stored: until they are, the store
-    /// is stale — never reloaded over them — and what `receive_tracked` produced waits in
-    /// [`LATE_HELD`] (it could carry a compensation the stored marks don't cover).
+    /// Boards whose syncer's late marks changed but couldn't be stored; never reload the stale store over them.
     static LATE_UNSAVED: std::cell::RefCell<std::collections::HashSet<[u8; 32]>> = Default::default();
-    /// Per board: receive results held back while its marks are unsaved, oldest first.
-    static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], Vec<Applied>>> = Default::default();
+    /// Per board: only paths whose compensation couldn't land while the marks were unsaved.
+    static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], std::collections::BTreeSet<String>>> = Default::default();
 }
 
 fn late_unsaved(topic: &[u8; 32]) -> bool {
     LATE_UNSAVED.with(|u| u.borrow().contains(topic))
+}
+
+fn late_write_held(topic: [u8; 32], path: &str) -> bool {
+    LATE_HELD.with(|h| h.borrow().get(&topic).is_some_and(|paths| paths.contains(path)))
 }
 
 /// Store the syncer's late marks if they changed (or a past store failed). `false` while unsaved.
@@ -999,7 +1001,7 @@ fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
         return true;
     }
     web_sys::console::warn_1(
-        &"riftpipe: couldn't store the late-edit marks — holding merged writes and replies until they store".into(),
+        &"riftpipe: couldn't store the late-edit marks — holding the affected text writes".into(),
     );
     false
 }
@@ -1016,8 +1018,7 @@ fn reload_late(topic: [u8; 32], sy: &SyncerCell) {
 /// until the record write lands ([`send_when_landed`]).
 fn compensation_pending(sy: &SyncerCell, a: &Applied) -> Option<String> {
     let path = a.save.as_ref()?;
-    let s = sy.borrow();
-    s.late_marks().marks.iter().any(|m| m.pending.iter().any(|p| &p.path == path)).then(|| path.clone())
+    sy.borrow().has_pending_compensation(path).then(|| path.clone())
 }
 
 /// Once `path`'s queued file + record writes on board `topic` have landed: drop the pending
@@ -1350,18 +1351,25 @@ fn land(
     a.replies
 }
 
-/// `receive`, with the compensator's marks fresh from the store before and persisted after
-/// (before the change lands or anything is sent). What to land, in order: nothing while the
-/// marks can't be stored (held in [`LATE_HELD`]); once they are, the held results, then this one.
+/// Hold only paths with an unsaved compensation. Once the marks store, materialize those
+/// paths from the current syncer, not from a merge result that may predate a user edit.
 fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applied> {
     reload_late(topic, sy);
-    let a = sy.borrow_mut().receive(msg);
+    let mut a = sy.borrow_mut().receive(msg);
     if !persist_late(topic, sy) {
-        LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().push(a));
-        return Vec::new();
+        if let Some(path) = a.save.as_ref().filter(|p| late_write_held(topic, p) || sy.borrow().has_pending_compensation(p)) {
+            LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
+            return Vec::new();
+        }
+        a.replies.retain(|m| m.path().is_none_or(|p| !late_write_held(topic, p)));
+        return vec![a];
     }
-    let mut out = LATE_HELD.with(|h| h.borrow_mut().remove(&topic)).unwrap_or_default();
-    out.push(a);
+    let held = LATE_HELD.with(|h| h.borrow_mut().remove(&topic)).unwrap_or_default();
+    let mut out: Vec<_> = held.iter().map(|path| sy.borrow().current_text_write(path)).collect();
+    if a.save.as_ref().is_none_or(|path| !held.contains(path)) {
+        a.replies.retain(|m| m.path().is_none_or(|p| !held.contains(p)));
+        out.push(a);
+    }
     out
 }
 
@@ -1651,15 +1659,7 @@ impl GossipTreeSync {
                     s.compensate_all()
                 };
                 if !persist_late(topic, &sy) {
-                    // Land them after the next receive whose marks store (see `receive_tracked`).
-                    LATE_HELD.with(|h| {
-                        let mut h = h.borrow_mut();
-                        let held = h.entry(topic).or_default();
-                        for (path, bytes) in writes {
-                            let change = Some(Change::Write { path: path.clone(), bytes });
-                            held.push(Applied { change, replies: Vec::new(), save: Some(path) });
-                        }
-                    });
+                    LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().extend(writes.into_iter().map(|(path, _)| path)));
                     return;
                 }
                 for (path, bytes) in writes {
@@ -2047,6 +2047,9 @@ impl GossipTreeSync {
 
     pub fn push_text(&self, path: &str, content: &str) {
         let msg = self.syncer.borrow_mut().local_text(path, content);
+        if late_write_held(self.topic, path) {
+            return; // The app's file is already saved. Release will write and send the current text.
+        }
         if let Some(msg) = msg {
             save_local_record(self.topic, &self.syncer, path, content.as_bytes());
             let mm = self.auth.borrow().sign(msg);
