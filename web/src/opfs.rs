@@ -590,34 +590,13 @@ pub async fn board_claimed(topic: &[u8; 32]) -> bool {
     }
 }
 
-/// Push **every** file of board `topic`'s tree into the active sync, so a peer
-/// we connect to merges with our pre-existing state — not just live edits. This
-/// is **folder-generic**: `.md` files sync as text CRDTs, everything else as LWW,
-/// with no knowledge of any app's layout. Only that board's own tree is read, so
-/// another board's files (claimed or not) never reach this board's swarm.
-/// Kept only for the legacy WebRTC `connect_and_sync` path — `iroh_connect` uses
-/// [`restore_syncer`] instead, which resumes durable history/LWW versions.
-pub async fn prime_all(topic: [u8; 32]) {
+/// Prime non-text channels after the pair link is installed. Text is seeded
+/// before its receive task starts, from checked storage instead.
+pub(crate) async fn prime_pair_nontext(topic: [u8; 32]) {
     let Ok(root) = board_root(&topic).await else { return };
-    let device = crate::tree_sync::load_or_create_device().id();
     for (path, bytes) in tree_files(root).await {
         if active_board() != topic { break; }
-        if is_text_path(&path) {
-            // Pair/link keeps its own syncer, but cannot seed from an unfinished
-            // mesh projection (including an incomplete first-create handle).
-            let checked = with_recovery_lock(topic, {
-                let path = path.clone();
-                move |lock| async move {
-                    lock.require_unreserved_text(device, &path).await?;
-                    lock.read_visible_text(device, &path).await
-                }
-            }).await;
-            if let Ok(Some(text)) = checked {
-                if active_board() == topic { crate::tree_sync::push_text(&path, &text); }
-            }
-        } else {
-            crate::tree_sync::push(&path, &bytes);
-        }
+        if !is_text_path(&path) { crate::tree_sync::push(&path, &bytes); }
     }
 }
 
@@ -638,7 +617,6 @@ enum RecordOp {
 #[derive(Default)]
 struct PendingWrite {
     file: Option<FileOp>,
-    pair_before: Option<Lookup<String>>,
     record: Option<RecordOp>,
     after: Vec<Box<dyn FnOnce()>>,
 }
@@ -690,25 +668,23 @@ pub(crate) fn queue_merged_file(topic: [u8; 32], path: String, bytes: Vec<u8>, a
     });
 }
 
-pub(crate) fn queue_pair_text(
-    topic: [u8; 32], change: riftpipe_core::sync::Change, base: Lookup<String>, after: impl FnOnce() + 'static,
-) {
-    let (path, file) = match change {
-        riftpipe_core::sync::Change::Write { path, bytes } => (path, FileOp::Write(bytes)),
-        riftpipe_core::sync::Change::Remove { path } => (path, FileOp::Remove),
-    };
-    enqueue((topic, path), |e, _| {
-        let extends_queued = e.pair_before.is_some() && match (&e.file, &base) {
-            (Some(FileOp::Write(bytes)), Lookup::Found(text)) => bytes == text.as_bytes(),
-            (Some(FileOp::Remove), Lookup::Missing) => true,
-            _ => false,
-        };
-        if !extends_queued {
-            e.pair_before = Some(base);
+/// Install a pair projection under the board operation lock.
+pub(crate) async fn install_pair_text(
+    topic: [u8; 32], change: &riftpipe_core::sync::Change, before: &Lookup<String>,
+) -> Result<(), JsValue> {
+    use riftpipe_core::sync::Change;
+    let path = match change { Change::Write { path, .. } | Change::Remove { path } => path };
+    let current = read_text_path_checked(&topic, path).await;
+    if &current != before || matches!(current, Lookup::Unreadable(_)) {
+        return Err(JsValue::from_str("pair merge has a stale checkout"));
+    }
+    match change {
+        Change::Write { bytes, .. } => {
+            let text = std::str::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            write_text_path_checked(&topic, path, text).await
         }
-        e.file = Some(file);
-        e.after.push(Box::new(after));
-    });
+        Change::Remove { .. } => remove_text_path_checked(&topic, path).await.map(|_| ()),
+    }
 }
 
 thread_local! {
@@ -811,17 +787,11 @@ async fn drain_writes() {
         });
         let Some(((topic, path), w)) = next else { break };
         if addresses_text(&path) {
-            // Pair/link keeps its file-first behavior, but never touches a mesh
-            // intent's file or record. Mesh text does not use this queue.
+            // Legacy record maintenance must not touch a mesh intent. Inbound
+            // text commits in the pair or mesh receive lane, not this queue.
             let device = crate::tree_sync::load_or_create_device().id();
             let result = with_recovery_lock(topic, move |lock| async move {
                 lock.require_unreserved_text(device, &path).await?;
-                if let Some(before) = &w.pair_before {
-                    let current = read_text_path_checked(&topic, &path).await;
-                    if &current != before || matches!(current, Lookup::Unreadable(_)) {
-                        return Err(JsValue::from_str("queued pair merge has a stale checkout"));
-                    }
-                }
                 match w.file {
                     Some(FileOp::Write(bytes)) => write_path_in(&topic, &path, &bytes).await?,
                     Some(FileOp::Remove) => { remove_text_path_checked(&topic, &path).await?; }
@@ -980,7 +950,7 @@ pub(crate) async fn flush_records() {
 /// Rebuild board `topic`'s Syncer from its durable records + OPFS files, BEFORE the
 /// mesh starts: unchanged files resume their exact history (same CRDT origin, same LWW
 /// version); files changed while closed become local edits on top; files without a
-/// usable record are primed as new (the old `prime_all` behaviour); files deleted
+/// usable record are primed as new (ordinary initial priming); files deleted
 /// while closed become tombstones (the NeighborUp catch-up ships their `Delete`);
 /// tombstone records stay deleted, and one whose file is back is a re-creation;
 /// unusable records are dropped. `.wal` files carry their own state (no record): their
@@ -1770,17 +1740,19 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    async fn recovery_web_stale_pair_queue_preserves_new_checkout() {
+    async fn recovery_web_stale_pair_projection_preserves_new_checkout() {
         let topic = riftpipe_core::crypto::generate_secret();
         let path = "card.md";
         with_recovery_lock(topic, move |_| async move {
             write_text_path_checked(&topic, path, "old").await?;
-            queue_pair_text(topic, riftpipe_core::sync::Change::Write { path: path.into(), bytes: b"pair edit".to_vec() }, Lookup::Found("old".into()), || {});
-            write_text_path_checked(&topic, path, "mesh edit").await
+            let old = read_text_path_checked(&topic, path).await;
+            write_text_path_checked(&topic, path, "mesh edit").await?;
+            let stale = riftpipe_core::sync::Change::Write { path: path.into(), bytes: b"pair edit".to_vec() };
+            assert!(install_pair_text(topic, &stale, &old).await.is_err());
+            Ok(())
         }).await.unwrap();
-        flush_records().await;
         assert_eq!(read_text_path_checked(&topic, path).await, Lookup::Found("mesh edit".into()),
-            "queued pair write must not overwrite a new mesh checkout");
+            "pair write must not overwrite a new mesh checkout");
     }
 
     /// A queued removal and its tombstone record land in order: file gone, then record.

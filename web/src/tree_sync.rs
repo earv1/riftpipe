@@ -36,23 +36,76 @@ pub async fn connect_and_sync(
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
-    SYNC.with(|c| *c.borrow_mut() = Some(TreeSync::webrtc(link, opfs_on_merged(on_change, board, false))));
-    wasm_bindgen_futures::spawn_local(crate::opfs::prime_all(board));
+    let mut syncer = Syncer::new(make_agent());
+    for path in crate::opfs::recovery_text_paths(board).await? {
+        let writer = syncer.agent().to_owned();
+        let device = load_or_create_device().id();
+        let seeded = crate::recovery::with_recovery_lock(board, move |lock| async move {
+            lock.require_unreserved_text(device, &path).await?;
+            let (scratch, _) = pair_text_base(board, &path, writer, None).await?;
+            Ok(scratch.durable(&path))
+        }).await;
+        match seeded {
+            Ok(Some(record)) => syncer.import_committed_text(&record).map_err(JsValue::from_str)?,
+            Ok(None) => {}
+            Err(e) => web_sys::console::warn_1(&e),
+        }
+    }
+    let session = TreeSync::webrtc(link, syncer, opfs_on_merged(on_change, board, true), Some(board));
+    SYNC.with(|c| *c.borrow_mut() = Some(session));
+    wasm_bindgen_futures::spawn_local(crate::opfs::prime_pair_nontext(board));
     Ok(())
+}
+
+/// Seed pair text from the checked file and, where it establishes the file's
+/// history, the checked canonical record. No inbound message has been applied.
+async fn pair_text_base(
+    topic: [u8; 32], path: &str, writer: String, cached: Option<riftpipe_core::sync::DurablePath>,
+) -> Result<(Syncer, Lookup<String>), JsValue> {
+    use crate::opfs;
+    let before = opfs::read_text_path_checked(&topic, path).await;
+    let snapshot = match &before {
+        Lookup::Found(text) => Some(text.as_str()),
+        Lookup::Missing => None,
+        Lookup::Unreadable(e) => return Err(JsValue::from_str(e)),
+    };
+    let matches_file = |scratch: &Syncer| match scratch.current_path_write(path).change {
+        Some(Change::Write { bytes, .. }) => snapshot.is_some_and(|text| text.as_bytes() == bytes),
+        _ => snapshot.is_none(),
+    };
+    let mut scratch = Syncer::new(writer.as_str());
+    if let Some(record) = &cached {
+        scratch.import_committed_text(record).map_err(JsValue::from_str)?;
+        if matches_file(&scratch) { return Ok((scratch, before)); }
+    }
+    match opfs::read_record_checked(&topic, path).await {
+        Lookup::Found(record) => {
+            let mut disk = Syncer::new(writer.as_str());
+            disk.import_committed_text(&record).map_err(JsValue::from_str)?;
+            if matches_file(&disk) { return Ok((disk, before)); }
+            if cached.is_none() { scratch = disk; }
+        }
+        Lookup::Missing => {}
+        Lookup::Unreadable(e) => return Err(JsValue::from_str(&e)),
+    }
+    match snapshot {
+        Some(text) => { scratch.local_text(path, text); }
+        None => { scratch.local_delete(path); }
+    }
+    Ok((scratch, before))
 }
 
 /// A merge handler: lands a peer's [`Change`] (a merged write or a delete).
 pub type OnChange = Rc<dyn Fn(Change)>;
-type PairChange = Rc<dyn Fn(Change, Option<Lookup<String>>)>;
 
 /// A merge handler that lands the change in board `board`'s OPFS tree (the board
 /// the link syncs — even if the page has switched since): writes the merged file or
 /// removes the peer-deleted one, fires a per-path `riftpipe:file-changed` event (the
 /// file API's `watch`), and nudges the UI to refetch via the legacy `on_change`
 /// callback.
-fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> PairChange {
+fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], text_installed: bool) -> OnChange {
     let on_change = Rc::new(on_change);
-    Rc::new(move |change: Change, pair_before| {
+    Rc::new(move |change: Change| {
         let cb = on_change.clone();
         match change {
             Change::Write { path, bytes } => {
@@ -78,12 +131,8 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> P
                     ));
                     return;
                 }
-                if mesh && riftpipe_core::sync::is_text_path(&path) {
-                    after(); // Mesh text is already projected and committed.
-                    return;
-                }
-                if let Some(base) = pair_before {
-                    crate::opfs::queue_pair_text(board, Change::Write { path, bytes }, base, after);
+                if text_installed && riftpipe_core::sync::is_text_path(&path) {
+                    after(); // Text was installed before exposing the change.
                     return;
                 }
                 // Queued (not spawned) so the path's record, queued right after by the
@@ -97,10 +146,8 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> P
                     dispatch_file_changed(&p);
                     let _ = cb.call0(&JsValue::NULL);
                 };
-                if mesh && riftpipe_core::sync::is_text_path(&path) { after(); }
-                else if let Some(base) = pair_before {
-                    crate::opfs::queue_pair_text(board, Change::Remove { path }, base, after);
-                } else { crate::opfs::queue_removed_file(board, path, after); }
+                if text_installed && riftpipe_core::sync::is_text_path(&path) { after(); }
+                else { crate::opfs::queue_removed_file(board, path, after); }
             }
         }
     })
@@ -198,8 +245,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
-    let land = opfs_on_merged(on_change, topic, true);
-    let on_merged: OnChange = Rc::new(move |change| land(change, None));
+    let on_merged = opfs_on_merged(on_change, topic, true);
     // Device-linking auth: always carry this device's identity + the trust log
     // and epoch announces persisted for this board (its topic). The board is
     // "open" until someone locks it (adds a genesis); `lockBoard()` does that
@@ -533,7 +579,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 /// point-to-point link (no-op if neither is connected). THE app-facing entry:
 /// the text / image / LWW channel is chosen by the library's single classification
 /// rule (`core::sync::is_text_path` / `is_image_path`), the same one the native CLI and
-/// `prime_all` use — an app never picks a channel, so it can never diverge
+/// `prime_pair_nontext` use — an app never picks a channel, so it can never diverge
 /// from what a UI-less CLI peer does with the same path. `false` when the content won't sync:
 /// a `.png` that isn't a decodable PNG within the image caps (kept locally, never sent).
 pub fn push(path: &str, bytes: &[u8]) -> bool {
@@ -869,13 +915,12 @@ pub struct TreeSync {
 impl TreeSync {
     /// Over a WebRTC link.
     pub fn new(link: WebrtcLink, on_merged: OnChange) -> TreeSync {
-        Self::webrtc(link, Rc::new(move |change, _| on_merged(change)))
+        Self::webrtc(link, Syncer::new(make_agent()), on_merged, None)
     }
 
-    fn webrtc(link: WebrtcLink, on_merged: PairChange) -> TreeSync {
-        let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
+    fn webrtc(link: WebrtcLink, syncer: Syncer, on_merged: OnChange, board: Option<[u8; 32]>) -> TreeSync {
+        let syncer = Rc::new(RefCell::new(syncer));
         let keep = on_merged.clone();
-        let keep: OnChange = Rc::new(move |change| keep(change, None));
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let sender = link.sender();
         wasm_bindgen_futures::spawn_local(async move {
@@ -888,7 +933,14 @@ impl TreeSync {
         wasm_bindgen_futures::spawn_local(async move {
             let mut link = link;
             while let Some(bytes) = link.recv().await {
-                Self::apply_inbound(&sy, &bytes, &on_merged, &ob);
+                let Ok(msg) = postcard::from_bytes(&bytes) else { continue; };
+                if let Some(board) = board {
+                    if let Err(e) = Self::apply_board_inbound(board, &sy, msg, &on_merged, &ob).await {
+                        web_sys::console::warn_1(&e);
+                    }
+                } else {
+                    Self::apply_inbound(&sy, msg, &on_merged, &ob);
+                }
             }
         });
         Self::greet(&syncer, &outbound);
@@ -902,7 +954,6 @@ impl TreeSync {
     ) -> TreeSync {
         let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
         let keep = on_merged.clone();
-        let on_merged: PairChange = Rc::new(move |change, _| on_merged(change));
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let (mut sink, mut source) = link.into_halves();
         wasm_bindgen_futures::spawn_local(async move {
@@ -914,7 +965,9 @@ impl TreeSync {
         let ob = outbound.clone();
         wasm_bindgen_futures::spawn_local(async move {
             while let Some(bytes) = source.recv().await {
-                Self::apply_inbound(&sy, &bytes, &on_merged, &ob);
+                if let Ok(msg) = postcard::from_bytes(&bytes) {
+                    Self::apply_inbound(&sy, msg, &on_merged, &ob);
+                }
             }
         });
         Self::greet(&syncer, &outbound);
@@ -930,26 +983,62 @@ impl TreeSync {
         }
     }
 
-    fn apply_inbound(
-        syncer: &Rc<RefCell<Syncer>>,
-        bytes: &[u8],
-        on_merged: &PairChange,
-        outbound: &UnboundedSender<Vec<u8>>,
-    ) {
-        let Ok(msg) = postcard::from_bytes::<SyncMsg>(bytes) else {
-            return;
+    fn apply_inbound(syncer: &RefCell<Syncer>, msg: SyncMsg, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>) {
+        let applied = syncer.borrow_mut().receive(msg);
+        Self::deliver(applied, on_merged, outbound);
+    }
+
+    async fn apply_board_inbound(
+        board: [u8; 32], syncer: &Rc<RefCell<Syncer>>, msg: SyncMsg, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let Some(path) = msg.path().filter(|p| crate::opfs::addresses_text(p)).map(str::to_owned) else {
+            Self::apply_inbound(syncer, msg, on_merged, outbound);
+            return Ok(());
         };
-        let before = msg.path().filter(|path| riftpipe_core::sync::is_text_path(path)).map(|path| {
-            match syncer.borrow().current_path_write(path).change {
-                Some(Change::Write { bytes, .. }) => Lookup::Found(String::from_utf8(bytes).expect("text checkout")),
-                _ => Lookup::Missing,
-            }
-        });
-        let a = syncer.borrow_mut().receive(msg);
-        if let Some(c) = a.change {
-            on_merged(c, before);
+        if msg.is_read_request() {
+            Self::apply_inbound(syncer, msg, on_merged, outbound);
+            return Ok(());
         }
-        for reply in a.replies {
+        if !matches!(msg, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. } | SyncMsg::Restore { .. }) {
+            return Ok(());
+        }
+        let device = load_or_create_device().id();
+        let live = syncer.clone();
+        let applied = crate::recovery::with_recovery_lock(board, move |lock| async move {
+            lock.require_unreserved_text(device, &path).await?;
+            let (writer, cached) = {
+                let sy = live.borrow();
+                (sy.agent().to_owned(), sy.durable(&path))
+            };
+            let (mut scratch, before) = pair_text_base(board, &path, writer, cached).await?;
+            if scratch.durable(&path) == live.borrow().durable(&path) {
+                scratch.copy_text_resync(&path, &live.borrow());
+            }
+            let applied = scratch.receive(msg);
+            if let Some(change) = &applied.change {
+                crate::opfs::install_pair_text(board, change, &before).await?;
+            }
+            let record = scratch.durable(&path);
+            if applied.save.is_some() {
+                let record = record.as_ref().ok_or_else(|| JsValue::from_str("pair mutation has no text record"))?;
+                crate::opfs::write_record_checked(&board, record).await?;
+            }
+            // Only expose this tip and its replies once the file and (when
+            // changed) the causal record have both been installed.
+            let mut sy = live.borrow_mut();
+            if let Some(record) = &record {
+                sy.import_committed_text(record).map_err(JsValue::from_str)?;
+            }
+            sy.copy_text_resync(&path, &scratch);
+            Ok(applied)
+        }).await?;
+        Self::deliver(applied, on_merged, outbound);
+        Ok(())
+    }
+
+    fn deliver(applied: riftpipe_core::sync::Applied, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>) {
+        if let Some(change) = applied.change { on_merged(change); }
+        for reply in applied.replies {
             if let Ok(bytes) = postcard::to_allocvec(&reply) {
                 let _ = outbound.unbounded_send(bytes);
             }
@@ -1037,6 +1126,64 @@ impl TreeSync {
 mod tests {
     use super::*;
     use wasm_bindgen_test::*;
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_review_pair_seeds_before_admitting_text() {
+        use crate::opfs;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        let mut peer = Syncer::new("peer");
+        peer.local_text(path, "x\n").unwrap();
+        opfs::write_record_checked(&topic, &peer.durable(path).unwrap()).await.unwrap();
+        opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
+        peer.local_text(path, "x\nteammate\n").unwrap();
+        let incoming = peer.current_path_reply(path).into_iter().find(|msg| matches!(msg, SyncMsg::TextDelta { .. })).unwrap();
+        let incoming = postcard::to_allocvec(&incoming).unwrap();
+        let pair = Rc::new(RefCell::new(Syncer::new("pair")));
+        let land: OnChange = Rc::new(|_| {});
+        let (out, mut sent) = unbounded();
+        opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::WriteText);
+        assert!(TreeSync::apply_board_inbound(topic, &pair, postcard::from_bytes(&incoming).unwrap(), &land, &out).await.is_err());
+        assert!(pair.borrow().durable(path).is_none(), "a failed checked write must not advance the pair tip");
+        use futures_util::FutureExt;
+        assert!(sent.next().now_or_never().is_none(), "no replies to a failed checked write");
+        TreeSync::apply_board_inbound(topic, &pair, postcard::from_bytes(&incoming).unwrap(), &land, &out).await.unwrap();
+        assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found("x\nteammate\n".into()),
+            "pair admission before priming must not lose the teammate's text");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_review_pair_without_record_uses_ordinary_origin_order() {
+        use crate::opfs;
+        for (local, remote) in [("pair-z", "pair-a"), ("pair-a", "pair-z")] {
+            let topic = riftpipe_core::crypto::generate_secret();
+            let path = "card.md";
+            opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
+            assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Missing);
+            let mut peer = Syncer::new(remote);
+            peer.local_text(path, "x\n").unwrap();
+            peer.local_text(path, "x\nteammate\n").unwrap();
+            let incoming = peer.current_path_reply(path).into_iter().find(|msg| matches!(msg, SyncMsg::TextDelta { .. })).unwrap();
+            let bytes = postcard::to_allocvec(&incoming).unwrap();
+
+            // origin/HEAD (3925e4a5): prime_all -> push -> push_text seeds
+            // via local_text, then apply_inbound receives on that Syncer.
+            let mut ordinary = Syncer::new(local);
+            ordinary.local_text(path, "x\n").unwrap();
+            let installed = ordinary.receive(postcard::from_bytes(&bytes).unwrap()).save.is_some();
+            let Some(Change::Write { bytes: expected, .. }) = ordinary.current_path_write(path).change else { panic!("ordinary text checkout") };
+
+            let pair = Rc::new(RefCell::new(Syncer::new(local)));
+            let (out, _) = unbounded();
+            let notify: OnChange = Rc::new(|_| {});
+            TreeSync::apply_board_inbound(topic, &pair, incoming, &notify, &out).await.unwrap();
+            assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(String::from_utf8(expected).unwrap()));
+            assert_eq!(pair.borrow().durable(path), ordinary.durable(path));
+            if installed {
+                assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(ordinary.durable(path).unwrap()));
+            }
+        }
+    }
 
     /// The legacy-root decision: adopt only where no other device's claim was
     /// ever seen; otherwise quarantine.
