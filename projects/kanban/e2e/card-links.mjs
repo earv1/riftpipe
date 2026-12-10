@@ -231,10 +231,16 @@ try {
     await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, other, { timeout: TIMEOUT });
     // Restore the original invite and reload while its sealed board-list write is still pending.
     // The new document must see the invite either in the URL or in the committed list.
+    const search = b.locator(".board-search");
+    await search.fill("c");
+    await b.waitForFunction(() => new URLSearchParams(location.search).get("q") === "c", null, { timeout: TIMEOUT });
     const marker = "refreshedInviteSealHeld";
     await b.evaluate(interceptInviteSeal, { ticket, marker });
-    await b.goto(`${base}?b=alpha#${ticket}`, { waitUntil: "load" });
+    await b.evaluate((invite) => { location.hash = invite; }, ticket);
     await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+    // Clearing Search writes its URL synchronously; the pending invite must survive that rewrite.
+    await search.press("Escape");
+    if (new URL(b.url()).hash !== `#${ticket}`) throw new Error("Search erased the pending refreshed invite");
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
     const restored = await boardLink(b);

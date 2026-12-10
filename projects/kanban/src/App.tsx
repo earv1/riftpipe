@@ -202,6 +202,7 @@ export function App() {
   // address bar: a URL the app writes never copies it.
   const wsMode = transport() === "ws";
   const keptHash = () => (wsMode ? location.hash : "");
+  const hasIncomingInvite = () => !wsMode && location.hash !== "";
   // The view filter (`viewFilter.ts`): the search text, wanted and excluded tags, hidden columns and (All view)
   // hidden boards. It lives in the URL next to `b` and `card` (q, tag, notag, hide, hideboard), so a bookmark or
   // a link opens the same view. A change rewrites the current history entry; typing in the search box waits
@@ -212,6 +213,7 @@ export function App() {
   const writeFilterUrl = () => {
     clearTimeout(filterUrlTimer);
     filterUrlTimer = undefined;
+    if (hasIncomingInvite()) return; // The route will include the filter when it strips the invite.
     const search = filterSearch(location.search, viewFilter());
     if (search !== location.search) history.replaceState(null, "", location.pathname + search + keptHash());
   };
@@ -261,21 +263,22 @@ export function App() {
    *  a new history entry (Back closes it); switching cards, closing, or `replace` rewrite the
    *  current entry. */
   const showCard = (c: CardRef | null, replace = false) => {
+    const push = c !== null && open() === null && !replace;
+    if (!push && hasIncomingInvite()) return;
     flushFilterUrl();
     pendingCard = null;
-    const wasOpen = open() !== null;
     setOpen(c);
     const search = cardSearch(location.search, c);
     if (search === location.search) return;
     const url = location.pathname + search + keptHash();
-    if (c !== null && !wasOpen && !replace) history.pushState(null, "", url);
+    if (push) history.pushState(null, "", url);
     else history.replaceState(null, "", url);
   };
   // The archive page (`archive=1` in the URL): replaces the columns of the board view.
   const [archiveOpen, setArchiveOpen] = createSignal(parseArchiveParam(location.search));
   /** Open (a new history entry) or close (rewrites the entry) the archive page; closes the drawer. */
   const showArchive = (open: boolean) => {
-    if (open === archiveOpen()) return;
+    if (open === archiveOpen() || (!open && hasIncomingInvite())) return;
     flushFilterUrl();
     setOpen(null);
     pendingCard = null;
@@ -665,7 +668,8 @@ export function App() {
    *  entry (a `card` param stays; a link in the hash is dropped). */
   const replaceRoute = (route: BoardRoute, slug: string, fingerprintLink = false) => {
     const next: View = !fingerprintLink && parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
-    replaceRouteUrl(route, location.pathname + viewSearch(location.search, next));
+    const search = viewSearch(location.search, next);
+    replaceRouteUrl(route, location.pathname + (hasIncomingInvite() ? filterSearch(search, viewFilter()) : search));
     setView(next);
   };
 
@@ -844,7 +848,7 @@ export function App() {
           replaceRoute(route, slug);
           return { slug, link: hash };
         }
-        replaceRouteUrl(route, location.pathname + location.search); // cancelled: no link
+        replaceRouteUrl(route, location.pathname + filterSearch(location.search, viewFilter())); // cancelled: no link
       }
     }
     const v = parseView(location.search);
