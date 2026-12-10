@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 
+use riftpipe_core::recovery::{valid_text_path, Lookup};
 use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
 
 use wasm_bindgen::prelude::*;
@@ -102,21 +103,28 @@ pub async fn write_text(dir: &FileSystemDirectoryHandle, name: &str, content: &s
 /// Write bytes to a file in `dir` (created if absent). A failed write aborts its stream, so it
 /// leaves no browser swap file ([`is_browser_swap_file`]) behind.
 pub async fn write_bytes(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    write_bytes_with_close(dir, name, bytes, false).await
+}
+
+async fn write_bytes_with_close(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(true);
     let handle: FileSystemFileHandle =
         JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await?.unchecked_into();
     let w: FileSystemWritableFileStream =
         JsFuture::from(handle.create_writable()).await?.unchecked_into();
-    let written = write_and_close(&w, bytes).await;
+    let written = write_and_close(&w, bytes, fail_close).await;
     if written.is_err() {
         let _ = JsFuture::from(w.abort()).await;
     }
     written
 }
 
-async fn write_and_close(w: &FileSystemWritableFileStream, bytes: &[u8]) -> Result<(), JsValue> {
+async fn write_and_close(w: &FileSystemWritableFileStream, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
     JsFuture::from(w.write_with_u8_array(bytes)?).await?;
+    if fail_close {
+        return Err(JsValue::from_str("injected OPFS close failure"));
+    }
     JsFuture::from(w.close()).await?;
     Ok(())
 }
@@ -211,6 +219,174 @@ pub(crate) async fn read_record(topic: &[u8; 32], path: &str) -> Option<DurableP
     let dir = subdir(&root, SYNC_DIR, false).await.ok()?;
     let bytes = read_bytes(&dir, &format!("{}.rec", riftpipe_core::sync::record_name(path))).await?;
     postcard::from_bytes::<DurablePath>(&bytes).ok().filter(|rec| rec.path == path)
+}
+
+/// An expected missing handle is the only OPFS error that can establish absence.
+fn missing_handle(error: &JsValue) -> bool {
+    error.dyn_ref::<web_sys::DomException>().is_some_and(|e| e.name() == "NotFoundError")
+}
+
+fn lookup_result<T>(result: Result<Option<T>, JsValue>) -> Lookup<T> {
+    match result {
+        Ok(Some(value)) => Lookup::Found(value),
+        Ok(None) => Lookup::Missing,
+        Err(error) => Lookup::Unreadable(crate::recovery::describe_error(&error)),
+    }
+}
+
+async fn checked_dir(parent: &FileSystemDirectoryHandle, name: &str) -> Result<Option<FileSystemDirectoryHandle>, JsValue> {
+    match subdir(parent, name, false).await {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if missing_handle(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn checked_board_root(topic: &[u8; 32]) -> Result<Option<FileSystemDirectoryHandle>, JsValue> {
+    let Some(boards) = checked_dir(&opfs_root().await?, BOARDS_DIR).await? else { return Ok(None) };
+    checked_dir(&boards, &hex(topic)).await
+}
+
+async fn checked_parent(topic: &[u8; 32], path: &str) -> Result<Option<FileSystemDirectoryHandle>, JsValue> {
+    let Some(mut parent) = checked_board_root(topic).await? else { return Ok(None) };
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        for name in dirs.split('/') {
+            let Some(dir) = checked_dir(&parent, name).await? else { return Ok(None) };
+            parent = dir;
+        }
+    }
+    Ok(Some(parent))
+}
+
+fn text_leaf(path: &str) -> Result<&str, JsValue> {
+    if !valid_text_path(path) {
+        return Err(JsValue::from_str("invalid recovery text path"));
+    }
+    Ok(path.rsplit('/').next().expect("validated nonempty path"))
+}
+
+async fn checked_file(parent: &FileSystemDirectoryHandle, name: &str) -> Result<Option<FileSystemFileHandle>, JsValue> {
+    match JsFuture::from(parent.get_file_handle(name)).await {
+        Ok(handle) => Ok(Some(handle.unchecked_into())),
+        Err(error) if missing_handle(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn read_checked_bytes(parent: &FileSystemDirectoryHandle, name: &str, fail_read: bool) -> Result<Option<Vec<u8>>, JsValue> {
+    if fail_read {
+        return Err(JsValue::from_str("injected OPFS read failure"));
+    }
+    let Some(handle) = checked_file(parent, name).await? else { return Ok(None) };
+    let file: File = JsFuture::from(handle.get_file()).await?.unchecked_into();
+    let buf = JsFuture::from(file.array_buffer()).await?;
+    Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
+}
+
+pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Lookup<String> {
+    lookup_result(async {
+        let name = text_leaf(path)?;
+        let Some(parent) = checked_parent(topic, path).await? else { return Ok(None) };
+        read_checked_bytes(&parent, name, fail_recovery_io(topic, path, RecoveryIo::ReadText)).await?
+            .map(|bytes| String::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string())))
+            .transpose()
+    }.await)
+}
+
+pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
+    lookup_result(async {
+        text_leaf(path)?;
+        let Some(root) = checked_board_root(topic).await? else { return Ok(None) };
+        let Some(parent) = checked_dir(&root, SYNC_DIR).await? else { return Ok(None) };
+        let name = format!("{}.rec", riftpipe_core::sync::record_name(path));
+        let Some(bytes) = read_checked_bytes(&parent, &name, fail_recovery_io(topic, path, RecoveryIo::ReadRecord)).await? else { return Ok(None) };
+        let (record, rest) = postcard::take_from_bytes::<DurablePath>(&bytes)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if record.path != path || !rest.is_empty() {
+            return Err(JsValue::from_str("invalid recovery record path or trailing data"));
+        }
+        Ok(Some(record))
+    }.await)
+}
+
+pub(crate) async fn write_record_checked(topic: &[u8; 32], record: &DurablePath) -> Result<(), JsValue> {
+    text_leaf(&record.path)?;
+    let dir = subdir(&board_root(topic).await?, SYNC_DIR, true).await?;
+    let bytes = postcard::to_allocvec(record).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let name = format!("{}.rec", riftpipe_core::sync::record_name(&record.path));
+    let temporary = format!("{RECOVERY_RECORD_TEMP}{}", hex(&riftpipe_core::crypto::generate_secret()));
+    write_bytes_with_close(&dir, &temporary, &bytes, fail_recovery_io(topic, &record.path, RecoveryIo::WriteRecord)).await?;
+    if fail_recovery_io(topic, &record.path, RecoveryIo::MoveRecord) {
+        return Err(JsValue::from_str("injected interruption before OPFS record move"));
+    }
+    let handle = checked_file(&dir, &temporary).await?.ok_or_else(|| JsValue::from_str("recovery record temp disappeared"))?;
+    // Create and close off to the side: an interruption must not expose a zero-byte canonical .rec.
+    let move_file: js_sys::Function = js_sys::Reflect::get(&handle, &"move".into())?.dyn_into()?;
+    let moved: js_sys::Promise = move_file.call1(&handle, &name.into())?.dyn_into()?;
+    JsFuture::from(moved).await?;
+    Ok(())
+}
+
+const RECOVERY_RECORD_TEMP: &str = ".recovery-record-";
+
+/// Only call while holding the board operation lock; no live temp can then belong to a sibling.
+pub(crate) async fn clear_recovery_record_temps(topic: &[u8; 32]) -> Result<(), JsValue> {
+    let Some(root) = checked_board_root(topic).await? else { return Ok(()) };
+    let Some(dir) = checked_dir(&root, SYNC_DIR).await? else { return Ok(()) };
+    for name in list(&dir).await {
+        if let Some(suffix) = name.strip_prefix(RECOVERY_RECORD_TEMP) {
+            if suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                JsFuture::from(dir.remove_entry(&name)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_text_path_checked(topic: &[u8; 32], path: &str, content: &str) -> Result<(), JsValue> {
+    let name = text_leaf(path)?;
+    let mut parent = board_root(topic).await?;
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        for dir in dirs.split('/') {
+            parent = subdir(&parent, dir, true).await?;
+        }
+    }
+    write_bytes_with_close(&parent, name, content.as_bytes(), fail_recovery_io(topic, path, RecoveryIo::WriteText)).await
+}
+
+pub(crate) async fn remove_text_path_checked(topic: &[u8; 32], path: &str) -> Result<bool, JsValue> {
+    let name = text_leaf(path)?;
+    let Some(parent) = checked_parent(topic, path).await? else { return Ok(false) };
+    let Some(_) = checked_file(&parent, name).await? else { return Ok(false) };
+    if fail_recovery_io(topic, path, RecoveryIo::RemoveText) {
+        return Err(JsValue::from_str("injected OPFS remove failure"));
+    }
+    JsFuture::from(parent.remove_entry(name)).await?;
+    Ok(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryIo { ReadText, ReadRecord, WriteText, WriteRecord, MoveRecord, RemoveText }
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_RECOVERY_IO: RefCell<Option<([u8; 32], String, RecoveryIo)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_recovery_io(topic: [u8; 32], path: &str, effect: RecoveryIo) {
+    FAIL_RECOVERY_IO.with(|fail| assert!(fail.replace(Some((topic, path.into(), effect))).is_none()));
+}
+
+fn fail_recovery_io(_topic: &[u8; 32], _path: &str, _effect: RecoveryIo) -> bool {
+    #[cfg(test)]
+    return FAIL_RECOVERY_IO.with(|fail| {
+        let mut fail = fail.borrow_mut();
+        fail.as_ref().is_some_and(|(topic, path, effect)| (topic, path.as_str(), *effect) == (_topic, _path, _effect))
+            && fail.take().is_some()
+    });
+    #[cfg(not(test))]
+    false
 }
 
 /// Is there (still) a file at `path` on board `topic`'s tree?
