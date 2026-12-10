@@ -2257,6 +2257,7 @@ impl Syncer {
 
     /// Plan from only this committed path and the exact checked visible base. Neither
     /// the publishing Syncer (including peer vectors) nor any committed cut is mutated.
+    /// A local rebirth reserves a generation from the long-lived board writer's counter.
     pub fn draft_text(
         &self,
         path: &str,
@@ -2265,6 +2266,7 @@ impl Syncer {
         cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
         can_plan_undo: bool,
         id: IntentId,
+        rebirths: &mut recovery::RebirthCounter,
     ) -> Result<TextDraft, String> {
         if !recovery::valid_text_path(path) {
             return Err("invalid recovery text path".into());
@@ -2276,14 +2278,7 @@ impl Syncer {
             Some(record) => recovery::is_restore_metadata(record),
             None => !self.past.contains_key(path) && !self.superseded.contains_key(path),
         };
-        let agent = match (&input, original.as_ref().map(|record| &record.kind)) {
-            (
-                DraftTextInput::LocalSnapshot(_) | DraftTextInput::SavedSnapshot(_),
-                Some(DurableKind::Deleted { tomb, past, .. }),
-            ) => recovery::rebirth_agent(&self.agent, tomb, past, id)?,
-            _ => self.agent.clone(),
-        };
-        let mut scratch = Self::new(agent);
+        let mut scratch = Self::new(&self.agent);
         scratch.defer_conflicts = self.defer_conflicts;
         if let Some(record) = &original {
             scratch.import_committed_text(record)?;
@@ -2335,6 +2330,12 @@ impl Syncer {
                             TextDraft::Unchanged { replies }
                         },
                     );
+                }
+                if let (VisibleBase::Missing, Some(DurableKind::Deleted { tomb, ops, past })) =
+                    (&visible, original.as_ref().map(|record| &record.kind))
+                {
+                    // The import above checked that each retained oplog matches its tomb origin.
+                    scratch.set_agent(rebirths.next_agent(&self.agent, tomb, ops, past, id));
                 }
                 let saved_base = scratch.apply_recovery_snapshot(path, &visible, text)?;
                 if matches!(input, DraftTextInput::SavedSnapshot(_)) {

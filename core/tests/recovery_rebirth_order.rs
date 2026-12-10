@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use riftpipe_core::recovery::{
-    next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RecoveryState,
-    TextDraft, TextEffect, VisibleAck,
+    next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter,
+    RecoveryState, TextDraft, TextEffect, VisibleAck,
 };
 use riftpipe_core::sync::{Change, SyncMsg, Syncer};
 
@@ -54,12 +54,30 @@ fn ordinary_rebirth_reference() {
     second_rebirth_wins(&mut writer, &mut peer, previous);
 }
 
-fn save(writer: &mut Syncer, journal: &mut RecoveryState, observed: Option<&str>, id: u8) {
+fn save(
+    writer: &mut Syncer,
+    journal: &mut RecoveryState,
+    rebirths: &mut RebirthCounter,
+    observed: Option<&str>,
+    id: u8,
+) {
     let input = observed.map_or(DraftTextInput::SavedDelete, DraftTextInput::SavedSnapshot);
-    let TextDraft::Planned(intent) =
-        writer.draft_text(PATH, writer.committed_text_base(PATH), input, &BTreeMap::new(), false, [id; 16]).unwrap()
+    apply_draft(writer, journal, rebirths, input, observed, id);
+}
+
+fn apply_draft(
+    writer: &mut Syncer,
+    journal: &mut RecoveryState,
+    rebirths: &mut RebirthCounter,
+    input: DraftTextInput<'_>,
+    observed: Option<&str>,
+    id: u8,
+) {
+    let TextDraft::Planned(intent) = writer
+        .draft_text(PATH, writer.committed_text_base(PATH), input, &BTreeMap::new(), false, [id; 16], rebirths)
+        .expect("ordinary Syncer can plan this mutation")
     else {
-        panic!("expected a saved mutation")
+        panic!("expected a planned mutation")
     };
     journal.plan(*intent).unwrap();
     let checkout = observed.map_or(Lookup::Missing, |s| Lookup::Found(s.into()));
@@ -76,8 +94,8 @@ fn save(writer: &mut Syncer, journal: &mut RecoveryState, observed: Option<&str>
         None,
         Some((&checkout, &fence)),
     ) {
-        TextEffect::Finish if observed.is_none() => {}
-        TextEffect::MarkReady(before) if observed.is_some() => {
+        TextEffect::Finish => {}
+        TextEffect::MarkReady(before) => {
             journal.ready(PATH, id, rev, ReadyAck { record: &record, native_parent: None, before }).unwrap();
             journal
                 .visible(PATH, id, rev, VisibleAck { record: &record, witness: ProjectionWitness::Installed })
@@ -93,18 +111,19 @@ fn recovery_rebirth_order(reload: bool) {
     ordinary_rebirth_reference();
     let mut writer = Syncer::new(WRITER);
     let mut journal = RecoveryState::new(TOPIC, DEVICE);
+    let mut rebirths = RebirthCounter::default();
     writer.local_text(PATH, "original").unwrap();
-    save(&mut writer, &mut journal, None, 1);
-    save(&mut writer, &mut journal, Some(FIRST), 250);
+    save(&mut writer, &mut journal, &mut rebirths, None, 1);
+    save(&mut writer, &mut journal, &mut rebirths, Some(FIRST), 250);
     let (mut peer, previous) = peer_that_misses_next_delete(&writer);
-    save(&mut writer, &mut journal, None, 2);
+    save(&mut writer, &mut journal, &mut rebirths, None, 2);
     if reload {
         let mut fresh = Syncer::new(WRITER);
         fresh.import_committed_text(&writer.durable(PATH).unwrap()).unwrap();
         writer = fresh;
         journal = RecoveryState::decode(&journal.encode(), &TOPIC, &DEVICE).unwrap();
     }
-    save(&mut writer, &mut journal, Some(SECOND), 3);
+    save(&mut writer, &mut journal, &mut rebirths, Some(SECOND), 3);
     second_rebirth_wins(&mut writer, &mut peer, previous);
 }
 
@@ -114,6 +133,67 @@ fn rebirth_order_does_not_follow_intent_id_order() {
 }
 
 #[test]
-fn rebirth_order_uses_committed_tomb_after_reload() {
+fn rebirth_order_survives_detached_syncer_reload_in_same_session() {
     recovery_rebirth_order(true);
+}
+
+fn delete_identical_text_under_foreign_origin() -> SyncMsg {
+    let mut foreign = Syncer::new("foreign");
+    foreign.local_text(PATH, FIRST).unwrap();
+    foreign.local_delete(PATH).unwrap()
+}
+
+#[test]
+fn foreign_delete_does_not_reset_same_session_rebirth_order() {
+    let mut plain = Syncer::new(WRITER);
+    plain.local_text(PATH, "original").unwrap();
+    plain.local_delete(PATH).unwrap();
+    plain.local_text(PATH, FIRST).unwrap();
+    let (mut peer, previous) = peer_that_misses_next_delete(&plain);
+    assert!(matches!(plain.receive(delete_identical_text_under_foreign_origin()).change, Some(Change::Remove { .. })));
+    plain.local_text(PATH, SECOND).unwrap();
+    second_rebirth_wins(&mut plain, &mut peer, previous);
+
+    let mut writer = Syncer::new(WRITER);
+    let mut journal = RecoveryState::new(TOPIC, DEVICE);
+    let mut rebirths = RebirthCounter::default();
+    writer.local_text(PATH, "original").unwrap();
+    save(&mut writer, &mut journal, &mut rebirths, None, 1);
+    save(&mut writer, &mut journal, &mut rebirths, Some(FIRST), 250);
+    let (mut peer, previous) = peer_that_misses_next_delete(&writer);
+    apply_draft(
+        &mut writer,
+        &mut journal,
+        &mut rebirths,
+        DraftTextInput::Admitted(delete_identical_text_under_foreign_origin()),
+        Some(FIRST),
+        2,
+    );
+    assert!(writer.is_tombstoned(PATH));
+    save(&mut writer, &mut journal, &mut rebirths, Some(SECOND), 3);
+    second_rebirth_wins(&mut writer, &mut peer, previous);
+}
+
+#[test]
+fn unbacked_delete_origin_cannot_exhaust_local_rebirth_order() {
+    let delete = || SyncMsg::Delete {
+        path: PATH.into(),
+        ids: vec![17],
+        seen: Vec::new(),
+        origin: Some((format!("{WRITER}~zffffffffffffffff-{}~1", "00".repeat(16)), 0)),
+        vv: Vec::new(),
+        version: 0,
+    };
+    let mut plain = Syncer::new(WRITER);
+    plain.receive(delete());
+    plain.local_text(PATH, FIRST).unwrap();
+    assert_eq!(contents(&plain), FIRST);
+
+    let mut writer = Syncer::new(WRITER);
+    let mut journal = RecoveryState::new(TOPIC, DEVICE);
+    let mut rebirths = RebirthCounter::default();
+    apply_draft(&mut writer, &mut journal, &mut rebirths, DraftTextInput::Admitted(delete()), None, 1);
+    assert!(writer.is_tombstoned(PATH));
+    save(&mut writer, &mut journal, &mut rebirths, Some(FIRST), 2);
+    assert_eq!(contents(&writer), FIRST);
 }
