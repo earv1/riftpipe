@@ -1070,3 +1070,48 @@ Deno.test("loadBoard/patchBoard — a Doing card's worker: the newest “started
   loaded = await b.patchBoard("alpha", loaded, [busy.id]);
   assert.equal(by(busy.id).worker, undefined);
 });
+
+Deno.test("addColumn — before Done in board.md, other lines kept; logs column.add; a taken name writes nothing", async () => {
+  const md = "# Alpha\n\nrepo: earv1/riftpipe\n\n- Todo\n- Doing\n- Done\n";
+  const { fs, events, b } = mk({ "alpha/board.md": md });
+  assert.deepEqual(await b.addColumn("alpha", "  Review "), ["Todo", "Doing", "Review", "Done"]);
+  const after = "# Alpha\n\nrepo: earv1/riftpipe\n\n- Todo\n- Doing\n- Review\n- Done\n";
+  assert.equal(fs.files.get("alpha/board.md"), after);
+  assert.deepEqual(events, [{ kind: "column.add", data: { column: "Review" }, project: "alpha" }]);
+  events.length = 0;
+  await assert.rejects(() => b.addColumn("alpha", "review"), /there is already a column “Review”/);
+  assert.equal(fs.files.get("alpha/board.md"), after);
+  assert.deepEqual(events, []);
+});
+
+Deno.test("renameColumn — board.md and every card in it, no card.move; logs column.rename", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  const one = await b.addCard("alpha", "Doing", "one");
+  const two = await b.addCard("alpha", "Doing", "two");
+  const other = await b.addCard("alpha", "Todo", "other");
+  events.length = 0;
+  assert.deepEqual(await b.renameColumn("alpha", "Doing", "In progress"), ["Todo", "In progress", "Done"]);
+  assert.equal(fs.files.get("alpha/board.md"), "# Alpha\n\n- Todo\n- In progress\n- Done\n");
+  const board = await b.getBoard("alpha");
+  assert.deepEqual(board.cards.filter((c) => c.column === "In progress").map((c) => c.id).sort(), [one.id, two.id].sort());
+  assert.equal(board.cards.find((c) => c.id === other.id)?.column, "Todo");
+  assert.ok((fs.files.get(`alpha/tickets/${one.id}/row.toml`) as string).includes('column = "In progress"'));
+  assert.deepEqual(events, [{ kind: "column.rename", data: { from: "Doing", to: "In progress", cards: 2 }, project: "alpha" }]);
+  await assert.rejects(() => b.renameColumn("alpha", "Nope", "X"), /no column “Nope”/);
+});
+
+Deno.test("moveColumn — reorders board.md, logs column.move; removeColumn — only an empty column", async () => {
+  const { fs, events, b } = mk();
+  await b.initBoard("alpha", "Alpha");
+  await b.addCard("alpha", "Doing", "busy");
+  events.length = 0;
+  assert.deepEqual(await b.moveColumn("alpha", "Done", 0), ["Done", "Todo", "Doing"]);
+  assert.equal(fs.files.get("alpha/board.md"), "# Alpha\n\n- Done\n- Todo\n- Doing\n");
+  assert.deepEqual(events, [{ kind: "column.move", data: { column: "Done", to: 0 }, project: "alpha" }]);
+  events.length = 0;
+  await assert.rejects(() => b.removeColumn("alpha", "Doing"), /“Doing” still holds a card: move or archive it first/);
+  assert.deepEqual(await b.removeColumn("alpha", "Todo"), ["Done", "Doing"]);
+  assert.equal(fs.files.get("alpha/board.md"), "# Alpha\n\n- Done\n- Doing\n");
+  assert.deepEqual(events, [{ kind: "column.remove", data: { column: "Todo" }, project: "alpha" }]);
+});

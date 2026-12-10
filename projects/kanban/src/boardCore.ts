@@ -40,6 +40,7 @@ import { ASSIGNEE_FIELD, cleanAssignee } from "./assignee.ts";
 import { measured } from "./perfTrace.ts";
 import { mapLimited } from "./mapLimited.ts";
 import { commentFiles, isDoingColumn, isStartedComment, workerFrom } from "./worker.ts";
+import { addColumnTo, cleanColumnName, moveColumnIn, removeColumnFrom, renameColumnIn, replaceBoardColumns } from "./columnEdit.ts";
 
 /** How many cards a board reload reads at once (`mapLimited`). */
 const READS_AT_ONCE = 16;
@@ -806,6 +807,73 @@ export function createBoard(deps: BoardDeps) {
     return name;
   };
 
+  // ── Columns (`columnEdit.ts`): only board.md's `- ` lines change; the title, `repo:` and the rest stay ──
+
+  /** `project`'s board.md text (or the default board's) and its columns. */
+  const columnsOf = async (project: string): Promise<{ text: string; columns: string[] }> => {
+    const text = await boardText(project);
+    return { text, columns: parseBoardMd(text).columns };
+  };
+  /** Write `project`'s board.md: `text` with its columns set to `columns`. */
+  const writeColumns = async (project: string, text: string, columns: string[]): Promise<void> => {
+    await deps.fsOf(project).write("board.md", replaceBoardColumns(text, columns));
+  };
+
+  /** Add column `raw` (`cleanColumnName`) to `project`, before its Done column; logs column.add. Returns the
+   *  new columns. Throws, writing nothing, on a bad or taken name. */
+  const addColumn = async (project: string, raw: string): Promise<string[]> => {
+    const name = cleanColumnName(raw);
+    const { text, columns } = await columnsOf(project);
+    const next = addColumnTo(columns, name);
+    await writeColumns(project, text, next);
+    await deps.logEvent("column.add", { column: name }, project);
+    return next;
+  };
+
+  /** Rename `project`'s column `from` to `raw` (cleaned): board.md, then each live card in it (its row's
+   *  `column`, and `done` as the new columns read it; no card.move each). Logs column.rename with how many
+   *  cards moved. Returns the new columns; the same name writes nothing. */
+  const renameColumn = async (project: string, from: string, raw: string): Promise<string[]> => {
+    const name = cleanColumnName(raw);
+    const { text, columns } = await columnsOf(project);
+    const next = renameColumnIn(columns, from, name);
+    if (name === from) return next;
+    const moving = (await allCards(project, columns)).cards.filter((c) => c.column === from);
+    await writeColumns(project, text, next);
+    const done = isDoneColumn(next, name);
+    for (const c of moving) {
+      await migrateLegacyMeta(project, c.id);
+      await ticketsOf(project).patch(c.id, structuralChanges({ column: name, done }));
+    }
+    await deps.logEvent("column.rename", { from, to: name, cards: moving.length }, project);
+    return next;
+  };
+
+  /** Move `project`'s column `column` to index `to` (`moveColumnIn`: clamped); logs column.move with the
+   *  index it landed at. Returns the new columns; the same order writes nothing. */
+  const moveColumn = async (project: string, column: string, to: number): Promise<string[]> => {
+    const { text, columns } = await columnsOf(project);
+    const next = moveColumnIn(columns, column, to);
+    if (next.every((c, i) => c === columns[i])) return next;
+    await writeColumns(project, text, next);
+    await deps.logEvent("column.move", { column, to: next.indexOf(column) }, project);
+    return next;
+  };
+
+  /** Remove `project`'s column `column`: only an empty one (no live card in it; archived cards don't count)
+   *  and never the last. Logs column.remove. Returns the new columns. */
+  const removeColumn = async (project: string, column: string): Promise<string[]> => {
+    const { text, columns } = await columnsOf(project);
+    const next = removeColumnFrom(columns, column);
+    const n = (await allCards(project, columns)).cards.filter((c) => c.column === column).length;
+    if (n > 0) {
+      throw new Error(`“${column}” still holds ${n === 1 ? "a card: move or archive it first" : `${n} cards: move or archive them first`}`);
+    }
+    await writeColumns(project, text, next);
+    await deps.logEvent("column.remove", { column }, project);
+    return next;
+  };
+
   return {
     getBoard,
     loadBoard,
@@ -837,6 +905,10 @@ export function createBoard(deps: BoardDeps) {
     backfillBoardName,
     renameBoard,
     initBoard,
+    addColumn,
+    renameColumn,
+    moveColumn,
+    removeColumn,
   };
 }
 export type BoardApi = ReturnType<typeof createBoard>;
