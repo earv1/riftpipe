@@ -4,5 +4,4 @@
 # Whitespace-separated: kind (rust|e2e), nextest binary id (rust) or - (e2e), test name or e2e spec, card.
 e2e   -               subtasks                                                     tk_678c1b35
 rust  riftpipe::dht_real  direct_dht_round_trips_a_board_record               tk_e60a9fab
-e2e   -               archive                                                      tk_cdcc1857
 rust  riftpipe::mesh  mesh_rendezvous_joiner_finds_host_without_bootstrap         tk_64e151aa
