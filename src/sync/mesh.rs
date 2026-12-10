@@ -48,7 +48,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use iroh::address_lookup::MemoryLookup;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
@@ -61,6 +60,7 @@ use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
 
+use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::net::rendezvous::{self, DiscoveryConfig, Rendezvous};
 use crate::net::{anyerr, Result};
 use crate::sync::tree::{scan_files, AuthRestore, TreePeer};
@@ -419,12 +419,11 @@ pub fn save_peer_book(dir: &Path, book: &PeerBook) {
 
 /// Add every book peer's last-known address to `lookup`, so dialing it needs no
 /// discovery service (a restarted host has no bootstrap, and a new port on the far
-/// side leaves only our record of where the peer was). `lookup` merges direct
-/// addresses and keeps the newest relay.
-fn seed_lookup(lookup: &MemoryLookup, book: &PeerBook, me: [u8; 32]) {
+/// side leaves only our record of where the peer was).
+fn seed_lookup(lookup: &MeshAddressLookup, book: &PeerBook, me: [u8; 32]) {
     for id in book.ids().iter().filter(|id| **id != me) {
         if let Some(addr) = book.addr(*id).and_then(|a| rendezvous::decode_addrs(id, a)) {
-            lookup.add_endpoint_info(addr);
+            lookup.add_endpoint_addr(addr);
         }
     }
 }
@@ -468,7 +467,7 @@ pub struct MeshConn {
     rendezvous: Option<Rendezvous>,
     /// The endpoint's in-memory address lookup: the bootstrap's address, the book's
     /// last-known addresses ([`seed_lookup`]), and the board record's entries.
-    lookup: MemoryLookup,
+    lookup: MeshAddressLookup,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -492,11 +491,11 @@ impl MeshConn {
     pub async fn join_with(opts: JoinOpts) -> Result<MeshConn> {
         let JoinOpts { secret, bootstrap, secret_key, peers, discovery } = opts;
         // Seed the bootstrap address so we can dial it without waiting on discovery.
-        let lookup = MemoryLookup::new();
+        let lookup = MeshAddressLookup::default();
         let mut boot = Vec::new();
         if let Some(addr) = &bootstrap {
             boot.push(addr.id);
-            lookup.add_endpoint_info(addr.clone());
+            lookup.add_endpoint_addr(addr.clone());
         }
         let bootstrap_id = bootstrap.map(|a| a.id);
         let mut b = rendezvous::endpoint_builder(&discovery).address_lookup(lookup.clone());
@@ -524,11 +523,15 @@ impl MeshConn {
             .accept(iroh_gossip::ALPN, gossip.clone())
             .spawn();
         let topic = gossip
-            .subscribe(topic_of(&secret), boot)
+            .subscribe(topic_of(&secret), vec![])
             .await
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
+        // Start the address producer before any bootstrap dials can resolve IP-only addresses.
         let rendezvous = Rendezvous::spawn(endpoint.clone(), lookup.clone(), sender.clone(), secret, &discovery);
+        if !boot.is_empty() {
+            sender.join_peers(boot).await.map_err(anyerr)?;
+        }
         let cipher = MeshCipher::from_secret(&secret);
         Ok(MeshConn {
             endpoint,
