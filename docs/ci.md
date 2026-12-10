@@ -119,13 +119,25 @@ bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the comman
 `HAL_TARGET=hal|nas|auto` (homeserver `docs/build-queue.md` → nas-worker's hal-check slot) picks which
 daemon runs the command: `hal`, or `nas` (nas-worker's own dind, reached through the Mac's `nas` docker
 context). Default by tier: **high** (the gate) always stays on `hal`, so the fastloop gate keeps its warm
-`fastloop` slot and its measured budget; **normal** defaults to `auto` (nas when `build-nas` has a free
-slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal); **low**/**idle** default
-to `nas`. `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with no `nas` context on the
-machine running hal-check.sh). Slots (the `HAL_SLOT` volumes below) are per daemon, so a slot's first run
-on nas-worker builds from cold. On nas-worker, hal-check passes reduced parallelism into the container —
+`fastloop` slot and its measured budget; **normal** defaults to `auto` (for non-browser checks, nas when
+`build-nas` has a free slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal);
+**low**/**idle** default to `nas`. `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with
+no `nas` context on the machine running hal-check.sh). Slots (the `HAL_SLOT` volumes below) are per daemon,
+so a slot's first run on nas-worker builds from cold. On nas-worker, hal-check passes reduced parallelism —
 `CARGO_BUILD_JOBS=4`, `NEXTEST_TEST_THREADS=4`, `SMOKE_JOBS=3` — each overridable from the caller's
 environment; Phase 2 of tk_77e94d11 removes these defaults.
+
+**Browser checks under `auto` go to hal.** This covers the known browser entrypoints in the command line:
+`web/test-headless.sh`, `wasm-pack test --headless`, kanban `e2e/run-*.sh` and `e2e/*.mjs`, `playwright test`,
+the gate, and the periodic script when it includes browser checks. Pin opaque wrappers to hal with
+`HAL_TARGET=hal`. Explicit `HAL_TARGET=nas` still allows deliberate NAS testing.
+
+On 2026-12-10 (tk_4e7b17b4), the kernel on nas-worker OOM-killed `wasm-bindgen-test-runner` and `dockerd`
+together at 18:01:26, 18:11:23, and 18:23:12 UTC when the shared 4 GiB dind cgroup filled. Kubernetes
+reported `OOMKilled` (137); the waiting Docker client lost the daemon and returned 125 (`unexpected EOF`).
+It happened before Chromium started, while the headless WASM test runner was preparing its test module,
+not because of the browser's `/dev/shm` (hal-check already provides 2 GiB). Keep the routing exception
+until the NAS can run the headless WASM checks reliably without killing dind.
 
 ## The periodic tier
 

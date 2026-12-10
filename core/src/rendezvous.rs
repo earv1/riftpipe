@@ -337,6 +337,7 @@ pub struct PublishSchedule {
     last_ok_at: Option<u64>,
     last_fp: Option<u64>,
     retry: u64,
+    jitter_retries: bool,
     rng: u64,
     relay_seen: bool,
 }
@@ -348,9 +349,16 @@ impl PublishSchedule {
             last_ok_at: None,
             last_fp: None,
             retry: PUBLISH_RETRY_MIN_MS,
+            jitter_retries: false,
             rng: seed | 1,
             relay_seen: false,
         }
+    }
+
+    /// Opt in to seeded retry jitter (±10%, still capped at `PUBLISH_EVERY_MS`).
+    pub fn with_retry_jitter(mut self) -> Self {
+        self.jitter_retries = true;
+        self
     }
 
     /// Call before [`PublishSchedule::due`] with whether our address has a relay URL.
@@ -390,7 +398,15 @@ impl PublishSchedule {
             self.retry = PUBLISH_RETRY_MIN_MS;
             self.next_at = now + jitter(PUBLISH_EVERY_MS, &mut self.rng);
         } else {
-            self.next_at = now + self.retry;
+            let delay = if self.jitter_retries {
+                let spread = self.retry / 10;
+                let min = self.retry - spread;
+                let max = (self.retry + spread).min(PUBLISH_EVERY_MS);
+                min + xorshift64(&mut self.rng) % (max - min + 1)
+            } else {
+                self.retry
+            };
+            self.next_at = now + delay;
             self.retry = (self.retry * 2).min(PUBLISH_EVERY_MS);
         }
     }
@@ -743,6 +759,46 @@ mod tests {
         sched.on_result(sched.next_at, Some(1), false);
         let second_retry = sched.next_at - (now + first_retry);
         assert_eq!(second_retry, PUBLISH_RETRY_MIN_MS * 2);
+    }
+
+    #[test]
+    fn publish_schedule_retry_jitter_stays_in_bounds_through_the_cap() {
+        let initial_delay = |seed| {
+            let mut sched = PublishSchedule::new(0, seed).with_retry_jitter();
+            sched.on_result(0, Some(1), false);
+            sched.retry_in_ms(0)
+        };
+        assert_ne!(initial_delay(1), initial_delay(3), "different seeds spread out the first retry");
+
+        let mut sched = PublishSchedule::new(0, 13).with_retry_jitter();
+        let (mut now, mut base) = (0, PUBLISH_RETRY_MIN_MS);
+        for _ in 0..10 {
+            sched.on_partial_success(now, Some(1));
+            let delay = sched.retry_in_ms(now);
+            let bounds = (base - base / 10)..=(base + base / 10).min(PUBLISH_EVERY_MS);
+            assert!(bounds.contains(&delay), "{delay} ms outside {bounds:?}");
+            assert!(!sched.due(now + delay - 1, Some(1)));
+            now += delay;
+            assert!(sched.due(now, Some(1)));
+            base = (base * 2).min(PUBLISH_EVERY_MS);
+        }
+        sched.on_result(now, Some(1), true);
+        sched.on_result(sched.next_at, Some(1), false);
+        assert!(sched.retry <= 2 * PUBLISH_RETRY_MIN_MS, "a full success resets the backoff");
+    }
+
+    #[test]
+    fn publish_schedule_retry_jitter_preserves_relay_and_address_preemption() {
+        let mut sched = PublishSchedule::new(0, 13).with_retry_jitter();
+        for _ in 0..5 {
+            sched.on_partial_success(0, Some(1));
+        }
+        let gap = PUBLISH_MIN_GAP_MS;
+        assert!(!sched.due(gap, Some(1)), "the retry deadline is still in the future");
+        assert!(!sched.due(gap - 1, Some(2)), "address changes still respect the minimum gap");
+        assert!(sched.due(gap, Some(2)), "an address change publishes as soon as the gap elapses");
+        sched.on_relay(1, true);
+        assert!(sched.due(1, Some(2)), "a first relay URL publishes without waiting for the gap");
     }
 
     #[test]

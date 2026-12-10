@@ -143,8 +143,13 @@ impl Backend {
         }
     }
 
+    /// Store the packet, discarding the acknowledged replica count for a DHT put.
+    pub async fn put(&self, p: &SignedPacket) -> Result<()> {
+        self.put_with_count(p).await.map(|_| ())
+    }
+
     /// Return the acknowledged replica count for a DHT put, or `None` for a relay.
-    async fn put(&self, p: &SignedPacket) -> Result<Option<u32>> {
+    async fn put_with_count(&self, p: &SignedPacket) -> Result<Option<u32>> {
         match self {
             Backend::Relay(c) => tokio::time::timeout(Duration::from_millis(BACKEND_TIMEOUT_MS), c.publish(p))
                 .await
@@ -257,7 +262,7 @@ async fn publish(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> 
     let mut last_err = None;
     let mut retry_dht = false;
     for b in backends {
-        match b.put(&packet).await {
+        match b.put_with_count(&packet).await {
             Ok(stored_at) => {
                 accepted += 1;
                 retry_dht |= stored_at.is_some_and(|count| count < DHT_MIN_REPLICAS);
@@ -326,7 +331,7 @@ impl Rendezvous {
         if !cfg.mode.uses_rendezvous() {
             return None;
         }
-        let mut backends = relay_backends(&endpoint, &cfg.relay_urls());
+        let backends = relay_backends(&endpoint, &cfg.relay_urls());
         if backends.is_empty() && !cfg.direct_dht {
             eprintln!("[rendezvous] no usable backends (no pkarr relays, BitTorrent DHT off) — board record disabled");
             return None;
@@ -337,12 +342,23 @@ impl Rendezvous {
             backends.len(),
             if cfg.direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
         );
+        Some(Self::spawn_with_backends(endpoint, lookup, sender, secret, backends, cfg.direct_dht))
+    }
+
+    fn spawn_with_backends(
+        endpoint: Endpoint,
+        lookup: MeshAddressLookup,
+        sender: GossipSender,
+        secret: [u8; 32],
+        mut backends: Vec<Backend>,
+        start_dht: bool,
+    ) -> Rendezvous {
         let mut relay_updates = (!backends.is_empty()).then(|| lookup.start_relay_updates());
         let (want, mut want_rx) = unbounded_channel::<()>();
         let _ = want.send(());
         let rewant = want.clone();
         // Off the async workers: `Dht::client()` resolves its bootstrap hosts synchronously.
-        let mut dht_start = cfg.direct_dht.then(|| {
+        let mut dht_start = start_dht.then(|| {
             Box::pin(async {
                 let start = tokio::task::spawn_blocking(DirectDht::start);
                 match tokio::time::timeout(Duration::from_millis(DHT_START_TIMEOUT_MS), start).await {
@@ -357,7 +373,7 @@ impl Rendezvous {
         });
         let task = tokio::spawn(async move {
             let me = endpoint.id();
-            let mut sched = PublishSchedule::new(now_ms(), rand::random::<u64>());
+            let mut sched = PublishSchedule::new(now_ms(), rand::random::<u64>()).with_retry_jitter();
             let mut gate = ResolveGate::new();
             let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
             let mut last: Option<(bool, usize)> = None;
@@ -471,7 +487,7 @@ impl Rendezvous {
                 }
             }
         });
-        Some(Rendezvous { want, task })
+        Rendezvous { want, task }
     }
 
     /// Ask for a resolve (paced by `ResolveGate`): the mesh lost every neighbour.
@@ -482,12 +498,17 @@ impl Rendezvous {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use super::*;
     use futures_util::{FutureExt, StreamExt};
     use iroh::address_lookup::AddressLookup;
     use iroh::endpoint::presets;
+    use riftpipe_core::rendezvous::{ENTRY_MAX_AGE_MS, PUBLISH_EVERY_MS, PUBLISH_MIN_GAP_MS, PUBLISH_RETRY_MIN_MS};
+    use tokio::{net::UdpSocket, task::JoinSet};
+
     use crate::net::pkarr_relay::LocalPkarrRelay;
-    use riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS;
 
     async fn local_endpoint() -> Endpoint {
         Endpoint::builder(presets::Minimal).bind().await.expect("bind")
@@ -514,54 +535,63 @@ mod tests {
         assert!(relay.get(&board_key(&s).public()).and_then(|p| open_packet(&s, &p)).is_some());
     }
 
+    struct DhtWithPutLoss {
+        _nodes: [mainline::Testnet; 3],
+        _proxies: JoinSet<()>,
+        client: Arc<DirectDht>,
+        drop_puts: Arc<AtomicBool>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl DhtWithPutLoss {
+        async fn spawn() -> Self {
+            // Use independent one-node testnets so their replies never advertise an
+            // unproxied address for another node. Two proxies drop only KRPC puts;
+            // both nodes are still visible during discovery and reads.
+            let nodes: [mainline::Testnet; 3] = tokio::task::spawn_blocking(|| {
+                std::array::from_fn(|_| mainline::Testnet::builder(1).build().expect("testnet node"))
+            })
+            .await
+            .unwrap();
+            let mut bootstrap = nodes[0].bootstrap.clone();
+            let drop_puts = Arc::new(AtomicBool::new(true));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let mut proxies = JoinSet::new();
+            for node in &nodes[1..] {
+                let upstream: SocketAddr = node.bootstrap[0].parse().unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                bootstrap.push(socket.local_addr().unwrap().to_string());
+                let (drop_puts, dropped) = (drop_puts.clone(), dropped.clone());
+                proxies.spawn(async move {
+                    let mut buf = [0; 1500];
+                    let mut client = None;
+                    while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                        let packet = &buf[..len];
+                        if from == upstream {
+                            if let Some(to) = client {
+                                socket.send_to(packet, to).await.unwrap();
+                            }
+                        } else if drop_puts.load(Ordering::Relaxed) && packet.windows(8).any(|w| w == b"1:q3:put") {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            client = Some(from);
+                            socket.send_to(packet, upstream).await.unwrap();
+                        }
+                    }
+                });
+            }
+            let client = DirectDht::on_testnet(&bootstrap);
+            Self { _nodes: nodes, _proxies: proxies, client, drop_puts, dropped }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn under_replicated_dht_publish_backs_off_while_the_relay_serves_the_record() {
-        use std::net::SocketAddr;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        use riftpipe_core::rendezvous::{PUBLISH_EVERY_MS, PUBLISH_RETRY_MIN_MS};
-        use tokio::{net::UdpSocket, task::JoinSet};
-
-        // Use independent one-node testnets so their replies never advertise an
-        // unproxied address for another node. Two proxies drop only KRPC puts;
-        // both nodes are still visible during discovery and reads.
-        let nodes: [mainline::Testnet; 3] = tokio::task::spawn_blocking(|| {
-            std::array::from_fn(|_| mainline::Testnet::builder(1).build().expect("testnet node"))
-        })
-        .await
-        .unwrap();
-        let mut bootstrap = nodes[0].bootstrap.clone();
-        let drop_puts = Arc::new(AtomicBool::new(true));
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let mut proxies = JoinSet::new();
-        for node in &nodes[1..] {
-            let upstream: SocketAddr = node.bootstrap[0].parse().unwrap();
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            bootstrap.push(socket.local_addr().unwrap().to_string());
-            let (drop_puts, dropped) = (drop_puts.clone(), dropped.clone());
-            proxies.spawn(async move {
-                let mut buf = [0; 1500];
-                let mut client = None;
-                while let Ok((len, from)) = socket.recv_from(&mut buf).await {
-                    let packet = &buf[..len];
-                    if from == upstream {
-                        if let Some(to) = client {
-                            socket.send_to(packet, to).await.unwrap();
-                        }
-                    } else if drop_puts.load(Ordering::Relaxed) && packet.windows(8).any(|w| w == b"1:q3:put") {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        client = Some(from);
-                        socket.send_to(packet, upstream).await.unwrap();
-                    }
-                }
-            });
-        }
-
+        let dht = DhtWithPutLoss::spawn().await;
         let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
         let ep = local_endpoint().await;
         let mut backends = relay_backends(&ep, &[relay.url().to_string()]);
-        backends.push(Backend::Dht(DirectDht::on_testnet(&bootstrap)));
+        backends.push(Backend::Dht(dht.client.clone()));
         let (s, me) = (secret(), ep.addr());
         let fp = Some(1);
         let mut sched = PublishSchedule::new(0, 1);
@@ -582,15 +612,55 @@ mod tests {
             now += delay;
             assert!(sched.due(now, fp));
         }
-        assert_eq!(dropped.load(Ordering::Relaxed), 4, "two nodes dropped each of two puts");
+        assert_eq!(dht.dropped.load(Ordering::Relaxed), 4, "two nodes dropped each of two puts");
 
-        drop_puts.store(false, Ordering::Relaxed);
+        dht.drop_puts.store(false, Ordering::Relaxed);
         let result = publish_and_verify(&backends, &s, &me).await;
         let out = result.as_ref().expect("publish after loss recovers");
         assert_eq!(out.accepted, 2);
         assert!(!out.retry_dht, "three acknowledgments are enough");
         schedule_publish_result(&mut sched, now, fp, &result);
         assert!(sched.retry_in_ms(now) >= PUBLISH_EVERY_MS * 8 / 10, "back to the periodic schedule");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rendezvous_republishes_to_the_relay_after_a_sparse_dht_put() {
+        let dht = DhtWithPutLoss::spawn().await;
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let mut backends = relay_backends(&ep, &[relay.url().to_string()]);
+        backends.push(Backend::Dht(dht.client.clone()));
+        let gossip = iroh_gossip::Gossip::builder().spawn(ep.clone());
+        let (sender, _receiver) =
+            gossip.subscribe(iroh_gossip::TopicId::from_bytes([9; 32]), vec![]).await.unwrap().split();
+        let s = secret();
+        let key = board_key(&s).public();
+        let lookup = MeshAddressLookup::default();
+        let _rendezvous = Rendezvous::spawn_with_backends(ep.clone(), lookup, sender, s, backends, false);
+
+        let relay = &relay;
+        let wait_for_put = |after: Option<u64>| async move {
+            loop {
+                if let Some(packet) = relay.get(&key) {
+                    if after.is_none_or(|seq| packet.timestamp().as_micros() > seq) {
+                        break packet;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let first = tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), wait_for_put(None))
+            .await
+            .expect("the task should publish to the relay");
+        // No relay address (Minimal endpoint), and the deadline is shorter than
+        // both an address-change publish and the earliest periodic refresh.
+        let retry_window = Duration::from_millis(PUBLISH_MIN_GAP_MS.min(PUBLISH_EVERY_MS / 10));
+        let second = tokio::time::timeout(retry_window, wait_for_put(Some(first.timestamp().as_micros())))
+            .await
+            .expect("the task should publish to the relay again after the sparse DHT put");
+        assert!(dht.dropped.load(Ordering::Relaxed) >= 2, "the first DHT PUT was dropped at two nodes");
+        let record = open_packet(&s, &second).expect("the second relay PUT contains the board record");
+        assert_eq!(record.entries[0].id, *ep.id().as_bytes());
     }
 
     #[tokio::test(flavor = "multi_thread")]
