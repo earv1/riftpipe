@@ -58,8 +58,8 @@ pub async fn connect_and_sync(
     Ok(())
 }
 
-/// Seed pair text from the checked file and, where it establishes the file's
-/// history, the checked canonical record. No inbound message has been applied.
+/// Use this pair session's history, or seed a fresh origin from the checked file.
+/// Mesh records do not establish a pair's causal base, even when their bytes match.
 async fn pair_text_base(
     topic: [u8; 32], path: &str, writer: String, cached: Option<riftpipe_core::sync::DurablePath>,
 ) -> Result<(Syncer, Lookup<String>), JsValue> {
@@ -78,16 +78,6 @@ async fn pair_text_base(
     if let Some(record) = &cached {
         scratch.import_committed_text(record).map_err(JsValue::from_str)?;
         if matches_file(&scratch) { return Ok((scratch, before)); }
-    }
-    match opfs::read_record_checked(&topic, path).await {
-        Lookup::Found(record) => {
-            let mut disk = Syncer::new(writer.as_str());
-            disk.import_committed_text(&record).map_err(JsValue::from_str)?;
-            if matches_file(&disk) { return Ok((disk, before)); }
-            if cached.is_none() { scratch = disk; }
-        }
-        Lookup::Missing => {}
-        Lookup::Unreadable(e) => return Err(JsValue::from_str(&e)),
     }
     match snapshot {
         Some(text) => { scratch.local_text(path, text); }
@@ -1136,14 +1126,13 @@ mod tests {
         use crate::opfs;
         let topic = riftpipe_core::crypto::generate_secret();
         let path = "card.md";
-        let mut peer = Syncer::new("peer");
+        let mut peer = Syncer::new("z-peer");
         peer.local_text(path, "x\n").unwrap();
-        opfs::write_record_checked(&topic, &peer.durable(path).unwrap()).await.unwrap();
         opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
         peer.local_text(path, "x\nteammate\n").unwrap();
         let incoming = peer.current_path_reply(path).into_iter().find(|msg| matches!(msg, SyncMsg::TextDelta { .. })).unwrap();
         let incoming = postcard::to_allocvec(&incoming).unwrap();
-        let pair = Rc::new(RefCell::new(Syncer::new("pair")));
+        let pair = Rc::new(RefCell::new(Syncer::new("a-pair")));
         let land: OnChange = Rc::new(|_| {});
         let (out, mut sent) = unbounded();
         opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::WriteText);
@@ -1187,6 +1176,29 @@ mod tests {
                 assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(ordinary.durable(path).unwrap()));
             }
         }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_reconnect_does_not_reauthor_a_sent_append() {
+        use crate::opfs;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        let mut peer = Syncer::new("z-peer");
+        peer.local_text(path, "x\n").unwrap();
+        let before_append = peer.durable(path).unwrap();
+        opfs::write_record_checked(&topic, &before_append).await.unwrap();
+        let mut pair = Syncer::new("old-pair");
+        pair.import_committed_text(&before_append).unwrap();
+        peer.receive(pair.local_text(path, "x\nappend\n").unwrap());
+        opfs::write_text_path_checked(&topic, path, "x\nappend\n").await.unwrap();
+
+        let (reconnect, _) = pair_text_base(topic, path, "a-reconnect".into(), None).await.unwrap();
+        for msg in reconnect.current_path_reply(path) {
+            peer.receive(msg);
+        }
+        let Some(Change::Write { bytes, .. }) = peer.current_path_write(path).change else { panic!("peer lost the card") };
+        assert_eq!(String::from_utf8(bytes).unwrap(), "x\nappend\n",
+            "a reconnect must not re-author an already delivered append against a stale .rec");
     }
 
     /// The legacy-root decision: adopt only where no other device's claim was
