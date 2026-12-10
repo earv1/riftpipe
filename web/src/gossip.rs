@@ -1189,6 +1189,11 @@ thread_local! {
     static LATE_LOCKS: std::cell::RefCell<std::collections::HashMap<[u8; 32], bool>> = Default::default();
 }
 
+#[cfg(test)]
+thread_local! {
+    static LATE_LOCK_REQUESTED: RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>> = const { RefCell::new(None) };
+}
+
 /// How this tab got board `topic`'s compensator lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LateLockGrant {
@@ -1246,6 +1251,16 @@ async fn request_web_lock(name: &str, if_available: bool) -> Option<bool> {
     let options = js_sys::Object::new();
     js_sys::Reflect::set(&options, &"ifAvailable".into(), &if_available.into()).ok()?;
     request.call3(&locks, &name.into(), &options, &granted).ok()?;
+    #[cfg(test)]
+    if !if_available {
+        LATE_LOCK_REQUESTED.with(|listener| {
+            let mut listener = listener.borrow_mut();
+            if listener.as_ref().is_some_and(|(expected, _)| expected == name) {
+                let (_, ready) = listener.take().unwrap();
+                let _ = ready.send(());
+            }
+        });
+    }
     rx.await.ok()
 }
 

@@ -835,6 +835,91 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_takes_over_when_lifetime_lock_holder_closes() {
+        use js_sys::{Array, Function, Promise};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+        let (topic, seed, cache, incoming) = fixture(false, true).await;
+        let device = DeviceKey::from_seed(&seed).id();
+        let name = format!("riftpipe-late-{}", hex32(&topic));
+        let make_holder = Function::new_with_args(
+            "name",
+            r#"
+            const frame = document.createElement('iframe');
+            document.body.append(frame);
+            const acquire = frame.contentWindow.eval(`name => new Promise(held => {
+                navigator.locks.request(name, () => {
+                    held();
+                    return new Promise(() => {});
+                }).catch(() => {});
+            })`);
+            return [frame, acquire(name)];
+        "#,
+        );
+        let holder: Array = make_holder
+            .call1(&JsValue::NULL, &name.clone().into())
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        JsFuture::from(Promise::resolve(&holder.get(1)))
+            .await
+            .unwrap();
+        let frame = holder.get(0);
+
+        let writer = cache.agent().to_owned();
+        stop_after(topic, CARD, TextBarrier::Planned);
+        let expected = with_recovery_lock(topic, move |lock| async move {
+            assert!(matches!(
+                lock.resume_text_locked(
+                    device,
+                    &writer,
+                    CARD,
+                    TextInput::Admitted {
+                        message: incoming,
+                        defer_conflicts: false,
+                        resync_cache: None,
+                    },
+                    true
+                )
+                .await,
+                TextOutcome::Blocked(_)
+            ));
+            let pending = lock.load_or_new(device).await?;
+            assert!(!pending.text_intents()[CARD].undo().is_empty());
+            Ok(pending.text_intents()[CARD].initial().clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            opfs::read_record_checked(&topic, CARD).await,
+            Lookup::Missing
+        );
+
+        let (requested, queued) = futures_channel::oneshot::channel();
+        LATE_LOCK_REQUESTED.with(|listener| listener.replace(Some((name, requested))));
+        let close = async {
+            queued.await.unwrap();
+            assert_eq!(
+                LATE_LOCKS.with(|locks| locks.borrow().get(&topic).copied()),
+                Some(false)
+            );
+            // No release callback: tearing down the browsing context releases its lifetime lock.
+            Function::new_with_args("frame", "frame.remove()")
+                .call1(&JsValue::NULL, &frame)
+                .unwrap();
+        };
+        let (grant, ()) = futures_util::join!(acquire_late_lock(topic), close);
+        assert_eq!(grant, Some(LateLockGrant::AfterWait));
+        let waiter = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
+        waiter.lane.clone().retry().await;
+        assert_eq!(
+            opfs::read_record_checked(&topic, CARD).await,
+            Lookup::Found(expected)
+        );
+        assert!(waiter.drain().iter().any(contains_card));
+    }
+
+    #[wasm_bindgen_test]
     async fn recovery_web_read_masks_an_uninstalled_empty_create() {
         let (topic, seed, cache, incoming) = fixture(false, true).await;
         let old = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
