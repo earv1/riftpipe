@@ -2228,6 +2228,7 @@ impl Syncer {
             return Err("invalid recovery text path".into());
         }
         let original = self.durable(path);
+        let tracked = original.is_some() || self.past.contains_key(path) || self.superseded.contains_key(path);
         let agent = if matches!(input, DraftTextInput::LocalSnapshot(_) | DraftTextInput::SavedSnapshot(_))
             && self.tombs.contains_key(path)
         {
@@ -2244,7 +2245,10 @@ impl Syncer {
             VisibleBase::Present { .. } => {
                 scratch.visible_doc_frontier(path, &visible)?;
             }
-            VisibleBase::Missing | VisibleBase::EmptyUntracked if scratch.docs.contains_key(path) => {
+            VisibleBase::EmptyUntracked if tracked => {
+                return Err("an untracked empty file cannot cover committed text or tomb history".into());
+            }
+            VisibleBase::Missing if scratch.docs.contains_key(path) => {
                 return Err("live text record has no proven installed checkout".into());
             }
             _ => {}
@@ -2328,6 +2332,9 @@ impl Syncer {
             }
             DraftTextInput::LocalSnapshot(text) | DraftTextInput::SavedSnapshot(text) => {
                 if text.is_empty() && !matches!(visible, VisibleBase::Present { .. }) {
+                    if tracked {
+                        return Err("an untracked empty save cannot replace committed tomb history".into());
+                    }
                     return Ok(
                         if matches!(input, DraftTextInput::LocalSnapshot(_)) && matches!(visible, VisibleBase::Missing)
                         {
@@ -2343,6 +2350,9 @@ impl Syncer {
                 }
             }
             DraftTextInput::LocalDelete | DraftTextInput::SavedDelete => {
+                if matches!(input, DraftTextInput::LocalDelete) && matches!(visible, VisibleBase::EmptyUntracked) {
+                    return Ok(TextDraft::RemoveUntrackedEmpty);
+                }
                 scratch.apply_recovery_delete(path, &visible)?;
                 if matches!(input, DraftTextInput::SavedDelete) {
                     visible = VisibleBase::Missing;

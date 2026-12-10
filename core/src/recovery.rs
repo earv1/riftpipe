@@ -21,9 +21,11 @@
 //! batch); unrelated deltas still follow normal tomb rules. Drop the hint on an incompatible
 //! delta, a newer delete/tomb, restart, or takeover. Resync fetches Restore and full state via
 //! `current_path_reply` (request it on release if the unrelated delta was journaled); never
-//! publish a draft or drop a live tomb on the hint alone. `EmptyUntracked` is only a checked, visible zero-byte file with no
-//! text history. A local create can produce `CreateUntrackedEmpty`: fence the explicit empty
-//! save without a .rec or publishable ops. Typing at that base inserts, never deletes unseen text.
+//! publish a draft or drop a live tomb on the hint alone.
+//!
+//! `EmptyUntracked` is a checked zero-byte file with neither a committed record nor tomb history.
+//! Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as file-only operations: no record,
+//! journal, or publishable ops. Typing at that base inserts, never deletes unseen text.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -719,6 +721,8 @@ pub enum TextDraft {
     },
     /// No CRDT state, so an explicit zero-byte app create needs only the operation fence.
     CreateUntrackedEmpty,
+    /// Explicit removal of a checked zero-byte file with no record or tomb history. No wire delete.
+    RemoveUntrackedEmpty,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1521,12 +1525,44 @@ mod planning_tests {
     }
 
     #[test]
+    fn recovery_untracked_empty_cannot_cover_a_tombstone() {
+        let mut r = Syncer::new("admin");
+        r.local_text(PATH, "x").unwrap();
+        let Some(SyncMsg::Delete { ids, .. }) = r.local_delete(PATH) else {
+            panic!("expected a tomb");
+        };
+        let tomb = r.durable(PATH).unwrap();
+        let cuts = BTreeMap::new();
+        assert!(
+            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err(),
+            "a tracked tombstone cannot be covered by a file-only empty create"
+        );
+        assert!(r
+            .draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::StartupScan, &cuts, false, ID)
+            .is_err());
+        assert_eq!(r.durable(PATH).as_ref(), Some(&tomb));
+
+        // A legacy standalone Restore can leave tomb history without a live or deleted record.
+        r.receive(SyncMsg::Restore { path: PATH.into(), ids });
+        assert!(r.durable(PATH).is_none());
+        assert!(r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err());
+    }
+
+    #[test]
     fn recovery_untracked_empty_is_not_absence_or_a_guessed_checkout() {
         let mut r = Syncer::new("admin");
         let cuts = BTreeMap::new();
         assert!(matches!(
             r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, true, ID).unwrap(),
             TextDraft::CreateUntrackedEmpty
+        ));
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::LocalDelete, &cuts, true, ID).unwrap(),
+            TextDraft::RemoveUntrackedEmpty
+        ));
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::SavedDelete, &cuts, true, ID).unwrap(),
+            TextDraft::Unchanged { replies } if replies.is_empty()
         ));
         assert!(r.durable(PATH).is_none());
         let typed = planned(
