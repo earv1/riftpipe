@@ -135,6 +135,33 @@ pub(super) fn tree_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
     Ok(full)
 }
 
+pub(super) fn resembles_text_path(path: &str) -> bool {
+    path.as_bytes().last_chunk::<3>().is_some_and(|ext| ext.eq_ignore_ascii_case(b".md"))
+}
+
+fn same_folded_path(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
+}
+
+/// Case variants of a held path aren't independent checkouts. Also ask the filesystem
+/// when both exist: its Unicode case/normalization rules may differ from Rust's.
+pub(super) fn checkout_alias(root: &Path, candidate: &str, held: &str) -> bool {
+    candidate != held && resembles_text_path(candidate)
+        && (same_folded_path(candidate, held) || same_file(&root.join(candidate), &root.join(held)))
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &Path, _: &Path) -> bool { false }
+
 pub(super) fn read_text(path: &Path) -> Lookup<String> {
     read_checked(path, |p| fs::read_to_string(p))
 }
@@ -210,8 +237,11 @@ pub(super) struct CommittedText {
 
 impl TextRecovery {
     pub(super) fn blocks(&self, path: &str) -> bool {
-        (self.unknown && valid_text_path(path)) || self.reserved.contains(path) || self.blocked.contains(path)
-            || self.drafts.contains_key(path)
+        resembles_text_path(path) && (self.unknown || self.held_paths().any(|held| same_folded_path(path, held)))
+    }
+
+    pub(super) fn held_paths(&self) -> impl Iterator<Item = &String> {
+        self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys())
     }
 
     pub(super) fn checkpoint(&mut self, path: &str, barrier: Barrier) -> io::Result<()> {

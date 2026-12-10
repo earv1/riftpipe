@@ -1445,6 +1445,11 @@ impl TreePeer {
     /// is several patches. Drivers send all of them.
     pub(crate) fn local_changes(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
         let Some(rel) = rel_of(path, dir) else { return Vec::new() };
+        if self.held_checkout_alias(dir, &rel)
+            || (self.text.unknown && !is_text_path(&rel) && recovery::resembles_text_path(&rel))
+        {
+            return Vec::new();
+        }
         if is_text_path(&rel) {
             return if valid_text_path(&rel) { self.local_text_change(dir, &rel) } else { Vec::new() };
         }
@@ -1582,6 +1587,11 @@ impl TreePeer {
                 Err(e)
             }
         }
+    }
+
+    fn held_checkout_alias(&self, dir: &Path, path: &str) -> bool {
+        !escapes(path) && !hidden(path)
+            && self.text.held_paths().any(|held| recovery::checkout_alias(dir, path, held))
     }
 
     fn publishable(&self, msg: SyncMsg) -> Option<SyncMsg> {
@@ -1876,7 +1886,13 @@ impl TreePeer {
     /// later apply. Returns the replies to send back out.
     pub(crate) fn apply_and_persist(&mut self, msg: SyncMsg, dir: &Path) -> Vec<SyncMsg> {
         let target = msg.path().map(str::to_owned);
+        // Check before retrying: a successful redo could release the original name
+        // during this call, but this alias was not a separate checkout on arrival.
+        let alias = target.as_deref().is_some_and(|p| self.held_checkout_alias(dir, p));
         let mut replies = self.retry_tick(dir, target.as_deref().filter(|p| is_text_path(p)));
+        if alias || target.as_deref().is_some_and(|p| self.held_checkout_alias(dir, p)) {
+            return replies;
+        }
         if let Some(path) = target.as_deref().filter(|p| is_text_path(p)) {
             if valid_text_path(path) {
                 match msg {
@@ -1981,7 +1997,9 @@ impl TreePeer {
         }
         let retry: HashSet<_> = self.failed_writes.iter().chain(self.failed_removes.iter()).cloned().collect();
         for path in retry {
-            if !is_text_path(&path) {
+            if !is_text_path(&path) && !self.held_checkout_alias(dir, &path)
+                && !(self.text.unknown && recovery::resembles_text_path(&path))
+            {
                 self.failed_writes.remove(&path);
                 self.failed_removes.remove(&path);
                 out.extend(self.retry_current_write(dir, path));
@@ -2330,6 +2348,13 @@ impl TreePeer {
         let now = now_ms();
         for p in files {
             let Some(rel) = rel_of(&p, dir) else { continue };
+            if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
+                || self.held_checkout_alias(dir, &rel)
+                || (self.text.unknown && recovery::resembles_text_path(&rel))
+            {
+                recs.remove(&rel);
+                continue;
+            }
             if is_text_path(&rel) {
                 recs.remove(&rel);
                 if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
@@ -2363,6 +2388,12 @@ impl TreePeer {
         let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
         rest.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, rec) in rest {
+            if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
+                || self.held_checkout_alias(dir, &rel)
+                || (self.text.unknown && recovery::resembles_text_path(&rel))
+            {
+                continue;
+            }
             if is_text_path(&rel) {
                 if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
                     self.retry_or_observe_text(dir, &rel, true);
@@ -5641,6 +5672,31 @@ mod tests {
             assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.contains_key("card.md"));
             for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
         }
+    }
+
+    #[test]
+    fn recovery_native_case_alias_cannot_publish_projected_candidate() {
+        let d = dir("case-alias-gate");
+        let mut peer = TreePeer::new();
+        let original = d.join("Card.md");
+        std::fs::write(&original, "unpublished\n").unwrap();
+        peer.text.faults.insert(("Card.md".into(), Barrier::Projected));
+        assert!(peer.local_changes(&original, &d).is_empty());
+        assert!(peer.text_busy("Card.md"));
+        for alias in ["card.md", "card.MD"] {
+            let file = d.join(alias);
+            if !file.exists() {
+                // On case-sensitive NAS reproduce the same inode reached through a second name.
+                std::fs::hard_link(&original, &file).unwrap();
+            }
+            assert!(peer.local_changes(&file, &d).is_empty(), "alias {alias} must not read or publish candidate bytes");
+            assert!(!record_path(&peer.records_dir(&d), alias).exists());
+            assert!(peer.publishable(lww(alias, b"unpublished\n")).is_none());
+        }
+        peer.text.faults.insert(("Card.md".into(), Barrier::Finish));
+        assert!(peer.apply_and_persist(lww("card.MD", b"replace"), &d).is_empty());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "unpublished\n");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     fn founder_records(d: &Path) -> PathBuf {
