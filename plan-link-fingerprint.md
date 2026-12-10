@@ -101,6 +101,9 @@ The redaction changes to `card-links.mjs` supersede the earlier edit restriction
 follow-up, run UNIT-SRC, UNIT-CLI, and the `link-fingerprint`, `card-links`, and `board-list` smoke specs serially on
 NAS (`HAL_TARGET=nas`), retry a queue timeout (75), then push the feature branch without a PR or merge.
 
+An invite route checks that it is still current after each asynchronous step, including returning from Add Board.
+Back during that dialog, followed by Cancel, leaves the newer route in charge of validating and opening a card.
+
 ## Rules for every worker (read first)
 
 - **Build and test on hal only, never on the laptop.** Every check runs in slot `link-fingerprint` at low priority:

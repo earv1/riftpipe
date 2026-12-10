@@ -273,6 +273,31 @@ try {
     if (listed.join() !== "b:alpha") throw new Error(`a cancelled link was added: ${listed.join()}`);
   });
 
+  await step("13b Back during Add Board then Cancel rejects the actual route, not the invite's cached route", async () => {
+    const secret = crypto.randomUUID().replaceAll("-", "").repeat(2);
+    const invite = secret + ticket.slice(64, 128) + "00";
+    secrets.push({ ticket: invite, secret });
+    await a.goto(`${base}?b=alpha`, { waitUntil: "load" });
+    await hasTitle(a, "c1"); // The malformed card link below names a real card in the live board.
+    await a.evaluate(({ id, invite }) => {
+      // Two same-document entries, as left by an old tab. Only the app's history writes are under test.
+      History.prototype.pushState.call(history, null, "", `?b=alpha&fp=&card=${id}`);
+      const oldURL = location.href;
+      History.prototype.pushState.call(history, null, "", `?b=alpha#${invite}`);
+      dispatchEvent(new HashChangeEvent("hashchange", { oldURL, newURL: location.href }));
+    }, { id: cardId, invite });
+    await a.waitForSelector(".add-board-dialog", { timeout: TIMEOUT });
+    await a.goBack({ waitUntil: "commit" });
+    await a.waitForURL((url) => url.searchParams.has("fp") && !url.hash, { timeout: TIMEOUT });
+    await a.locator(".add-board-cancel").click();
+    await a.waitForSelector(".missing-board, .drawer", { timeout: TIMEOUT });
+    if (await a.locator(".drawer").count()) throw new Error("the stale invite opened the live board's card");
+    const notice = await a.locator(".missing-board span").textContent();
+    if (!notice?.includes("invalid board fingerprint")) throw new Error("Back's invalid link was not rejected");
+    if (params(a).has("card") || params(a).has("fp")) throw new Error("Back's rejected link kept card= or fp=");
+    await noSecret(a);
+  });
+
   await step("14 Back to an entry whose URL still holds a board link: the board opens, the link is dropped", async () => {
     await a.goto(`${base}?b=alpha`, { waitUntil: "load" });
     await hasTitle(a, "c1");

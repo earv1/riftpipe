@@ -135,7 +135,9 @@ const WS_BOARD = "board";
 
 /** A request to the Add-board dialog: a link and a label to start from; `resolve` (startup: a
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
-type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void };
+type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void; isCurrent?: () => boolean };
+
+type BoardRoute = { href: string; pending: boolean };
 
 type BoardLinkNotice =
   | { kind: "missing"; slug: string | null; clash: boolean }
@@ -247,7 +249,7 @@ export function App() {
   });
   // The URL's `card`, waiting for the live board to list it (on a fresh tab its cards sync in
   // after the connect). Any card opened or closed, or a board switch, drops the wait.
-  let pendingCard: CardRef | null = null;
+  let pendingCard: { card: CardRef; route: BoardRoute } | null = null;
   /** Show card `c` (null: close the drawer) and name it in the URL's `card` param: opening one is
    *  a new history entry (Back closes it); switching cards, closing, or `replace` rewrite the
    *  current entry. */
@@ -505,18 +507,21 @@ export function App() {
         requestAnimationFrame(() => setTimeout(startHistory, 0));
       }
       if (open()) setDetailTick((x) => x + 1);
-      const want = pendingCard;
-      if (want !== null && !noAccess() && board.cards.some((c) => c.key === cardKey(want.project, want.id) && !c.readonly)) {
-        pendingCard = null;
-        setOpen(want);
-      } else if (want !== null && !noAccess() && want.project === lv.slug) {
-        // A link to an archived card: the board doesn't list it; open it (read-only) if the archive does.
-        void isArchived(want.project, want.id).then((a) => {
-          if (a && pendingCard === want) {
-            pendingCard = null;
-            setOpen(want);
-          }
-        });
+      const waiting = pendingCard;
+      if (waiting !== null && isCurrentRoute(waiting.route) && !noAccess()) {
+        const { card } = waiting;
+        if (board.cards.some((c) => c.key === cardKey(card.project, card.id) && !c.readonly)) {
+          pendingCard = null;
+          setOpen(card);
+        } else if (card.project === lv.slug) {
+          // A link to an archived card: the board doesn't list it; open it (read-only) if the archive does.
+          void isArchived(card.project, card.id).then((a) => {
+            if (a && pendingCard === waiting && isCurrentRoute(waiting.route)) {
+              pendingCard = null;
+              setOpen(card);
+            }
+          });
+        }
       }
       if (!wsMode && name !== null && name !== bySlug(boardList(), lv.slug)?.name) {
         updateBoards((l) => updateEntry(l, lv.slug, { name }));
@@ -567,6 +572,13 @@ export function App() {
     return run;
   };
 
+  let currentRoute: BoardRoute | null = null;
+  const isCurrentRoute = (route: BoardRoute) => currentRoute === route && location.href === route.href;
+  const replaceRouteUrl = (route: BoardRoute, url: string) => {
+    history.replaceState(null, "", url);
+    route.href = location.href; // This attempt's own rewrite, not a new navigation.
+  };
+
   // Connect P2P to the live board by its link. Merges arrive via `watch`.
   /** The live board's link: the one it connected with, or the ticket this browser hosts it on.
    *  Null before the first connect. The Share dialog's invite is built from it. */
@@ -612,12 +624,13 @@ export function App() {
 
   /** Make listed board `slug` live over `link`: connect, note what the connect learned (a host's
    *  ticket), remember it as the last board, and show it. */
-  const goLive = async (slug: string, link: string) => {
+  const goLive = async (route: BoardRoute, slug: string, link: string) => {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return;
     setNeedFirstBoard(false);
     setLiveBoard({ slug, topic: entry.topic });
     const res = await connect(link);
+    if (!isCurrentRoute(route)) return;
     // The live link, not res.hostTicket: a relay address may have arrived since.
     const hostLink = res?.hostTicket ? (liveLink() ?? res.hostTicket) : null;
     updateBoards((l) => {
@@ -635,9 +648,9 @@ export function App() {
 
   /** `?b=<slug>` (or the All view, unless this is a fingerprint card link), replacing this
    *  entry (a `card` param stays; a link in the hash is dropped). */
-  const replaceRoute = (slug: string, fingerprintLink = false) => {
+  const replaceRoute = (route: BoardRoute, slug: string, fingerprintLink = false) => {
     const next: View = !fingerprintLink && parseView(location.search)?.kind === "all" ? { kind: "all" } : { kind: "board", project: slug };
-    history.replaceState(null, "", location.pathname + viewSearch(location.search, next));
+    replaceRouteUrl(route, location.pathname + viewSearch(location.search, next));
     setView(next);
   };
 
@@ -659,22 +672,23 @@ export function App() {
     setView(next);
     setArchiveOpen(false);
     setOpen(null);
-    return inBoardOrder(applyRoute);
+    return queueRoute();
   };
 
   // ── Add board (a link from someone else) ──
   const [addBoardReq, setAddBoardReq] = createSignal<AddBoardRequest | null>(null);
   /** The Add-board dialog, prefilled; resolves to the slug added, or null when cancelled. */
-  const askAddBoard = (link: string, slug: string) =>
+  const askAddBoard = (route: BoardRoute, link: string, slug: string) =>
     new Promise<string | null>((resolve) => {
       setBoard("loaded", true); // the dialog shows over the (empty) page, not the loading screen
-      setAddBoardReq({ link, slug, resolve });
+      setAddBoardReq({ link, slug, resolve, isCurrent: () => isCurrentRoute(route) });
     });
   /** Put the board `link` names on the list as `slug`. Returns the error to show, or null. A board
    *  already on the list returns `{ known }`. */
-  const addBoardFromLink = async (link: string, slug: string): Promise<{ error: string; known?: string } | null> => {
+  const addBoardFromLink = async (link: string, slug: string, isCurrent?: () => boolean): Promise<AddBoardResult> => {
     const ticket = link.slice(link.lastIndexOf("#") + 1).trim();
     const topic = ticket ? await linkTopic(ticket) : null;
+    if (isCurrent?.() === false) return { error: "The board invite is no longer current." };
     if (topic === null) return { error: "that isn't a board link" };
     const known = byTopic(loadList(secretKV()), topic);
     if (known) return { error: `this board is already here as “${known.slug}”`, known: known.slug };
@@ -729,7 +743,7 @@ export function App() {
   });
 
   /** Reject a card link without opening a board or leaving its card in the URL. */
-  const rejectCardLink = (notice: BoardLinkNotice): "blocked" => {
+  const rejectCardLink = (route: BoardRoute, notice: BoardLinkNotice): "blocked" => {
     setBoardLinkNotice(notice);
     const q = new URLSearchParams(filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
     q.delete("b");
@@ -740,7 +754,7 @@ export function App() {
       else q.set("b", current.slug);
     }
     const search = q.toString();
-    history.replaceState(null, "", location.pathname + (search ? `?${search}` : ""));
+    replaceRouteUrl(route, location.pathname + (search ? `?${search}` : ""));
     filterFromUrl();
     if (!current) {
       setView({ kind: "board", project: "" });
@@ -756,38 +770,45 @@ export function App() {
    *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` (and `fp=`, which wins) this
    *  list lacks shows a message, and the last board opens instead (without the URL's card).
    *  An ambiguous or malformed fingerprint blocks the card link without opening a board. */
-  const resolveStart = async (): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
+  const resolveStart = async (route: BoardRoute): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
     setBoardList(list);
     const fp = linkFingerprint(location.search);
-    if (fp.kind === "invalid") return rejectCardLink({ kind: "invalid" });
+    if (fp.kind === "invalid") return rejectCardLink(route, { kind: "invalid" });
     const hash = location.hash.slice(1);
     if (hash && fp.kind === "absent") {
       const topic = await linkTopic(hash);
+      if (!isCurrentRoute(route)) return "blocked";
       if (topic === null) {
         console.warn("the URL's #… isn't a board link; ignoring it");
-        history.replaceState(null, "", location.pathname + location.search);
+        replaceRouteUrl(route, location.pathname + location.search);
       } else {
         const known = byTopic(list, topic);
         if (known) {
           // A joined board's newer link (another peer's address) replaces the stored one, so a
           // reload and the switcher use it too. A board this device hosts keeps its own link.
           if (!known.hosted && known.link !== hash) updateBoards((l) => updateEntry(l, known.slug, { link: hash }));
-          replaceRoute(known.slug);
+          replaceRoute(route, known.slug);
           return { slug: known.slug, link: hash };
         }
         let slug: string | null = proposedSlug(location.search, topic);
-        if (bySlug(list, slug)) slug = await askAddBoard(hash, freeSlug(list, slug));
-        else {
-          const err = await addBoardFromLink(hash, slug);
-          if (err) slug = await askAddBoard(hash, freeSlug(loadList(kv), slug));
+        if (bySlug(list, slug)) {
+          slug = await askAddBoard(route, hash, freeSlug(list, slug));
+          if (!isCurrentRoute(route)) return "blocked";
+        } else {
+          const err = await addBoardFromLink(hash, slug, () => isCurrentRoute(route));
+          if (!isCurrentRoute(route)) return "blocked";
+          if (err) {
+            slug = await askAddBoard(route, hash, freeSlug(loadList(kv), slug));
+            if (!isCurrentRoute(route)) return "blocked";
+          }
         }
         if (slug !== null) {
-          replaceRoute(slug);
+          replaceRoute(route, slug);
           return { slug, link: hash };
         }
-        history.replaceState(null, "", location.pathname + location.search); // cancelled: no link
+        replaceRouteUrl(route, location.pathname + location.search); // cancelled: no link
       }
     }
     const v = parseView(location.search);
@@ -799,23 +820,23 @@ export function App() {
     if (fromUrl?.kind === "ambiguous") {
       const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
         .map((b) => b.name ? `${b.name} (${b.slug})` : b.slug);
-      return rejectCardLink({ kind: "ambiguous", candidates });
+      return rejectCardLink(route, { kind: "ambiguous", candidates });
     }
     const named = fromUrl?.kind === "matched" ? fromUrl.entry : null;
     if (fromUrl?.kind === "missing") {
       const notice = { kind: "missing", slug, clash: fromUrl.clash } as const;
-      if (slug === null) return rejectCardLink(notice);
+      if (slug === null) return rejectCardLink(route, notice);
       setBoardLinkNotice(notice);
       // The last board opens instead, without the URL's card, fingerprint or view filter: they were the missing board's.
       const q = new URLSearchParams(location.search);
       if (q.has("card") || q.has(BOARD_FP_PARAM) || isFilterActive(parseFilterParams(location.search))) {
-        history.replaceState(null, "", location.pathname + filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
+        replaceRouteUrl(route, location.pathname + filterSearch(withoutFingerprint(cardSearch(location.search, null)), NO_FILTER));
         filterFromUrl();
       }
     }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
     if (target) {
-      replaceRoute(target.slug, fp.kind === "valid");
+      replaceRoute(route, target.slug, fp.kind === "valid");
       return { slug: target.slug, link: target.link };
     }
     if (hostsOwnBoard()) return "host";
@@ -824,9 +845,11 @@ export function App() {
 
   /** A pre-upgrade browser's own hosted board: connect as before (an empty link hosts it), then
    *  put it on the list. */
-  const openOwnBoard = async () => {
+  const openOwnBoard = async (route: BoardRoute) => {
     const ticket = (await connect(""))?.hostTicket ?? "";
+    if (!isCurrentRoute(route)) return;
     const topic = ticket ? await linkTopic(ticket) : null;
+    if (!isCurrentRoute(route)) return;
     if (topic === null) {
       setStartError("This browser's board couldn't be opened (offline?) — reload to try again.");
       setBoard("loaded", true);
@@ -837,23 +860,23 @@ export function App() {
     const slug = known?.slug ?? freeSlug(loadList(kv), "my-board");
     const link = liveLink() || ticket; // a relay address may have arrived since the connect
     if (!known) updateBoards((l) => addEntry(l, { slug, topic, link, hosted: true, name: null }));
-    replaceRoute(slug);
-    awaitUrlCard(slug);
-    await goLive(slug, link);
+    replaceRoute(route, slug);
+    awaitUrlCard(route, slug);
+    await goLive(route, slug, link);
   };
 
   /** Open the URL's card once live board `slug` lists it. A `card` naming another board, or
    *  malformed, is dropped from the URL; one the board doesn't list (yet) just never opens. */
-  const awaitUrlCard = (slug: string) => {
+  const awaitUrlCard = (route: BoardRoute, slug: string) => {
     const c = parseCardParam(location.search);
-    pendingCard = c !== null && c.project === slug ? c : null;
+    pendingCard = c !== null && c.project === slug ? { card: c, route } : null;
     if (pendingCard === null && new URLSearchParams(location.search).has("card")) {
-      history.replaceState(null, "", location.pathname + cardSearch(location.search, null) + keptHash());
+      replaceRouteUrl(route, location.pathname + cardSearch(location.search, null) + keptHash());
     }
   };
 
   /** Open the board the URL names (startup, back/forward, a pasted link), and its card. */
-  const applyRoute = async () => {
+  const applyRoute = async (route: BoardRoute) => {
     setArchiveOpen(parseArchiveParam(location.search));
     setOpen(null);
     pendingCard = null;
@@ -861,17 +884,18 @@ export function App() {
     if (wsMode) {
       setView({ kind: "board", project: WS_BOARD });
       setLiveBoard({ slug: WS_BOARD, topic: boardId() });
-      awaitUrlCard(WS_BOARD);
+      awaitUrlCard(route, WS_BOARD);
       await connect(location.hash.slice(1));
+      if (!isCurrentRoute(route)) return;
       setLiveReady(true);
       setMesh(meshStatus());
       void refreshQuarantine();
       await refresh();
       return;
     }
-    const start = await resolveStart();
-    if (start === "blocked") return;
-    if (start === "host") return openOwnBoard();
+    const start = await resolveStart(route);
+    if (!isCurrentRoute(route) || start === "blocked") return;
+    if (start === "host") return openOwnBoard(route);
     if (start === null) {
       if (liveBoard() === null) {
         setNeedFirstBoard(true);
@@ -879,17 +903,28 @@ export function App() {
       }
       return;
     }
-    awaitUrlCard(start.slug);
-    await goLive(start.slug, start.link);
+    awaitUrlCard(route, start.slug);
+    await goLive(route, start.slug, start.link);
   };
-  // Popstate and hashchange can both fire for one navigation. Don't route again after the first
-  // handler rewrote the URL (in particular, don't resolve a rejected card link by its cleaned URL).
-  const onRoute = () => {
+  const queueRoute = () => {
     const href = location.href;
+    // Back can emit both popstate and hashchange for the same route.
+    if (currentRoute?.pending && currentRoute.href === href) return boardChain.then(() => {});
+    const route: BoardRoute = { href, pending: true };
+    currentRoute = route;
+    return inBoardOrder(async () => {
+      try {
+        if (isCurrentRoute(route)) await applyRoute(route);
+      } finally {
+        route.pending = false;
+      }
+    });
+  };
+  const onRoute = (event?: Event) => {
+    // A delayed hashchange may arrive after popstate already normalized the address bar.
+    if (event instanceof HashChangeEvent && event.newURL !== location.href) return;
     filterFromUrl(); // Back/Forward or a pasted link: the filter that entry's URL holds
-    void inBoardOrder(async () => {
-      if (location.href === href) await applyRoute();
-    }).catch(() => {});
+    void queueRoute().catch(() => {});
   };
 
   onMount(() => {
@@ -1374,31 +1409,33 @@ export function App() {
           </div>
         </>
       </Show>
-      <Show when={addBoardReq()}>
-        {(req) => (
-          <AddBoardDialog
-            request={req()}
-            add={addBoardFromLink}
-            propose={proposedLabel}
-            onAdded={(slug) => {
-              const { resolve } = req(); // read before clearing: the <Show> drops `req` with it
-              setAddBoardReq(null);
-              if (resolve) resolve(slug);
-              else void switchBoard(slug);
-            }}
-            onSwitch={(slug) => {
-              const { resolve } = req();
-              setAddBoardReq(null);
-              resolve?.(null);
-              void switchBoard(slug);
-            }}
-            onCancel={() => {
-              const { resolve } = req();
-              setAddBoardReq(null);
-              resolve?.(null);
-            }}
-          />
-        )}
+      <Show when={addBoardReq()} keyed>
+        {(req) => {
+          const isCurrent = () => addBoardReq() === req && req.isCurrent?.() !== false;
+          const cancel = () => {
+            setAddBoardReq(null);
+            req.resolve?.(null);
+          };
+          return (
+            <AddBoardDialog
+              request={req}
+              isCurrent={isCurrent}
+              add={(link, slug) => addBoardFromLink(link, slug, isCurrent)}
+              propose={proposedLabel}
+              onAdded={(slug) => {
+                setAddBoardReq(null);
+                if (req.resolve) req.resolve(slug);
+                else void switchBoard(slug);
+              }}
+              onSwitch={(slug) => {
+                const current = isCurrent();
+                cancel();
+                if (current) void switchBoard(slug);
+              }}
+              onCancel={cancel}
+            />
+          );
+        }}
       </Show>
       <Show when={liveBoard() !== null}>
         <div classList={{ "auth-bar": true, "with-activity": showActivity() }}>
@@ -2101,6 +2138,7 @@ type AddBoardResult = { error: string; known?: string } | null;
 /** The Add-board dialog: a link and this device's label for it (proposed from the link). */
 function AddBoardDialog(props: {
   request: AddBoardRequest;
+  isCurrent: () => boolean;
   add: (link: string, slug: string) => Promise<AddBoardResult>;
   propose: (link: string) => Promise<string>;
   onAdded: (slug: string) => void;
@@ -2118,12 +2156,13 @@ function AddBoardDialog(props: {
     setKnown(null);
     if (labelEdited) return;
     const proposed = await props.propose(v);
-    if (link() === v && !labelEdited) setSlug(proposed);
+    if (props.isCurrent() && link() === v && !labelEdited) setSlug(proposed);
   };
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
     const label = slug().trim();
     const err = await props.add(link(), label);
+    if (!props.isCurrent()) return;
     if (err) {
       setError(err.error);
       setKnown(err.known ?? null);
