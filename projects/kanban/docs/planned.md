@@ -133,6 +133,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   a small dot until it is opened. What this device has seen is kept per board
   in localStorage (`riftboard:seen:<topic>`): never synced, and a first visit
   starts clean (`src/seen.ts`, `e2e/card-seen.mjs`).
+- **Who is on a Doing card:** a card in a Doing column shows who picked it
+  up (the author of its newest comment starting `started:`) and how long
+  since they last wrote to it: the newest of their comments on the card and
+  the card's history events carrying their name (the CLI's `author`). Read
+  from what agents already write; no new fields (`src/worker.ts`,
+  `e2e/card-worker.mjs`).
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and

@@ -6,6 +6,7 @@ multi-board
 tags
 board-search
 card-seen
+card-worker
 assignee
 artifact-links
 subtasks

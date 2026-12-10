@@ -21,6 +21,7 @@ import {
   lastChangeByCard,
   staleness,
   absoluteTime,
+  relativeTime,
   listQuarantine,
   restoreQuarantine,
   boardId,
@@ -68,6 +69,7 @@ import {
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
 import { isChanged, lastChangeByOthers, loadSeen, markSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
+import { isDoingColumn, lastActivity } from "./worker.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
@@ -1421,6 +1423,17 @@ export function App() {
                       >
                         {card.title}
                       </span>
+                      <Show when={isDoingColumn(card.column) ? card.worker : undefined}>
+                        {(w) => {
+                          const last = () => lastActivity(w(), card.id, historyEvents());
+                          return (
+                            <div class="card-worker" title={`${w().who} picked this up ${absoluteTime(w().startedAt)}; last wrote to it ${absoluteTime(last())}`}>
+                              <span class="worker-chip"><span class="visually-hidden">On it: </span>{w().who}</span>
+                              <span class="worker-age"><span class="visually-hidden">last wrote </span>{relativeTime(last(), historyNow())}</span>
+                            </div>
+                          );
+                        }}
+                      </Show>
                       <Show when={card.subtasks.total > 0 || staleOf(card)}>
                         <div class="card-meta">
                           <Show when={card.subtasks.total > 0}>
