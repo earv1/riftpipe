@@ -228,7 +228,7 @@ function parseArgs(argv: string[]): { flags: Flags; positional: string[] } | { u
 class UsageError extends Error {}
 
 /** Commands that write a board (`rest[0]` is the board); each ends with a sync line on stderr.
- *  `subtask` writes only with an action; `archive` is the archive branch's command. */
+ *  `subtask` writes only with an action. */
 const WRITE_COMMANDS = new Set(["create", "edit", "move", "done", "reopen", "tag", "untag", "comment", "attach", "rename", "archive"]);
 function isWrite(command: string, rest: string[]): boolean {
   return WRITE_COMMANDS.has(command) || (command === "subtask" && rest[2] !== undefined);
@@ -444,6 +444,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
     if (detail.attachments.length) io.out(`attachments: ${detail.attachments.map((a) => a.name).join(", ")}`);
   };
 
+  // A write command that turned out to change nothing (`archive` with an empty Done column): no sync line.
+  let wroteNothing = false;
   try {
     const code = await (async (): Promise<number> => {
       switch (command) {
@@ -742,7 +744,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
           await checkBoard(boardSlug);
           await board.backfillBoardName(boardSlug);
           const archived = id ? [await board.archiveCard(boardSlug, id)] : await board.archiveDone(boardSlug);
-          if (archived.length === 0 && !flags.json) io.out(`nothing to archive: ${boardSlug}'s Done column is empty`);
+          wroteNothing = archived.length === 0;
+          if (wroteNothing && !flags.json) io.out(`nothing to archive: ${boardSlug}'s Done column is empty`);
           for (const c of archived) {
             io.out(flags.json ? JSON.stringify({ board: boardSlug, id: c.id, title: c.title, archivedAt: c.archivedAt }) : `archived ${boardSlug}/${c.id}  ${c.title}`);
           }
@@ -764,7 +767,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
       }
     })();
     await board.flushPendingEdits();
-    if (code === 0 && isWrite(command, rest)) {
+    if (code === 0 && isWrite(command, rest) && !wroteNothing) {
       try {
         io.err(syncLine(await syncReport(rest[0], Math.floor(Date.now() / 1000))));
       } catch (e) {

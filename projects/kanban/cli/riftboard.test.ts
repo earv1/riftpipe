@@ -1051,6 +1051,23 @@ Deno.test("riftboard write — running peer with no neighbor, or held edits: war
   });
 });
 
+Deno.test("riftboard archive — a sync line when it moved cards, none when there was nothing to archive", async () => {
+  await withFixture(async ({ dir }) => {
+    const lock = await fakePeer(dir, "alpha", { state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: null });
+    try {
+      const archived = await runCli(dir, ["archive", "alpha", "--author", "agent-1"]);
+      assert.equal(archived.code, 0);
+      assert.deepEqual(archived.err, ["sync: connected to 1 peer; this edit goes out now"]);
+      const empty = await runCli(dir, ["archive", "alpha", "--author", "agent-1"]);
+      assert.equal(empty.code, 0);
+      assert.deepEqual(empty.out, ["nothing to archive: alpha's Done column is empty"]);
+      assert.deepEqual(empty.err, [], "nothing written: no sync line");
+    } finally {
+      lock.close();
+    }
+  });
+});
+
 Deno.test("riftboard write — a peer syncing the whole boards folder counts (parent dir)", async () => {
   await withFixture(async ({ dir, ids }) => {
     await Deno.writeTextFile(`${dir}/.riftpipe-sync.json`, JSON.stringify({ state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: null }));
