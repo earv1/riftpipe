@@ -60,8 +60,13 @@ export function parseBoardList(text: string): ListedBoard[] {
   return out;
 }
 
-/** $RIFTPIPE_CONFIG_DIR, else ($XDG_CONFIG_HOME ?? $HOME/.config)/riftpipe — plus /boards.toml. */
+/** riftpipe's config dir (as `boards::list::config_dir`): $RIFTPIPE_CONFIG_DIR, else
+ *  ($XDG_CONFIG_HOME ?? $HOME/.config)/riftpipe. */
+export function riftpipeConfigDir(env: Record<string, string | undefined>): string {
+  return env.RIFTPIPE_CONFIG_DIR || `${env.XDG_CONFIG_HOME || `${env.HOME ?? "."}/.config`}/riftpipe`;
+}
+
+/** riftpipeConfigDir + /boards.toml. */
 export function boardListPath(env: Record<string, string | undefined>): string {
-  const cfg = env.RIFTPIPE_CONFIG_DIR || `${env.XDG_CONFIG_HOME || `${env.HOME ?? "."}/.config`}/riftpipe`;
-  return `${cfg}/boards.toml`;
+  return `${riftpipeConfigDir(env)}/boards.toml`;
 }
