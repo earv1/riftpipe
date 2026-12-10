@@ -81,7 +81,7 @@ fn image_record(path: &str, i: u32, deleted: bool) -> (DurablePath, Vec<u8>) {
 }
 
 /// Restoring N live and N deleted screenshots keeps about their record size resident. Holding
-/// each tile's raw pixels (16 KiB per 64×64 tile) cost ~30× the records here, and ~465 MiB on the
+/// each tile's raw pixels (16 KiB per 64×64 tile) cost ~70× the records here, and ~445 MiB on the
 /// live board's 66 images.
 #[test]
 fn restored_images_and_image_tombstones_hold_about_their_record_size() {

@@ -144,7 +144,7 @@ const MAX_TILE_COORD: u16 = (MAX_SIDE / TILE) as u16;
 /// replaced them — a local snapshot still carrying one of them is stale, not an edit.
 ///
 /// The raw pixels aren't kept: 16 KiB per tile against a few hundred bytes of PNG for a typical
-/// screenshot tile, so holding them made a board's images cost ~20× their stored size in memory
+/// screenshot tile, so holding them made a board's images cost ~30× their stored size in memory
 /// (riftpipe tk_787d862a). [`Tile::px`] decodes them when an edit or a render needs them.
 #[derive(Clone, Debug, PartialEq)]
 struct Tile {
