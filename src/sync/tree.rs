@@ -1557,6 +1557,10 @@ impl TreePeer {
     }
 
     fn text_state(&mut self, dir: &Path) -> std::io::Result<RecoveryState> {
+        if self.recovery_auth_blocked {
+            self.request_rescan();
+            return Err(recovery::storage_error("waiting for prepared revoke to resolve"));
+        }
         let state = (|| {
             self.lock_late(dir)?;
             self.load_recovery(dir)
@@ -1603,6 +1607,26 @@ impl TreePeer {
     }
 
     fn retry_text(&mut self, dir: &Path, path: &str, state: &mut RecoveryState) -> std::io::Result<Vec<SyncMsg>> {
+        loop {
+            if !self.install_text_intent(dir, path, state)? {
+                return Ok(Vec::new());
+            }
+            // A revoke can snapshot the old committed view while this merge is
+            // blocked. Redo the immutable intent, but keep it reserved until the
+            // installed history also satisfies the currently active cuts.
+            if state.cuts().is_empty() {
+                break;
+            }
+            let visible = self.syncer.committed_text_base(path);
+            let TextDraft::Planned(next) = self.plan_text(path, state, visible, DraftTextInput::StartupScan)? else {
+                break;
+            };
+            self.text.drafts.insert(path.into(), *next);
+        }
+        Ok(self.release_text(path, self.syncer.current_path_reply(path)))
+    }
+
+    fn install_text_intent(&mut self, dir: &Path, path: &str, state: &mut RecoveryState) -> std::io::Result<bool> {
         let records = self.records_dir(dir);
         let record = record_path(&records, path);
         let full = recovery::tree_path(dir, path)?;
@@ -1613,7 +1637,7 @@ impl TreePeer {
                 self.text.drafts.remove(path);
                 self.text.deferred.insert(path.into());
                 self.text.follow_up.insert(path.into());
-                return Ok(Vec::new());
+                return Ok(false);
             }
             state.plan(draft.clone()).map_err(recovery::storage_error)?;
             self.text.checkpoint(path, Barrier::WriteIntent)?;
@@ -1645,7 +1669,7 @@ impl TreePeer {
             self.hydrate_text(dir, path, true)?;
             self.text.follow_up.insert(path.into());
         }
-        Ok(self.release_text(path, self.syncer.current_path_reply(path)))
+        Ok(true)
     }
 
     fn note_installed(&mut self, path: &str, text: Option<&str>) {
@@ -1674,18 +1698,23 @@ impl TreePeer {
         }
     }
 
-    fn draft_text(
-        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
-    ) -> std::io::Result<Vec<SyncMsg>> {
+    fn plan_text(
+        &self, path: &str, state: &RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
+    ) -> std::io::Result<TextDraft> {
         // A live re-grant suppresses new plans immediately; the persisted cut is only dropped
         // after the authoritative auth write. Already durable intents still run to completion.
         let mut cuts = state.cuts().clone();
         cuts.retain(|device, _| !self.trust.is_authorized(device));
+        self.syncer.draft_text(path, visible, input, &cuts, self.identity.is_some(), rand::random())
+            .map_err(recovery::storage_error)
+    }
+
+    fn draft_text(
+        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
+    ) -> std::io::Result<Vec<SyncMsg>> {
         let inbound = matches!(input, DraftTextInput::Admitted(_) | DraftTextInput::AfterRestore { .. });
         let delete = matches!(input, DraftTextInput::Admitted(SyncMsg::Delete { .. }));
-        match self.syncer.draft_text(path, visible, input, &cuts, self.identity.is_some(), rand::random())
-            .map_err(recovery::storage_error)?
-        {
+        match self.plan_text(path, state, visible, input)? {
             TextDraft::Planned(intent) => {
                 // An accepted Delete doesn't echo, but a live result reasserts the
                 // surviving document after recording the foreign deletion it overruled.
@@ -5583,6 +5612,35 @@ mod tests {
         assert_eq!(member.epoch_held(), Some(2));
         assert!(founder.retry_revokes(&df).is_empty());
         for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_redo_checks_new_revoke_before_publication() {
+        for restart in [false, true] {
+            let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("old-intent-new-revoke");
+            let removed = revokee.device_id().unwrap();
+            for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+            founder.text.faults.insert(("card.md".into(), Barrier::Ready));
+            for msg in save_text(&mut revokee, &dc, "world\n") {
+                founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+            }
+            assert!(founder.text_busy("card.md"));
+            assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
+            assert!(!founder.revoke_device(removed, &df).is_empty());
+            assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.is_empty(), "the blocked merge is not part of the cut");
+            if restart {
+                drop(founder);
+                founder = restart_founder(&df);
+            } else {
+                founder.text.faults.insert(("card.md".into(), Barrier::WriteIntent));
+                assert!(founder.retry_tick(&df, None).is_empty(), "failed follow-up must suppress the old candidate");
+                assert!(founder.full_state().is_empty());
+                founder.retry_tick(&df, None);
+            }
+            assert_eq!(assert_text_record(&df, &[]), "hello world\n", "old redo must not release newly revoked ops without undo");
+            assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.contains_key("card.md"));
+            for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
+        }
     }
 
     fn founder_records(d: &Path) -> PathBuf {
