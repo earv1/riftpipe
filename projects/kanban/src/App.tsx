@@ -1178,7 +1178,7 @@ export function App() {
 
   // Drop a card into a column: move it (and append to the bottom of that column).
   const moveToColumn = async (key: string, col: string) => {
-    if (readOnly()) return;
+    if (readOnly() || !columnsSynced()) return;
     const card = board.cards.find((c) => c.key === key);
     if (!card || card.readonly || (card.column === col && card.lostColumn === undefined)) return;
     if (!(board.colsOf[card.project] ?? []).includes(col)) {

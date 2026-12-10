@@ -40,6 +40,18 @@ try {
   }
   console.log("PASS: peer-only catch-up leaves both fresh joiners unable to add");
 
+  const earlyCard = b.locator('section[data-column="Done"] .card .title-link', { hasText: "Early card" });
+  await earlyCard.press("[");
+  const movedWhileSyncing = await b.waitForFunction(async (id) => {
+    const row = await globalThis.riftpipe.readFile(`tickets/${id}/row.toml`);
+    return row?.includes('column = "Doing"');
+  }, seedId, { timeout: 2500 }).then(() => true, (error) => {
+    if (error.name === "TimeoutError") return false;
+    throw error;
+  });
+  assert.equal(movedWhileSyncing, false, "the [ shortcut cannot move a card while columns are syncing");
+  console.log("PASS: column move shortcut waits for real columns");
+
   // Reopen the original host on the same topic. Its real columns now arrive.
   host = await owner.newPage();
   await host.goto(url.href);
