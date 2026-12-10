@@ -2450,6 +2450,13 @@ impl TreePeer {
 
     fn confirm_text_removal(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
         self.text.confirmed_missing.insert(path.to_owned());
+        // Reserved paths are stat'ed even for a first remote create. Its mere
+        // absence is useful to redo, but cannot be evidence of a local deletion.
+        if !self.seen.contains_key(path)
+            && !matches!(self.syncer.committed_text_base(path), VisibleBase::Present { .. })
+        {
+            return Vec::new();
+        }
         self.text.confirmed_deletes.insert(path.to_owned());
         if self.text_busy(path) {
             Vec::new()
@@ -6643,5 +6650,27 @@ mod tests {
         assert!(error.contains("unreadable") && error.contains("verified backup") && error.contains("clean checkout"), "{error}");
         assert!(!error.contains("resume"), "a corrupt journal cannot be resumed: {error}");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_absence_during_stalled_first_create_is_not_a_delete() {
+        let d = dir("stalled-first-create");
+        let remote_dir = dir("stalled-first-create-remote");
+        let path = "card.md";
+        let mut peer = TreePeer::new();
+        let mut remote = TreePeer::new();
+        let create = save_text(&mut remote, &remote_dir, "first checkout\n");
+        let original = text_origin(&create, path).unwrap();
+        peer.text.faults.insert((path.into(), Barrier::Project));
+        for msg in create { peer.apply_and_persist(msg, &d); }
+        assert!(peer.text_busy(path) && !d.join(path).exists());
+        assert!(peer.detect_missing_in(&d, true).is_empty());
+        assert!(peer.detect_missing_in(&d, true).is_empty());
+        assert!(peer.text.confirmed_missing.contains(path));
+        peer.retry_tick(&d, None);
+        assert_eq!(std::fs::read_to_string(d.join(path)).unwrap(), "first checkout\n");
+        assert_eq!(text_origin(&peer.full_state(), path).unwrap(), original,
+            "a stalled first create must retain the remote origin after two misses");
+        for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
     }
 }
