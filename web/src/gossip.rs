@@ -3309,7 +3309,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn node_binds_in_dht_mode_without_relays() {
         use crate::rendezvous::{DiscoveryMode, WebDiscovery};
-        let cfg = WebDiscovery { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]) };
+        let cfg = WebDiscovery { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), ..Default::default() };
         let node = Node::bind_with(SecretKey::generate(), &cfg).await.expect("bind in dht mode");
         let mesh = node.join(riftpipe_core::crypto::generate_secret(), None, &[]).await.expect("join");
         assert!(mesh.rendezvous.is_none());

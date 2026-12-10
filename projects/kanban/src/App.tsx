@@ -25,7 +25,11 @@ import {
   restoreQuarantine,
   boardId,
   getAllBoards,
-  getBoard,
+  loadBoard,
+  patchBoard,
+  cardsToReread,
+  type LoadedBoard,
+  type ProjectBoard,
   boardName,
   backfillBoardName,
   renameBoard,
@@ -88,6 +92,8 @@ import {
   type BoardList,
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
+import { measured } from "./perfTrace.ts";
+import { boardReload } from "./boardReload.ts";
 import { cleanBoardName } from "./boardName.ts";
 import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
@@ -290,10 +296,6 @@ export function App() {
     void refresh();
   };
 
-  // Board reloads so far — exposed for e2e to prove events/* changes don't
-  // trigger them.
-  let refreshCount = 0;
-
   // ── The board list (this browser's, never synced) and the one live board ──
   // The live board is the one the page connected to (`liveLink`, from the list): the wasm's active
   // tree holds its files at the root. Every other board on the list is read from its local copy,
@@ -339,21 +341,33 @@ export function App() {
   const [boardQuery, setBoardQuery] = createSignal("");
   let boardSearchInput: HTMLInputElement | undefined;
 
-  // Reload the whole board (cheap — it's local OPFS) and nudge an open card. Nothing is read
-  // before a board is live: reading the tree with no link would mint a board secret.
-  let refreshSeq = 0;
-  const refresh = async () => {
-    const n = ++refreshSeq;
-    const lv = liveBoard();
-    if (lv === null) return;
-    try {
-      refreshCount++;
-      const v = view();
-      const boards = v.kind === "all"
+  // Reload the board and nudge an open card (`boardReload.ts`): after a change, only the changed
+  // cards' files are reread and patched into the board the last reload read; a full reload when
+  // the board opens, the view changes, a user action asks for one, or a change can't be patched
+  // (board.md, the board's name, the All view). Nothing is read before a board is live: reading
+  // the tree with no link would mint a board secret.
+  /** What one reload read: the boards to show (the live one, or every one in the All view), the
+   *  live board's name, and (board view) the live board as `patchBoard` patches it. */
+  type Reloaded = { boards: ProjectBoard[]; live: LoadedBoard | null; name: string | null };
+  const reload = boardReload<[{ slug: string; topic: string }, View], Reloaded>({
+    scope: () => {
+      const lv = liveBoard();
+      return lv === null ? null : [lv, view()];
+    },
+    load: async ([lv, v]) => {
+      const live = v.kind === "all" ? null : await loadBoard(lv.slug);
+      const boards = live === null
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
-        : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
-      const name = await boardName(lv.slug);
-      if (n !== refreshSeq) return; // a newer refresh (or a view switch) superseded this one
+        : [{ project: lv.slug, ...live.board }];
+      return { boards, live, name: await boardName(lv.slug) };
+    },
+    patch: async ([lv], prev, paths) => {
+      const ids = prev.live === null ? null : cardsToReread(prev.live, paths);
+      if (prev.live === null || ids === null) return null;
+      const live = await patchBoard(lv.slug, prev.live, ids);
+      return { boards: [{ project: lv.slug, ...live.board }], live, name: prev.name };
+    },
+    paint: async ([lv, v], { boards, name }) => {
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
@@ -396,7 +410,8 @@ export function App() {
         backfilled.add(lv.slug);
         try { await backfillBoardName(lv.slug); } catch { /* the board's access changed — next session */ }
       }
-    } catch (_e) {
+    },
+    failed: () => {
       // Transient once loaded — the next event retries. But if the very first
       // load fails, storage is broken: show no board + warning rather than an
       // eternal spinner.
@@ -409,8 +424,10 @@ export function App() {
         setBoard("loaded", true);
         setStorageBroken(true);
       }
-    }
-  };
+    },
+  });
+  /** Reload the whole board. */
+  const refresh = () => reload.full();
 
   const navigate = (next: View) => {
     void flushPendingEdits();
@@ -708,7 +725,7 @@ export function App() {
   const onRoute = () => void inBoardOrder(applyRoute).catch(() => {});
 
   onMount(() => {
-    (globalThis as any).riftpipe.boardRefreshes = () => refreshCount;
+    (globalThis as any).riftpipe.boardRefreshes = () => reload.passes();
     // The live board's link, which the address bar no longer shows (console / e2e use).
     (globalThis as any).riftpipe.boardLink = () => liveLink();
     // The Share dialog's invite to the live board (`?b=<slug>#<link>`).
@@ -716,12 +733,12 @@ export function App() {
 
     // One subscription for every change to the synced tree — our own edits, a
     // peer's merged edit, or another tab in this profile. All funnel through the
-    // file API's `watch`; each re-reads the board. The event log lives under
-    // events/ and doesn't affect the board view, so skip those. No SSE, no server.
+    // file API's `watch`; each rereads the changed card (`reload.changed`). The event log lives
+    // under events/ and doesn't affect the board view, so skip those. No SSE, no server.
     // Live sketch strokes rewrite a canvas log up to 20×/s; the Sketch watches those itself.
     watch((path) => {
       if (isEventLogPath(path) || isCanvasPath(path)) return;
-      void refresh();
+      void reload.changed(path);
     });
 
     // Live connection status for the header pill.
@@ -1471,9 +1488,17 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     const title = text().trim();
     const t = target();
     if (!title || t === null) return; // All view: the required <select> blocks this anyway
-    // The new card arrives via SSE; no manual refresh needed.
-    await addCard(t, props.col, title);
+    // The new card arrives via the reload its files' changes start. The box clears now, not once
+    // addCard resolves: the card shows as soon as its card.md is reread, before addCard writes
+    // row.toml and logs the event, and a title typed in that time mustn't be wiped. On a failure
+    // the title comes back, unless something new was typed.
     setText("");
+    try {
+      await measured("add:total", () => addCard(t, props.col, title));
+    } catch (err) {
+      if (text() === "") setText(title);
+      throw err;
+    }
   };
 
   return (

@@ -75,6 +75,35 @@ try {
   for (const sel of [".tag-remove", ".groom-btn", ".attachment-delete", ".attachment-insert"]) {
     if (!(await p.locator(`.drawer ${sel}`).count())) fail(`the live card shows no ${sel}`);
   }
+  // Chrome holds an OPFS write in `<name>.crswap` until it closes: with a write of PIC held open,
+  // the reopened pop-up still lists PIC alone, never the swap file (tk_4b1dad09).
+  const swap = await p.evaluate(async (title) => {
+    let id = null;
+    for (const t of await window.riftpipe.listDir("tickets")) {
+      if ((await window.riftpipe.readFile(`tickets/${t}/card.md`))?.split("\n")[0] === `# ${title}`) id = t;
+    }
+    const boards = await (await navigator.storage.getDirectory()).getDirectoryHandle(".boards");
+    for await (const board of boards.values()) {
+      const att = await board.getDirectoryHandle("tickets")
+        .then((d) => d.getDirectoryHandle(id)).then((d) => d.getDirectoryHandle("attachments")).catch(() => null);
+      if (!att) continue;
+      window.__swapWrite = await (await att.getFileHandle("pic.png")).createWritable();
+      await window.__swapWrite.write(new Uint8Array([1, 2, 3]));
+      const names = [];
+      for await (const name of att.keys()) names.push(name);
+      return names;
+    }
+    return null;
+  }, B);
+  if (!swap?.includes(`${PIC}.crswap`)) fail(`precondition: no ${PIC}.crswap while a write is open: ${JSON.stringify(swap)}`);
+  await p.keyboard.press("Escape");
+  await p.locator("dialog.drawer").waitFor({ state: "detached", timeout: 5000 });
+  await p.locator(".card .title-link", { hasText: B }).click();
+  await p.locator(".drawer .attachment-name", { hasText: PIC }).waitFor({ timeout: 10000 });
+  const listed = await p.locator(".drawer .attachment-name").allTextContents();
+  if (JSON.stringify(listed.map((s) => s.trim())) !== JSON.stringify([PIC])) fail(`attachments during a write: ${JSON.stringify(listed)}`);
+  await p.evaluate(() => window.__swapWrite.abort());
+  console.log("✓ an in-flight attachment write's swap file isn't listed");
   await p.keyboard.press("Escape");
   await p.locator("dialog.drawer").waitFor({ state: "detached", timeout: 5000 });
   const done = column(p, "Done");

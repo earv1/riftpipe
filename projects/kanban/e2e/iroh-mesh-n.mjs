@@ -10,6 +10,7 @@
 // bug (for a page's own add: the add never wrote it). Routing map + connected peers are dumped either way.
 import { chromium } from "playwright";
 import { openBoard } from "./boards.mjs";
+import { pageNow, phaseSummary, tracePerf } from "./addTiming.mjs";
 
 const PORT = process.env.PORT || "8129";
 const N = parseInt(process.env.PEERS || "5", 10);
@@ -28,6 +29,7 @@ const OWN_ADD_TIMEOUT_MS = 60000;
 
 // Add a card on `pg` and wait for the page to show it; a timeout is diagnosed, then thrown.
 async function addCard(name, pg, title) {
+  const since = await pageNow(pg);
   const t0 = Date.now();
   const inp = pg.locator(".add-card input").first();
   await inp.fill(title);
@@ -35,10 +37,12 @@ async function addCard(name, pg, title) {
   try {
     await pg.waitForSelector(`text=${title}`, { timeout: OWN_ADD_TIMEOUT_MS });
   } catch (e) {
+    console.log(`ADD ${name} not shown: ${await phaseSummary(pg, since)}`);
     await diagnose(`${name}(own add)`, pg, title, { ownAdd: true });
     throw e;
   }
   ownAddMs.push(Date.now() - t0);
+  console.log(`ADD ${name} ${Date.now() - t0} ms: ${await phaseSummary(pg, since)}`);
 }
 
 // addCard, not thrown: the ms it took, or null after diagnose() on a timeout.
@@ -114,10 +118,16 @@ async function expectAll(pages, titles) {
 }
 
 const browser = await chromium.launch();
+// A browser context (profile) whose pages record long tasks for the ADD lines.
+const newContext = async () => {
+  const c = await browser.newContext();
+  await tracePerf(c);
+  return c;
+};
 let code = 1;
 try {
   // A hosts.
-  const a = await (await browser.newContext()).newPage();
+  const a = await (await newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
   await openBoard(a, { timeout: 20000 });
@@ -131,7 +141,7 @@ try {
   // Peers join sequentially — first load only, NO reload.
   for (let i = 1; i < N; i++) {
     const name = names[i];
-    const pg = await (await browser.newContext()).newPage();
+    const pg = await (await newContext()).newPage();
     pg.on("pageerror", (e) => console.log(`${name} pageerror:`, e.message));
     await pg.goto(base + "#" + ticket, { waitUntil: "load" });
     await openBoard(pg, { timeout: 20000 });
@@ -156,7 +166,7 @@ try {
   failures += await expectAll(pages, round2);
 
   console.log("== phase 3: solo tab pastes the share link (hashchange join, no reload) ==");
-  const solo = await (await browser.newContext()).newPage();
+  const solo = await (await newContext()).newPage();
   solo.on("pageerror", (e) => console.log("SOLO pageerror:", e.message));
   await solo.goto(base, { waitUntil: "load" }); // no hash → it hosts its own board
   await openBoard(solo, { timeout: 20000 });
