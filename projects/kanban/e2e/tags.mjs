@@ -3,7 +3,6 @@
 import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8178";
 const base = `http://127.0.0.1:${PORT}/`;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 const browser = await launchBrowser({ headless: true });
 try {
@@ -121,10 +120,11 @@ try {
   await hasTitle("gamma card");
   await checkLayout("All view");
   await p.selectOption(".tag-filter", "bug");
-  await wait(300);
-  if (JSON.stringify((await titles()).sort()) !== JSON.stringify(["gamma card", "tag me"])) {
-    fail(`All-view #bug filter = ${JSON.stringify(await titles())}`);
-  }
+  await p.waitForFunction(
+    (want) => JSON.stringify([...document.querySelectorAll(".card .title")].map((e) => e.textContent?.trim()).sort()) === want,
+    JSON.stringify(["gamma card", "tag me"]),
+    { timeout: 8000 },
+  ).catch(async () => fail(`All-view #bug filter = ${JSON.stringify(await titles())}`));
   console.log("✓ All view: tag filter matches across every board");
 
   console.log("\nPASS — tags work");

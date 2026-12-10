@@ -5,7 +5,6 @@
 import { launchBrowser } from "./boards.mjs";
 const PORT = process.env.PORT || "8164";
 const base = `http://127.0.0.1:${PORT}/`;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (m) => { console.error("FAIL:", m); process.exitCode = 1; throw new Error(m); };
 const answers = []; // queued prompt() answers
 const browser = await launchBrowser({ headless: true });
@@ -93,8 +92,8 @@ try {
   const tag = (await p.locator(".card", { hasText: "alpha card" }).locator(".project-tag").textContent())?.trim();
   if (tag !== "Alpha Renamed") fail(`alpha card's board chip = ${tag}`);
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").uncheck();
-  await wait(300);
-  if ((await titles()).includes("beta card")) fail("unchecking Beta should hide its cards");
+  await p.waitForFunction(() => ![...document.querySelectorAll(".card .title")].some((e) => e.textContent?.trim() === "beta card"), null, { timeout: 8000 })
+    .catch(() => fail("unchecking Beta should hide its cards"));
   await p.locator(".project-filter-item", { hasText: "Beta" }).locator("input").check();
   await hasTitle("beta card");
   console.log("✓ board chips + filter");
@@ -109,9 +108,9 @@ try {
 
   await p.locator(".activity-toggle").click();
   await p.waitForSelector(".activity .event-row", { timeout: 8000 });
-  await wait(500);
+  await p.waitForFunction(() => [...document.querySelectorAll(".activity .event-what")].some((e) => e.textContent?.includes("beta card")), null, { timeout: 8000 })
+    .catch(() => fail("beta activity misses its own card"));
   const lines = await p.$$eval(".activity .event-what", (els) => els.map((e) => e.textContent ?? ""));
-  if (!lines.some((l) => l.includes("beta card"))) fail("beta activity misses its own card");
   if (lines.some((l) => l.includes("alpha card"))) fail(`beta activity leaks: ${JSON.stringify(lines)}`);
   console.log("✓ activity is the live board's own log");
 
