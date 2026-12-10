@@ -19,12 +19,16 @@ try {
   const ticket = await host.evaluate(() => globalThis.riftpipe.boardLink());
   await host.close(); // retain this owner's identity and OPFS, but no peer can fetch its board.md yet
 
-  const join = async () => {
-    const pg = await (await browser.newContext()).newPage();
-    await pg.goto(`${url.href}#${ticket}`);
-    return pg;
-  };
-  const [a, b] = await Promise.all([join(), join()]);
+  const joinUrl = `${url.href}#${ticket}`;
+  const a = await (await browser.newContext()).newPage();
+  // With the ticket host offline, let A publish first so B's initial resolve
+  // discovers A rather than both joiners looking up an empty board record.
+  await Promise.all([
+    a.waitForEvent("console", { predicate: (msg) => msg.text().startsWith("[rendezvous] published board record"), timeout: 30000 }),
+    a.goto(joinUrl),
+  ]);
+  const b = await (await browser.newContext()).newPage();
+  await b.goto(joinUrl);
   for (const pg of [a, b]) {
     // The JS bridge is registered before WASM initializes. Use the rendered
     // board as the boot barrier without requiring its add form to be enabled.
