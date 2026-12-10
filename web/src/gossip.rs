@@ -249,7 +249,7 @@ use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntr
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
-use crate::recovery::{with_recovery_lock, RecoveryLock, TextInput};
+use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
 use text_recovery::{MeshText, Publish};
 use std::{cell::RefCell, rc::{Rc, Weak}};
@@ -1670,6 +1670,16 @@ impl GossipTreeSync {
         on_merged: crate::tree_sync::OnChange,
         auth: Auth,
     ) -> GossipTreeSync {
+        Self::with_rebirths(mesh, syncer, on_merged, auth, SessionRebirths::default())
+    }
+
+    pub(crate) fn with_rebirths(
+        mesh: Mesh,
+        syncer: riftpipe_core::sync::Syncer,
+        on_merged: crate::tree_sync::OnChange,
+        auth: Auth,
+        rebirths: SessionRebirths,
+    ) -> GossipTreeSync {
         use std::cell::RefCell;
         use std::rc::Rc;
         let my_id = *mesh.my_id().as_bytes();
@@ -1708,7 +1718,7 @@ impl GossipTreeSync {
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged));
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
         let (recovery_tx, mut recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();

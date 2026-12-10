@@ -1594,7 +1594,7 @@ mod planning_tests {
         b.local_text(PATH, "hello world\nteammate\n").unwrap();
         b.receive(delta(&c));
         let intent = planned(r.draft_text(PATH, r.committed_text_base(PATH),
-            DraftTextInput::Admitted(delta(&b)), state.cuts(), true, ID).unwrap());
+            DraftTextInput::Admitted(delta(&b)), state.cuts(), true, ID, &mut RebirthCounter::default()).unwrap());
         state.plan(intent).unwrap();
         let before = Lookup::Found(OLD.into());
         let guard = ();

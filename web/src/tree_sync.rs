@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use riftpipe_core::{recovery::Lookup, sync::{Change, SyncMsg, Syncer}};
 use wasm_bindgen::prelude::*;
 
-use crate::WebrtcLink;
+use crate::{recovery::SessionRebirths, WebrtcLink};
 
 thread_local! {
     /// The active tree connection, if any (single-threaded wasm).
@@ -253,7 +253,10 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // live. See `web::gossip::Auth`.
     let claimed = crate::opfs::board_claimed(&topic).await;
     let auth = crate::gossip::Auth::load_authoritative(load_or_create_device(), topic, claimed).await?;
-    let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::device_gossip_agent(&load_or_create_device())).await;
+    // Bootstrap and the live text lane share one writer identity and rebirth order.
+    let rebirths = SessionRebirths::default();
+    let writer = crate::gossip::device_gossip_agent(&load_or_create_device());
+    let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, writer, &rebirths).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
     // bootstrap of its own — this is how it finds its joiners again).
@@ -285,8 +288,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     let wal_files = crate::opfs::wal_files(topic).await;
     // Files written or deleted with no session up (after the restore read the tree) join the
     // Syncer before any merge can land; no await between this and going live.
-    apply_unsent(topic, &mut syncer).await;
-    crate::gossip::set_active(GossipTreeSync::new(mesh, syncer, on_merged, auth));
+    apply_unsent(topic, &mut syncer, &rebirths).await;
+    crate::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
@@ -625,7 +628,7 @@ pub(crate) fn note_unsent(path: &str) {
 /// local write, it would overwrite the file (or bring back a deleted one). Nothing is sent here
 /// — the catch-up ships the Syncer's whole state. Loops until no path is left, and returns with
 /// none noted, so the caller can go live (synchronously) before any other write is noted.
-pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer) {
+pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths: &SessionRebirths) {
     let Ok(root) = crate::opfs::board_root(&topic).await else { return };
     loop {
         let mut paths: Vec<String> = UNSENT.with(|u| {
@@ -640,7 +643,7 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer) {
         paths.sort();
         for path in paths {
             if riftpipe_core::sync::is_text_path(&path) {
-                crate::opfs::restore_text_path(topic, syncer, path).await;
+                crate::opfs::restore_text_path(topic, syncer, path, rebirths).await;
                 continue;
             }
             crate::opfs::writes_settled(topic, Some(&path)).await;
@@ -1317,15 +1320,16 @@ mod tests {
         crate::opfs::set_active_board(topic);
         crate::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
         crate::file::write_file("p/gone.md".into(), "# gone\n".into()).await.unwrap();
-        let mut syncer = crate::opfs::restore_syncer(topic, gossip_agent()).await;
+        let rebirths = SessionRebirths::default();
+        let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, gossip_agent(), &rebirths).await;
         // Connecting: the restore has read the tree, no session is up yet.
         crate::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
         assert!(crate::file::delete_file("p/gone.md".into()).await.unwrap());
         assert!(syncer.durable("p/board.md").is_none(), "the restored Syncer lacks the late file");
         let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
         let device = load_or_create_device();
-        apply_unsent(topic, &mut syncer).await;
-        set_active(GossipTreeSync::new(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic)));
+        apply_unsent(topic, &mut syncer, &rebirths).await;
+        set_active(GossipTreeSync::with_rebirths(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic), rebirths));
         let late = try_held_disk(topic, "p/board.md");
         let kept = try_held_disk(topic, "p/kept.md");
         let gone = try_is_tombstoned(topic, "p/gone.md");
@@ -1355,7 +1359,7 @@ mod tests {
         // Connecting: this device moves the card and deletes a file; no session is up yet.
         crate::file::write_file(row.into(), "column = \"Done\"\n".into()).await.unwrap();
         assert!(crate::file::delete_file("p/gone.json".into()).await.unwrap());
-        apply_unsent(topic, &mut syncer).await;
+        apply_unsent(topic, &mut syncer, &SessionRebirths::default()).await;
         assert!(UNSENT.with(|u| u.borrow().iter().all(|k| k.0 != topic)), "nothing is left unsent");
 
         // The peer's merge lands first.

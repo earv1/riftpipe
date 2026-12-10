@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     opfs,
-    recovery::{self, TextOutcome},
+    recovery::{self, SessionRebirths, TextOutcome},
 };
 use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath};
 use std::collections::BTreeSet;
@@ -44,6 +44,7 @@ pub(super) struct MeshText {
     out: Out,
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
+    rebirths: SessionRebirths,
 }
 
 fn warn(e: &JsValue) {
@@ -61,6 +62,7 @@ impl MeshText {
         holds_compensator: Rc<std::cell::Cell<bool>>,
         out: Out,
         on_merged: crate::tree_sync::OnChange,
+        rebirths: SessionRebirths,
     ) -> Self {
         Self {
             topic,
@@ -71,6 +73,7 @@ impl MeshText {
             out,
             on_merged,
             work: RefCell::new(Work::default()),
+            rebirths,
         }
     }
 
@@ -106,7 +109,7 @@ impl MeshText {
         };
         let was_blocked = self.work.borrow().retry.contains(path);
         let outcome = lock
-            .resume_text_locked(device, &writer, path, input, self.lease())
+            .resume_text_locked(device, &writer, path, input, self.lease(), &self.rebirths)
             .await;
         if self.session.strong_count() == 0 {
             return Ok(!remove || removed);
@@ -654,6 +657,7 @@ mod tests {
                     wake,
                 },
                 Rc::new(move |change| captured.borrow_mut().push(change)),
+                SessionRebirths::default(),
             ));
             Self {
                 lane,
@@ -767,6 +771,67 @@ mod tests {
         message.path() == Some(CARD)
             || matches!(message, SyncMsg::Hello { versions, lww_versions }
             if versions.iter().any(|(path, _)| path == CARD) || lww_versions.iter().any(|(path, _)| path == CARD))
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_rebirth_order_survives_detached_drafts_in_one_tab() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let mut missed_both = Syncer::new("missed both deletes");
+        let mut missed_second = Syncer::new("missed the second delete");
+        let contents = |peer: &Syncer| {
+            let Some(Change::Write { bytes, .. }) = peer.current_path_write(CARD).change else {
+                panic!("peer has no card");
+            };
+            String::from_utf8(bytes).unwrap()
+        };
+        let save = |text: &str| {
+            tab.lane
+                .clone()
+                .produce(CARD.into(), TextInput::Save(text.to_owned()))
+        };
+        assert!(save("original").await.unwrap());
+        for message in tab.drain() {
+            missed_both.receive(message);
+        }
+        assert_eq!(contents(&missed_both), "original");
+
+        for (generation, text) in [(1, "first recreation"), (2, "second recreation")] {
+            assert!(tab
+                .lane
+                .clone()
+                .produce(CARD.into(), TextInput::Remove)
+                .await
+                .unwrap());
+            assert!(tab
+                .drain()
+                .iter()
+                .any(|m| matches!(m, SyncMsg::Delete { path, .. } if path == CARD)));
+            assert!(save(text).await.unwrap());
+            let published = tab.drain();
+            let root_prefix = format!("{writer}~z{generation:016x}-");
+            assert!(
+                published.iter().any(|m| matches!(m, SyncMsg::TextDelta {
+                path, origin: Some((author, _)), ..
+            } if path == CARD && author.starts_with(&root_prefix))),
+                "the session generation must precede the random intent suffix"
+            );
+            for message in published {
+                if generation == 2 {
+                    let wire = postcard::to_allocvec(&message).unwrap();
+                    missed_both.receive(postcard::from_bytes(&wire).unwrap());
+                }
+                missed_second.receive(message);
+            }
+            assert_eq!(contents(&missed_second), text);
+        }
+        assert_eq!(contents(&missed_both), "second recreation");
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found("second recreation".into())
+        );
     }
 
     #[wasm_bindgen_test]
@@ -985,7 +1050,8 @@ mod tests {
                         defer_conflicts: false,
                         resync_cache: None,
                     },
-                    true
+                    true,
+                    &SessionRebirths::default(),
                 )
                 .await,
                 TextOutcome::Blocked(_)

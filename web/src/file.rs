@@ -20,7 +20,7 @@
 use crate::opfs::addresses_text;
 use crate::{
     opfs,
-    recovery::{self, with_recovery_lock, TextInput, TextOutcome},
+    recovery::{self, with_recovery_lock, SessionRebirths, TextInput, TextOutcome},
 };
 use wasm_bindgen::prelude::*;
 
@@ -45,7 +45,9 @@ async fn produce_text(
     }
     let identity = crate::tree_sync::load_or_create_device();
     let device = identity.id();
+    // A disconnected write has a fresh writer identity, independent of any mesh session.
     let writer = crate::gossip::device_gossip_agent(&identity);
+    let rebirths = SessionRebirths::default();
     let link = crate::tree_sync::link_sync_up();
     let removing = snapshot.is_none();
     let saved = with_recovery_lock(topic, {
@@ -67,7 +69,7 @@ async fn produce_text(
                 false
             };
             match lock
-                .resume_text_locked(device, &writer, &path, input, false)
+                .resume_text_locked(device, &writer, &path, input, false, &rebirths)
                 .await
             {
                 TextOutcome::Committed { .. } => Ok(!removing || removed),

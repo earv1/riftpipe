@@ -298,10 +298,12 @@ use riftpipe_core::{
     recovery::{
         next_text_effect, record_proves_intent, stage_text, valid_text_path, DraftTextInput,
         ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck, ReadyFence,
-        TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
+        RebirthCounter, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
     },
     sync::{Change, DurableKind, DurablePath, SyncMsg, Syncer},
 };
+
+pub(crate) type SessionRebirths = Rc<RefCell<RebirthCounter>>;
 
 pub(crate) enum TextInput {
     Admitted {
@@ -373,8 +375,9 @@ impl RecoveryLock {
         path: &str,
         input: TextInput,
         lease: bool,
+        rebirths: &SessionRebirths,
     ) -> TextOutcome {
-        self.run_text(device, writer, path, input, lease)
+        self.run_text(device, writer, path, input, lease, rebirths)
             .await
             .unwrap_or_else(|e| TextOutcome::Blocked(describe_error(&e)))
     }
@@ -386,6 +389,7 @@ impl RecoveryLock {
         path: &str,
         input: TextInput,
         lease: bool,
+        rebirths: &SessionRebirths,
     ) -> Result<TextOutcome, JsValue> {
         if !valid_text_path(path) {
             return Err(error("invalid recovery text path"));
@@ -406,18 +410,19 @@ impl RecoveryLock {
                         Ok(pending_save(true))
                     }
                     TextInput::Remove => {
-                        self.record_pending_remove(device, writer, path, lease)
+                        self.record_pending_remove(device, writer, path, lease, rebirths)
                             .await
                     }
                     _ => unreachable!("fenced producer"),
                 };
             }
             if let Some(mut committed) = self
-                .resume_intent(device, writer, path, Some(lease))
+                .resume_intent(device, writer, path, Some(lease), rebirths)
                 .await?
             {
                 if local {
-                    return Box::pin(self.run_text(device, writer, path, input, lease)).await;
+                    return Box::pin(self.run_text(device, writer, path, input, lease, rebirths))
+                        .await;
                 }
                 if let TextOutcome::Committed { resync, .. } = &mut committed {
                     *resync = true;
@@ -476,6 +481,7 @@ impl RecoveryLock {
                 &state,
                 lease,
                 None,
+                rebirths,
             )
             .await?
         } else {
@@ -485,7 +491,8 @@ impl RecoveryLock {
             match input {
                 TextInput::Save(_) | TextInput::Remove => {
                     // Observe the app edit again at the installed checkout from that scan.
-                    return Box::pin(self.run_text(device, writer, path, input, lease)).await;
+                    return Box::pin(self.run_text(device, writer, path, input, lease, rebirths))
+                        .await;
                 }
                 TextInput::Admitted { .. } => {
                     if let TextOutcome::Committed { resync, .. } = &mut outcome {
@@ -522,6 +529,7 @@ impl RecoveryLock {
                 &state,
                 lease,
                 resync_cache,
+                rebirths,
             )
             .await?
             .unwrap_or_else(|| no_change(record, saved)))
@@ -538,22 +546,40 @@ impl RecoveryLock {
         state: &RecoveryState,
         lease: bool,
         resync_cache: Option<Rc<RefCell<Syncer>>>,
+        rebirths: &SessionRebirths,
     ) -> Result<Option<TextOutcome>, JsValue> {
         let planned = if let Some(cache) = &resync_cache {
             let cache = cache.borrow();
             if scratch.durable(path) == cache.durable(path) {
                 scratch.copy_text_resync(path, &cache);
             }
-            scratch.draft_text_with_resync(path, base, draft, state.cuts(), lease, new_id())
+            scratch.draft_text_with_resync(
+                path,
+                base,
+                draft,
+                state.cuts(),
+                lease,
+                new_id(),
+                &mut rebirths.borrow_mut(),
+            )
         } else {
-            scratch.draft_text(path, base, draft, state.cuts(), lease, new_id())
+            scratch.draft_text(
+                path,
+                base,
+                draft,
+                state.cuts(),
+                lease,
+                new_id(),
+                &mut rebirths.borrow_mut(),
+            )
         };
         match planned.map_err(|e| error(&e))? {
             TextDraft::Planned(intent) => {
                 self.update(device, move |s| s.plan(*intent).map_err(error))
                     .await?;
                 checkpoint(self.topic, path, TextBarrier::Planned)?;
-                self.resume_intent(device, writer, path, None).await
+                self.resume_intent(device, writer, path, None, rebirths)
+                    .await
             }
             TextDraft::Unchanged { replies } if resync_cache.is_some() || !replies.is_empty() => {
                 let resync_for_record = resync_cache.map(|_| {
@@ -642,6 +668,7 @@ impl RecoveryLock {
         writer: &str,
         path: &str,
         lease: bool,
+        rebirths: &SessionRebirths,
     ) -> Result<TextOutcome, JsValue> {
         let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
         let removed = if observed.is_some() {
@@ -657,10 +684,11 @@ impl RecoveryLock {
         if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
             // Retire the proven installation before journaling the checked absence
             // at its installed base. No app save can interleave under this lock.
-            self.resume_intent(device, writer, path, Some(lease))
+            self.resume_intent(device, writer, path, Some(lease), rebirths)
                 .await?;
             let mut outcome =
-                Box::pin(self.run_text(device, writer, path, TextInput::Scan, lease)).await?;
+                Box::pin(self.run_text(device, writer, path, TextInput::Scan, lease, rebirths))
+                    .await?;
             if let TextOutcome::NoChange { saved, .. } = &mut outcome {
                 *saved = removed;
             }
@@ -681,6 +709,7 @@ impl RecoveryLock {
         writer: &str,
         path: &str,
         redo_lease: Option<bool>,
+        rebirths: &SessionRebirths,
     ) -> Result<Option<TextOutcome>, JsValue> {
         for _ in 0..16 {
             let state = self.load_or_new(device).await?;
@@ -823,6 +852,7 @@ impl RecoveryLock {
                     let rev = p.id();
                     let record = found()?;
                     let writer = writer.to_owned();
+                    let rebirths = rebirths.clone();
                     let (record, reconciles) = self
                         .update(device, move |s| {
                             s.finish(&path_owned, id, rev, &record).map_err(error)?;
@@ -835,10 +865,12 @@ impl RecoveryLock {
                                     .draft_text(
                                         &path_owned,
                                         committed.committed_text_base(&path_owned),
+                                        // StartupScan only plans compensation; it never allocates a rebirth.
                                         DraftTextInput::StartupScan,
                                         s.cuts(),
                                         true,
                                         new_id(),
+                                        &mut rebirths.borrow_mut(),
                                     )
                                     .map_err(|e| error(&e))?;
                                 if let TextDraft::Planned(next) = draft {
@@ -1327,7 +1359,14 @@ mod tests {
         let writer = writer.to_owned();
         with_recovery_lock(topic, move |lock| async move {
             Ok(lock
-                .resume_text_locked(device, &writer, CARD, input, lease)
+                .resume_text_locked(
+                    device,
+                    &writer,
+                    CARD,
+                    input,
+                    lease,
+                    &SessionRebirths::default(),
+                )
                 .await)
         })
         .await
@@ -1450,8 +1489,15 @@ mod tests {
                 let writer = new_writer.clone();
                 move |lock| async move {
                     assert!(matches!(
-                        lock.resume_text_locked(device, &writer, CARD, TextInput::Retry, false)
-                            .await,
+                        lock.resume_text_locked(
+                            device,
+                            &writer,
+                            CARD,
+                            TextInput::Retry,
+                            false,
+                            &SessionRebirths::default()
+                        )
+                        .await,
                         TextOutcome::Blocked(_)
                     ));
                     let visible = lock
@@ -1478,6 +1524,7 @@ mod tests {
                                 CARD,
                                 TextInput::Save(format!("{visible}second save\n")),
                                 false,
+                                &SessionRebirths::default(),
                             )
                             .await)
                     },

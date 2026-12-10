@@ -12,7 +12,7 @@
 
 use std::{cell::RefCell, collections::BTreeSet};
 
-use crate::recovery::{with_recovery_lock, TextInput, TextOutcome};
+use crate::recovery::{with_recovery_lock, SessionRebirths, TextInput, TextOutcome};
 
 use riftpipe_core::recovery::{valid_text_path, Lookup};
 use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
@@ -957,6 +957,12 @@ pub(crate) async fn flush_records() {
 /// frames are re-read and raw lines are framed (the file rewritten when that changes it).
 /// Nothing is broadcast — the NeighborUp catch-up ships the whole state.
 pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
+    restore_syncer_with_rebirths(topic, agent, &SessionRebirths::default()).await
+}
+
+pub(crate) async fn restore_syncer_with_rebirths(
+    topic: [u8; 32], agent: String, rebirths: &SessionRebirths,
+) -> Syncer {
     let mut syncer = Syncer::new(agent);
     // Held until the `.wal` rewrites below have landed: an offline append racing them would
     // otherwise be erased (or framed twice).
@@ -1049,7 +1055,7 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
         Ok(paths) => {
             text_paths.retain(|path| !paths.contains(path));
             for path in paths.into_iter().chain(text_paths) {
-                restore_text_path(topic, &mut syncer, path).await;
+                restore_text_path(topic, &mut syncer, path, rebirths).await;
             }
         }
         Err(e) => web_sys::console::warn_1(&e),
@@ -1057,11 +1063,14 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     syncer
 }
 
-pub(crate) async fn restore_text_path(topic: [u8; 32], syncer: &mut Syncer, path: String) {
+pub(crate) async fn restore_text_path(
+    topic: [u8; 32], syncer: &mut Syncer, path: String, rebirths: &SessionRebirths,
+) {
     let device = crate::tree_sync::load_or_create_device().id();
     let writer = syncer.agent().to_owned();
+    let rebirths = rebirths.clone();
     let outcome = with_recovery_lock(topic, move |lock| async move {
-        Ok(lock.resume_text_locked(device, &writer, &path, TextInput::Scan, false).await)
+        Ok(lock.resume_text_locked(device, &writer, &path, TextInput::Scan, false, &rebirths).await)
     }).await;
     match outcome {
         Ok(TextOutcome::Committed { record, .. } | TextOutcome::NoChange { record: Some(record), .. }) => {
