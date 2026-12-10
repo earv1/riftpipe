@@ -33,8 +33,25 @@ try {
   await openBoard(p);
   await p.locator(".new-board").click();
   await p.locator(".new-board-dialog input[name=board-name]").fill("Gamma");
+  // Hold Gamma's sealed write in flight so we can check the URL before it can commit.
+  await p.evaluate(() => {
+    const encrypt = SubtleCrypto.prototype.encrypt;
+    SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
+      const decoder = new TextDecoder();
+      if (algorithm.additionalData && decoder.decode(algorithm.additionalData) === "riftpipe-secrets:riftboard:boards" &&
+          JSON.parse(decoder.decode(data)).boards.some((board) => board.slug === "gamma")) {
+        SubtleCrypto.prototype.encrypt = encrypt;
+        await new Promise((resolve) => { window.releaseGammaSeal = resolve; });
+      }
+      return encrypt.call(this, algorithm, key, data);
+    };
+  });
   await p.locator(".new-board-dialog button[type=submit]").click();
+  await p.waitForFunction(() => typeof window.releaseGammaSeal === "function", null, { timeout: 20000 });
+  if (new URL(p.url()).searchParams.get("b") === "gamma") fail("Gamma's route was published before its board-list write committed");
+  await p.evaluate(() => window.releaseGammaSeal());
   await p.waitForURL(/[?&]b=gamma/, { timeout: 20000 });
+  console.log("✓ Gamma's route waits for the sealed board-list write");
   await p.goto(`${base}?b=${BOARD}`, { waitUntil: "load" });
   await openBoard(p);
   await addIn("Todo", "assign me");
