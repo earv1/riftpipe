@@ -88,6 +88,8 @@ import {
   type BoardList,
 } from "./boardList.ts";
 import { secretKV } from "./fs.ts";
+import { measured, measureSince } from "./perfTrace.ts";
+import { singleFlight } from "./singleFlight.ts";
 import { cleanBoardName } from "./boardName.ts";
 import { applyTheme, parseThemeChoice, THEME_KEY, THEMES, type ThemeChoice } from "./themes.ts";
 
@@ -339,13 +341,20 @@ export function App() {
   const [boardQuery, setBoardQuery] = createSignal("");
   let boardSearchInput: HTMLInputElement | undefined;
 
-  // Reload the whole board (cheap — it's local OPFS) and nudge an open card. Nothing is read
-  // before a board is live: reading the tree with no link would mint a board secret.
-  let refreshSeq = 0;
-  const refresh = async () => {
-    const n = ++refreshSeq;
+  // Reload the whole board and nudge an open card. Nothing is read before a board is live: reading
+  // the tree with no link would mint a board secret.
+  // One reload runs at a time; every change that lands while it runs asks for ONE more after it.
+  // A finished reload always paints (it is as new as the change that asked for it), unless the
+  // board or view changed while it read. Under CPU load a reload takes seconds (each OPFS read
+  // can take 100+ ms) and changes land faster than that (a sibling tab's, a peer's, our own
+  // card.md then row.toml). When a newer change discarded the running reload unpainted, that
+  // repeated until the changes paused: on hal under load, with a sibling tab typing, a card added
+  // in the other tab didn't show in 60 s (tk_4d7772ed, e2e/tab-add.mjs).
+  /** One reload; `true` when it didn't paint because the board or view changed while it read. */
+  const refreshPass = async (): Promise<boolean> => {
     const lv = liveBoard();
-    if (lv === null) return;
+    if (lv === null) return false;
+    const t0 = performance.now();
     try {
       refreshCount++;
       const v = view();
@@ -353,7 +362,11 @@ export function App() {
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...(await getBoard(lv.slug)) }];
       const name = await boardName(lv.slug);
-      if (n !== refreshSeq) return; // a newer refresh (or a view switch) superseded this one
+      if (liveBoard() !== lv || view() !== v) {
+        measureSince("refresh:stale", t0);
+        return true;
+      }
+      measureSince("refresh:read", t0);
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
@@ -368,6 +381,7 @@ export function App() {
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
       setBoard("loaded", true);
+      measureSince("refresh:painted", t0);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
       if (!historyStarted) {
@@ -410,7 +424,9 @@ export function App() {
         setStorageBroken(true);
       }
     }
+    return false;
   };
+  const refresh = singleFlight(refreshPass);
 
   const navigate = (next: View) => {
     void flushPendingEdits();
@@ -1472,7 +1488,7 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     const t = target();
     if (!title || t === null) return; // All view: the required <select> blocks this anyway
     // The new card arrives via SSE; no manual refresh needed.
-    await addCard(t, props.col, title);
+    await measured("add:total", () => addCard(t, props.col, title));
     setText("");
   };
 

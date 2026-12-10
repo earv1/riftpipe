@@ -30,6 +30,13 @@ Companion design docs (co-located here):
 A working vertical slice over a board *directory* (no SQLite, no new sync engine):
 
 - **Board** with columns, add-card, drag-to-column, toggle done.
+- **Board reload:** every change to the tree (this tab's, a sibling tab's, a peer's) reloads the board.
+  One reload runs at a time and a finished one always paints; changes that land meanwhile queue one
+  more. Each reload reads 16 cards at once. Before, a newer change discarded the running reload, so
+  under CPU load, with changes arriving faster than a reload took, a card a tab had just added
+  didn't show for 60+ s (tk_4d7772ed). `e2e/run-tab-add.sh` times two same-profile tabs adding cards
+  while a peer types. A page that sets `globalThis.__riftpipePerf = true` before the app loads records
+  User Timing measures for the add path, the reload and the file API; `e2e/addTiming.mjs` reads them.
 - **Archive:** "Archive done cards" in the Done column moves every Done card to `archive/<id>/`; "Archive (N)" opens the archive page (newest first, search, Reopen); an archived card opens read-only in the card pop-up, also from its link; `riftboard archive`. See [`data-model.md`](data-model.md#archive).
 - **Card view:** the card opens as a wide centred modal (`<dialog>`; Esc,
   backdrop click or Back closes it, focus returns to the card). Description
