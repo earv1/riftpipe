@@ -986,7 +986,8 @@ mod tests {
         assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
         let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         stop_after(topic, CARD, TextBarrier::Ready);
-        tab.event(Some(incoming.clone()), Publish::None).await;
+        let replay = postcard::from_bytes(&postcard::to_allocvec(&incoming).unwrap()).unwrap();
+        tab.event(Some(replay), Publish::None).await;
         assert_eq!(
             opfs::read_text_path_checked(&topic, CARD).await,
             Lookup::Found(OLD.into())
@@ -1094,6 +1095,10 @@ mod tests {
             Lookup::Missing,
             "a failed recreate must not turn acknowledged absence into an empty checkout"
         );
+        // The failed save never opened a writable stream.
+        assert!(opfs::write_text_path_checked(&topic, CARD, OLD)
+            .await
+            .is_err());
     }
 
     #[wasm_bindgen_test]
@@ -1144,9 +1149,11 @@ mod tests {
             vv: source.version_vector(),
             origin: source.origin(),
         };
+        let gap = postcard::to_allocvec(&gap).unwrap();
         let mut requests = 0;
         for _ in 0..12 {
-            tab.event(Some(gap.clone()), Publish::None).await;
+            tab.event(Some(postcard::from_bytes(&gap).unwrap()), Publish::None)
+                .await;
             requests += tab
                 .drain()
                 .into_iter()
