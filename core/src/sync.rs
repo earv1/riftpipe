@@ -1599,8 +1599,26 @@ impl Syncer {
     pub fn import_committed_text(&mut self, record: &DurablePath) -> Result<(), &'static str> {
         let doc = recovery::record_history(record, &self.agent)?;
         let path = &record.path;
-        if self.durable(path).as_ref() == Some(record) {
+        let committed = self.durable(path);
+        if committed.as_ref() == Some(record) {
             return Ok(());
+        }
+        // An admitted Delete can add IDs/tips to the same active tomb without
+        // changing its history. Like remote_delete, don't reset the resync budget.
+        if let (
+            Some(DurableKind::Deleted { tomb: old, ops: kept, past: earlier }),
+            DurableKind::Deleted { tomb, ops, past },
+        ) = (committed.as_ref().map(|p| &p.kind), &record.kind)
+        {
+            if old.prior == tomb.prior
+                && old.origin.as_ref().is_none_or(|origin| tomb.origin.as_ref() == Some(origin))
+                && kept == ops
+                && earlier == past
+            {
+                self.tombs.get_mut(path).expect("committed tomb").t = tomb.clone();
+                self.generation += 1;
+                return Ok(());
+            }
         }
         self.drop_live(path);
         self.records.remove(path);
@@ -5515,6 +5533,64 @@ mod tests {
         src.local_text("note.md", "one\n");
         src.local_text("note.md", "one\ntwo\n");
         assert!(a.compare_hello(&src.hello()).unwrap().consistent(), "anti-entropy ignores it");
+    }
+
+    #[test]
+    fn same_tomb_delete_import_preserves_resync_budget() {
+        let path = "note.md";
+        let mut peer = Syncer::new("receiver");
+        peer.local_text(path, "old text\n");
+        let SyncMsg::Delete { ids, seen, origin, vv, version, .. } = peer.local_delete(path).unwrap() else {
+            panic!("expected tombstone");
+        };
+        let mut probe = EgWalkerText::new("different-author");
+        probe.edit_to("one\n");
+        let first = probe.version();
+        probe.edit_to("one\ntwo\n");
+        let bad = SyncMsg::TextDelta {
+            path: path.into(),
+            ops: probe.encode_delta(&first),
+            vv: probe.version_vector(),
+            origin: probe.origin(),
+        };
+        let mut rebirths = recovery::RebirthCounter::default();
+        let mut draft = |peer: &mut Syncer, msg| {
+            peer.draft_text_with_resync(
+                path,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted(msg),
+                &BTreeMap::new(),
+                false,
+                [0; 16],
+                &mut rebirths,
+            )
+            .unwrap()
+        };
+        for _ in 0..32 {
+            draft(&mut peer, bad.clone());
+        }
+        assert!(peer.parked.contains(path));
+
+        let update =
+            SyncMsg::Delete { path: path.into(), ids: vec![ids[0].wrapping_add(1)], seen, origin, vv, version };
+        let TextDraft::Planned(intent) = draft(&mut peer, update) else { panic!("expected a tombstone update") };
+        let mut ordinary = Syncer::new("ordinary");
+        ordinary.import_committed_text(&peer.durable(path).unwrap()).unwrap();
+        for _ in 0..32 {
+            ordinary.receive(bad.clone());
+        }
+        ordinary.receive(SyncMsg::Delete {
+            path: path.into(),
+            ids: vec![ids[0].wrapping_add(1)],
+            seen: Vec::new(),
+            origin: None,
+            vv: Vec::new(),
+            version,
+        });
+        assert!(ordinary.parked.contains(path));
+        peer.import_committed_text(intent.initial()).unwrap();
+        assert!(peer.parked.contains(path), "same-tomb metadata import must not reset the budget");
+        assert!(matches!(draft(&mut peer, bad), TextDraft::Unchanged { replies } if replies.is_empty()));
     }
 
     /// `flood` restricted to the `online` peers (the rest are offline: they get nothing).
