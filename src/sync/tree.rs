@@ -28,9 +28,9 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochBook, Ingested, OpenError, Writer};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
-use riftpipe_core::recovery::{valid_text_path, DraftTextInput, Lookup, RecoveryState, RevokeIntent, TextDraft, VisibleBase};
+use riftpipe_core::recovery::{valid_text_path, DraftTextInput, Lookup, ReadyFence, RecoveryState, RevokeIntent, TextDraft, VisibleBase};
 use riftpipe_core::sync::{
-    is_record_path, is_text_path, is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored,
+    is_record_path, is_text_path, is_wal_path, record_name, Applied, Change, DurableKind, DurablePath, HelloCmp, MeshMsg, Restored,
     SyncMsg, Syncer,
 };
 
@@ -1155,18 +1155,32 @@ impl TreePeer {
     }
 
     fn prepare_revoke(&mut self, dir: &Path, intent: RevokeIntent) -> std::io::Result<()> {
-        if self.board.is_none() {
+        let Some(board) = self.board else {
             return Err(recovery::storage_error("no board bound for revoke recovery"));
-        }
+        };
         self.lock_mesh_tree(dir)?;
         self.lock_late(dir)?;
         self.save_auth(dir);
         if self.auth_counts() != self.auth_saved {
             return Err(recovery::storage_error("could not confirm earlier trust changes before revoke"));
         }
+        let key = self.identity.as_ref().ok_or_else(|| recovery::storage_error("no identity for revoke recovery"))?;
+        let auth = match auth_store::load(&auth_store::auth_path(dir, &board), &board, key) {
+            auth_store::Loaded::Found(auth) => auth,
+            auth_store::Loaded::Absent => return Err(recovery::storage_error("authoritative auth state is missing")),
+            auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
+        };
+        let mut authoritative = TrustLog::new();
+        authoritative.set_board(board);
+        for entry in auth.trust {
+            authoritative.apply(entry);
+        }
+        if authoritative.role(&key.id()) != Some(Role::Admin) {
+            return Err(recovery::storage_error("authoritative trust does not confirm the Admin"));
+        }
         self.recovery_auth_blocked = true;
         let mut state = self.load_recovery(dir)?;
-        state.prepare_revoke(intent).map_err(recovery::storage_error)?;
+        state.prepare_revoke(intent, &authoritative).map_err(recovery::storage_error)?;
         recovery::save(&self.records_dir(dir), &state)
     }
 
@@ -1621,6 +1635,25 @@ impl TreePeer {
             if !self.install_text_intent(dir, path, state)? {
                 return Ok(Vec::new());
             }
+            if self.text.follow_up.contains(path) {
+                // A metadata-only commit did not touch the file. Admit a recreation
+                // as a separate intent, without releasing this path between commits.
+                let (observed, base, differs) = self.text_observation(dir, path)?;
+                if differs {
+                    let input = match observed.as_deref() {
+                        Some(text) => DraftTextInput::SavedSnapshot(text),
+                        None if self.text.confirmed_missing.contains(path) => DraftTextInput::SavedDelete,
+                        None => return Err(recovery::storage_error("waiting for confirmed local removal")),
+                    };
+                    if let TextDraft::Planned(next) = self.plan_text(path, state, base, input)? {
+                        self.text.follow_up.remove(path);
+                        self.text.drafts.insert(path.into(), *next);
+                        continue;
+                    }
+                }
+                self.note_installed(path, observed.as_deref());
+                self.text.follow_up.remove(path);
+            }
             // A revoke can snapshot the old committed view while this merge is
             // blocked. Redo the immutable intent, but keep it reserved until the
             // installed history also satisfies the currently active cuts.
@@ -1643,7 +1676,7 @@ impl TreePeer {
         if state.text_intents().contains_key(path) {
             self.text.drafts.remove(path); // the previous intent write may have completed
         } else if let Some(draft) = self.text.drafts.get(path) {
-            if draft.cut_updates.iter().any(|(d, u)| state.cuts().get(d).is_none_or(|c| c.revoke_id != u.revoke_id)) {
+            if draft.cut_updates().iter().any(|(d, u)| state.cuts().get(d).is_none_or(|c| c.revoke_id != u.revoke_id)) {
                 self.text.drafts.remove(path);
                 self.text.deferred.insert(path.into());
                 self.text.follow_up.insert(path.into());
@@ -1657,25 +1690,31 @@ impl TreePeer {
             self.text.checkpoint(path, Barrier::Planned)?;
         }
         let was_reserved = self.text.reserved.contains(path);
-        let committed = self.text.resume(&records, &record, &full, path, state, self.syncer.agent())?;
+        let guard = self.late_lock.as_ref().ok_or_else(|| recovery::storage_error("recovery lock not held"))?;
+        let fence = ReadyFence::new(guard);
+        let committed = self.text.resume(&records, &record, &full, path, state, self.syncer.agent(), &fence)?;
         if let Some(done) = committed {
             self.syncer.import_committed_text(&done.record).map_err(recovery::storage_error)?;
-            self.note_installed(path, done.installed.as_deref());
-            if done.observe_again {
-                self.text.follow_up.insert(path.into());
-            }
-            if done.installed.is_some() {
-                println!("SYNCED:{path}");
-            } else {
-                if !done.observe_again {
-                    prune_empty_dirs(&full, dir);
+            if let Some(installed) = done.projection {
+                self.note_installed(path, installed.text.as_deref());
+                if installed.observe_again {
+                    self.text.follow_up.insert(path.into());
                 }
-                println!("DELETED:{path}");
+                if installed.text.is_some() {
+                    println!("SYNCED:{path}");
+                } else {
+                    if !installed.observe_again {
+                        prune_empty_dirs(&full, dir);
+                    }
+                    println!("DELETED:{path}");
+                }
+            } else {
+                self.note_installed(path, None);
+                self.text.follow_up.insert(path.into());
             }
         } else if was_reserved {
             // Finish may have replaced the journal but returned an ambiguous sync result.
             recovery::sync_dir(&records)?;
-            recovery::observed_text(recovery::read_text(&full))?;
             self.hydrate_text(dir, path, true)?;
             self.text.follow_up.insert(path.into());
         }
@@ -1722,15 +1761,15 @@ impl TreePeer {
     fn draft_text(
         &mut self, dir: &Path, path: &str, state: &mut RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
     ) -> std::io::Result<Vec<SyncMsg>> {
-        let inbound = matches!(input, DraftTextInput::Admitted(_) | DraftTextInput::AfterRestore { .. });
+        let inbound = matches!(input, DraftTextInput::Admitted(_));
         let delete = matches!(input, DraftTextInput::Admitted(SyncMsg::Delete { .. }));
         match self.plan_text(path, state, visible, input)? {
             TextDraft::Planned(intent) => {
                 // An accepted Delete doesn't echo, but a live result reasserts the
                 // surviving document after recording the foreign deletion it overruled.
-                let may_echo = delete && !matches!(intent.initial.kind, riftpipe_core::sync::DurableKind::Deleted { .. });
-                let ordinary_merge = (inbound && !may_echo && intent.undo.is_empty() && intent.cut_updates.is_empty())
-                    .then(|| intent.initial.clone());
+                let may_echo = delete && !matches!(intent.initial().kind, DurableKind::Deleted { .. });
+                let ordinary_merge = (inbound && !may_echo && intent.undo().is_empty() && intent.cut_updates().is_empty())
+                    .then(|| intent.initial().clone());
                 self.text.drafts.insert(path.into(), *intent);
                 let replies = self.retry_text(dir, path, state)?;
                 if ordinary_merge.is_some() && self.syncer.durable(path) == ordinary_merge {
@@ -1738,14 +1777,30 @@ impl TreePeer {
                 }
                 Ok(replies)
             }
-            TextDraft::AwaitingRestore { hint, request } => {
-                let new_hint = self.text.restores.get(path) != Some(&hint);
-                self.text.restores.insert(path.into(), hint);
-                Ok(self.release_text(path, new_hint.then_some(request).into_iter().collect()))
-            }
             TextDraft::Unchanged { replies } => Ok(self.release_text(path, replies)),
-            TextDraft::CreateUntrackedEmpty => Ok(self.release_text(path, Vec::new())),
+            TextDraft::CreateUntrackedEmpty | TextDraft::RemoveUntrackedEmpty => {
+                Err(recovery::storage_error("native saves are already visible"))
+            }
         }
+    }
+
+    fn text_observation(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+        let observed = recovery::observed_text(recovery::read_text(&recovery::tree_path(dir, path)?))?;
+        let base = self.syncer.committed_text_base(path);
+        if base == VisibleBase::Missing && observed.as_deref() == Some("")
+            && self.syncer.durable(path).is_none_or(|record| {
+                matches!(record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())
+            })
+        {
+            return Ok((observed, VisibleBase::EmptyUntracked, false));
+        }
+        let current = self.syncer.current_path_write(path).change;
+        let checkout = match &current {
+            Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
+            _ => None,
+        };
+        let differs = observed.as_deref().map(str::as_bytes) != checkout;
+        Ok((observed, base, differs))
     }
 
     // Observe the user's saved checkout before an inbound mutation, including unreported saves.
@@ -1753,25 +1808,15 @@ impl TreePeer {
         &mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool,
     ) -> std::io::Result<(Vec<SyncMsg>, VisibleBase)> {
         self.hydrate_text(dir, path, false)?;
-        let observed = recovery::observed_text(recovery::read_text(&recovery::tree_path(dir, path)?))?;
-        let mut base = self.syncer.committed_text_base(path);
-        let untracked_empty = observed.as_deref() == Some("") && self.syncer.durable(path).is_none();
-        if base == VisibleBase::Missing && untracked_empty {
-            base = VisibleBase::EmptyUntracked;
-            self.note_installed(path, Some(""));
-        }
-        let current = self.syncer.current_path_write(path).change;
-        let checkout = match &current {
-            Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
-            _ => None,
-        };
+        let (observed, mut base, differs) = self.text_observation(dir, path)?;
+        let untracked_empty = base == VisibleBase::EmptyUntracked;
         let replies;
         match observed.as_deref() {
-            Some(text) if base != VisibleBase::EmptyUntracked && checkout != Some(text.as_bytes()) => {
+            Some(text) if differs => {
                 replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::SavedSnapshot(text))?;
                 base = self.syncer.committed_text_base(path);
             }
-            None if checkout.is_some() => {
+            None if differs => {
                 if !startup && !self.text.confirmed_missing.contains(path) {
                     return Err(recovery::storage_error("waiting for confirmed local removal"));
                 }
@@ -1806,10 +1851,10 @@ impl TreePeer {
         // Do not share a mutable journal snapshot across paths: an unsuccessful
         // transition may have changed the in-memory value or ambiguously replaced disk.
         let Ok(mut state) = self.text_state(dir) else { return Vec::new() };
-        self.text.follow_up.remove(path);
         let result = if self.text_busy(path) {
             self.retry_text(dir, path, &mut state)
         } else {
+            self.text.follow_up.remove(path);
             self.observe_text(dir, path, &mut state, startup).map(|(msgs, _)| msgs)
         };
         match result {
@@ -1838,16 +1883,7 @@ impl TreePeer {
                 return Vec::new();
             }
         };
-        let hint = match msg {
-            SyncMsg::TextDelta { .. } => self.text.restores.remove(path),
-            SyncMsg::Delete { .. } => { self.text.restores.remove(path); None }
-            _ => None,
-        };
-        let input = match hint.as_ref() {
-            Some(hint) => DraftTextInput::AfterRestore { hint, delta: msg },
-            None => DraftTextInput::Admitted(msg),
-        };
-        match self.draft_text(dir, path, &mut state, base, input) {
+        match self.draft_text(dir, path, &mut state, base, DraftTextInput::Admitted(msg)) {
             Ok(msgs) => replies.extend(msgs),
             Err(e) => {
                 if self.text_busy(path) {
@@ -1943,15 +1979,8 @@ impl TreePeer {
                 }
             }
         }
-        let Applied { change, replies: merged, save } = if matches!(msg, SyncMsg::Hello { .. })
-            && (self.text.unknown || !self.text_retry_paths().is_empty())
-        {
-            // Core ordinarily credits the sender with the replies it generates. A filtered
-            // reply must not advance the peer frontier of a path we won't actually send.
-            self.syncer.receive_untrusted_read(msg)
-        } else {
-            self.syncer.receive(msg)
-        };
+        let Applied { change, replies: merged, save } =
+            self.syncer.receive_with_blocked_paths(msg, |path| self.text.blocks(path));
         replies.extend(merged);
         self.report_parked();
         let mut saved_by_change = None;
@@ -5863,7 +5892,7 @@ mod tests {
         founder.text.faults.insert(("card.md".into(), Barrier::WriteIntent));
         hello_round(&mut founder, &df, &mut member, &dm);
         assert!(founder.text.drafts.contains_key("card.md"));
-        let undo = founder.text.drafts["card.md"].undo.clone();
+        let undo = founder.text.drafts["card.md"].undo().to_vec();
         assert!(!undo.is_empty());
         founder.retry_tick(&df, None);
         let text = assert_text_record(&df, &undo);
@@ -5887,7 +5916,7 @@ mod tests {
             founder.text.faults.insert(("card.md".into(), Barrier::Planned));
             hello_round(&mut founder, &df, &mut member, &dm);
             let planned = founder.load_recovery(&df).unwrap().text_intents()["card.md"].clone();
-            assert!(!planned.undo.is_empty());
+            assert!(!planned.undo().is_empty());
             if barrier != Barrier::Planned {
                 founder.text.faults.insert(("card.md".into(), barrier));
                 assert!(founder.retry_tick(&df, None).is_empty(), "stop must emit nothing: {barrier:?}");
@@ -5901,7 +5930,7 @@ mod tests {
             }
             if barrier != Barrier::Finished {
                 let mid = founder.load_recovery(&df).unwrap();
-                assert_eq!(mid.text_intents()["card.md"].undo, planned.undo);
+                assert_eq!(mid.text_intents()["card.md"].undo(), planned.undo());
                 assert!(mid.cuts()[&removed].cut.paths.is_empty(), "the cut is not ahead of the file");
             }
             assert!(founder.full_state().iter().all(|m| m.path() != Some("card.md")));
@@ -5911,14 +5940,14 @@ mod tests {
             drop(founder);
 
             let mut fresh = restart_founder(&df);
-            let text = assert_text_record(&df, &planned.undo);
+            let text = assert_text_record(&df, planned.undo());
             assert!(text.contains("first save\n") && text.contains("teammate\n"), "{barrier:?}: {text:?}");
             for msg in save_text(&mut fresh, &df, &format!("{text}second save\n")) {
                 member.apply_and_persist(msg, &dm);
             }
             for msg in save_text(&mut revokee, &dc, "world\nmore late\n") { member.apply_and_persist(msg, &dm); }
             hello_round(&mut fresh, &df, &mut member, &dm);
-            let text = assert_text_record(&df, &planned.undo);
+            let text = assert_text_record(&df, planned.undo());
             for part in ["teammate\n", "first save\n", "second save\n"] { assert!(text.contains(part), "{barrier:?}: {text:?}"); }
             assert_eq!(text.matches("hello ").count(), 1, "a restored span is not authored twice");
             assert!(!text.contains("more late"));
@@ -5934,7 +5963,7 @@ mod tests {
         let record = record_path(&founder_records(&df), "card.md");
         founder.text.faults.insert(("card.md".into(), Barrier::WriteRecord));
         hello_round(&mut founder, &df, &mut member, &dm);
-        let undo = founder.load_recovery(&df).unwrap().text_intents()["card.md"].undo.clone();
+        let undo = founder.load_recovery(&df).unwrap().text_intents()["card.md"].undo().to_vec();
         assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();
@@ -5964,13 +5993,13 @@ mod tests {
         hello_round(&mut founder, &df, &mut member, &dm);
         let state = founder.load_recovery(&df).unwrap();
         let intent = state.text_intents()["card.md"].clone();
-        assert!(intent.undo.is_empty());
-        assert!(!intent.cut_updates[&removed].sources.is_empty());
+        assert!(intent.undo().is_empty());
+        assert!(!intent.cut_updates()[&removed].sources.is_empty());
         assert!(state.cuts()[&removed].cut.paths.is_empty());
         assert_eq!(disk_text_record(&df), old);
         assert!(founder.full_state().is_empty());
         founder.retry_tick(&df, None);
-        assert_eq!(assert_text_record(&df, &intent.cut_updates[&removed].sources), "hello world\n");
+        assert_eq!(assert_text_record(&df, &intent.cut_updates()[&removed].sources), "hello world\n");
         assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.contains_key("card.md"));
         for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
     }
@@ -5995,10 +6024,47 @@ mod tests {
         let restore = state.next().unwrap();
         assert!(matches!(restore, SyncMsg::Restore { .. }));
         member.apply_and_persist(restore, &dm);
-        assert!(!dm.join("card.md").exists(), "standalone Restore cannot clear the tomb");
+        assert!(!dm.join("card.md").exists(), "standalone Restore must not create a file");
+        assert!(!member.syncer.is_tombstoned("card.md"));
+        assert!(matches!(
+            recovery::read_record(&record_path(&dm.join(SYNC_DIR), "card.md"), "card.md"),
+            Lookup::Found(DurablePath { kind: DurableKind::TextReborn { ops, .. }, .. }) if ops.is_empty()
+        ));
+        std::fs::write(dm.join("card.md"), b"").unwrap();
+        assert!(member.local_changes(&dm.join("card.md"), &dm).is_empty());
+        assert!(!member.text.blocks("card.md"), "an empty file after Restore is untracked");
         member.apply_and_persist(state.next().unwrap(), &dm);
         assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "recreated\n");
         for d in [&df, &dm] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_confirmed_delete_reobserves_same_byte_recreation() {
+        let d = dir("confirmed-delete-recreation");
+        let card = d.join("card.md");
+        let path = "card.md";
+        let mut peer = TreePeer::new();
+        let original = text_origin(&save_text(&mut peer, &d, "same text\n"), path).unwrap();
+        std::fs::remove_file(&card).unwrap();
+        assert!(peer.detect_missing(&d).is_empty());
+        peer.text.faults.insert((path.into(), Barrier::Finish));
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(peer.text_busy(path));
+
+        std::fs::write(&card, "same text\n").unwrap();
+        peer.text.faults.insert((path.into(), Barrier::Planned));
+        assert!(peer.retry_tick(&d, None).is_empty(), "hold publication during the recreation intent");
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "same text\n");
+        assert!(matches!(
+            recovery::read_record(&record_path(&d.join(SYNC_DIR), path), path),
+            Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })
+        ));
+        assert!(peer.full_state().is_empty());
+        let replies = peer.retry_tick(&d, None);
+        assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })));
+        assert_ne!(text_origin(&replies, path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "same text\n");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -6060,7 +6126,7 @@ mod tests {
         for m in founder.retry_tick(&df, None) { member.apply_and_persist(m, &dm); }
         for m in save_text(&mut revokee, &dc, "hello evil world\nmore\n") { member.apply_and_persist(m, &dm); }
         hello_round(&mut founder, &df, &mut member, &dm);
-        assert_eq!(assert_text_record(&df, &intent.undo), "hello world\nmore\n");
+        assert_eq!(assert_text_record(&df, intent.undo()), "hello world\nmore\n");
         for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
     }
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use riftpipe_core::recovery::{
     next_text_effect, stage_text, valid_text_path, Lookup, NativeParent, ProjectionId, ProjectionPhase,
-    ProjectionWitness, ReadyAck, RecoveryState, RestoreHint, TextEffect, TextIntent, VisibleAck,
+    ProjectionWitness, ReadyAck, ReadyFence, RecoveryState, TextEffect, TextIntent, VisibleAck,
 };
 use riftpipe_core::sync::DurablePath;
 
@@ -207,7 +207,6 @@ pub(super) struct TextRecovery {
     pub(super) blocked: HashSet<String>,
     pub(super) deferred: HashSet<String>,
     pub(super) follow_up: HashSet<String>,
-    pub(super) restores: HashMap<String, RestoreHint>,
     pub(super) confirmed_missing: HashSet<String>,
     pub(super) releases: u64,
     #[cfg(test)]
@@ -231,7 +230,11 @@ pub(super) enum Barrier {
 
 pub(super) struct CommittedText {
     pub(super) record: DurablePath,
-    pub(super) installed: Option<String>,
+    pub(super) projection: Option<InstalledText>,
+}
+
+pub(super) struct InstalledText {
+    pub(super) text: Option<String>,
     pub(super) observe_again: bool,
 }
 
@@ -255,26 +258,27 @@ impl TextRecovery {
 
     #[cfg(unix)]
     pub(super) fn resume(
-        &mut self, records: &Path, record_path: &Path, full: &Path, path: &str, state: &mut RecoveryState, writer: &str,
+        &mut self, records: &Path, record_path: &Path, full: &Path, path: &str, state: &mut RecoveryState,
+        writer: &str, fence: &ReadyFence<'_>,
     ) -> io::Result<Option<CommittedText>> {
         for _ in 0..16 {
             let Some(intent) = state.text_intents().get(path).cloned() else { return Ok(None) };
             let record = read_record(record_path, path);
-            let ready = if let (ProjectionPhase::Ready { projection, native_parent }, Lookup::Found(rec)) = (&intent.phase, &record) {
-                if !riftpipe_core::recovery::record_proves_intent(rec, &intent, projection) {
-                    None
-                } else {
-                    let before = intent.checkout(&projection.before, &projection.candidate).map_err(storage_error)?;
-                    let after = intent.checkout(&projection.after, &projection.candidate).map_err(storage_error)?;
+            let mut effect = next_text_effect(Some(&intent), record.clone(), None, None);
+            let mut ready = None;
+            if let (ProjectionPhase::Ready { projection, native_parent }, Lookup::Found(rec)) = (intent.phase(), &record) {
+                if !matches!(effect, TextEffect::Finish)
+                    && riftpipe_core::recovery::record_proves_intent(rec, &intent, projection)
+                {
+                    let before = intent.checkout(projection.before(), projection.candidate()).map_err(storage_error)?;
+                    let after = intent.checkout(projection.after(), projection.candidate()).map_err(storage_error)?;
                     let parent = native_parent.ok_or_else(|| storage_error("Ready lacks its native parent identity"))?;
-                    let stage = Stage::open(full, projection.id, parent, before.as_deref(), after.as_deref())?;
+                    let stage = Stage::open(full, projection.id(), parent, before.as_deref(), after.as_deref())?;
                     let witness = stage.witness()?;
-                    Some((stage, witness, before))
+                    effect = next_text_effect(Some(&intent), record.clone(), Some(witness), None);
+                    ready = Some((stage, witness, before));
                 }
-            } else {
-                None
-            };
-            let effect = next_text_effect(Some(&intent), record.clone(), ready.as_ref().map(|(_, witness, _)| *witness));
+            }
             let observe = |confirmed: bool, before: &Option<String>| -> io::Result<Lookup<String>> {
                 let observed = read_text(full);
                 if matches!(observed, Lookup::Missing) && before.is_some() && !confirmed {
@@ -282,47 +286,54 @@ impl TextRecovery {
                 }
                 Ok(observed)
             };
-            if matches!(effect, TextEffect::Stage | TextEffect::WriteRecord | TextEffect::MarkReady)
-                && matches!(intent.phase, ProjectionPhase::Planned { .. } | ProjectionPhase::Staged(_))
-            {
-                let previous = intent.phase.projection();
-                let (base, from) = previous.map_or((&intent.initial_visible, &intent.initial), |p| (&p.before, &p.candidate));
-                let before = intent.checkout(base, from).map_err(storage_error)?;
-                let observation = observe(self.confirmed_missing.contains(path), &before)?;
-                let staged = stage_text(&intent, observation, rand::random(), writer).map_err(storage_error)?;
-                if !matches!(&intent.phase, ProjectionPhase::Staged(p) if p == &staged) {
-                    if let Some(old) = previous {
-                        remove_orphan_stage(full, old.id)?; // only Planned/Staged can reach this point
-                    }
-                    state.stage(path, intent.id, staged).map_err(storage_error)?;
-                    save(records, state)?;
-                    self.checkpoint(path, Barrier::Staged)?;
-                    continue;
-                }
+            let mut observation = None;
+            if matches!(effect, TextEffect::CheckBefore) {
+                let p = intent.phase().projection().ok_or_else(|| storage_error("missing staged projection"))?;
+                let before = intent.checkout(p.before(), p.candidate()).map_err(storage_error)?;
+                let checked = observe(self.confirmed_missing.contains(path), &before)?;
+                effect = next_text_effect(Some(&intent), record.clone(), None, Some((&checked, fence)));
+                observation = Some(checked);
             }
-            let projection = || intent.phase.projection().ok_or_else(|| storage_error("missing staged projection"));
+            let projection = || intent.phase().projection().ok_or_else(|| storage_error("missing staged projection"));
             let checked_record = || match &record {
                 Lookup::Found(r) => Ok(r),
                 _ => Err(storage_error("missing checked canonical text record")),
             };
             match effect {
-                TextEffect::Stage => unreachable!("stage processed above"),
+                TextEffect::CheckBefore => unreachable!("checked before in this operation"),
+                TextEffect::Stage => {
+                    let previous = intent.phase().projection();
+                    let observation = if let Some(observation) = observation {
+                        observation
+                    } else {
+                        let before = intent.checkout(intent.initial_visible(), intent.initial()).map_err(storage_error)?;
+                        observe(self.confirmed_missing.contains(path), &before)?
+                    };
+                    let staged = stage_text(&intent, observation, rand::random(), writer).map_err(storage_error)?;
+                    if let Some(old) = previous {
+                        remove_orphan_stage(full, old.id())?;
+                    }
+                    state.stage(path, intent.id(), staged).map_err(storage_error)?;
+                    save(records, state)?;
+                    self.checkpoint(path, Barrier::Staged)?;
+                }
                 TextEffect::WriteRecord => {
                     let p = projection()?;
                     self.checkpoint(path, Barrier::WriteRecord)?;
-                    write_private(record_path, &postcard::to_allocvec(&p.candidate).expect("encode canonical text record"))?;
+                    write_private(record_path, &postcard::to_allocvec(p.candidate()).expect("encode canonical text record"))?;
                     self.checkpoint(path, Barrier::Record)?;
                 }
-                TextEffect::MarkReady => {
+                TextEffect::MarkReady(checked_before) => {
                     let p = projection()?;
                     // A matching record from an ambiguous replacement still needs confirmation.
                     File::open(record_path)?.sync_all()?;
                     sync_dir(records)?;
-                    let before = intent.checkout(&p.before, &p.candidate).map_err(storage_error)?;
-                    let after = intent.checkout(&p.after, &p.candidate).map_err(storage_error)?;
-                    let stage = Stage::prepare(full, p.id, before.as_deref(), after.as_deref())?;
-                    state.ready(path, intent.id, p.id, ReadyAck { record: checked_record()?, native_parent: Some(stage.parent_identity()) })
-                        .map_err(storage_error)?;
+                    let before = intent.checkout(p.before(), p.candidate()).map_err(storage_error)?;
+                    let after = intent.checkout(p.after(), p.candidate()).map_err(storage_error)?;
+                    let stage = Stage::prepare(full, p.id(), before.as_deref(), after.as_deref())?;
+                    state.ready(path, intent.id(), p.id(), ReadyAck {
+                        record: checked_record()?, native_parent: Some(stage.parent_identity()), before: checked_before,
+                    }).map_err(storage_error)?;
                     save(records, state)?;
                     self.checkpoint(path, Barrier::Ready)?;
                 }
@@ -331,7 +342,7 @@ impl TextRecovery {
                     let (stage, witness, before) = ready.ok_or_else(|| storage_error("missing native witness"))?;
                     let observed = observe(self.confirmed_missing.contains(path), &before)?;
                     if observed_text(observed)? != before {
-                        state.reset_ready(path, intent.id, p.id, witness).map_err(storage_error)?;
+                        state.reset_ready(path, intent.id(), p.id(), witness).map_err(storage_error)?;
                         save(records, state)?;
                         stage.cleanup()?;
                         continue;
@@ -344,21 +355,31 @@ impl TextRecovery {
                     let p = projection()?;
                     observed_text(read_text(full))?; // a later save is allowed, a read error is not
                     let (_, witness, _) = ready.ok_or_else(|| storage_error("missing native witness"))?;
-                    state.visible(path, intent.id, p.id, VisibleAck { record: checked_record()?, witness }).map_err(storage_error)?;
+                    state.visible(path, intent.id(), p.id(), VisibleAck { record: checked_record()?, witness }).map_err(storage_error)?;
                     save(records, state)?;
                     self.checkpoint(path, Barrier::Visible)?;
                 }
                 TextEffect::Finish => {
                     let p = projection()?;
-                    let installed = intent.checkout(&p.after, &p.candidate).map_err(storage_error)?;
-                    let observe_again = observed_text(read_text(full))? != installed;
                     let record = checked_record()?.clone();
+                    let projection = if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+                        let text = intent.checkout(p.after(), p.candidate()).map_err(storage_error)?;
+                        let observe_again = observed_text(read_text(full))? != text;
+                        Some(InstalledText { text, observe_again })
+                    } else {
+                        // No file was installed. Confirm the canonical record before committing metadata.
+                        File::open(record_path)?.sync_all()?;
+                        sync_dir(records)?;
+                        None
+                    };
                     self.checkpoint(path, Barrier::Finish)?;
-                    remove_orphan_stage(full, p.id)?;
-                    state.finish(path, intent.id, p.id, &record).map_err(storage_error)?;
+                    if projection.is_some() {
+                        remove_orphan_stage(full, p.id())?;
+                    }
+                    state.finish(path, intent.id(), p.id(), &record).map_err(storage_error)?;
                     save(records, state)?;
                     self.checkpoint(path, Barrier::Finished)?;
-                    return Ok(Some(CommittedText { record, installed, observe_again }));
+                    return Ok(Some(CommittedText { record, projection }));
                 }
                 TextEffect::Blocked(e) => return Err(storage_error(e)),
                 TextEffect::Done => return Ok(None),
@@ -369,7 +390,8 @@ impl TextRecovery {
 
     #[cfg(not(unix))]
     pub(super) fn resume(
-        &mut self, _records: &Path, _record_path: &Path, _full: &Path, _path: &str, _state: &mut RecoveryState, _writer: &str,
+        &mut self, _records: &Path, _record_path: &Path, _full: &Path, _path: &str, _state: &mut RecoveryState,
+        _writer: &str, _fence: &ReadyFence<'_>,
     ) -> io::Result<Option<CommittedText>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "native text recovery requires UNIX projection witnesses"))
     }
