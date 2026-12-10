@@ -324,7 +324,7 @@ impl MeshText {
             }
             let cached = self.sy.borrow().durable(&path);
             let canonical = opfs::read_record_checked(&self.topic, &path).await;
-            if !matches!(canonical, Lookup::Found(record) if Some(record) == cached) {
+            if !matches!(canonical, Lookup::Found(record) if Some(&record) == cached.as_ref()) {
                 self.work.borrow_mut().retry.insert(path.clone());
                 blocked.insert(path);
             }
@@ -366,6 +366,7 @@ impl MeshText {
                         TextInput::Admitted {
                             message: msg,
                             defer_conflicts: defer,
+                            resync_cache: Some(self.sy.clone()),
                         },
                         notify,
                     )
@@ -1042,6 +1043,37 @@ mod tests {
             tab.drain().iter().any(contains_card),
             "fresh checked state must become publishable"
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_detached_resync_budget_parks_path() {
+        let topic = generate_secret();
+        let tab = Tab::new(topic, DeviceKey::generate(), Syncer::new("receiver"));
+        let mut source = EgWalkerText::new("source");
+        source.edit_to("first\n");
+        let before = source.version();
+        source.edit_to("first\nsecond\n");
+        let gap = SyncMsg::TextDelta {
+            path: CARD.into(),
+            ops: source.encode_delta(&before),
+            vv: source.version_vector(),
+            origin: source.origin(),
+        };
+        let mut requests = 0;
+        for _ in 0..12 {
+            tab.event(Some(gap.clone()), Publish::None).await;
+            requests += tab
+                .drain()
+                .into_iter()
+                .filter(|msg| matches!(msg, SyncMsg::Resync { path } if path == CARD))
+                .count();
+        }
+        assert_eq!(
+            requests, 3,
+            "detached retries must not renew a path's resync budget"
+        );
+        assert_eq!(tab.lane.sy.borrow().parked_paths(), vec![CARD]);
+        assert!(tab.lane.sy.borrow().durable(CARD).is_none());
     }
 
     #[wasm_bindgen_test]

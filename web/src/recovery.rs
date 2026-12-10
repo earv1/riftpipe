@@ -307,6 +307,7 @@ pub(crate) enum TextInput {
     Admitted {
         message: SyncMsg,
         defer_conflicts: bool,
+        resync_cache: Option<Rc<RefCell<Syncer>>>,
     },
     Save(String),
     Remove,
@@ -458,11 +459,12 @@ impl RecoveryLock {
                 device,
                 writer,
                 path,
-                &scratch,
+                &mut scratch,
                 base.clone(),
                 draft,
                 &state,
                 lease,
+                None,
             )
             .await?
         } else {
@@ -484,6 +486,10 @@ impl RecoveryLock {
             }
         }
         let saved = matches!(input, TextInput::Save(_));
+        let resync_cache = match &input {
+            TextInput::Admitted { resync_cache, .. } => resync_cache.clone(),
+            _ => None,
+        };
         let snapshot;
         let draft = match input {
             TextInput::Admitted { message, .. } => DraftTextInput::Admitted(message),
@@ -495,7 +501,17 @@ impl RecoveryLock {
             TextInput::Scan | TextInput::Retry => DraftTextInput::StartupScan,
         };
         Ok(self
-            .plan_text(device, writer, path, &scratch, base, draft, &state, lease)
+            .plan_text(
+                device,
+                writer,
+                path,
+                &mut scratch,
+                base,
+                draft,
+                &state,
+                lease,
+                resync_cache,
+            )
             .await?
             .unwrap_or_else(|| no_change(record, saved)))
     }
@@ -505,16 +521,26 @@ impl RecoveryLock {
         device: DeviceId,
         writer: &str,
         path: &str,
-        scratch: &Syncer,
+        scratch: &mut Syncer,
         base: VisibleBase,
         draft: DraftTextInput<'_>,
         state: &RecoveryState,
         lease: bool,
+        resync_cache: Option<Rc<RefCell<Syncer>>>,
     ) -> Result<Option<TextOutcome>, JsValue> {
-        match scratch
-            .draft_text(path, base, draft, state.cuts(), lease, new_id())
-            .map_err(|e| error(&e))?
-        {
+        let planned = if let Some(cache) = resync_cache {
+            let mut cache = cache.borrow_mut();
+            if scratch.durable(path) == cache.durable(path) {
+                scratch.copy_text_resync(path, &cache);
+            }
+            let result =
+                scratch.draft_text_with_resync(path, base, draft, state.cuts(), lease, new_id());
+            cache.copy_text_resync(path, scratch);
+            result
+        } else {
+            scratch.draft_text(path, base, draft, state.cuts(), lease, new_id())
+        };
+        match planned.map_err(|e| error(&e))? {
             TextDraft::Planned(intent) => {
                 self.update(device, move |s| s.plan(*intent).map_err(error))
                     .await?;
@@ -1340,6 +1366,7 @@ mod tests {
                 TextInput::Admitted {
                     message: delta(&b),
                     defer_conflicts: false,
+                    resync_cache: None,
                 },
                 true,
             )
