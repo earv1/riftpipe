@@ -1595,19 +1595,19 @@ impl TreePeer {
         let state = (|| {
             self.lock_late(dir)?;
             let state = self.load_recovery(dir)?;
-            let cuts = recovery::load_cut_reconciliation(&self.records_dir(dir))?;
-            Ok::<_, std::io::Error>((state, cuts))
+            let holds = recovery::load_checkout_holds(&self.records_dir(dir))?;
+            Ok::<_, std::io::Error>((state, holds))
         })();
         match state {
-            Ok((state, cuts)) => {
+            Ok((state, holds)) => {
                 if std::mem::take(&mut self.text.unknown) {
                     self.text.rescan_records = true;
                     self.request_rescan();
                     self.text.releases += 1;
                 }
                 self.text.reserved.extend(state.text_intents().keys().cloned());
-                self.text.reserved.extend(cuts.iter().cloned());
-                self.text.cut_reconciliation = cuts;
+                self.text.reserved.extend(holds.pending_paths().cloned());
+                self.text.checkout_holds = holds;
                 Ok(state)
             }
             Err(e) => {
@@ -1621,7 +1621,8 @@ impl TreePeer {
 
     fn held_checkout_alias(&self, dir: &Path, path: &str) -> bool {
         !escapes(path) && !hidden(path)
-            && self.text.held_paths().any(|held| recovery::checkout_alias(dir, path, held))
+            && (self.text.held_paths().any(|held| recovery::checkout_alias(dir, path, held))
+                || self.text.held_projection_alias(dir, path))
     }
 
     fn publishable(&self, msg: SyncMsg) -> Option<SyncMsg> {
@@ -1690,7 +1691,7 @@ impl TreePeer {
                 }
             }
             let records = self.records_dir(dir);
-            self.text.set_cut_reconciliation(&records, path, false)?;
+            self.text.complete_checkout_hold(&records, dir, path)?;
             if empty_over_tomb {
                 // The intent is durably finished, but the empty file is not a save.
                 // Keep publication held without preventing a later valid Restore.
@@ -6503,5 +6504,26 @@ mod tests {
         assert_eq!(assert_text_record(&df, &[]), "hello world\n");
         drop(fresh);
         for d in [df, dm, dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_projected_inode_stays_held_after_compensation_replaces_it() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let alias = d.join("preview.bin");
+        std::fs::hard_link(d.join("card.md"), &alias).unwrap();
+        for _ in 0..2 {
+            let mut fresh = restart_founder(&d);
+            assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+            assert_eq!(std::fs::read_to_string(&alias).unwrap(), "world\n");
+            assert!(fresh.full_state().iter().all(|msg| msg.path() != Some("preview.bin")),
+                "a retained projection inode must not be seeded as an LWW file");
+            assert!(fresh.local_changes(&alias, &d).is_empty());
+        }
+        let mut other = TreePeer::new();
+        assert!(other.lock_recovery_namespace(&d).is_err(), "a driver switch must still hold the retained inode");
+        drop(other);
+        std::fs::remove_file(&alias).unwrap();
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
     }
 }
