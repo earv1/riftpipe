@@ -3,8 +3,7 @@
 // never fetched, and a view-only device sees the image but gets no Edit / Insert.
 import http from "node:http";
 import { deflateSync } from "node:zlib";
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8170";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -132,7 +131,7 @@ const waitWidth = (page, ms) =>
   ).then((h) => h.jsonValue());
 const fetchBlob = (page, src) => page.evaluate((u) => fetch(u).then(() => "ok", () => "revoked"), src);
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   let a, b, c, d, ticket, cardId, keptSrc;
 
