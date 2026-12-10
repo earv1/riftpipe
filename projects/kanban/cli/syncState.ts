@@ -75,8 +75,7 @@ export function agoText(secs: number): string {
   return `${Math.floor(s / 86400)}d`;
 }
 
-export const OLD_RIFTPIPE_WHY =
-  "the riftpipe running here is too old to say whether it's connected; update it (cargo install --path . --locked) and restart boards run";
+export const OLD_RIFTPIPE_WHY = "riftpipe on this machine is too old to report sync state";
 
 const BLOCKED_WHY: Record<string, string> = {
   "view-only": "this device can only view this board; ask an admin to approve it to edit",

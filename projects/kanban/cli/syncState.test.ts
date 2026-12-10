@@ -73,11 +73,12 @@ Deno.test("describeSync — no running peer: says which part isn't running", () 
   assert.equal(killed.lastSync, NOW - 60);
 });
 
-Deno.test("describeSync — an old riftpipe: unknown, update it", () => {
+Deno.test("describeSync — an old riftpipe: unknown, and the why tells no one to build or install", () => {
   assert.deepEqual(describeSync({ ...base, oldRiftpipe: true }), { state: "unknown", ok: false, peers: 0, lastSync: null, why: OLD_RIFTPIPE_WHY });
   const noFile = describeSync({ ...base, file: null });
   assert.equal(noFile.state, "unknown");
   assert.equal(syncSummary(noFile, NOW), "unknown (update riftpipe)");
+  assert.equal(syncLine(noFile), "saved here; not synced yet: riftpipe on this machine is too old to report sync state");
 });
 
 Deno.test("agoText, parseSyncFile, syncJson", () => {
