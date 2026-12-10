@@ -28,9 +28,11 @@ try {
 
   // Done follows the column: drag the card into Done (patchCard column=Done sets done = true).
   await p.locator(".card", { hasText: "smoke card" }).dragTo(p.locator(".column", { has: p.locator(".column-title", { hasText: "Done" }) }));
-  await wait(600);
-  const doneClass = await p.locator(".card", { hasText: "smoke card" }).getAttribute("class");
-  if (!doneClass?.includes("done")) fail(`card not marked done, class=${doneClass}`);
+  await p.waitForFunction(
+    () => [...document.querySelectorAll(".card")].some((c) => c.classList.contains("done") && c.querySelector(".title")?.textContent?.trim() === "smoke card"),
+    null,
+    { timeout: 8000 },
+  ).catch(async () => fail(`card not marked done, class=${await p.locator(".card", { hasText: "smoke card" }).getAttribute("class")}`));
   if (await p.locator(".card", { hasText: "smoke card" }).locator('input[type="checkbox"]').count()) fail("a tile has no done checkbox");
   console.log("✓ moved into Done (card shows done, no checkbox)");
 
