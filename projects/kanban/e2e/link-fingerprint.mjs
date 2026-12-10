@@ -4,7 +4,7 @@
 // whatever slug each gave it; a link to B's own Alpha says, on A, that A's alpha is a different board; a link
 // without fp= (an older one) still finds the board by slug.
 import { launchBrowser } from "./boards.mjs";
-import { assertCleanCardLinkUrl, assertNoBoardLinkSecrets, cardLinkSecrets, recordCardLinkHistory, redactCardLinkError } from "./card-link-security.mjs";
+import { assertCleanCardLinkUrl, assertNoBoardLinkSecrets, cardLinkSecrets, recordCardLinkConsole, recordCardLinkHistory, redactCardLinkError } from "./card-link-security.mjs";
 
 const PORT = process.env.PORT || "8191";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -22,6 +22,7 @@ const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
   const ctxB = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
+  const consoleChecks = [ctxA, ctxB].map(recordCardLinkConsole);
   for (const ctx of [ctxA, ctxB]) await recordCardLinkHistory(ctx);
   const a = await ctxA.newPage();
   const b = await ctxB.newPage();
@@ -216,6 +217,7 @@ try {
 
   await step("9 a colliding fingerprint names the candidates and selects neither, even with a matching slug", async () => {
     const ctx = await browser.newContext();
+    consoleChecks.push(recordCardLinkConsole(ctx));
     try {
       // Seed only the local list; no need to mint real boards with colliding topics.
       await ctx.addInitScript(() => localStorage.setItem("riftboard:boards", JSON.stringify({
@@ -245,6 +247,7 @@ try {
     }
   });
 
+  for (const checkConsole of consoleChecks) checkConsole(secrets);
   for (const page of [a, b]) await assertCleanCardLinkUrl(page, secrets);
   if (dialogs.length) throw new Error(`unexpected dialogs: ${dialogs.join(" | ")}`);
   if (pageErrors) throw new Error(`${pageErrors} unexpected page error(s)`);

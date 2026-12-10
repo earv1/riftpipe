@@ -15,6 +15,15 @@ export function recordCardLinkHistory(context) {
   }, HISTORY_KEY);
 }
 
+/** Capture startup logs too, before the test has read the fixture's credentials. Never echo a log. */
+export function recordCardLinkConsole(context) {
+  const messages = [];
+  context.on("console", (message) => messages.push(message.text()));
+  return (boards) => {
+    for (const message of messages) assertNoBoardLinkSecrets(message, "the browser console", boards);
+  };
+}
+
 /** Read the fixture's full topic from OPFS, not from the URL or the clipboard under test. */
 export async function cardLinkSecrets(page) {
   const { ticket, topics } = await page.evaluate(async () => {

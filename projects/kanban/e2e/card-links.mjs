@@ -4,7 +4,7 @@
 // the hash is stored, then dropped; "Copy link" copies `?b=<board>&fp=<fingerprint>&card=<id>`, which opens the
 // card on a device with the board and says so (creating nothing) on one without it.
 import { launchBrowser } from "./boards.mjs";
-import { assertCleanCardLinkHistory, assertCleanCardLinkUrl, assertNoBoardLinkSecrets, cardLinkSecrets, recordCardLinkHistory, redactCardLinkError } from "./card-link-security.mjs";
+import { assertCleanCardLinkHistory, assertCleanCardLinkUrl, assertNoBoardLinkSecrets, cardLinkSecrets, recordCardLinkConsole, recordCardLinkHistory, redactCardLinkError } from "./card-link-security.mjs";
 
 const PORT = process.env.PORT || "8167";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -23,6 +23,7 @@ try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
   const ctxB = await browser.newContext();
   const ctxC = await browser.newContext();
+  const consoleChecks = [ctxA, ctxB, ctxC].map(recordCardLinkConsole);
   for (const ctx of [ctxA, ctxB, ctxC]) await recordCardLinkHistory(ctx);
   const a = await ctxA.newPage();
   const b = await ctxB.newPage();
@@ -316,7 +317,9 @@ try {
   });
 
   await step("15 ws mode (the native bridge): the room stays in the hash, and there is no Copy link", async () => {
-    const w = await (await browser.newContext()).newPage();
+    const wsContext = await browser.newContext();
+    consoleChecks.push(recordCardLinkConsole(wsContext));
+    const w = await wsContext.newPage();
     w.on("pageerror", () => pageErrors++);
     const room = "room" + Math.random().toString(16).slice(2, 8);
     await w.goto(`${base}?transport=ws#${room}`, { waitUntil: "load" });
@@ -347,6 +350,49 @@ try {
     await w.context().close();
   });
 
+  await step("16 synthetic clipboard failures and console leaks produce redacted diagnostics", async () => {
+    const secret = "12".repeat(32);
+    const topic = "ab".repeat(32);
+    const ticket = secret + "34".repeat(33);
+    const ctx = await browser.newContext();
+    try {
+      const checkConsole = recordCardLinkConsole(ctx);
+      const page = await ctx.newPage();
+      for (const [kind, value, label] of [
+        ["secret", secret, "board secret"],
+        ["topic", topic, "full board topic"],
+        ["ticket", ticket, "board ticket"],
+      ]) {
+        let diagnostic;
+        try {
+          await step("synthetic clipboard failure", () => { throw new Error(`clipboard held ${value}`); });
+        } catch (error) {
+          diagnostic = error.message;
+        }
+        if (diagnostic !== "FAIL synthetic clipboard failure: clipboard held <redacted>") {
+          throw new Error("the synthetic clipboard failure did not produce a redacted diagnostic");
+        }
+
+        await Promise.all([
+          ctx.waitForEvent("console", { predicate: (m) => m.text().startsWith("synthetic console leak:"), timeout: TIMEOUT }),
+          page.evaluate((v) => console.warn(`synthetic console leak: ${v}`), value),
+        ]);
+        let caught;
+        try {
+          checkConsole([{ [kind]: value }]);
+        } catch (error) {
+          caught = error.message;
+        }
+        if (caught !== `the browser console contains a ${label} (redacted)`) {
+          throw new Error("the synthetic console leak did not produce a redacted diagnostic");
+        }
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  for (const checkConsole of consoleChecks) checkConsole(secrets);
   for (const page of [a, b, c]) await noSecret(page);
   if (dialogs.length) throw new Error(`unexpected dialogs: ${dialogs.join(" | ")}`);
   if (pageErrors) throw new Error(`${pageErrors} unexpected page error(s)`);
