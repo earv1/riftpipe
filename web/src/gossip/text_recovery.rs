@@ -40,6 +40,7 @@ pub(super) struct MeshText {
     sy: Rc<SyncerCell>,
     au: Rc<RefCell<Auth>>,
     session: Weak<()>,
+    holds_compensator: Rc<std::cell::Cell<bool>>,
     out: Out,
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
@@ -57,6 +58,7 @@ impl MeshText {
         sy: Rc<SyncerCell>,
         au: Rc<RefCell<Auth>>,
         session: Weak<()>,
+        holds_compensator: Rc<std::cell::Cell<bool>>,
         out: Out,
         on_merged: crate::tree_sync::OnChange,
     ) -> Self {
@@ -65,6 +67,7 @@ impl MeshText {
             sy,
             au,
             session,
+            holds_compensator,
             out,
             on_merged,
             work: RefCell::new(Work::default()),
@@ -72,7 +75,7 @@ impl MeshText {
     }
 
     fn lease(&self) -> bool {
-        LATE_LOCKS.with(|locks| locks.borrow().get(&self.topic) == Some(&true))
+        self.holds_compensator.get()
     }
 
     fn sign(&self, scope: Scope, msg: SyncMsg, blocked: &impl Fn(&str) -> bool) {
@@ -591,6 +594,7 @@ mod tests {
     struct Tab {
         lane: Rc<MeshText>,
         _session: Rc<()>,
+        lease: Option<LateLease>,
         changes: Rc<RefCell<Vec<Change>>>,
     }
 
@@ -605,6 +609,7 @@ mod tests {
                 Rc::new(RefCell::new(cache)),
                 Rc::new(RefCell::new(Auth::new(key, topic))),
                 Rc::downgrade(&session),
+                Rc::new(std::cell::Cell::new(false)),
                 Out {
                     q: Rc::new(RefCell::new(OutQueue::new())),
                     wake,
@@ -614,8 +619,22 @@ mod tests {
             Self {
                 lane,
                 _session: session,
+                lease: None,
                 changes,
             }
+        }
+
+        fn start_lease(
+            &mut self,
+        ) -> impl std::future::Future<Output = Option<LateLockGrant>> + 'static {
+            let (lease, grant) =
+                LateLease::start(self.lane.topic, self.lane.holds_compensator.clone());
+            assert!(self.lease.replace(lease).is_none());
+            grant
+        }
+
+        async fn hold_lease(&mut self) {
+            assert_eq!(self.start_lease().await, Some(LateLockGrant::Free));
         }
 
         async fn event(&self, msg: Option<SyncMsg>, publish: Publish) {
@@ -653,7 +672,14 @@ mod tests {
     }
 
     async fn fixture(equal: bool, first_card: bool) -> ([u8; 32], [u8; 32], Syncer, SyncMsg) {
-        let topic = generate_secret();
+        fixture_on(generate_secret(), equal, first_card).await
+    }
+
+    async fn fixture_on(
+        topic: [u8; 32],
+        equal: bool,
+        first_card: bool,
+    ) -> ([u8; 32], [u8; 32], Syncer, SyncMsg) {
         let key = DeviceKey::generate();
         let seed = key.seed();
         let device = key.id();
@@ -832,8 +858,8 @@ mod tests {
     async fn recovery_web_takeover_missing_vs_error() {
         for fault in [false, true] {
             let (topic, seed, cache, incoming) = fixture(false, true).await;
-            assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
-            let original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+            let mut original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+            original.hold_lease().await;
             stop_after(topic, CARD, TextBarrier::Planned);
             original.event(Some(incoming), Publish::None).await;
             assert!(original.drain().is_empty() && original.changes.borrow().is_empty());
@@ -940,18 +966,14 @@ mod tests {
         LATE_LOCK_REQUESTED.with(|listener| listener.replace(Some((name, requested))));
         let close = async {
             queued.await.unwrap();
-            assert_eq!(
-                LATE_LOCKS.with(|locks| locks.borrow().get(&topic).copied()),
-                Some(false)
-            );
             // No release callback: tearing down the browsing context releases its lifetime lock.
             Function::new_with_args("frame", "frame.remove()")
                 .call1(&JsValue::NULL, &frame)
                 .unwrap();
         };
-        let (grant, ()) = futures_util::join!(acquire_late_lock(topic), close);
+        let mut waiter = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
+        let (grant, ()) = futures_util::join!(waiter.start_lease(), close);
         assert_eq!(grant, Some(LateLockGrant::AfterWait));
-        let waiter = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
         waiter.lane.clone().retry().await;
         assert_eq!(
             opfs::read_record_checked(&topic, CARD).await,
@@ -990,8 +1012,8 @@ mod tests {
     #[wasm_bindgen_test]
     async fn recovery_web_file_failure_keeps_teammate_text() {
         let (topic, seed, cache, incoming) = fixture(false, false).await;
-        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
-        let original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        let mut original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        original.hold_lease().await;
         inject_recovery_io(topic, CARD, RecoveryIo::WriteText);
         original.event(Some(incoming), Publish::None).await;
         assert_eq!(
@@ -1024,8 +1046,8 @@ mod tests {
     #[wasm_bindgen_test]
     async fn recovery_web_save_precedes_released_content() {
         let (topic, seed, cache, incoming) = fixture(false, false).await;
-        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
-        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
         stop_after(topic, CARD, TextBarrier::Ready);
         let replay = postcard::from_bytes(&postcard::to_allocvec(&incoming).unwrap()).unwrap();
         tab.event(Some(replay), Publish::None).await;
@@ -1078,8 +1100,8 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
-        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
         stop_after(topic, CARD, TextBarrier::Ready);
         tab.event(Some(incoming), Publish::None).await;
         assert!(!tab.drain().iter().any(contains_card));
@@ -1210,11 +1232,103 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_review_board_switch_releases_compensator() {
+        let secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let (_, seed, cache, incoming) = fixture_on(topic, false, false).await;
+        let key = DeviceKey::from_seed(&seed);
+        let device = key.id();
+        let target = with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |state| {
+                let (&target, cut) = state.cuts().first_key_value().unwrap();
+                assert!(state.drop_cut(&target, cut.revoke_id));
+                Ok(target)
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let mesh = node.join(secret, None, &[]).await.unwrap();
+        let (granted, held) = futures_channel::oneshot::channel();
+        let name = format!("riftpipe-late-{}", hex32(&topic));
+        LATE_LOCK_GRANTED.with(|hook| hook.replace(Some((name.clone(), granted))));
+        let a = GossipTreeSync::new(mesh, cache, Rc::new(|_| {}), Auth::new(key, topic));
+        let lane = a.text.clone();
+        set_active(a);
+        held.await.unwrap();
+        stop_after(topic, CARD, TextBarrier::Ready);
+        lane.process(
+            TrustAction::Refresh,
+            Some(MeshMsg::Sync(incoming)),
+            Some([19; 32]),
+            Publish::None,
+        )
+        .await
+        .unwrap();
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(lock
+                .load_or_new(device)
+                .await?
+                .text_intents()
+                .contains_key(CARD));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let mut b = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
+        let (requested, queued) = futures_channel::oneshot::channel();
+        LATE_LOCK_REQUESTED.with(|hook| hook.replace(Some((name, requested))));
+        let switch = async {
+            queued.await.unwrap();
+            clear_active(); // Switch boards without closing the page.
+            opfs::set_active_board(generate_secret());
+        };
+        let (grant, ()) = futures_util::join!(b.start_lease(), switch);
+        assert_eq!(
+            grant,
+            Some(LateLockGrant::AfterWait),
+            "a live waiter must be able to compensate the departed board"
+        );
+        for action in [
+            TrustAction::Claim,
+            TrustAction::Grant(target),
+            TrustAction::Revoke(target),
+        ] {
+            assert!(
+                b.lane
+                    .clone()
+                    .process(action, None, None, Publish::None)
+                    .await
+                    .unwrap()
+                    .0
+            );
+        }
+        b.lane.clone().retry().await;
+        let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
+            panic!("redo never installed")
+        };
+        assert!(
+            text.contains("hello") && text.contains("teammate"),
+            "B's redo must compensate the new cut: {text}"
+        );
+        with_recovery_lock(topic, move |lock| async move {
+            let state = lock.load_or_new(device).await?;
+            assert!(state.cuts().contains_key(&target));
+            assert!(!state.text_intents().contains_key(CARD));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
         let (topic, seed, cache, incoming) = fixture(true, false).await;
-        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
         let old = cache.durable(CARD).unwrap();
-        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
         inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
         tab.event(Some(incoming), Publish::None).await;
         tab.event(None, Publish::Neighbor([1; 32])).await;

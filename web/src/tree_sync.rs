@@ -33,6 +33,7 @@ pub async fn connect_and_sync(
     on_change: js_sys::Function,
 ) -> Result<(), JsValue> {
     let link = crate::connect_via_signaling(&ws_url, &room).await?;
+    crate::gossip::clear_active();
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;

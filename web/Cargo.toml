@@ -61,6 +61,8 @@ features = [
     "Storage",
     "StorageEvent",
     "DomException",
+    "AbortController",
+    "AbortSignal",
     "IdbCursorWithValue",
     "IdbDatabase",
     "IdbFactory",

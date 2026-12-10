@@ -1184,84 +1184,115 @@ fn trust_store_key(topic: &[u8; 32]) -> String {
 
 type SyncerCell = RefCell<riftpipe_core::sync::Syncer>;
 
-thread_local! {
-    /// Per board: `false` = this tab asked for the compensator Web Lock, `true` = holds it.
-    static LATE_LOCKS: std::cell::RefCell<std::collections::HashMap<[u8; 32], bool>> = Default::default();
-}
-
 #[cfg(test)]
 thread_local! {
     static LATE_LOCK_REQUESTED: RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>> = const { RefCell::new(None) };
+    static LATE_LOCK_GRANTED: RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>> = const { RefCell::new(None) };
 }
 
-/// How this tab got board `topic`'s compensator lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LateLockGrant {
-    /// It was free when asked (no other tab of this device held it), or this tab holds it already.
-    Free,
-    /// Another tab held it; it passed to this live tab when that one closed.
-    AfterWait,
+/// The owner is the board session, not the tab or the spawned request task.
+struct LateLease {
+    held: Rc<std::cell::Cell<bool>>,
+    abort: Option<web_sys::AbortController>,
+    _release: futures_channel::oneshot::Sender<()>,
 }
 
-/// Wait until this tab is board `topic`'s compensator: the Web Lock `riftpipe-late-<hex topic>`,
-/// held until the tab closes, so only one tab per device ever compensates. `None` if the
-/// browser has no Web Locks API (this tab then never compensates).
-pub(crate) async fn acquire_late_lock(topic: [u8; 32]) -> Option<LateLockGrant> {
-    loop {
-        match LATE_LOCKS.with(|l| l.borrow().get(&topic).copied()) {
-            Some(true) => return Some(LateLockGrant::Free),
-            Some(false) => gloo_timers::future::TimeoutFuture::new(50).await,
-            None => {
-                LATE_LOCKS.with(|l| l.borrow_mut().insert(topic, false));
-                break;
+impl LateLease {
+    fn start(topic: [u8; 32], held: Rc<std::cell::Cell<bool>>) -> (Self, impl std::future::Future<Output = Option<LateLockGrant>>) {
+        let name = format!("riftpipe-late-{}", hex32(&topic));
+        let abort = web_sys::AbortController::new().ok();
+        let signal = abort.as_ref().map(web_sys::AbortController::signal);
+        let (release, released) = futures_channel::oneshot::channel();
+        let acquire = {
+            let held = held.clone();
+            async move {
+                let signal = signal?;
+                let released = Rc::new(RefCell::new(Some(released)));
+                match request_late_lock(&name, true, &signal, held.clone(), released.clone()).await {
+                    Some(true) => Some(LateLockGrant::Free),
+                    Some(false) => request_late_lock(&name, false, &signal, held, released).await.filter(|got| *got).map(|_| LateLockGrant::AfterWait),
+                    None => None,
+                }
             }
-        }
+        };
+        (Self { held, abort, _release: release }, acquire)
     }
-    let name = format!("riftpipe-late-{}", hex32(&topic));
-    let grant = match request_web_lock(&name, true).await {
-        Some(true) => Some(LateLockGrant::Free),
-        Some(false) => request_web_lock(&name, false).await.filter(|got| *got).map(|_| LateLockGrant::AfterWait),
-        None => None,
-    };
-    LATE_LOCKS.with(|l| match grant {
-        Some(_) => l.borrow_mut().insert(topic, true),
-        None => l.borrow_mut().remove(&topic),
-    });
-    grant
 }
 
-/// `navigator.locks.request(name, {ifAvailable}, cb)`, held until the tab closes once granted.
-/// `Some(true)` once held; `Some(false)` if `if_available` and another context holds it; `None`
-/// without the Web Locks API.
-async fn request_web_lock(name: &str, if_available: bool) -> Option<bool> {
-    use wasm_bindgen::JsCast;
+impl Drop for LateLease {
+    fn drop(&mut self) {
+        self.held.set(false);
+        if let Some(abort) = &self.abort { abort.abort(); }
+        // Dropping _release resolves the callback promise if already granted.
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateLockGrant { Free, AfterWait }
+
+async fn request_late_lock(
+    name: &str,
+    if_available: bool,
+    signal: &web_sys::AbortSignal,
+    held: Rc<std::cell::Cell<bool>>,
+    released: Rc<RefCell<Option<futures_channel::oneshot::Receiver<()>>>>,
+) -> Option<bool> {
+    use futures_util::{future::{select, Either}, FutureExt};
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::{future_to_promise, JsFuture};
+    if signal.aborted() { return None; }
     let window = web_sys::window()?;
-    let locks = js_sys::Reflect::get(&window.navigator(), &"locks".into()).ok().filter(|l| !l.is_undefined() && !l.is_null())?;
+    let locks = js_sys::Reflect::get(&window.navigator(), &"locks".into()).ok()?;
     let request = js_sys::Reflect::get(&locks, &"request".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
     let (tx, rx) = futures_channel::oneshot::channel::<bool>();
-    let granted = wasm_bindgen::closure::Closure::once_into_js(move |lock: wasm_bindgen::JsValue| -> js_sys::Promise {
-        let held = !lock.is_null();
-        let _ = tx.send(held);
-        if held {
-            js_sys::Promise::new(&mut |_, _| {})
-        } else {
-            js_sys::Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED)
+    let granted = wasm_bindgen::closure::Closure::once({
+        let signal = signal.clone();
+        #[cfg(test)]
+        let name = name.to_owned();
+        move |lock: JsValue| -> js_sys::Promise {
+            if lock.is_null() || signal.aborted() {
+                let _ = tx.send(false);
+                return js_sys::Promise::resolve(&JsValue::UNDEFINED);
+            }
+            held.set(true);
+            let _ = tx.send(true);
+            #[cfg(test)]
+            notify_late_lock(&LATE_LOCK_GRANTED, &name);
+            let released = released.borrow_mut().take().expect("only one lock granted per session");
+            future_to_promise(async move {
+                let _ = released.await;
+                Ok(JsValue::UNDEFINED)
+            })
         }
     });
     let options = js_sys::Object::new();
-    js_sys::Reflect::set(&options, &"ifAvailable".into(), &if_available.into()).ok()?;
-    request.call3(&locks, &name.into(), &options, &granted).ok()?;
-    #[cfg(test)]
-    if !if_available {
-        LATE_LOCK_REQUESTED.with(|listener| {
-            let mut listener = listener.borrow_mut();
-            if listener.as_ref().is_some_and(|(expected, _)| expected == name) {
-                let (_, ready) = listener.take().unwrap();
-                let _ = ready.send(());
-            }
-        });
+    if if_available {
+        js_sys::Reflect::set(&options, &"ifAvailable".into(), &true.into()).ok()?;
+    } else {
+        js_sys::Reflect::set(&options, &"signal".into(), signal).ok()?;
     }
-    rx.await.ok()
+    let request = request.call3(&locks, &name.into(), &options, granted.as_ref()).ok()?;
+    #[cfg(test)]
+    if !if_available { notify_late_lock(&LATE_LOCK_REQUESTED, name); }
+    // Await rejection as well as the grant. An aborted pending request never calls its callback.
+    match select(rx, JsFuture::from(js_sys::Promise::resolve(&request))).await {
+        Either::Left((grant, _)) => grant.ok(),
+        Either::Right((_, grant)) => grant.now_or_never().and_then(Result::ok),
+    }
+}
+
+#[cfg(test)]
+fn notify_late_lock(
+    hook: &'static std::thread::LocalKey<RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>>>,
+    name: &str,
+) {
+    hook.with(|listener| {
+        let mut listener = listener.borrow_mut();
+        if listener.as_ref().is_some_and(|(expected, _)| expected == name) {
+            let (_, ready) = listener.take().unwrap();
+            let _ = ready.send(());
+        }
+    });
 }
 
 fn epoch_store_key(topic: &[u8; 32]) -> String {
@@ -1385,6 +1416,7 @@ pub struct GossipTreeSync {
     /// incoming writes.
     auth: std::rc::Rc<std::cell::RefCell<Auth>>,
     session: Rc<()>,
+    _late_lease: LateLease,
     text: Rc<MeshText>,
     _recovery_wake: Option<crate::recovery::WakeListener>,
     /// Feeds sibling tabs' persisted trust/epoch changes into `auth`.
@@ -1674,12 +1706,14 @@ impl GossipTreeSync {
         spawn_drain(sender.clone(), cipher.clone(), queue.clone(), wake_rx);
         let out = Out { q: queue, wake: wake_tx };
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), out.clone(), on_merged));
+        let held = Rc::new(std::cell::Cell::new(false));
+        let (late_lease, acquire) = LateLease::start(topic, held.clone());
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged));
         let (recovery_tx, mut recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if acquire_late_lock(topic).await.is_some() { let _ = wake.try_send(()); }
+                if acquire.await.is_some() { let _ = wake.try_send(()); }
             });
         }
         let recovery_wake = crate::recovery::WakeListener::new(topic, {
@@ -1974,6 +2008,7 @@ impl GossipTreeSync {
             versions,
             auth,
             session,
+            _late_lease: late_lease,
             text,
             _recovery_wake: recovery_wake,
             _storage: storage,
@@ -3508,45 +3543,26 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    async fn the_late_lock_is_reentrant_within_a_tab() {
+    async fn the_late_lock_cancels_a_departed_waiter_and_hands_over() {
+        use std::cell::Cell;
         let topic = riftpipe_core::crypto::generate_secret();
-        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
-        let again = Box::pin(acquire_late_lock(topic));
-        let timeout = gloo_timers::future::TimeoutFuture::new(1000);
-        match futures_util::future::select(again, timeout).await {
-            futures_util::future::Either::Left((held, _)) => assert_eq!(held, Some(LateLockGrant::Free)),
-            futures_util::future::Either::Right(_) => panic!("a second acquire in the same tab timed out"),
-        }
-    }
-
-    /// Another context (a second tab) asking for a held compensator lock is refused; a tab that
-    /// waited for it learns the lock passed to it (`AfterWait`) once the holder lets go.
-    #[wasm_bindgen_test]
-    async fn the_late_lock_excludes_another_tab_and_reports_a_handover() {
-        use wasm_bindgen::JsCast;
-        let topic = riftpipe_core::crypto::generate_secret();
-        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
         let name = format!("riftpipe-late-{}", hex32(&topic));
-        assert_eq!(request_web_lock(&name, true).await, Some(false), "a second holder is refused");
+        let (holder, grant) = LateLease::start(topic, Rc::new(Cell::new(false)));
+        assert_eq!(grant.await, Some(LateLockGrant::Free));
+        let (departed, grant) = LateLease::start(topic, Rc::new(Cell::new(false)));
+        let (requested, queued) = futures_channel::oneshot::channel();
+        LATE_LOCK_REQUESTED.with(|hook| hook.replace(Some((name.clone(), requested))));
+        let close = async { queued.await.unwrap(); drop(departed); };
+        let (grant, ()) = futures_util::join!(grant, close);
+        assert_eq!(grant, None, "the queued request is aborted on teardown");
 
-        let other = riftpipe_core::crypto::generate_secret();
-        let hold = js_sys::Function::new_with_args(
-            "name",
-            "let release; const held = new Promise(r => release = r); navigator.locks.request(name, () => held); return release;",
-        );
-        let release = hold
-            .call1(&wasm_bindgen::JsValue::NULL, &format!("riftpipe-late-{}", hex32(&other)).into())
-            .unwrap()
-            .dyn_into::<js_sys::Function>()
-            .unwrap();
-        sleep_ms(50).await;
-        let waiting = wasm_bindgen_futures::JsFuture::from(wasm_bindgen_futures::future_to_promise(async move {
-            Ok(wasm_bindgen::JsValue::from(acquire_late_lock(other).await == Some(LateLockGrant::AfterWait)))
-        }));
-        sleep_ms(100).await;
-        assert_eq!(LATE_LOCKS.with(|l| l.borrow().get(&other).copied()), Some(false), "still waiting");
-        release.call0(&wasm_bindgen::JsValue::NULL).unwrap();
-        assert_eq!(waiting.await.unwrap().as_bool(), Some(true));
+        let (waiting, grant) = LateLease::start(topic, Rc::new(Cell::new(false)));
+        let (requested, queued) = futures_channel::oneshot::channel();
+        LATE_LOCK_REQUESTED.with(|hook| hook.replace(Some((name, requested))));
+        let release = async { queued.await.unwrap(); drop(holder); };
+        let (grant, ()) = futures_util::join!(grant, release);
+        assert_eq!(grant, Some(LateLockGrant::AfterWait));
+        assert!(waiting.held.get());
     }
 
     #[wasm_bindgen_test]
