@@ -1,6 +1,6 @@
 //! Checked native storage for write-ahead recovery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ use riftpipe_core::sync::DurablePath;
 
 pub(super) const RECOVERY_FILE: &str = "recovery.bin";
 const LOCK_FILE: &str = "late.lock";
+const CUT_RECONCILIATION_FILE: &str = "cut-reconciliation.bin";
+const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v1";
 
 pub(super) fn storage_error(error: impl Into<String>) -> io::Error {
     io::Error::other(error.into())
@@ -110,6 +112,45 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
     }
 }
 
+/// The native-only hold list bridges Finish and the next intent; it is not text or cut state.
+/// Read and write it under the same journal lock as the core recovery envelope.
+pub(super) fn load_cut_reconciliation(records: &Path) -> io::Result<BTreeSet<String>> {
+    match read_checked(&records.join(CUT_RECONCILIATION_FILE), |path| {
+        let bytes = fs::read(path)?;
+        let (magic, paths): (&str, BTreeSet<String>) =
+            postcard::from_bytes(&bytes).map_err(|e| storage_error(e.to_string()))?;
+        if magic != CUT_RECONCILIATION_MAGIC || !paths.iter().all(|p| valid_text_path(p))
+            || postcard::to_allocvec(&(magic, &paths)).expect("encode cut reconciliation") != bytes
+        {
+            return Err(storage_error("invalid cut reconciliation hold list"));
+        }
+        sync_dir(records)?;
+        Ok(paths)
+    }) {
+        Lookup::Found(paths) => Ok(paths),
+        Lookup::Missing => Ok(BTreeSet::new()),
+        Lookup::Unreadable(error) => Err(storage_error(error)),
+    }
+}
+
+fn other_namespace_work(records: &Path, topic: &[u8; 32]) -> io::Result<(BTreeSet<String>, bool)> {
+    if !fs::symlink_metadata(records)?.is_dir() {
+        return Err(storage_error(format!("{} is not a real recovery directory", records.display())));
+    }
+    let (journal_paths, revoke) = match read_checked(&records.join(RECOVERY_FILE), |path| {
+        let pending = RecoveryState::pending_for_topic(&fs::read(path)?, topic).map_err(storage_error)?;
+        sync_dir(records)?;
+        Ok(pending)
+    }) {
+        Lookup::Found(pending) => pending,
+        Lookup::Missing => (Vec::new(), false),
+        Lookup::Unreadable(error) => return Err(storage_error(error)),
+    };
+    let mut paths = load_cut_reconciliation(records)?;
+    paths.extend(journal_paths);
+    Ok((paths, revoke))
+}
+
 /// Check the other scoped journals under the checkout writer lock, before opening the tree.
 /// No current namespace means a fresh host, which would replace its original resumption key.
 pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io::Result<()> {
@@ -133,26 +174,17 @@ pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io:
         if current == Some(records.as_path()) {
             continue;
         }
-        let journal = records.join(RECOVERY_FILE);
-        let observed = match fs::symlink_metadata(&records) {
-            Ok(meta) if meta.is_dir() => read_checked(&journal, |path| {
-                let pending = RecoveryState::pending_for_topic(&fs::read(path)?, &topic).map_err(storage_error)?;
-                sync_dir(&records)?;
-                Ok(pending)
-            }),
-            Ok(_) => Lookup::Unreadable(format!("{} is not a real recovery directory", records.display())),
-            Err(e) => Lookup::Unreadable(format!("{}: {e}", records.display())),
-        };
-        match observed {
-            Lookup::Missing => {}
-            Lookup::Found((paths, revoke)) if !paths.is_empty() || revoke => {
+        match other_namespace_work(&records, &topic) {
+            Ok((paths, revoke)) if !paths.is_empty() || revoke => {
                 let mut work = Vec::new();
-                if !paths.is_empty() { work.push(format!("pending paths: {}", paths.join(", "))); }
+                if !paths.is_empty() {
+                    work.push(format!("pending paths: {}", paths.into_iter().collect::<Vec<_>>().join(", ")));
+                }
                 if revoke { work.push("prepared revoke".into()); }
                 pending.push(format!("{label} ({})", work.join("; ")));
             }
-            Lookup::Found(_) => {}
-            Lookup::Unreadable(e) => pending.push(format!("{label} (cannot check journal: {e})")),
+            Ok(_) => {}
+            Err(e) => pending.push(format!("{label} (cannot check journal: {e})")),
         }
     }
     if pending.is_empty() {
@@ -277,6 +309,7 @@ pub(super) struct TextRecovery {
     pub(super) unknown: bool,
     pub(super) rescan_records: bool,
     pub(super) reserved: HashSet<String>,
+    pub(super) cut_reconciliation: BTreeSet<String>,
     pub(super) drafts: HashMap<String, TextIntent>,
     pub(super) blocked: HashSet<String>,
     pub(super) deferred: HashSet<String>,
@@ -340,7 +373,24 @@ impl TextRecovery {
     }
 
     pub(super) fn held_paths(&self) -> impl Iterator<Item = &String> {
-        self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys()).chain(self.confirmed_deletes.iter())
+        self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys())
+            .chain(self.confirmed_deletes.iter()).chain(self.cut_reconciliation.iter())
+    }
+
+    pub(super) fn set_cut_reconciliation(&mut self, records: &Path, path: &str, pending: bool) -> io::Result<()> {
+        if self.cut_reconciliation.contains(path) == pending { return Ok(()); }
+        let mut paths = self.cut_reconciliation.clone();
+        let file = records.join(CUT_RECONCILIATION_FILE);
+        if pending { paths.insert(path.into()); } else { paths.remove(path); }
+        if paths.is_empty() {
+            fs::remove_file(&file)?;
+            sync_dir(records)?;
+        } else {
+            write_private(&file, &postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &paths))
+                .expect("encode cut reconciliation"))?;
+        }
+        self.cut_reconciliation = paths;
+        Ok(())
     }
 
     pub(super) fn checkpoint(&mut self, path: &str, barrier: Barrier) -> io::Result<()> {
@@ -471,6 +521,13 @@ impl TextRecovery {
                     self.checkpoint(path, Barrier::Finish)?;
                     if projection.is_some() {
                         remove_orphan_stage(full, p.id())?;
+                    }
+                    // An active cut not advanced by this intent may have landed after Plan.
+                    // Keep the checkout reserved across this Finish until a checked rescan.
+                    if state.cuts().iter().any(|(device, cut)| {
+                        intent.cut_updates().get(device).is_none_or(|update| update.revoke_id != cut.revoke_id)
+                    }) {
+                        self.set_cut_reconciliation(records, path, true)?;
                     }
                     state.finish(path, intent.id(), p.id(), &record).map_err(storage_error)?;
                     save(records, state)?;

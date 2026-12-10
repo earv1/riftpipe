@@ -1594,16 +1594,20 @@ impl TreePeer {
         }
         let state = (|| {
             self.lock_late(dir)?;
-            self.load_recovery(dir)
+            let state = self.load_recovery(dir)?;
+            let cuts = recovery::load_cut_reconciliation(&self.records_dir(dir))?;
+            Ok::<_, std::io::Error>((state, cuts))
         })();
         match state {
-            Ok(state) => {
+            Ok((state, cuts)) => {
                 if std::mem::take(&mut self.text.unknown) {
                     self.text.rescan_records = true;
                     self.request_rescan();
                     self.text.releases += 1;
                 }
                 self.text.reserved.extend(state.text_intents().keys().cloned());
+                self.text.reserved.extend(cuts.iter().cloned());
+                self.text.cut_reconciliation = cuts;
                 Ok(state)
             }
             Err(e) => {
@@ -1647,19 +1651,13 @@ impl TreePeer {
             if !self.install_text_intent(dir, path, state)? {
                 return Ok(Vec::new());
             }
+            let mut empty_over_tomb = false;
             if self.text.follow_up.contains(path) {
                 // A metadata-only commit did not touch the file. Admit a recreation
                 // as a separate intent, without releasing this path between commits.
                 let (observed, base, differs) = self.text_observation(dir, path)?;
-                if observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
-                    // The intent is durably finished, but the empty file is not a save.
-                    // Keep publication held without preventing a later valid Restore.
-                    self.text.follow_up.remove(path);
-                    self.text.reserved.remove(path);
-                    self.block_text(path, recovery::storage_error("empty checkout over an active tomb"));
-                    return Ok(Vec::new());
-                }
-                if differs {
+                empty_over_tomb = observed.as_deref() == Some("") && self.syncer.is_tombstoned(path);
+                if differs && !empty_over_tomb {
                     let input = match observed.as_deref() {
                         Some(text) => DraftTextInput::SavedSnapshot(text),
                         None if self.text.confirmed_missing.contains(path) => DraftTextInput::SavedDelete,
@@ -1671,22 +1669,32 @@ impl TreePeer {
                         continue;
                     }
                 }
-                self.note_installed(path, observed.as_deref());
+                if !empty_over_tomb {
+                    self.note_installed(path, observed.as_deref());
+                }
                 self.text.follow_up.remove(path);
             }
             // A revoke can snapshot the old committed view while this merge is
-            // blocked. Redo the immutable intent, but keep it reserved until the
-            // installed history also satisfies the currently active cuts.
-            if state.cuts().is_empty() {
-                break;
+            // blocked. The durable hold survives until this checked scan finds
+            // no compensation needed, even across another Finished -> Plan gap.
+            if !state.cuts().is_empty() {
+                let visible = self.syncer.committed_text_base(path);
+                if let TextDraft::Planned(next) = self.plan_text(path, state, visible, DraftTextInput::StartupScan)? {
+                    self.text.drafts.insert(path.into(), *next);
+                    continue;
+                }
             }
-            let visible = self.syncer.committed_text_base(path);
-            let TextDraft::Planned(next) = self.plan_text(path, state, visible, DraftTextInput::StartupScan)? else {
-                break;
-            };
-            self.text.drafts.insert(path.into(), *next);
+            let records = self.records_dir(dir);
+            self.text.set_cut_reconciliation(&records, path, false)?;
+            if empty_over_tomb {
+                // The intent is durably finished, but the empty file is not a save.
+                // Keep publication held without preventing a later valid Restore.
+                self.text.reserved.remove(path);
+                self.block_text(path, recovery::storage_error("empty checkout over an active tomb"));
+                return Ok(Vec::new());
+            }
+            return Ok(self.release_text(path, self.syncer.current_path_reply(path)));
         }
-        Ok(self.release_text(path, self.syncer.current_path_reply(path)))
     }
 
     fn install_text_intent(&mut self, dir: &Path, path: &str, state: &mut RecoveryState) -> std::io::Result<bool> {
@@ -5829,6 +5837,74 @@ mod tests {
             assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.contains_key("card.md"));
             for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
         }
+    }
+
+    fn crash_after_redo_finish_before_cut_reconciliation() -> PathBuf {
+        let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("finished-redo-new-cut");
+        let path = "card.md";
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+        founder.text.faults.insert((path.into(), Barrier::Ready));
+        for msg in save_text(&mut revokee, &dc, "world\n") {
+            founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+        }
+        assert!(founder.text_busy(path));
+        assert!(!founder.revoke_device(removed, &df).is_empty());
+        founder.text.faults.insert((path.into(), Barrier::Finished));
+        assert!(founder.retry_tick(&df, None).is_empty());
+        let state = founder.load_recovery(&df).unwrap();
+        assert!(state.text_intents().is_empty(), "the exact redo Finished before the crash");
+        assert!(state.cuts()[&removed].cut.paths.is_empty(), "compensation was not yet planned");
+        assert_eq!(std::fs::read_to_string(df.join(path)).unwrap(), "world\n");
+        drop(founder);
+        drop(revokee);
+        for dir in [dm, dc] { std::fs::remove_dir_all(dir).unwrap(); }
+        df
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_finished_redo_stays_held_on_same_board_restart() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let path = "card.md";
+        let alias = d.join("preview.bin");
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        let mut fresh = restricted_peer(1);
+        fresh.set_board(BOARD);
+        fresh.restore_auth(&d);
+        fresh.recover_auth(&d).unwrap();
+        fresh.text_state(&d).unwrap();
+        assert!(fresh.local_changes(&alias, &d).is_empty(), "startup must not treat the held projection as an LWW file");
+        fresh.text.faults.insert((path.into(), Barrier::WriteIntent));
+        fresh.seed(&d);
+        assert!(fresh.full_state().is_empty(), "a new compensation could not be planned yet");
+        assert_eq!(std::fs::read_to_string(d.join(path)).unwrap(), "world\n");
+        fresh.retry_tick(&d, None);
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        assert!(!fresh.full_state().is_empty());
+        assert!(!fresh.text.blocks(path));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_native_finished_redo_blocks_namespace_switch() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let (link, remote) = mock_pair();
+        let (mut sink, mut source) = link.into_halves();
+        let (remote_sink, _remote_source) = remote.into_halves();
+        drop(remote_sink);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut link_peer = TreePeer::new();
+        let error = run(&mut link_peer, &mut rx, false, &mut sink, &mut source, &d).await
+            .expect_err("the original board's cut reconciliation is pending");
+        assert!(error.to_string().contains("card.md"));
+        assert!(!record_path(&link_peer.records_dir(&d), "card.md").exists());
+        drop(link_peer);
+        let fresh = restart_founder(&d);
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        drop(fresh);
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
