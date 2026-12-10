@@ -210,6 +210,23 @@ impl MeshText {
         }
     }
 
+    async fn produce_locked(
+        &self,
+        lock: &RecoveryLock,
+        path: &str,
+        input: TextInput,
+        released: Accepted,
+        notify: &mut Vec<Delivery>,
+    ) -> Result<bool, JsValue> {
+        // Refresh released these messages, but the app snapshot still describes
+        // the checkout before any of them are applied.
+        let saved = self.path_locked(lock, path, input, notify).await;
+        if let Err(e) = self.apply_locked(lock, released, None, notify).await {
+            warn(&e);
+        }
+        saved
+    }
+
     pub(super) async fn produce(
         self: Rc<Self>,
         path: String,
@@ -231,8 +248,9 @@ impl MeshText {
                 )
                 .await?;
                 let mut notify = Vec::new();
-                this.apply_locked(&lock, acc, None, &mut notify).await?;
-                let result = this.path_locked(&lock, &path, input, &mut notify).await;
+                let result = this
+                    .produce_locked(&lock, &path, input, acc, &mut notify)
+                    .await;
                 Ok((result, notify))
             }
         })
@@ -853,6 +871,47 @@ mod tests {
         assert!(text.contains("teammate") && text.contains("my work"));
         assert_eq!(text.matches("hello").count(), 1);
         assert!(other.drain().iter().any(contains_card));
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_save_precedes_released_content() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
+        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        stop_after(topic, CARD, TextBarrier::Ready);
+        tab.event(Some(incoming.clone()), Publish::None).await;
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found(OLD.into())
+        );
+        let lane = tab.lane.clone();
+        with_recovery_lock(topic, move |lock| async move {
+            let released = Accepted {
+                apply: vec![incoming],
+                ..Accepted::default()
+            };
+            assert!(
+                lane.produce_locked(
+                    &lock,
+                    CARD,
+                    TextInput::Save(format!("{OLD}my work\n")),
+                    released,
+                    &mut Vec::new()
+                )
+                .await?
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        tab.lane.clone().retry(false).await;
+        let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
+            panic!("installed file")
+        };
+        assert!(
+            text.contains("teammate") && text.contains("my work"),
+            "a save must keep the text released after the checkout the user saw: {text}"
+        );
     }
 
     #[wasm_bindgen_test]
