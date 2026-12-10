@@ -238,7 +238,8 @@ session).
   riftpipe has synced the board on this device. The link opens the card on a
   device that has a unique fingerprint match, whatever slug that device gave
   it. The web app warns if there is no match, and asks you to choose from the
-  board list if several local boards share the same fingerprint
+  board list if several local boards share the same fingerprint. Only links
+  without `fp` use the slug; links with invalid or repeated `fp` are rejected
 - link artifacts in a card: a card id (`tk_…`) in its description or comments
   opens that card in the web app; with a `repo: owner/name` line in the board's
   `board.md`, `PR #123` and commit hashes on a `Code:` line link to GitHub

@@ -162,14 +162,18 @@ try {
     await a.waitForSelector(".missing-board", { state: "detached", timeout: TIMEOUT });
   });
 
-  await step("7 without fp= (an older link) the slug decides; a malformed fp= is ignored", async () => {
+  await step("7 only absent fp= falls back by slug; empty, malformed and duplicate fingerprints are invalid", async () => {
     await a.goto(`${base}?b=alpha&card=${idX}`, { waitUntil: "load" });
     await drawerShows(a, "x1");
     await closeDrawer(a);
-    await a.goto(`${base}?b=alpha&fp=NOTHEX12&card=${idX}`, { waitUntil: "load" });
-    await drawerShows(a, "x1");
-    await onBoard(a, "alpha");
-    await closeDrawer(a);
+    for (const fingerprint of ["fp=", "fp=NOTHEX12", `fp=${fpA}&fp=${fpA}`]) {
+      await a.goto(`${base}?b=alpha&${fingerprint}&card=${idX}`, { waitUntil: "load" });
+      const notice = a.locator(".missing-board span");
+      await notice.waitFor({ timeout: TIMEOUT });
+      if (!(await notice.textContent())?.includes("invalid board fingerprint")) throw new Error("missing invalid fingerprint message");
+      if (await boardFp(a) !== null || await a.locator(".drawer").count()) throw new Error("an invalid fingerprint opened a board or card");
+      if (params(a).has("card") || params(a).has("fp")) throw new Error("card= or fp= kept for an invalid link");
+    }
     // On B, slug alpha is B's own board, which hasn't that card: the board shows, no drawer.
     await b.goto(`${base}?b=alpha&card=${idX}`, { waitUntil: "load" });
     await hasTitle(b, "y1");

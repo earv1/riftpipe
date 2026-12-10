@@ -51,7 +51,9 @@ code is what counts.
 2. **URL param `fp`.** Card links become `<app>?b=<slug>&fp=<8 hex>&card=<id>` (in that order). `fp` is only added
    when known and well-formed (`/^[0-9a-f]{8}$/`); otherwise the link is the old `?b=&card=`.
 3. **Matching** (`linkedBoard(list, slug, fp)` in `src/boardList.ts`):
-   - `fp` null (absent or malformed): the entry whose slug is `slug` (today's behaviour), else none.
+   - `fp` absent: the entry whose slug is `slug` (legacy behaviour), else none.
+   - `fp` present but empty, not exactly 8 lowercase hex characters, or repeated (even with equal values): invalid
+     link, no slug fallback and no board or card opened.
    - `fp` given and exactly one entry has it: that entry, regardless of the slug.
    - `fp` given and several entries have it: **ambiguous**. Never pick an entry, even if its slug matches.
    - `fp` given and no entry has it: **none, even if an entry is named `slug`**: that entry is a different board.
@@ -63,6 +65,7 @@ code is what counts.
 5. **Messages** (class `missing-board`):
    - several boards match the fingerprint: say the link is ambiguous, name the candidates using their local display
      names and slugs, and direct the user to the board list. Don't select a board or open the card.
+   - invalid or duplicate `fp`: say the card link has an invalid board fingerprint and ask for a new card link.
    - no board with that fingerprint or name: unchanged, "You don't have board <b>slug</b> on this device. Ask its
      owner for an invite."
    - no board with that fingerprint, but one named `slug`: "You don't have this link's board on this device: your
@@ -83,6 +86,8 @@ The acceptance rules in Design decisions above supersede the original implementa
 In particular, the `linkedBoard` recipe and original collision assertions in step 1 are historical: the final result is
 `matched`, `missing`, or `ambiguous`, and the tests require ambiguity even when one candidate has the sender's slug.
 The smoke spec also seeds a collision in the local list and checks the candidate names and that nothing opens.
+`linkFingerprint` now distinguishes absent, valid, and invalid values. The source tests and smoke spec reject
+empty, malformed, and duplicate `fp` rather than relying on the old fallback in the recipes for steps 1, 3 and 4.
 
 ## Rules for every worker (read first)
 

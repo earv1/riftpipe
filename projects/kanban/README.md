@@ -167,7 +167,8 @@ the link's slug, "You don't have this link's board on this device: your board
 <slug> is a different one. Ask its owner for an invite." If several local
 boards share the fingerprint, no card opens: the message names the candidates
 so you can choose from the board list. A link without `fp=` (an older one)
-finds the board by slug. In the All view, which names no board,
+finds the board by slug. If `fp` is present but not exactly eight lowercase
+hex characters, is empty, or is repeated, the app rejects the link. In the All view, which names no board,
 the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
 Opening a card is a new history entry, so **Back** closes it; closing it, or
 switching to another card, rewrites the entry. A link opens its card once the

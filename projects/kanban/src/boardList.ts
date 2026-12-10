@@ -126,7 +126,7 @@ export function boardFingerprint(topic: string): string {
 
 /** Whether `s` is a well-formed board fingerprint (8 lowercase hex). */
 export function isBoardFingerprint(s: string): boolean {
-  return /^[0-9a-f]{8}$/.test(s);
+  return s.length === 8 && /^[0-9a-f]{8}$/.test(s);
 }
 
 type LinkedBoard =

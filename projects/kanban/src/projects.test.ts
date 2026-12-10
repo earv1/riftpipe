@@ -195,15 +195,19 @@ Deno.test("cardShareLink — fp=<fingerprint> between b= and card= when given an
   // It reads back: the card, and the fingerprint.
   const link = new URL(cardShareLink("https://x.example/?fp=00000000", "riftpipe", "tk_1b2c3d4e", "e7c05b0d"));
   assert.deepEqual(parseCardParam(link.search), { project: "riftpipe", id: "tk_1b2c3d4e" });
-  assert.equal(linkFingerprint(link.search), "e7c05b0d");
+  assert.deepEqual(linkFingerprint(link.search), { kind: "valid", value: "e7c05b0d" });
   assert.equal(link.searchParams.getAll(BOARD_FP_PARAM).length, 1);
 });
 
-Deno.test("linkFingerprint / withoutFingerprint / viewSearch — fp= is read once, then dropped", () => {
-  assert.equal(linkFingerprint("?b=a&fp=e7c05b0d&card=tk_1"), "e7c05b0d");
-  assert.equal(linkFingerprint("?b=a&fp=E7C05B0D&card=tk_1"), null);
-  assert.equal(linkFingerprint("?b=a&fp=e7c05b0"), null);
-  assert.equal(linkFingerprint("?b=a"), null);
+Deno.test("linkFingerprint — absent, one well-formed value, or invalid", () => {
+  assert.deepEqual(linkFingerprint("?b=a"), { kind: "absent" });
+  assert.deepEqual(linkFingerprint("?b=a&fp=e7c05b0d&card=tk_1"), { kind: "valid", value: "e7c05b0d" });
+  for (const param of ["fp", "fp=", "fp=E7C05B0D", "fp=e7c05b0", "fp=e7c05b0d%0A", "fp=e7c05b0d&fp=e7c05b0d"]) {
+    assert.deepEqual(linkFingerprint(`?b=a&${param}`), { kind: "invalid" });
+  }
+});
+
+Deno.test("withoutFingerprint / viewSearch — fp= is dropped", () => {
   assert.equal(withoutFingerprint("?b=a&fp=e7c05b0d&card=tk_1"), "?b=a&card=tk_1");
   assert.equal(withoutFingerprint("?fp=e7c05b0d"), "");
   assert.equal(viewSearch("?b=a&fp=e7c05b0d&card=tk_1", { kind: "board", project: "b" }), "?b=b&card=tk_1");

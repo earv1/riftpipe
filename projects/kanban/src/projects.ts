@@ -121,10 +121,14 @@ export function cardSearch(search: string, card: CardRef | null): string {
 /** The URL param a card link names its board's fingerprint in (`boardFingerprint`). */
 export const BOARD_FP_PARAM = "fp";
 
-/** The board fingerprint a URL query string carries (`fp=`), or null when absent or malformed. */
-export function linkFingerprint(search: string): string | null {
-  const fp = new URLSearchParams(search).get(BOARD_FP_PARAM);
-  return fp !== null && isBoardFingerprint(fp) ? fp : null;
+type LinkFingerprint = { kind: "absent" } | { kind: "invalid" } | { kind: "valid"; value: string };
+
+/** Only an absent `fp` permits slug fallback. A present fingerprint must be well-formed and unique. */
+export function linkFingerprint(search: string): LinkFingerprint {
+  const values = new URLSearchParams(search).getAll(BOARD_FP_PARAM);
+  if (values.length === 0) return { kind: "absent" };
+  if (values.length !== 1 || !isBoardFingerprint(values[0])) return { kind: "invalid" };
+  return { kind: "valid", value: values[0] };
 }
 
 /** `search` without `fp=` (other params kept): "?…" or "". */

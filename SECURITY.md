@@ -77,7 +77,8 @@ bits: it doesn't let anyone find, join or read the board, but two card links wit
 may refer to the same board. A link whose fingerprint matches none of a device's boards never
 opens a card, even when a board there has the link's slug; the device says the link's board isn't
 there. If the 32-bit fingerprint matches multiple boards, the app doesn't guess by slug or list
-order. It names the local candidates and asks the user to choose from the board list.
+order. It names the local candidates and asks the user to choose from the board list. Only a
+link without `fp` falls back to the slug; an empty, malformed or repeated `fp` is rejected.
 
 ### The rendezvous id is derived from the secret
 

@@ -139,9 +139,13 @@ type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | n
 
 type BoardLinkNotice =
   | { kind: "missing"; slug: string; clash: boolean }
-  | { kind: "ambiguous"; candidates: string[] };
+  | { kind: "ambiguous"; candidates: string[] }
+  | { kind: "invalid" };
 
 function boardLinkNoticeText(notice: BoardLinkNotice) {
+  if (notice.kind === "invalid") {
+    return "This card link has an invalid board fingerprint. Ask the sender for a new card link.";
+  }
   if (notice.kind === "ambiguous") {
     return <>This card link is ambiguous: its fingerprint matches {notice.candidates.join(", ")}. Choose the intended board from the board list.</>;
   }
@@ -750,11 +754,13 @@ export function App() {
    *  link this list doesn't know is added, asking for a label when its slug is taken) and then
    *  dropped from the URL, which keeps only `?b=<slug>`. A `?b=` (and `fp=`, which wins) this
    *  list lacks shows a message, and the last board opens instead (without the URL's card).
-   *  An ambiguous link is blocked without opening a board. */
+   *  An ambiguous or malformed fingerprint blocks the card link without opening a board. */
   const resolveStart = async (): Promise<{ slug: string; link: string } | "host" | "blocked" | null> => {
     const kv = secretKV();
     const list = loadList(kv);
     setBoardList(list);
+    const fp = linkFingerprint(location.search);
+    if (fp.kind === "invalid") return rejectCardLink({ kind: "invalid" });
     const hash = location.hash.slice(1);
     if (hash) {
       const topic = await linkTopic(hash);
@@ -787,7 +793,7 @@ export function App() {
     const fresh = loadList(kv);
     // A card link names its board by slug and by fingerprint (`fp=`): the fingerprint wins, so another
     // device's slug for the board, or a board of ours under the same slug, can't mislead (tk_3d6aad83).
-    const fromUrl = v?.kind === "board" ? linkedBoard(fresh, v.project, linkFingerprint(location.search)) : null;
+    const fromUrl = v?.kind === "board" ? linkedBoard(fresh, v.project, fp.kind === "valid" ? fp.value : null) : null;
     if (fromUrl?.kind === "ambiguous") {
       const candidates = sortedEntries({ ...fresh, boards: fromUrl.candidates })
         .map((b) => b.name ? `${b.name} (${b.slug})` : b.slug);
