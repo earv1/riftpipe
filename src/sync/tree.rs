@@ -6590,4 +6590,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&card).unwrap(), "projected\n");
         for d in [d, remote_dir] { std::fs::remove_dir_all(d).unwrap(); }
     }
+
+    #[test]
+    fn recovery_native_corrupt_namespace_requires_repair_or_clean_checkout() {
+        let d = dir("corrupt-namespace-switch");
+        let ns = d.join(SYNC_DIR);
+        std::fs::create_dir_all(&ns).unwrap();
+        std::fs::write(ns.join(recovery::RECOVERY_FILE), b"not a journal").unwrap();
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        let error = mesh.lock_recovery_namespace(&d).unwrap_err().to_string();
+        assert!(error.contains("unreadable") && error.contains("verified backup") && error.contains("clean checkout"), "{error}");
+        assert!(!error.contains("resume"), "a corrupt journal cannot be resumed: {error}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }

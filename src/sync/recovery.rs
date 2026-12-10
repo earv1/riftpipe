@@ -255,6 +255,7 @@ pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io:
     }
     namespaces.sort_by(|(_, _, a), (_, _, b)| a.cmp(b));
     let mut pending = Vec::new();
+    let mut unreadable = Vec::new();
     for (records, topic, label) in namespaces {
         if current == Some(records.as_path()) {
             continue;
@@ -269,17 +270,27 @@ pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io:
                 pending.push(format!("{label} ({})", work.join("; ")));
             }
             Ok(_) => {}
-            Err(e) => pending.push(format!("{label} (cannot check journal: {e})")),
+            Err(e) => unreadable.push(format!("{label}: {e}")),
         }
     }
-    if pending.is_empty() {
-        return Ok(());
+    let mut reasons = Vec::new();
+    if !unreadable.is_empty() {
+        reasons.push(format!(
+            "unreadable recovery journal: {}. Repair access or restore from a verified backup.",
+            unreadable.join("; "),
+        ));
     }
+    if !pending.is_empty() {
+        reasons.push(format!(
+            "pending recovery: {}. To resolve, resume the original link or mesh board in this checkout \
+             (using its original device, if any) and let recovery finish, then retry.",
+            pending.join("; "),
+        ));
+    }
+    if reasons.is_empty() { return Ok(()); }
     Err(storage_error(format!(
-        "cannot switch sync namespace for {}: {}. To resolve, resume the original link or mesh board \
-         in this checkout (using its original device, if any) and let recovery finish, then retry. \
-         To switch now, use a separate checkout.",
-        root.display(), pending.join("; "),
+        "cannot switch sync namespace for {}: {} To switch now, use a clean checkout.",
+        root.display(), reasons.join(" "),
     )))
 }
 
