@@ -17,6 +17,10 @@ RUN curl -fsSL https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/w
     | tar -xz --strip-components=1 -C /usr/local/bin wasm-pack-v0.15.0-x86_64-unknown-linux-musl/wasm-pack
 # cargo-nextest: the gate and the periodic tier (.config/nextest.toml).
 RUN curl -fsSL https://get.nexte.st/0.9.152/linux | tar -xz -C /usr/local/cargo/bin
+# iroh-relay (n0's relay server) at Cargo.lock's iroh version, bump the two together: deploy/ci/hermetic-net.sh runs
+# `iroh-relay --dev` as the gate's local relay (docs/ci.md → Hermetic network).
+RUN cargo install iroh-relay --version 1.5.0 --features server --locked --root /usr/local \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 # wasm-opt from binaryen version_117 — the version wasm-pack 0.15 downloads; deploy/ci/wasm-opt-cached.sh runs it.
 RUN curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_117/binaryen-version_117-x86_64-linux.tar.gz \
     | tar -xz -C /opt && ln -s /opt/binaryen-version_117/bin/wasm-opt /usr/local/bin/wasm-opt
