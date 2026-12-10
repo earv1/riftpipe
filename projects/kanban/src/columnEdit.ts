@@ -83,24 +83,28 @@ export function checkDoneKept(columns: readonly string[], next: readonly string[
 
 /** `board.md` text with its column lines (`- <name>`, as `parseBoardMd` reads them) replaced by `columns`, one
  *  `- <name>` line each, where the first column line was; every other line is kept byte-for-byte. With no
- *  column lines, they are appended after a blank line. */
+ *  column lines, they are appended after a blank line. A file with CRLF line ends gets CRLF on the new lines. */
 export function replaceBoardColumns(text: string, columns: readonly string[]): string {
   const isColumn = (line: string): boolean => {
     const t = line.replace(/\s+$/, "");
     return t.startsWith("- ") && t.slice(2).trim() !== "";
   };
+  const cr = text.includes("\r\n") ? "\r" : "";
   const block = columns.map((c) => `- ${c}`);
   const lines = text.split("\n");
   const first = lines.findIndex(isColumn);
   if (first < 0) {
     const base = text.replace(/\s+$/, "");
-    return (base === "" ? "" : `${base}\n\n`) + block.map((l) => `${l}\n`).join("");
+    return (base === "" ? "" : `${base}${cr}\n${cr}\n`) + block.map((l) => `${l}${cr}\n`).join("");
   }
   const out: string[] = [];
   lines.forEach((line, i) => {
-    if (i === first) out.push(...block);
+    if (i === first) out.push(...block.map((l) => `${l}${cr}`));
     if (!isColumn(line)) out.push(line);
   });
+  // The block as the file's last line (no line end after it, as before): no stray \r either.
+  const last = out.length - 1;
+  if (cr !== "" && block.length > 0 && out[last] === `${block[block.length - 1]}${cr}`) out[last] = block[block.length - 1];
   return out.join("\n");
 }
 

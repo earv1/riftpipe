@@ -62,6 +62,10 @@ Deno.test("replaceBoardColumns — the column lines replaced where they were; ev
   // No column lines: appended after a blank line.
   assert.equal(replaceBoardColumns("# B\n", ["Todo"]), "# B\n\n- Todo\n");
   assert.equal(replaceBoardColumns("", ["Todo"]), "- Todo\n");
+  // CRLF files get CRLF on the new lines, also at the end without a final line end.
+  assert.equal(replaceBoardColumns("# B\r\n\r\n- A\r\n- B\r\n", ["B", "A", "C"]), "# B\r\n\r\n- B\r\n- A\r\n- C\r\n");
+  assert.equal(replaceBoardColumns("# B\r\n- A", ["A", "C"]), "# B\r\n- A\r\n- C");
+  assert.equal(replaceBoardColumns("# B\r\n", ["Todo"]), "# B\r\n\r\n- Todo\r\n");
   // What it writes reads back as those columns.
   assert.deepEqual(parseBoardMd(replaceBoardColumns(md, ["X", "Y"])).columns, ["X", "Y"]);
 });

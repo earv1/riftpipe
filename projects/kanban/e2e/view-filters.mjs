@@ -138,6 +138,13 @@ try {
   if ((await p.locator(".clear-filters").count()) !== 0) fail("Clear filters should hide itself once there is nothing to clear");
   console.log("✓ Clear filters shows everything and empties the URL's filter");
 
+  // A link to a board this browser lacks opens the last board instead, without the link's filter.
+  await p.goto(`${base}?b=no-such-board&tag=docs`, { waitUntil: "load" });
+  await openBoard(p);
+  await shows(ALL, "a missing board's link");
+  if (params("tag").length > 0 || (await chip("tag:docs").count()) !== 0) fail(`a missing board's filter should be dropped: ${p.url()}`);
+  console.log("✓ a missing board's link opens the last board unfiltered");
+
   console.log("\nPASS — view filters work");
 } finally {
   await browser.close();

@@ -244,7 +244,8 @@ Deno.test("describe — tags and projects", () => {
     describeEvent(e("column.rename", { from: "Doing", to: "In progress", cards: 2 }), titleOf, v, false),
     "renamed the column “Doing” to “In progress”",
   );
-  assert.equal(describeEvent(e("column.move", { column: "Review", to: 1 }), titleOf, v, false), "moved the column “Review”");
+  assert.equal(describeEvent(e("column.move", { column: "Review", to: 1 }), titleOf, v, false), "moved the column “Review” to position 2");
+  assert.equal(describeEvent(e("column.move", { column: "Review" }), titleOf, v, false), "moved the column “Review”");
   assert.equal(describeEvent(e("column.remove", { column: "Review" }), titleOf, v, false), "removed the column “Review”");
 
   assert.equal(

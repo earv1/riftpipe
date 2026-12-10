@@ -27,4 +27,6 @@ Deno.test("isValidRepo — owner/name as GitHub allows", () => {
 
 Deno.test("parseBoardMd — a column listed twice counts once, where it first appears", () => {
   assert.deepEqual(parseBoardMd("# B\n- Todo\n- Review\n- Done\n- Review\n").columns, ["Todo", "Review", "Done"]);
+  // In any case: two devices adding `review` and `Review` at once.
+  assert.deepEqual(parseBoardMd("# B\n- Todo\n- review\n- Review\n- Done\n").columns, ["Todo", "review", "Done"]);
 });

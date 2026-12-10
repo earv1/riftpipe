@@ -1,6 +1,7 @@
 // Column edits e2e (columnEdit.ts): + Add column puts the new one before Done; a taken name is refused;
-// Rename moves the column's cards along; dragging a title and the menu's Move right reorder; Remove only
-// when empty. Each rewrites board.md's - lines and shows in Activity; the All view offers none of it.
+// Rename moves the column's cards along, and a card left in the old column shows in the first one, marked;
+// dragging a title and the menu's Move right/left reorder; Remove only when empty, never the Done column;
+// Esc closes the menu. Each rewrites board.md's - lines and shows in Activity; the All view offers none of it.
 import { launchBrowser, openBoard } from "./boards.mjs";
 const PORT = process.env.PORT || "8190";
 const TIMEOUT = 20000;
@@ -27,9 +28,11 @@ try {
   const boardMd = () => p.evaluate(() => window.riftpipe.readFile("board.md"));
   const mdIs = async (want, what) => { const md = await boardMd(); if (md !== want) fail(`${what}: board.md = ${JSON.stringify(md)}, want ${JSON.stringify(want)}`); };
   const menu = async (col, action) => { await column(col).locator(".column-menu summary").click(); await column(col).locator(`.${action}`).click(); };
-  const waitAlert = async (re, what) => {
-    for (let i = 0; i < 80; i++) { if (alerts.some((m) => re.test(m))) return; await p.waitForTimeout(100); }
-    fail(`${what}: no alert matching ${re}; alerts ${JSON.stringify(alerts)}`);
+  /** Run `act` and wait for the alert it shows, matching `re`. */
+  const expectAlert = async (re, what, act) => {
+    const shown = p.waitForEvent("dialog", { predicate: (d) => d.type() === "alert" && re.test(d.message()), timeout: TIMEOUT });
+    await act();
+    await shown.catch(() => fail(`${what}: no alert matching ${re}; alerts ${JSON.stringify(alerts)}`));
   };
 
   await p.goto(base, { waitUntil: "load" });
@@ -44,8 +47,7 @@ try {
   console.log("✓ + Add column puts the new column before Done, in board.md");
 
   answers.push("review");
-  await p.locator(".add-column-btn").click();
-  await waitAlert(/there is already a column “Review”/, "a taken name");
+  await expectAlert(/there is already a column “Review”/, "a taken name", () => p.locator(".add-column-btn").click());
   if (JSON.stringify(await colNames()) !== JSON.stringify(["Todo", "Doing", "Review", "Done"])) {
     fail(`a taken name should change nothing: columns ${JSON.stringify(await colNames())}`);
   }
@@ -89,7 +91,11 @@ try {
   await mdIs("# My Board\n\n- Review\n- Todo\n- In progress\n- Done\n", "after the drag");
   await menu("Review", "column-right");
   await waitColumns(["Todo", "Review", "In progress", "Done"], "after Move right");
-  console.log("✓ dragging a column's title and Move right reorder the columns");
+  await mdIs("# My Board\n\n- Todo\n- Review\n- In progress\n- Done\n", "after Move right");
+  await menu("In progress", "column-left");
+  await waitColumns(["Todo", "In progress", "Review", "Done"], "after Move left");
+  await mdIs("# My Board\n\n- Todo\n- In progress\n- Review\n- Done\n", "after Move left");
+  console.log("✓ dragging a column's title, Move right and Move left reorder the columns");
 
   await column("In progress").locator(".column-menu summary").click();
   if (!(await column("In progress").locator(".column-remove").isDisabled())) fail("a column with a card can't be removed");
@@ -99,7 +105,11 @@ try {
   await menu("Review", "column-remove");
   await waitColumns(["Todo", "In progress", "Done"], "after Remove");
   await mdIs("# My Board\n\n- Todo\n- In progress\n- Done\n", "after Remove");
-  console.log("✓ Remove only for an empty column; Esc closes the menu");
+  // The empty Done column: removing it would make In progress the Done column, so it is refused.
+  await expectAlert(/would make “In progress” the Done column instead of “Done”/, "removing Done", () => menu("Done", "column-remove"));
+  await waitColumns(["Todo", "In progress", "Done"], "after removing Done was refused");
+  await mdIs("# My Board\n\n- Todo\n- In progress\n- Done\n", "after removing Done was refused");
+  console.log("✓ Remove only for an empty column, never the Done column; Esc closes the menu");
 
   await p.locator(".activity-toggle").click();
   await p.waitForSelector(".activity .event-what", { timeout: TIMEOUT });

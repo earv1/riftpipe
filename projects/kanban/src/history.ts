@@ -270,7 +270,7 @@ export function describe(
     case "column.rename":
       return `renamed the column ${q(str(e.from))} to ${q(str(e.to))}`;
     case "column.move":
-      return `moved the column ${q(str(e.column))}`;
+      return `moved the column ${q(str(e.column))}${typeof e.to === "number" ? ` to position ${e.to + 1}` : ""}`;
     case "column.remove":
       return `removed the column ${q(str(e.column))}`;
     case "project.create":

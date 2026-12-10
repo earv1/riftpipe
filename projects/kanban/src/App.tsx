@@ -742,8 +742,10 @@ export function App() {
     const named = v?.kind === "board" ? bySlug(fresh, v.project) : null;
     if (v?.kind === "board" && named === null) {
       setMissingBoard(v.project);
-      if (new URLSearchParams(location.search).has("card")) {
-        history.replaceState(null, "", location.pathname + cardSearch(location.search, null));
+      // The last board opens instead, without the URL's card or view filter: they were the missing board's.
+      if (new URLSearchParams(location.search).has("card") || isFilterActive(parseFilterParams(location.search))) {
+        history.replaceState(null, "", location.pathname + filterSearch(cardSearch(location.search, null), NO_FILTER));
+        filterFromUrl();
       }
     }
     const target = named ?? (fresh.last !== null ? bySlug(fresh, fresh.last) : null);
@@ -1044,7 +1046,7 @@ export function App() {
   /** Run board shortcut `action` (`shortcuts.ts`); whether it did anything (then the key's default is prevented). */
   const runShortcut = (action: Exclude<ShortcutAction, "help">): boolean => {
     if (action === "new") {
-      const col = readOnly() ? null : newCardColumn(visibleColumns());
+      const col = readOnly() ? null : newCardColumn(board.columns, visibleColumns());
       const input = col === null ? null : document.querySelector<HTMLInputElement>(`section.column[data-column="${CSS.escape(col)}"] .add-card input[type=text]`);
       input?.focus();
       return input != null;
@@ -1115,6 +1117,13 @@ export function App() {
   };
   /** Move column `col` to index `to` of the live board's columns. */
   const moveColumnTo = (col: string, to: number) => void editColumns((slug) => moveColumn(slug, col, to));
+  /** The shown column next to `col` (`dir` -1 left, 1 right), or null at that end: Move left/right skip hidden ones. */
+  const shownNeighbour = (col: string, dir: -1 | 1) => neighbourColumn(visibleColumns(), col, dir);
+  /** The menu's Move left/right: `col` takes the place of its shown neighbour that way (past any hidden column). */
+  const moveColumnPast = (col: string, dir: -1 | 1) => {
+    const to = shownNeighbour(col, dir);
+    if (to !== null) moveColumnTo(col, board.columns.indexOf(to));
+  };
   /** Whether live-board column `col` holds no card (then its Remove is offered). */
   const columnEmpty = (col: string) => {
     const lv = liveBoard();
@@ -1666,16 +1675,16 @@ export function App() {
                       <button
                         type="button"
                         class="column-left"
-                        disabled={board.columns.indexOf(col) <= 0}
-                        onClick={(e) => { closeDetails(e); moveColumnTo(col, board.columns.indexOf(col) - 1); }}
+                        disabled={shownNeighbour(col, -1) === null}
+                        onClick={(e) => { closeDetails(e); moveColumnPast(col, -1); }}
                       >
                         Move left
                       </button>
                       <button
                         type="button"
                         class="column-right"
-                        disabled={board.columns.indexOf(col) >= board.columns.length - 1}
-                        onClick={(e) => { closeDetails(e); moveColumnTo(col, board.columns.indexOf(col) + 1); }}
+                        disabled={shownNeighbour(col, 1) === null}
+                        onClick={(e) => { closeDetails(e); moveColumnPast(col, 1); }}
                       >
                         Move right
                       </button>
