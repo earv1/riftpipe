@@ -23,25 +23,37 @@
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
 # HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
 # HAL_TARGET=hal|nas|auto picks the daemon (homeserver docs/build-queue.md → nas-worker's hal-check slot);
-# default by tier: high → hal, normal → auto, low/idle → nas. Slots (HAL_SLOT volumes) are per daemon: a
-# slot's first run on nas builds from cold.
+# default by tier: high → hal, normal → auto, low/idle → nas. Auto keeps known browser entrypoints on hal.
+# Slots (HAL_SLOT volumes) are per daemon: a slot's first run on nas builds from cold.
 set -euo pipefail
 hc_orig=("$@")
 DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
 [ "${1:-}" = "--" ] && shift
 [ $# -gt 0 ] || { echo "usage: $0 [<dir>] -- <command>" >&2; exit 2; }
 
+hc_cmd="$*"
 # Where it runs (homeserver docs/build-queue.md → nas-worker's hal-check slot): HAL_TARGET=hal|nas|auto.
 # Default by tier: high (the gate) → hal, normal → auto (nas when its slot is free), low/idle → nas.
 hc_tier="${BUILDQ_TIER:-normal}"
 if [ -z "${HAL_TARGET:-}" ]; then
   case "$hc_tier" in high) HAL_TARGET=hal ;; low|idle) HAL_TARGET=nas ;; *) HAL_TARGET=auto ;; esac
 fi
+# Route before requesting a lease. The headless wasm runner can OOM the 4 GiB NAS dind and kill dockerd
+# itself (tk_4e7b17b4). Match the browser entrypoints even when nested in a shell command; explicit pins
+# and already-admitted leases are left alone.
+if [[ "$HAL_TARGET" == auto && -z "${BUILDQ_LEASE:-}" ]]; then
+  case "$hc_cmd" in
+    *test-headless.sh*|*"wasm-pack test "*--headless*|*e2e/run-*.sh*|*e2e/*.mjs*|*"playwright test"*|*deploy/ci/gate.sh*)
+      HAL_TARGET=hal ;;
+    deploy/ci/periodic.sh\ --rust-only|deploy/ci/periodic.sh\ --rust-only\ *) ;;
+    *deploy/ci/periodic.sh*) HAL_TARGET=hal ;;
+  esac
+  [ "$HAL_TARGET" != hal ] || echo '[hal-check] auto: keeping browser checks on hal (tk_4e7b17b4)' >&2
+fi
 # No docker context `nas` on this machine (homeserver AGENT.md → Use nas-worker's Docker): hal.
 [ "$HAL_TARGET" = hal ] || docker context inspect nas >/dev/null 2>&1 || HAL_TARGET=hal
 
-# The build queue (homeserver docs/build-queue.md): heavy runs wait for a slot on hal. Light commands don't queue.
-hc_cmd="$*"
+# The build queue (homeserver docs/build-queue.md): heavy runs wait for a slot. Light commands don't queue.
 case "$hc_cmd" in
   deno*|"cargo fmt"*|"cd projects/kanban && deno"*) ;;   # light: never queues
   *)
