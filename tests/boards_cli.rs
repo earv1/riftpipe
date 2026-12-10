@@ -930,3 +930,53 @@ fn a_new_restricted_board_starts_under_boards_run_and_approves_a_joiner() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `boards status` adds each listed board's link from its `.riftpipe-sync.json`.
+#[test]
+fn status_shows_each_boards_link() {
+    use riftpipe::sync::status::{SyncStatus, SYNC_FILE};
+    let base = temp_dir("status-link");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    for slug in ["a", "b", "c"] {
+        let (_, err, code) = boards(&cfg, &root, &["host", slug]);
+        assert_eq!(code, Some(0), "stderr: {err}");
+        std::fs::create_dir_all(root.join(slug)).unwrap();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = format!(
+        r#"{{"pid":1,"ts":{now},"boards":{{"a":{{"state":"running","since":{now},"error":null}},"b":{{"state":"running","since":{now},"error":null}},"c":{{"state":"running","since":{now},"error":null}}}}}}"#
+    );
+    std::fs::write(cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE), run).unwrap();
+    let a = SyncStatus {
+        version: 1,
+        pid: 1,
+        state: "connected".into(),
+        since: now,
+        peers: 2,
+        connected_since: Some(now - 30),
+        last_peer_at: None,
+        blocked: None,
+    };
+    let b = SyncStatus {
+        state: "reconnecting".into(),
+        peers: 0,
+        connected_since: None,
+        last_peer_at: Some(now - 300),
+        blocked: Some("not-approved".into()),
+        ..a.clone()
+    };
+    std::fs::write(root.join("a").join(SYNC_FILE), serde_json::to_vec(&a).unwrap()).unwrap();
+    std::fs::write(root.join("b").join(SYNC_FILE), serde_json::to_vec(&b).unwrap()).unwrap();
+
+    let (out, err, code) = boards(&cfg, &root, &["status"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let line = |slug: &str| out.lines().find(|l| l.starts_with(&format!("{slug} "))).unwrap_or_else(|| panic!("no {slug} line: {out}")).to_string();
+    assert!(line("a").contains("— connected to 2 peers for 3"), "{out}");
+    assert!(line("b").contains("— no peer connected, last synced 3"), "{out}");
+    assert!(line("b").contains("; local edits held (not-approved)"), "{out}");
+    assert!(!line("c").contains("—"), "no sync file, no link: {out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
