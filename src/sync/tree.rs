@@ -28,7 +28,9 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochBook, Ingested, OpenError, Writer};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
-use riftpipe_core::recovery::{valid_text_path, DraftTextInput, Lookup, ReadyFence, RecoveryState, RevokeIntent, TextDraft, VisibleBase};
+use riftpipe_core::recovery::{
+    valid_text_path, DraftTextInput, Lookup, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextDraft, VisibleBase,
+};
 use riftpipe_core::sync::{
     is_record_path, is_text_path, is_wal_path, record_name, Applied, Change, DurableKind, DurablePath, HelloCmp, MeshMsg, Restored,
     SyncMsg, Syncer,
@@ -190,6 +192,8 @@ pub fn prepare_dir(dir: &Path) -> Result<PathBuf> {
 /// folder mode): the protocol `Syncer` plus a content-hash memo.
 pub struct TreePeer {
     syncer: Syncer,
+    /// Rebirth order belongs to the writer session, not a draft or journal snapshot.
+    rebirths: RebirthCounter,
     /// blake3 of the last-known content per rel path — updated on every push
     /// and every remote persist. A push is skipped when the on-disk hash equals
     /// this (covers both the echo of a remote write and a no-op event), and it
@@ -351,6 +355,7 @@ impl TreePeer {
     pub fn new() -> Self {
         TreePeer {
             syncer: Syncer::new(format!("n{:016x}", rand::random::<u64>())),
+            rebirths: RebirthCounter::default(),
             seen: HashMap::new(),
             parked_reported: HashSet::new(),
             failed_writes: HashSet::new(),
@@ -1687,6 +1692,7 @@ impl TreePeer {
                 // discharge this hold until its cut has been durably removed.
                 let draft = self.syncer.draft_text_with_resync(
                     path, visible, DraftTextInput::StartupScan, state.cuts(), self.identity.is_some(), rand::random(),
+                    &mut self.rebirths,
                 ).map_err(recovery::storage_error)?;
                 if let TextDraft::Planned(next) = draft {
                     self.text.drafts.insert(path.into(), *next);
@@ -1791,8 +1797,9 @@ impl TreePeer {
         // after the authoritative auth write. Already durable intents still run to completion.
         let mut cuts = state.cuts().clone();
         cuts.retain(|device, _| !self.trust.is_authorized(device));
-        self.syncer.draft_text_with_resync(path, visible, input, &cuts, self.identity.is_some(), rand::random())
-            .map_err(recovery::storage_error)
+        self.syncer.draft_text_with_resync(
+            path, visible, input, &cuts, self.identity.is_some(), rand::random(), &mut self.rebirths,
+        ).map_err(recovery::storage_error)
     }
 
     fn draft_text(
@@ -6348,6 +6355,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recovery_native_two_rebirths_converge_on_newest_without_deletes() {
+        let writer_dir = dir("two-rebirths-writer");
+        let peer_dir = dir("two-rebirths-peer");
+        let mut writer = TreePeer::new();
+        let mut peer = TreePeer::new();
+        let path = "card.md";
+        for msg in save_text(&mut writer, &writer_dir, "original\n") {
+            peer.apply_and_persist(msg, &peer_dir);
+        }
+        assert_eq!(std::fs::read_to_string(peer_dir.join(path)).unwrap(), "original\n");
+
+        let mut generations = Vec::new();
+        for text in ["first recreation\n", "second recreation\n"] {
+            std::fs::remove_file(writer_dir.join(path)).unwrap();
+            assert!(writer.detect_missing(&writer_dir).is_empty());
+            let deletes = writer.detect_missing(&writer_dir);
+            assert!(matches!(&deletes[..], [SyncMsg::Delete { path: p, .. }] if p == path));
+            assert_ne!(std::fs::read_to_string(peer_dir.join(path)).unwrap(), text);
+            // The peer receives the recreation but neither of the two Deletes.
+            let recreated = save_text(&mut writer, &writer_dir, text);
+            let (agent, _) = text_origin(&recreated, path).unwrap();
+            // Ignore the random intent ID so a reset counter cannot pass by chance.
+            generations.push(agent.rsplit_once('-').unwrap().0.to_owned());
+            for msg in recreated {
+                peer.apply_and_persist(msg, &peer_dir);
+            }
+            assert_eq!(std::fs::read_to_string(peer_dir.join(path)).unwrap(), text);
+        }
+        assert!(generations[0] < generations[1], "both recreations must advance the same session counter");
+        std::fs::remove_dir_all(writer_dir).unwrap();
+        std::fs::remove_dir_all(peer_dir).unwrap();
+    }
     #[test]
     fn recovery_native_confirmed_delete_reobserves_same_byte_recreation() {
         let d = dir("confirmed-delete-recreation");
