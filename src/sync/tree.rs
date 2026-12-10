@@ -1755,7 +1755,8 @@ impl TreePeer {
         self.hydrate_text(dir, path, false)?;
         let observed = recovery::observed_text(recovery::read_text(&recovery::tree_path(dir, path)?))?;
         let mut base = self.syncer.committed_text_base(path);
-        if matches!(base, VisibleBase::Missing) && observed.as_deref() == Some("") {
+        let untracked_empty = observed.as_deref() == Some("") && self.syncer.durable(path).is_none();
+        if base == VisibleBase::Missing && untracked_empty {
             base = VisibleBase::EmptyUntracked;
             self.note_installed(path, Some(""));
         }
@@ -1781,7 +1782,7 @@ impl TreePeer {
                 self.note_installed(path, observed.as_deref());
                 replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::StartupScan)?;
                 base = self.syncer.committed_text_base(path);
-                if base == VisibleBase::Missing && observed.as_deref() == Some("") {
+                if base == VisibleBase::Missing && untracked_empty {
                     base = VisibleBase::EmptyUntracked;
                 }
             }
@@ -5740,6 +5741,23 @@ mod tests {
         peer.apply_and_persist(good, &d);
         assert_eq!(std::fs::read_to_string(d.join("card.md")).unwrap(), "one\ntwo\n");
         assert!(!peer.parked_reported.contains("card.md"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_empty_checkout_beside_tomb_is_not_untracked() {
+        let d = dir("empty-checkout-tracked-tomb");
+        let mut peer = TreePeer::new();
+        save_text(&mut peer, &d, "deleted\n");
+        std::fs::remove_file(d.join("card.md")).unwrap();
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(matches!(&peer.detect_missing(&d)[..], [SyncMsg::Delete { .. }]));
+        std::fs::write(d.join("card.md"), "").unwrap();
+        let mut state = peer.text_state(&d).unwrap();
+        let (msgs, visible) = peer.observe_text(&d, "card.md", &mut state, false).unwrap();
+        assert!(msgs.is_empty());
+        assert_eq!(visible, VisibleBase::Missing, "empty file must not make a tracked tomb untracked");
+        assert!(peer.syncer.is_tombstoned("card.md"));
         std::fs::remove_dir_all(d).unwrap();
     }
 
