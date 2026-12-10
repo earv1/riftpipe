@@ -2276,12 +2276,12 @@ impl Syncer {
             Some(record) => recovery::is_restore_metadata(record),
             None => !self.past.contains_key(path) && !self.superseded.contains_key(path),
         };
-        let agent = if matches!(input, DraftTextInput::LocalSnapshot(_) | DraftTextInput::SavedSnapshot(_))
-            && self.tombs.contains_key(path)
-        {
-            recovery::recovery_agent(&self.agent, 'i', id)
-        } else {
-            self.agent.clone()
+        let agent = match (&input, original.as_ref().map(|record| &record.kind)) {
+            (
+                DraftTextInput::LocalSnapshot(_) | DraftTextInput::SavedSnapshot(_),
+                Some(DurableKind::Deleted { tomb, past, .. }),
+            ) => recovery::rebirth_agent(&self.agent, tomb, past, id)?,
+            _ => self.agent.clone(),
         };
         let mut scratch = Self::new(agent);
         scratch.defer_conflicts = self.defer_conflicts;

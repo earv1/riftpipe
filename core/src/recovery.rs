@@ -35,6 +35,9 @@
 //! file-only operations: no record or journal changes and no publishable ops. Keep the Restore
 //! history; typing at that base inserts, never deletes unseen text. A checked empty file
 //! overrules a replayed Delete only if every deletion ID is already superseded.
+//! Journaled rebirths order new origins after this writer's retained origins on the same path.
+//! Unlike the ordinary Syncer's in-memory session counter, this works across reloads; once tomb
+//! history is pruned, order is guaranteed only against what is still retained.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -44,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
 use crate::provenance::{agent_tag, device_tag};
-use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer};
+use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, PastTomb, SyncMsg, Syncer, TreeTombstone};
 use crate::text::EgWalkerText;
 
 pub const RECOVERY_MAGIC: &str = "riftpipe-recovery-v2";
@@ -1066,9 +1069,38 @@ pub fn stage_text(
     Ok(projection)
 }
 
+fn hex_recovery_id(id: [u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub(crate) fn recovery_agent(writer: &str, phase: char, id: [u8; 16]) -> String {
-    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{writer}~{phase}{hex}")
+    format!("{writer}~{phase}{}", hex_recovery_id(id))
+}
+
+pub(crate) fn rebirth_agent(
+    writer: &str,
+    tomb: &TreeTombstone,
+    past: &[PastTomb],
+    id: IntentId,
+) -> Result<String, &'static str> {
+    // The tag sorts after legacy decimal rebirths and random intent/revision namespaces.
+    // Within this namespace the fixed-width generation sorts before the uniqueness suffix.
+    const TAG: &str = "z";
+    let generation = std::iter::once(tomb)
+        .chain(past.iter().map(|p| &p.tomb))
+        .filter_map(|t| t.origin.as_ref())
+        .filter_map(|(agent, _)| {
+            let suffix = agent.strip_prefix(writer)?.strip_prefix('~')?;
+            if let Some((hex, _)) = suffix.strip_prefix(TAG).and_then(|s| s.split_once('-')) {
+                return (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten();
+            }
+            suffix.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or("text rebirth generation overflow")?;
+    Ok(format!("{writer}~{TAG}{generation:016x}-{}", hex_recovery_id(id)))
 }
 
 #[cfg(test)]
@@ -1082,6 +1114,25 @@ mod tests {
     const TOPIC: [u8; 32] = [42; 32];
     const ID: IntentId = [1; 16];
     const REVISION: ProjectionId = [2; 16];
+
+    #[test]
+    fn rebirth_uses_largest_retained_generation_of_this_writer() {
+        let tomb = |agent: &str| TreeTombstone {
+            ids: vec![1],
+            seen: Vec::new(),
+            origin: Some((agent.into(), 0)),
+            vv: Vec::new(),
+            version: 0,
+            prior: Vec::new(),
+        };
+        let retained = |agent: &str| PastTomb { tomb: tomb(agent), ops: Vec::new() };
+        let past = [retained("writer~15"), retained("writer-other~900")];
+        let first = rebirth_agent("writer", &tomb("writer~2"), &past, [255; 16]).unwrap();
+        assert!(first.starts_with("writer~z0000000000000010-"));
+        let next = rebirth_agent("writer", &tomb(&format!("{first}~1")), &past, [1; 16]).unwrap();
+        assert!(next.starts_with("writer~z0000000000000011-"));
+        assert!(first < next);
+    }
 
     fn record(doc: &EgWalkerText) -> DurablePath {
         DurablePath {
