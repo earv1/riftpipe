@@ -157,12 +157,14 @@ deleted cards, so it could reuse one's id, a 1-in-2³² chance), e.g. `?b=riftpi
 copies that link with the board's fingerprint added —
 `?b=<slug>&fp=<fingerprint>&card=<card id>`, the fingerprint being the first 8
 hex of the board's topic, which riftpipe's logs name it by — and
-`riftboard link <board> <id>` prints the same (without `fp=` until riftpipe has
-synced the board on that device). It holds no secret: it opens the card on a
-device that already has a unique fingerprint match, even if the sender's slug
-isn't valid in the browser. The address bar then names the board by the local
-slug. On a device without the board it says "You don't have board <slug> on this
-device. Ask its owner for an invite." — creating nothing — or, when that
+`riftboard link <board> <id>` prints the same when the board's `.riftpipe-sync/`
+directory contains exactly one topic directory. The CLI omits `fp` if there are
+no topic directories, several, or `.riftpipe-sync/` can't be read. The link holds
+no secret: it opens the card on a device that already has a unique fingerprint
+match, even if the sender's slug isn't valid in the browser. The address bar
+then names the board by the local slug. On a device without the board it says
+"You don't have board <slug> on this device. Ask its owner for an invite." —
+creating nothing — or, when that
 device has another board under the link's slug, "You don't have this link's
 board on this device: your board
 <slug> is a different one. Ask its owner for an invite." If several local
