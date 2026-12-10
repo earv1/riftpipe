@@ -2270,6 +2270,7 @@ impl Syncer {
             return Err("invalid recovery text path".into());
         }
         let original = self.durable(path);
+        let confirmed_removal = matches!(input, DraftTextInput::SavedDelete);
         // Resolved Restore history is metadata, not a live text checkout or active tomb.
         let empty_file_allowed = match &original {
             Some(record) => recovery::is_restore_metadata(record),
@@ -2338,7 +2339,7 @@ impl Syncer {
                     return Ok(TextDraft::RemoveUntrackedEmpty);
                 }
                 scratch.apply_recovery_delete(path, &visible)?;
-                if matches!(input, DraftTextInput::SavedDelete) {
+                if confirmed_removal {
                     visible = VisibleBase::Missing;
                 }
             }
@@ -2354,7 +2355,13 @@ impl Syncer {
         }
         let doc = recovery::record_history(&initial, "")?;
         let target_frontier = doc.as_ref().map(|d| d.portable_frontier(&d.version())).unwrap_or_default();
-        let prior_visible = if recovery::resolve_visible(&visible, doc.as_ref()).is_err() { original } else { None };
+        let prior_visible = if (confirmed_removal && matches!(initial.kind, DurableKind::Deleted { .. }))
+            || recovery::resolve_visible(&visible, doc.as_ref()).is_err()
+        {
+            original
+        } else {
+            None
+        };
         let intent = TextIntent {
             id,
             path: path.into(),

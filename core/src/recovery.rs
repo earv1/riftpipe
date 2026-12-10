@@ -26,6 +26,9 @@
 //! stage, replace, remove, or notify a file change for this metadata-only commit. Reobserve
 //! the actual file after durable `finish` and import, before admitting more text for the path.
 //! Do not correlate a companion. Resync refetches Restore and full live state when present.
+//! A `SavedDelete` of a confirmed local removal also finishes metadata-only. Its tomb must be
+//! recorded exactly, but the checkout must not be removed again: reobserve it after durable
+//! finish and import any recreation as a separate intent, even if the bytes are identical.
 //!
 //! `EmptyUntracked` is a checked zero-byte file with no live text or active tomb. It can coexist
 //! with an empty-op Restore record. Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as
@@ -208,7 +211,7 @@ pub struct TextIntent {
     pub(crate) initial_visible: VisibleBase,
     pub(crate) initial: DurablePath,
     pub(crate) target_frontier: Frontier,
-    /// Needed only when `initial` cannot resolve `initial_visible` (e.g. an origin replacement).
+    /// The predecessor for an origin replacement, or the live record of a confirmed `SavedDelete`.
     pub(crate) prior_visible: Option<DurablePath>,
     pub(crate) undo: Vec<OpSpan>,
     pub(crate) cut_updates: BTreeMap<DeviceId, CutUpdate>,
@@ -460,7 +463,7 @@ impl RecoveryState {
     }
 
     /// Cut advancement and path release are one journal mutation. Publish only after it persists.
-    /// A standalone Restore needs only the checked canonical record, not a file witness.
+    /// Standalone Restore and confirmed SavedDelete need only the canonical record, not a file witness.
     pub fn finish(
         &mut self,
         path: &str,
@@ -472,7 +475,7 @@ impl RecoveryState {
         let p = match &intent.phase {
             ProjectionPhase::Visible(p) => p,
             ProjectionPhase::Staged(p) | ProjectionPhase::Ready { projection: p, .. }
-                if intent.is_metadata_only_restore(p) =>
+                if intent.is_metadata_only_projection(p) =>
             {
                 p
             }
@@ -801,8 +804,20 @@ impl TextIntent {
         }
     }
 
-    fn is_metadata_only_restore(&self, p: &Projection) -> bool {
-        is_restore_metadata(&self.initial) && self.initial == p.candidate
+    fn has_confirmed_removal(&self) -> bool {
+        matches!(self.initial_visible, VisibleBase::Missing)
+            && matches!(self.initial.kind, DurableKind::Deleted { .. })
+            && self.prior_visible.as_ref().is_some_and(|prior| {
+                matches!(&prior.kind, DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } if !ops.is_empty())
+            })
+    }
+
+    fn is_metadata_only(&self) -> bool {
+        is_restore_metadata(&self.initial) || self.has_confirmed_removal()
+    }
+
+    fn is_metadata_only_projection(&self, p: &Projection) -> bool {
+        self.is_metadata_only() && self.initial == p.candidate
     }
 
     fn history_proves(&self, doc: Option<&EgWalkerText>) -> bool {
@@ -831,7 +846,12 @@ impl TextIntent {
             return false;
         };
         if let Some(prior) = &self.prior_visible {
-            if prior.path != self.path || resolve_visible(&self.initial_visible, doc.as_ref()).is_ok() {
+            let relevant = if self.has_confirmed_removal() {
+                extends_history(&self.initial, prior)
+            } else {
+                resolve_visible(&self.initial_visible, doc.as_ref()).is_err()
+            };
+            if prior.path != self.path || !relevant {
                 return false;
             }
         }
@@ -911,7 +931,7 @@ pub enum TextEffect {
 /// Drives a single effect from the latest persisted phase. In Staged, check the exact record
 /// before supplying an observation freshly read for `CheckBefore`. If `Stage` is returned, use
 /// that observation to restage and persist the revision before rechecking the record and file.
-/// A metadata-only Restore goes straight to Finish once the canonical record is proven.
+/// A metadata-only intent goes straight to Finish once the canonical record is proven.
 /// For Ready, prove the record and supply the checked witness. Project must recheck the file
 /// against `before`; if changed and still NotInstalled, persist `reset_ready` and observe again.
 pub fn next_text_effect(
@@ -939,7 +959,7 @@ pub fn next_text_effect(
             if !record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
                 return TextEffect::WriteRecord;
             }
-            if intent.is_metadata_only_restore(p) {
+            if intent.is_metadata_only_projection(p) {
                 return TextEffect::Finish;
             }
             let Some((observed, fence)) = observed_before else {
@@ -967,7 +987,7 @@ pub fn next_text_effect(
             if !record_proves_intent(&record, intent, p) {
                 return TextEffect::Blocked("canonical record contradicts acknowledged projection".into());
             }
-            if matches!(intent.phase, ProjectionPhase::Visible(_)) || intent.is_metadata_only_restore(p) {
+            if matches!(intent.phase, ProjectionPhase::Visible(_)) || intent.is_metadata_only_projection(p) {
                 return TextEffect::Finish;
             }
             match witness {
@@ -992,9 +1012,9 @@ pub fn stage_text(
         return Err("resolve the Ready/Visible projection before staging".into());
     }
     let previous = intent.phase.projection();
-    // Restore changes only tomb metadata. Any file now present must be observed as a
-    // separate local edit after committing this record, not imported into this projection.
-    if is_restore_metadata(&intent.initial) && previous.is_none_or(|p| intent.is_metadata_only_restore(p)) {
+    // A Restore or an already-observed local removal does not change the file. Any file
+    // now present is a separate edit to observe after committing the tomb metadata.
+    if intent.is_metadata_only() && previous.is_none_or(|p| intent.is_metadata_only_projection(p)) {
         if let ProjectionPhase::Staged(p) = &intent.phase {
             return Ok(p.clone());
         }
@@ -1003,7 +1023,7 @@ pub fn stage_text(
             before: intent.initial_visible.clone(),
             after: VisibleBase::Missing,
             candidate: intent.initial.clone(),
-            target_frontier: Vec::new(),
+            target_frontier: intent.target_frontier.clone(),
         });
     }
     let (before, record) = previous.map_or((&intent.initial_visible, &intent.initial), |p| (&p.before, &p.candidate));
