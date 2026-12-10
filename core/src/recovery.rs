@@ -121,7 +121,14 @@ pub enum VisibleBase {
 ///     value.candidate = record;
 /// }
 /// ```
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+///
+/// ```compile_fail
+/// use riftpipe_core::recovery::Projection;
+/// fn bypass_journal(bytes: &[u8]) -> Projection {
+///     postcard::from_bytes(bytes).unwrap()
+/// }
+/// ```
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Projection {
     pub(crate) id: ProjectionId,
     pub(crate) before: VisibleBase,
@@ -156,7 +163,7 @@ pub struct NativeParent {
     pub ino: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum ProjectionPhase {
     Planned { previous: Option<Projection> },
     Staged(Projection),
@@ -182,7 +189,14 @@ impl ProjectionPhase {
 ///     value.initial = record;
 /// }
 /// ```
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+///
+/// ```compile_fail
+/// use riftpipe_core::recovery::TextIntent;
+/// fn bypass_journal(bytes: &[u8]) -> TextIntent {
+///     postcard::from_bytes(bytes).unwrap()
+/// }
+/// ```
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TextIntent {
     pub(crate) id: IntentId,
     pub(crate) path: String,
@@ -246,7 +260,7 @@ pub struct VisibleAck<'a> {
     pub witness: ProjectionWitness,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RecoveryState {
     topic: [u8; 32],
     device: DeviceId,
@@ -268,7 +282,8 @@ impl RecoveryState {
     }
 
     pub fn decode(bytes: &[u8], topic: &[u8; 32], device: &DeviceId) -> Result<Self, String> {
-        let (magic, state): (&str, Self) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+        let (magic, journal::State(state)): (&str, journal::State) =
+            postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
         // Map deserialization alone accepts duplicate keys. Only our canonical encoding (including
         // nested ordered maps) is accepted, which also rejects trailing bytes.
         if magic != RECOVERY_MAGIC || &state.topic != topic || &state.device != device || state.encode() != bytes {
@@ -504,6 +519,84 @@ impl RecoveryState {
                     && i.valid()
             })
             && self.trust.as_deref().is_none_or(unique_trust)
+    }
+}
+
+// Only the checked envelope decoder can deserialize planner output. Remote derives use the
+// existing postcard field/variant order without implementing Deserialize on the public types.
+mod journal {
+    use super::*;
+    use serde::Deserializer;
+
+    #[derive(Deserialize)]
+    pub(super) struct State(#[serde(deserialize_with = "StateFields::deserialize")] pub(super) RecoveryState);
+
+    #[derive(Deserialize)]
+    #[serde(remote = "RecoveryState")]
+    struct StateFields {
+        topic: [u8; 32],
+        device: DeviceId,
+        cuts: BTreeMap<DeviceId, ActiveCut>,
+        revoke: Option<RevokeIntent>,
+        #[serde(deserialize_with = "text_intents")]
+        text: BTreeMap<String, TextIntent>,
+        trust: Option<Vec<TrustEntry>>,
+    }
+
+    fn text_intents<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, TextIntent>, D::Error> {
+        BTreeMap::<String, Intent>::deserialize(deserializer)
+            .map(|map| map.into_iter().map(|(path, Intent(intent))| (path, intent)).collect())
+    }
+
+    #[derive(Deserialize)]
+    struct Intent(#[serde(deserialize_with = "IntentFields::deserialize")] TextIntent);
+
+    #[derive(Deserialize)]
+    #[serde(remote = "TextIntent")]
+    struct IntentFields {
+        id: IntentId,
+        path: String,
+        initial_visible: VisibleBase,
+        initial: DurablePath,
+        target_frontier: Frontier,
+        prior_visible: Option<DurablePath>,
+        undo: Vec<OpSpan>,
+        cut_updates: BTreeMap<DeviceId, CutUpdate>,
+        #[serde(deserialize_with = "Phase::deserialize")]
+        phase: ProjectionPhase,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(remote = "ProjectionPhase")]
+    enum Phase {
+        Planned {
+            #[serde(deserialize_with = "previous")]
+            previous: Option<Projection>,
+        },
+        Staged(#[serde(deserialize_with = "ProjectionFields::deserialize")] Projection),
+        Ready {
+            #[serde(deserialize_with = "ProjectionFields::deserialize")]
+            projection: Projection,
+            native_parent: Option<NativeParent>,
+        },
+        Visible(#[serde(deserialize_with = "ProjectionFields::deserialize")] Projection),
+    }
+
+    fn previous<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Projection>, D::Error> {
+        Option::<Revision>::deserialize(deserializer).map(|previous| previous.map(|Revision(projection)| projection))
+    }
+
+    #[derive(Deserialize)]
+    struct Revision(#[serde(deserialize_with = "ProjectionFields::deserialize")] Projection);
+
+    #[derive(Deserialize)]
+    #[serde(remote = "Projection")]
+    struct ProjectionFields {
+        id: ProjectionId,
+        before: VisibleBase,
+        after: VisibleBase,
+        candidate: DurablePath,
+        target_frontier: Frontier,
     }
 }
 
@@ -1113,6 +1206,10 @@ mod tests {
             )
             .unwrap();
         state = roundtrip(&state);
+        let mut reset = state.clone();
+        reset.reset_ready(PATH, ID, REVISION, ProjectionWitness::NotInstalled).unwrap();
+        assert!(matches!(roundtrip(&reset).text_intents()[PATH].phase(),
+            ProjectionPhase::Planned { previous: Some(previous) } if previous == &p));
         assert!(state.stage(PATH, ID, p.clone()).is_err());
         assert!(state.finish(PATH, ID, REVISION, &p.candidate).is_err());
         state
