@@ -771,6 +771,7 @@ html:has(dialog.card-modal[open]) {
 .column-menu-btn::-webkit-details-marker { display: none; }
 .column-menu-btn:hover, .column-menu[open] .column-menu-btn { background: var(--card); color: var(--text); }
 .column-menu-list { position: absolute; z-index: 20; top: calc(100% + 0.25rem); right: 0; display: flex; flex-direction: column; gap: 0.1rem; min-width: 9rem; padding: 0.3rem; background: var(--card); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 4px 12px rgb(0 0 0 / 0.15); }
+.column-menu-list:focus, .column-filter-list:focus { outline: none; }
 .column-menu-list button { font: inherit; font-size: 0.8rem; text-align: left; padding: 0.3rem 0.5rem; border: none; border-radius: 4px; background: none; color: var(--text); cursor: pointer; }
 .column-menu-list button:hover:not(:disabled) { background: var(--panel); }
 .column-menu-list button:disabled { color: var(--muted); cursor: default; }

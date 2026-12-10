@@ -135,9 +135,32 @@ type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | n
 /** The drag data type of a column's title (column reorder), apart from a card's `text/plain` key. */
 const COLUMN_DRAG_TYPE = "application/x-riftboard-column";
 
-/** Close the `<details>` menu the clicked element sits in. */
+/** Close `<details>` menu `menu`, the focus back on its summary. */
+function closeMenu(menu: HTMLDetailsElement): void {
+  menu.open = false;
+  menu.querySelector("summary")?.focus();
+}
+
+/** Close the `<details>` menu the clicked element sits in, the focus back on its summary. */
 function closeDetails(e: Event): void {
-  (e.currentTarget as HTMLElement | null)?.closest("details")?.removeAttribute("open");
+  const menu = (e.currentTarget as HTMLElement | null)?.closest("details");
+  if (menu) closeMenu(menu);
+}
+
+/** A `<details>` menu's keydown: Esc closes it, the focus back on its summary (and nothing else sees the Esc). */
+function menuKeyDown(e: KeyboardEvent & { currentTarget: HTMLDetailsElement }): void {
+  if (e.key !== "Escape" || !e.currentTarget.open) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeMenu(e.currentTarget);
+}
+
+/** A `<details>` menu's focusout: the focus went outside it, so it closes (one menu open at a time). Its list
+ *  has tabindex -1, so a click inside it keeps the focus inside. */
+function menuFocusOut(e: FocusEvent & { currentTarget: HTMLDetailsElement }): void {
+  const to = e.relatedTarget;
+  if (to instanceof Node && e.currentTarget.contains(to)) return;
+  e.currentTarget.open = false;
 }
 
 export function App() {
@@ -1540,9 +1563,9 @@ export function App() {
             </For>
           </Show>
           <Show when={boardSearchShown() && board.columns.length > 0}>
-            <details class="column-filter">
+            <details class="column-filter" onKeyDown={menuKeyDown} onFocusOut={menuFocusOut}>
               <summary>{columnFilterLabel(board.columns, viewFilter())}</summary>
-              <div class="column-filter-list">
+              <div class="column-filter-list" tabIndex={-1}>
                 <For each={board.columns}>
                   {(c) => (
                     <label class="column-filter-item">
@@ -1634,9 +1657,9 @@ export function App() {
                   {col}
                 </h2>
                 <Show when={canEditColumns()}>
-                  <details class="column-menu">
+                  <details class="column-menu" onKeyDown={menuKeyDown} onFocusOut={menuFocusOut}>
                     <summary class="column-menu-btn" aria-label={`Column “${col}”: rename, move or remove`} title="Column actions">⋯</summary>
-                    <div class="column-menu-list">
+                    <div class="column-menu-list" tabIndex={-1}>
                       <button type="button" class="column-rename" onClick={(e) => { closeDetails(e); renameColumnPrompt(col); }}>
                         Rename…
                       </button>

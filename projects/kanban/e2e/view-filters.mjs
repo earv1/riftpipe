@@ -83,8 +83,10 @@ try {
     fail(`column filter summary = ${JSON.stringify((await p.locator(".column-filter summary").textContent())?.trim())}`);
   }
   if (!same(params("hide"), ["Todo"])) fail(`hidden column: params("hide") = ${JSON.stringify(params("hide"))}`);
-  await p.locator(".column-filter summary").click();
-  console.log("✓ a hidden column leaves the board");
+  await p.keyboard.press("Escape");
+  const escaped = await p.locator(".column-filter").evaluate((d) => ({ open: d.open, focus: document.activeElement === d.querySelector("summary") }));
+  if (escaped.open || !escaped.focus) fail(`Esc should close the Columns checklist and focus its summary: ${JSON.stringify(escaped)}`);
+  console.log("✓ a hidden column leaves the board; Esc closes the checklist");
 
   await search.fill("login");
   await shows(["Harden login"], "“login”");

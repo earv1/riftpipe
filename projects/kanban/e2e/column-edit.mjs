@@ -93,11 +93,13 @@ try {
 
   await column("In progress").locator(".column-menu summary").click();
   if (!(await column("In progress").locator(".column-remove").isDisabled())) fail("a column with a card can't be removed");
-  await column("In progress").locator(".column-menu summary").click();
+  await p.keyboard.press("Escape");
+  const escaped = await column("In progress").locator(".column-menu").evaluate((d) => ({ open: d.open, focus: document.activeElement === d.querySelector("summary") }));
+  if (escaped.open || !escaped.focus) fail(`Esc should close the column menu and focus its ⋯: ${JSON.stringify(escaped)}`);
   await menu("Review", "column-remove");
   await waitColumns(["Todo", "In progress", "Done"], "after Remove");
   await mdIs("# My Board\n\n- Todo\n- In progress\n- Done\n", "after Remove");
-  console.log("✓ Remove only for an empty column");
+  console.log("✓ Remove only for an empty column; Esc closes the menu");
 
   await p.locator(".activity-toggle").click();
   await p.waitForSelector(".activity .event-what", { timeout: TIMEOUT });
