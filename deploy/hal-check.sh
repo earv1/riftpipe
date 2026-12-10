@@ -21,6 +21,7 @@
 # riftpipe-src-<name>, riftpipe-target-root-<name>, … — its first run builds from cold.
 # The image is riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>, built here when hal lacks it.
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
+# HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
 set -euo pipefail
 hc_orig=("$@")
 DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
@@ -52,12 +53,24 @@ COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal
 HC_NAME="hal-check-$$-$RANDOM"
 trap 'docker --context hal rm -f "$HC_NAME" >/dev/null 2>&1 || true' INT TERM HUP EXIT
 hc_inner="$COPYX && cd /src && "
-if [ -n "${BUILDQ_DEADLINE:-}" ] && docker --context hal run --rm "$IMAGE" timeout --version >/dev/null 2>&1; then
-  hc_inner+="timeout -k 30 $(( BUILDQ_DEADLINE - $(date +%s) )) "
+# One command, as a single string to embed: one arg is spliced raw (it's already shell source,
+# with any &&/;/| of its own, e.g. `-- 'cd web && cargo check'`); more than one arg is argv
+# (`-- bash -c 'x y'`) and goes through printf %q per word, so the embedding shell reconstructs
+# the same argv instead of losing word boundaries to a plain `"$*"` join.
+hc_user="$1"
+if [ $# -gt 1 ]; then
+  hc_user="$(printf '%q ' "$@")"; hc_user="${hc_user% }"
 fi
-hc_inner+="$*"
+if [ -n "${BUILDQ_DEADLINE:-}" ] && docker --context hal run --rm "$IMAGE" timeout --version >/dev/null 2>&1; then
+  # bash -c, not the bare command: `timeout` execs its first word directly, so a leading
+  # VAR=value (GATE_NETLOG=1 deploy/ci/gate.sh) or a shell construct (cd web && …) needs a shell to parse it.
+  hc_inner+="timeout -k 30 $(( BUILDQ_DEADLINE - $(date +%s) )) bash -c $(printf '%q' "$hc_user")"
+else
+  hc_inner+="$hc_user"
+fi
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | docker --context hal run --rm -i --init --name "$HC_NAME" \
   --shm-size=2g \
+  ${HAL_NETWORK:+--network "$HAL_NETWORK"} \
   -v "riftpipe-src$S:/src" \
   -v riftpipe-cargo-registry:/usr/local/cargo/registry \
   -v "riftpipe-target-root$S:/src/target" \

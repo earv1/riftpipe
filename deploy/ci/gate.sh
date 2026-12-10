@@ -10,6 +10,7 @@
 # don't share the CPU with the release compile (it timed specs out). Measurement knobs, for the A/B still to be
 # rerun on a quiet hal: GATE_SMOKE_AFTER=web|release (default)|rust-built|rust picks what smoke also waits for;
 # GATE_NICE=1 runs the cargo compiles under `nice -n 10`; SMOKE_JOBS (run-suite.sh, default 6) sets spec parallelism.
+# GATE_NETLOG=1 also lists the container's off-machine TCP connections for the whole run (deploy/ci/netlog.py) at the end.
 # Progress and results go to stderr. With --artifacts, a passing gate writes a tar of what the runtime image needs to
 # stdout: riftpipe, riftboard-layout.sh, web/ (the bundle the smoke specs just tested). Exit 0 = every lane passed.
 set -uo pipefail
@@ -58,6 +59,7 @@ run_lane() {
   echo "[gate] $name: $([ "$rc" = 0 ] && echo ok || echo FAILED) in $((SECONDS - t0))s"
 }
 T0=$SECONDS
+if [ -n "${GATE_NETLOG:-}" ]; then python3 deploy/ci/netlog.py "$LOGS/netlog" & NETLOG=$!; disown "$NETLOG"; fi
 run_lane rust & RUST=$!
 run_lane web & WEB=$!
 run_lane release & RELEASE=$!
@@ -70,6 +72,10 @@ esac
 rc=1; [ -f "$LOGS/web.status" ] && read -r rc _ <"$LOGS/web.status"
 if [ "$rc" = 0 ]; then run_lane smoke; else echo "skip 0" >"$LOGS/smoke.status"; echo "[gate] smoke: skipped (the web lane failed)"; fi
 wait
+if [ -n "${NETLOG:-}" ]; then
+  kill -TERM "$NETLOG"; while kill -0 "$NETLOG" 2>/dev/null; do sleep 0.2; done
+  echo "----- off-machine TCP connections during the gate (connections, remote address) -----"; cat "$LOGS/netlog"
+fi
 
 FAIL=0
 for name in rust web release smoke; do
