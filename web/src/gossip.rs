@@ -1442,7 +1442,7 @@ impl GossipTreeSync {
             // `online` (navigator.onLine, kept live by the online/offline
             // listeners) gates the backoff rejoin and distinguishes "offline".
             let mut ever = false;
-            let mut catch_up_scheduled = false;
+            let host_confirmation = Rc::new(std::cell::Cell::new(false));
             let mut online = navigator_online();
             publish_status(&st, link_state(0, false, online), 0);
             // Anti-entropy: when to send our `Hello` digest to direct neighbors
@@ -1619,19 +1619,23 @@ impl GossipTreeSync {
                                         ae.on_hello(js_sys::Date::now() as u64, from, c);
                                         // A joiner's digest cannot tell us what the ticket's host
                                         // holds; only the host's direct, admitted Hello can do so.
-                                        if from_host && !catch_up_scheduled && sy.borrow().has_caught_up_to(c) {
-                                            catch_up_scheduled = true;
-                                            let catch_up = catch_up.clone();
-                                            let syncer = Rc::downgrade(&sy);
-                                            crate::opfs::after_writes_settle(topic, move || {
-                                                // A switched-away session or a merge parked while the
-                                                // disk caught up must not announce catch-up.
-                                                if let (Some(caught_up), Some(syncer)) = (catch_up.upgrade(), syncer.upgrade()) {
-                                                    if !syncer.borrow().has_caught_up_to(c) { return; }
-                                                    caught_up.set(true);
-                                                    dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&topic));
-                                                }
-                                            });
+                                        if from_host && catch_up.upgrade().is_some_and(|caught_up| !caught_up.get()) {
+                                            let confirmed = sy.borrow().has_caught_up_to(c);
+                                            host_confirmation.set(confirmed);
+                                            if confirmed {
+                                                let catch_up = catch_up.clone();
+                                                let syncer = Rc::downgrade(&sy);
+                                                let host_confirmation = host_confirmation.clone();
+                                                crate::opfs::after_pending_writes(topic, move || {
+                                                    // A switched-away session, a newer digest showing
+                                                    // we are behind, or a parked merge invalidates this wait.
+                                                    if let (Some(caught_up), Some(syncer)) = (catch_up.upgrade(), syncer.upgrade()) {
+                                                        if !host_confirmation.get() || !syncer.borrow().has_caught_up_to(c) { return; }
+                                                        caught_up.set(true);
+                                                        dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&topic));
+                                                    }
+                                                });
+                                            }
                                         }
                                     }
                                     // Every reply goes swarm-wide — a Hello's too (see
@@ -2318,7 +2322,7 @@ pub fn mesh_status() -> String {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.status()).unwrap_or_else(|| IDLE_STATUS.into()))
 }
 
-/// The active topic once we have caught up to a peer's advertised state, or `undefined`.
+/// The active topic once we have caught up to the ticket host's advertised state, or `undefined`.
 /// Also announced once per session as `riftpipe:mesh-caught-up` with the topic as its detail.
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = meshCaughtUpTopic)]
 pub fn mesh_caught_up_topic() -> Option<String> {

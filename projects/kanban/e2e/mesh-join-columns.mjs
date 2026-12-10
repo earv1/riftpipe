@@ -36,6 +36,7 @@ try {
   for (const pg of [a, b]) {
     assert.equal(await pg.locator(".add-card input").count(), 0, "a joiner's Hello cannot enable Add card");
     assert.equal(await pg.evaluate(() => globalThis.riftpipe.meshCaughtUpTopic()), undefined, "no host confirmation yet");
+    assert.equal(await pg.locator(".board-columns-syncing").textContent(), "Connect to the board's host to add cards");
   }
   console.log("PASS: peer-only catch-up leaves both fresh joiners unable to add");
 

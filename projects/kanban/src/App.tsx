@@ -1624,7 +1624,7 @@ export function App() {
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
       <Show when={liveReady() && board.liveColumns?.topic === liveBoard()?.topic && !columnsSynced() && !noAccess()}>
-        <p class="board-columns-syncing" role="status">Waiting for this board’s columns to sync…</p>
+        <p class="board-columns-syncing" role="status">Connect to the board's host to add cards</p>
       </Show>
       <Show when={boardLinkNotice()}>
         {(notice) => (
