@@ -1709,13 +1709,13 @@ impl TreePeer {
     }
 
     fn plan_text(
-        &self, path: &str, state: &RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
+        &mut self, path: &str, state: &RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
     ) -> std::io::Result<TextDraft> {
         // A live re-grant suppresses new plans immediately; the persisted cut is only dropped
         // after the authoritative auth write. Already durable intents still run to completion.
         let mut cuts = state.cuts().clone();
         cuts.retain(|device, _| !self.trust.is_authorized(device));
-        self.syncer.draft_text(path, visible, input, &cuts, self.identity.is_some(), rand::random())
+        self.syncer.draft_text_with_resync(path, visible, input, &cuts, self.identity.is_some(), rand::random())
             .map_err(recovery::storage_error)
     }
 
@@ -1904,6 +1904,7 @@ impl TreePeer {
                     _ => {}
                 }
             }
+            self.report_parked();
             return replies.into_iter().filter_map(|m| self.publishable(m)).collect();
         }
         if matches!(msg, SyncMsg::TextDelta { .. }) {
@@ -5715,6 +5716,30 @@ mod tests {
         let first: SyncMsg = postcard::from_bytes(&source.recv().await.unwrap().unwrap()).unwrap();
         assert_eq!(first.path(), Some("other.bin"), "late gate suppresses collected text");
         assert!(source.recv().await.unwrap().is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_detached_text_retains_resync_budget() {
+        let d = dir("detached-resync-budget");
+        let mut peer = TreePeer::new();
+        let mut remote = riftpipe_core::text::EgWalkerText::new("remote");
+        remote.edit_to("one\n");
+        let ancestor = remote.version();
+        remote.edit_to("one\ntwo\n");
+        let mut requests = 0;
+        for _ in 0..32 {
+            let msg = SyncMsg::TextDelta {
+                path: "card.md".into(), ops: remote.encode_delta(&ancestor), vv: remote.version_vector(), origin: remote.origin(),
+            };
+            requests += peer.apply_and_persist(msg, &d).iter().filter(|m| matches!(m, SyncMsg::Resync { .. })).count();
+        }
+        assert_eq!(requests, 3, "detached decoding must share the bounded retry budget");
+        assert!(peer.parked_reported.contains("card.md"));
+        let good = SyncMsg::TextDelta { path: "card.md".into(), ops: remote.encode_full(), vv: remote.version_vector(), origin: remote.origin() };
+        peer.apply_and_persist(good, &d);
+        assert_eq!(std::fs::read_to_string(d.join("card.md")).unwrap(), "one\ntwo\n");
+        assert!(!peer.parked_reported.contains("card.md"));
         std::fs::remove_dir_all(d).unwrap();
     }
 
