@@ -347,8 +347,9 @@ export function App() {
   // A finished reload always paints (it is as new as the change that asked for it), unless the
   // board or view changed while it read. Under CPU load a reload takes seconds (each OPFS read
   // can take 100+ ms) and changes land faster than that (a sibling tab's, a peer's, our own
-  // card.md then row.toml), so a reload a newer one replaced, without painting, could repeat
-  // until the changes paused: a card a tab added took up to 42 s to show (tk_4d7772ed).
+  // card.md then row.toml). When a newer change discarded the running reload unpainted, that
+  // repeated until the changes paused: on hal under load, with a sibling tab typing, a card added
+  // in the other tab didn't show in 60 s (tk_4d7772ed, e2e/tab-add.mjs).
   /** One reload; `true` when it didn't paint because the board or view changed while it read. */
   const refreshPass = async (): Promise<boolean> => {
     const lv = liveBoard();
