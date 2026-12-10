@@ -94,6 +94,31 @@ link (the Share button), and `riftpipe boards join` that link as above —
 restricted boards still need the one-time browser approval before a new
 device's writes reach anyone else.
 
+### Is it synced?
+
+riftboard only writes files, so after every write it says on stderr whether that edit reaches anyone, in one
+line (the write itself always succeeds):
+
+```text
+sync: connected to 1 peer; this edit goes out now
+saved here; not synced yet: no peer connected, last synced 5m ago; it goes out when one connects
+saved here; not synced yet: riftpipe boards run isn't running here (start it: riftpipe boards run, or its launchd/systemd service); last synced 2h ago
+saved here; not synced yet: this device isn't approved on this board yet; approve it in the browser
+```
+
+Nothing is lost while it isn't synced: the edit stays in the board folder, and riftpipe sends the whole board to
+the first peer it meets, including after a restart. `riftboard boards` shows every board's state
+(`sync: synced (1 peer)`, `sync: no peer connected, last synced 5m ago`, …), and `riftboard boards --json` gives
+`"sync": {"state", "ok", "peers", "lastSync", "why"}`. `state` is `synced`, `offline` (no peer connected),
+`held` (this device's edits aren't accepted yet), `stopped` (no riftpipe peer runs on the board) or `unknown`
+(the riftpipe running is too old to say: update it). `riftpipe boards status` shows the same per board
+(`— connected to 2 peers for 30s`).
+
+riftboard reads this from files riftpipe keeps, never the network: the peer's lock
+(`<board>/.riftpipe-peer.lock`, held while it runs), `<board>/.riftpipe-sync.json` (its neighbors, when it last had
+one, and whether its edits are held; written only when that changes, never synced) and `boards run`'s
+`~/.config/riftpipe/boards-run.{lock,json}`.
+
 ### macOS launchd
 
 `~/Library/LaunchAgents/dev.riftpipe.boards.plist`:
@@ -158,6 +183,7 @@ session).
 ## 6. Recipes
 
 - see the boards on this device (by name): `riftboard boards`
+- is this board synced? `riftboard boards` (each line ends with `sync: …`), or the line every write prints
 - groomed, open Todo cards in my board:
   `riftboard list <board> --column Todo --groomed --open --sort position`
 - what needs grooming: `riftboard list <board> --ungroomed`

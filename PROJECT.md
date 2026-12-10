@@ -271,6 +271,12 @@ kanban board uses in the browser.
   comments, inline images from the card's own `attachments/` (blob URLs), and
   `riftboard attach`. Details: `projects/kanban/docs/planned.md` Status.
 
+- **Sync state for the CLI** (branch `pi/sync-state`, tk_7e33c614): every mesh session keeps
+  `<dir>/.riftpipe-sync.json` (`sync::status`: neighbors, since when, when it last had one, and why local edits
+  are held, from `TreePeer::write_block`), written only on change and "stopped" at session end. riftboard prints
+  one line on stderr after each write (`sync: connected …` / `saved here; not synced yet: <why>`), and
+  `riftboard boards [--json]` and `riftpipe boards status` show each board's link. Plan: `plan-sync-state.md`.
+
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is
   [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). Each
