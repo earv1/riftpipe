@@ -1012,16 +1012,11 @@ impl TreeSync {
             if let Some(change) = &applied.change {
                 crate::opfs::install_pair_text(board, change, &before).await?;
             }
-            let record = scratch.durable(&path);
-            if applied.save.is_some() {
-                let record = record.as_ref().ok_or_else(|| JsValue::from_str("pair mutation has no text record"))?;
-                crate::opfs::write_record_checked(&board, record).await?;
-            }
-            // Only expose this tip and its replies once the file and (when
-            // changed) the causal record have both been installed.
+            // Only install the pair's in-memory tip after the checked file
+            // projection. This transport does not own the mesh's causal records.
             let mut sy = live.borrow_mut();
-            if let Some(record) = &record {
-                sy.import_committed_text(record).map_err(JsValue::from_str)?;
+            if let Some(record) = scratch.durable(&path) {
+                sy.import_committed_text(&record).map_err(JsValue::from_str)?;
             }
             sy.copy_text_resync(&path, &scratch);
             Ok(applied)
@@ -1163,7 +1158,7 @@ mod tests {
             // via local_text, then apply_inbound receives on that Syncer.
             let mut ordinary = Syncer::new(local);
             ordinary.local_text(path, "x\n").unwrap();
-            let installed = ordinary.receive(postcard::from_bytes(&bytes).unwrap()).save.is_some();
+            ordinary.receive(postcard::from_bytes(&bytes).unwrap());
             let Some(Change::Write { bytes: expected, .. }) = ordinary.current_path_write(path).change else { panic!("ordinary text checkout") };
 
             let pair = Rc::new(RefCell::new(Syncer::new(local)));
@@ -1172,9 +1167,8 @@ mod tests {
             TreeSync::apply_board_inbound(topic, &pair, incoming, &notify, &out).await.unwrap();
             assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(String::from_utf8(expected).unwrap()));
             assert_eq!(pair.borrow().durable(path), ordinary.durable(path));
-            if installed {
-                assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(ordinary.durable(path).unwrap()));
-            }
+            assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Missing,
+                "ordinary pair projection must not create a mesh record");
         }
     }
 
@@ -1199,6 +1193,31 @@ mod tests {
         let Some(Change::Write { bytes, .. }) = peer.current_path_write(path).change else { panic!("peer lost the card") };
         assert_eq!(String::from_utf8(bytes).unwrap(), "x\nappend\n",
             "a reconnect must not re-author an already delivered append against a stale .rec");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_does_not_replace_a_sibling_recreation_record() {
+        use crate::opfs;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        let mut peer = Syncer::new("peer");
+        peer.local_text(path, "x\n").unwrap();
+        let mut pair = Syncer::new("pair");
+        pair.import_committed_text(&peer.durable(path).unwrap()).unwrap();
+        let mut sibling = Syncer::new("sibling");
+        sibling.local_text(path, "x\n").unwrap();
+        sibling.local_delete(path).unwrap();
+        sibling.local_text(path, "x\n").unwrap();
+        let recreated = sibling.durable(path).unwrap();
+        assert_ne!(pair.durable(path), Some(recreated.clone()));
+        opfs::write_record_checked(&topic, &recreated).await.unwrap();
+        opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
+        let incoming = peer.local_text(path, "x\nold-pair edit\n").unwrap();
+        let (out, _) = unbounded();
+        let notify: OnChange = Rc::new(|_| {});
+        TreeSync::apply_board_inbound(topic, &Rc::new(RefCell::new(pair)), incoming, &notify, &out).await.unwrap();
+        assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(recreated),
+            "a pair projection must not replace the sibling's mesh history");
     }
 
     /// The legacy-root decision: adopt only where no other device's claim was
