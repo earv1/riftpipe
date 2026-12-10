@@ -36,7 +36,9 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => {
             // An earlier attempt may have created this directory but failed to sync its entry.
-            if let Ok(parent) = parent(path) { sync_dir(parent)?; }
+            if let Ok(parent) = parent(path) {
+                sync_dir(parent)?;
+            }
             Ok(())
         }
         Ok(_) => Err(storage_error(format!("{} is not a directory", path.display()))),
@@ -97,7 +99,12 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
     match read_checked(&records.join(RECOVERY_FILE), |path| {
         RecoveryState::decode(&fs::read(path)?, &topic, &device).map_err(storage_error)
     }) {
-        Lookup::Found(state) => Ok(state),
+        Lookup::Found(state) => {
+            // A prior replace may have returned an ambiguous directory-sync error.
+            // Confirm the observed phase before acting on it, especially before Project.
+            sync_dir(records)?;
+            Ok(state)
+        }
         Lookup::Missing => Ok(RecoveryState::new(topic, device)),
         Lookup::Unreadable(error) => Err(storage_error(error)),
     }
@@ -167,6 +174,7 @@ fn remove_orphan_stage(full: &Path, id: ProjectionId) -> io::Result<()> {
 #[derive(Default)]
 pub(super) struct TextRecovery {
     pub(super) unknown: bool,
+    pub(super) rescan_records: bool,
     pub(super) reserved: HashSet<String>,
     pub(super) drafts: HashMap<String, TextIntent>,
     pub(super) blocked: HashSet<String>,

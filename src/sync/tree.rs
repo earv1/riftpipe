@@ -1555,6 +1555,7 @@ impl TreePeer {
         match state {
             Ok(state) => {
                 if std::mem::take(&mut self.text.unknown) {
+                    self.text.rescan_records = true;
                     self.request_rescan();
                     self.text.releases += 1;
                 }
@@ -1601,6 +1602,7 @@ impl TreePeer {
         } else if let Some(draft) = self.text.drafts.get(path) {
             if draft.cut_updates.iter().any(|(d, u)| state.cuts().get(d).is_none_or(|c| c.revoke_id != u.revoke_id)) {
                 self.text.drafts.remove(path);
+                self.text.deferred.insert(path.into());
                 self.text.follow_up.insert(path.into());
                 return Ok(Vec::new());
             }
@@ -1630,6 +1632,7 @@ impl TreePeer {
         } else if was_reserved {
             // Finish may have replaced the journal but returned an ambiguous sync result.
             recovery::sync_dir(&records)?;
+            recovery::observed_text(recovery::read_text(&full))?;
             self.hydrate_text(dir, path, true)?;
             self.text.follow_up.insert(path.into());
         }
@@ -1670,11 +1673,16 @@ impl TreePeer {
         let mut cuts = state.cuts().clone();
         cuts.retain(|device, _| !self.trust.is_authorized(device));
         let inbound = matches!(input, DraftTextInput::Admitted(_) | DraftTextInput::AfterRestore { .. });
+        let delete = matches!(input, DraftTextInput::Admitted(SyncMsg::Delete { .. }));
         match self.syncer.draft_text(path, visible, input, &cuts, self.identity.is_some(), rand::random())
             .map_err(recovery::storage_error)?
         {
             TextDraft::Planned(intent) => {
-                let ordinary_merge = (inbound && intent.undo.is_empty()).then(|| intent.initial.clone());
+                // An accepted Delete doesn't echo, but a live result reasserts the
+                // surviving document after recording the foreign deletion it overruled.
+                let may_echo = delete && !matches!(intent.initial.kind, riftpipe_core::sync::DurableKind::Deleted { .. });
+                let ordinary_merge = (inbound && !may_echo && intent.undo.is_empty() && intent.cut_updates.is_empty())
+                    .then(|| intent.initial.clone());
                 self.text.drafts.insert(path.into(), *intent);
                 let replies = self.retry_text(dir, path, state)?;
                 if ordinary_merge.is_some() && self.syncer.durable(path) == ordinary_merge {
@@ -1742,16 +1750,18 @@ impl TreePeer {
     }
 
     fn local_text_change(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
-        let Ok(mut state) = self.text_state(dir) else { return Vec::new() };
-        self.retry_or_observe_text(dir, path, &mut state, false)
+        self.retry_or_observe_text(dir, path, false)
     }
 
-    fn retry_or_observe_text(&mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool) -> Vec<SyncMsg> {
+    fn retry_or_observe_text(&mut self, dir: &Path, path: &str, startup: bool) -> Vec<SyncMsg> {
+        // Do not share a mutable journal snapshot across paths: an unsuccessful
+        // transition may have changed the in-memory value or ambiguously replaced disk.
+        let Ok(mut state) = self.text_state(dir) else { return Vec::new() };
         self.text.follow_up.remove(path);
         let result = if self.text_busy(path) {
-            self.retry_text(dir, path, state)
+            self.retry_text(dir, path, &mut state)
         } else {
-            self.observe_text(dir, path, state, startup).map(|(msgs, _)| msgs)
+            self.observe_text(dir, path, &mut state, startup).map(|(msgs, _)| msgs)
         };
         match result {
             Ok(msgs) => msgs,
@@ -1769,7 +1779,7 @@ impl TreePeer {
         };
         if self.text_busy(path) {
             self.text.deferred.insert(path.into());
-            return self.retry_or_observe_text(dir, path, &mut state, false);
+            return self.retry_or_observe_text(dir, path, false);
         }
         let (mut replies, base) = match self.observe_text(dir, path, &mut state, false) {
             Ok(result) => result,
@@ -1923,10 +1933,10 @@ impl TreePeer {
         if self.text.unknown || !self.text.reserved.is_empty() || !self.text.blocked.is_empty()
             || !self.text.drafts.is_empty() || !self.text.follow_up.is_empty() || !self.text.deferred.is_empty()
         {
-            if let Ok(mut state) = self.text_state(dir) {
+            if self.text_state(dir).is_ok() {
                 for path in self.text_retry_paths() {
                     if Some(path.as_str()) != except_text {
-                        out.extend(self.retry_or_observe_text(dir, &path, &mut state, false));
+                        out.extend(self.retry_or_observe_text(dir, &path, false));
                     }
                 }
             }
@@ -2103,9 +2113,7 @@ impl TreePeer {
     /// Local deletes, full check: every memo path is stat'ed. The poll fallback (no watcher) calls
     /// this once a second; with a watcher, [`periodic`](Self::periodic) stats only what changed.
     pub(crate) fn detect_missing(&mut self, dir: &Path) -> Vec<SyncMsg> {
-        let mut out = self.retry_tick(dir, None);
-        out.extend(self.detect_missing_in(dir, true));
-        out
+        self.housekeeping(dir, true)
     }
 
     /// One path from the watcher: what to push for it, and remember it so the next
@@ -2154,10 +2162,14 @@ impl TreePeer {
     /// [`request_rescan`](Self::request_rescan) asked for one (lost events) and every
     /// `safety_scan` as a safety net. Returns the messages to send: edits, then deletes.
     pub(crate) fn periodic(&mut self, dir: &Path) -> Vec<SyncMsg> {
-        let unknown = self.text.unknown;
-        let tried = self.text_retry_paths();
+        self.housekeeping(dir, false)
+    }
+
+    fn housekeeping(&mut self, dir: &Path, poll: bool) -> Vec<SyncMsg> {
+        let mut tried = self.text_retry_paths();
         let mut out = self.retry_tick(dir, None);
-        let full = self.rescan_requested || self.last_full.elapsed() >= self.safety_scan;
+        tried.extend(self.text_retry_paths());
+        let full = self.rescan_requested || (!poll && self.last_full.elapsed() >= self.safety_scan);
         if full {
             self.rescan_requested = false;
             self.last_full = std::time::Instant::now();
@@ -2169,14 +2181,16 @@ impl TreePeer {
                     out.extend(self.local_changes(&p, dir));
                 }
             }
-            if unknown && !self.text.unknown {
-                // The initial scan could not read the journal. Files absent from the tree
+            if self.text.rescan_records && !self.text.unknown {
+                // An earlier scan could not read the journal. Files absent from the tree
                 // also need their previously committed checkout restored.
                 let records = load_records(&self.records_dir(dir));
-                if let Ok(mut state) = self.text_state(dir) {
+                if self.text_state(dir).is_ok() {
+                    self.text.rescan_records = false;
                     for p in records.into_keys().filter(|p| valid_text_path(p) && !tried.contains(p)) {
                         if recovery::file_missing(&dir.join(&p)) {
-                            out.extend(self.retry_or_observe_text(dir, &p, &mut state, self.syncer.durable(&p).is_none()));
+                            let startup = self.syncer.durable(&p).is_none();
+                            out.extend(self.retry_or_observe_text(dir, &p, startup));
                         }
                     }
                 }
@@ -2185,7 +2199,7 @@ impl TreePeer {
                 eprintln!("[tree] rescan: {} change(s) the watcher didn't report", out.len());
             }
         }
-        out.extend(self.detect_missing_in(dir, full));
+        out.extend(self.detect_missing_in(dir, full || poll));
         out
     }
 
@@ -2260,13 +2274,13 @@ impl TreePeer {
     /// produced messages are discarded — the handshake (link) or the
     /// `NeighborUp` catch-up (mesh) does the actual transfer.
     pub(crate) fn seed(&mut self, dir: &Path) {
-        let mut text_state = self.text_state(dir).ok();
+        let text_available = self.text_state(dir).is_ok();
         let reserved = self.text.reserved.clone();
-        if let Some(state) = text_state.as_mut() {
+        if text_available {
             for path in &reserved {
-                self.retry_or_observe_text(dir, path, state, true);
+                self.retry_or_observe_text(dir, path, true);
                 if self.text.follow_up.contains(path) {
-                    self.retry_or_observe_text(dir, path, state, true);
+                    self.retry_or_observe_text(dir, path, true);
                 }
             }
         }
@@ -2280,10 +2294,8 @@ impl TreePeer {
             let Some(rel) = rel_of(&p, dir) else { continue };
             if is_text_path(&rel) {
                 recs.remove(&rel);
-                if valid_text_path(&rel) && !reserved.contains(&rel) {
-                    if let Some(state) = text_state.as_mut() {
-                        self.retry_or_observe_text(dir, &rel, state, true);
-                    }
+                if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
+                    self.retry_or_observe_text(dir, &rel, true);
                 }
                 continue;
             }
@@ -2314,10 +2326,8 @@ impl TreePeer {
         rest.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, rec) in rest {
             if is_text_path(&rel) {
-                if valid_text_path(&rel) && !reserved.contains(&rel) {
-                    if let Some(state) = text_state.as_mut() {
-                        self.retry_or_observe_text(dir, &rel, state, true);
-                    }
+                if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
+                    self.retry_or_observe_text(dir, &rel, true);
                 }
                 continue;
             }
@@ -4577,8 +4587,8 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// A never-held Delete is durably remembered without inventing a file, but a local
-    /// checkout just saved at another path must be observed before its foreign Delete.
+    /// Remember a never-held Delete without inventing a file. If the user already saved
+    /// a checkout, observe it first and retain the foreign Delete in its origin history.
     #[test]
     fn unknown_path_delete_leaves_disk_alone_and_is_recorded() {
         let d = dir("unknown-delete");
@@ -4592,7 +4602,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("x.md")).unwrap(), "# mine\n");
         assert!(!d.join("missing.md").exists());
         let load = |path| recovery::read_record(&record_path(&d.join(SYNC_DIR), path), path);
-        assert!(matches!(load("x.md"), Lookup::Found(DurablePath { kind: DurableKind::Text { .. }, .. })));
+        let Lookup::Found(DurablePath { kind: DurableKind::TextReborn { past, .. }, .. }) = load("x.md") else {
+            panic!("the local checkout must overrule the earlier origin's Delete");
+        };
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].tomb.origin.as_ref().map(|(agent, _)| agent.as_str()), Some("other"));
         assert!(matches!(load("missing.md"), Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })));
         std::fs::remove_dir_all(&d).ok();
     }
@@ -4678,6 +4692,7 @@ mod tests {
         on_a.set_board([0xa; 32]);
         on_a.seed(&d);
         let origin_a = text_origin(&on_a.full_state(), "a.md");
+        drop(on_a);
 
         let mut on_b = TreePeer::new();
         on_b.set_board([0xb; 32]);
@@ -5725,6 +5740,30 @@ mod tests {
         member.apply_and_persist(state.next().unwrap(), &dm);
         assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "recreated\n");
         for d in [&df, &dm] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_failed_transition_does_not_leak_into_another_path_commit() {
+        let d = dir("journal-path-isolation");
+        let mut old = TreePeer::new();
+        for path in ["a.md", "b.md"] {
+            let full = d.join(path);
+            std::fs::write(&full, path).unwrap();
+            old.local_changes(&full, &d);
+            std::fs::remove_file(full).unwrap();
+        }
+        let before = old.syncer.durable("a.md").unwrap();
+        drop(old);
+        let mut fresh = TreePeer::new();
+        // Startup checks absent records in path order. The second path succeeds in the
+        // same startup pass without accidentally saving the first path's failed plan.
+        fresh.text.faults.insert(("a.md".into(), Barrier::WriteIntent));
+        fresh.seed(&d);
+        assert!(fresh.text_busy("a.md"));
+        assert!(fresh.load_recovery(&d).unwrap().text_intents().is_empty());
+        assert_eq!(recovery::read_record(&record_path(&fresh.records_dir(&d), "a.md"), "a.md"), Lookup::Found(before));
+        assert!(matches!(&fresh.full_state()[..], [SyncMsg::Delete { path, .. }] if path == "b.md"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
