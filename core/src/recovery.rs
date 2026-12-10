@@ -1574,7 +1574,7 @@ mod planning_tests {
     }
 
     #[test]
-    fn recovery_untracked_empty_cannot_cover_a_tombstone() {
+    fn recovery_untracked_empty_distinguishes_active_tomb_from_restore() {
         let mut r = Syncer::new("admin");
         r.local_text(PATH, "x").unwrap();
         let Some(SyncMsg::Delete { ids, .. }) = r.local_delete(PATH) else {
@@ -1584,17 +1584,22 @@ mod planning_tests {
         let cuts = BTreeMap::new();
         assert!(
             r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err(),
-            "a tracked tombstone cannot be covered by a file-only empty create"
+            "an active tombstone cannot be covered by a file-only empty create"
         );
         assert!(r
             .draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::StartupScan, &cuts, false, ID)
             .is_err());
         assert_eq!(r.durable(PATH).as_ref(), Some(&tomb));
 
-        // A standalone Restore retains the earlier tomb history without a live document.
         r.receive(SyncMsg::Restore { path: PATH.into(), ids });
-        assert!(matches!(r.durable(PATH).unwrap().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()));
-        assert!(r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err());
+        let restored = r.durable(PATH).unwrap();
+        assert!(is_restore_metadata(&restored));
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).unwrap(),
+            TextDraft::CreateUntrackedEmpty
+        ));
+        assert_eq!(r.durable(PATH).as_ref(), Some(&restored));
+        assert!(r.current_path_reply(PATH).is_empty());
     }
 
     #[test]
