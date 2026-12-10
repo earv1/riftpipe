@@ -968,6 +968,18 @@ impl Syncer {
         self.late.marks.iter().any(|m| m.pending.iter().any(|p| p.path == path))
     }
 
+    /// Journal the bytes the driver is about to land. A pending undo can share a file write with
+    /// later edits; recovery compares against those actual bytes, not the initial undo's text.
+    pub fn prepare_compensation_write(&mut self, path: &str, bytes: &[u8]) {
+        let content = *blake3::hash(bytes).as_bytes();
+        for pending in self.late.marks.iter_mut().flat_map(|m| &mut m.pending).filter(|p| p.path == path) {
+            if pending.content != content {
+                pending.content = content;
+                self.late_dirty = true;
+            }
+        }
+    }
+
     /// Current materialization and self-contained state of a deferred text write.
     pub fn current_text_write(&self, path: &str) -> Applied {
         let change = if let Some(doc) = self.docs.get(path) {
@@ -1022,17 +1034,22 @@ impl Syncer {
     /// Otherwise its record never landed, so `held[path]` rolls back to before it (and later
     /// pending entries for that path are dropped) and the next pass compensates again.
     pub fn settle_late(&mut self) {
-        self.settle_late_with(true);
+        self.settle_late_with(|_| true);
     }
 
     /// The compensator role passed to this live session (its docs weren't just restored, so they
     /// may lack a record the previous holder wrote): entries its docs hold go, the rest stay
     /// pending — never rolled back here — for the next start's [`settle_late`](Self::settle_late).
     pub fn settle_late_live(&mut self) {
-        self.settle_late_with(false);
+        self.settle_late_with(|_| false);
     }
 
-    fn settle_late_with(&mut self, roll_back: bool) {
+    /// In a live tab, roll back only for paths whose old driver's record we just read.
+    pub fn settle_late_after_takeover(&mut self, checked: &HashSet<String>) {
+        self.settle_late_with(|path| checked.contains(path));
+    }
+
+    fn settle_late_with(&mut self, roll_back: impl Fn(&str) -> bool) {
         let docs = &self.docs;
         let mut changed = false;
         for mark in &mut self.late.marks {
@@ -1045,7 +1062,7 @@ impl Syncer {
                 }
                 if docs.get(&p.path).is_some_and(|d| p.landed_in(d)) {
                     changed = true;
-                } else if roll_back {
+                } else if roll_back(&p.path) {
                     changed = true;
                     mark.held.insert(p.path.clone(), p.prev);
                     rolled.insert(p.path);

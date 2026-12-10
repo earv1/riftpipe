@@ -314,23 +314,17 @@ rotates.
   while the browser isn't connected to any peer; being connected doesn't
   prove a sync round has finished, and the snapshot isn't delayed until one
   has (that needs the revoke to wait on anti-entropy state it doesn't see).
-- **Crash safety.** A compensation is recorded as pending in the marks, which
-  are stored before its own file, record or reply goes anywhere; while they
-  can't be stored (disk error, browser storage quota) its own write and reply
-  wait. That is not airtight: its ops are already in the in-memory doc, so a
-  full-state broadcast (a new neighbour, a trust change) or a Hello reply can
-  carry them before they are saved, and a crash in that window restores the
-  late text twice. A start after a crash keeps a compensation if the restored
-  doc holds it — its first op, or (the file landed, its record didn't) exactly
-  its text over every late op it covered — and otherwise undoes it again; a
-  file that also holds another edit made in the same write doesn't match
-  exactly, so its compensation is undone and redone too. In the browser its
-  own reply waits until the record write has landed; a tab that
-  takes the role over from another live tab never rolls the other's pending
-  compensations back (only the next page load settles them). A pending entry
-  goes once a saved record holds it. Browser file and record write errors
-  aren't reported back, so a write that fails (rather than never finishing)
-  still releases the message.
+- **Crash safety.** Before writing a compensated file, the revoker stores a
+  pending entry describing the bytes it is about to write, including other edits
+  in the same write. If the marks can't be stored (disk error, browser storage
+  quota), only affected paths wait. On retry the revoker writes their current
+  text rather than replaying an older snapshot. Catch-up and Hello replies leave
+  those paths out until their records land. A restart keeps a compensation when
+  the saved record contains its first op, or when the restored file matches the
+  journaled bytes over the late ops it covered; otherwise it recalculates the
+  compensation. A browser tab taking over checks the previous tab's saved OPFS
+  state before retrying its pending compensations. Browser retries preserve
+  marks for other devices that another tab added while storage was unavailable.
 
 #### Caveats (phase 1)
 

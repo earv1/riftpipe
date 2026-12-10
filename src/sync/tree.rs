@@ -723,6 +723,9 @@ impl TreePeer {
     /// key yet (the edit stays in the syncer and goes out with our full state once
     /// we're wrapped in), and for anything but a read request while view-only.
     pub(crate) fn sign_mesh(&self, msg: SyncMsg) -> Option<MeshMsg> {
+        if msg.path().is_some_and(|path| self.late_write_blocked(path)) {
+            return None;
+        }
         if self.view_only() && !msg.is_read_request() {
             return None;
         }
@@ -1338,7 +1341,7 @@ impl TreePeer {
             // A stale copy (it predates tiles a peer's merge replaced): those tiles weren't taken
             // as edits — put the merged image back on disk.
             eprintln!("[tree] {rel}: kept tiles merged from peers over an older copy");
-            self.write_merged(dir, rel, merged);
+            self.write_merged(dir, rel.clone(), merged);
         }
         if self.late_write_blocked(&rel) { Vec::new() } else { msgs }
     }
@@ -1612,6 +1615,7 @@ impl TreePeer {
     /// as a local edit) nor the record (a restart would restore a state the
     /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry.
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
+        self.syncer.prepare_compensation_write(&path, &bytes);
         if self.syncer.has_pending_compensation(&path) && !self.persist_late(dir) {
             self.late_held_writes.insert(path);
             return;
@@ -1790,7 +1794,7 @@ impl TreePeer {
     /// `safety_scan` as a safety net. Returns the messages to send: edits, then deletes.
     pub(crate) fn periodic(&mut self, dir: &Path) -> Vec<SyncMsg> {
         let full = self.rescan_requested || self.last_full.elapsed() >= self.safety_scan;
-        let mut out = Vec::new();
+        let mut out = self.release_late_writes(dir);
         if full {
             self.rescan_requested = false;
             self.last_full = std::time::Instant::now();

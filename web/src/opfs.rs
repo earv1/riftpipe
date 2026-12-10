@@ -555,7 +555,10 @@ async fn drain_writes() {
         let mut record = w.record;
         match &w.file {
             Some(FileOp::Write(bytes)) => {
-                let _ = write_path_in(&topic, &path, bytes).await;
+                if write_path_in(&topic, &path, bytes).await.is_err() {
+                    web_sys::console::warn_1(&format!("[opfs] could not write {path}; keeping its record").into());
+                    record = None;
+                }
             }
             Some(FileOp::Remove) => {
                 if !matches!(remove_path_in(&topic, &path).await, Ok(true)) && file_still_there(&topic, &path).await {

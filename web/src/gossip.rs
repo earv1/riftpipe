@@ -976,6 +976,8 @@ type SyncerCell = std::cell::RefCell<riftpipe_core::sync::Syncer>;
 thread_local! {
     /// Boards whose syncer's late marks changed but couldn't be stored; never reload the stale store over them.
     static LATE_UNSAVED: std::cell::RefCell<std::collections::HashSet<[u8; 32]>> = Default::default();
+    // The store snapshot the syncer edited; use it to retry just these edits, not replace the store.
+    static LATE_BASE: std::cell::RefCell<std::collections::HashMap<[u8; 32], LateMarks>> = Default::default();
     /// Per board: only paths whose compensation couldn't land while the marks were unsaved.
     static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], std::collections::BTreeSet<String>>> = Default::default();
 }
@@ -996,6 +998,34 @@ fn publishable_full_state(topic: [u8; 32], sy: &riftpipe_core::sync::Syncer) -> 
     sy.full_state().into_iter().filter(|m| m.path().is_none_or(|p| !late_write_blocked(topic, sy, p))).collect()
 }
 
+fn load_late_into(topic: [u8; 32], sy: &mut riftpipe_core::sync::Syncer) {
+    let base = load_late(&topic);
+    sy.set_late_marks(base.clone());
+    LATE_BASE.with(|b| b.borrow_mut().insert(topic, base));
+}
+
+fn merge_late_retry(base: &LateMarks, changed: &LateMarks, mut stored: LateMarks) -> LateMarks {
+    // These removals came from authorization, so also remove a mark a sibling updated.
+    stored.marks.retain(|current| {
+        !base.marks.iter().any(|m| m.device == current.device)
+            || changed.marks.iter().any(|m| m.device == current.device)
+    });
+    for mark in &changed.marks {
+        let before = base.marks.iter().find(|m| m.device == mark.device);
+        if before == Some(mark) {
+            continue;
+        }
+        let current = stored.marks.iter_mut().find(|m| m.device == mark.device);
+        match (before, current) {
+            (None, None) => stored.marks.push(mark.clone()),
+            (Some(before), Some(current)) if before == current => *current = mark.clone(),
+            // Keep a sibling's snapshot or re-grant rather than overwriting it with a stale mark.
+            _ => {}
+        }
+    }
+    stored
+}
+
 /// Store the syncer's late marks if they changed (or a past store failed). `false` while unsaved.
 fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
     if sy.borrow_mut().take_late_dirty() {
@@ -1004,7 +1034,15 @@ fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
     if !late_unsaved(&topic) {
         return true;
     }
-    if store_late(&topic, sy.borrow().late_marks()) {
+    let stored = load_late(&topic);
+    let merged = LATE_BASE.with(|b| {
+        let mut b = b.borrow_mut();
+        let base = b.entry(topic).or_insert_with(|| stored.clone());
+        merge_late_retry(base, sy.borrow().late_marks(), stored)
+    });
+    if store_late(&topic, &merged) {
+        sy.borrow_mut().set_late_marks(merged.clone());
+        LATE_BASE.with(|b| b.borrow_mut().insert(topic, merged));
         LATE_UNSAVED.with(|u| u.borrow_mut().remove(&topic));
         return true;
     }
@@ -1018,7 +1056,7 @@ fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
 /// in-memory marks are newer than the store then).
 fn reload_late(topic: [u8; 32], sy: &SyncerCell) {
     if sy.borrow().is_compensator() && !late_unsaved(&topic) {
-        sy.borrow_mut().set_late_marks(load_late(&topic));
+        load_late_into(topic, &mut sy.borrow_mut());
     }
 }
 
@@ -1050,6 +1088,7 @@ fn send_when_landed(
         }
         persist_late(topic, &sy);
         if late_write_blocked(topic, &sy.borrow(), &path) {
+            LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
             return;
         }
         if let Some(out) = out {
@@ -1352,6 +1391,14 @@ fn land(
     on_merged: &dyn Fn(Change),
     a: Applied,
 ) -> Vec<SyncMsg> {
+    if let Some(Change::Write { path, bytes }) = &a.change {
+        sy.borrow_mut().prepare_compensation_write(path, bytes);
+        let pending = sy.borrow().has_pending_compensation(path);
+        if pending && !persist_late(topic, sy) {
+            LATE_HELD.with(|h| h.borrow_mut().entry(topic).or_default().insert(path.clone()));
+            return Vec::new();
+        }
+    }
     if let Some(c) = a.change {
         on_merged(c);
     }
@@ -1387,31 +1434,20 @@ fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applie
 
 /// A trust change may have re-granted a revoked device: drop its marks (store + compensator).
 fn retain_late_marks(topic: [u8; 32], sy: &SyncerCell, au: &std::cell::RefCell<Auth>) {
-    if sy.borrow().is_compensator() && late_unsaved(&topic) {
-        let a = au.borrow();
-        sy.borrow_mut().retain_late(|d| a.trust.is_authorized(d));
-        drop(a);
-        persist_late(topic, sy);
-        return;
+    if !late_unsaved(&topic) {
+        load_late_into(topic, &mut sy.borrow_mut());
     }
-    let mut marks = load_late(&topic);
-    let dropped = {
-        let a = au.borrow();
-        marks.retain_revoked(|d| a.trust.is_authorized(d))
-    };
-    if dropped && !store_late(&topic, &marks) {
-        web_sys::console::warn_1(&"riftpipe: couldn't store the late-edit marks after a re-grant".into());
-    }
-    if sy.borrow().is_compensator() {
-        sy.borrow_mut().set_late_marks(marks);
-    }
+    let a = au.borrow();
+    sy.borrow_mut().retain_late(|d| a.trust.is_authorized(d));
+    drop(a);
+    persist_late(topic, sy);
 }
 
 /// We signed a revoke of `device`: snapshot what this tab holds of it into the board's marks
 /// (the store's, or — unsaved here — the compensator's own) and store them.
 fn mark_revoked_in_store(topic: [u8; 32], sy: &SyncerCell, device: [u8; 32]) {
-    if !(sy.borrow().is_compensator() && late_unsaved(&topic)) {
-        sy.borrow_mut().set_late_marks(load_late(&topic));
+    if !late_unsaved(&topic) {
+        load_late_into(topic, &mut sy.borrow_mut());
     }
     sy.borrow_mut().mark_revoked(device);
     persist_late(topic, sy);
@@ -1637,17 +1673,37 @@ pub(crate) fn device_gossip_agent(device: &riftpipe_core::identity::DeviceKey) -
     riftpipe_core::provenance::device_agent(&device.id(), crate::tree_sync::random_u64())
 }
 
-fn begin_compensating(
+async fn begin_compensating(
     topic: [u8; 32], sy: &std::rc::Rc<SyncerCell>, on_merged: &dyn Fn(Change), grant: LateLockGrant,
 ) {
+    let mut checked = std::collections::HashSet::new();
+    let mut restored = Vec::new();
+    if grant == LateLockGrant::AfterWait {
+        let paths: std::collections::BTreeSet<_> = load_late(&topic).marks.into_iter()
+            .flat_map(|mark| mark.pending.into_iter().map(|p| p.path)).collect();
+        for path in paths {
+            crate::opfs::writes_settled(topic, Some(&path)).await;
+            let Some(rec) = crate::opfs::read_record(&topic, &path).await else { continue };
+            let bytes = crate::opfs::read_path_bytes_in(&topic, &path).await;
+            let agent = format!("{}~opfs-{}", sy.borrow().agent(), crate::tree_sync::random_u64());
+            let mut disk = riftpipe_core::sync::Syncer::new(&agent);
+            if matches!(disk.restore(rec, bytes.as_deref(), js_sys::Date::now() as u64), riftpipe_core::sync::Restored::Unusable) {
+                continue;
+            }
+            checked.insert(path);
+            restored.extend(disk.full_state());
+        }
+    }
     let writes = {
         let mut s = sy.borrow_mut();
+        load_late_into(topic, &mut s);
+        for msg in restored {
+            s.receive(msg);
+        }
         s.set_compensator(true);
-        s.set_late_marks(load_late(&topic));
         match grant {
             LateLockGrant::Free => s.settle_late(),
-            // Another tab held it until now: its last records may not be in our docs.
-            LateLockGrant::AfterWait => s.settle_late_live(),
+            LateLockGrant::AfterWait => s.settle_late_after_takeover(&checked),
         }
         s.compensate_all()
     };
@@ -1686,7 +1742,7 @@ impl GossipTreeSync {
             let (sy, on_merged, topic) = (syncer.clone(), on_merged.clone(), topic);
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(grant) = acquire_late_lock(topic).await else { return };
-                begin_compensating(topic, &sy, &*on_merged, grant);
+                begin_compensating(topic, &sy, &*on_merged, grant).await;
             });
         }
         mark_claimed_if_due(&auth, topic);
@@ -2070,7 +2126,9 @@ impl GossipTreeSync {
         if let Some(msg) = msg {
             save_local_record(self.topic, &self.syncer, path, content.as_bytes());
             let mm = self.auth.borrow().sign(msg);
-            if let Some(mm) = mm {
+            if self.syncer.borrow().has_pending_compensation(path) {
+                send_when_landed(self.topic, self.syncer.clone(), Some(self.out.clone()), path.to_owned(), mm.into_iter().map(|m| (None, m)).collect());
+            } else if let Some(mm) = mm {
                 self.out.swarm(&mm);
             }
         }
@@ -3769,6 +3827,7 @@ mod tests {
     fn forget_late(topic: &[u8; 32]) {
         local_storage().unwrap().remove_item(&late_store_key(topic)).unwrap();
         LATE_UNSAVED.with(|u| u.borrow_mut().remove(topic));
+        LATE_BASE.with(|b| b.borrow_mut().remove(topic));
         LATE_HELD.with(|h| h.borrow_mut().remove(topic));
     }
 
@@ -3908,7 +3967,7 @@ mod tests {
             crate::opfs::flush_records().await;
 
             let writes = std::cell::RefCell::new(Vec::new());
-            begin_compensating(topic, &tab, &|c| writes.borrow_mut().push(c), LateLockGrant::AfterWait);
+            begin_compensating(topic, &tab, &|c| writes.borrow_mut().push(c), LateLockGrant::AfterWait).await;
             let state = tab.borrow().current_text_write(LP);
             assert!(matches!(state.change, Some(Change::Write { bytes, .. }) if bytes == b"hello world\n"),
                 "the live tab resumes the undo immediately, landed={record_landed}");
