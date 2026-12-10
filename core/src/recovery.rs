@@ -209,6 +209,15 @@ pub struct CheckedBefore {
     revision: ProjectionId,
 }
 
+/// The result of fencing a browser producer against a Ready projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProducerBase {
+    Before,
+    After,
+    /// No transition occurred; remove the incomplete create and re-observe absence first.
+    IncompleteCreate,
+}
+
 /// Issued only after checking the canonical record and file and preparing any native stage witness.
 pub struct ReadyAck<'a> {
     pub record: &'a DurablePath,
@@ -410,6 +419,41 @@ impl RecoveryState {
         }
         intent.phase = ProjectionPhase::Planned { previous: Some(projection.clone()) };
         Ok(())
+    }
+
+    /// Fence a browser save against the observed Ready checkout without installing new bytes.
+    /// Exact record proof is required even for an equal-byte projection. Persist the transition
+    /// before letting the producer change the file. Planned keeps the previous revision so the
+    /// next restage must extend the operations that are already durably recorded.
+    pub fn normalize_for_producer(
+        &mut self, path: &str, id: IntentId, revision: ProjectionId, record: &DurablePath,
+        observation: &Lookup<String>,
+    ) -> Result<ProducerBase, String> {
+        let intent = self.intent_mut(path, id)?;
+        let ProjectionPhase::Ready { projection, native_parent: None } = &intent.phase else {
+            return Err("projection is not browser Ready".into());
+        };
+        if revision != projection.id || !record_proves_intent(record, intent, projection) {
+            return Err("unproven Ready record for producer".into());
+        }
+        let before = intent.checkout(&projection.before, record)?;
+        let after = intent.checkout(&projection.after, record)?;
+        let actual = match observation {
+            Lookup::Missing => None,
+            Lookup::Found(text) => Some(text.as_str()),
+            Lookup::Unreadable(error) => return Err(error.clone()),
+        };
+        if actual == after.as_deref() {
+            intent.phase = ProjectionPhase::Visible(projection.clone());
+            Ok(ProducerBase::After)
+        } else if actual == before.as_deref() {
+            intent.phase = ProjectionPhase::Planned { previous: Some(projection.clone()) };
+            Ok(ProducerBase::Before)
+        } else if before.is_none() && actual == Some("") {
+            Ok(ProducerBase::IncompleteCreate)
+        } else {
+            Err("producer found neither Ready checkout".into())
+        }
     }
 
     /// Cut advancement and path release are one journal mutation. Publish only after it persists.
@@ -1323,6 +1367,44 @@ mod planning_tests {
         r.import_committed_text(&p.candidate).unwrap();
         assert_ne!(before, hello(&r));
         assert_eq!(next_text_effect(state.text_intents().get(PATH), Lookup::Missing, None, None), TextEffect::Done);
+    }
+
+    #[test]
+    fn recovery_ready_producer_keeps_the_checkout_it_saw() {
+        let (r, mut c, mut b, mut state, _) = board();
+        c.local_text(PATH, "world\n").unwrap();
+        b.local_text(PATH, "hello world\nteammate\n").unwrap();
+        b.receive(delta(&c));
+        let intent = planned(r.draft_text(PATH, r.committed_text_base(PATH),
+            DraftTextInput::Admitted { source: SENDER, msg: delta(&b) }, state.cuts(), true, ID).unwrap());
+        state.plan(intent).unwrap();
+        let before = Lookup::Found(OLD.into());
+        let p = stage_text(&state.text_intents()[PATH], before.clone(), [2; 16], r.agent()).unwrap();
+        state.stage(PATH, ID, p.clone()).unwrap();
+        let TextEffect::MarkReady(token) = next_text_effect(Some(&state.text_intents()[PATH]),
+            Lookup::Found(p.candidate.clone()), None, Some(&before)) else { panic!("checked before") };
+        state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None, before: token }).unwrap();
+        let ready = state.encode();
+        for observation in [Lookup::Found("third state".into()), Lookup::Unreadable("read fault".into())] {
+            assert!(state.normalize_for_producer(PATH, ID, p.id, &p.candidate, &observation).is_err());
+            assert_eq!(state.encode(), ready);
+        }
+        let mut installed = state.clone();
+        let after = state.text_intents()[PATH].checkout(&p.after, &p.candidate).unwrap().unwrap();
+        assert_eq!(installed.normalize_for_producer(PATH, ID, p.id, &p.candidate, &Lookup::Found(after)).unwrap(), ProducerBase::After);
+        assert!(matches!(installed.text_intents()[PATH].phase, ProjectionPhase::Visible(_)));
+        assert_eq!(next_text_effect(Some(&state.text_intents()[PATH]), Lookup::Found(p.candidate.clone()),
+            Some(ProjectionWitness::NotInstalled), None), TextEffect::Project);
+        assert_eq!(state.normalize_for_producer(PATH, ID, p.id, &p.candidate, &before).unwrap(), ProducerBase::Before);
+        // A crash before the app changes the file leaves the exact previous candidate available.
+        let state = RecoveryState::decode(&state.encode(), &TOPIC, &state.device).unwrap();
+        let i = &state.text_intents()[PATH];
+        assert_eq!(i.phase.projection(), Some(&p));
+        let revised = stage_text(i, Lookup::Found("hello world\nmy work\n".into()), [3; 16], r.agent()).unwrap();
+        let doc = record_history(&revised.candidate, "").unwrap().unwrap();
+        assert!(doc.contains_op_spans(&i.undo));
+        assert!(doc.content().contains("teammate") && doc.content().contains("my work"));
+        assert_eq!(doc.content().matches("hello").count(), 1);
     }
 
     #[test]
