@@ -37,6 +37,26 @@ function interceptInviteSeal({ ticket, marker, fail, release }) {
   };
 }
 
+// Keep the transaction active after its put succeeds, without stopping other browser tasks.
+function holdBoardListCommit() {
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (...args) {
+    const request = put.apply(this, args);
+    const key = args[1];
+    if (this.transaction.db.name !== "riftpipe-secrets" || this.name !== "vals" || key !== "riftboard:boards") return request;
+    IDBObjectStore.prototype.put = put;
+    request.addEventListener("success", () => {
+      let held = true;
+      globalThis.releaseBoardListCommit = () => { held = false; };
+      const keepAlive = () => {
+        if (held) this.get(key).addEventListener("success", keepAlive, { once: true });
+      };
+      keepAlive();
+    }, { once: true });
+    return request;
+  };
+}
+
 const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
@@ -191,6 +211,7 @@ try {
     const ctx = await browser.newContext();
     try {
       const checkConsole = recordCardLinkConsole(ctx);
+      await recordCardLinkHistory(ctx);
       const page = await ctx.newPage();
       await page.addInitScript(interceptInviteSeal, { ticket, marker: "firstInviteSealFailed", fail: true });
       await page.goto(`${base}?b=alpha&card=${cardId}#${ticket}`, { waitUntil: "load" });
@@ -215,7 +236,11 @@ try {
       if (!await dialog.isVisible()) throw new Error("Escape cancelled a pending board save");
       await page.locator(".add-board-backdrop").evaluate((backdrop) => backdrop.click());
       if (!await dialog.isVisible()) throw new Error("clicking the backdrop cancelled a pending board save");
+      await page.evaluate(holdBoardListCommit);
       await page.evaluate((key) => globalThis[key](), release);
+      await page.waitForFunction(() => typeof globalThis.releaseBoardListCommit === "function", null, { timeout: TIMEOUT });
+      if (new URL(page.url()).hash !== `#${ticket}`) throw new Error("the invite was removed after put but before transaction commit");
+      await page.evaluate(() => globalThis.releaseBoardListCommit());
       await drawerShows(page, "c1");
       if (params(page).get("b") !== "alpha") throw new Error("the failed seal left a board entry behind");
       await noSecret(page);
