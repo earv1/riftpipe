@@ -4,9 +4,11 @@
 //! Persist `plan`, then use `next_text_effect` and `stage_text`, persisting each successful
 //! transition before executing the next effect. A canonical record must never be partially
 //! exposed: install it atomically (including first creation); a decode error is not Missing.
-//! `MarkReady` requires a fresh checked `before` match after verifying the record, in the same
-//! fenced operation as `ready`; bind the observation to a `ReadyFence` scoped inside that
-//! operation. If it changed, durably restage from the previous `before`. Native
+//! `MarkReady` requires a fresh checked `before` match after verifying the record. Adapters must
+//! hold the actual operation lock from the read through durable persistence of `ready`; create
+//! `ReadyFence` inside that lock. Core only checks that the fence epoch is alive, not that the
+//! adapter holds a lock or persists before unlocking. If the checkout changed, durably restage
+//! from the previous `before`. Native
 //! passes Missing only after confirming removal and separately rechecks just before projection.
 //! Resolve the Ready witness before `visible` or `reset_ready`; use `Projection::before` for
 //! uninstalled saves and `after` once installed, never a tip fallback. Publish only after durable
@@ -219,9 +221,10 @@ pub enum ProjectionWitness {
     Installed,
 }
 
-/// A pre-Ready epoch borrowing the adapter's active operation guard. Create it inside the
-/// lock and hold it through the Ready write. Moving a proof into an async storage callback
-/// does not keep the epoch alive after the lock operation returns.
+/// A pre-Ready epoch. The borrowed value is not checked to be a lock guard, and `ready`
+/// only mutates the in-memory journal. Adapters must borrow the actual operation guard and
+/// hold it through durable persistence. Moving a proof into an async storage callback does
+/// not keep the epoch alive after the fence is dropped.
 pub struct ReadyFence<'operation> {
     epoch: Arc<()>,
     _guard: PhantomData<&'operation ()>,
