@@ -824,7 +824,7 @@ async fn drain_writes() {
                 }
                 match w.file {
                     Some(FileOp::Write(bytes)) => write_path_in(&topic, &path, &bytes).await?,
-                    Some(FileOp::Remove) => { remove_path_in(&topic, &path).await?; }
+                    Some(FileOp::Remove) => { remove_text_path_checked(&topic, &path).await?; }
                     None => {}
                 }
                 match w.record {
