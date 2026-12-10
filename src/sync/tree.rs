@@ -2501,9 +2501,11 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
     (Some(watcher), rx)
 }
 
-/// Send `msgs` over the link, in order.
-async fn send_all(msgs: Vec<SyncMsg>, sink: &mut dyn Sink) -> Result<()> {
+/// Send the still-publishable messages over the raw link, in order. Collecting
+/// a batch can encounter a journal error after collecting an earlier reply.
+async fn send_all(peer: &mut TreePeer, msgs: Vec<SyncMsg>, sink: &mut dyn Sink) -> Result<()> {
     for msg in msgs {
+        let Some(msg) = peer.publishable(msg) else { continue };
         if let Ok(b) = postcard::to_allocvec(&msg) {
             sink.send(b).await?;
         }
@@ -2560,9 +2562,8 @@ pub async fn run(
     {
         sink.send(b).await?;
     }
-    if let Ok(b) = postcard::to_allocvec(&peer.hello()) {
-        sink.send(b).await?;
-    }
+    let hello = peer.hello();
+    send_all(peer, vec![hello], sink).await?;
 
     loop {
         tokio::select! {
@@ -2583,7 +2584,7 @@ pub async fn run(
                 }
                 for p in batch {
                     let msgs = peer.watch_event(&p, dir);
-                    send_all(msgs, sink).await?;
+                    send_all(peer, msgs, sink).await?;
                 }
             }
             // Fallback poll: rescan for files whose content drifted from `seen`.
@@ -2592,14 +2593,14 @@ pub async fn run(
                 scan_files(dir, &mut files);
                 for p in files {
                     let msgs = peer.local_changes(&p, dir);
-                    send_all(msgs, sink).await?;
+                    send_all(peer, msgs, sink).await?;
                 }
             }
             // Local deletes (a path missing on two consecutive checks), and with a watcher the
             // rare full rescan.
             _ = delete_tick.tick() => {
                 let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
-                send_all(msgs, sink).await?;
+                send_all(peer, msgs, sink).await?;
             }
             // Remote edits → disk (+ any handshake replies go back out).
             msg = source.recv() => {
@@ -2618,11 +2619,8 @@ pub async fn run(
                     }
                     continue;
                 }
-                for reply in peer.apply_and_persist(msg, dir) {
-                    if let Ok(b) = postcard::to_allocvec(&reply) {
-                        sink.send(b).await?;
-                    }
-                }
+                let replies = peer.apply_and_persist(msg, dir);
+                send_all(peer, replies, sink).await?;
             }
         }
     }
@@ -5696,6 +5694,27 @@ mod tests {
         peer.text.faults.insert(("Card.md".into(), Barrier::Finish));
         assert!(peer.apply_and_persist(lww("card.MD", b"replace"), &d).is_empty());
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "unpublished\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_native_raw_link_gates_collected_batch() {
+        let d = dir("link-gates-batch");
+        let mut peer = TreePeer::new();
+        let mut collected = save_text(&mut peer, &d, "committed\n");
+        assert!(!collected.is_empty());
+        collected.push(lww("other.bin", b"independent"));
+        let records = d.join(SYNC_DIR).join(recovery::RECOVERY_FILE);
+        std::fs::write(&records, b"corrupt").unwrap();
+        assert!(peer.text_state(&d).is_err());
+        let (local, remote) = mock_pair();
+        let (mut sink, _source) = local.into_halves();
+        let (_sink, mut source) = remote.into_halves();
+        send_all(&mut peer, collected, &mut sink).await.unwrap();
+        drop(sink);
+        let first: SyncMsg = postcard::from_bytes(&source.recv().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first.path(), Some("other.bin"), "late gate suppresses collected text");
+        assert!(source.recv().await.unwrap().is_none());
         std::fs::remove_dir_all(d).unwrap();
     }
 
