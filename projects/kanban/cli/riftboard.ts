@@ -13,7 +13,8 @@ import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvent
 import { denoFs } from "./denoFs.ts";
 import { DEFAULT_WEB_URL, resolveConfig } from "./config.ts";
 import { cardShareLink } from "../src/projects.ts";
-import { boardListPath, parseBoardList } from "./boardList.ts";
+import { boardListPath, parseBoardList, riftpipeConfigDir } from "./boardList.ts";
+import { describeSync, readSyncInputs, type SyncReport, syncJson, syncLine, syncSummary } from "./syncState.ts";
 
 export interface Io {
   env: Record<string, string | undefined>;
@@ -30,7 +31,7 @@ const USAGE = `riftboard — kanban CLI for coding agents (works on local, riftp
 usage: riftboard [--dir <boards>] [--author <name>] [--json] <command> …
 
 read:
-  boards                                  the boards on this device, by name
+  boards                                  the boards on this device, by name, with their sync state
   list [<board>…|--all] [filters] [--sort board|position|updated|title] [--desc] [--limit N]
        filters (all combine): --column C (repeat = any of)  --tag T / --no-tag T (repeat = all of)
                               --open | --done (--done adds archived cards)   --groomed (= --no-tag ungroomed) | --ungroomed
@@ -38,7 +39,7 @@ read:
   show <board> <id>                       a card with its description and comments (an archived one too)
   subtask <board> <id>                    the card's subtasks (task items - [ ] / - [x]), numbered
   link <board> <id>                       the card's link in the web app (opens on devices that have the board; holds no secret)
-write (need --author / RIFTBOARD_AUTHOR):
+write (need --author / RIFTBOARD_AUTHOR; each ends with one line on stderr: "sync: connected …" or "saved here; not synced yet: <why>"):
   create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
          [--add-tag T]… [--groomed] [--assign NAME]   new card; tagged #ungroomed unless --groomed
   edit <board> <id> [--title T] [--description D | --description-file F | --description-stdin]
@@ -226,6 +227,13 @@ function parseArgs(argv: string[]): { flags: Flags; positional: string[] } | { u
 
 class UsageError extends Error {}
 
+/** Commands that write a board (`rest[0]` is the board); each ends with a sync line on stderr.
+ *  `subtask` writes only with an action; `archive` is the archive branch's command. */
+const WRITE_COMMANDS = new Set(["create", "edit", "move", "done", "reopen", "tag", "untag", "comment", "attach", "rename", "archive"]);
+function isWrite(command: string, rest: string[]): boolean {
+  return WRITE_COMMANDS.has(command) || (command === "subtask" && rest[2] !== undefined);
+}
+
 type Board = ReturnType<typeof createBoard>;
 type Fs = ReturnType<typeof denoFs>;
 
@@ -342,6 +350,10 @@ export async function run(argv: string[], io: Io): Promise<number> {
     logEvent,
   });
 
+  /** `slug`'s sync state at `now` (unix s), from the files riftpipe leaves (syncState.ts). */
+  const syncReport = async (slug: string, now: number): Promise<SyncReport> =>
+    describeSync(await readSyncInputs({ board: slug, boardDir: dirOf(slug), listed: listBySlug.has(slug), cfgDir: riftpipeConfigDir(io.env), now }));
+
   /** `name` checked against the known boards, else throws. */
   const checkBoard = async (name: string): Promise<string> => {
     const slugs = (await knownBoards()).map((b) => b.slug);
@@ -436,14 +448,16 @@ export async function run(argv: string[], io: Io): Promise<number> {
     const code = await (async (): Promise<number> => {
       switch (command) {
         case "boards": {
+          const now = Math.floor(Date.now() / 1000);
           for (const { slug } of await knownBoards()) {
             const b = await board.getBoard(slug);
             const name = (await board.boardName(slug)) ?? slug;
             const open = b.cards.filter((c) => !c.done).length;
+            const sync = await syncReport(slug, now);
             if (flags.json) {
-              io.out(JSON.stringify({ board: slug, name, columns: b.columns, cards: b.cards.length, open, archived: b.archived }));
+              io.out(JSON.stringify({ board: slug, name, columns: b.columns, cards: b.cards.length, open, archived: b.archived, sync: syncJson(sync) }));
             } else {
-              io.out(`${slug.padEnd(20)} ${name}  (${b.cards.length} cards, ${open} open${b.archived > 0 ? `, ${b.archived} archived` : ""})`);
+              io.out(`${slug.padEnd(20)} ${name}  (${b.cards.length} cards, ${open} open${b.archived > 0 ? `, ${b.archived} archived` : ""})  sync: ${syncSummary(sync, now)}`);
             }
           }
           return 0;
@@ -750,6 +764,13 @@ export async function run(argv: string[], io: Io): Promise<number> {
       }
     })();
     await board.flushPendingEdits();
+    if (code === 0 && isWrite(command, rest)) {
+      try {
+        io.err(syncLine(await syncReport(rest[0], Math.floor(Date.now() / 1000))));
+      } catch (e) {
+        io.err(`saved here; can't tell whether it synced: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     return code;
   } catch (e) {
     await board.flushPendingEdits().catch(() => {});

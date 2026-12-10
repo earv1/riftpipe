@@ -66,8 +66,8 @@ Deno.test("riftboard boards — lists every board", async () => {
     const { code, out } = await runCli(dir, ["boards"]);
     assert.equal(code, 0);
     assert.equal(out.length, 2);
-    assert.match(out[0], /^alpha\s+Alpha\s+\(3 cards, 2 open\)$/);
-    assert.match(out[1], /^beta\s+Beta\s+\(1 cards, 1 open\)$/);
+    assert.match(out[0], /^alpha\s+Alpha\s+\(3 cards, 2 open\)  sync: not running, never synced$/);
+    assert.match(out[1], /^beta\s+Beta\s+\(1 cards, 1 open\)  sync: not running, never synced$/);
   });
 });
 
@@ -480,7 +480,7 @@ Deno.test("riftboard boards — includes a board only in boards.toml and list wo
       const { code, out } = await runCli(dir, ["boards"], "", { RIFTPIPE_CONFIG_DIR: cfgDir });
       assert.equal(code, 0);
       assert.equal(out.length, 3);
-      assert.match(out[2], /^gamma\s+Gamma External\s+\(1 cards, 1 open\)$/);
+      assert.match(out[2], /^gamma\s+Gamma External\s+\(1 cards, 1 open\)  sync: not running, never synced$/);
 
       const { code: listCode, out: listOut } = await runCli(dir, ["list", "gamma"], "", { RIFTPIPE_CONFIG_DIR: cfgDir });
       assert.equal(listCode, 0);
@@ -819,7 +819,7 @@ Deno.test("riftboard archive — every Done card; list/--done, show, boards and 
     assert.equal(typeof showParsed.archivedAt, "string");
 
     const boards = await runCli(dir, ["boards"]);
-    assert.match(boards.out[0], /\(2 cards, 2 open, 1 archived\)$/);
+    assert.match(boards.out[0], /\(2 cards, 2 open, 1 archived\)  sync: not running, never synced$/);
 
     const reopened = await runCli(dir, ["reopen", "alpha", a3, "--author", "agent-1"]);
     assert.equal(reopened.code, 0, reopened.err.join("\n"));
@@ -973,5 +973,120 @@ Deno.test("riftboard --assign errors — usage (code 2) or a bad name (code 1), 
     }
     assert.equal(await Deno.readTextFile(rowPath), before);
     assert.equal((await runCli(dir, ["list", "alpha"])).out.length, 3, "a failed create made a card");
+  });
+});
+
+/** Make `dir/<slug>` look like a running, connected (or not) riftpipe peer: hold its peer lock and
+ *  write its `.riftpipe-sync.json`. Returns the lock, to close when done. */
+async function fakePeer(dir: string, slug: string, sync: Record<string, unknown>): Promise<Deno.FsFile> {
+  await Deno.writeTextFile(`${dir}/${slug}/.riftpipe-sync.json`, JSON.stringify({ version: 1, pid: 1, since: 1, ...sync }));
+  const lock = await Deno.open(`${dir}/${slug}/.riftpipe-peer.lock`, { read: true, write: true, create: true });
+  await lock.lock(true);
+  return lock;
+}
+
+Deno.test("riftboard write — no riftpipe peer: still writes (code 0), warns on stderr", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const { code, out, err } = await runCli(dir, ["tag", "alpha", ids.a2, "x", "--author", "agent-1"]);
+    assert.equal(code, 0);
+    assert.match(out[0], /^alpha\//);
+    assert.deepEqual(err, [
+      "saved here; not synced yet: no riftpipe peer is running on this board (riftpipe boards join, then riftpipe boards run); never synced with a peer",
+    ]);
+  });
+});
+
+Deno.test("riftboard write — listed board, boards run not running: says so", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const cfg = `${dir}/.cfg`; // a dot dir: never taken for a board
+    await Deno.mkdir(cfg);
+    await Deno.writeTextFile(`${cfg}/boards.toml`, `version = 1\n\n[[board]]\nslug = "alpha"\ndir = "${dir}/alpha"\nrole = "join"\n`);
+    await Deno.writeTextFile(`${cfg}/boards-run.lock`, "");
+    const { code, err } = await runCli(dir, ["comment", "alpha", ids.a1, "hi", "--author", "agent-1"], "", { RIFTPIPE_CONFIG_DIR: cfg });
+    assert.equal(code, 0);
+    assert.equal(err.length, 1);
+    assert.match(err[0], /^saved here; not synced yet: riftpipe boards run isn't running here/);
+  });
+});
+
+Deno.test("riftboard write — connected peer: one 'sync: connected' line; read commands print none", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const lock = await fakePeer(dir, "alpha", { state: "connected", peers: 2, connectedSince: 1, lastPeerAt: null, blocked: null });
+    try {
+      const w = await runCli(dir, ["move", "alpha", ids.a1, "Done", "--author", "agent-1", "--json"]);
+      assert.equal(w.code, 0);
+      assert.equal(JSON.parse(w.out[0]).id, ids.a1, "stdout stays the card JSON");
+      assert.deepEqual(w.err, ["sync: connected to 2 peers; this edit goes out now"]);
+      const sub = await runCli(dir, ["subtask", "alpha", ids.a2, "add", "step", "--author", "agent-1"]);
+      assert.deepEqual(sub.err, ["sync: connected to 2 peers; this edit goes out now"]);
+      for (const args of [["list", "alpha"], ["show", "alpha", ids.a1], ["subtask", "alpha", ids.a2]]) {
+        const r = await runCli(dir, args);
+        assert.equal(r.code, 0);
+        assert.deepEqual(r.err, [], `${args.join(" ")} prints no sync line`);
+      }
+    } finally {
+      lock.close();
+    }
+  });
+});
+
+Deno.test("riftboard write — running peer with no neighbor, or held edits: warns why", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const lastPeerAt = Math.floor(Date.now() / 1000) - 600;
+    const lock = await fakePeer(dir, "alpha", { state: "reconnecting", peers: 0, connectedSince: null, lastPeerAt, blocked: null });
+    try {
+      const { code, err } = await runCli(dir, ["done", "alpha", ids.a2, "--author", "agent-1"]);
+      assert.equal(code, 0);
+      assert.deepEqual(err, ["saved here; not synced yet: no peer connected, last synced 10m ago; it goes out when one connects"]);
+    } finally {
+      lock.close();
+    }
+    const held = await fakePeer(dir, "alpha", { state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: "not-approved" });
+    try {
+      const { err } = await runCli(dir, ["reopen", "alpha", ids.a2, "--author", "agent-1"]);
+      assert.deepEqual(err, ["saved here; not synced yet: this device isn't approved on this board yet; approve it in the browser"]);
+    } finally {
+      held.close();
+    }
+  });
+});
+
+Deno.test("riftboard write — a peer syncing the whole boards folder counts (parent dir)", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    await Deno.writeTextFile(`${dir}/.riftpipe-sync.json`, JSON.stringify({ state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: null }));
+    const lock = await Deno.open(`${dir}/.riftpipe-peer.lock`, { read: true, write: true, create: true });
+    await lock.lock(true);
+    try {
+      const { err } = await runCli(dir, ["tag", "beta", ids.b1, "y", "--author", "agent-1"]);
+      assert.deepEqual(err, ["sync: connected to 1 peer; this edit goes out now"]);
+    } finally {
+      lock.close();
+    }
+  });
+});
+
+Deno.test("riftboard boards — shows each board's sync state; --json has it as an object", async () => {
+  await withFixture(async ({ dir }) => {
+    const lock = await fakePeer(dir, "alpha", { state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: null });
+    try {
+      const { code, out } = await runCli(dir, ["boards"]);
+      assert.equal(code, 0);
+      assert.match(out[0], /^alpha\s+Alpha\s+\(3 cards, 2 open\)  sync: synced \(1 peer\)$/);
+      assert.match(out[1], /^beta\s+Beta\s+\(1 cards, 1 open\)  sync: not running, never synced$/);
+      const j = await runCli(dir, ["boards", "--json"]);
+      const alpha = JSON.parse(j.out[0]);
+      assert.equal(alpha.sync.state, "synced");
+      assert.equal(alpha.sync.ok, true);
+      assert.equal(alpha.sync.peers, 1);
+      assert.match(alpha.sync.lastSync, /^\d{4}-\d\d-\d\dT/);
+      assert.equal(alpha.sync.why, null);
+      const beta = JSON.parse(j.out[1]);
+      assert.deepEqual(
+        { state: beta.sync.state, ok: beta.sync.ok, lastSync: beta.sync.lastSync },
+        { state: "stopped", ok: false, lastSync: null },
+      );
+    } finally {
+      lock.close();
+    }
   });
 });
