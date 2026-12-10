@@ -3560,6 +3560,7 @@ dependencies = [
  "iroh",
  "iroh-dns",
  "iroh-gossip",
+ "iroh-relay",
  "mainline",
  "notify",
  "postcard",

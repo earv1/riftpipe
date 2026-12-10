@@ -174,6 +174,10 @@ picks it; `n0` is the default.
 - **Discovery settings are per peer, not per link.** A CLI joining a browser's
   `?discovery=dht` share link ignores those query parameters and uses its own
   `--discovery` (default `n0`) — pass `--discovery dht` to keep n0 DNS out.
+- **n0's relays and DNS can be replaced** (`RIFTPIPE_IROH_RELAY` / `RIFTPIPE_IROH_PKARR`; browser
+  `setIrohNet`). With both set, n0 sees nothing. The replacement relay sees what n0's relays would (which ids
+  connect, and when), and the pkarr relay sees each endpoint's id and relay URL, as n0's DNS would. A relay set
+  without a pkarr relay turns EndpointId lookup off, rather than falling back to n0's DNS.
 - **`?pkarr=` on a link can be rewritten** by whoever forwards the link. The record
   stays sealed (the relay can't read or forge members), but the substituted relay
   learns the IPs of the members that use it and when they're online — the same

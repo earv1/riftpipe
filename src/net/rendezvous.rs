@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::address_lookup::{MemoryLookup, PkarrRelayClient};
-use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, TransportAddr};
 use iroh_dns::pkarr::{SignedPacket, Timestamp};
 use iroh_gossip::GossipSender;
@@ -63,17 +62,14 @@ impl DiscoveryConfig {
     }
 }
 
-/// The endpoint builder for `cfg.mode`: `n0`/`both` = `presets::N0` (publish +
-/// resolve via n0 DNS); `dht` = no address lookup service at all, but still the
-/// default (n0) relays for NAT traversal.
+/// The endpoint builder for `cfg.mode`: `n0`/`both` publish and resolve EndpointIds (at n0's DNS, or
+/// at `RIFTPIPE_IROH_PKARR`); `dht` has no address lookup service. Relays: n0's, or
+/// `RIFTPIPE_IROH_RELAY` ([`super::transport::IrohNet`]).
 /// `RIFTPIPE_PORTMAPPER=off` turns iroh's portmapper off ([`super::transport::portmapper_config`]).
 pub fn endpoint_builder(cfg: &DiscoveryConfig) -> iroh::endpoint::Builder {
-    let b = if cfg.mode.uses_n0() {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal).relay_mode(iroh::endpoint::default_relay_mode())
-    };
-    b.portmapper_config(super::transport::portmapper_config())
+    super::transport::IrohNet::from_env()
+        .builder(cfg.mode.uses_n0())
+        .portmapper_config(super::transport::portmapper_config())
 }
 
 /// The key the board record is signed and stored under (derived from the board
@@ -437,6 +433,7 @@ impl Rendezvous {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::endpoint::presets;
     use crate::net::pkarr_relay::LocalPkarrRelay;
     use riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS;
 

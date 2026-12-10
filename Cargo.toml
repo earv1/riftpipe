@@ -48,6 +48,8 @@ webrtc = "0.21.3"
 [dev-dependencies]
 # `test-utils` = `iroh::test_utils::run_relay_server`, a local iroh relay for hermetic mesh tests.
 iroh = { version = "1.5.0", features = ["test-utils"] }
+# `server` = iroh_relay::server: a plain-HTTP iroh relay in-process (tests/iroh_net.rs).
+iroh-relay = { version = "1.5.0", features = ["server"] }
 # `test-util` = paused virtual time for deterministic timeout tests.
 tokio = { version = "1.52.3", features = ["test-util"] }
 

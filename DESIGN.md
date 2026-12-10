@@ -452,6 +452,10 @@ other editors (vscode, emacs, helix) get their own bridge without touching core.
     control/fallback and a transparent fall-back to iroh on upgrade failure.
   - STUN/TURN are **env-configurable** (`RIFTPIPE_STUN` / `RIFTPIPE_TURN[_USER|_PASS]`);
     default is host candidates only (LAN/loopback/public-IP).
+  - n0's infrastructure is **replaceable per process**: `RIFTPIPE_IROH_RELAY=<url>` makes every endpoint use
+    that iroh relay only, and `RIFTPIPE_IROH_PKARR=<url>` publishes and resolves endpoint addresses at that
+    pkarr relay instead of n0's DNS (`net::transport::IrohNet`; browsers: `setIrohNet`). The gate sets both to
+    local servers (docs/ci.md → Hermetic network).
   - **Native tests:** `net::negotiate` + `net::webrtc` unit tests, and an
     end-to-end integration test (`tests/networking.rs`) over a real loopback iroh
     connection: auth → caps → WebRTC upgrade → data over the negotiated transport.
