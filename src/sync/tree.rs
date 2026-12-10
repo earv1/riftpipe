@@ -291,6 +291,9 @@ pub struct TreePeer {
     mesh_lock: Option<std::fs::File>,
     /// No live trust actions or wire output while a prepared revoke or its commit is uncertain.
     recovery_auth_blocked: bool,
+    // Trust is append-only and normal auth ingress is held during revoke recovery.
+    // A failed recovery may already have refreshed live trust, but it owes these sends.
+    revoke_publication: Option<(usize, bool)>,
     #[cfg(test)]
     revoke_stop: Option<RevokeStop>,
     /// The board's compensator lock (`<records>/late.lock`, flock), held for the process's life.
@@ -336,6 +339,7 @@ enum RevokeStop {
     AfterIntent,
     AuthWrite,
     AfterAuth,
+    AfterRefresh,
 }
 
 impl TreePeer {
@@ -379,6 +383,7 @@ impl TreePeer {
             undecodable: HashSet::new(),
             mesh_lock: None,
             recovery_auth_blocked: false,
+            revoke_publication: None,
             #[cfg(test)]
             revoke_stop: None,
             late_lock: None,
@@ -1222,6 +1227,10 @@ impl TreePeer {
                 return Err(recovery::storage_error(e));
             }
         }
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AfterRefresh) {
+            return Err(recovery::storage_error("injected failure after auth refresh"));
+        }
         self.drop_regranted_cuts(dir)?;
         self.recovery_auth_blocked = false;
         Ok(())
@@ -1235,11 +1244,13 @@ impl TreePeer {
         if !self.recovery_auth_blocked {
             return Vec::new();
         }
-        let (before, was_held) = (self.trust_entries.len(), self.writes_held());
+        let current = (self.trust_entries.len(), self.writes_held());
+        self.revoke_publication.get_or_insert(current);
         if let Err(e) = self.recover_auth(dir) {
             eprintln!("[auth] pending revoke under {}: {e} — withholding sends and retrying", dir.display());
             return Vec::new();
         }
+        let (before, was_held) = self.revoke_publication.take().expect("saved publication position");
         if self.trust_entries.len() == before {
             return Vec::new();
         }
@@ -5554,6 +5565,24 @@ mod tests {
         drop(lock);
         assert!(peer.periodic(&d).iter().any(|m| m.path() == Some("card.md")));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_revoke_keeps_publication_after_auth_refresh_failure() {
+        let (mut founder, df, mut member, dm, _revokee, dc) = restricted_board("revoke-after-refresh");
+        let removed = DeviceKey::from_seed(&[3u8; 32]).id();
+        founder.revoke_stop = Some(RevokeStop::AfterRefresh);
+        assert!(founder.revoke_device(removed, &df).is_empty());
+        assert!(founder.auth_recovery_blocked());
+        let id = founder.load_recovery(&df).unwrap().cuts()[&removed].revoke_id;
+        let out = founder.retry_revokes(&df);
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(TrustEntry::Revoke { sig, .. }) if *blake3::hash(sig).as_bytes() == id)), "retry must publish the durable revoke");
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)), "retry must rotate the epoch");
+        for msg in out { member.authorize_and_apply(msg, &dm); }
+        assert!(member.trust.is_revoked(&removed));
+        assert_eq!(member.epoch_held(), Some(2));
+        assert!(founder.retry_revokes(&df).is_empty());
+        for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
     }
 
     fn founder_records(d: &Path) -> PathBuf {
