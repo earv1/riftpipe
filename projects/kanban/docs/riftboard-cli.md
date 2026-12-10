@@ -112,7 +112,7 @@ the first peer it meets, including after a restart. `riftboard boards` shows eve
 `"sync": {"state", "ok", "peers", "lastSync", "why"}`. `state` is `synced`, `offline` (no peer connected),
 `held` (this device's edits aren't accepted yet), `stopped` (no riftpipe peer runs on the board) or `unknown`
 (the riftpipe running is too old to say: update it). `riftpipe boards status` shows the same per board
-(`— connected to 2 peers for 30s`).
+(`— connected to 2 peers for 30s`, or `— not running, last synced 300s ago` once its peer is gone).
 
 riftboard reads this from files riftpipe keeps, never the network: the peer's lock
 (`<board>/.riftpipe-peer.lock`, held while it runs), `<board>/.riftpipe-sync.json` (its neighbors, when it last had

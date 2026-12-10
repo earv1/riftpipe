@@ -971,7 +971,8 @@ fn sigterm_leaves_each_boards_sync_file_stopped() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// `boards status` adds each listed board's link from its `.riftpipe-sync.json`.
+/// `boards status` adds each listed board's link from its `.riftpipe-sync.json`, and says "not
+/// running" when no peer holds the board dir's lock.
 #[test]
 fn status_shows_each_boards_link() {
     use riftpipe::sync::status::{SyncStatus, SYNC_FILE};
@@ -980,14 +981,14 @@ fn status_shows_each_boards_link() {
     let root = base.join("boards");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::create_dir_all(&root).unwrap();
-    for slug in ["a", "b", "c"] {
+    for slug in ["a", "b", "c", "d"] {
         let (_, err, code) = boards(&cfg, &root, &["host", slug]);
         assert_eq!(code, Some(0), "stderr: {err}");
         std::fs::create_dir_all(root.join(slug)).unwrap();
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let run = format!(
-        r#"{{"pid":1,"ts":{now},"boards":{{"a":{{"state":"running","since":{now},"error":null}},"b":{{"state":"running","since":{now},"error":null}},"c":{{"state":"running","since":{now},"error":null}}}}}}"#
+        r#"{{"pid":1,"ts":{now},"boards":{{"a":{{"state":"running","since":{now},"error":null}},"b":{{"state":"running","since":{now},"error":null}},"c":{{"state":"running","since":{now},"error":null}},"d":{{"state":"running","since":{now},"error":null}}}}}}"#
     );
     std::fs::write(cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE), run).unwrap();
     let a = SyncStatus {
@@ -1010,6 +1011,10 @@ fn status_shows_each_boards_link() {
     };
     std::fs::write(root.join("a").join(SYNC_FILE), serde_json::to_vec(&a).unwrap()).unwrap();
     std::fs::write(root.join("b").join(SYNC_FILE), serde_json::to_vec(&b).unwrap()).unwrap();
+    // d's peer was killed while connected: its file still says so, but nobody holds its lock.
+    std::fs::write(root.join("d").join(SYNC_FILE), serde_json::to_vec(&a).unwrap()).unwrap();
+    let _a_lock = riftpipe::sync::control::lock_peer(&root.join("a")).unwrap();
+    let _b_lock = riftpipe::sync::control::lock_peer(&root.join("b")).unwrap();
 
     let (out, err, code) = boards(&cfg, &root, &["status"]);
     assert_eq!(code, Some(0), "stderr: {err}");
@@ -1018,5 +1023,6 @@ fn status_shows_each_boards_link() {
     assert!(line("b").contains("— no peer connected, last synced 3"), "{out}");
     assert!(line("b").contains("; local edits held (not-approved)"), "{out}");
     assert!(!line("c").contains("—"), "no sync file, no link: {out}");
+    assert!(line("d").contains("— not running, last synced 3"), "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
