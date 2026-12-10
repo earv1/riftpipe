@@ -1762,8 +1762,9 @@ impl GossipTreeSync {
                         continue;
                     }
                     Wake::Tick => {
-                        lane.clone().retry(false).await;
+                        let released = lane.clone().retry(false).await;
                         let now = js_sys::Date::now() as u64;
+                        if released { ae.on_loss(now); }
                         if online && rejoin.due(now) {
                             if let Some(r) = &rendezvous {
                                 r.want_peers();
@@ -1886,7 +1887,7 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
-                        if lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await.is_err() { continue; }
+                        let _ = lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();

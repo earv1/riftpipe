@@ -108,13 +108,19 @@ impl MeshText {
         let old_hint = matches!(input, TextInput::Admitted { .. })
             .then(|| self.work.borrow_mut().hints.remove(path))
             .flatten();
+        let refetch_restore = matches!(&input, TextInput::Admitted { source, message: SyncMsg::TextDelta { .. }, .. }
+            if old_hint.as_ref().is_some_and(|hint| *source == AdmissionSource::Unattributed || hint.source() != *source));
         let input = match input {
             TextInput::Admitted {
-                source, message, ..
+                source,
+                message,
+                defer_conflicts,
+                ..
             } => TextInput::Admitted {
                 source,
                 message,
                 restore: old_hint.clone(),
+                defer_conflicts,
             },
             other => other,
         };
@@ -139,7 +145,7 @@ impl MeshText {
                 (
                     Some(record),
                     Vec::new(),
-                    resync || was_blocked,
+                    resync || was_blocked || refetch_restore,
                     !remove || removed,
                     false,
                 )
@@ -344,6 +350,7 @@ impl MeshText {
                             source,
                             message: msg,
                             restore: None,
+                            defer_conflicts: defer,
                         },
                         notify,
                     )
@@ -471,7 +478,18 @@ impl MeshText {
         Ok((ok, comparisons))
     }
 
-    pub(super) async fn retry(self: Rc<Self>, cleanup: bool) {
+    pub(super) async fn retry(self: Rc<Self>, cleanup: bool) -> bool {
+        if self.session.strong_count() == 0 {
+            return false;
+        }
+        // Directory discovery is a hint. Neither a partial listing nor a failed
+        // read there decides whether a known record or file is missing.
+        let discovered = opfs::recovery_text_paths(self.topic)
+            .await
+            .unwrap_or_else(|e| {
+                warn(&e);
+                BTreeSet::new()
+            });
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
             if this.session.strong_count() == 0 {
@@ -487,14 +505,24 @@ impl MeshText {
             )
             .await?;
             if cleanup {
-                opfs::clear_recovery_record_temps(&this.topic).await?;
+                if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
+                    warn(&e);
+                }
                 this.work.borrow_mut().hints.clear();
             }
             let prev = this.sy.borrow().generation();
             let mut notify = Vec::new();
             this.apply_locked(&lock, acc, None, &mut notify).await?;
             let mut paths = this.blocked_locked(&lock).await?;
-            paths.extend(opfs::recovery_text_paths(this.topic).await?);
+            let blocked = paths.clone();
+            paths.extend(discovered);
+            paths.extend(
+                this.sy
+                    .borrow()
+                    .tombstoned_paths()
+                    .into_iter()
+                    .filter(|p| is_text_path(p)),
+            );
             let held = this.sy.borrow().hello();
             if let SyncMsg::Hello { versions, .. } = held {
                 paths.extend(
@@ -521,7 +549,11 @@ impl MeshText {
                 }
                 this.work.borrow_mut().cursor = Some(path.clone());
             }
-            Ok((notify, this.sy.borrow().generation() != prev))
+            let released = blocked
+                .difference(&this.blocked_locked(&lock).await?)
+                .next()
+                .is_some();
+            Ok((notify, released || this.sy.borrow().generation() != prev))
         })
         .await;
         match result {
@@ -531,8 +563,12 @@ impl MeshText {
                 if changed {
                     recovery::wake_siblings(self.topic);
                 }
+                changed
             }
-            Err(e) => warn(&e),
+            Err(e) => {
+                warn(&e);
+                false
+            }
         }
     }
 }
@@ -680,6 +716,7 @@ mod tests {
     async fn recovery_web_takeover_missing_vs_error() {
         for fault in [false, true] {
             let (topic, seed, cache, incoming) = fixture(false, true).await;
+            assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
             let original = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
             stop_after(topic, CARD, TextBarrier::Planned);
             original
@@ -692,9 +729,10 @@ mod tests {
             );
             let device = DeviceKey::from_seed(&seed).id();
             let expected = with_recovery_lock(topic, move |lock| async move {
-                Ok(lock.load_or_new(device).await?.text_intents()[CARD]
-                    .initial()
-                    .clone())
+                let state = lock.load_or_new(device).await?;
+                let intent = &state.text_intents()[CARD];
+                assert!(!intent.undo().is_empty());
+                Ok(intent.initial().clone())
             })
             .await
             .unwrap();
@@ -721,6 +759,33 @@ mod tests {
             assert_eq!(waiter.lane.sy.borrow().durable(CARD), Some(expected));
             assert!(waiter.drain().iter().any(contains_card));
         }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_read_masks_an_uninstalled_empty_create() {
+        let (topic, seed, cache, incoming) = fixture(false, true).await;
+        let old = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        stop_after(topic, CARD, TextBarrier::Ready);
+        old.event(Some(incoming), Publish::DirectUnsigned).await;
+        let id = DeviceKey::from_seed(&seed).id();
+        with_recovery_lock(topic, move |lock| async move {
+            // Simulate createWritable's file handle surviving without close().
+            opfs::write_text_path_checked(&topic, CARD, "").await?;
+            assert_eq!(lock.read_visible_text(id, CARD).await?, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        old.lane.clone().retry(false).await;
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(lock
+                .read_visible_text(id, CARD)
+                .await?
+                .is_some_and(|text| !text.is_empty()));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[wasm_bindgen_test]
@@ -782,6 +847,26 @@ mod tests {
             Publish::DirectUnsigned,
         )
         .await;
+        with_recovery_lock(topic, {
+            let lane = tab.lane.clone();
+            move |lock| async move {
+                let reader = Accepted {
+                    read_only: vec![
+                        SyncMsg::Resync { path: CARD.into() },
+                        SyncMsg::Hello {
+                            versions: Vec::new(),
+                            lww_versions: Vec::new(),
+                        },
+                    ],
+                    ..Default::default()
+                };
+                lane.apply_locked(&lock, reader, Some([22; 32]), &mut Vec::new())
+                    .await?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
         assert!(!tab.drain().iter().any(contains_card));
         assert_eq!(
             opfs::read_record_checked(&topic, CARD).await,
@@ -808,6 +893,11 @@ mod tests {
         };
         let mut proof = EgWalkerText::new("proof");
         assert!(proof.merge(ops) && proof.contains_op_spans(&spans));
+        assert_eq!(
+            proof.content(),
+            OLD,
+            "equivalent bytes still required the exact source ops"
+        );
         assert_eq!(record, tab.lane.sy.borrow().durable(CARD).unwrap());
         assert!(tab.drain().iter().any(contains_card));
     }

@@ -33,7 +33,6 @@ pub async fn connect_and_sync(
     on_change: js_sys::Function,
 ) -> Result<(), JsValue> {
     let link = crate::connect_via_signaling(&ws_url, &room).await?;
-    crate::gossip::clear_active();
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
@@ -168,7 +167,6 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
 
     // Tear down any prior mesh session. The endpoint is reused (never rebound).
     crate::gossip::clear_active();
-    SYNC.with(|c| c.borrow_mut().take());
 
     // Parse an incoming link into (board secret, host address). We host when
     // there's no link, OR the link is our OWN (its address is us — a reloaded
@@ -194,6 +192,12 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
     let on_merged = opfs_on_merged(on_change, topic, true);
+    // Device-linking auth: always carry this device's identity + the trust log
+    // and epoch announces persisted for this board (its topic). The board is
+    // "open" until someone locks it (adds a genesis); `lockBoard()` does that
+    // live. See `web::gossip::Auth`.
+    let claimed = crate::opfs::board_claimed(&topic).await;
+    let auth = crate::gossip::Auth::load_authoritative(load_or_create_device(), topic, claimed).await?;
     let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::device_gossip_agent(&load_or_create_device())).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
@@ -220,12 +224,6 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         (mesh, None)
     };
 
-    // Device-linking auth: always carry this device's identity + the trust log
-    // and epoch announces persisted for this board (its topic). The board is
-    // "open" until someone locks it (adds a genesis); `lockBoard()` does that
-    // live. See `web::gossip::Auth`.
-    let claimed = crate::opfs::board_claimed(&topic).await;
-    let auth = crate::gossip::Auth::load_authoritative(load_or_create_device(), topic, claimed).await?;
     // Under the board's `.wal` lock: read the `.wal` files, go live, then re-observe them —
     // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
     let wal_lock = crate::opfs::wal_lock(topic).await;

@@ -309,6 +309,7 @@ pub(crate) enum TextInput {
         source: AdmissionSource,
         message: SyncMsg,
         restore: Option<RestoreHint>,
+        defer_conflicts: bool,
     },
     Save(String),
     Remove,
@@ -405,6 +406,13 @@ impl RecoveryLock {
         let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
         let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
         let mut scratch = Syncer::new(writer);
+        scratch.set_defer_conflicts(matches!(
+            input,
+            TextInput::Admitted {
+                defer_conflicts: true,
+                ..
+            }
+        ));
         if let Some(record) = &record {
             scratch.import_committed_text(record).map_err(error)?;
         }
@@ -463,6 +471,7 @@ impl RecoveryLock {
                 source,
                 message: delta @ SyncMsg::TextDelta { .. },
                 restore: Some(restore),
+                ..
             } => {
                 hint = restore;
                 DraftTextInput::AfterRestore {
@@ -1272,6 +1281,7 @@ mod tests {
                     source: AdmissionSource::VerifiedSigner(removed),
                     message: delta(&b),
                     restore: None,
+                    defer_conflicts: false,
                 },
                 true,
             )
@@ -1325,22 +1335,64 @@ mod tests {
             ));
             stop_after(topic, CARD, TextBarrier::Visible);
             let new_writer = device_agent(&device, 9);
-            assert!(matches!(
-                run(topic, device, &new_writer, TextInput::Retry, false).await,
-                TextOutcome::Blocked(_)
-            ));
-            let visible = observed_text(opfs::read_text_path_checked(&topic, CARD).await)
-                .unwrap()
-                .unwrap();
-            assert!(visible.contains("teammate") && visible.contains("my work"));
-            let saved_again = run(
-                topic,
-                device,
-                &new_writer,
-                TextInput::Save(format!("{visible}second save\n")),
-                false,
+            let frame = Function::new_no_args(
+                "const f = document.createElement('iframe'); document.body.append(f); return f;",
             )
-            .await;
+            .call0(&JsValue::NULL)
+            .unwrap();
+            let other = Reflect::get(&frame, &"contentWindow".into()).unwrap();
+            let nav = Reflect::get(&other, &"navigator".into()).unwrap();
+            let locks = Reflect::get(&nav, &"locks".into()).unwrap();
+            let (visible_tx, visible_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let projection = with_recovery_lock(topic, {
+                let writer = new_writer.clone();
+                move |lock| async move {
+                    assert!(matches!(
+                        lock.resume_text_locked(device, &writer, CARD, TextInput::Retry, false)
+                            .await,
+                        TextOutcome::Blocked(_)
+                    ));
+                    let visible = lock
+                        .read_visible_text(device, CARD)
+                        .await?
+                        .expect("installed checkout");
+                    assert!(visible.contains("teammate") && visible.contains("my work"));
+                    visible_tx.send(visible).unwrap();
+                    release_rx.await.unwrap();
+                    Ok(())
+                }
+            });
+            let second_save = async {
+                let visible = visible_rx.await.unwrap();
+                let writer = new_writer.clone();
+                let mut save = Box::pin(with_recovery_lock_in(
+                    locks,
+                    topic,
+                    move |lock| async move {
+                        Ok(lock
+                            .resume_text_locked(
+                                device,
+                                &writer,
+                                CARD,
+                                TextInput::Save(format!("{visible}second save\n")),
+                                false,
+                            )
+                            .await)
+                    },
+                ));
+                assert!(
+                    futures_util::poll!(&mut save).is_pending(),
+                    "sibling cannot save while the projection owns the lane"
+                );
+                release_tx.send(()).unwrap();
+                save.await.unwrap()
+            };
+            let (projection, saved_again) = futures_util::join!(projection, second_save);
+            projection.unwrap();
+            Function::new_with_args("frame", "frame.remove()")
+                .call1(&JsValue::NULL, &frame)
+                .unwrap();
             assert!(matches!(
                 saved_again,
                 TextOutcome::NoChange {

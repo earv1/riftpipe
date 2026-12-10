@@ -370,6 +370,20 @@ pub(crate) async fn remove_text_path_checked(topic: &[u8; 32], path: &str) -> Re
         return Err(JsValue::from_str("injected OPFS remove failure"));
     }
     JsFuture::from(parent.remove_entry(name)).await?;
+    // Directory cleanup is not part of the projection witness. Only remove
+    // empty ancestors; another file (or a browser swap) keeps the directory.
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        let Ok(Some(mut parent)) = checked_board_root(topic).await else { return Ok(true) };
+        let mut chain = Vec::new();
+        for name in dirs.split('/') {
+            let Ok(Some(child)) = checked_dir(&parent, name).await else { break };
+            chain.push((parent, name));
+            parent = child;
+        }
+        for (parent, name) in chain.into_iter().rev() {
+            if JsFuture::from(parent.remove_entry(name)).await.is_err() { break; }
+        }
+    }
     Ok(true)
 }
 
@@ -562,10 +576,25 @@ pub async fn board_claimed(topic: &[u8; 32]) -> bool {
 /// [`restore_syncer`] instead, which resumes durable history/LWW versions.
 pub async fn prime_all(topic: [u8; 32]) {
     let Ok(root) = board_root(&topic).await else { return };
+    let device = crate::tree_sync::load_or_create_device().id();
     for (path, bytes) in tree_files(root).await {
-        // The text-vs-LWW channel comes from the library's single
-        // classification rule, inside `push`.
-        crate::tree_sync::push(&path, &bytes);
+        if active_board() != topic { break; }
+        if is_text_path(&path) {
+            // Pair/link keeps its own syncer, but cannot seed from an unfinished
+            // mesh projection (including an incomplete first-create handle).
+            let checked = with_recovery_lock(topic, {
+                let path = path.clone();
+                move |lock| async move {
+                    lock.require_unreserved_text(device, &path).await?;
+                    lock.read_visible_text(device, &path).await
+                }
+            }).await;
+            if let Ok(Some(text)) = checked {
+                if active_board() == topic { crate::tree_sync::push_text(&path, &text); }
+            }
+        } else {
+            crate::tree_sync::push(&path, &bytes);
+        }
     }
 }
 
@@ -590,8 +619,8 @@ struct PendingWrite {
     after: Vec<Box<dyn FnOnce()>>,
 }
 
-/// Every durable write of the mesh path — merged files AND their records — goes
-/// through ONE serialized queue, latest-wins per `(board, path)`, and each entry
+/// Ordinary (non-mesh-text) writes go through one serialized queue, latest-wins
+/// per `(board, path)`. Mesh text uses the recovery lane instead. Each entry
 /// writes/removes its file BEFORE its record. So a record never lands ahead of the
 /// file it describes: a reload mid-write can only see the new file with the old record
 /// (restore treats it as a local edit = the merge again: duplication, never loss),
