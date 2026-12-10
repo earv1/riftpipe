@@ -1296,35 +1296,53 @@ mod tests {
         let lane = a.text.clone();
         set_active(a);
         held.await.unwrap();
-        stop_after(topic, CARD, TextBarrier::Ready);
-        lane.process(
-            TrustAction::Refresh,
-            Some(MeshMsg::Sync(incoming)),
-            Some([19; 32]),
-            Publish::None,
-        )
-        .await
-        .unwrap();
-        with_recovery_lock(topic, move |lock| async move {
-            assert!(lock
-                .load_or_new(device)
-                .await?
-                .text_intents()
-                .contains_key(CARD));
-            Ok(())
-        })
-        .await
-        .unwrap();
 
         let mut b = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
         let (requested, queued) = futures_channel::oneshot::channel();
         LATE_LOCK_REQUESTED.with(|hook| hook.replace(Some((name, requested))));
+        let (ready, prepared) = futures_channel::oneshot::channel();
+        let (switched, finish) = futures_channel::oneshot::channel();
+        let prepare = with_recovery_lock(topic, move |lock| async move {
+            stop_after(topic, CARD, TextBarrier::Ready);
+            let stopped = lane
+                .path_locked(
+                    &lock,
+                    CARD,
+                    TextInput::Admitted {
+                        message: incoming,
+                        defer_conflicts: false,
+                        resync_cache: Some(lane.sy.clone()),
+                    },
+                    &mut Vec::new(),
+                )
+                .await
+                .is_err();
+            let pending = lock
+                .load_or_new(device)
+                .await?
+                .text_intents()
+                .contains_key(CARD);
+            let _ = ready.send(stopped && pending);
+            // Keep A's periodic retry out until the test has switched boards.
+            // This waits on test teardown, not on B's compensator acquisition.
+            let _ = finish.await;
+            Ok(())
+        });
         let switch = async {
             queued.await.unwrap();
+            let pending = prepared.await;
             clear_active(); // Switch boards without closing the page.
             opfs::set_active_board(generate_secret());
+            let _ = switched.send(());
+            pending
         };
-        let (grant, ()) = futures_util::join!(b.start_lease(), switch);
+        let (grant, pending, prepared) = futures_util::join!(b.start_lease(), switch, prepare);
+        prepared.unwrap();
+        assert_eq!(
+            pending,
+            Ok(true),
+            "A must leave a journaled transaction behind"
+        );
         assert_eq!(
             grant,
             Some(LateLockGrant::AfterWait),
