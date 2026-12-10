@@ -159,18 +159,18 @@ copies that link with the board's fingerprint added —
 hex of the board's topic, which riftpipe's logs name it by — and
 `riftboard link <board> <id>` prints the same (without `fp=` until riftpipe has
 synced the board on that device). It holds no secret: it opens the card on a
-device that already has the board, under whatever slug that device gave it,
-even if the sender's slug isn't valid in the browser, and the address bar
-then names the board by the local slug. On a device without
-the board it says "You don't have board <slug> on this device. Ask its owner for
-an invite." — creating nothing — or, when that device has another board under
-the link's slug, "You don't have this link's board on this device: your board
+device that already has a unique fingerprint match, even if the sender's slug
+isn't valid in the browser. The address bar then names the board by the local
+slug. On a device without the board it says "You don't have board <slug> on this
+device. Ask its owner for an invite." — creating nothing — or, when that
+device has another board under the link's slug, "You don't have this link's
+board on this device: your board
 <slug> is a different one. Ask its owner for an invite." If several local
 boards share the fingerprint, no card opens: the message names the candidates
 so you can choose from the board list. A link without `fp=` (an older one)
-finds the board by slug. If `fp` is present but not exactly eight lowercase
-hex characters, is empty, or is repeated, the app rejects the link. In the All view, which names no board,
-the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
+finds the board by slug. If `fp` is present, it must appear once and be exactly
+eight lowercase hex characters; otherwise the app rejects the link. In the All
+view, which names no board, the card carries its board: `?view=all&card=<slug>/<card id>` (written `%2F`).
 Opening a card is a new history entry, so **Back** closes it; closing it, or
 switching to another card, rewrites the entry. A link opens its card once the
 board lists it — on a fresh tab, after the cards sync in. A card the board

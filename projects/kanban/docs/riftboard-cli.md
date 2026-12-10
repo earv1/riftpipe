@@ -237,8 +237,9 @@ session).
   read from the board dir's `.riftpipe-sync/<topic>/`; it's left out until
   riftpipe has synced the board on this device. The link opens the card on a
   device that has a unique fingerprint match, even if the CLI board name
-  isn't a valid web slug (for example `MyBoard`). The web app warns if there is no match, and asks you to choose from the
-  board list if several local boards share the same fingerprint. Only links
+  isn't a valid web slug (for example `MyBoard`). The web app warns if there
+  is no match, and asks you to choose from the board list if several local
+  boards share the same fingerprint. Only links
   without `fp` use the slug; links with invalid or repeated `fp` are rejected
 - link artifacts in a card: a card id (`tk_…`) in its description or comments
   opens that card in the web app; with a `repo: owner/name` line in the board's

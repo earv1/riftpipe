@@ -94,6 +94,12 @@ Startup no longer requires `parseView` to recognize the sender's board view befo
 The smoke spec uses `MyBoard` and puts the same card ID on the last-opened board to exercise both outcomes.
 Before opening A’s copied link, B switches back to its own `alpha` and shows `y1`: the test must not pass
 by reopening `alpha-2` as the last board.
+Both card-link smoke specs check the board secret, full topic and ticket independently in the clipboard, address
+bar and app history writes. History capture survives navigations, deliberate invite fixtures aren't counted as app
+writes, and diagnostics redact credential-shaped values instead of printing captured URLs or clipboard contents.
+The redaction changes to `card-links.mjs` supersede the earlier edit restriction for that spec. For this review
+follow-up, run UNIT-SRC, UNIT-CLI, and the `link-fingerprint`, `card-links`, and `board-list` smoke specs serially on
+NAS (`HAL_TARGET=nas`), retry a queue timeout (75), then push the feature branch without a PR or merge.
 
 ## Rules for every worker (read first)
 

@@ -4,6 +4,7 @@
 // whatever slug each gave it; a link to B's own Alpha says, on A, that A's alpha is a different board; a link
 // without fp= (an older one) still finds the board by slug.
 import { launchBrowser } from "./boards.mjs";
+import { assertCleanCardLinkUrl, assertNoBoardLinkSecrets, cardLinkSecrets, recordCardLinkHistory, redactCardLinkError } from "./card-link-security.mjs";
 
 const PORT = process.env.PORT || "8191";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -13,9 +14,7 @@ const step = async (name, fn) => {
   try {
     await fn();
   } catch (err) {
-    console.error(`FAIL ${name}: ${err instanceof Error ? err.message : String(err)}`);
-    process.exitCode = 1;
-    throw err;
+    throw new Error(`FAIL ${name}: ${redactCardLinkError(err)}`);
   }
 };
 
@@ -23,13 +22,15 @@ const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
   const ctxB = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
+  for (const ctx of [ctxA, ctxB]) await recordCardLinkHistory(ctx);
   const a = await ctxA.newPage();
   const b = await ctxB.newPage();
+  const secrets = [];
   const dialogs = [];
-  const errors = [];
+  let pageErrors = 0;
   for (const p of [a, b]) {
-    p.on("dialog", (d) => { dialogs.push(`${d.type()}: ${d.message()}`); void d.dismiss(); });
-    p.on("pageerror", (e) => errors.push(e.message));
+    p.on("dialog", (d) => { dialogs.push(d.type()); void d.dismiss(); });
+    p.on("pageerror", () => pageErrors++);
   }
 
   const column = (page, name) =>
@@ -69,13 +70,16 @@ try {
     await page.locator(".drawer .copy-card-link").click();
     await page.waitForFunction(() => document.querySelector(".drawer .copy-card-link")?.textContent?.includes("Copied"), null, { timeout: TIMEOUT });
     const link = await page.evaluate(() => navigator.clipboard.readText());
+    assertNoBoardLinkSecrets(link, "the clipboard", secrets);
+    await assertCleanCardLinkUrl(page, secrets);
     await closeDrawer(page);
     return link;
   };
   /** The address bar names the board by this device's slug and holds no fp=. */
   const onBoard = async (page, slug) => {
     await page.waitForURL(new RegExp(`[?&]b=${slug}(&|$)`), { timeout: TIMEOUT });
-    if (params(page).has("fp")) throw new Error(`fp= left in the URL: ${page.url()}`);
+    await assertCleanCardLinkUrl(page, secrets);
+    if (params(page).has("fp")) throw new Error("fp= left in the address bar");
   };
 
   let ticketA = "";
@@ -91,15 +95,17 @@ try {
     await a.waitForFunction(() => parseInt(globalThis.riftpipe?.boardLink?.()?.slice(128, 130) ?? "0", 16) > 0, null, {
       timeout: 40000,
     });
-    ticketA = (await a.evaluate(() => globalThis.riftpipe.boardLink())) ?? "";
+    secrets.push(await cardLinkSecrets(a));
+    ticketA = secrets[0].ticket;
     fpA = (await boardFp(a)) ?? "";
-    if (!/^[0-9a-f]{8}$/.test(fpA)) throw new Error(`A's fingerprint: ${JSON.stringify(fpA)}`);
+    if (!/^[0-9a-f]{8}$/.test(fpA)) throw new Error("A did not report an 8-hex fingerprint");
     await firstBoard(b, "Alpha");
     await addIn(b, "Todo", "y1");
+    secrets.push(await cardLinkSecrets(b));
     fpB = (await boardFp(b)) ?? "";
-    if (!/^[0-9a-f]{8}$/.test(fpB)) throw new Error(`B's fingerprint: ${JSON.stringify(fpB)}`);
+    if (!/^[0-9a-f]{8}$/.test(fpB)) throw new Error("B did not report an 8-hex fingerprint");
     if (fpA === fpB) throw new Error("two boards share a fingerprint");
-    if (params(a).get("b") !== "alpha" || params(b).get("b") !== "alpha") throw new Error(`slugs: ${a.url()} ${b.url()}`);
+    for (const page of [a, b]) await onBoard(page, "alpha");
   });
 
   await step("2 B joins A's Alpha: alpha is taken there, so B lists it as alpha-2", async () => {
@@ -113,14 +119,14 @@ try {
     await b.locator(".add-board-dialog button[type=submit]").click();
     await onBoard(b, "alpha-2");
     await hasTitle(b, "x1");
-    if ((await boardFp(b)) !== fpA) throw new Error(`alpha-2's fingerprint on B isn't A's: ${await boardFp(b)}`);
+    if ((await boardFp(b)) !== fpA) throw new Error("alpha-2 on B does not have A's fingerprint");
   });
 
   await step("3 A's Copy link names alpha and A's fingerprint", async () => {
     linkX = await copyLink(a, "x1");
     idX = new URL(linkX).searchParams.get("card") ?? "";
-    if (!/^tk_[0-9a-f]{8}$/.test(idX)) throw new Error(`card id: ${linkX}`);
-    if (linkX !== `${base}?b=alpha&fp=${fpA}&card=${idX}`) throw new Error(`copied ${JSON.stringify(linkX)}`);
+    if (!/^tk_[0-9a-f]{8}$/.test(idX)) throw new Error("A's copied link did not contain a valid card ID");
+    if (linkX !== `${base}?b=alpha&fp=${fpA}&card=${idX}`) throw new Error("A's copied link did not match the expected card URL");
   });
 
   await step("4 on B, A's link opens A's board (alpha-2 there), not B's own alpha", async () => {
@@ -130,14 +136,14 @@ try {
     await b.goto(linkX, { waitUntil: "load" });
     await drawerShows(b, "x1");
     await onBoard(b, "alpha-2");
-    if (params(b).get("card") !== idX) throw new Error(`card lost: ${b.url()}`);
+    if (params(b).get("card") !== idX) throw new Error("card ID lost from B's address bar");
     if (await b.locator(".missing-board").count()) throw new Error("B says it doesn't have the board");
     await closeDrawer(b);
   });
 
   await step("5 B's Copy link for that card names alpha-2 and the same fingerprint; on A it opens A's alpha", async () => {
     const linkB = await copyLink(b, "x1");
-    if (linkB !== `${base}?b=alpha-2&fp=${fpA}&card=${idX}`) throw new Error(`copied ${JSON.stringify(linkB)}`);
+    if (linkB !== `${base}?b=alpha-2&fp=${fpA}&card=${idX}`) throw new Error("B's copied link did not match the expected URL for A's card");
     await a.goto(linkB, { waitUntil: "load" });
     await drawerShows(a, "x1");
     await onBoard(a, "alpha");
@@ -149,18 +155,19 @@ try {
     await b.selectOption(".board-select", "b:alpha");
     await onBoard(b, "alpha");
     await hasTitle(b, "y1");
-    if ((await boardFp(b)) !== fpB) throw new Error(`B's alpha fingerprint: ${await boardFp(b)}`);
+    if ((await boardFp(b)) !== fpB) throw new Error("B's alpha did not have its own fingerprint");
     const linkY = await copyLink(b, "y1");
-    if (!linkY.startsWith(`${base}?b=alpha&fp=${fpB}&card=tk_`)) throw new Error(`copied ${JSON.stringify(linkY)}`);
+    if (!linkY.startsWith(`${base}?b=alpha&fp=${fpB}&card=tk_`)) throw new Error("B's copied link did not match the expected URL for its own card");
     await a.goto(linkY, { waitUntil: "load" });
     await a.waitForSelector(".missing-board", { timeout: TIMEOUT });
     const msg = (await a.locator(".missing-board span").textContent())?.replace(/\s+/g, " ").trim();
     const want = "You don't have this link's board on this device: your board alpha is a different one. Ask its owner for an invite.";
-    if (msg !== want) throw new Error(`message: ${JSON.stringify(msg)}`);
+    if (msg !== want) throw new Error("wrong missing-board message");
     await hasTitle(a, "x1"); // A's own alpha shows instead
     await a.waitForTimeout(1000);
     if (await a.locator(".drawer").count()) throw new Error("a drawer opened for another board's card");
-    if (params(a).has("card") || params(a).has("fp")) throw new Error(`card= or fp= kept: ${a.url()}`);
+    await assertCleanCardLinkUrl(a, secrets);
+    if (params(a).has("card") || params(a).has("fp")) throw new Error("card= or fp= kept for a different board");
     await a.locator(".missing-board-dismiss").click();
     await a.waitForSelector(".missing-board", { state: "detached", timeout: TIMEOUT });
   });
@@ -235,9 +242,12 @@ try {
     }
   });
 
+  for (const page of [a, b]) await assertCleanCardLinkUrl(page, secrets);
   if (dialogs.length) throw new Error(`unexpected dialogs: ${dialogs.join(" | ")}`);
-  if (errors.length) throw new Error(`page errors: ${errors.join(" | ")}`);
+  if (pageErrors) throw new Error(`${pageErrors} unexpected page error(s)`);
   console.log("OK link-fingerprint");
+} catch (error) {
+  throw new Error(redactCardLinkError(error));
 } finally {
   await browser.close();
 }
