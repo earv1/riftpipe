@@ -138,24 +138,32 @@ const TILE_BYTES: usize = (TILE * TILE * 4) as usize;
 /// coordinates at or beyond this are rejected on merge.
 const MAX_TILE_COORD: u16 = (MAX_SIDE / TILE) as u16;
 
-/// One stored 64×64 tile: `px` is always `TILE_BYTES` long, zero outside the image it was
-/// last extracted from; `png` is its canonical wire encoding (encoded once, when stored).
+/// One stored 64×64 tile: `png` is its canonical wire encoding, `hash` = `hash16` of its
+/// `TILE_BYTES` RGBA pixels (zero outside the image it was last extracted from).
 /// `superseded`: hashes of values this tile held before a peer's higher-stamped merge
 /// replaced them — a local snapshot still carrying one of them is stale, not an edit.
+///
+/// The raw pixels aren't kept: 16 KiB per tile against a few hundred bytes of PNG for a typical
+/// screenshot tile, so holding them made a board's images cost ~20× their stored size in memory
+/// (riftpipe tk_787d862a). [`Tile::px`] decodes them when an edit or a render needs them.
 #[derive(Clone, Debug, PartialEq)]
 struct Tile {
     version: u64,
     hash: [u8; 16],
-    px: Vec<u8>,
     png: Vec<u8>,
     superseded: Vec<[u8; 16]>,
 }
 
 impl Tile {
-    fn new(version: u64, px: Vec<u8>, superseded: Vec<[u8; 16]>) -> Tile {
-        let hash = hash16(&px);
-        let png = encode_rgba(TILE, TILE, &px);
-        Tile { version, hash, px, png, superseded }
+    fn new(version: u64, px: &[u8], superseded: Vec<[u8; 16]>) -> Tile {
+        Tile { version, hash: hash16(px), png: encode_rgba(TILE, TILE, px), superseded }
+    }
+
+    /// The tile's `TILE_BYTES` RGBA pixels, decoded from `png`. `png` is always our own
+    /// `encode_rgba` output or bytes that decoded as a tile when stored, so the decode can't
+    /// fail; if it somehow did, the tile renders transparent rather than panicking.
+    fn px(&self) -> Vec<u8> {
+        decode_tile(&self.png).unwrap_or_else(|| vec![0; TILE_BYTES])
     }
 
     fn stamp(&self) -> Stamp {
@@ -315,6 +323,17 @@ fn visible_eq(a: &[u8], b: &[u8], tx: u16, ty: u16, w: u32, h: u32) -> bool {
         }
     }
     true
+}
+
+/// [`visible_eq`] of `fresh` against stored tile `t`, decoding `t` only when the hashes can't
+/// decide: equal hashes mean equal tiles, and different hashes mean different visible pixels
+/// unless part of the tile is hidden at `w × h`.
+fn shows_same(fresh: &[u8], t: &Tile, tx: u16, ty: u16, w: u32, h: u32) -> bool {
+    if hash16(fresh) == t.hash {
+        return true;
+    }
+    let whole = w.saturating_sub(tx as u32 * TILE) >= TILE && h.saturating_sub(ty as u32 * TILE) >= TILE;
+    !whole && visible_eq(fresh, &t.px(), tx, ty, w, h)
 }
 
 /// `base` with the region of tile `(tx, ty)` visible at `w × h` replaced by `over`'s.
@@ -481,21 +500,21 @@ impl TileImage {
                     // grow whose tiles haven't all arrived yet): never stamp a hole there.
                     None if kept_size => {}
                     None => {
-                        self.tiles.insert((tx, ty), Tile::new(v, fresh, Vec::new()));
+                        self.tiles.insert((tx, ty), Tile::new(v, &fresh, Vec::new()));
                         self.dirty.insert((tx, ty));
                         out.changed = true;
                     }
-                    Some(t) if visible_eq(&fresh, &t.px, tx, ty, cw, ch) => {}
+                    Some(t) if shows_same(&fresh, t, tx, ty, cw, ch) => {}
                     Some(t) => {
                         // A stale-size snapshot only speaks for the region it covers.
-                        let px = if kept_size { overlay(&t.px, &fresh, tx, ty, cw, ch) } else { fresh };
+                        let px = if kept_size { overlay(&t.px(), &fresh, tx, ty, cw, ch) } else { fresh };
                         if t.superseded.contains(&hash16(&px)) {
                             out.stale = true;
                             continue;
                         }
                         // An accepted local edit moves past every superseded value: from now on,
                         // going back to one of them is a real edit too.
-                        self.tiles.insert((tx, ty), Tile::new(v, px, Vec::new()));
+                        self.tiles.insert((tx, ty), Tile::new(v, &px, Vec::new()));
                         self.dirty.insert((tx, ty));
                         out.changed = true;
                     }
@@ -767,7 +786,10 @@ impl TileImage {
                     }
                 }
                 superseded.retain(|h| *h != hash);
-                self.tiles.insert((tx, ty), Tile::new(version, px, superseded));
+                // A durable state's tile bytes are our own canonical encoding (they just decoded as
+                // a tile): keep them rather than re-encode every tile of every image at startup.
+                let png = if trust_clock { bytes } else { encode_rgba(TILE, TILE, &px) };
+                self.tiles.insert((tx, ty), Tile { version, hash, png, superseded });
                 changed = true;
             }
         }
@@ -871,6 +893,7 @@ impl TileImage {
                 let Some(tile) = self.tiles.get(&(tx, ty)) else {
                     continue;
                 };
+                let tile_px = tile.px();
                 let x0 = tx as u32 * TILE;
                 let y0 = ty as u32 * TILE;
                 let vw = TILE.min(d.w - x0);
@@ -880,7 +903,7 @@ impl TileImage {
                     let dst_end = dst_start + (vw * 4) as usize;
                     let src_start = (row * TILE * 4) as usize;
                     let src_end = src_start + (vw * 4) as usize;
-                    px[dst_start..dst_end].copy_from_slice(&tile.px[src_start..src_end]);
+                    px[dst_start..dst_end].copy_from_slice(&tile_px[src_start..src_end]);
                 }
             }
         }
