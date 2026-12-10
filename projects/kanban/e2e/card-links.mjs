@@ -19,7 +19,7 @@ const step = async (name, fn) => {
 };
 
 // Intercept only this invite's first seal; a reload or a retry can write it.
-function interceptInviteSeal({ ticket, marker, fail }) {
+function interceptInviteSeal({ ticket, marker, fail, release }) {
   if (sessionStorage.getItem(marker)) return;
   const encrypt = SubtleCrypto.prototype.encrypt;
   const decoder = new TextDecoder();
@@ -29,7 +29,9 @@ function interceptInviteSeal({ ticket, marker, fail }) {
       sessionStorage.setItem(marker, "1");
       SubtleCrypto.prototype.encrypt = encrypt;
       if (fail) throw new Error("Synthetic board list seal failure");
-      await new Promise(() => {});
+      await new Promise((resolve) => {
+        if (release) globalThis[release] = resolve;
+      });
     }
     return encrypt.call(this, algorithm, key, data);
   };
@@ -200,7 +202,20 @@ try {
       if (await dialog.getByRole("textbox", { name: "Link", exact: true }).isEditable()) {
         throw new Error("a route-bound retry let the user replace its invite");
       }
-      await dialog.getByRole("button", { name: "Add board" }).click();
+      const submit = dialog.getByRole("button", { name: "Add board" });
+      const cancel = dialog.getByRole("button", { name: "Cancel" });
+      const release = "releaseRetrySeal";
+      const marker = "retrySealHeld";
+      await page.evaluate(interceptInviteSeal, { ticket, marker, release });
+      await submit.click();
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      if (await cancel.isEnabled()) throw new Error("Cancel was enabled during a pending board save");
+      if (await submit.isEnabled()) throw new Error("Add board could submit again during a pending save");
+      await page.keyboard.press("Escape");
+      if (!await dialog.isVisible()) throw new Error("Escape cancelled a pending board save");
+      await page.locator(".add-board-backdrop").evaluate((backdrop) => backdrop.click());
+      if (!await dialog.isVisible()) throw new Error("clicking the backdrop cancelled a pending board save");
+      await page.evaluate((key) => globalThis[key](), release);
       await drawerShows(page, "c1");
       if (params(page).get("b") !== "alpha") throw new Error("the failed seal left a board entry behind");
       await noSecret(page);

@@ -696,6 +696,13 @@ export function App() {
 
   // ── Add board (a link from someone else) ──
   const [addBoardReq, setAddBoardReq] = createSignal<AddBoardRequest | null>(null);
+  const [addBoardSaving, setAddBoardSaving] = createSignal(false);
+  const cancelAddBoard = (req: AddBoardRequest): boolean => {
+    if (addBoardSaving() || addBoardReq() !== req) return false;
+    setAddBoardReq(null);
+    req.resolve?.(null);
+    return true;
+  };
   /** The Add-board dialog, prefilled; resolves to the slug added, or null when cancelled. */
   const askAddBoard = (route: BoardRoute, link: string, slug: string, error?: string) =>
     new Promise<string | null>((resolve) => {
@@ -1057,8 +1064,7 @@ export function App() {
       if (showNewBoard()) return void setShowNewBoard(false);
       const req = addBoardReq();
       if (req) {
-        setAddBoardReq(null);
-        req.resolve?.(null);
+        cancelAddBoard(req);
         return;
       }
       if (showActivity() && !open()) closeActivity();
@@ -1470,15 +1476,19 @@ export function App() {
       <Show when={addBoardReq()} keyed>
         {(req) => {
           const isCurrent = () => addBoardReq() === req && req.isCurrent?.() !== false;
-          const cancel = () => {
-            setAddBoardReq(null);
-            req.resolve?.(null);
-          };
           return (
             <AddBoardDialog
               request={req}
               isCurrent={isCurrent}
-              add={(link, slug) => addBoardFromLink(link, slug, isCurrent)}
+              saving={addBoardSaving()}
+              add={async (link, slug) => {
+                setAddBoardSaving(true);
+                try {
+                  return await addBoardFromLink(link, slug, isCurrent);
+                } finally {
+                  setAddBoardSaving(false);
+                }
+              }}
               propose={proposedLabel}
               onAdded={(slug) => {
                 setAddBoardReq(null);
@@ -1487,10 +1497,9 @@ export function App() {
               }}
               onSwitch={(slug) => {
                 const current = isCurrent();
-                cancel();
-                if (current) void switchBoard(slug);
+                if (cancelAddBoard(req) && current) void switchBoard(slug);
               }}
-              onCancel={cancel}
+              onCancel={() => cancelAddBoard(req)}
             />
           );
         }}
@@ -2197,6 +2206,7 @@ type AddBoardResult = { error: string; known?: string } | null;
 function AddBoardDialog(props: {
   request: AddBoardRequest;
   isCurrent: () => boolean;
+  saving: boolean;
   add: (link: string, slug: string) => Promise<AddBoardResult>;
   propose: (link: string) => Promise<string>;
   onAdded: (slug: string) => void;
@@ -2216,10 +2226,11 @@ function AddBoardDialog(props: {
     setKnown(null);
     if (labelEdited) return;
     const proposed = await props.propose(v);
-    if (props.isCurrent() && link() === v && !labelEdited) setSlug(proposed);
+    if (props.isCurrent() && !props.saving && link() === v && !labelEdited) setSlug(proposed);
   };
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
+    if (props.saving || !props.isCurrent()) return;
     const label = slug().trim();
     const err = await props.add(link(), label);
     if (!props.isCurrent()) return;
@@ -2237,7 +2248,7 @@ function AddBoardDialog(props: {
         <h3>Add a board</h3>
         <label>
           Link
-          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} readOnly={routeBound} onInput={(e) => void onLink(e.currentTarget.value)} />
+          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} readOnly={routeBound} disabled={props.saving} onInput={(e) => void onLink(e.currentTarget.value)} />
         </label>
         <label>
           Label on this device
@@ -2246,6 +2257,7 @@ function AddBoardDialog(props: {
             type="text"
             maxlength="40"
             value={slug()}
+            disabled={props.saving}
             onInput={(e) => {
               labelEdited = true;
               setSlug(e.currentTarget.value);
@@ -2257,13 +2269,13 @@ function AddBoardDialog(props: {
           <p class="form-error">
             {error()}{" "}
             <Show when={known()}>
-              {(k) => <button type="button" class="switch-to-board" onClick={() => props.onSwitch(k())}>Open it</button>}
+              {(k) => <button type="button" class="switch-to-board" disabled={props.saving} onClick={() => props.onSwitch(k())}>Open it</button>}
             </Show>
           </p>
         </Show>
         <div class="dialog-actions">
-          <button type="submit">Add board</button>
-          <button type="button" class="add-board-cancel" onClick={() => props.onCancel()}>Cancel</button>
+          <button type="submit" disabled={props.saving}>Add board</button>
+          <button type="button" class="add-board-cancel" disabled={props.saving} onClick={() => props.onCancel()}>Cancel</button>
         </div>
       </form>
     </>
