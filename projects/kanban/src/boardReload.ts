@@ -5,8 +5,11 @@
 // peer paid it.
 //
 // One reload runs at a time (`singleFlight`, tk_4d7772ed): changes that land while one runs queue
-// ONE more, which patches every path they named. A reload's reads all start after the changes it
-// covers landed, so the board it paints holds them, and anything newer is the queued reload's.
+// ONE more, which patches every path they named. A finished reload always paints unless the scope
+// changed while it read: when a newer change discarded the running reload unpainted, under load
+// with changes arriving faster than a reload took, an added card didn't show in 60 s. A reload's
+// reads all start after the changes it covers landed, so the board it paints holds them, and
+// anything newer is the queued reload's.
 // Full instead of a patch: the first load, a `full()` call (opening a board, a view change, after a
 // user action), a scope change (another live board or view) since the last load, a failed reload.
 import { measureSince } from "./perfTrace.ts";
