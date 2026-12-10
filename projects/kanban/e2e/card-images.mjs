@@ -119,24 +119,27 @@ const openCard = async (page, title) => {
   await page.waitForSelector("dialog.card-modal[open]", { timeout: TIMEOUT });
 };
 const imgSel = '.detail-description-view img.md-img[data-attachment="pic.png"]';
-// The image is decoded from a blob: URL (a re-render briefly drops the src, so check both at once).
-const waitWidth = (page, ms) =>
+const replacementWidth = 64;
+// The image is decoded from its current blob: URL, not from a previous request on the same img.
+const waitWidth = (page, ms, width = 128) =>
   page.waitForFunction(
-    (s) => {
-      const i = document.querySelector(s);
-      return i && i.src.startsWith("blob:") && i.complete && i.naturalWidth === 128 ? i.src : null;
+    ({ selector, width }) => {
+      const img = document.querySelector(selector);
+      return img?.src.startsWith("blob:") && img.currentSrc === img.src && img.complete && img.naturalWidth === width
+        ? img.src : null;
     },
-    imgSel,
+    { selector: imgSel, width },
     { timeout: ms },
   ).then((h) => h.jsonValue());
-const fetchBlob = (page, src) => page.evaluate((u) => fetch(u).then(() => "ok", () => "revoked"), src);
+const fetchBlob = (page, src) => page.evaluate((u) => fetch(u).then((r) => r.ok, () => false), src);
 
 const browser = await launchBrowser({ headless: true });
 try {
-  let a, b, c, d, ticket, cardId, keptSrc;
+  let a, b, c, d, ticket, cardId;
 
   await step("1 A hosts, B and C join, A claims, B asks and is approved", async () => {
     a = await newPage(browser, "A");
+    await a.clock.install();
     await a.goto(base, { waitUntil: "load" });
     await openBoard(a, { timeout: 20000 });
     await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), null, { timeout: 40000 });
@@ -171,14 +174,13 @@ try {
     await a.locator(".attachment-insert").click();
     await a.locator(".detail-edit").click();
     const cur = await a.locator(".detail-description").inputValue();
-    await a.locator(".detail-description").fill(`${cur}\n\n![remote](http://127.0.0.1:${T}/remote.png)\n`);
+    await a.locator(".detail-description").fill(`${cur}\n\n- [ ] A task\n\n![remote](http://127.0.0.1:${T}/remote.png)\n`);
     await a.locator(".detail-edit-done").click();
     await a.waitForSelector(".detail-description-view", { timeout: TIMEOUT });
   });
 
   await step("3 on A the image is a blob: URL and decodes", async () => {
-    keptSrc = await waitWidth(a, 15000);
-    if (!keptSrc?.startsWith("blob:")) throw new Error(`src is ${keptSrc}`);
+    await waitWidth(a, 15000);
   });
 
   await step("4 B sees the same image", async () => {
@@ -197,13 +199,40 @@ try {
     if (JSON.stringify(r.att) !== "[]") throw new Error(`C's attachments: ${JSON.stringify(r.att)}`);
   });
 
-  await step("6 closing the modal revokes the blob URL", async () => {
-    keptSrc = await waitWidth(a, 15000);
-    if ((await fetchBlob(a, keptSrc)) !== "ok") throw new Error("the shown blob URL is already revoked while open");
-    await a.keyboard.press("Escape");
+  await step("6a auth refresh with unchanged permissions keeps the displayed blob URL", async () => {
+    const before = await waitWidth(a, 15000);
+    await a.clock.fastForward(2000); // App's auth poll, without sleeping.
+    const after = await waitWidth(a, 15000);
+    if (before !== after) throw new Error("auth refresh rebuilt the unchanged image");
+    if (!(await fetchBlob(a, after))) throw new Error("auth refresh revoked the unchanged image");
+  });
+
+  await step("6b replacing an image revokes the old URL; closing revokes the displayed URL", async () => {
+    const oldSrc = await waitWidth(a, 15000);
+    await b.setInputFiles(".attach-input", {
+      name: "pic.png", mimeType: "image/png",
+      buffer: pngEncode(replacementWidth, replacementWidth, Buffer.alloc(replacementWidth ** 2 * 4, 255)),
+    });
+    await waitWidth(a, 30000, replacementWidth);
+    // The old step would have called this revocation a failure even though A decoded its replacement.
+    if (await fetchBlob(a, oldSrc)) throw new Error("the replaced blob URL is still fetchable");
+
+    const { src, fetchableWhileOpen } = await a.waitForFunction(({ selector, width }) => {
+      const img = document.querySelector(selector);
+      const close = img?.closest("dialog[open]")?.querySelector(".drawer-close");
+      if (!close || !img.src.startsWith("blob:") || img.currentSrc !== img.src || !img.complete || img.naturalWidth !== width) {
+        return null;
+      }
+      // A peer update can replace the src between Playwright calls. Start fetching the
+      // displayed URL and close in the same browser turn, so we probe the URL being closed.
+      const src = img.src;
+      const fetchable = fetch(src).then((r) => r.ok, () => false);
+      close.click();
+      return fetchable.then((fetchableWhileOpen) => ({ src, fetchableWhileOpen }));
+    }, { selector: imgSel, width: replacementWidth }, { timeout: TIMEOUT }).then((h) => h.jsonValue());
+    if (!fetchableWhileOpen) throw new Error("the displayed blob URL is already revoked while open");
     await a.waitForSelector(".drawer", { state: "detached", timeout: TIMEOUT });
-    const r = await fetchBlob(a, keptSrc);
-    if (r !== "revoked") throw new Error(`fetch(blob) gave ${r}`);
+    if (await fetchBlob(a, src)) throw new Error("the displayed blob URL is still fetchable after close");
   });
 
   await step("7 a viewer sees the image but gets no Edit, Insert or file picker", async () => {
@@ -212,7 +241,7 @@ try {
     await d.waitForSelector(".auth-status.view-only", { timeout: 40000 });
     if (!(await waitCard(d, "img-card", 30000))) throw new Error("D never got the card");
     await openCard(d, "img-card");
-    await waitWidth(d, 30000);
+    await waitWidth(d, 30000, replacementWidth);
     if ((await d.locator(".detail-edit").count()) !== 0) throw new Error("viewer has Edit");
     if ((await d.locator(".attachment-insert").count()) !== 0) throw new Error("viewer has Insert");
     if ((await d.locator(".attach-input").count()) !== 0) throw new Error("viewer has the file picker");
