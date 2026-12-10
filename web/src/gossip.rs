@@ -3770,12 +3770,7 @@ mod tests {
         forget_late(&topic);
     }
 
-    /// localStorage full: the compensating result is held (nothing lands or goes out) and the
-    /// stale store isn't reloaded over the newer in-memory marks; once it stores, it's released.
-    #[wasm_bindgen_test]
-    fn a_failed_marks_store_holds_the_compensation() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, from_b) = late_board(topic);
+    fn fill_late_test_storage() -> Vec<String> {
         let store = local_storage().unwrap();
         // Fill it to the last byte: chunks halve whenever one no longer fits.
         let mut fill = Vec::new();
@@ -3788,16 +3783,32 @@ mod tests {
                 size /= 2;
             }
         }
+        fill
+    }
+
+    /// localStorage full: only the compensating path is held; the stale store isn't reloaded
+    /// over the newer in-memory marks. Releasing it must land the latest edit, not the old result.
+    #[wasm_bindgen_test]
+    fn a_user_edit_survives_a_held_compensation() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (r, from_b) = late_board(topic);
+        let store = local_storage().unwrap();
+        let fill = fill_late_test_storage();
         let mut results = Vec::new();
         for m in from_b {
             results.extend(receive_tracked(topic, &r, m));
         }
         let still_full = !store_late(&topic, r.borrow().late_marks());
+        r.borrow_mut().local_text(LP, "hello world\nmy work\n");
+        let mut peer = riftpipe_core::sync::Syncer::new("another-card");
+        let other = receive_tracked(topic, &r, peer.local_text("other.md", "another card\n").unwrap());
         for key in &fill {
             store.remove_item(key).unwrap();
         }
         assert!(still_full, "the test filled localStorage");
-        assert!(results.is_empty(), "nothing lands while the marks can't be stored");
+        assert!(results.is_empty(), "the compensating path waits while its marks can't be stored");
+        assert!(other.into_iter().any(|a| matches!(a.change, Some(Change::Write { path, .. }) if path == "other.md")),
+            "an unrelated path does not wait");
         assert!(late_unsaved(&topic));
         assert!(load_late(&topic).marks[0].pending.is_empty(), "the store is stale");
         assert_eq!(r.borrow().late_marks().marks[0].pending.len(), 1);
@@ -3805,8 +3816,10 @@ mod tests {
         let hello = r.borrow().hello();
         let results = receive_tracked(topic, &r, hello);
         assert!(!late_unsaved(&topic));
-        assert_eq!(results.len(), 2, "the held result, then this one");
-        assert!(results[0].replies.iter().any(|m| matches!(m, SyncMsg::TextDelta { .. })));
+        assert!(results.iter().any(|a| matches!(&a.change, Some(Change::Write { path, bytes })
+            if path == LP && bytes == b"hello world\nmy work\n")), "release lands the latest edit");
+        assert!(results.iter().flat_map(|a| &a.replies).any(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == LP)),
+            "the compensation is released with its updated file");
         assert_eq!(load_late(&topic).marks[0].pending.len(), 1, "the in-memory marks were stored, not replaced");
         forget_late(&topic);
     }

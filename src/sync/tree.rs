@@ -5021,14 +5021,13 @@ mod tests {
         }
     }
 
-    /// `late.bin` can't be written (a directory sits at its path): the compensating merge lands
-    /// nowhere and its reply isn't sent until the marks save; then both go out.
-    #[test]
-    fn an_unsaved_late_mark_holds_the_compensation_back() {
+    fn board_with_blocked_late_marks(tag: &str) -> (TreePeer, PathBuf, TreePeer, PathBuf, PathBuf, PathBuf) {
         let copy = |m: &MeshMsg| -> MeshMsg { postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap() };
-        let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board("late-unsaved");
+        let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board(tag);
         let c_id = DeviceKey::from_seed(&[3u8; 32]).id();
-        let seed = founder.syncer.local_text("card.md", "hello world\n").unwrap();
+        let card = df.join("card.md");
+        std::fs::write(&card, "hello world\n").unwrap();
+        let seed = founder.local_change(&card, &df).unwrap();
         let s = founder.sign_mesh(seed).unwrap();
         member.authorize_and_apply(copy(&s), &dm);
         revokee.authorize_and_apply(s, &dc);
@@ -5040,6 +5039,14 @@ mod tests {
         let late_bin = df.join(SYNC_DIR).join(LATE_FILE);
         std::fs::remove_file(&late_bin).unwrap();
         std::fs::create_dir_all(late_bin.join("blocker")).unwrap();
+        (founder, df, member, dm, dc, late_bin)
+    }
+
+    /// `late.bin` can't be written (a directory sits at its path): the compensating merge lands
+    /// nowhere and its reply isn't sent until the marks save; then both go out.
+    #[test]
+    fn an_unsaved_late_mark_holds_the_compensation_back() {
+        let (mut founder, df, mut member, dm, dc, late_bin) = board_with_blocked_late_marks("late-unsaved");
         let record = record_path(&df.join(SYNC_DIR), "card.md");
         let record_before = std::fs::read(&record).ok();
         hello_round(&mut founder, &df, &mut member, &dm);
@@ -5053,6 +5060,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
         assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello world\n");
         assert_eq!(late_file(&df).marks.len(), 1);
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[test]
+    fn a_user_edit_survives_a_held_compensation() {
+        for scanned in [false, true] {
+            let (mut founder, df, mut member, dm, dc, late_bin) =
+                board_with_blocked_late_marks(if scanned { "late-edit-scanned" } else { "late-edit-on-disk" });
+            hello_round(&mut founder, &df, &mut member, &dm);
+            assert!(founder.late_unsaved);
+
+            let card = df.join("card.md");
+            std::fs::write(&card, "hello world\nmy work\n").unwrap();
+            if scanned {
+                founder.local_change(&card, &df);
+            }
+            std::fs::remove_dir_all(late_bin).unwrap();
+            hello_round(&mut founder, &df, &mut member, &dm);
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), "hello world\nmy work\n", "scanned={scanned}");
+            assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello world\nmy work\n");
+            for d in [&df, &dm, &dc] {
+                std::fs::remove_dir_all(d).ok();
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_compensation_does_not_block_another_path() {
+        let (mut founder, df, mut member, dm, dc, _) = board_with_blocked_late_marks("late-other-path");
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert!(founder.late_unsaved);
+        let msg = member.syncer.local_text("other.md", "another card\n").unwrap();
+        founder.authorize_and_apply(member.sign_mesh(msg).unwrap(), &df);
+        assert_eq!(std::fs::read_to_string(df.join("other.md")).unwrap(), "another card\n");
+        assert!(record_path(&df.join(SYNC_DIR), "other.md").is_file());
         for d in [&df, &dm, &dc] {
             std::fs::remove_dir_all(d).ok();
         }
