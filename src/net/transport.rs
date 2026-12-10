@@ -35,6 +35,17 @@ fn quic_config() -> QuicTransportConfig {
         .build()
 }
 
+/// Pin the native mesh's existing iroh default so its address lookup can use
+/// the same deadline: iroh 1.5's `QuicTransportConfigBuilder::new` leaves
+/// `noq_proto::TransportConfig::default().max_idle_timeout` at 30 seconds.
+pub(super) const MESH_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn mesh_quic_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_idle_timeout(Some(MESH_QUIC_IDLE_TIMEOUT.try_into().expect("valid mesh idle timeout")))
+        .build()
+}
+
 /// iroh's portmapper (UPnP / PCP / NAT-PMP probes of the gateway every ~20–26 s, 2–4 sockets
 /// each time) for every endpoint riftpipe binds: on by default, off with
 /// `RIFTPIPE_PORTMAPPER=off` (or `0`/`false`/`no`/`disabled`). A server install (a pod) has no

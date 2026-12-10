@@ -2052,72 +2052,82 @@ async fn late_relay_completes_the_original_quic_dial() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_later_quic_dial_refreshes_other_resolvers_when_no_board_relay_arrives() {
-    use futures_util::stream::{self, BoxStream, StreamExt};
-    use iroh::address_lookup::{AddressLookup, Error, Item, MemoryLookup};
+async fn both_mode_redial_refreshes_dns_while_a_board_backend_is_still_timing_out() {
+    use futures_util::{FutureExt, StreamExt};
+    use iroh::address_lookup::{AddressLookup, DnsAddressLookup, EndpointInfo, PkarrRelayClient};
+    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, PortmapperConfig};
     use riftpipe::net::mesh_address_lookup::MeshAddressLookup;
-    use std::sync::Arc;
-    use tokio::sync::Notify;
-
-    #[derive(Debug)]
-    struct ObserveLookupEnd(MeshAddressLookup, Arc<Notify>);
-
-    impl AddressLookup for ObserveLookupEnd {
-        fn resolve(&self, id: iroh::EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
-            let ended = self.1.clone();
-            let notify = stream::once(async move { ended.notify_one() })
-                .filter_map(|()| std::future::ready(None));
-            Some(self.0.resolve(id)?.chain(notify).boxed())
-        }
-    }
+    use riftpipe::net::rendezvous::{endpoint_builder, Rendezvous};
+    use tokio::time::{timeout, Instant};
 
     let host = RelayDialHost::start().await;
+    let healthy = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = DiscoveryConfig {
+        mode: DiscoveryMode::Both,
+        pkarr_relays: Some(vec![healthy.url().into(), format!("http://{}", blackhole.local_addr().unwrap())]),
+        ..Default::default()
+    };
+    let dns_origin = "dns.iroh.test".to_string();
+    let dns = iroh::test_utils::DnsPkarrServer::run_with_origin(dns_origin.clone()).await.unwrap();
     let board = MeshAddressLookup::default();
-    let producer = board.start_relay_updates();
-    let lookup_ended = Arc::new(Notify::new());
-    let other = MemoryLookup::new();
     let id = host.endpoint.id();
-    board.add_endpoint_addr(host.lan_addr());
-    let joiner = RelayDialHost::builder(host.relay_map.clone())
-        .address_lookup(ObserveLookupEnd(board, lookup_ended.clone()))
-        .address_lookup(other.clone())
+    board.add_endpoint_addr(host.lan_addr()); // Stale ticket, seeded before dialing just as in MeshConn.
+    let joiner = endpoint_builder(&cfg)
+        .relay_mode(iroh::RelayMode::Custom(host.relay_map.clone()))
+        .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        .portmapper_config(PortmapperConfig::Disabled)
+        .clear_address_lookup()
+        .address_lookup(DnsAddressLookup::builder(dns_origin).dns_resolver(dns.dns_resolver()))
+        .address_lookup(board.clone())
         .bind()
         .await
         .unwrap();
-    {
-        let mut first_dial = std::pin::pin!(joiner.connect(id, RELAY_DIAL_ALPN));
-        let mut packet = [0; 2048];
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                result = &mut first_dial => panic!("first dial unexpectedly finished: {result:?}"),
-                received = host.blackhole.recv_from(&mut packet) => received.expect("receive first dial packet"),
-            }
-        })
-        .await
-        .expect("first dial starts without a relay");
-    }
-    // End the quick-resolve phase without a relay. Wait for the original remote
-    // actor to consume the end of the lookup before requesting another dial.
-    drop(producer);
-    tokio::time::timeout(Duration::from_secs(5), lookup_ended.notified())
-        .await
-        .expect("the original remote actor drains the board lookup");
-    let info = joiner
-        .remote_info(id)
-        .await
-        .expect("original remote actor is still present");
-    assert!(
-        info.into_addrs().all(|a| !a.into_addr().is_relay()),
-        "no relay was learned"
-    );
-    other.add_endpoint_info(iroh::EndpointAddr::new(id).with_relay_url(host.relay_url.clone()));
+    let gossip = iroh_gossip::Gossip::builder().spawn(joiner.clone());
+    let secret = riftpipe_core::crypto::generate_secret();
+    let (sender, _receiver) = gossip.subscribe(riftpipe::sync::mesh::topic_of(&secret), vec![]).await.unwrap().split();
+    let _rendezvous = Rendezvous::spawn(joiner.clone(), board.clone(), sender, secret, &cfg).expect("both-mode board task");
 
-    let (connection, _accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+    let started = Instant::now();
+    let mut first_dial = std::pin::pin!(joiner.connect(id, RELAY_DIAL_ALPN));
+    let mut packet = [0; 2048];
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut first_dial => panic!("first dial unexpectedly finished: {result:?}"),
+            received = host.blackhole.recv_from(&mut packet) => received.expect("receive first dial packet"),
+        }
+    })
+    .await
+    .expect("first dial uses the stale ticket's LAN address");
+    let first_error = timeout(Duration::from_secs(36).saturating_sub(started.elapsed()), &mut first_dial)
+        .await
+        .expect("the QUIC handshake reaches its own idle timeout")
+        .expect_err("neither resolver could reach the host yet");
+    assert!(matches!(first_error, ConnectError::Connecting {
+        source: ConnectingError::ConnectionError { source: ConnectionError::TimedOut, .. }, ..
+    }), "unexpected first dial result: {first_error:?}");
+    eprintln!("stale-ticket QUIC dial timed out after {:?}", started.elapsed());
+
+    assert!(healthy.get(&board_key(&secret).public()).is_some(), "the healthy board backend is accepting puts");
+    assert!(joiner.remote_info(id).await.is_some(), "the original iroh remote actor is still present");
+    let mut probe = board.resolve(id).unwrap();
+    assert!(probe.next().await.is_some());
+    assert!(probe.next().now_or_never().is_none(), "a fresh lookup still sees the active quick-resolve phase");
+
+    // Only DNS has a working address, and only after the first dial timed out.
+    let info = EndpointInfo::from(iroh::EndpointAddr::new(id).with_relay_url(host.relay_url.clone()));
+    let announce = info.to_pkarr_signed_packet(host.endpoint.secret_key(), 30).unwrap();
+    PkarrRelayClient::new(dns.pkarr_url().clone(), joiner.tls_config().clone(), dns.dns_resolver())
+        .publish(&announce)
+        .await
+        .expect("publish the host relay for local DNS");
+    let (connection, _accepted) = timeout(Duration::from_secs(5), async {
         tokio::join!(joiner.connect(id, RELAY_DIAL_ALPN), host.accept())
     })
     .await
-    .expect("the later dial runs the other resolver and reaches the relay");
+    .expect("the next dial reruns DNS and reaches the relay without waiting for the board backend");
     assert_eq!(connection.expect("later dial succeeds").remote_id(), id);
+    eprintln!("DNS redial connected while board rendezvous was still active");
     joiner.close().await;
     host.endpoint.close().await;
 }

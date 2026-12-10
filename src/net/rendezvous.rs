@@ -74,6 +74,7 @@ pub fn endpoint_builder(cfg: &DiscoveryConfig) -> iroh::endpoint::Builder {
     super::transport::IrohNet::from_env()
         .builder(cfg.mode.uses_n0())
         .portmapper_config(super::transport::portmapper_config())
+        .transport_config(super::transport::mesh_quic_config())
 }
 
 /// The key the board record is signed and stored under (derived from the board
@@ -848,6 +849,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn third_quick_resolve_delivers_a_relay_after_slow_publish_verification() {
+        use crate::net::mesh_address_lookup::RELAY_UPDATE_HARD_CAP;
         use riftpipe_core::rendezvous::RESOLVE_UNDIALABLE_GAPS_MS;
         use tiny_http::{Method, Response, Server};
         use tokio::time::{sleep, timeout, Instant};
@@ -922,8 +924,10 @@ mod tests {
         let relay = timeout(Duration::from_secs(30), watch.next()).await.unwrap();
         assert_eq!(relay.expect("the original watch did not close before the third quick resolve").unwrap().into_endpoint_addr(), relayed);
         let former_deadline = Duration::from_millis(RESOLVE_UNDIALABLE_GAPS_MS.iter().sum::<u64>() + TICK_MS);
-        assert!(opened.elapsed() > former_deadline, "the third retry arrived after the former deadline");
-        eprintln!("the original lookup received the third-retry relay after {:?}", opened.elapsed());
+        let took = opened.elapsed();
+        assert!(took > former_deadline, "the third retry arrived after the former deadline");
+        assert!(took < RELAY_UPDATE_HARD_CAP, "the relay arrived within the dial's lookup cap");
+        eprintln!("the original lookup received the third-retry relay after {took:?}");
         assert!(timeout(Duration::from_secs(1), other_watch.next()).await.unwrap().is_none(), "the other watch ends when the quick-resolve phase ends");
         assert_eq!(lookup.resolve(other.id).unwrap().count().now_or_never(), Some(1));
         backend.await.unwrap();
