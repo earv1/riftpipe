@@ -64,6 +64,10 @@ Strictly one-directional; each layer only sees the seam below it. The `monitor/`
 sidecars (byte counters, in-memory resource report) and the `crdt/` shim are
 omitted — they hang off these layers without affecting the shape.
 
+In native tree sync, hard-linked cards are withheld while recovery holds exist,
+and otherwise behave as usual. A displaced projection's inode remains withheld
+until a sweep confirms it is no longer visible, even if only one link remains.
+
 ```mermaid
 flowchart TB
     APP["app/ — generic runnables<br/>host (static dir + SSE change events, `serve`) · signal relay"]

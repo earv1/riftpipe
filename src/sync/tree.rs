@@ -1673,7 +1673,7 @@ impl TreePeer {
             if self.text.follow_up.contains(path) {
                 // A metadata-only commit did not touch the file. Admit a recreation
                 // as a separate intent, without releasing this path between commits.
-                let (observed, base, differs) = self.text_observation(dir, path)?;
+                let (observed, base, differs) = self.text_observation(dir, path, true)?;
                 empty_over_tomb = observed.as_deref() == Some("") && self.syncer.is_tombstoned(path);
                 if differs && !empty_over_tomb {
                     let input = match observed.as_deref() {
@@ -1837,8 +1837,15 @@ impl TreePeer {
         }
     }
 
-    fn text_observation(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
-        let observed = recovery::observed_text(recovery::read_text(&recovery::tree_path(dir, path)?))?;
+    fn text_observation(&self, dir: &Path, path: &str, finishing: bool) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+        let current = self.syncer.current_path_write(path).change;
+        let checkout = match &current {
+            Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
+            _ => None,
+        };
+        let expected = checkout.filter(|_| finishing).and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let full = recovery::tree_path(dir, path)?;
+        let observed = recovery::observed_text(self.text.read_checkout_text(path, &full, expected))?;
         let base = self.syncer.committed_text_base(path);
         if base == VisibleBase::Missing && observed.as_deref() == Some("")
             && self.syncer.durable(path).is_none_or(|record| {
@@ -1847,11 +1854,6 @@ impl TreePeer {
         {
             return Ok((observed, VisibleBase::EmptyUntracked, false));
         }
-        let current = self.syncer.current_path_write(path).change;
-        let checkout = match &current {
-            Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
-            _ => None,
-        };
         let differs = observed.as_deref().map(str::as_bytes) != checkout;
         Ok((observed, base, differs))
     }
@@ -1879,7 +1881,7 @@ impl TreePeer {
         if self.draft_confirmed_delete(path, state)? {
             replies.extend(self.retry_text(dir, path, state)?);
         }
-        let (observed, mut base, differs) = self.text_observation(dir, path)?;
+        let (observed, mut base, differs) = self.text_observation(dir, path, false)?;
         if incoming_restore && observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
             // Don't submit an empty saved edit over an active tomb. Only a checked
             // metadata Restore can pass; it commits the absence before reobservation.
@@ -6377,7 +6379,7 @@ mod tests {
             assert!(!peer.syncer.is_tombstoned(path), "valid Restore must clear the tomb without admitting the empty save");
             assert!(!peer.text.blocks(path));
             assert!(peer.text.faults.remove(&(path.into(), Barrier::Project)), "metadata must not project the checkout");
-            assert_eq!(peer.text_observation(&d, path).unwrap().1, VisibleBase::EmptyUntracked);
+            assert_eq!(peer.text_observation(&d, path, false).unwrap().1, VisibleBase::EmptyUntracked);
             assert_eq!(std::fs::read(&card).unwrap(), b"");
             std::fs::remove_dir_all(&d).unwrap();
         }
@@ -6775,21 +6777,56 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
-    fn recovery_native_projection_hold_requires_more_than_inode_number() {
-        use std::os::unix::fs::MetadataExt;
+    fn recovery_native_displaced_inode_withholds_unrelated_hard_links_until_swept() {
         let d = crash_after_redo_finish_before_cut_reconciliation();
-        let alias = d.join("preview.bin");
-        std::fs::hard_link(d.join("card.md"), &alias).unwrap();
+        let displaced = d.join("preview.bin");
+        std::fs::hard_link(d.join("card.md"), &displaced).unwrap();
         let mut fresh = restart_founder(&d);
         assert!(fresh.text.blocks("preview.bin"));
-        // Model reuse deterministically: preserve dev/ino but replace the file's stamp.
-        let held = std::fs::metadata(&alias).unwrap();
-        std::fs::write(&alias, b"new unrelated file\n").unwrap();
-        let current = std::fs::metadata(&alias).unwrap();
-        assert_eq!((held.dev(), held.ino()), (current.dev(), current.ino()));
-        assert!(!fresh.local_changes(&alias, &d).is_empty(), "matching dev/ino alone must not suppress unrelated bytes");
+
+        for (path, alias) in [("other.md", "other-copy.md"), ("image.bin", "image-copy.bin")] {
+            let full = d.join(path);
+            std::fs::write(&full, "unrelated\n").unwrap();
+            std::fs::hard_link(&full, d.join(alias)).unwrap();
+            assert!(fresh.local_changes(&full, &d).is_empty(), "{path} must not be admitted");
+            assert!(fresh.publishable(lww(path, b"already collected")).is_none());
+            assert!(!record_path(&fresh.records_dir(&d), path).exists());
+        }
+        std::fs::remove_file(displaced).unwrap();
+        fresh.request_rescan();
+        let replies = fresh.periodic(&d);
+        for path in ["other.md", "other-copy.md", "image.bin", "image-copy.bin"] {
+            assert!(replies.iter().any(|m| m.path() == Some(path)), "{path} must resume after the sweep");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_truncate_save_does_not_release_a_projection_alias() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let card = d.join("card.md");
+        let alias = d.join("preview.bin");
+        let edited = "world\nfirst save\n";
+        std::fs::hard_link(&card, &alias).unwrap();
+        std::fs::write(&card, edited).unwrap(); // ordinary truncate-save changes both names
+        let mut fresh = restart_founder(&d);
+        assert!(!fresh.full_state().iter().any(|msg| msg.path() == Some("preview.bin")),
+            "a truncate-save must not let an uncompensated projection seed an LWW alias");
+        assert!(fresh.local_changes(&alias, &d).is_empty());
+        assert!(fresh.text.blocks("card.md"), "the linked edit is not a new saved snapshot");
+
+        // A later rename save detaches the user's edit. The old alias is now
+        // single-linked, but still names the unreconciled projection inode.
+        let save = d.join(".editor-save");
+        std::fs::write(&save, edited).unwrap();
+        std::fs::rename(save, &card).unwrap();
+        fresh.retry_tick(&d, None);
+        assert_eq!(assert_text_record(&d, &[]), "hello world\nfirst save\n");
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), edited);
+        assert!(fresh.text.blocks("preview.bin"));
+        assert!(fresh.local_changes(&alias, &d).is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
 }

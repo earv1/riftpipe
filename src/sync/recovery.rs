@@ -15,8 +15,8 @@ pub(super) const RECOVERY_FILE: &str = "recovery.bin";
 const LOCK_FILE: &str = "late.lock";
 const CUT_RECONCILIATION_FILE: &str = "cut-reconciliation.bin";
 const CUT_RECONCILIATION_V1: &str = "riftpipe-native-cut-reconciliation-v1";
-const CUT_RECONCILIATION_V2: &str = "riftpipe-native-cut-reconciliation-v2";
-const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v3";
+const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v2";
+const CUT_RECONCILIATION_STAMPED: &str = "riftpipe-native-cut-reconciliation-v3";
 
 pub(super) fn storage_error(error: impl Into<String>) -> io::Error {
     io::Error::other(error.into())
@@ -118,9 +118,6 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
 struct FileIdentity {
     dev: u64,
     ino: u64,
-    // Older journals recorded only dev/ino. Retain these conservatively until
-    // absence is proven; a stamp cannot be reconstructed after inode reuse.
-    stamp: Option<(u64, i64, i64)>, // size, mtime seconds, mtime nanoseconds
 }
 
 impl FileIdentity {
@@ -128,7 +125,7 @@ impl FileIdentity {
     fn of(meta: &fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         meta.is_file().then(|| Self {
-            dev: meta.dev(), ino: meta.ino(), stamp: Some((meta.size(), meta.mtime(), meta.mtime_nsec())),
+            dev: meta.dev(), ino: meta.ino(),
         })
     }
 
@@ -138,12 +135,16 @@ impl FileIdentity {
     fn at(path: &Path) -> Option<Self> {
         Self::of(&fs::metadata(path).ok()?)
     }
-
-    fn matches(&self, current: Self) -> bool {
-        self.dev == current.dev && self.ino == current.ino
-            && (self.stamp.is_none() || self.stamp == current.stamp)
-    }
 }
+
+#[cfg(unix)]
+fn has_hard_links(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn has_hard_links(_: &fs::Metadata) -> bool { false }
 
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CheckoutHold {
@@ -165,8 +166,22 @@ impl CheckoutHolds {
         self.0.values().any(|hold| !hold.pending)
     }
 
+    fn has_projections(&self) -> bool {
+        self.0.values().any(|hold| !hold.projections.is_empty())
+    }
+
     fn contains_inode(&self, inode: FileIdentity) -> bool {
-        self.0.values().any(|hold| hold.projections.iter().any(|held| held.matches(inode)))
+        self.0.values().any(|hold| hold.projections.contains(&inode))
+    }
+
+    fn blocks_file(&self, meta: &fs::Metadata) -> bool {
+        has_hard_links(meta) || FileIdentity::of(meta).is_some_and(|id| self.contains_inode(id))
+    }
+
+    fn aliases_projection(&self, path: &str, meta: &fs::Metadata) -> bool {
+        FileIdentity::of(meta).is_some_and(|id| self.0.iter().any(|(name, hold)| {
+            (name != path || !hold.pending) && hold.projections.contains(&id)
+        }))
     }
 }
 
@@ -178,18 +193,24 @@ fn decode_checkout_holds(bytes: &[u8]) -> io::Result<CheckoutHolds> {
             return Ok(holds);
         }
     }
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct LegacyHold {
-        pending: bool,
-        projections: BTreeSet<(u64, u64)>,
+    #[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+    struct StampedIdentity {
+        dev: u64,
+        ino: u64,
+        stamp: Option<(u64, i64, i64)>,
     }
-    if let Ok((CUT_RECONCILIATION_V2, holds)) = postcard::from_bytes::<(&str, BTreeMap<String, LegacyHold>)>(bytes) {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct StampedHold {
+        pending: bool,
+        projections: BTreeSet<StampedIdentity>,
+    }
+    if let Ok((CUT_RECONCILIATION_STAMPED, holds)) = postcard::from_bytes::<(&str, BTreeMap<String, StampedHold>)>(bytes) {
         if holds.iter().all(|(path, hold)| valid_text_path(path) && (hold.pending || !hold.projections.is_empty()))
-            && postcard::to_allocvec(&(CUT_RECONCILIATION_V2, &holds)).expect("encode legacy inode holds") == bytes
+            && postcard::to_allocvec(&(CUT_RECONCILIATION_STAMPED, &holds)).expect("encode stamped inode holds") == bytes
         {
             return Ok(CheckoutHolds(holds.into_iter().map(|(path, hold)| (path, CheckoutHold {
                 pending: hold.pending,
-                projections: hold.projections.into_iter().map(|(dev, ino)| FileIdentity { dev, ino, stamp: None }).collect(),
+                projections: hold.projections.into_iter().map(|id| FileIdentity { dev: id.dev, ino: id.ino }).collect(),
             })).collect()));
         }
     }
@@ -234,7 +255,7 @@ fn find_visible_projections(dir: &Path, missing: &mut BTreeSet<FileIdentity>) ->
         } else if kind.is_file() || kind.is_symlink() {
             match fs::metadata(entry.path()) {
                 Ok(meta) => {
-                    if let Some(inode) = FileIdentity::of(&meta) { missing.retain(|held| !held.matches(inode)); }
+                    if let Some(inode) = FileIdentity::of(&meta) { missing.remove(&inode); }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -486,17 +507,18 @@ impl TextRecovery {
         }
         self.held_paths().any(|held| {
             same_folded_path(path, held) || root.is_some_and(|root| checkout_alias(root, path, held))
-        }) || (!self.checkout_holds.0.is_empty() && root.and_then(|root| FileIdentity::at(&root.join(path)))
-            .is_some_and(|id| self.checkout_holds.contains_inode(id)))
+        }) || (self.checkout_holds.has_projections() && root.and_then(|root| fs::metadata(root.join(path)).ok())
+            .is_some_and(|meta| self.checkout_holds.blocks_file(&meta)))
     }
 
     pub(super) fn read_unheld_file(&self, root: &Path, full: &Path) -> io::Result<Vec<u8>> {
         use std::io::Read;
         let mut held = self.held_paths().peekable();
-        if held.peek().is_none() && self.checkout_holds.0.is_empty() { return fs::read(full); }
+        let has_projections = self.checkout_holds.has_projections();
+        if held.peek().is_none() && !has_projections { return fs::read(full); }
         let mut file = File::open(full)?;
         let meta = file.metadata()?;
-        if FileIdentity::of(&meta).is_some_and(|id| self.checkout_holds.contains_inode(id))
+        if (has_projections && self.checkout_holds.blocks_file(&meta))
             || held.any(|name| same_checkout_file(&meta, &root.join(name)))
         {
             return Err(storage_error("file aliases a checkout held for recovery"));
@@ -512,11 +534,29 @@ impl TextRecovery {
     }
 
     pub(super) fn held_projection_alias(&self, root: &Path, path: &str) -> bool {
-        !self.checkout_holds.0.is_empty() && safe_alias_path(path) && FileIdentity::at(&root.join(path)).is_some_and(|id| {
-            // The pending canonical path must be allowed to drive its own recovery.
-            self.checkout_holds.0.iter().any(|(name, hold)| {
-                (name != path || !hold.pending) && hold.projections.iter().any(|held| held.matches(id))
-            })
+        if !self.checkout_holds.has_projections() || !safe_alias_path(path) { return false; }
+        let Ok(meta) = fs::metadata(root.join(path)) else { return false };
+        has_hard_links(&meta) || self.checkout_holds.aliases_projection(path, &meta)
+    }
+
+    pub(super) fn read_checkout_text(&self, path: &str, full: &Path, expected: Option<&str>) -> Lookup<String> {
+        use std::io::Read;
+        if !self.checkout_holds.has_projections() { return read_text(full); }
+        read_checked(full, |full| {
+            let mut file = File::open(full)?;
+            let meta = file.metadata()?;
+            if self.checkout_holds.aliases_projection(path, &meta) {
+                return Err(storage_error("file aliases a checkout held for recovery"));
+            }
+            let linked = has_hard_links(&meta);
+            let held_error = || storage_error("hard-linked checkout is held for recovery");
+            if linked && expected.is_none() { return Err(held_error()); }
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            // Redo may verify an exact base, but must not turn changed linked
+            // bytes into a new local edit while a projection identity is held.
+            if linked && Some(text.as_str()) != expected { return Err(held_error()); }
+            Ok(text)
         })
     }
 
@@ -532,10 +572,10 @@ impl TextRecovery {
         let mut holds = self.checkout_holds.clone();
         let Some(hold) = holds.0.get_mut(path) else { return Ok(()) };
         hold.pending = false;
-        // The reconciled checkout can be published. A displaced projection still
-        // visible at another name must stay held independently of the checkout path.
+        // The final reconciled projection is not displaced. For every other
+        // projection, only a checked sweep can prove its inode is no longer visible.
         if let Some(current) = FileIdentity::at(&root.join(path)) {
-            hold.projections.retain(|held| !held.matches(current));
+            hold.projections.remove(&current);
         }
         let mut missing = hold.projections.clone();
         if find_visible_projections(root, &mut missing).is_ok() {
@@ -571,6 +611,9 @@ impl TextRecovery {
         } else {
             write_private(&file, &postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &holds))
                 .expect("encode checkout holds"))?;
+        }
+        if self.checkout_holds.has_projections() && !holds.has_projections() {
+            self.releases += 1; // re-advertise unchanged paths that were withheld
         }
         self.checkout_holds = holds;
         Ok(())
@@ -608,8 +651,9 @@ impl TextRecovery {
                     ready = Some((stage, witness, before));
                 }
             }
-            let observe = |confirmed: bool, before: &Option<String>| -> io::Result<Lookup<String>> {
-                let observed = read_text(full);
+            let observe = |recovery: &Self, before: &Option<String>| -> io::Result<Lookup<String>> {
+                let observed = recovery.read_checkout_text(path, full, before.as_deref());
+                let confirmed = recovery.confirmed_missing.contains(path);
                 if matches!(observed, Lookup::Missing) && before.is_some() && !confirmed {
                     return Err(storage_error("waiting for a second observation of the missing checkout"));
                 }
@@ -619,7 +663,7 @@ impl TextRecovery {
             if matches!(effect, TextEffect::CheckBefore) {
                 let p = intent.phase().projection().ok_or_else(|| storage_error("missing staged projection"))?;
                 let before = intent.checkout(p.before(), p.candidate()).map_err(storage_error)?;
-                let checked = observe(self.confirmed_missing.contains(path), &before)?;
+                let checked = observe(self, &before)?;
                 effect = next_text_effect(Some(&intent), record.clone(), None, Some((&checked, fence)));
                 observation = Some(checked);
             }
@@ -636,7 +680,7 @@ impl TextRecovery {
                         observation
                     } else {
                         let before = intent.checkout(intent.initial_visible(), intent.initial()).map_err(storage_error)?;
-                        observe(self.confirmed_missing.contains(path), &before)?
+                        observe(self, &before)?
                     };
                     let staged = stage_text(&intent, observation, rand::random(), writer).map_err(storage_error)?;
                     if let Some(old) = previous {
@@ -682,7 +726,7 @@ impl TextRecovery {
                             fs::rename(save, full)?;
                         }
                     }
-                    let observed = observe(self.confirmed_missing.contains(path), &before)?;
+                    let observed = observe(self, &before)?;
                     if observed_text(observed)? != before {
                         state.reset_ready(path, intent.id(), p.id(), witness).map_err(storage_error)?;
                         save(records, state)?;
