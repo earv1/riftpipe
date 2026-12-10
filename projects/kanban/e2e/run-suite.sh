@@ -4,6 +4,8 @@
 #             deploy/ci/quarantine.txt, $SMOKE_JOBS (default 6) at a time against one `vite preview` of the ALREADY BUILT
 #             projects/kanban/dist (deploy/ci/gate.sh builds it). A failed spec is retried once; passing then
 #             makes it "flaky" (the gate passes and prints it: quarantine it).
+#             The gate runs it under deploy/ci/hermetic-net.sh (local relays: docs/ci.md → Hermetic network).
+#             SMOKE_ONLY="<spec> …" runs just those specs instead of smoke.txt (by-hand checks).
 #   periodic  every run-*.sh test script (not run-repeat.sh, run-shot-card-modal.sh), one at a time, no retries; builds the native binary, the wasm and the bundle once and runs the scripts with E2E_PREBUILT=1 (timeout 900 s each). A failed build is the row "build fail".
 # Writes <out dir>/<spec>.log (and <spec>.retry.log) and <out dir>/results.tsv: name<TAB>pass|fail|flaky<TAB>seconds.
 # Exit 0 = no "fail" row. Port: $SMOKE_PORT (default 8390).
@@ -40,7 +42,7 @@ smoke() {
     case "$s" in ''|'#'*) continue ;; esac
     if printf '%s\n' "$QUARANTINED" | grep -qxF "$s"; then echo "skip $s (quarantined)"; continue; fi
     specs+=("$s")
-  done <"$E2E/smoke.txt"
+  done < <(if [ -n "${SMOKE_ONLY:-}" ]; then printf '%s\n' $SMOKE_ONLY; else cat "$E2E/smoke.txt"; fi)
   export -f run_spec; export E2E OUT SMOKE_PORT
   printf '%s\n' "${specs[@]}" | xargs -P "${SMOKE_JOBS:-6}" -I{} bash -c 'secs=$(run_spec "$1" "$OUT/$1.log"); printf "%s\t%s\n" "$?" "$secs" >"$OUT/$1.first"' _ {}
   local fail=0 rc secs

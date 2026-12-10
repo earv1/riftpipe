@@ -4,8 +4,7 @@
 // after a drag-select), Enter on it edits, an empty one offers "Add a description…", the
 // sanitiser keeps only the task checkbox input, and a tile shows staleness from the card's
 // newest event (none in the Done column).
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+import { launchBrowser, openBoard } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8173";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -26,7 +25,7 @@ const step = async (name, fn) => {
   }
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const p = await context.newPage();

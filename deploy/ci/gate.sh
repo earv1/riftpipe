@@ -5,10 +5,10 @@
 #   rust     cargo nextest, profile gate (1 retry, 6 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run); runs under deploy/ci/hermetic-net.sh
 #   web      kanban wasm (--no-opt + cached wasm-opt) → vite bundle → deno tests + check
 #   release  the native release binary (own target dir, /cache/target-release) and `cargo check` of web/ for wasm32
-#   smoke    the smoke e2e specs (run-suite.sh smoke) against the web lane's bundle
+#   smoke    the smoke e2e specs (run-suite.sh smoke) against the web lane's bundle, under deploy/ci/hermetic-net.sh
 # rust, web and release run in parallel; smoke starts once web has passed and release is done, so the browsers
 # don't share the CPU with the release compile (it timed specs out). Measurement knobs, for the A/B still to be
-# rerun on a quiet hal: GATE_SMOKE_AFTER=web|release (default)|rust-built|rust picks what smoke also waits for;
+# rerun on a quiet hal: GATE_SMOKE_AFTER=release (default)|rust-built|rust picks what smoke also waits for (always release at least: its local pkarr relay is the release binary);
 # GATE_NICE=1 runs the cargo compiles under `nice -n 10`; SMOKE_JOBS (run-suite.sh, default 6) sets spec parallelism.
 # GATE_NETLOG=1 also lists the container's off-machine TCP connections for the whole run (deploy/ci/netlog.py) at the end.
 # Progress and results go to stderr. With --artifacts, a passing gate writes a tar of what the runtime image needs to
@@ -44,7 +44,7 @@ lane_release() {
   ( cd web && $NICE cargo check --target wasm32-unknown-unknown --tests )
 }
 lane_smoke() {
-  projects/kanban/e2e/run-suite.sh smoke "$LOGS/smoke"
+  deploy/ci/hermetic-net.sh "$RELEASE_TARGET/release/riftpipe" projects/kanban/e2e/run-suite.sh smoke "$LOGS/smoke"
 }
 NICE="${GATE_NICE:+nice -n 10}"
 mark() { echo "$1 $((SECONDS - T0))" >>"$LOGS/timeline"; }
@@ -65,9 +65,9 @@ run_lane web & WEB=$!
 run_lane release & RELEASE=$!
 wait "$WEB"
 case "${GATE_SMOKE_AFTER:-release}" in
-  release) wait "$RELEASE" ;;
   rust-built) wait "$RELEASE"; while ! grep -q '^rust-\(built\|end\) ' "$LOGS/timeline"; do sleep 1; done ;;
   rust) wait "$RELEASE" "$RUST" ;;
+  *) wait "$RELEASE" ;;
 esac
 rc=1; [ -f "$LOGS/web.status" ] && read -r rc _ <"$LOGS/web.status"
 if [ "$rc" = 0 ]; then run_lane smoke; else echo "skip 0" >"$LOGS/smoke.status"; echo "[gate] smoke: skipped (the web lane failed)"; fi
