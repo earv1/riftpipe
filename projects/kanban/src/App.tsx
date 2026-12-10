@@ -1488,9 +1488,17 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     const title = text().trim();
     const t = target();
     if (!title || t === null) return; // All view: the required <select> blocks this anyway
-    // The new card arrives via SSE; no manual refresh needed.
-    await measured("add:total", () => addCard(t, props.col, title));
+    // The new card arrives via the reload its files' changes start. The box clears now, not once
+    // addCard resolves: the card shows as soon as its card.md is reread, before addCard writes
+    // row.toml and logs the event, and a title typed in that time mustn't be wiped. On a failure
+    // the title comes back, unless something new was typed.
     setText("");
+    try {
+      await measured("add:total", () => addCard(t, props.col, title));
+    } catch (err) {
+      if (text() === "") setText(title);
+      throw err;
+    }
   };
 
   return (
