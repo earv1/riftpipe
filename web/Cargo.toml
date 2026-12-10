@@ -45,6 +45,7 @@ features = [
     "RtcSessionDescription",
     "RtcSessionDescriptionInit",
     "RtcIceGatheringState",
+    "BroadcastChannel",
     "MessageEvent",
     "Event",
     # console.warn for dropped/oversized mesh broadcasts

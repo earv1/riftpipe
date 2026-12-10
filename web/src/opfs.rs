@@ -10,7 +10,9 @@
 //! tabs. The path API ([`read_path`] / [`write_path`] / [`list_path`]) addresses
 //! the active board's tree.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
+
+use crate::recovery::{with_recovery_lock, TextInput, TextOutcome};
 
 use riftpipe_core::recovery::{valid_text_path, Lookup};
 use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
@@ -127,6 +129,12 @@ async fn write_and_close(w: &FileSystemWritableFileStream, bytes: &[u8], fail_cl
     }
     JsFuture::from(w.close()).await?;
     Ok(())
+}
+
+/// The older raw helpers skip empty components. A path cannot use that
+/// spelling to bypass the text fence (e.g. `card.md/` aliases `card.md`).
+pub(crate) fn addresses_text(path: &str) -> bool {
+    is_text_path(path.trim_end_matches('/'))
 }
 
 /// Write bytes to a path like `notes/<id>/doc.md` on the active board's tree,
@@ -728,6 +736,38 @@ async fn drain_writes() {
             next
         });
         let Some(((topic, path), w)) = next else { break };
+        if addresses_text(&path) {
+            // Pair/link keeps its file-first behavior, but never touches a mesh
+            // intent's file or record. Mesh text does not use this queue.
+            let device = crate::tree_sync::load_or_create_device().id();
+            let result = with_recovery_lock(topic, move |lock| async move {
+                lock.require_unreserved_text(device, &path).await?;
+                match w.file {
+                    Some(FileOp::Write(bytes)) => write_path_in(&topic, &path, &bytes).await?,
+                    Some(FileOp::Remove) => { remove_path_in(&topic, &path).await?; }
+                    None => {}
+                }
+                match w.record {
+                    Some(RecordOp::Write(bytes)) => {
+                        let record: DurablePath = postcard::from_bytes(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                        write_record_checked(&topic, &record).await?;
+                    }
+                    Some(RecordOp::Remove) => {
+                        let root = board_root(&topic).await?;
+                        if let Ok(dir) = subdir(&root, SYNC_DIR, false).await {
+                            JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&path)))).await?;
+                        }
+                    }
+                    None => {}
+                }
+                Ok(w.after)
+            }).await;
+            match result {
+                Ok(after) => for f in after { f(); },
+                Err(e) => web_sys::console::warn_1(&e),
+            }
+            continue;
+        }
         let mut record = w.record;
         match &w.file {
             Some(FileOp::Write(bytes)) => {
@@ -887,7 +927,12 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
         }
     }
     let now = js_sys::Date::now() as u64;
+    let mut text_paths = BTreeSet::new();
     for (path, bytes) in tree_files(root.clone()).await {
+        if is_text_path(&path) {
+            text_paths.insert(path);
+            continue;
+        }
         if is_wal_path(&path) {
             if recs.remove(&path).is_some() {
                 queue_record_removal(topic, path.clone());
@@ -906,9 +951,7 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
                 }
             }
             Some(Restored::Unusable) | None => {
-                if is_text_path(&path) {
-                    let _ = syncer.local_text(&path, &String::from_utf8_lossy(&bytes));
-                } else if riftpipe_core::sync::is_image_path(&path) {
+                if riftpipe_core::sync::is_image_path(&path) {
                     let _ = syncer.local_image(&path, &bytes);
                 } else {
                     let _ = syncer.local_lww(&path, bytes, now);
@@ -924,6 +967,10 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
     rest.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, rec) in rest {
+        if is_text_path(&path) {
+            text_paths.insert(path);
+            continue;
+        }
         if is_wal_path(&path) {
             queue_record_removal(topic, path);
             continue;
@@ -942,7 +989,59 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
         }
     }
     writes_settled(topic, None).await;
+    let device = crate::tree_sync::load_or_create_device().id();
+    let pending = with_recovery_lock(topic, move |lock| async move {
+        let state = lock.load_or_new(device).await?;
+        clear_recovery_record_temps(&topic).await?;
+        Ok(state.text_intents().keys().cloned().collect::<BTreeSet<_>>())
+    }).await;
+    match pending {
+        Ok(paths) => {
+            text_paths.retain(|path| !paths.contains(path));
+            for path in paths.into_iter().chain(text_paths) {
+                restore_text_path(topic, &mut syncer, path).await;
+            }
+        }
+        Err(e) => web_sys::console::warn_1(&e),
+    }
     syncer
+}
+
+pub(crate) async fn restore_text_path(topic: [u8; 32], syncer: &mut Syncer, path: String) {
+    let device = crate::tree_sync::load_or_create_device().id();
+    let writer = syncer.agent().to_owned();
+    let outcome = with_recovery_lock(topic, move |lock| async move {
+        Ok(lock.resume_text_locked(device, &writer, &path, TextInput::Scan, false).await)
+    }).await;
+    match outcome {
+        Ok(TextOutcome::Committed { record, .. } | TextOutcome::NoChange { record: Some(record), .. }) => {
+            if let Err(e) = syncer.import_committed_text(&record) {
+                web_sys::console::warn_1(&JsValue::from_str(e));
+            }
+        }
+        Ok(TextOutcome::Blocked(e)) => web_sys::console::warn_1(&e.into()),
+        Ok(TextOutcome::NoChange { record: None, .. }) => {}
+        Err(e) => web_sys::console::warn_1(&e),
+    }
+}
+
+/// Find live text paths without opening (or importing) their bytes. Known
+/// tombstones and journal paths come from the caller's cache and ledger.
+pub(crate) async fn recovery_text_paths(topic: [u8; 32]) -> Result<BTreeSet<String>, JsValue> {
+    let mut paths = BTreeSet::new();
+    let mut stack = vec![(board_root(&topic).await?, String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for name in list(&dir).await {
+            if name.starts_with('.') { continue; }
+            let path = format!("{prefix}{name}");
+            if let Ok(sub) = subdir(&dir, &name, false).await {
+                stack.push((sub, format!("{path}/")));
+            } else if valid_text_path(&path) {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Every syncable file under `root` as `(path, bytes)`. Iterative DFS (a name is
@@ -997,7 +1096,7 @@ async fn legacy_root_entries(root: &FileSystemDirectoryHandle) -> Vec<String> {
 pub async fn adopt_legacy_root(into: &[u8; 32]) -> bool {
     let (Ok(root), Ok(dest)) = (opfs_root().await, board_root(into).await) else { return false };
     let names = legacy_root_entries(&root).await;
-    move_entries(&root, names, &dest).await
+    move_entries(&root, names, &dest, Some(*into)).await
 }
 
 /// Where a pre-scoping root tree goes when it can't safely be adopted by a
@@ -1018,7 +1117,7 @@ pub async fn quarantine_legacy_root() -> bool {
     let Ok(root) = opfs_root().await else { return false };
     let Ok(dest) = subdir(&root, LEGACY_QUARANTINE_DIR, true).await else { return false };
     let names = legacy_root_entries(&root).await;
-    move_entries(&root, names, &dest).await
+    move_entries(&root, names, &dest, None).await
 }
 
 /// Every file kept in [`LEGACY_QUARANTINE_DIR`], as sorted `/`-separated paths
@@ -1045,6 +1144,23 @@ pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<
     let Ok(q) = subdir(&opfs_root().await?, LEGACY_QUARANTINE_DIR, false).await else { return Ok(None) };
     let Some(text) = read_path_under(&q, path).await else { return Ok(None) };
     writes_settled(*topic, Some(path)).await;
+    if addresses_text(path) {
+        let (topic, path) = (*topic, path.to_owned());
+        let device = crate::tree_sync::load_or_create_device().id();
+        return with_recovery_lock(topic, move |lock| async move {
+            if active_board() != topic { return Ok(None); }
+            lock.require_unreserved_text(device, &path).await?;
+            match read_text_path_checked(&topic, &path).await {
+                Lookup::Missing => {}
+                Lookup::Found(_) => return Ok(None),
+                Lookup::Unreadable(e) => return Err(e.into()),
+            }
+            if active_board() != topic { return Ok(None); }
+            write_text_path_checked(&topic, &path, &text).await?;
+            remove_path_under(&q, &path).await?;
+            Ok(Some(text))
+        }).await;
+    }
     if active_board() != *topic || file_still_there(topic, path).await {
         return Ok(None);
     }
@@ -1058,7 +1174,7 @@ pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<
 /// its copy was written; dot-prefixed and non-UTF-8 files are left where they
 /// are; a directory is then removed only if it ended up empty (non-recursive —
 /// a failure just leaves it). Returns whether any file moved.
-async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest: &FileSystemDirectoryHandle) -> bool {
+async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest: &FileSystemDirectoryHandle, board: Option<[u8; 32]>) -> bool {
     let mut moved = false;
     // (parent, name) of every directory visited, parents before children.
     let mut dirs: Vec<(FileSystemDirectoryHandle, String)> = Vec::new();
@@ -1070,8 +1186,16 @@ async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest:
             }
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             if let Some(text) = read_text(&dir, &name).await {
-                if write_path_under(dest, &path, text.as_bytes()).await.is_ok()
-                    && JsFuture::from(dir.remove_entry(&name)).await.is_ok()
+                let result = if let (Some(topic), true) = (board, is_text_path(&path)) {
+                    let device = crate::tree_sync::load_or_create_device().id();
+                    with_recovery_lock(topic, move |lock| async move {
+                        lock.require_unreserved_text(device, &path).await?;
+                        write_text_path_checked(&topic, &path, &text).await
+                    }).await
+                } else {
+                    write_path_under(dest, &path, text.as_bytes()).await
+                };
+                if result.is_ok() && JsFuture::from(dir.remove_entry(&name)).await.is_ok()
                 {
                     moved = true;
                 }

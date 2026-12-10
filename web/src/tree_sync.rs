@@ -33,10 +33,11 @@ pub async fn connect_and_sync(
     on_change: js_sys::Function,
 ) -> Result<(), JsValue> {
     let link = crate::connect_via_signaling(&ws_url, &room).await?;
+    crate::gossip::clear_active();
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
-    SYNC.with(|c| *c.borrow_mut() = Some(TreeSync::new(link, opfs_on_merged(on_change, board))));
+    SYNC.with(|c| *c.borrow_mut() = Some(TreeSync::new(link, opfs_on_merged(on_change, board, false))));
     wasm_bindgen_futures::spawn_local(crate::opfs::prime_all(board));
     Ok(())
 }
@@ -49,7 +50,7 @@ pub type OnChange = Rc<dyn Fn(Change)>;
 /// removes the peer-deleted one, fires a per-path `riftpipe:file-changed` event (the
 /// file API's `watch`), and nudges the UI to refetch via the legacy `on_change`
 /// callback.
-fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
+fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], mesh: bool) -> OnChange {
     let on_change = Rc::new(on_change);
     Rc::new(move |change: Change| {
         let cb = on_change.clone();
@@ -77,18 +78,23 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
                     ));
                     return;
                 }
+                if mesh && riftpipe_core::sync::is_text_path(&path) {
+                    after(); // Mesh text is already projected and committed.
+                    return;
+                }
                 // Queued (not spawned) so the path's record, queued right after by the
                 // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
                 crate::opfs::queue_merged_file(board, path, bytes, after);
             }
             Change::Remove { path } => {
                 let p = path.clone();
-                // Queued like a write: the file goes before its tombstone record.
-                crate::opfs::queue_removed_file(board, path, move || {
+                let after = move || {
                     crate::events::log_delete(&p);
                     dispatch_file_changed(&p);
                     let _ = cb.call0(&JsValue::NULL);
-                });
+                };
+                if mesh && riftpipe_core::sync::is_text_path(&path) { after(); }
+                else { crate::opfs::queue_removed_file(board, path, after); }
             }
         }
     })
@@ -162,6 +168,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
 
     // Tear down any prior mesh session. The endpoint is reused (never rebound).
     crate::gossip::clear_active();
+    SYNC.with(|c| c.borrow_mut().take());
 
     // Parse an incoming link into (board secret, host address). We host when
     // there's no link, OR the link is our OWN (its address is us — a reloaded
@@ -186,7 +193,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
-    let on_merged = opfs_on_merged(on_change, topic);
+    let on_merged = opfs_on_merged(on_change, topic, true);
     let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::device_gossip_agent(&load_or_create_device())).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
@@ -550,7 +557,7 @@ thread_local! {
 /// Restoring a session's Syncer reads the tree, but a write landing after that read and before
 /// the session goes live (e.g. a file the app creates while connecting) would otherwise never
 /// reach the Syncer, so peers would never be sent it.
-fn note_unsent(path: &str) {
+pub(crate) fn note_unsent(path: &str) {
     if crate::gossip::is_active() || SYNC.with(|c| c.borrow().is_some()) {
         return;
     }
@@ -579,15 +586,17 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer) {
         }
         paths.sort();
         for path in paths {
+            if riftpipe_core::sync::is_text_path(&path) {
+                crate::opfs::restore_text_path(topic, syncer, path).await;
+                continue;
+            }
             crate::opfs::writes_settled(topic, Some(&path)).await;
             let bytes = crate::opfs::read_path_bytes_under(&root, &path).await;
             let exists = bytes.is_some() || crate::opfs::file_exists_in(&root, &path).await;
             let held = syncer.durable(&path).map(|d| d.disk);
             match bytes {
                 Some(b) if held != Some(*blake3::hash(&b).as_bytes()) => {
-                    if riftpipe_core::sync::is_text_path(&path) {
-                        let _ = syncer.local_text(&path, &String::from_utf8_lossy(&b));
-                    } else if riftpipe_core::sync::is_image_path(&path) {
+                    if riftpipe_core::sync::is_image_path(&path) {
                         let _ = syncer.local_image(&path, &b);
                     } else {
                         let _ = syncer.local_lww(&path, b.clone(), js_sys::Date::now() as u64);
@@ -822,7 +831,7 @@ pub(crate) fn is_tombstoned(path: &str) -> Option<bool> {
 }
 
 /// Whether a signaling-link session ([`connect_and_sync`]) is up.
-fn link_sync_up() -> bool {
+pub(crate) fn link_sync_up() -> bool {
     SYNC.with(|c| c.borrow().is_some())
 }
 

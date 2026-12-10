@@ -248,12 +248,13 @@ use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthRese
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
-use riftpipe_core::provenance::{LateMark, LateMarks};
-use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
-use crate::recovery::{with_recovery_lock, RecoveryLock};
+use riftpipe_core::recovery::{AdmissionSource, Lookup, RecoveryState, RevokeIntent};
+use crate::recovery::{with_recovery_lock, RecoveryLock, TextInput};
+mod text_recovery;
+use text_recovery::{MeshText, Publish};
 use std::{cell::RefCell, rc::{Rc, Weak}};
 use wasm_bindgen::JsValue;
-use riftpipe_core::sync::{Applied, Change, SyncMsg};
+use riftpipe_core::sync::SyncMsg;
 
 /// localStorage key prefix: `riftpipe:trust:v2:<hex topic>` = `hex(postcard(Vec<TrustEntry>))`.
 /// One entry per board, so opening another board never overwrites (or unlocks)
@@ -276,6 +277,7 @@ const EPOCH_STORE_PREFIX: &str = "riftpipe:epochs:";
 #[derive(Default)]
 struct Accepted {
     apply: Vec<SyncMsg>,
+    text_sources: std::collections::BTreeMap<usize, AdmissionSource>,
     /// Read requests from a reader that may not write: answered via Syncer::receive_untrusted_read, never applied.
     read_only: Vec<SyncMsg>,
     send: Vec<MeshMsg>,
@@ -284,6 +286,8 @@ struct Accepted {
 
 impl Accepted {
     fn merge(&mut self, o: Accepted) {
+        let offset = self.apply.len();
+        self.text_sources.extend(o.text_sources.into_iter().map(|(i, source)| (i + offset, source)));
         self.apply.extend(o.apply);
         self.read_only.extend(o.read_only);
         self.send.extend(o.send);
@@ -750,17 +754,22 @@ impl Auth {
     /// (`AccessMode::admit`): into `acc.apply`, into `acc.read_only`, or dropped. A
     /// signed write whose signature doesn't verify is dropped.
     fn admit_into(&self, gm: MeshMsg, acc: &mut Accepted) {
-        let (msg, writer) = match gm {
-            MeshMsg::Sync(s) => (s, Writer::Unsigned),
+        let (msg, writer, source) = match gm {
+            MeshMsg::Sync(s) => (s, Writer::Unsigned, AdmissionSource::Unattributed),
             MeshMsg::SignedSync(sw) => {
                 let Some(author) = sw.author_verified() else { return };
                 let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) })
+                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) }, AdmissionSource::VerifiedSigner(author))
             }
             _ => return,
         };
         match self.mode().admit(&msg, writer) {
-            Admit::Apply => acc.apply.push(msg),
+            Admit::Apply => {
+                if text_recovery::mutation_path(&msg).is_some() {
+                    acc.text_sources.insert(acc.apply.len(), source);
+                }
+                acc.apply.push(msg);
+            }
             Admit::ReadOnly => acc.read_only.push(msg),
             Admit::Drop => {}
         }
@@ -1026,25 +1035,7 @@ async fn load_trust_locked(lock: &RecoveryLock, topic: [u8; 32], device: [u8; 32
     }
     // Notification mirror only. Rewriting the same value sends no storage event.
     store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
-    mirror_settled_legacy_cuts(topic, &state);
     Ok(state)
-}
-
-// Transitional bridge, only until browser text has switched to the v2 executor.
-// Preserve a v1 watermark for the same cut; don't import v1 into authoritative state.
-fn mirror_settled_legacy_cuts(topic: [u8; 32], state: &RecoveryState) {
-    let mut marks = load_late(&topic);
-    marks.marks.retain(|m| state.cuts().contains_key(&m.device));
-    for (device, active) in state.cuts() {
-        if marks.marks.iter().any(|m| m.device == *device) { continue; }
-        marks.marks.push(LateMark {
-            device: *device,
-            held: active.cut.paths.iter().map(|(p, c)| (p.clone(), c.ends.clone())).collect(),
-            origins: active.cut.paths.iter().map(|(p, c)| (p.clone(), c.origin.clone())).collect(),
-            pending: Vec::new(),
-        });
-    }
-    store_late(&topic, &marks);
 }
 
 enum TrustAction {
@@ -1146,7 +1137,6 @@ async fn update_trust_locked(
                 Ok(s.clone())
             }).await?;
             store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
-            mirror_settled_legacy_cuts(topic, &state);
         }
     }
     if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
@@ -1157,6 +1147,7 @@ async fn update_trust_locked(
     Ok((ok, acc))
 }
 
+#[cfg(test)]
 async fn trust_action(
     topic: [u8; 32], au: Rc<RefCell<Auth>>, sy: Rc<SyncerCell>, session: Weak<()>, action: TrustAction,
 ) -> Result<(bool, Accepted), JsValue> {
@@ -1199,178 +1190,7 @@ fn trust_store_key(topic: &[u8; 32]) -> String {
     format!("{TRUST_STORE_PREFIX}{}", hex32(topic))
 }
 
-/// localStorage key prefix: `riftpipe:late:v1:<hex topic>` = `hex(LateMarks::encode())`, the
-/// revoker's late marks for the board (plan-provenance.md), shared by every tab of this device.
-const LATE_STORE_PREFIX: &str = "riftpipe:late:v1:";
-
-fn late_store_key(topic: &[u8; 32]) -> String {
-    format!("{LATE_STORE_PREFIX}{}", hex32(topic))
-}
-
-/// The board's stored late marks; the default if absent or undecodable.
-pub(crate) fn load_late(topic: &[u8; 32]) -> LateMarks {
-    let Some(hex) = local_storage().and_then(|s| s.get_item(&late_store_key(topic)).ok().flatten()) else {
-        return LateMarks::default();
-    };
-    let bytes: Vec<u8> = (0..hex.len() / 2)
-        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-        .collect();
-    LateMarks::decode(&bytes).unwrap_or_default()
-}
-
-/// Persist the board's late marks. `false` if localStorage refused (quota) or is missing.
-pub(crate) fn store_late(topic: &[u8; 32], marks: &LateMarks) -> bool {
-    let Some(store) = local_storage() else { return false };
-    let hex: String = marks.encode().iter().map(|b| format!("{b:02x}")).collect();
-    store.set_item(&late_store_key(topic), &hex).is_ok()
-}
-
-type SyncerCell = std::cell::RefCell<riftpipe_core::sync::Syncer>;
-type HeldText = std::collections::BTreeMap<String, Option<riftpipe_core::sync::TextEditBase>>;
-
-thread_local! {
-    /// Boards whose syncer's late marks changed but couldn't be stored; never reload the stale store over them.
-    static LATE_UNSAVED: std::cell::RefCell<std::collections::HashSet<[u8; 32]>> = Default::default();
-    // The store snapshot the syncer edited; use it to retry just these edits, not replace the store.
-    static LATE_BASE: std::cell::RefCell<std::collections::HashMap<[u8; 32], LateMarks>> = Default::default();
-    /// Per board: only paths whose compensation couldn't land while the marks were unsaved.
-    static LATE_HELD: std::cell::RefCell<std::collections::HashMap<[u8; 32], HeldText>> = Default::default();
-}
-
-fn late_unsaved(topic: &[u8; 32]) -> bool {
-    LATE_UNSAVED.with(|u| u.borrow().contains(topic))
-}
-
-fn late_write_held(topic: [u8; 32], path: &str) -> bool {
-    LATE_HELD.with(|h| h.borrow().get(&topic).is_some_and(|paths| paths.contains_key(path)))
-}
-
-fn hold_late_write(topic: [u8; 32], path: String, base: Option<riftpipe_core::sync::TextEditBase>) {
-    LATE_HELD.with(|h| {
-        h.borrow_mut().entry(topic).or_default().entry(path).or_insert(base);
-    });
-}
-
-fn edit_held_text(topic: [u8; 32], sy: &SyncerCell, path: &str, content: &str) -> bool {
-    LATE_HELD.with(|h| {
-        let mut h = h.borrow_mut();
-        let Some(base) = h.get_mut(&topic).and_then(|paths| paths.get_mut(path)) else { return false };
-        let mut sy = sy.borrow_mut();
-        if !base.as_mut().is_some_and(|base| sy.edit_held_text(path, content, base)) {
-            sy.local_text(path, content);
-        }
-        true
-    })
-}
-
-fn late_write_blocked(topic: [u8; 32], sy: &riftpipe_core::sync::Syncer, path: &str) -> bool {
-    late_write_held(topic, path) || sy.has_pending_compensation(path)
-}
-
-fn publishable_full_state(topic: [u8; 32], sy: &riftpipe_core::sync::Syncer) -> Vec<SyncMsg> {
-    sy.full_state().into_iter().filter(|m| m.path().is_none_or(|p| !late_write_blocked(topic, sy, p))).collect()
-}
-
-fn load_late_into(topic: [u8; 32], sy: &mut riftpipe_core::sync::Syncer) {
-    let base = load_late(&topic);
-    sy.set_late_marks(base.clone());
-    LATE_BASE.with(|b| b.borrow_mut().insert(topic, base));
-}
-
-fn merge_late_retry(base: &LateMarks, changed: &LateMarks, mut stored: LateMarks) -> LateMarks {
-    // These removals came from authorization, so also remove a mark a sibling updated.
-    stored.marks.retain(|current| {
-        !base.marks.iter().any(|m| m.device == current.device)
-            || changed.marks.iter().any(|m| m.device == current.device)
-    });
-    for mark in &changed.marks {
-        let before = base.marks.iter().find(|m| m.device == mark.device);
-        if before == Some(mark) {
-            continue;
-        }
-        let current = stored.marks.iter_mut().find(|m| m.device == mark.device);
-        match (before, current) {
-            (None, None) => stored.marks.push(mark.clone()),
-            (Some(before), Some(current)) if before == current => *current = mark.clone(),
-            // Keep a sibling's snapshot or re-grant rather than overwriting it with a stale mark.
-            _ => {}
-        }
-    }
-    stored
-}
-
-/// Store the syncer's late marks if they changed (or a past store failed). `false` while unsaved.
-fn persist_late(topic: [u8; 32], sy: &SyncerCell) -> bool {
-    if sy.borrow_mut().take_late_dirty() {
-        LATE_UNSAVED.with(|u| u.borrow_mut().insert(topic));
-    }
-    if !late_unsaved(&topic) {
-        return true;
-    }
-    let stored = load_late(&topic);
-    let merged = LATE_BASE.with(|b| {
-        let mut b = b.borrow_mut();
-        let base = b.entry(topic).or_insert_with(|| stored.clone());
-        merge_late_retry(base, sy.borrow().late_marks(), stored)
-    });
-    if store_late(&topic, &merged) {
-        sy.borrow_mut().set_late_marks(merged.clone());
-        LATE_BASE.with(|b| b.borrow_mut().insert(topic, merged));
-        LATE_UNSAVED.with(|u| u.borrow_mut().remove(&topic));
-        return true;
-    }
-    web_sys::console::warn_1(
-        &"riftpipe: couldn't store the late-edit marks — holding the affected text writes".into(),
-    );
-    false
-}
-
-/// Load the stored marks into the compensator's syncer — unless they're unsaved here (the
-/// in-memory marks are newer than the store then).
-fn reload_late(topic: [u8; 32], sy: &SyncerCell) {
-    if sy.borrow().is_compensator() && !late_unsaved(&topic) {
-        load_late_into(topic, &mut sy.borrow_mut());
-    }
-}
-
-/// A pending (not yet durable) compensation of what `a` saves: its path. Its replies must wait
-/// until the record write lands ([`send_when_landed`]).
-fn compensation_pending(sy: &SyncerCell, a: &Applied) -> Option<String> {
-    let path = a.save.as_ref()?;
-    sy.borrow().has_pending_compensation(path).then(|| path.clone())
-}
-
-/// Once `path`'s queued file + record writes on board `topic` have landed: drop the pending
-/// compensations its record holds, store the marks, then queue `msgs` (if the write is still
-/// stuck, nothing is sent: anti-entropy carries the compensation later).
-fn send_when_landed(
-    topic: [u8; 32],
-    sy: std::rc::Rc<SyncerCell>,
-    out: Option<Out>,
-    path: String,
-    msgs: Vec<(Option<String>, MeshMsg)>,
-) {
-    wasm_bindgen_futures::spawn_local(async move {
-        crate::opfs::writes_settled(topic, Some(&path)).await;
-        if crate::opfs::write_queued(topic, &path) {
-            web_sys::console::warn_1(&format!("riftpipe: {path} is still being written — compensation not sent yet").into());
-            return;
-        }
-        if let Some(rec) = crate::opfs::read_record(&topic, &path).await {
-            sy.borrow_mut().late_record_saved(&rec);
-        }
-        persist_late(topic, &sy);
-        if late_write_blocked(topic, &sy.borrow(), &path) {
-            hold_late_write(topic, path.clone(), None);
-            return;
-        }
-        if let Some(out) = out {
-            for (key, m) in &msgs {
-                out.push(Scope::Swarm, key.clone(), m);
-            }
-        }
-    });
-}
+type SyncerCell = RefCell<riftpipe_core::sync::Syncer>;
 
 thread_local! {
     /// Per board: `false` = this tab asked for the compensator Web Lock, `true` = holds it.
@@ -1558,7 +1378,8 @@ pub struct GossipTreeSync {
     /// incoming writes.
     auth: std::rc::Rc<std::cell::RefCell<Auth>>,
     session: Rc<()>,
-    on_merged: crate::tree_sync::OnChange,
+    text: Rc<MeshText>,
+    _recovery_wake: Option<crate::recovery::WakeListener>,
     /// Feeds sibling tabs' persisted trust/epoch changes into `auth`.
     _storage: Option<StorageListener>,
     /// The page's endpoint this sync's topic is subscribed on (kept bound past it).
@@ -1625,20 +1446,6 @@ impl Drop for WindowListener {
     }
 }
 
-/// Persist `path`'s durable record for board `topic` after a merge — call right
-/// after `on_merged` (which queues the file op), so the record is written after it.
-/// No state left for the path (the syncer holds nothing): its record is removed.
-fn save_record(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, path: &str) {
-    if riftpipe_core::sync::is_wal_path(path) {
-        return; // a `.wal` file is its own durable state
-    }
-    let rec = sy.borrow().durable(path);
-    match rec {
-        Some(rec) => crate::opfs::queue_record(topic, &rec),
-        None => crate::opfs::queue_record_removal(topic, path.to_string()),
-    }
-}
-
 /// Persist `path`'s durable record after a LOCAL write of `written` (the app wrote
 /// the file, then pushed) — before the broadcast.
 fn save_local_record(
@@ -1658,161 +1465,6 @@ fn save_local_delete_record(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_co
     if let Some(rec) = sy.borrow().durable(path) {
         crate::opfs::queue_local_delete_record(topic, &rec);
     }
-}
-
-/// Land what receive produced: the change first (queued file op), then its record.
-fn land(
-    topic: [u8; 32],
-    sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>,
-    on_merged: &dyn Fn(Change),
-    a: Applied,
-) -> Vec<SyncMsg> {
-    if let Some(Change::Write { path, bytes }) = &a.change {
-        let pending = sy.borrow().has_pending_compensation(path);
-        if pending {
-            if crate::opfs::write_queued(topic, path) {
-                // Don't replace the fingerprint for a file whose write is still in flight.
-                hold_late_write(topic, path.clone(), None);
-                return Vec::new();
-            }
-            sy.borrow_mut().prepare_compensation_write(path, bytes);
-            if !persist_late(topic, sy) {
-                hold_late_write(topic, path.clone(), None);
-                return Vec::new();
-            }
-        }
-    }
-    if let Some(c) = a.change {
-        on_merged(c);
-    }
-    if let Some(p) = &a.save {
-        save_record(topic, sy, p);
-    }
-    a.replies
-}
-
-/// Hold only paths with an unsaved compensation. Once the marks store, materialize those
-/// paths from the current syncer, not from a merge result that may predate a user edit.
-fn receive_tracked(topic: [u8; 32], sy: &SyncerCell, msg: SyncMsg) -> Vec<Applied> {
-    reload_late(topic, sy);
-    let base = msg.path().and_then(|path| {
-        let s = sy.borrow();
-        s.is_compensator().then(|| s.text_edit_base(path)).flatten()
-    });
-    let mut a = sy.borrow_mut().receive(msg);
-    if let Some(path) = a.save.as_ref().filter(|p| sy.borrow().has_pending_compensation(p) && crate::opfs::write_queued(topic, p)) {
-        hold_late_write(topic, path.clone(), base);
-        persist_late(topic, sy);
-        return Vec::new();
-    }
-    if !persist_late(topic, sy) {
-        if let Some(path) = a.save.as_ref().filter(|p| late_write_held(topic, p) || sy.borrow().has_pending_compensation(p)) {
-            hold_late_write(topic, path.clone(), base);
-            return Vec::new();
-        }
-        a.replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
-        return vec![a];
-    }
-    let held = LATE_HELD.with(|h| {
-        let mut h = h.borrow_mut();
-        let Some(paths) = h.get_mut(&topic) else { return Vec::new() };
-        let ready: Vec<_> = paths.keys().filter(|path| !crate::opfs::write_queued(topic, path)).cloned().collect();
-        for path in &ready { paths.remove(path); }
-        ready
-    });
-    let mut out: Vec<_> = held.iter().map(|path| sy.borrow().current_text_write(path)).collect();
-    if a.save.as_ref().is_none_or(|path| !held.contains(path) && !late_write_held(topic, path)) {
-        a.replies.retain(|m| m.path().is_none_or(|p| {
-            !held.iter().any(|path| path == p) && (a.save.as_deref() == Some(p) || !late_write_blocked(topic, &sy.borrow(), p))
-        }));
-        out.push(a);
-    }
-    out
-}
-
-/// A trust change may have re-granted a revoked device: drop its marks (store + compensator).
-#[cfg(test)]
-fn retain_late_marks(topic: [u8; 32], sy: &SyncerCell, au: &std::cell::RefCell<Auth>) {
-    if !late_unsaved(&topic) {
-        load_late_into(topic, &mut sy.borrow_mut());
-    }
-    let a = au.borrow();
-    sy.borrow_mut().retain_late(|d| a.trust.is_authorized(d));
-    drop(a);
-    persist_late(topic, sy);
-}
-
-/// We signed a revoke of `device`: snapshot what this tab holds of it into the board's marks
-/// (the store's, or — unsaved here — the compensator's own) and store them.
-#[cfg(test)]
-fn mark_revoked_in_store(topic: [u8; 32], sy: &SyncerCell, device: [u8; 32]) {
-    if !late_unsaved(&topic) {
-        load_late_into(topic, &mut sy.borrow_mut());
-    }
-    sy.borrow_mut().mark_revoked(device);
-    persist_late(topic, sy);
-}
-
-/// Land each receive result, then sign its replies and hand them to `send` — or, for a
-/// compensation not yet durable, queue them once its write lands ([`send_when_landed`]).
-fn land_all(
-    topic: [u8; 32],
-    sy: &std::rc::Rc<SyncerCell>,
-    au: &std::cell::RefCell<Auth>,
-    on_merged: &dyn Fn(Change),
-    out: &Out,
-    results: Vec<Applied>,
-    mut send: impl FnMut(Option<String>, MeshMsg),
-) {
-    for a in results {
-        let hold = compensation_pending(sy, &a);
-        let replies = land(topic, sy, on_merged, a);
-        let signed: Vec<(Option<String>, MeshMsg)> = {
-            let a = au.borrow();
-            replies.into_iter().filter_map(|r| { let key = coalesce_key(&r); a.sign(r).map(|m| (key, m)) }).collect()
-        };
-        match hold {
-            Some(path) => send_when_landed(topic, sy.clone(), Some(out.clone()), path, signed),
-            None => {
-                for (key, m) in signed {
-                    send(key, m);
-                }
-            }
-        }
-    }
-}
-
-/// Act on auth output produced outside the receive loop: apply its content
-/// (firing `on_merged`), then queue its messages, the replies, and (if asked)
-/// our full state — all signed/sealed, in order.
-fn apply_and_broadcast(
-    topic: [u8; 32],
-    acc: Accepted,
-    sy: &std::rc::Rc<SyncerCell>,
-    au: &std::cell::RefCell<Auth>,
-    on_merged: &dyn Fn(Change),
-    out: &Out,
-) {
-    let mut msgs = acc.send;
-    let defer = au.borrow().view_only();
-    sy.borrow_mut().set_defer_conflicts(defer);
-    for msg in acc.apply {
-        let results = receive_tracked(topic, sy, msg);
-        land_all(topic, sy, au, on_merged, out, results, |_, m| msgs.push(m));
-    }
-    // A reader's request: answered, never trusted (see `Syncer::receive_untrusted_read`).
-    for msg in acc.read_only {
-        let mut replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
-        replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
-        let a = au.borrow();
-        msgs.extend(replies.into_iter().filter_map(|r| a.sign(r)));
-    }
-    if acc.send_full_state {
-        let full = publishable_full_state(topic, &sy.borrow());
-        let a = au.borrow();
-        msgs.extend(full.into_iter().filter_map(|m| a.sign(m)));
-    }
-    out.swarm_all(msgs);
 }
 
 /// The sync's one outbound queue (see `core::outqueue`) + the drain task's wakeup.
@@ -1972,54 +1624,6 @@ pub(crate) fn device_gossip_agent(device: &riftpipe_core::identity::DeviceKey) -
     riftpipe_core::provenance::device_agent(&device.id(), crate::tree_sync::random_u64())
 }
 
-async fn begin_compensating(
-    topic: [u8; 32], sy: &std::rc::Rc<SyncerCell>, on_merged: &dyn Fn(Change), grant: LateLockGrant,
-) {
-    let mut checked = std::collections::HashSet::new();
-    let mut restored = Vec::new();
-    if grant == LateLockGrant::AfterWait {
-        let paths: std::collections::BTreeSet<_> = load_late(&topic).marks.into_iter()
-            .flat_map(|mark| mark.pending.into_iter().map(|p| p.path)).collect();
-        for path in paths {
-            crate::opfs::writes_settled(topic, Some(&path)).await;
-            let Some(rec) = crate::opfs::read_record(&topic, &path).await else { continue };
-            let bytes = crate::opfs::read_path_bytes_in(&topic, &path).await;
-            let agent = format!("{}~opfs-{}", sy.borrow().agent(), crate::tree_sync::random_u64());
-            let mut disk = riftpipe_core::sync::Syncer::new(&agent);
-            if matches!(disk.restore(rec, bytes.as_deref(), js_sys::Date::now() as u64), riftpipe_core::sync::Restored::Unusable) {
-                continue;
-            }
-            checked.insert(path);
-            restored.extend(disk.full_state());
-        }
-    }
-    let writes = {
-        let mut s = sy.borrow_mut();
-        load_late_into(topic, &mut s);
-        for msg in restored {
-            s.receive(msg);
-        }
-        s.set_compensator(true);
-        match grant {
-            LateLockGrant::Free => s.settle_late(),
-            LateLockGrant::AfterWait => s.settle_late_after_takeover(&checked),
-        }
-        s.compensate_all()
-    };
-    if !persist_late(topic, sy) {
-        for write in writes {
-            hold_late_write(topic, write.path, Some(write.base));
-        }
-        return;
-    }
-    for riftpipe_core::sync::CompensatedText { path, bytes, .. } in writes {
-        let _ = land(topic, sy, on_merged, Applied {
-            change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path.clone()),
-        });
-        send_when_landed(topic, sy.clone(), None, path, Vec::new());
-    }
-}
-
 impl GossipTreeSync {
     pub fn new(
         mesh: Mesh,
@@ -2037,18 +1641,8 @@ impl GossipTreeSync {
         let routing = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
         let topic = auth.topic;
-        let on_merged_storage = on_merged.clone();
-        let on_merged_session = on_merged.clone();
         let auth = Rc::new(RefCell::new(auth));
         let session = Rc::new(());
-        let recv_session = Rc::downgrade(&session);
-        {
-            let (sy, on_merged, topic) = (syncer.clone(), on_merged.clone(), topic);
-            wasm_bindgen_futures::spawn_local(async move {
-                let Some(grant) = acquire_late_lock(topic).await else { return };
-                begin_compensating(topic, &sy, &*on_merged, grant).await;
-            });
-        }
         mark_claimed_if_due(&auth, topic);
         let status = Rc::new(RefCell::new((LinkState::Waiting, 0usize)));
         let (net_tx, mut net_rx) = futures_channel::mpsc::unbounded::<bool>();
@@ -2073,21 +1667,34 @@ impl GossipTreeSync {
         spawn_drain(sender.clone(), cipher.clone(), queue.clone(), wake_rx);
         let out = Out { q: queue, wake: wake_tx };
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), out.clone(), on_merged));
+        let (recovery_tx, mut recovery_rx) = futures_channel::mpsc::channel(1);
+        {
+            let mut wake = recovery_tx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if acquire_late_lock(topic).await.is_some() { let _ = wake.try_send(true); }
+            });
+        }
+        let recovery_wake = crate::recovery::WakeListener::new(topic, {
+            let mut wake = recovery_tx.clone();
+            move || { let _ = wake.try_send(false); }
+        });
 
-        let (sy, nb, rt, vs, snd, cph, au, st, ot, ms) = (
+        let (sy, nb, rt, vs, snd, cph, st, ot, ms, lane) = (
             syncer.clone(),
             neighbors.clone(),
             routing.clone(),
             versions.clone(),
             sender.clone(),
             cipher.clone(),
-            auth.clone(),
             status.clone(),
             out.clone(),
             stats.clone(),
+            text.clone(),
         );
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
+            lane.clone().retry(true).await;
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
@@ -2133,6 +1740,7 @@ impl GossipTreeSync {
                 Stop,
                 Tick,
                 Ae,
+                Recovery(bool),
                 Net(Option<bool>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
@@ -2142,12 +1750,19 @@ impl GossipTreeSync {
                     _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
+                    r = recovery_rx.next() => Wake::Recovery(r.unwrap_or(false)),
                     n = net_rx.next() => Wake::Net(n),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
                     Wake::Stop => break,
+                    Wake::Recovery(cleanup) => {
+                        lane.clone().retry(cleanup).await;
+                        ae.on_loss(js_sys::Date::now() as u64);
+                        continue;
+                    }
                     Wake::Tick => {
+                        lane.clone().retry(false).await;
                         let now = js_sys::Date::now() as u64;
                         if online && rejoin.due(now) {
                             if let Some(r) = &rendezvous {
@@ -2196,18 +1811,11 @@ impl GossipTreeSync {
                             seen_shed = shed;
                             ae.on_loss(now);
                         }
-                        let Ok((_, acc)) = trust_action(topic, au.clone(), sy.clone(), recv_session.clone(), TrustAction::Refresh).await else { continue };
-                        if recv_session.strong_count() == 0 { break; }
-                        apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
-                        // Neighbors-only, or swarm-wide once a neighbor stayed
-                        // silent (see `AE_ESCALATE_AFTER`).
                         if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            let hello = sy.borrow().hello();
-                            let mm = au.borrow().sign(hello);
-                            if let Some(mm) = mm {
-                                out.push(scope, None, &mm);
+                            if lane.clone().process(TrustAction::Refresh, None, None, Publish::Hello(scope)).await.is_err() {
+                                ae.on_loss(now);
                             }
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
@@ -2269,76 +1877,16 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                let Ok((_, mut acc)) = trust_action(topic, au.clone(), sy.clone(), recv_session.clone(), action).await else { continue };
-                                if recv_session.strong_count() == 0 { break; }
-                                if let Some(other) = other { acc.merge(au.borrow_mut().accept(other)); }
-                                mark_claimed_if_due(&au, topic);
-                                for m in &acc.send {
-                                    out.swarm(m);
-                                }
-                                // View-only: a doc seeded here must never win an origin conflict.
-                                let defer = au.borrow().view_only();
-                                sy.borrow_mut().set_defer_conflicts(defer);
-                                for msg in acc.apply {
-                                    // An applied Hello feeds anti-entropy: does the
-                                    // sender agree with us, or must one side catch up?
-                                    // Only a Hello straight from its sender says how
-                                    // that neighbor compares to us: a relayed (swarm)
-                                    // one names the relayer in `delivered_from`.
-                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct);
-                                    if let Some(c) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, c);
-                                    }
-                                    // Every reply goes swarm-wide — a Hello's too (see
-                                    // `SyncMsg::Hello`: a neighbors-only reply can miss
-                                    // a requester gossip holds as lazy).
-                                    let results = receive_tracked(topic, &sy, msg);
-                                    // A reply `Lww` is keyed: the same current-state
-                                    // reply to several Hellos collapses while queued.
-                                    land_all(topic, &sy, &au, &*on_merged, &out, results, |key, mm| {
-                                        out.push(Scope::Swarm, key, &mm)
-                                    });
-                                }
-                                // A link-holder's read request on a Viewer board: answered
-                                // without trusting what it claims to hold. It still feeds
-                                // anti-entropy, so a reader neighbor counts as answered.
-                                let view_only = au.borrow().view_only();
-                                for msg in acc.read_only {
-                                    let cmp = sy.borrow().compare_hello(&msg).filter(|_| direct).and_then(|c| c.from_reader(view_only));
-                                    if let Some(c) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, c);
-                                    }
-                                    let mut replies = sy.borrow_mut().receive_untrusted_read(msg).replies;
-                                    replies.retain(|m| m.path().is_none_or(|p| !late_write_blocked(topic, &sy.borrow(), p)));
-                                    for r in replies {
-                                        let key = coalesce_key(&r);
-                                        let mm = au.borrow().sign(r);
-                                        if let Some(mm) = mm {
-                                            out.push(Scope::Swarm, key, &mm);
-                                        }
-                                    }
-                                }
-                                if acc.send_full_state {
-                                    let full = publishable_full_state(topic, &sy.borrow());
-                                    for msg in full {
-                                        let key = coalesce_key(&msg);
-                                        let mm = au.borrow().sign(msg);
-                                        if let Some(mm) = mm {
-                                            out.push(Scope::Swarm, key, &mm);
-                                        }
-                                    }
+                                let publish = if matches!(other, Some(MeshMsg::Sync(_))) { Publish::DirectUnsigned } else { Publish::None };
+                                let Ok((_, comparisons)) = lane.clone().process(action, other, direct.then_some(from), publish).await else { continue };
+                                for cmp in comparisons {
+                                    ae.on_hello(js_sys::Date::now() as u64, from, cmp);
                                 }
                             }
                         }
                     }
                     Event::NeighborUp(id) => {
-                        let Ok((_, acc)) = trust_action(topic, au.clone(), sy.clone(), recv_session.clone(), TrustAction::Refresh).await else { continue };
-                        if recv_session.strong_count() == 0 { break; }
-                        apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
-                        let batch = neighbor_up_catchup(&au.borrow(), &sy.borrow(), my_id);
-                        for (scope, key, m) in batch {
-                            out.push(scope, key, &m);
-                        }
+                        if lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await.is_err() { continue; }
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
@@ -2401,20 +1949,11 @@ impl GossipTreeSync {
         // localStorage; their `storage` events feed them in here. Weak refs:
         // the listener must not keep a torn-down sync alive.
         let storage = {
-            let (wsy, wau) = (Rc::downgrade(&syncer), Rc::downgrade(&auth));
-            let (out, on_merged, session) = (out.clone(), on_merged_storage, Rc::downgrade(&session));
+            let mut wake = recovery_tx;
             StorageListener::add(move |ev: web_sys::StorageEvent| {
                 let Some(key) = ev.key() else { return };
                 if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
-                let (Some(sy), Some(au)) = (wsy.upgrade(), wau.upgrade()) else { return };
-                let (out, on_merged, session) = (out.clone(), on_merged.clone(), session.clone());
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok((_, acc)) = trust_action(topic, au.clone(), sy.clone(), session.clone(), TrustAction::Refresh).await {
-                        if session.strong_count() == 0 { return; }
-                        mark_claimed_if_due(&au, topic);
-                        apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
-                    }
-                });
+                let _ = wake.try_send(false);
             })
         };
 
@@ -2428,7 +1967,8 @@ impl GossipTreeSync {
             versions,
             auth,
             session,
-            on_merged: on_merged_session,
+            text,
+            _recovery_wake: recovery_wake,
             _storage: storage,
             _node: node,
             _stop: stop_tx,
@@ -2439,19 +1979,10 @@ impl GossipTreeSync {
     }
 
     pub fn push_text(&self, path: &str, content: &str) {
-        if edit_held_text(self.topic, &self.syncer, path, content) {
-            return; // The app's file is already saved. Release will write and send the current text.
-        }
-        let msg = self.syncer.borrow_mut().local_text(path, content);
-        if let Some(msg) = msg {
-            save_local_record(self.topic, &self.syncer, path, content.as_bytes());
-            let mm = self.auth.borrow().sign(msg);
-            if self.syncer.borrow().has_pending_compensation(path) {
-                send_when_landed(self.topic, self.syncer.clone(), Some(self.out.clone()), path.to_owned(), mm.into_iter().map(|m| (None, m)).collect());
-            } else if let Some(mm) = mm {
-                self.out.swarm(&mm);
-            }
-        }
+        let (lane, path, content) = (self.text.clone(), path.to_owned(), content.to_owned());
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = lane.produce(path, TextInput::Save(content)).await;
+        });
     }
 
     /// A local `.png` write: its changed tiles, swarm-wide, one message per ~1 MiB patch. A
@@ -2540,22 +2071,19 @@ impl GossipTreeSync {
     /// Tombstone `path` (the app already removed the file) and broadcast its `Delete`
     /// swarm-wide, like any local edit.
     pub fn push_delete(&self, path: &str) {
-        let msg = self.syncer.borrow_mut().local_delete(path);
-        if late_write_held(self.topic, path) {
-            return;
-        }
-        if let Some(msg) = msg {
-            save_local_delete_record(self.topic, &self.syncer, path);
+        if riftpipe_core::sync::is_text_path(path) {
+            let (lane, path) = (self.text.clone(), path.to_owned());
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = lane.produce(path, TextInput::Remove).await;
+            });
+        } else {
+            let msg = self.syncer.borrow_mut().local_delete(path);
+            let Some(msg) = msg else { return };
             let key = coalesce_key(&msg);
-            let mm = self.auth.borrow().sign(msg);
-            if self.syncer.borrow().has_pending_compensation(path) {
-                send_when_landed(self.topic, self.syncer.clone(), Some(self.out.clone()), path.to_owned(), mm.into_iter().map(|m| (key.clone(), m)).collect());
-            } else if let Some(mm) = mm {
-                self.out.push(Scope::Swarm, key, &mm);
-            }
+            save_local_delete_record(self.topic, &self.syncer, path);
+            if let Some(mm) = self.auth.borrow().sign(msg) { self.out.push(Scope::Swarm, key, &mm); }
         }
     }
-
 
     /// Ask to become a writer on a locked board — broadcast a join request
     /// signed with display name `name`, so the owner sees it and can approve.
@@ -2818,13 +2346,18 @@ pub(crate) fn active_session() -> Weak<()> {
 
 async fn active_trust(session: Weak<()>, action: TrustAction) -> Result<bool, JsValue> {
     let captured = GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| session.ptr_eq(&Rc::downgrade(&bs.session)))
-        .map(|bs| (bs.topic, bs.auth.clone(), bs.syncer.clone(), bs.on_merged.clone(), bs.out.clone())));
-    let Some((topic, au, sy, on_merged, out)) = captured else { return Ok(false) };
-    let (ok, acc) = trust_action(topic, au.clone(), sy.clone(), session.clone(), action).await?;
-    if session.strong_count() == 0 { return Ok(false); }
-    mark_claimed_if_due(&au, topic);
-    apply_and_broadcast(topic, acc, &sy, &au, &*on_merged, &out);
-    Ok(ok)
+        .map(|bs| bs.text.clone()));
+    let Some(text) = captured else { return Ok(false) };
+    let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
+    text.process(action, None, None, Publish::None).await.map(|(ok, _)| ok).map_err(|e| {
+        web_sys::console::warn_1(&e);
+        storage_error(public_error)
+    })
+}
+
+pub(crate) async fn try_produce_text(topic: [u8; 32], path: String, input: TextInput) -> Option<Result<bool, JsValue>> {
+    let lane = GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| bs.topic == topic).map(|bs| bs.text.clone()))?;
+    Some(lane.produce(path, input).await)
 }
 
 pub(crate) async fn active_lock() -> Result<bool, JsValue> {
@@ -2957,14 +2490,14 @@ pub fn routing_map() -> String {
 ///   plumtree-eager peers: after a restart both ends of an edge can hold each
 ///   other lazy, and the Hello would never arrive (see
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
-fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
+fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32], blocked: impl Fn(&str) -> bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let ours = riftpipe_core::sync::PROTOCOL_VERSION;
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
     let auth_scope = if au.locked() { Scope::Swarm } else { Scope::Neighbors };
     out.extend(au.catchup().into_iter().map(|m| (auth_scope, None, m)));
     out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
-    out.extend(au.sign(sy.hello()).map(|h| (Scope::Swarm, None, h)));
-    for msg in publishable_full_state(au.topic, sy) {
+    out.extend(sy.hello().without_blocked_paths(&blocked).and_then(|hello| au.sign(hello)).map(|h| (Scope::Swarm, None, h)));
+    for msg in sy.full_state().into_iter().filter_map(|m| m.without_blocked_paths(&blocked)) {
         let key = coalesce_key(&msg);
         out.extend(au.sign(msg).map(|m| (Scope::Neighbors, key, m)));
     }
@@ -2974,6 +2507,7 @@ fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riftpipe_core::sync::Change;
     use wasm_bindgen_test::*;
 
     /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
@@ -2983,7 +2517,7 @@ mod tests {
         let au = Auth::load(DeviceKey::from_seed(&[71; 32]), riftpipe_core::crypto::generate_secret());
         let mut sy = riftpipe_core::sync::Syncer::new("nu");
         sy.local_text("a.md", "alpha\n").expect("a local edit");
-        let batch = neighbor_up_catchup(&au, &sy, [7; 32]);
+        let batch = neighbor_up_catchup(&au, &sy, [7; 32], |_| false);
         let is_hello = |m: &MeshMsg| match m {
             MeshMsg::Sync(s) => matches!(s, SyncMsg::Hello { .. }),
             MeshMsg::SignedSync(w) => matches!(postcard::from_bytes(&w.payload), Ok(SyncMsg::Hello { .. })),
@@ -3167,7 +2701,7 @@ mod tests {
         let mut a = Auth::load(DeviceKey::from_seed(&[72; 32]), riftpipe_core::crypto::generate_secret());
         a.lock_as_author().expect("unclaimed board locks");
         let sy = riftpipe_core::sync::Syncer::new("nu");
-        let batch = neighbor_up_catchup(&a, &sy, [7; 32]);
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false);
         let auth: Vec<Scope> = batch
             .iter()
             .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
@@ -3178,7 +2712,7 @@ mod tests {
 
         // A Viewer board too: a link-holder that missed it would never learn it's view-only.
         a.set_access(AccessMode::LinkViewer).expect("the owner opens it up");
-        let batch = neighbor_up_catchup(&a, &sy, [7; 32]);
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false);
         let auth: Vec<Scope> = batch
             .iter()
             .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
@@ -3847,7 +3381,7 @@ mod tests {
             mb,
             riftpipe_core::sync::Syncer::new(gossip_agent()),
             Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }),
-            Auth::load(DeviceKey::from_seed(&[83; 32]), riftpipe_core::crypto::topic_from_secret(&s2)),
+            Auth::load(DeviceKey::from_seed(&[82; 32]), riftpipe_core::crypto::topic_from_secret(&s2)),
         );
 
         sleep_ms(2500).await;
@@ -3967,23 +3501,6 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn late_marks_round_trip_through_local_storage() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        assert_eq!(load_late(&topic), LateMarks::default());
-        let marks = LateMarks {
-            marks: vec![riftpipe_core::provenance::LateMark {
-                device: [3; 32],
-                held: Default::default(),
-                origins: Default::default(),
-                pending: Vec::new(),
-            }],
-        };
-        store_late(&topic, &marks);
-        assert_eq!(load_late(&topic), marks);
-        local_storage().unwrap().remove_item(&late_store_key(&topic)).unwrap();
-    }
-
-    #[wasm_bindgen_test]
     async fn the_late_lock_is_reentrant_within_a_tab() {
         let topic = riftpipe_core::crypto::generate_secret();
         assert_eq!(acquire_late_lock(topic).await, Some(LateLockGrant::Free));
@@ -4085,259 +3602,5 @@ mod tests {
         }).await.unwrap();
     }
 
-    const LP: &str = "card.md";
 
-    fn late_dev(n: u8) -> [u8; 32] {
-        DeviceKey::from_seed(&[n; 32]).id()
-    }
-
-    /// `s`'s full state of `LP`.
-    fn late_full(s: &riftpipe_core::sync::Syncer) -> Vec<SyncMsg> {
-        s.full_state().into_iter().filter(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == LP)).collect()
-    }
-
-    /// R (the compensator tab, seed 111), member B (112) and the revoked C (113): R revokes C
-    /// through `mark_revoked_in_store`, then C's late delete reaches B. Returns R and B's copy.
-    fn late_board(topic: [u8; 32]) -> (std::rc::Rc<SyncerCell>, Vec<SyncMsg>) {
-        use riftpipe_core::provenance::device_agent;
-        use riftpipe_core::sync::Syncer;
-        let mut r = Syncer::new(device_agent(&late_dev(111), 1));
-        let mut b = Syncer::new(device_agent(&late_dev(112), 2));
-        let mut c = Syncer::new(device_agent(&late_dev(113), 3));
-        r.set_compensator(true);
-        let seed = r.local_text(LP, "hello world\n").unwrap();
-        let bytes = postcard::to_allocvec(&seed).unwrap();
-        b.receive(postcard::from_bytes(&bytes).unwrap());
-        c.receive(seed);
-        let r = std::rc::Rc::new(std::cell::RefCell::new(r));
-        mark_revoked_in_store(topic, &r, late_dev(113));
-        let stored = load_late(&topic);
-        assert_eq!(stored.marks.len(), 1, "revoke_device's marks reach the store");
-        assert_eq!(stored.marks[0].device, late_dev(113));
-        assert!(stored.marks[0].held.get(LP).is_none(), "C wrote nothing R held");
-        let late = c.local_text(LP, "world\n").unwrap();
-        b.receive(late);
-        (r, late_full(&b))
-    }
-
-    #[wasm_bindgen_test]
-    async fn recovery_web_takeover_missing_vs_error() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (old, relay) = late_board(topic);
-        for msg in relay { receive_tracked(topic, &old, msg); }
-        assert!(load_late(&topic).marks[0].pending.len() == 1);
-        drop(old);
-        let takeover = Rc::new(SyncerCell::new(riftpipe_core::sync::Syncer::new("takeover")));
-        begin_compensating(topic, &takeover, &|_| {}, LateLockGrant::AfterWait).await;
-        assert!(takeover.borrow().durable(LP).is_some(), "confirmed Missing must recover exact first-card operations without a relay resend");
-    }
-
-    #[wasm_bindgen_test]
-    fn recovery_web_equal_bytes_wait_for_ops() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, relay) = late_board(topic);
-        for msg in relay { receive_tracked(topic, &r, msg); }
-        let au = Auth::load(DeviceKey::from_seed(&[111; 32]), topic);
-        let messages = neighbor_up_catchup(&au, &r.borrow(), [7; 32]);
-        assert!(!messages.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { versions, .. }) if versions.iter().any(|(p, _)| p == LP))),
-            "Hello advertises undo operations before the canonical record is written");
-    }
-
-    #[wasm_bindgen_test]
-    fn recovery_web_file_failure_keeps_teammate_text() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, relay) = late_board(topic);
-        let mut teammate = riftpipe_core::sync::Syncer::new("teammate");
-        for msg in relay { teammate.receive(msg); }
-        teammate.local_text(LP, "world from teammate\n");
-        for msg in late_full(&teammate) { receive_tracked(topic, &r, msg); }
-        // An installation failure leaves no saved edit base in the old driver.
-        hold_late_write(topic, LP.into(), None);
-        assert!(edit_held_text(topic, &r, LP, "hello world\nmy work\n"));
-        let change = r.borrow().current_text_write(LP).change.unwrap();
-        assert!(matches!(change, Change::Write { bytes, .. } if bytes.windows(8).any(|b| b == b"teammate")),
-            "a save based on the old visible file must not delete the teammate's unseen text");
-    }
-
-    fn forget_late(topic: &[u8; 32]) {
-        local_storage().unwrap().remove_item(&late_store_key(topic)).unwrap();
-        LATE_UNSAVED.with(|u| u.borrow_mut().remove(topic));
-        LATE_BASE.with(|b| b.borrow_mut().remove(topic));
-        LATE_HELD.with(|h| h.borrow_mut().remove(topic));
-    }
-
-    #[wasm_bindgen_test]
-    fn receive_tracked_compensates_and_stores_the_marks_first() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, from_b) = late_board(topic);
-        let mut results = Vec::new();
-        for m in from_b {
-            results.extend(receive_tracked(topic, &r, m));
-        }
-        assert_eq!(results.len(), 1);
-        assert!(matches!(&results[0].change, Some(Change::Write { bytes, .. }) if bytes == b"hello world\n"));
-        assert!(results[0].replies.iter().any(|m| matches!(m, SyncMsg::TextDelta { .. })), "the compensation");
-        assert_eq!(compensation_pending(&r, &results[0]).as_deref(), Some(LP), "its replies wait for the write");
-        let stored = load_late(&topic);
-        assert_eq!(stored.marks[0].pending.len(), 1, "stored before anything lands");
-        assert_eq!(&stored, r.borrow().late_marks());
-        forget_late(&topic);
-    }
-
-    fn fill_late_test_storage() -> Vec<String> {
-        let store = local_storage().unwrap();
-        // Fill it to the last byte: chunks halve whenever one no longer fits.
-        let mut fill = Vec::new();
-        let mut size = 1usize << 20;
-        while size > 0 && fill.len() < 1000 {
-            let key = format!("riftpipe-test-fill-{}", fill.len());
-            if store.set_item(&key, &"x".repeat(size)).is_ok() {
-                fill.push(key);
-            } else {
-                size /= 2;
-            }
-        }
-        fill
-    }
-
-    /// localStorage full: only the compensating path is held; the stale store isn't reloaded
-    /// over the newer in-memory marks. Releasing it must land the latest edit, not the old result.
-    #[wasm_bindgen_test]
-    fn a_user_edit_survives_a_held_compensation() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, from_b) = late_board(topic);
-        let store = local_storage().unwrap();
-        let fill = fill_late_test_storage();
-        let mut teammate = riftpipe_core::sync::Syncer::new("teammate");
-        for m in from_b {
-            teammate.receive(m);
-        }
-        teammate.local_text(LP, "world from a teammate\n");
-        let results: Vec<_> = late_full(&teammate).into_iter().flat_map(|m| receive_tracked(topic, &r, m)).collect();
-        let still_full = !store_late(&topic, r.borrow().late_marks());
-        let edited_held_text = edit_held_text(topic, &r, LP, "hello world\nmy work\n");
-        let mut peer = riftpipe_core::sync::Syncer::new("another-card");
-        let other = receive_tracked(topic, &r, peer.local_text("other.md", "another card\n").unwrap());
-        for key in &fill {
-            store.remove_item(key).unwrap();
-        }
-        assert!(still_full, "the test filled localStorage");
-        assert!(edited_held_text);
-        assert!(results.is_empty(), "the compensating path waits while its marks can't be stored");
-        assert!(other.into_iter().any(|a| matches!(a.change, Some(Change::Write { path, .. }) if path == "other.md")),
-            "an unrelated path does not wait");
-        assert!(late_unsaved(&topic));
-        assert!(load_late(&topic).marks[0].pending.is_empty(), "the store is stale");
-        assert_eq!(r.borrow().late_marks().marks[0].pending.len(), 1);
-
-        let hello = r.borrow().hello();
-        let results = receive_tracked(topic, &r, hello);
-        assert!(!late_unsaved(&topic));
-        assert!(results.iter().any(|a| matches!(&a.change, Some(Change::Write { path, bytes })
-            if path == LP && bytes == b"hello world from a teammate\nmy work\n")), "release lands both edits");
-        assert!(results.iter().flat_map(|a| &a.replies).any(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == LP)),
-            "the compensation is released with its updated file");
-        assert_eq!(load_late(&topic).marks[0].pending.len(), 1, "the in-memory marks were stored, not replaced");
-        forget_late(&topic);
-    }
-
-    #[wasm_bindgen_test]
-    fn compensation_waits_for_the_record_in_replies_and_catchup() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, from_b) = late_board(topic);
-        for m in from_b {
-            receive_tracked(topic, &r, m); // marks decide, but nothing has written the OPFS record
-        }
-        r.borrow_mut().local_text("other.md", "another card\n");
-        let au = Auth::load(DeviceKey::from_seed(&[111; 32]), topic);
-        let batch = neighbor_up_catchup(&au, &r.borrow(), [7; 32]);
-        let paths: Vec<_> = batch.iter().filter_map(|(_, _, m)| match m {
-            MeshMsg::Sync(SyncMsg::TextDelta { path, .. }) => Some(path.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(paths, vec!["other.md"], "catch-up only sends the unrelated path");
-        let hello = SyncMsg::Hello { versions: Vec::new(), lww_versions: Vec::new() };
-        let results = receive_tracked(topic, &r, hello);
-        assert!(!results.iter().flat_map(|a| &a.replies).any(|m| m.path() == Some(LP)), "Hello replies wait");
-        forget_late(&topic);
-    }
-
-    #[wasm_bindgen_test]
-    fn retrying_a_mark_store_keeps_another_tabs_newer_marks() {
-        let topic = riftpipe_core::crypto::generate_secret();
-        let (r, _) = late_board(topic);
-        let original_device = late_dev(113);
-        let other_device = late_dev(117);
-        let ours_device = late_dev(118);
-        let fill = fill_late_test_storage();
-        mark_revoked_in_store(topic, &r, ours_device);
-        let store = local_storage().unwrap();
-        for key in fill {
-            store.remove_item(&key).unwrap();
-        }
-        assert!(late_unsaved(&topic));
-        let mut sibling = riftpipe_core::sync::Syncer::new("sibling-tab");
-        sibling.set_late_marks(load_late(&topic));
-        sibling.mark_revoked(other_device);
-        assert!(store_late(&topic, sibling.late_marks()));
-        assert!(persist_late(topic, &r));
-        let devices: std::collections::BTreeSet<_> = load_late(&topic).marks.into_iter().map(|m| m.device).collect();
-        assert_eq!(devices, [original_device, other_device, ours_device].into_iter().collect());
-        forget_late(&topic);
-    }
-
-    #[wasm_bindgen_test]
-    async fn takeover_settles_pending_against_opfs_not_the_live_tab() {
-        for record_landed in [false, true] {
-            let topic = riftpipe_core::crypto::generate_secret();
-            let (old, from_b) = late_board(topic);
-            let tab = std::rc::Rc::new(SyncerCell::new(riftpipe_core::sync::Syncer::new("takeover")));
-            for msg in from_b {
-                let copy = postcard::from_bytes(&postcard::to_allocvec(&msg).unwrap()).unwrap();
-                tab.borrow_mut().receive(copy);
-                receive_tracked(topic, &old, msg);
-            }
-            let before = tab.borrow().durable(LP).unwrap();
-            let after = old.borrow().durable(LP).unwrap();
-            let (text, record) = if record_landed { ("hello world\n", &after) } else { ("world\n", &before) };
-            crate::opfs::write_path_in(&topic, LP, text.as_bytes()).await.unwrap();
-            crate::opfs::queue_record(topic, record);
-            crate::opfs::flush_records().await;
-
-            let writes = std::cell::RefCell::new(Vec::new());
-            begin_compensating(topic, &tab, &|c| writes.borrow_mut().push(c), LateLockGrant::AfterWait).await;
-            let state = tab.borrow().current_text_write(LP);
-            assert!(matches!(state.change, Some(Change::Write { bytes, .. }) if bytes == b"hello world\n"),
-                "the live tab resumes the undo immediately, landed={record_landed}");
-            if record_landed {
-                assert!(writes.borrow().is_empty(), "the old tab already wrote it");
-                assert_eq!(tab.borrow().durable(LP).unwrap(), after, "reuse the saved CRDT ops, not a second undo");
-            } else {
-                assert_eq!(writes.borrow().len(), 1, "recompute the lost undo now");
-            }
-            crate::opfs::flush_records().await;
-            forget_late(&topic);
-        }
-    }
-
-    /// A re-grant drops the device's mark from the store and from the compensator's syncer;
-    /// other devices' marks stay.
-    #[wasm_bindgen_test]
-    fn retain_late_marks_drops_a_regranted_device() {
-        use riftpipe_core::provenance::{LateMark, LateMarks};
-        let mut a = Auth::load(DeviceKey::from_seed(&[114; 32]), riftpipe_core::crypto::generate_secret());
-        let mut m = Auth::load(DeviceKey::from_seed(&[115; 32]), a.topic);
-        claim_and_grant(&mut a, &mut m, &mut []);
-        let topic = a.topic;
-        let mark = |device| LateMark { device, held: Default::default(), origins: Default::default(), pending: Vec::new() };
-        assert!(store_late(&topic, &LateMarks { marks: vec![mark(m.my_id()), mark(late_dev(116))] }));
-        let mut sy = riftpipe_core::sync::Syncer::new("t");
-        sy.set_compensator(true);
-        let sy = std::cell::RefCell::new(sy);
-        retain_late_marks(topic, &sy, &std::cell::RefCell::new(a));
-        let devices = |marks: &LateMarks| marks.marks.iter().map(|m| m.device).collect::<Vec<_>>();
-        assert_eq!(devices(&load_late(&topic)), vec![late_dev(116)]);
-        assert_eq!(devices(sy.borrow().late_marks()), vec![late_dev(116)]);
-        forget_late(&topic);
-    }
 }

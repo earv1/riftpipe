@@ -225,7 +225,7 @@ impl RecoveryLock {
         let read = Closure::once({
             let (tx, result, request) = (tx.clone(), result.clone(), request.clone());
             move || {
-                let evaluated = (|| {
+                let evaluated: Result<_, JsValue> = (|| {
                     let cursor = request.result()?;
                     let old = if cursor.is_null() {
                         None
@@ -455,30 +455,39 @@ impl RecoveryLock {
                 TextInput::Scan | TextInput::Retry => return Ok(outcome),
             }
         }
-        let draft = match &input {
+        let saved = matches!(input, TextInput::Save(_));
+        let snapshot;
+        let hint;
+        let draft = match input {
             TextInput::Admitted {
                 source,
-                message,
-                restore: Some(hint),
-            } if matches!(message, SyncMsg::TextDelta { .. }) => DraftTextInput::AfterRestore {
-                source: *source,
-                hint,
-                delta: message.clone(),
-            },
+                message: delta @ SyncMsg::TextDelta { .. },
+                restore: Some(restore),
+            } => {
+                hint = restore;
+                DraftTextInput::AfterRestore {
+                    source,
+                    hint: &hint,
+                    delta,
+                }
+            }
             TextInput::Admitted {
                 source, message, ..
             } => DraftTextInput::Admitted {
-                source: *source,
-                msg: message.clone(),
+                source,
+                msg: message,
             },
-            TextInput::Save(text) => DraftTextInput::LocalSnapshot(text),
+            TextInput::Save(text) => {
+                snapshot = text;
+                DraftTextInput::LocalSnapshot(&snapshot)
+            }
             TextInput::Remove => DraftTextInput::LocalDelete,
             TextInput::Scan | TextInput::Retry => DraftTextInput::StartupScan,
         };
         Ok(self
             .plan_text(device, writer, path, &scratch, base, draft, &state, lease)
             .await?
-            .unwrap_or_else(|| no_change(record, matches!(input, TextInput::Save(_)))))
+            .unwrap_or_else(|| no_change(record, saved)))
     }
 
     async fn plan_text(
@@ -782,30 +791,137 @@ impl RecoveryLock {
             Err(error("file matches neither recovery checkout"))
         }
     }
+}
 
-    /// Bounded work ordered by path, rotating past the most recent attempt.
-    pub(crate) async fn resume_known_paths_locked(
+impl RecoveryLock {
+    pub(crate) async fn read_visible_text(
         &self,
         device: DeviceId,
-        writer: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(String, TextOutcome)>, JsValue> {
+        path: &str,
+    ) -> Result<Option<String>, JsValue> {
         let state = self.load_or_new(device).await?;
-        let names = state.text_intents().keys();
-        let mut completed = Vec::new();
-        for path in names
-            .clone()
-            .filter(|p| cursor.is_none_or(|cursor| p.as_str() > cursor))
-            .chain(names.filter(|p| cursor.is_some_and(|cursor| p.as_str() <= cursor)))
-            .take(limit)
+        self.read_visible_from(&state, path).await
+    }
+
+    async fn read_visible_from(
+        &self,
+        state: &RecoveryState,
+        path: &str,
+    ) -> Result<Option<String>, JsValue> {
+        let raw = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let Some(intent) = state.text_intents().get(path) else {
+            return Ok(raw);
+        };
+        let ProjectionPhase::Ready {
+            projection,
+            native_parent: None,
+        } = intent.phase()
+        else {
+            return Ok(raw);
+        };
+        let before = intent
+            .checkout(projection.before(), projection.candidate())
+            .map_err(error)?;
+        let after = intent
+            .checkout(projection.after(), projection.candidate())
+            .map_err(error)?;
+        let record = opfs::read_record_checked(&self.topic, path).await;
+        if matches!(record, Lookup::Found(ref r) if record_proves_intent(r, intent, projection))
+            && raw == after
         {
-            let outcome = self
-                .resume_text_locked(device, writer, path, TextInput::Retry, false)
-                .await;
-            completed.push((path.clone(), outcome));
+            return Ok(raw);
         }
-        Ok(completed)
+        // With unresolved Ready, an empty handle may be a failed first create.
+        // The journal's prior checkout is safe to show even if the record cannot
+        // currently witness the install; it is not permission to write.
+        Ok(before)
+    }
+
+    pub(crate) async fn require_unreserved_text(
+        &self,
+        device: DeviceId,
+        path: &str,
+    ) -> Result<(), JsValue> {
+        let state = self.load_or_new(device).await?;
+        if state.text_intents().contains_key(path) {
+            return Err(error(
+                "text recovery is pending; reconnect to the mesh and retry",
+            ));
+        }
+        checked_record(opfs::read_record_checked(&self.topic, path).await)?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<String> {
+    let device = crate::tree_sync::load_or_create_device().id();
+    let fenced = with_recovery_lock(topic, {
+        let path = path.clone();
+        move |lock| async move {
+            match lock.load_or_new(device).await {
+                Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
+                Err(e) => {
+                    web_sys::console::warn_1(
+                        &format!(
+                            "riftpipe: recovery ledger unreadable; read-only raw text view: {}",
+                            describe_error(&e)
+                        )
+                        .into(),
+                    );
+                    Ok(None)
+                }
+            }
+        }
+    })
+    .await;
+    match fenced {
+        Ok(Some(Ok(text))) => text,
+        Ok(Some(Err(e))) => {
+            web_sys::console::warn_1(&e);
+            None
+        }
+        Err(e) => {
+            web_sys::console::warn_1(
+                &format!(
+                    "riftpipe: recovery lock unavailable; read-only raw text view: {}",
+                    describe_error(&e)
+                )
+                .into(),
+            );
+            String::from_utf8(opfs::read_path_bytes_in(&topic, &path).await?).ok()
+        }
+        Ok(None) => String::from_utf8(opfs::read_path_bytes_in(&topic, &path).await?).ok(),
+    }
+}
+
+pub(crate) fn wake_siblings(topic: [u8; 32]) {
+    if let Ok(channel) = web_sys::BroadcastChannel::new(&lock_name(&topic)) {
+        let _ = channel.post_message(&JsValue::NULL);
+        channel.close();
+    }
+}
+
+pub(crate) struct WakeListener {
+    channel: web_sys::BroadcastChannel,
+    _event: Closure<dyn FnMut(web_sys::MessageEvent)>,
+}
+
+impl WakeListener {
+    pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
+        let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| wake());
+        channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
+        Some(Self {
+            channel,
+            _event: event,
+        })
+    }
+}
+
+impl Drop for WakeListener {
+    fn drop(&mut self) {
+        self.channel.set_onmessage(None);
+        self.channel.close();
     }
 }
 
