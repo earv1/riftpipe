@@ -14,6 +14,7 @@ use std::time::Duration;
 use riftpipe::net::pkarr_relay::LocalPkarrRelay;
 use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, DiscoveryMode};
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
+use riftpipe::sync::status::read_sync_status;
 use riftpipe::sync::tree::TreePeer;
 use riftpipe_core::reconnect::PeerBook;
 
@@ -96,8 +97,31 @@ async fn native_peers_converge_over_gossip_mesh() {
         "B's structural file arrives on A via LWW",
     );
 
-    a_task.abort();
+    // Both sessions record their neighbor in `.riftpipe-sync.json` …
+    fn connected(d: &std::path::Path) -> bool {
+        read_sync_status(d).is_some_and(|s| {
+            s.state == "connected" && s.peers >= 1 && s.connected_since.is_some() && s.blocked.is_none()
+        })
+    }
+    tokio::time::timeout(BUDGET, async {
+        while !(connected(&da) && connected(&db)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both .riftpipe-sync.json say connected");
+
+    // … and a session that ends says so, with when it last had a peer.
     b_task.abort();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !read_sync_status(&db).is_some_and(|s| s.state == "stopped" && s.peers == 0 && s.last_peer_at.is_some()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("B's .riftpipe-sync.json says stopped once its session ended");
+
+    a_task.abort();
     std::fs::remove_dir_all(&da).ok();
     std::fs::remove_dir_all(&db).ok();
 }

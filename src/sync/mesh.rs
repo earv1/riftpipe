@@ -856,6 +856,17 @@ pub async fn run(
         sync_state(peer, dir, &mut last_state);
     }
 
+    // `.riftpipe-sync.json`: neighbors, last peer, held edits. Rewritten only when one of them
+    // changes, and once more (state "stopped") when this loop ends, however it ends (Drop) —
+    // declared after `_peer_lock`, so it's written while the lock is still held.
+    let mut sync = crate::sync::status::SyncTracker::start(
+        dir,
+        crate::sync::control::unix_now_secs(),
+        book.seen().into_iter().max().unwrap_or(0),
+        peer.write_block(),
+    );
+    sync.save();
+
     // Backoff re-dial of the bootstrap + remembered peers on total neighbor
     // loss, and the `[mesh] status=...` breadcrumb the npm wrapper/CLI prints.
     let mut rejoin = rejoin_policy(bootstrap.is_some());
@@ -1023,6 +1034,8 @@ pub async fn run(
                 // Retry a failed auth.state save (cheap no-op when nothing changed).
                 peer.save_auth(dir);
                 sync_state(peer, dir, &mut last_state);
+                sync.set_blocked(peer.write_block());
+                sync.save();
             }
             // Total neighbor loss: re-dial the bootstrap + remembered peers with
             // backoff. iroh-gossip's own maintenance pass also re-Joins a topic's
@@ -1132,6 +1145,8 @@ pub async fn run(
                                 // snapshot didn't change), not on the next tick.
                                 if auth_msg {
                                     sync_state(peer, dir, &mut last_state);
+                                    sync.set_blocked(peer.write_block());
+                                    sync.save();
                                 }
                                 // Only a Hello straight from its sender says how that
                                 // neighbor compares to us: a relayed (swarm) one names
@@ -1165,6 +1180,8 @@ pub async fn run(
                         ever = true;
                         rejoin.on_neighbors(list.len(), now_ms());
                         report_status(&mut last_status, list.len(), ever);
+                        sync.on_neighbors(list.len(), crate::sync::control::unix_now_secs());
+                        sync.save();
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
@@ -1181,6 +1198,8 @@ pub async fn run(
                         out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
                         rejoin.on_neighbors(list.len(), now_ms());
                         report_status(&mut last_status, list.len(), ever);
+                        sync.on_neighbors(list.len(), crate::sync::control::unix_now_secs());
+                        sync.save();
                     }
                     Event::Lagged => {
                         if last_lag_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
