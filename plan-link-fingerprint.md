@@ -99,14 +99,17 @@ Both card-link smoke specs check the board secret, full topic and ticket indepen
 bar, app history writes, and browser console output (including startup). History capture survives navigations,
 deliberate invite fixtures aren't counted as app writes, and a synthetic failure checks that clipboard and console
 leaks yield redacted diagnostics rather than printing the captured value.
-The redaction changes to `card-links.mjs` supersede the earlier edit restriction for that spec. For this review
-follow-up, run UNIT-SRC, UNIT-CLI, and the `link-fingerprint`, `card-links`, and `board-list` smoke specs serially on
-NAS (`HAL_TARGET=nas`), retry a queue timeout (75), then push the feature branch without a PR or merge.
+The redaction changes to `card-links.mjs` supersede the earlier edit restriction for that spec. The first two
+review rounds ran UNIT-SRC, UNIT-CLI, and `link-fingerprint`, `card-links`, and `board-list` smoke on NAS.
+The third round merges the default branch, adds `view-filters` smoke, and runs those checks with
+`HAL_TARGET=auto` before pushing and opening the PR.
 
 An invite route checks that it is still current after each asynchronous step, including returning from Add Board.
 Back during that dialog, followed by Cancel, leaves the newer route in charge of validating and opening a card.
 Fingerprint validation also happens before opening cards in native bridge (WebSocket) mode. Bridge rooms have
 no board fingerprint, so those links must omit `fp`; fingerprint-free bridge links and the room hash are unchanged.
+A filter-only URL rewrite does not change the route identity. The card-links smoke spec changes the search
+while a fingerprint link is waiting for sync and checks that the drawer opens when the card arrives.
 
 ## Rules for every worker (read first)
 

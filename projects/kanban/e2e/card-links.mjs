@@ -199,6 +199,28 @@ try {
     await drawerClosed(b);
   });
 
+  await step("8b changing the search doesn't cancel a fingerprint link waiting for sync", async () => {
+    const id = "tk_2450fdea";
+    const title = "Arrives after search";
+    const link = new URL(cardLink);
+    link.searchParams.set("card", id);
+    await b.goto(link.href, { waitUntil: "load" });
+    await hasTitle(b, "c1");
+    if (await b.locator(".drawer").count()) throw new Error("the not-yet-synced card opened early");
+    await b.locator(".board-search").fill(title);
+    await b.waitForURL((u) => u.searchParams.get("q") === title, { timeout: TIMEOUT });
+    if (params(b).get("card") !== id) throw new Error("changing search dropped the pending card from the URL");
+
+    // Publish from the host only after B has rewritten its URL, so the card must arrive via sync.
+    await a.evaluate(async ({ id, title }) => {
+      await globalThis.riftpipe.writeFile(`tickets/${id}/row.toml`, 'column = "Todo"\ndone = false\nposition = 9\n');
+      await globalThis.riftpipe.writeFile(`tickets/${id}/card.md`, `# ${title}\n`);
+    }, { id, title });
+    await hasTitle(b, title);
+    await drawerShows(b, title).catch(() => { throw new Error("the card synced but its pending drawer didn't open after search"); });
+    await noSecret(b);
+  });
+
   await step("9 on a device without the board, the link says so and creates nothing", async () => {
     await c.goto(cardLink, { waitUntil: "load" });
     await c.waitForSelector(".missing-board", { timeout: TIMEOUT });

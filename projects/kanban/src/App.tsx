@@ -137,7 +137,14 @@ const WS_BOARD = "board";
  *  link whose proposed slug is taken) gets the added slug, or null when cancelled. */
 type AddBoardRequest = { link: string; slug: string; resolve?: (slug: string | null) => void; isCurrent?: () => boolean };
 
-type BoardRoute = { href: string; pending: boolean };
+type BoardRoute = { key: string; pending: boolean };
+
+/** Route identity ignores view filters but keeps the invite or room and every fingerprint value. */
+function boardRouteKey(href: string): string {
+  const { origin, pathname, hash, searchParams } = new URL(href);
+  const params = ["b", "view", BOARD_FP_PARAM, "card", "archive", "transport", "discovery", "pkarr"];
+  return JSON.stringify([origin, pathname, hash, ...params.map((name) => searchParams.getAll(name))]);
+}
 
 type BoardLinkNotice =
   | { kind: "missing"; slug: string | null; clash: boolean }
@@ -577,10 +584,10 @@ export function App() {
   };
 
   let currentRoute: BoardRoute | null = null;
-  const isCurrentRoute = (route: BoardRoute) => currentRoute === route && location.href === route.href;
+  const isCurrentRoute = (route: BoardRoute) => currentRoute === route && boardRouteKey(location.href) === route.key;
   const replaceRouteUrl = (route: BoardRoute, url: string) => {
     history.replaceState(null, "", url);
-    route.href = location.href; // This attempt's own rewrite, not a new navigation.
+    route.key = boardRouteKey(location.href); // This attempt's own rewrite, not a new navigation.
   };
 
   // Connect P2P to the live board by its link. Merges arrive via `watch`.
@@ -917,10 +924,10 @@ export function App() {
     await goLive(route, start.slug, start.link);
   };
   const queueRoute = () => {
-    const href = location.href;
+    const key = boardRouteKey(location.href);
     // Back can emit both popstate and hashchange for the same route.
-    if (currentRoute?.pending && currentRoute.href === href) return boardChain.then(() => {});
-    const route: BoardRoute = { href, pending: true };
+    if (currentRoute?.pending && currentRoute.key === key) return boardChain.then(() => {});
+    const route: BoardRoute = { key, pending: true };
     currentRoute = route;
     return inBoardOrder(async () => {
       try {
@@ -932,7 +939,7 @@ export function App() {
   };
   const onRoute = (event?: Event) => {
     // A delayed hashchange may arrive after popstate already normalized the address bar.
-    if (event instanceof HashChangeEvent && event.newURL !== location.href) return;
+    if (event instanceof HashChangeEvent && (!event.newURL || boardRouteKey(event.newURL) !== boardRouteKey(location.href))) return;
     filterFromUrl(); // Back/Forward or a pasted link: the filter that entry's URL holds
     void queueRoute().catch(() => {});
   };
