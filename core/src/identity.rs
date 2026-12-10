@@ -223,13 +223,19 @@ pub fn passkey_link_challenge(board: &[u8; 32], founder: &DeviceId, device: &Dev
     *blake3::hash(&msg).as_bytes()
 }
 
+/// Verify a signed revoke's shape and signer, independently of current board roles.
+pub(crate) fn valid_signed_revoke(entry: &TrustEntry, signer: &DeviceId, target: &DeviceId) -> bool {
+    matches!(entry, TrustEntry::Revoke { device, by, nonce, sig }
+        if device == target && by == signer && verify(by, &revoke_msg(device, by, nonce), sig))
+}
+
 /// A dedup id for an entry. Device-signed entries: the hash of their Ed25519
 /// signature (unique, and not malleable under `verify_strict`). A `PasskeyLink`:
 /// what it says — `(device, cred_id, nonce)` — never its signature bytes: an ES256
 /// signature is malleable (`(r, s)` and `(r, n−s)` both verify), so a
 /// signature-keyed id would let a removed device re-apply its own old link as a
 /// "new" entry.
-fn entry_id(e: &TrustEntry) -> [u8; 32] {
+pub(crate) fn entry_id(e: &TrustEntry) -> [u8; 32] {
     match e {
         TrustEntry::Genesis { sig, .. }
         | TrustEntry::Grant { sig, .. }

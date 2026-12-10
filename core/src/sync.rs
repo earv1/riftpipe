@@ -629,7 +629,7 @@ pub fn tree_deletion_id(path: &str, fp: &[u8; 32], superseded: &[u64]) -> u64 {
 
 /// A path a tree delete may name: non-empty, relative, no empty or dot-leading component (so no
 /// `..`, no hidden/sync-state dirs like `.riftpipe-sync`).
-fn deletable_path(p: &str) -> bool {
+pub(crate) fn deletable_path(p: &str) -> bool {
     !p.is_empty() && p.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 

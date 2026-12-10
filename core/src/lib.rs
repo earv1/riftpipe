@@ -15,6 +15,7 @@ pub mod outqueue;
 pub mod passkey;
 pub mod provenance;
 pub mod reconnect;
+pub mod recovery;
 pub mod record;
 pub mod rendezvous;
 pub mod sync;

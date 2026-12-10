@@ -222,6 +222,83 @@ impl EgWalkerText {
             .collect()
     }
 
+    /// Portable IDs at an arbitrary local frontier produced by this document.
+    pub(crate) fn portable_frontier(&self, version: &[usize]) -> crate::recovery::Frontier {
+        version
+            .iter()
+            .map(|&t| {
+                let id = self.oplog.local_to_remote_time(t);
+                (id.agent.to_string(), id.seq as u64)
+            })
+            .collect()
+    }
+
+    /// Resolve a saved checkout exactly: no unknown, duplicate or causally redundant IDs.
+    pub fn resolve_frontier(&self, frontier: &[(String, u64)]) -> Option<Vec<usize>> {
+        let mut times = frontier
+            .iter()
+            .map(|(agent, seq)| {
+                let seq = usize::try_from(*seq).ok()?;
+                if seq == usize::MAX {
+                    return None;
+                }
+                let t = self
+                    .oplog
+                    .try_remote_to_local_time(&RemoteId {
+                        agent: agent.as_str().into(),
+                        seq,
+                    })
+                    .ok()?;
+                (t < self.op_count()).then_some(t)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        times.sort_unstable();
+        for (i, &t) in times.iter().enumerate() {
+            let newer = &times[i + 1..];
+            if !newer.is_empty() && self.oplog.version_contains_time(newer, t) {
+                return None;
+            }
+        }
+        Some(times)
+    }
+
+    /// Every ID in every half-open span must exist, including IDs between the endpoints.
+    pub fn contains_op_spans(&self, spans: &[crate::recovery::OpSpan]) -> bool {
+        let mappings = self.op_spans();
+        spans.iter().all(|span| {
+            span.valid()
+                && mappings
+                    .iter()
+                    .any(|m| m.agent == span.agent && m.start <= span.start && m.end >= span.end)
+        })
+    }
+
+    pub(crate) fn op_spans(&self) -> Vec<crate::recovery::OpSpan> {
+        use crate::recovery::OpSpan;
+        let mut mapped: Vec<_> = self
+            .oplog
+            .iter_mappings()
+            .map(|s| OpSpan {
+                agent: self.oplog.get_agent_name(s.agent).to_string(),
+                start: s.seq_range.start as u64,
+                end: s.seq_range.end as u64,
+            })
+            .collect();
+        mapped.sort_unstable();
+        let mut spans: Vec<OpSpan> = Vec::new();
+        for m in mapped {
+            if let Some(last) = spans
+                .last_mut()
+                .filter(|s| s.agent == m.agent && s.end == m.start)
+            {
+                last.end = m.end;
+            } else {
+                spans.push(m);
+            }
+        }
+        spans
+    }
+
     /// Encode exactly the ops a peer is missing, given THEIR version vector. We
     /// map their frontier into our frame best-effort (tips we don't have are ops
     /// *they* have and we lack — irrelevant to what we send) and encode
