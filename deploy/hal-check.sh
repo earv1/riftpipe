@@ -22,11 +22,23 @@
 # The image is riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>, built here when hal lacks it.
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
 # HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
+# HAL_TARGET=hal|nas|auto picks the daemon (homeserver docs/build-queue.md → nas-worker's hal-check slot);
+# default by tier: high → hal, normal → auto, low/idle → nas. Slots (HAL_SLOT volumes) are per daemon: a
+# slot's first run on nas builds from cold.
 set -euo pipefail
 hc_orig=("$@")
 DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
 [ "${1:-}" = "--" ] && shift
 [ $# -gt 0 ] || { echo "usage: $0 [<dir>] -- <command>" >&2; exit 2; }
+
+# Where it runs (homeserver docs/build-queue.md → nas-worker's hal-check slot): HAL_TARGET=hal|nas|auto.
+# Default by tier: high (the gate) → hal, normal → auto (nas when its slot is free), low/idle → nas.
+hc_tier="${BUILDQ_TIER:-normal}"
+if [ -z "${HAL_TARGET:-}" ]; then
+  case "$hc_tier" in high) HAL_TARGET=hal ;; low|idle) HAL_TARGET=nas ;; *) HAL_TARGET=auto ;; esac
+fi
+# No docker context `nas` on this machine (homeserver AGENT.md → Use nas-worker's Docker): hal.
+[ "$HAL_TARGET" = hal ] || docker context inspect nas >/dev/null 2>&1 || HAL_TARGET=hal
 
 # The build queue (homeserver docs/build-queue.md): heavy runs wait for a slot on hal. Light commands don't queue.
 hc_cmd="$*"
@@ -35,23 +47,33 @@ case "$hc_cmd" in
   *)
     if [[ -z "${BUILDQ_LEASE:-}" && "${BUILDQ:-1}" != 0 ]]; then
       if command -v buildq >/dev/null; then
-        exec buildq run --tier "${BUILDQ_TIER:-normal}" --kind hal-check -- "$0" "${hc_orig[@]}"
+        BUILDQ_TARGET="$HAL_TARGET" exec buildq run --tier "$hc_tier" --kind hal-check -- "$0" "${hc_orig[@]}"
       fi
       echo "hal-check: buildq not on PATH (homeserver: just install-buildq); running unqueued" >&2
     fi ;;
 esac
+case "${BUILDQ_NODE:-}" in
+  nas-worker) CTX=nas ;;
+  hal) CTX=hal ;;
+  *) if [ "${HAL_TARGET:-hal}" = nas ]; then CTX=nas; else CTX=hal; fi ;;   # unqueued: BUILDQ=0, light commands
+esac
+[ "$CTX" = hal ] || echo "[hal-check] on nas-worker (docker context $CTX)" >&2
+HC_ENV=()
+if [ "$CTX" = nas ]; then
+  HC_ENV=(-e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" -e "NEXTEST_TEST_THREADS=${NEXTEST_TEST_THREADS:-4}" -e "SMOKE_JOBS=${SMOKE_JOBS:-3}")
+fi
 DIR=$(cd "$DIR" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE="riftpipe-dev:$(shasum -a 256 "$HERE/dev.Dockerfile" | cut -c1-12)"
-if ! docker --context hal image inspect "$IMAGE" >/dev/null 2>&1; then
+if ! docker --context "$CTX" image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "[hal-check] building $IMAGE (first use of this deploy/dev.Dockerfile; takes a few minutes)" >&2
-  docker --context hal build -q -f "$HERE/dev.Dockerfile" -t "$IMAGE" "$HERE" >/dev/null
+  docker --context "$CTX" build -q -f "$HERE/dev.Dockerfile" -t "$IMAGE" "$HERE" >/dev/null
 fi
 S="${HAL_SLOT:+-$HAL_SLOT}"
 EXCL=(--exclude target --exclude node_modules --exclude pkg --exclude dist --exclude dist-cli
       --exclude .chromedriver --exclude .git)
 COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal-check.lock && W0=$(date +%s) && flock 9 && W=$(( $(date +%s) - W0 )) && { [ "$W" -lt 2 ] || echo "[hal-check] waited ${W}s for /src (another run on this slot held it)" >&2; } && rsync -rlp --checksum --delete --exclude .hal-check.lock --exclude target/ --exclude node_modules/ --exclude pkg/ --exclude dist/ --exclude dist-cli/ /tmp/in/ /src/'
 HC_NAME="hal-check-$$-$RANDOM"
-trap 'docker --context hal rm -f "$HC_NAME" >/dev/null 2>&1 || true' INT TERM HUP EXIT
+trap 'docker --context "$CTX" rm -f "$HC_NAME" >/dev/null 2>&1 || true' INT TERM HUP EXIT
 hc_inner="$COPYX && cd /src && "
 # One command, as a single string to embed: one arg is spliced raw (it's already shell source,
 # with any &&/;/| of its own, e.g. `-- 'cd web && cargo check'`); more than one arg is argv
@@ -61,14 +83,14 @@ hc_user="$1"
 if [ $# -gt 1 ]; then
   hc_user="$(printf '%q ' "$@")"; hc_user="${hc_user% }"
 fi
-if [ -n "${BUILDQ_DEADLINE:-}" ] && docker --context hal run --rm "$IMAGE" timeout --version >/dev/null 2>&1; then
+if [ -n "${BUILDQ_DEADLINE:-}" ] && docker --context "$CTX" run --rm "$IMAGE" timeout --version >/dev/null 2>&1; then
   # bash -c, not the bare command: `timeout` execs its first word directly, so a leading
   # VAR=value (GATE_NETLOG=1 deploy/ci/gate.sh) or a shell construct (cd web && …) needs a shell to parse it.
   hc_inner+="timeout -k 30 $(( BUILDQ_DEADLINE - $(date +%s) )) bash -c $(printf '%q' "$hc_user")"
 else
   hc_inner+="$hc_user"
 fi
-COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | docker --context hal run --rm -i --init --name "$HC_NAME" \
+COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" . | docker --context "$CTX" run --rm -i --init --name "$HC_NAME" \
   --shm-size=2g \
   ${HAL_NETWORK:+--network "$HAL_NETWORK"} \
   -v "riftpipe-src$S:/src" \
@@ -81,4 +103,5 @@ COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$DIR" -cz "${EXCL[@]}" 
   -v riftpipe-wasm-pack:/home/dev/.cache/.wasm-pack \
   -v riftpipe-wasm-opt:/cache/wasm-opt \
   -e CARGO_TERM_COLOR=never \
+  ${HC_ENV[@]+"${HC_ENV[@]}"} \
   "$IMAGE" bash -c "$hc_inner"

@@ -116,6 +116,17 @@ lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the qu
 bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the command is killed if it runs over.
 `buildq status` shows the queue and flags anything stuck.
 
+`HAL_TARGET=hal|nas|auto` (homeserver `docs/build-queue.md` → nas-worker's hal-check slot) picks which
+daemon runs the command: `hal`, or `nas` (nas-worker's own dind, reached through the Mac's `nas` docker
+context). Default by tier: **high** (the gate) always stays on `hal`, so the fastloop gate keeps its warm
+`fastloop` slot and its measured budget; **normal** defaults to `auto` (nas when `build-nas` has a free
+slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal); **low**/**idle** default
+to `nas`. `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with no `nas` context on the
+machine running hal-check.sh). Slots (the `HAL_SLOT` volumes below) are per daemon, so a slot's first run
+on nas-worker builds from cold. On nas-worker, hal-check passes reduced parallelism into the container —
+`CARGO_BUILD_JOBS=4`, `NEXTEST_TEST_THREADS=4`, `SMOKE_JOBS=3` — each overridable from the caller's
+environment; Phase 2 of tk_77e94d11 removes these defaults.
+
 ## The periodic tier
 
 `deploy/ci/periodic.sh` runs *everything*: the gate's tests plus the slow anti-entropy sims, the
@@ -208,6 +219,10 @@ editing the Dockerfile makes a new image instead of replacing the one other chec
 (`HAL_SLOT=fastloop`) never waits behind other workers on the default slot. Runs on one slot take a
 flock on `/src` (needed because cargo's "fresh" check compares source mtimes) and `hal-check.sh`
 prints how long a run waited for it.
+
+The same set of volumes (`riftpipe-src<slot>`, the target volumes, the shared caches) exists separately on
+nas-worker's dind when `HAL_TARGET`/`BUILDQ_NODE` route a run there (homeserver docs/nas-worker.md): the two
+daemons share no volumes, so a slot's first run on nas-worker always builds from cold.
 
 | volume | mounted at | shared across slots? |
 | --- | --- | --- |
