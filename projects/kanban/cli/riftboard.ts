@@ -13,6 +13,8 @@ import { cliEventLogger, deviceIdFor, installId, withFileLock } from "./cliEvent
 import { denoFs } from "./denoFs.ts";
 import { DEFAULT_WEB_URL, resolveConfig } from "./config.ts";
 import { cardShareLink } from "../src/projects.ts";
+import { boardFingerprint } from "../src/boardList.ts";
+import { boardTopic } from "./boardTopic.ts";
 import { boardListPath, parseBoardList, riftpipeConfigDir } from "./boardList.ts";
 import { describeSync, readSyncInputs, type SyncReport, syncJson, syncLine, syncSummary } from "./syncState.ts";
 
@@ -38,7 +40,7 @@ read:
                               --assignee NAME (repeat = any of; exact name, e.g. a board name or ${EVERYONE})
   show <board> <id>                       a card with its description and comments (an archived one too)
   subtask <board> <id>                    the card's subtasks (task items - [ ] / - [x]), numbered
-  link <board> <id>                       the card's link in the web app (opens on devices that have the board; holds no secret)
+  link <board> <id>                       the card's link in the web app (names the board by slug and fingerprint; opens on devices that have the board; holds no secret)
 write (need --author / RIFTBOARD_AUTHOR; each ends with one line on stderr: "sync: connected …" or "saved here; not synced yet: <why>"):
   create <board> --title T [--column C] [--description D | --description-file F | --description-stdin]
          [--add-tag T]… [--groomed] [--assign NAME]   new card; tagged #ungroomed unless --groomed
@@ -513,9 +515,11 @@ export async function run(argv: string[], io: Io): Promise<number> {
           if (!boardSlug || !id) throw new UsageError("link needs <board> <id>");
           await checkBoard(boardSlug);
           if (!(await board.isArchived(boardSlug, id))) await card(boardSlug, id);
+          const topic = await boardTopic(dirOf(boardSlug));
+          const fp = topic === null ? null : boardFingerprint(topic);
           let url: string;
           try {
-            url = cardShareLink(resolved.webUrl, boardSlug, id);
+            url = cardShareLink(resolved.webUrl, boardSlug, id, fp);
           } catch {
             throw new Error(`the web app URL "${resolved.webUrl}" isn't a URL (RIFTBOARD_WEB_URL / web_url)`);
           }

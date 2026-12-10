@@ -231,9 +231,16 @@ session).
     title, and `--json` carries `subtasks: {"done": 3, "total": 7}`
 - attach a screenshot and show it in the card: `riftboard attach <board> <id> shot.png`
 - a card's link for the web app: `riftboard link <board> <id>` →
-  `https://riftboard.rat-catfish.ts.net/?b=<board>&card=<id>` (`--json`:
-  `{"board", "id", "url"}`). It holds no secret: it opens the card on a device
-  that has the board under that slug, and says so on one that doesn't
+  `https://riftboard.rat-catfish.ts.net/?b=<board>&fp=<fingerprint>&card=<id>`
+  (`--json`: `{"board", "id", "url"}`). It holds no secret. `fp` is the board's
+  fingerprint, the first 8 hex of its topic (what riftpipe's logs name it by),
+  read from the board dir's `.riftpipe-sync/` when it contains exactly one topic
+  directory. The CLI omits `fp` if there are none, several, or `.riftpipe-sync/`
+  can't be read. The link opens the card on a device that has a unique
+  fingerprint match, even if the CLI board name isn't a valid web slug (for
+  example `MyBoard`). The web app warns if there is no match, and asks you to
+  choose from the board list if several local boards share the fingerprint.
+  Only links without `fp` use the slug; invalid or repeated `fp` is rejected.
 - link artifacts in a card: a card id (`tk_…`) in its description or comments
   opens that card in the web app; with a `repo: owner/name` line in the board's
   `board.md`, `PR #123` and commit hashes on a `Code:` line link to GitHub

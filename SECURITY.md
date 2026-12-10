@@ -69,6 +69,18 @@ the link never reaches an argument list. `boards join '<link>'` still works but 
 and `riftpipe connect '<link>' <dir>` / `join <ticket> <file>` take it only as an
 argument: `ps` shows it for as long as they run.
 
+**Card links carry the fingerprint, not the secret.** A card's shared link (the web app's
+Copy link, `riftboard link`) is `?b=<slug>&fp=<fingerprint>&card=<id>`: it names the board by
+the sender's slug and by the same fingerprint the logs use, so the receiving device opens the
+unique board with that fingerprint even if the sender's slug is not valid in the browser. The
+fingerprint is 32 of the topic's 256 bits: it doesn't let anyone find, join or read the board,
+but two card links with the same fingerprint may refer to the same board. A link whose fingerprint
+matches none of a device's boards never opens a card, even when a board there has the link's slug;
+the device says the link's board isn't there. If the 32-bit fingerprint matches multiple boards,
+the app doesn't guess by slug or list
+order. It names the local candidates and asks the user to choose from the board list. Only a
+link without `fp` falls back to the slug; an empty, malformed or repeated `fp` is rejected.
+
 ### The rendezvous id is derived from the secret
 
 A board is an [iroh-gossip](https://github.com/n0-computer/iroh-gossip) topic, and

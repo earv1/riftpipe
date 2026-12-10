@@ -113,8 +113,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   reload or a fresh tab opens it once the board lists it, Back closes it. The
   address bar never holds the board's link (stored on the list, then dropped);
   **Copy link** in the card pop-up and `riftboard link` give the secret-free
-  card link, which says so on a device without the board
-  (`e2e/run-card-links.sh`). Card ids, `PR #n` and `Code:` commit hashes in card
+  card link, which also names the board by its fingerprint (`fp=`, the first 8
+  hex of its topic): it opens the right board whatever slug each device gave
+  it, and says so on a device without the board, also when that device has
+  another board under the link's slug. If several local boards match, it
+  names them without opening any (`e2e/run-card-links.sh`,
+  `e2e/run-link-fingerprint.sh`). Card ids, `PR #n` and `Code:` commit hashes in card
   markdown link (`repo:` in `board.md`; `e2e/run-artifact-links.sh`). See the
   [README](../README.md#boards-one-tree-per-board).
 - **Tags + grooming:** a tag is a row field, `tag-<name> = true` (per-field
