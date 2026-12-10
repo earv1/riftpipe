@@ -15,7 +15,8 @@ pub(super) const RECOVERY_FILE: &str = "recovery.bin";
 const LOCK_FILE: &str = "late.lock";
 const CUT_RECONCILIATION_FILE: &str = "cut-reconciliation.bin";
 const CUT_RECONCILIATION_V1: &str = "riftpipe-native-cut-reconciliation-v1";
-const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v2";
+const CUT_RECONCILIATION_V2: &str = "riftpipe-native-cut-reconciliation-v2";
+const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v3";
 
 pub(super) fn storage_error(error: impl Into<String>) -> io::Error {
     io::Error::other(error.into())
@@ -114,13 +115,21 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-struct FileIdentity(u64, u64);
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    // Older journals recorded only dev/ino. Retain these conservatively until
+    // absence is proven; a stamp cannot be reconstructed after inode reuse.
+    stamp: Option<(u64, i64, i64)>, // size, mtime seconds, mtime nanoseconds
+}
 
 impl FileIdentity {
     #[cfg(unix)]
     fn of(meta: &fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        meta.is_file().then(|| Self(meta.dev(), meta.ino()))
+        meta.is_file().then(|| Self {
+            dev: meta.dev(), ino: meta.ino(), stamp: Some((meta.size(), meta.mtime(), meta.mtime_nsec())),
+        })
     }
 
     #[cfg(not(unix))]
@@ -128,6 +137,11 @@ impl FileIdentity {
 
     fn at(path: &Path) -> Option<Self> {
         Self::of(&fs::metadata(path).ok()?)
+    }
+
+    fn matches(&self, current: Self) -> bool {
+        self.dev == current.dev && self.ino == current.ino
+            && (self.stamp.is_none() || self.stamp == current.stamp)
     }
 }
 
@@ -147,8 +161,12 @@ impl CheckoutHolds {
         self.0.iter().filter_map(|(path, hold)| hold.pending.then_some(path))
     }
 
+    pub(super) fn has_resolved(&self) -> bool {
+        self.0.values().any(|hold| !hold.pending)
+    }
+
     fn contains_inode(&self, inode: FileIdentity) -> bool {
-        self.0.values().any(|hold| hold.projections.contains(&inode))
+        self.0.values().any(|hold| hold.projections.iter().any(|held| held.matches(inode)))
     }
 }
 
@@ -158,6 +176,21 @@ fn decode_checkout_holds(bytes: &[u8]) -> io::Result<CheckoutHolds> {
             && postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &holds)).expect("encode checkout holds") == bytes
         {
             return Ok(holds);
+        }
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct LegacyHold {
+        pending: bool,
+        projections: BTreeSet<(u64, u64)>,
+    }
+    if let Ok((CUT_RECONCILIATION_V2, holds)) = postcard::from_bytes::<(&str, BTreeMap<String, LegacyHold>)>(bytes) {
+        if holds.iter().all(|(path, hold)| valid_text_path(path) && (hold.pending || !hold.projections.is_empty()))
+            && postcard::to_allocvec(&(CUT_RECONCILIATION_V2, &holds)).expect("encode legacy inode holds") == bytes
+        {
+            return Ok(CheckoutHolds(holds.into_iter().map(|(path, hold)| (path, CheckoutHold {
+                pending: hold.pending,
+                projections: hold.projections.into_iter().map(|(dev, ino)| FileIdentity { dev, ino, stamp: None }).collect(),
+            })).collect()));
         }
     }
     if let Ok((CUT_RECONCILIATION_V1, paths)) = postcard::from_bytes::<(&str, BTreeSet<String>)>(bytes) {
@@ -201,7 +234,7 @@ fn find_visible_projections(dir: &Path, missing: &mut BTreeSet<FileIdentity>) ->
         } else if kind.is_file() || kind.is_symlink() {
             match fs::metadata(entry.path()) {
                 Ok(meta) => {
-                    if let Some(inode) = FileIdentity::of(&meta) { missing.remove(&inode); }
+                    if let Some(inode) = FileIdentity::of(&meta) { missing.retain(|held| !held.matches(inode)); }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -482,7 +515,7 @@ impl TextRecovery {
         !self.checkout_holds.0.is_empty() && safe_alias_path(path) && FileIdentity::at(&root.join(path)).is_some_and(|id| {
             // The pending canonical path must be allowed to drive its own recovery.
             self.checkout_holds.0.iter().any(|(name, hold)| {
-                (name != path || !hold.pending) && hold.projections.contains(&id)
+                (name != path || !hold.pending) && hold.projections.iter().any(|held| held.matches(id))
             })
         })
     }
@@ -502,7 +535,7 @@ impl TextRecovery {
         // The reconciled checkout can be published. A displaced projection still
         // visible at another name must stay held independently of the checkout path.
         if let Some(current) = FileIdentity::at(&root.join(path)) {
-            hold.projections.remove(&current);
+            hold.projections.retain(|held| !held.matches(current));
         }
         let mut missing = hold.projections.clone();
         if find_visible_projections(root, &mut missing).is_ok() {
@@ -511,6 +544,21 @@ impl TextRecovery {
         // An inconclusive sweep retains the inode holds, not the reservation on
         // the already reconciled canonical path.
         if hold.projections.is_empty() { holds.0.remove(path); }
+        self.save_checkout_holds(records, holds)
+    }
+
+    pub(super) fn prune_resolved_checkout_holds(&mut self, records: &Path, root: &Path) -> io::Result<()> {
+        let mut missing: BTreeSet<_> = self.checkout_holds.0.values().filter(|hold| !hold.pending)
+            .flat_map(|hold| hold.projections.iter().copied()).collect();
+        if find_visible_projections(root, &mut missing).is_err() || missing.is_empty() {
+            return Ok(()); // no proved absence to act on
+        }
+        let mut holds = self.checkout_holds.clone();
+        holds.0.retain(|_, hold| {
+            if hold.pending { return true; }
+            hold.projections.retain(|id| !missing.contains(id));
+            !hold.projections.is_empty()
+        });
         self.save_checkout_holds(records, holds)
     }
 

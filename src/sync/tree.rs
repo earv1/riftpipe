@@ -1624,6 +1624,15 @@ impl TreePeer {
         }
     }
 
+    fn prune_resolved_checkout_holds(&mut self, dir: &Path) {
+        if self.text.checkout_holds.has_resolved() && self.text_state(dir).is_ok() {
+            let records = self.records_dir(dir);
+            if let Err(e) = self.text.prune_resolved_checkout_holds(&records, dir) {
+                eprintln!("[recovery] {}: cannot prune resolved projection holds: {e}", dir.display());
+            }
+        }
+    }
+
     fn held_checkout_alias(&self, dir: &Path, path: &str) -> bool {
         !escapes(path) && !hidden(path)
             && (self.text.held_paths().any(|held| recovery::checkout_alias(dir, path, held))
@@ -2355,10 +2364,14 @@ impl TreePeer {
         let mut tried = self.text_retry_paths();
         let mut out = self.retry_tick(dir, None);
         tried.extend(self.text_retry_paths());
-        let full = self.rescan_requested || (!poll && self.last_full.elapsed() >= self.safety_scan);
+        let safety_scan_due = self.last_full.elapsed() >= self.safety_scan;
+        let full = self.rescan_requested || (!poll && safety_scan_due);
+        if full || (safety_scan_due && self.text.checkout_holds.has_resolved()) {
+            self.last_full = std::time::Instant::now();
+            self.prune_resolved_checkout_holds(dir);
+        }
         if full {
             self.rescan_requested = false;
-            self.last_full = std::time::Instant::now();
             let mut files = Vec::new();
             scan_files(dir, &mut files);
             self.scanned_files += files.len() as u64;
@@ -2484,6 +2497,7 @@ impl TreePeer {
                 }
             }
         }
+        self.prune_resolved_checkout_holds(dir);
         self.last_full = std::time::Instant::now(); // the startup full scan
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
@@ -6707,6 +6721,39 @@ mod tests {
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(assert_text_record(&d, &[]), "hello world\n");
         assert!(!held && published, "an inconclusive alias sweep must not hold the reconciled card");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_prunes_resolved_projection_hold_without_card_edit() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let alias = d.join("preview.bin");
+        std::fs::hard_link(d.join("card.md"), &alias).unwrap();
+        let mut fresh = restart_founder(&d);
+        let hold_file = fresh.records_dir(&d).join("cut-reconciliation.bin");
+        assert!(hold_file.is_file() && fresh.text.blocks("preview.bin"));
+        std::fs::remove_file(alias).unwrap();
+        fresh.request_rescan();
+        fresh.periodic(&d);
+        assert!(!hold_file.exists(), "rescan must prune the resolved hold after its last alias disappears");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_projection_hold_requires_more_than_inode_number() {
+        use std::os::unix::fs::MetadataExt;
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let alias = d.join("preview.bin");
+        std::fs::hard_link(d.join("card.md"), &alias).unwrap();
+        let mut fresh = restart_founder(&d);
+        assert!(fresh.text.blocks("preview.bin"));
+        // Model reuse deterministically: preserve dev/ino but replace the file's stamp.
+        let held = std::fs::metadata(&alias).unwrap();
+        std::fs::write(&alias, b"new unrelated file\n").unwrap();
+        let current = std::fs::metadata(&alias).unwrap();
+        assert_eq!((held.dev(), held.ino()), (current.dev(), current.ino()));
+        assert!(!fresh.local_changes(&alias, &d).is_empty(), "matching dev/ino alone must not suppress unrelated bytes");
         std::fs::remove_dir_all(d).unwrap();
     }
 }
