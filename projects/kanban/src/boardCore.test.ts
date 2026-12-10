@@ -1115,3 +1115,14 @@ Deno.test("moveColumn — reorders board.md, logs column.move; removeColumn — 
   assert.equal(fs.files.get("alpha/board.md"), "# Alpha\n\n- Done\n- Doing\n");
   assert.deepEqual(events, [{ kind: "column.remove", data: { column: "Todo" }, project: "alpha" }]);
 });
+
+Deno.test("column edits — no board.md yet (still syncing): each throws and writes nothing", async () => {
+  const { fs, events, b } = mk();
+  const syncing = /the board is still syncing: try again in a moment/;
+  await assert.rejects(() => b.addColumn("alpha", "Review"), syncing);
+  await assert.rejects(() => b.renameColumn("alpha", "Doing", "In progress"), syncing);
+  await assert.rejects(() => b.moveColumn("alpha", "Done", 0), syncing);
+  await assert.rejects(() => b.removeColumn("alpha", "Todo"), syncing);
+  assert.equal(fs.files.size, 0);
+  assert.deepEqual(events, []);
+});

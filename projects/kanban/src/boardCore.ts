@@ -809,9 +809,12 @@ export function createBoard(deps: BoardDeps) {
 
   // ── Columns (`columnEdit.ts`): only board.md's `- ` lines change; the title, `repo:` and the rest stay ──
 
-  /** `project`'s board.md text (or the default board's) and its columns. */
+  /** `project`'s board.md text and its columns. Throws Error("the board is still syncing: try again in a moment")
+   *  when board.md isn't here yet: an edit of the default columns would write a second board.md, and the sync
+   *  could keep it over the real one (its title, `repo:` and columns). */
   const columnsOf = async (project: string): Promise<{ text: string; columns: string[] }> => {
-    const text = await boardText(project);
+    const text = await deps.fsOf(project).read("board.md");
+    if (text === null) throw new Error("the board is still syncing: try again in a moment");
     return { text, columns: parseBoardMd(text).columns };
   };
   /** Write `project`'s board.md: `text` with its columns set to `columns`. */
