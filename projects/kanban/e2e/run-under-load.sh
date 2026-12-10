@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e-harness: wraps another run-*.sh, given as $1 (run-suite.sh periodic skips it)
 # Run an e2e script RUNS times, next to BURN busy-loop CPU burners (0 = idle), and print each run's
 # result and its ADD timing lines (addTiming.mjs). Builds the wasm and bundle once first.
 #   projects/kanban/e2e/run-under-load.sh <run-*.sh> [RUNS=10] [BURN=0]

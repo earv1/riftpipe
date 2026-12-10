@@ -39,6 +39,7 @@ import { hasSketch, isSketchOf, Sketch } from "./Sketch.tsx";
 import { caretFromClick, type CardLinks, Markdown } from "./Markdown.tsx";
 import { setSubtaskDone, setSubtaskDoneMatching } from "./subtasks.ts";
 import { cardAccess } from "./archive.ts";
+import { descriptionWrites } from "./descriptionWrites.ts";
 
 /** One attachment: an image preview (for image types), a download link and (for a writer) a delete
  *  button. The bytes are re-read when THIS file changes (a peer's merged edit shows up live) — not
@@ -172,25 +173,10 @@ export function CardDetail(props: {
   // The History section reads the shared history store; start it on first use.
   onMount(() => startHistory());
 
-  // Description writes (typed text, ticks) run one at a time, in order. While any is queued or
-  // running, or one started after a load began, that load's stored text is older than what's
-  // being written: it doesn't replace the local text (that could undo a tick, and a save made
-  // after it would store the old text). The last write to finish reloads.
-  let descWrites = 0;
-  let descWritesStarted = 0;
-  let descChain: Promise<unknown> = Promise.resolve();
-  function writeDescription<T>(write: () => Promise<T>): Promise<T> {
-    descWrites++;
-    descWritesStarted++;
-    const run = descChain.then(write);
-    descChain = run.catch(() => {});
-    return run.finally(() => {
-      if (--descWrites === 0) void load();
-    });
-  }
+  const descWrites = descriptionWrites(() => void load());
 
   const load = async () => {
-    const writesBefore = descWritesStarted;
+    const canApplyDescription = descWrites.canApplyRead();
     const live = await getCardDetail(props.project, props.id);
     const arch = live === null ? await getArchivedCardDetail(props.project, props.id) : null;
     const d = live ?? arch;
@@ -206,7 +192,7 @@ export function CardDetail(props: {
     setDetail(d);
     // Only seed local fields if the user isn't actively editing them.
     if (!titleFocused) setTitle(d.title);
-    if (!descFocused && descWrites === 0 && descWritesStarted === writesBefore) setDescription(d.description);
+    if (!descFocused && canApplyDescription()) setDescription(d.description);
   };
 
   // Initial load + re-fetch whenever the id or the refresh tick changes.
@@ -237,7 +223,7 @@ export function CardDetail(props: {
           // load sees it): stop saving then.
           if (ro()) break;
           if (key === "title") await patchCard(props.project, props.id, { title: value() });
-          else await writeDescription(() => patchCard(props.project, props.id, { description: value() }));
+          else await descWrites.run(() => patchCard(props.project, props.id, { description: value() }));
         } while (dirty);
       } catch {
         // patchCard refused (the card's card.md is gone: archived or deleted): show what is there now.
@@ -306,7 +292,7 @@ export function CardDetail(props: {
     if (ro()) return;
     const seen = description();
     setDescription(setSubtaskDone(seen, index, done));
-    void writeDescription(() =>
+    void descWrites.run(() =>
       editCard(props.project, props.id, { description: (stored) => setSubtaskDoneMatching(stored, seen, index, done) })
     ).catch((e) => alert(e instanceof Error ? e.message : String(e)));
   };

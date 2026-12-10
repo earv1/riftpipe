@@ -195,7 +195,10 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
   nvim_bridge_e2e`, excluded everywhere (it needs two nvims).
 - the periodic tier also runs every e2e `run-*.sh` script, over n0's public relays (board-isolation,
   board-list, card-links and card-images included), which is the real-network coverage the hermetic smoke
-  lane gives up.
+  lane gives up. A `run-*.sh` that is a harness or tool, not a test (`run-repeat.sh`, `run-under-load.sh`,
+  `run-shot-card-modal.sh`, `run-suite.sh`), says so with a `# e2e-harness: <what it is>` line at the top,
+  and `run-suite.sh periodic` skips it. Give a new harness that line: one without it runs with no
+  arguments, and if it fails on its usage line, the suite's FAIL line (and the end of its log) says so.
 
 `deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
 (`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.
@@ -332,3 +335,25 @@ on retry (smoke 494 s); fastloop c8036b2 had 9 of 14. Every run below was hal-ch
 
 Smoke after rust costs the gate the smoke lane's time on top of rust's (~+40 s on a quiet hal) and saves the retries
 (fastloop 17's smoke lane took 494 s; failed one-CPU first tries ran 19–114 s against 12–54 s for their retries).
+
+### Hermetic gate, 2026-12-10 (branch `pi/hermetic-relay`, tk_336cdce2)
+
+One gate on hal with `GATE_NETLOG=1`, before (step 1, the trunk) and after (local iroh relay + pkarr relay):
+
+| | off-machine TCP connections | to n0's relays + dns.iroh.link | smoke lane |
+|---|---|---|---|
+| before | 6483 | 348 | 13 specs (seconds not recorded; `/tmp/gate-before.log` was gone, step 1's card comment didn't keep the smoke timing) |
+| after  | 1 | 0 | 113 s, 17 specs |
+
+The connections left after are one line, `151.101.66.137:443` — a Fastly IP from the web lane's npm/deno fetch, not n0.
+With `HAL_NETWORK=none` (no network, warm caches): smoke ok (69s), rust failed (65s) — 8 tests, all with the same
+cause, a WebRTC/ICE socket call returning `io error: No such device (os error 19)` once the container has no
+non-loopback network device: `net::webrtc::tests::channel_not_open_by_the_deadline_after_ice_fails_with_the_transport_states`,
+`net::webrtc::tests::channel_opens_within_a_keepalive_interval_of_ice_connecting`,
+`net::webrtc::tests::closing_the_channel_ends_recv_on_both_ends`,
+`net::webrtc::tests::connection_failed_before_the_channel_opens_fails_instead_of_hanging`,
+`net::webrtc::tests::establishes_and_carries_a_message`, `net::webrtc::tests::signaling_connect_records_its_phases_in_order`,
+`riftpipe::networking native_peers_bridge_via_signaling_server`, `riftpipe::networking full_stack_upgrades_to_webrtc_and_carries_data`.
+web ok (17s), release ok (2s). No code change made for this (plan step 11): the WebRTC path is out of this plan's
+scope (native_peers_bridge_via_signaling_server is already quarantined, tk_16d1e086; the other 7 are periodic-only
+or exercise the same signaling-server bridge).

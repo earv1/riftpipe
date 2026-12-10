@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e-harness: a screenshot tool, not a test (run-suite.sh periodic skips it)
 # Card pop-up shots + axe for the UX loops (shot-card-modal.mjs); OUT, THEME and SCENES pass through
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"; cd "$ROOT"

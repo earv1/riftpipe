@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e-harness: runs the other run-*.sh scripts (the periodic mode skips it)
 # projects/kanban/e2e/run-suite.sh smoke <out dir>
 #   smoke     the gate's browser tier (docs/ci.md): the specs in smoke.txt, minus the e2e entries of
 #             deploy/ci/quarantine.txt, $SMOKE_JOBS (default 6) at a time against one `vite preview` of the ALREADY BUILT
@@ -6,7 +7,9 @@
 #             makes it "flaky" (the gate passes and prints it: quarantine it).
 #             The gate runs it under deploy/ci/hermetic-net.sh (local relays: docs/ci.md → Hermetic network).
 #             SMOKE_ONLY="<spec> …" runs just those specs instead of smoke.txt (by-hand checks).
-#   periodic  every run-*.sh test script (not the harnesses run-repeat.sh, run-under-load.sh, run-shot-card-modal.sh), one at a time, no retries; builds the native binary, the wasm and the bundle once and runs the scripts with E2E_PREBUILT=1 (timeout 900 s each). A failed build is the row "build fail".
+#   periodic  every run-*.sh test script, one at a time, no retries; builds the native binary, the wasm and the bundle once and runs the scripts with E2E_PREBUILT=1 (timeout 900 s each). A failed build is the row "build fail".
+#             A script with a "# e2e-harness: <what it is>" line (a harness or tool, not a test: run-repeat.sh, run-under-load.sh,
+#             run-shot-card-modal.sh, this one) is skipped. A script that fails on its usage line is named as a likely unmarked harness.
 # Writes <out dir>/<spec>.log (and <spec>.retry.log) and <out dir>/results.tsv: name<TAB>pass|fail|flaky<TAB>seconds.
 # Exit 0 = no "fail" row. Port: $SMOKE_PORT (default 8390).
 set -uo pipefail
@@ -61,7 +64,7 @@ smoke() {
 }
 
 periodic() {
-  local t0=$SECONDS s name rc fail=0
+  local t0=$SECONDS s name rc usage_line msg fail=0
   if ! { ( cd "$ROOT" && cargo build --quiet --bin riftpipe ) \
       && ( cd "$ROOT/projects/kanban/wasm" && wasm-pack build --no-opt --target web --out-dir pkg ) \
       && "$ROOT/deploy/ci/wasm-opt-cached.sh" "$ROOT/projects/kanban/wasm/pkg/kanban_wasm_bg.wasm" \
@@ -71,11 +74,17 @@ periodic() {
   npm_deps
   for s in "$E2E"/run-*.sh; do
     name="$(basename "$s" .sh)"; name="${name#run-}"
-    case "$name" in repeat|under-load|shot-card-modal|suite) continue ;; esac
+    if grep -q '^# e2e-harness:' "$s"; then echo "skip  $name (e2e-harness)"; continue; fi
     t0=$SECONDS
     ( cd "$ROOT" && E2E_PREBUILT=1 timeout 900 bash "$s" ) >"$OUT/$name.log" 2>&1; rc=$?
-    if [ "$rc" = 0 ]; then printf '%s\tpass\t%s\n' "$name" $((SECONDS - t0)) >>"$OUT/results.tsv"; echo "pass  $name"
-    else printf '%s\tfail\t%s\n' "$name" $((SECONDS - t0)) >>"$OUT/results.tsv"; echo "FAIL  $name (rc $rc)"; fail=1; fi
+    if [ "$rc" = 0 ]; then printf '%s\tpass\t%s\n' "$name" $((SECONDS - t0)) >>"$OUT/results.tsv"; echo "pass  $name"; continue; fi
+    printf '%s\tfail\t%s\n' "$name" $((SECONDS - t0)) >>"$OUT/results.tsv"; fail=1
+    usage_line="$(head -n 5 "$OUT/$name.log" | grep -m1 -E '(^|: )usage:')"
+    if [ -n "$usage_line" ]; then
+      # A harness without the marker, run with no arguments: say so in the output and in the log periodic-status shows.
+      msg="FAIL  $name (rc $rc): stopped on its usage line; a harness? give it a '# e2e-harness: <what it is>' line: $usage_line"
+      echo "$msg"; echo "[run-suite] $msg" >>"$OUT/$name.log"
+    else echo "FAIL  $name (rc $rc)"; fi
   done
   exit $fail
 }

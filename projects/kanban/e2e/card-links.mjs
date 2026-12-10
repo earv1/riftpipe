@@ -313,7 +313,9 @@ try {
     if (params(a).get("b") !== "alpha") throw new Error("board lost");
     await hasTitle(a, "c1");
     await noSecret(a);
-    if ((await boardLink(a)) !== ticket) throw new Error("a isn't live on alpha");
+    // A hosts on a link with no address until its endpoint reaches the relay again. Compare the
+    // board (secret + host id), not step 1's relay address.
+    if ((await boardLink(a))?.slice(0, 128) !== ticket.slice(0, 128)) throw new Error("a isn't live on alpha");
   });
 
   await step("15 ws mode (the native bridge): the room stays in the hash, and there is no Copy link", async () => {

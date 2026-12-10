@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e-harness: wraps another run-*.sh, given as $1 (run-suite.sh periodic skips it)
 # Pass-rate gate for a flaky-by-nature e2e (real relays, shared machine):
 # run SCRIPT N times, each only once the 1-minute load is <= MAX_LOAD (a run
 # under heavy load proves nothing), and exit 0 iff at least NEED runs passed.
