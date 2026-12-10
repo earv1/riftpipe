@@ -5,6 +5,7 @@ card-markdown
 multi-board
 tags
 board-search
+card-seen
 assignee
 artifact-links
 subtasks

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onMount, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onMount, untrack, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
   cleanLeftovers,
@@ -67,6 +67,7 @@ import {
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
+import { isChanged, lastChangeByOthers, loadSeen, markSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
 import { restoreMessage } from "./quarantine.ts";
 import { saveDeviceName, savedDeviceName } from "./deviceName.ts";
@@ -762,6 +763,9 @@ export function App() {
     // Another tab changed this browser's board list (added a board, saw a new name).
     window.addEventListener("storage", (e) => {
       if (e.key === BOARD_LIST_KEY) setBoardList(loadList(secretKV()));
+      // Another tab opened a card of the live board: its dot goes here too.
+      const lv = liveBoard();
+      if (lv !== null && e.key === seenKey(lv.topic)) setSeen(loadSeen(localStorage, lv.topic, new Date().toISOString()));
     });
 
     // A hosted board's link with its relay address, once the endpoint reached a relay.
@@ -824,6 +828,42 @@ export function App() {
     const s = staleness(ts, historyNow());
     return s && ts ? { ...s, ts } : null;
   };
+  // ── What this device has seen (`seen.ts`): per board, in localStorage; never synced ──
+  const [seen, setSeen] = createSignal<SeenState | null>(null);
+  createEffect(() => {
+    const lv = liveBoard();
+    setSeen(lv === null ? null : loadSeen(localStorage, lv.topic, new Date().toISOString()));
+  });
+  /** When each card last changed on another device: the changed dot's clock. */
+  const othersChange = createMemo(() => lastChangeByOthers(historyEvents(), myId()));
+  /** Whether `card` (the live board's) changed on another device since this device last opened it. */
+  const changedSince = (card: ProjCard): boolean => {
+    const s = seen();
+    return s !== null && !card.readonly && isChanged(s, card.id, othersChange().get(card.id));
+  };
+  /** Mark live-board card `id` seen now (`markSeen`), dropping entries of cards no longer on the board. */
+  const markCardSeen = (id: string) => untrack(() => {
+    const lv = liveBoard();
+    const s = seen();
+    if (lv === null || s === null) return;
+    const keep = new Set(board.cards.filter((c) => c.project === lv.slug).map((c) => c.id));
+    const next = markSeen(s, id, new Date().toISOString(), othersChange().get(id), keep);
+    saveSeen(localStorage, lv.topic, next);
+    setSeen(next);
+  });
+  // Opening a card marks it seen, and so does closing it (what changed while it was open was seen too).
+  let seenOpen: CardRef | null = null;
+  createEffect(() => {
+    const c = openCard();
+    const lv = untrack(liveBoard);
+    for (const r of [seenOpen, c]) if (r !== null && lv !== null && r.project === lv.slug) markCardSeen(r.id);
+    seenOpen = c;
+  });
+  // The tab title: the board and how many of its cards wait in Review, e.g. "(3) riftpipe".
+  createEffect(() => {
+    if (!board.loaded || board.title === "") return;
+    document.title = tabTitle(board.title, noAccess() ? 0 : reviewCount(board.cards));
+  });
   const titleOf = (id: string) => board.cards.find((c) => c.id === id)?.title ?? pastTitles().get(id) ?? id;
   const viewer = (): Viewer => ({ me: myId(), owner: authState().author });
 
@@ -1363,6 +1403,9 @@ export function App() {
                         <div class="card-project">
                           <span class="project-tag" style={{ "--project-hue": String(projectHue(card.project)) }} title={card.project}>{projectTitle(card.project)}</span>
                         </div>
+                      </Show>
+                      <Show when={changedSince(card)}>
+                        <span class="changed-dot" role="img" aria-label="Changed since you last opened it" title="Changed since you last opened it" />
                       </Show>
                       <span
                         class="title title-link"

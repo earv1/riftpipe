@@ -127,6 +127,12 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   filters the cards the board already holds (no writes, nothing synced); a
   status line counts the matches or says none match, with Clear search. `/`
   focuses it, Esc clears it (`src/boardSearch.ts`, `e2e/board-search.mjs`).
+- **Tab title and changed dots:** the tab title shows how many cards wait in
+  a Review column, e.g. "(3) riftpipe". A card another device changed since
+  this device last opened it (its newest card event from another device) gets
+  a small dot until it is opened. What this device has seen is kept per board
+  in localStorage (`riftboard:seen:<topic>`): never synced, and a first visit
+  starts clean (`src/seen.ts`, `e2e/card-seen.mjs`).
 - **Assignee:** one `assignee` row field per card (its own LWW register): a
   board name (that project's agent picks it up), `everyone`, or any name. The
   card pop-up's Assignee picker offers `everyone` + this device's boards and
