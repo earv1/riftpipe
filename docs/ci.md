@@ -195,7 +195,10 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
   nvim_bridge_e2e`, excluded everywhere (it needs two nvims).
 - the periodic tier also runs every e2e `run-*.sh` script, over n0's public relays (board-isolation,
   board-list, card-links and card-images included), which is the real-network coverage the hermetic smoke
-  lane gives up.
+  lane gives up. A `run-*.sh` that is a harness or tool, not a test (`run-repeat.sh`, `run-under-load.sh`,
+  `run-shot-card-modal.sh`, `run-suite.sh`), says so with a `# e2e-harness: <what it is>` line at the top,
+  and `run-suite.sh periodic` skips it. Give a new harness that line: one without it runs with no
+  arguments, and if it fails on its usage line, the suite's FAIL line (and the end of its log) says so.
 
 `deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
 (`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.
