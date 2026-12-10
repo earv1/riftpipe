@@ -1664,12 +1664,12 @@ impl GossipTreeSync {
         {
             let mut wake = recovery_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if acquire_late_lock(topic).await.is_some() { let _ = wake.try_send(true); }
+                if acquire_late_lock(topic).await.is_some() { let _ = wake.try_send(()); }
             });
         }
         let recovery_wake = crate::recovery::WakeListener::new(topic, {
             let mut wake = recovery_tx.clone();
-            move || { let _ = wake.try_send(false); }
+            move || { let _ = wake.try_send(()); }
         });
 
         let (sy, nb, rt, vs, snd, cph, st, ot, ms, lane) = (
@@ -1686,7 +1686,7 @@ impl GossipTreeSync {
         );
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
-            lane.clone().retry(true).await;
+            lane.clone().retry().await;
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
@@ -1732,7 +1732,7 @@ impl GossipTreeSync {
                 Stop,
                 Tick,
                 Ae,
-                Recovery(bool),
+                Recovery,
                 Net(Option<bool>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
@@ -1742,19 +1742,19 @@ impl GossipTreeSync {
                     _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
-                    r = recovery_rx.next() => Wake::Recovery(r.unwrap_or(false)),
+                    _ = recovery_rx.next() => Wake::Recovery,
                     n = net_rx.next() => Wake::Net(n),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
                     Wake::Stop => break,
-                    Wake::Recovery(cleanup) => {
-                        lane.clone().retry(cleanup).await;
+                    Wake::Recovery => {
+                        lane.clone().retry().await;
                         ae.on_loss(js_sys::Date::now() as u64);
                         continue;
                     }
                     Wake::Tick => {
-                        let released = lane.clone().retry(false).await;
+                        let released = lane.clone().retry().await;
                         let now = js_sys::Date::now() as u64;
                         if released { ae.on_loss(now); }
                         if online && rejoin.due(now) {
@@ -1945,7 +1945,7 @@ impl GossipTreeSync {
             StorageListener::add(move |ev: web_sys::StorageEvent| {
                 let Some(key) = ev.key() else { return };
                 if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
-                let _ = wake.try_send(false);
+                let _ = wake.try_send(());
             })
         };
 

@@ -109,10 +109,17 @@ pub async fn write_bytes(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u
 }
 
 async fn write_bytes_with_close(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
+    let handle = create_file_handle(dir, name).await?;
+    write_handle_with_close(&handle, bytes, fail_close).await
+}
+
+async fn create_file_handle(dir: &FileSystemDirectoryHandle, name: &str) -> Result<FileSystemFileHandle, JsValue> {
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(true);
-    let handle: FileSystemFileHandle =
-        JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await?.unchecked_into();
+    Ok(JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await?.unchecked_into())
+}
+
+async fn write_handle_with_close(handle: &FileSystemFileHandle, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
     let w: FileSystemWritableFileStream =
         JsFuture::from(handle.create_writable()).await?.unchecked_into();
     let written = write_and_close(&w, bytes, fail_close).await;
@@ -326,16 +333,29 @@ pub(crate) async fn write_record_checked(topic: &[u8; 32], record: &DurablePath)
     let bytes = postcard::to_allocvec(record).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let name = format!("{}.rec", riftpipe_core::sync::record_name(&record.path));
     let temporary = format!("{RECOVERY_RECORD_TEMP}{}", hex(&riftpipe_core::crypto::generate_secret()));
-    write_bytes_with_close(&dir, &temporary, &bytes, fail_recovery_io(topic, &record.path, RecoveryIo::WriteRecord)).await?;
-    if fail_recovery_io(topic, &record.path, RecoveryIo::MoveRecord) {
-        return Err(JsValue::from_str("injected interruption before OPFS record move"));
+    let handle = create_file_handle(&dir, &temporary).await?;
+    let result = async {
+        // Refuse unsupported atomic installation before writing the payload.
+        let move_file: js_sys::Function = js_sys::Reflect::get(&handle, &"move".into())?.dyn_into()?;
+        write_handle_with_close(&handle, &bytes, fail_recovery_io(topic, &record.path, RecoveryIo::WriteRecord)).await?;
+        if fail_recovery_io(topic, &record.path, RecoveryIo::MoveRecord) {
+            // Model an interrupted tab: ordinary retries reclaim this temp.
+            return Ok(false);
+        }
+        let moved = move_file.call1(&handle, &name.into())?;
+        JsFuture::from(js_sys::Promise::resolve(&moved)).await?;
+        Ok(true)
+    }.await;
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(JsValue::from_str("injected interruption before OPFS record move")),
+        Err(error) => {
+            if let Err(cleanup) = JsFuture::from(dir.remove_entry(&temporary)).await {
+                if !missing_handle(&cleanup) { web_sys::console::warn_1(&cleanup); }
+            }
+            Err(error)
+        }
     }
-    let handle = checked_file(&dir, &temporary).await?.ok_or_else(|| JsValue::from_str("recovery record temp disappeared"))?;
-    // Create and close off to the side: an interruption must not expose a zero-byte canonical .rec.
-    let move_file: js_sys::Function = js_sys::Reflect::get(&handle, &"move".into())?.dyn_into()?;
-    let moved: js_sys::Promise = move_file.call1(&handle, &name.into())?.dyn_into()?;
-    JsFuture::from(moved).await?;
-    Ok(())
 }
 
 const RECOVERY_RECORD_TEMP: &str = ".recovery-record-";

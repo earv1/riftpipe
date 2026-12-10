@@ -1489,6 +1489,36 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_failed_record_write_cleans_its_temp() {
+        let topic = generate_secret();
+        let path = "card.md";
+        let mut syncer = Syncer::new("temp-cleanup");
+        syncer.local_text(path, "old");
+        let old = syncer.durable(path).unwrap();
+        syncer.local_text(path, "new");
+        let new = syncer.durable(path).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &old).await?;
+            opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::WriteRecord);
+            assert!(opfs::write_record_checked(&topic, &new).await.is_err());
+            let dir =
+                opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
+            assert_eq!(
+                opfs::list(&dir).await.len(),
+                1,
+                "rejected record install must reclaim its own temp"
+            );
+            assert_eq!(
+                opfs::read_record_checked(&topic, path).await,
+                Lookup::Found(old)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[wasm_bindgen_test]
     async fn recovery_web_atomic_record_move() {
         let topic = generate_secret();
         let path = "card.md";

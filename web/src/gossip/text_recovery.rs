@@ -450,7 +450,7 @@ impl MeshText {
         Ok((ok, comparisons))
     }
 
-    pub(super) async fn retry(self: Rc<Self>, cleanup: bool) -> bool {
+    pub(super) async fn retry(self: Rc<Self>) -> bool {
         if self.session.strong_count() == 0 {
             return false;
         }
@@ -476,10 +476,8 @@ impl MeshText {
                 &this.session,
             )
             .await?;
-            if cleanup {
-                if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
-                    warn(&e);
-                }
+            if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
+                warn(&e);
             }
             let prev = this.sy.borrow().generation();
             let mut notify = Vec::new();
@@ -719,7 +717,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tab.lane.clone().retry(false).await;
+        tab.lane.clone().retry().await;
         assert!(!tab.lane.sy.borrow().is_tombstoned(CARD));
         assert!(
             tab.changes.borrow().is_empty(),
@@ -791,7 +789,7 @@ mod tests {
             let waiter = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
             if fault {
                 inject_recovery_io(topic, CARD, RecoveryIo::ReadRecord);
-                waiter.lane.clone().retry(true).await;
+                waiter.lane.clone().retry().await;
                 assert_eq!(
                     opfs::read_record_checked(&topic, CARD).await,
                     Lookup::Missing
@@ -802,7 +800,7 @@ mod tests {
                 );
                 assert!(!waiter.drain().iter().any(contains_card));
             }
-            waiter.lane.clone().retry(true).await;
+            waiter.lane.clone().retry().await;
             assert_eq!(
                 opfs::read_record_checked(&topic, CARD).await,
                 Lookup::Found(expected.clone())
@@ -827,7 +825,7 @@ mod tests {
         })
         .await
         .unwrap();
-        old.lane.clone().retry(false).await;
+        old.lane.clone().retry().await;
         with_recovery_lock(topic, move |lock| async move {
             assert!(lock
                 .read_visible_text(id, CARD)
@@ -864,7 +862,7 @@ mod tests {
             .unwrap());
         assert!(!other.drain().iter().any(contains_card));
         drop(original);
-        other.lane.clone().retry(true).await;
+        other.lane.clone().retry().await;
         let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
             panic!("installed file")
         };
@@ -904,7 +902,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tab.lane.clone().retry(false).await;
+        tab.lane.clone().retry().await;
         let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
             panic!("installed file")
         };
@@ -947,7 +945,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tab.lane.clone().retry(false).await;
+        tab.lane.clone().retry().await;
         let mut sent_text = false;
         for msg in tab.drain() {
             if let SyncMsg::TextDelta { ops, .. } = msg {
@@ -1046,7 +1044,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!spans.is_empty());
-        tab.lane.clone().retry(false).await;
+        tab.lane.clone().retry().await;
         let Lookup::Found(record) = opfs::read_record_checked(&topic, CARD).await else {
             panic!("installed record")
         };
