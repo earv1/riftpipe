@@ -12,3 +12,4 @@ themes
 quarantine
 archive
 offline-board
+board-list
