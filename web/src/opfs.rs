@@ -10,7 +10,7 @@
 //! tabs. The path API ([`read_path`] / [`write_path`] / [`list_path`]) addresses
 //! the active board's tree.
 
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{cell::{Cell, RefCell}, collections::BTreeSet};
 
 use crate::recovery::{with_recovery_lock, SessionRebirths, TextInput, TextOutcome};
 
@@ -32,22 +32,38 @@ const BOARDS_DIR: &str = ".boards";
 /// skips it.
 const SYNC_DIR: &str = ".riftpipe-sync";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoardActivation {
+    pub(crate) topic: [u8; 32],
+    generation: u64,
+}
+
 thread_local! {
-    /// The board (topic) the path API is scoped to — set on connect. Unset before
-    /// the first connect: then it's the board this page will connect to
-    /// ([`crate::tree_sync::page_board_topic`]), so pre-connect reads see the
-    /// same tree.
-    static ACTIVE_BOARD: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
+    /// Set on connect; before then the path API uses the board this page will connect to.
+    static ACTIVE_BOARD: Cell<Option<BoardActivation>> = const { Cell::new(None) };
 }
 
 /// Scope the path API to board `topic` (on connect).
 pub(crate) fn set_active_board(topic: [u8; 32]) {
-    ACTIVE_BOARD.with(|b| *b.borrow_mut() = Some(topic));
+    ACTIVE_BOARD.with(|board| {
+        let current = board.get();
+        if current.is_some_and(|active| active.topic == topic) { return; }
+        // A return to a previously opened topic is a new activation.
+        let generation = current.map_or(1, |active| active.generation.wrapping_add(1));
+        board.set(Some(BoardActivation { topic, generation }));
+    });
+}
+
+pub(crate) fn active_board_activation() -> BoardActivation {
+    ACTIVE_BOARD.with(Cell::get).unwrap_or_else(|| BoardActivation {
+        topic: crate::tree_sync::page_board_topic(),
+        generation: 0,
+    })
 }
 
 /// The board the path API currently addresses.
 pub(crate) fn active_board() -> [u8; 32] {
-    ACTIVE_BOARD.with(|b| *b.borrow()).unwrap_or_else(crate::tree_sync::page_board_topic)
+    active_board_activation().topic
 }
 
 fn hex(bytes: &[u8]) -> String {

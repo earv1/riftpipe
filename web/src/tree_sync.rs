@@ -867,27 +867,33 @@ pub(crate) fn link_sync_up() -> bool {
     SYNC.with(|c| c.borrow().is_some())
 }
 
-/// Observe the current checkout when a save straddles pair activation, or
-/// when priming a live pair. Never replay bytes captured before the board lock.
-pub(crate) async fn try_observe_pair_text(
-    board: [u8; 32], path: String,
+/// Retry the checked observation if a save straddled pair activation.
+pub(crate) async fn try_observe_pair_save(board: [u8; 32], path: String) -> Option<Result<(), JsValue>> {
+    try_observe_pair_text(board, path, &[25, 100]).await
+}
+
+/// Never replay bytes captured before the board lock.
+async fn try_observe_pair_text(
+    board: [u8; 32], path: String, retry_delays_ms: &[u32],
 ) -> Option<Result<(), JsValue>> {
     let (syncer, outbound) = SYNC.with(|c| {
         let active = c.borrow();
         let session = active.as_ref().filter(|s| s.board == Some(board))?;
         Some((session.syncer.clone(), session.outbound.clone()))
     })?;
+    let activation = crate::opfs::active_board_activation();
+    if activation.topic != board { return Some(Ok(())); }
     let device = load_or_create_device().id();
-    let mut retry_delays = [25, 100].into_iter();
+    let mut retry_delays = retry_delays_ms.iter().copied();
     loop {
-        if !is_live_pair(board, &syncer) { return Some(Ok(())); }
+        if !is_live_pair(activation, &syncer) { return Some(Ok(())); }
         let result = crate::recovery::with_recovery_lock(board, {
             let (path, syncer, outbound) = (path.clone(), syncer.clone(), outbound.clone());
             move |lock| async move {
-                if !is_live_pair(board, &syncer) { return Ok(()); }
+                if !is_live_pair(activation, &syncer) { return Ok(()); }
                 lock.require_unreserved_text(device, &path).await?;
                 let checkout = crate::opfs::read_text_path_checked(&board, &path).await;
-                if !is_live_pair(board, &syncer) { return Ok(()); }
+                if !is_live_pair(activation, &syncer) { return Ok(()); }
                 let message = match checkout {
                     Lookup::Found(text) => syncer.borrow_mut().local_text(&path, &text),
                     Lookup::Missing => syncer.borrow_mut().local_delete(&path),
@@ -899,7 +905,7 @@ pub(crate) async fn try_observe_pair_text(
                 Ok(())
             }
         }).await;
-        if result.is_ok() || !is_live_pair(board, &syncer) { return Some(Ok(())); }
+        if result.is_ok() || !is_live_pair(activation, &syncer) { return Some(Ok(())); }
         let Some(delay_ms) = retry_delays.next() else { return Some(result); };
         // Release the board lock between attempts. The next attempt reads the
         // current path again, without carrying a snapshot across the delay.
@@ -907,8 +913,8 @@ pub(crate) async fn try_observe_pair_text(
     }
 }
 
-fn is_live_pair(board: [u8; 32], syncer: &Rc<RefCell<Syncer>>) -> bool {
-    crate::opfs::active_board() == board && SYNC.with(|c| {
+fn is_live_pair(activation: crate::opfs::BoardActivation, syncer: &Rc<RefCell<Syncer>>) -> bool {
+    crate::opfs::active_board_activation() == activation && SYNC.with(|c| {
         c.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(&s.syncer, syncer))
     })
 }
@@ -977,7 +983,7 @@ impl TreeSync {
     async fn prime_pair(board: [u8; 32]) {
         match crate::opfs::recovery_text_paths(board).await {
             Ok(paths) => for path in paths {
-                let Some(result) = try_observe_pair_text(board, path).await else { return };
+                let Some(result) = try_observe_pair_text(board, path, &[]).await else { return };
                 if let Err(e) = result { web_sys::console::warn_1(&e); }
             },
             Err(e) => web_sys::console::warn_1(&e),
@@ -1332,6 +1338,68 @@ mod tests {
                 "pair startup must publish the committed save (activation race: {straddles_activation}, failed post-save read: {fail_post_save_read})");
         }
         SYNC.with(|c| *c.borrow_mut() = previous);
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_priming_skips_blocked_text_without_retry() {
+        use crate::opfs;
+        use futures_util::FutureExt;
+
+        crate::gossip::clear_active();
+        let topic = riftpipe_core::crypto::generate_secret();
+        opfs::set_active_board(topic);
+        opfs::write_text_path_checked(&topic, "a-blocked.md", "blocked").await.unwrap();
+        opfs::write_text_path_checked(&topic, "b-next.md", "next").await.unwrap();
+        let root = opfs::board_root(&topic).await.unwrap();
+        opfs::write_bytes(&root, "next.bin", b"nontext").await.unwrap();
+
+        let (outbound, mut sent) = unbounded();
+        let pair = TreeSync {
+            outbound,
+            board: Some(topic),
+            syncer: Rc::new(RefCell::new(Syncer::new("pair"))),
+            on_merged: Rc::new(|_| {}),
+        };
+        let previous = SYNC.with(|c| c.borrow_mut().replace(pair));
+        // A retry would succeed and send a-blocked.md before priming the other files.
+        opfs::inject_recovery_io(topic, "a-blocked.md", opfs::RecoveryIo::ReadText);
+        TreeSync::prime_pair(topic).await;
+        SYNC.with(|c| *c.borrow_mut() = previous);
+
+        let mut paths = Vec::new();
+        while let Some(Some(bytes)) = sent.next().now_or_never() {
+            let msg: SyncMsg = postcard::from_bytes(&bytes).unwrap();
+            paths.push(msg.path().unwrap().to_owned());
+        }
+        assert_eq!(paths, ["b-next.md", "next.bin"],
+            "priming must continue to the next text and non-text paths without retrying the blocked path");
+    }
+
+    #[wasm_bindgen_test]
+    fn recovery_web_pair_observation_ends_on_board_switch() {
+        use crate::opfs;
+
+        let topic = riftpipe_core::crypto::generate_secret();
+        opfs::set_active_board(topic);
+        let (outbound, _) = unbounded();
+        let syncer = Rc::new(RefCell::new(Syncer::new("pair")));
+        let pair = TreeSync {
+            outbound,
+            board: Some(topic),
+            syncer: syncer.clone(),
+            on_merged: Rc::new(|_| {}),
+        };
+        let previous = SYNC.with(|c| c.borrow_mut().replace(pair));
+        let activation = opfs::active_board_activation();
+        assert!(is_live_pair(activation, &syncer));
+        opfs::set_active_board(riftpipe_core::crypto::generate_secret());
+        opfs::set_active_board(topic);
+        let old_is_live = is_live_pair(activation, &syncer);
+        let resumed_is_live = is_live_pair(opfs::active_board_activation(), &syncer);
+        SYNC.with(|c| *c.borrow_mut() = previous);
+
+        assert!(!old_is_live, "returning to a board must not revive an old retry");
+        assert!(resumed_is_live, "a fresh observation can use the active board");
     }
 
     /// The legacy-root decision: adopt only where no other device's claim was
