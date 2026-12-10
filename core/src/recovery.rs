@@ -37,7 +37,7 @@
 //! overrules a replayed Delete only if every deletion ID is already superseded.
 //! Rebirth order matches the ordinary Syncer: guaranteed within a writer session. Adapters
 //! keep one `RebirthCounter` per board writer session and pass it into every detached draft.
-//! The counter is not journaled; only origins with retained committed ops can advance its floor.
+//! Only allocations by this session advance its counter. The counter is not journaled.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
 use crate::provenance::{agent_tag, device_tag};
-use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, PastTomb, SyncMsg, Syncer, TreeTombstone};
+use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer};
 use crate::text::EgWalkerText;
 
 pub const RECOVERY_MAGIC: &str = "riftpipe-recovery-v2";
@@ -1083,33 +1083,12 @@ pub(crate) fn recovery_agent(writer: &str, phase: char, id: [u8; 16]) -> String 
 pub struct RebirthCounter(u64);
 
 impl RebirthCounter {
-    pub(crate) fn next_agent(
-        &mut self,
-        writer: &str,
-        tomb: &TreeTombstone,
-        ops: &[u8],
-        past: &[PastTomb],
-        id: IntentId,
-    ) -> String {
-        // Sort after legacy decimal rebirths and random intent/revision namespaces. The
-        // fixed-width generation sorts before the uniqueness suffix within this namespace.
-        const TAG: &str = "z";
-        let held = std::iter::once((tomb, ops))
-            .chain(past.iter().map(|p| (&p.tomb, p.ops.as_slice())))
-            // A Delete can assert an origin without providing any of its history.
-            .filter(|(_, ops)| !ops.is_empty())
-            .filter_map(|(t, _)| t.origin.as_ref())
-            .filter_map(|(agent, _)| {
-                let suffix = agent.strip_prefix(writer)?.strip_prefix('~')?;
-                if let Some((hex, _)) = suffix.strip_prefix(TAG).and_then(|s| s.split_once('-')) {
-                    return (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten();
-                }
-                suffix.parse::<u64>().ok()
-            })
-            .max()
-            .unwrap_or_default();
-        self.0 = self.0.max(held).saturating_add(1);
-        format!("{writer}~{TAG}{:016x}-{}", self.0, hex_recovery_id(id))
+    pub(crate) fn next_agent(&mut self, writer: &str, id: IntentId) -> Result<String, &'static str> {
+        // A committed root can have a remotely supplied agent name. Only local allocation
+        // advances the counter. The fixed-width generation sorts before the uniqueness suffix.
+        let generation = self.0.checked_add(1).ok_or("text rebirth generation overflow")?;
+        self.0 = generation;
+        Ok(format!("{writer}~z{generation:016x}-{}", hex_recovery_id(id)))
     }
 }
 
@@ -1126,39 +1105,13 @@ mod tests {
     const REVISION: ProjectionId = [2; 16];
 
     #[test]
-    fn rebirth_uses_largest_retained_generation_of_this_writer() {
-        let tomb = |agent: &str| TreeTombstone {
-            ids: vec![1],
-            seen: Vec::new(),
-            origin: Some((agent.into(), 0)),
-            vv: Vec::new(),
-            version: 0,
-            prior: Vec::new(),
-        };
-        let retained = |agent: &str| {
-            let mut doc = EgWalkerText::new(agent);
-            doc.edit_to("held");
-            PastTomb { tomb: tomb(agent), ops: doc.encode_full() }
-        };
-        let past = [retained("writer~15"), retained("writer-other~900")];
-        let mut counter = RebirthCounter::default();
-        let first = counter.next_agent("writer", &tomb("writer~2"), &[], &past, [255; 16]);
-        assert!(first.starts_with("writer~z0000000000000010-"));
-        let active = retained(&format!("{first}~1"));
-        let next = RebirthCounter::default().next_agent("writer", &active.tomb, &active.ops, &past, [1; 16]);
-        assert!(next.starts_with("writer~z0000000000000011-"));
-        assert!(first < next);
-        let unbacked = tomb("writer~zffffffffffffffff-unbacked");
-        assert!(counter.next_agent("writer", &unbacked, &[], &[], [1; 16]).starts_with("writer~z0000000000000011-"));
-        let unbacked_past = PastTomb { tomb: unbacked.clone(), ops: Vec::new() };
-        assert!(counter
-            .next_agent("writer", &active.tomb, &active.ops, &[unbacked_past], [1; 16])
-            .starts_with("writer~z0000000000000012-"));
-        let backed_max = retained("writer~zffffffffffffffff-00000000000000000000000000000000~1");
-        let mut saturated = RebirthCounter::default();
-        let one = saturated.next_agent("writer", &backed_max.tomb, &backed_max.ops, &[], [1; 16]);
-        let two = saturated.next_agent("writer", &unbacked, &[], &[], [2; 16]);
-        assert!(one.starts_with("writer~zffffffffffffffff-") && one != two);
+    fn rebirth_order_is_monotone_until_counter_exhaustion() {
+        let mut counter = RebirthCounter(u64::MAX - 2);
+        let penultimate = counter.next_agent("writer", [255; 16]).unwrap();
+        let last = counter.next_agent("writer", [1; 16]).unwrap();
+        assert!(penultimate < last, "generation, not intent ID, orders rebirths at the limit");
+        assert_eq!(counter.next_agent("writer", [2; 16]), Err("text rebirth generation overflow"));
+        assert_eq!(counter.next_agent("writer", [3; 16]), Err("text rebirth generation overflow"));
     }
 
     fn record(doc: &EgWalkerText) -> DurablePath {

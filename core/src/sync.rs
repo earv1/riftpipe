@@ -2409,11 +2409,8 @@ impl Syncer {
                         },
                     );
                 }
-                if let (VisibleBase::Missing, Some(DurableKind::Deleted { tomb, ops, past })) =
-                    (&visible, original.as_ref().map(|record| &record.kind))
-                {
-                    // The import above checked that each retained oplog matches its tomb origin.
-                    scratch.set_agent(rebirths.next_agent(&self.agent, tomb, ops, past, id));
+                if matches!(visible, VisibleBase::Missing) && scratch.is_tombstoned(path) {
+                    scratch.set_agent(rebirths.next_agent(&self.agent, id)?);
                 }
                 let saved_base = scratch.apply_recovery_snapshot(path, &visible, text)?;
                 if matches!(input, DraftTextInput::SavedSnapshot(_)) {

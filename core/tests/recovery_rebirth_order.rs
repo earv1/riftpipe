@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use riftpipe_core::recovery::{
     next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter,
-    RecoveryState, TextDraft, TextEffect, VisibleAck,
+    RecoveryState, TextDraft, TextEffect, VisibleAck, VisibleBase,
 };
-use riftpipe_core::sync::{Change, SyncMsg, Syncer};
+use riftpipe_core::sync::{Change, DurableKind, SyncMsg, Syncer};
 
 const PATH: &str = "card.md";
 const WRITER: &str = "writer";
@@ -196,4 +196,34 @@ fn unbacked_delete_origin_cannot_exhaust_local_rebirth_order() {
     assert!(writer.is_tombstoned(PATH));
     save(&mut writer, &mut journal, &mut rebirths, Some(FIRST), 2);
     assert_eq!(contents(&writer), FIRST);
+}
+
+#[test]
+fn admitted_history_does_not_advance_local_rebirth_counter() {
+    let claimed_writer = format!("{WRITER}~zffffffffffffffff-{}~1", "00".repeat(16));
+    let mut source = Syncer::new(claimed_writer);
+    let forged_text = "history with an unproven author";
+    let forged = source.local_text(PATH, forged_text).unwrap();
+    let delete = source.local_delete(PATH).unwrap();
+
+    let mut writer = Syncer::new(WRITER);
+    let mut journal = RecoveryState::new(TOPIC, DEVICE);
+    let mut rebirths = RebirthCounter::default();
+    apply_draft(&mut writer, &mut journal, &mut rebirths, DraftTextInput::Admitted(forged), None, 1);
+    assert_eq!(contents(&writer), forged_text);
+    apply_draft(&mut writer, &mut journal, &mut rebirths, DraftTextInput::Admitted(delete), Some(forged_text), 2);
+    let Some(DurableKind::Deleted { ops, .. }) = writer.durable(PATH).map(|r| r.kind) else {
+        panic!("expected an active tomb for the admitted history");
+    };
+    assert!(!ops.is_empty(), "the tomb holds the claimed writer's actual oplog");
+
+    save(&mut writer, &mut journal, &mut rebirths, Some(FIRST), 250);
+    let (mut peer, previous) = peer_that_misses_next_delete(&writer);
+    let first = writer.committed_text_base(PATH);
+    save(&mut writer, &mut journal, &mut rebirths, None, 3);
+    save(&mut writer, &mut journal, &mut rebirths, Some(SECOND), 4);
+    second_rebirth_wins(&mut writer, &mut peer, previous);
+    let latest = writer.committed_text_base(PATH);
+    assert!(matches!((first, latest),
+        (VisibleBase::Present { origin: first, .. }, VisibleBase::Present { origin: latest, .. }) if first < latest));
 }
