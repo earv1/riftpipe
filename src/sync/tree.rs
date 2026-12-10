@@ -1588,7 +1588,7 @@ impl TreePeer {
         let Applied { change, replies: merged, save } = self.syncer.receive(msg);
         let marks_saved = self.persist_late(dir);
         if !marks_saved {
-            if let Some(path) = save.as_ref().filter(|p| self.syncer.has_pending_compensation(p)) {
+            if let Some(path) = save.as_ref().filter(|p| !escapes(p) && !hidden(p) && self.syncer.has_pending_compensation(p)) {
                 self.late_held_writes.entry(path.clone()).or_insert(base.take());
             }
         }
@@ -1630,16 +1630,16 @@ impl TreePeer {
         replies
     }
 
-    /// Write merged bytes to disk, then their record. On failure the file keeps
-    /// its old bytes, so neither `seen` (the poll would push the old bytes back
-    /// as a local edit) nor the record (a restart would restore a state the
-    /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry.
+    /// Write merged bytes to disk, then their record. A compensated file is replaced atomically;
+    /// if it can't land, the retry materializes the latest state instead of reusing these bytes.
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
-        self.syncer.prepare_compensation_write(&path, &bytes);
         let compensating = self.syncer.has_pending_compensation(&path);
-        if compensating && !self.persist_late(dir) {
-            self.late_held_writes.entry(path).or_default();
-            return;
+        if compensating {
+            self.syncer.prepare_compensation_write(&path, &bytes);
+            if !self.persist_late(dir) {
+                self.late_held_writes.entry(path).or_default();
+                return;
+            }
         }
         let full = dir.join(&path);
         if let Some(parent) = full.parent() {
