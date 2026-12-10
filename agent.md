@@ -26,6 +26,10 @@
   and use `HEAD~N` style git refs.
 - Work lands on feature branches; the user pushes and merges PRs.
 - `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
+- **No n0 from the gate or from test loops**: the gate's rust and smoke lanes run under `deploy/ci/hermetic-net.sh`
+  (a local iroh relay + pkarr relay; `RIFTPIPE_IROH_RELAY`/`RIFTPIPE_IROH_PKARR`). Run networking tests by hand,
+  and above all any loop that repeats them, under it too (docs/ci.md → Hermetic network). New e2e specs launch
+  Chromium with `launchBrowser()` from `projects/kanban/e2e/boards.mjs`.
 - `web/` is a separate wasm crate excluded from the workspace; verify it with
   `web/test-headless.sh`, not `cargo test`.
 - **Ship with `deploy/fastloop.sh`** (docs/ci.md): gate → image → live in ≤ 5 min warm. `--staging` deploys

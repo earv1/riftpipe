@@ -46,7 +46,8 @@ Four lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with 
 done, so the browsers don't share the CPU with the release compile (that timed specs out):
 
 - **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 6 threads), minus
-  `deploy/ci/quarantine.txt`; it compiles first (`--no-run`, marked `rust-built` in the timeline).
+  `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
+  marked `rust-built` in the timeline).
 - **web** — the kanban wasm crate (`wasm-pack build --no-opt`, then `deploy/ci/wasm-opt-cached.sh`,
   cached by the raw wasm's sha256), the vite bundle, `deno test`/`deno check`.
 - **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
@@ -76,6 +77,25 @@ e2e spec or rust test that failed then passed on retry (`passed only on retry, q
 `[gate] PASSED|FAILED in <N>s`. `--artifacts` makes a passing gate write a tar to stdout — the release
 binary, `deploy/riftboard-layout.sh`, and the bundle the smoke specs just tested — so the runtime
 image is built from exactly what the gate ran, with no second compile.
+
+### Hermetic network
+
+The gate makes no connection to n0's relays or DNS (riftpipe tk_336cdce2). `deploy/ci/hermetic-net.sh
+<riftpipe binary> <command…>` starts `iroh-relay --dev` (plain HTTP on 127.0.0.1, a free port, no metrics, no
+QUIC address discovery; the binary is in the dev image) and `<riftpipe binary> pkarr-relay`. It exports their URLs
+as `RIFTPIPE_IROH_RELAY` and `RIFTPIPE_IROH_PKARR`, runs the command, and stops both servers.
+
+- Native endpoints (`net::transport::IrohNet`) then use that relay only, and publish and resolve EndpointIds
+  at that pkarr relay instead of n0's DNS. Every test in the process and every `riftpipe` it spawns inherits
+  this. A relay set without a pkarr relay turns EndpointId lookup off, rather than falling back to n0.
+- The rust lane runs nextest under it with `target/debug/riftpipe`.
+- By hand, run networking tests, and above all any loop that repeats them, the same way:
+  `deploy/hal-check.sh -- 'cargo build --bin riftpipe && deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run --test mesh'`.
+- Still on n0: the periodic tier (the real-network nextest tests, the `run-*.sh` e2e scripts,
+  `web/test-headless.sh`).
+
+To check it, use the network knobs above. `GATE_NETLOG=1` lists the off-machine connections of one gate;
+`HAL_NETWORK=none` runs a gate with no network at all.
 
 ## The build queue
 

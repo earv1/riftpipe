@@ -2,7 +2,7 @@
 # deploy/ci/gate.sh [--artifacts] — the gate (docs/ci.md). Runs in the riftpipe-dev container from the checkout
 # root, normally through hal-check (deploy/fastloop.sh does: HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh --artifacts).
 # Four lanes, each logging to $GATE_LOGS/<lane>.log (default /tmp/gate), timings in $GATE_LOGS/timeline:
-#   rust     cargo nextest, profile gate (1 retry, 6 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run)
+#   rust     cargo nextest, profile gate (1 retry, 6 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run); runs under deploy/ci/hermetic-net.sh
 #   web      kanban wasm (--no-opt + cached wasm-opt) → vite bundle → deno tests + check
 #   release  the native release binary (own target dir, /cache/target-release) and `cargo check` of web/ for wasm32
 #   smoke    the smoke e2e specs (run-suite.sh smoke) against the web lane's bundle
@@ -27,7 +27,7 @@ lane_rust() {
   [ -n "$filter" ] && args+=(-E "$filter")
   $NICE cargo nextest run --no-run "${args[@]}"
   mark rust-built
-  cargo nextest run "${args[@]}"
+  deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run "${args[@]}"
 }
 lane_web() {
   ( cd projects/kanban/wasm && wasm-pack build --no-opt --target web --out-dir pkg )
