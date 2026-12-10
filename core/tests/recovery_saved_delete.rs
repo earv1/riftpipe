@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use riftpipe_core::recovery::{
-    next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RecoveryState,
-    TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
+    next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter,
+    RecoveryState, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
 };
 use riftpipe_core::sync::{DurableKind, SyncMsg, Syncer};
 
@@ -15,7 +15,9 @@ const RECREATE: [u8; 16] = [2; 16];
 
 fn plan(syncer: &Syncer, input: DraftTextInput<'_>, id: [u8; 16]) -> TextIntent {
     let base = syncer.committed_text_base(PATH);
-    let TextDraft::Planned(intent) = syncer.draft_text(PATH, base, input, &BTreeMap::new(), false, id).unwrap() else {
+    let TextDraft::Planned(intent) =
+        syncer.draft_text(PATH, base, input, &BTreeMap::new(), false, id, &mut RebirthCounter::default()).unwrap()
+    else {
         panic!("expected planned text recovery")
     };
     *intent

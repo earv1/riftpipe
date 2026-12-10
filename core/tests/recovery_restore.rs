@@ -94,8 +94,8 @@ fn syncer_restore_reordering_reference() {
 mod journal {
     use super::*;
     use riftpipe_core::recovery::{
-        next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RecoveryState,
-        TextDraft, TextEffect, VisibleAck, VisibleBase,
+        next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter,
+        RecoveryState, TextDraft, TextEffect, VisibleAck, VisibleBase,
     };
     use std::collections::BTreeMap;
 
@@ -113,7 +113,11 @@ mod journal {
             self.id += 1;
             let base = self.syncer.committed_text_base(PATH);
             let input = DraftTextInput::Admitted(msg);
-            match self.syncer.draft_text(PATH, base, input, &BTreeMap::new(), false, [self.id; 16]).unwrap() {
+            match self
+                .syncer
+                .draft_text(PATH, base, input, &BTreeMap::new(), false, [self.id; 16], &mut RebirthCounter::default())
+                .unwrap()
+            {
                 TextDraft::Planned(intent) => {
                     let mut journal = RecoveryState::new([4; 32], [5; 32]);
                     let id = intent.id();
@@ -171,7 +175,15 @@ mod journal {
 
     fn plan_restore(syncer: &Syncer, restore: SyncMsg) -> RecoveryState {
         let TextDraft::Planned(intent) = syncer
-            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), &BTreeMap::new(), false, [6; 16])
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted(restore),
+                &BTreeMap::new(),
+                false,
+                [6; 16],
+                &mut RebirthCounter::default(),
+            )
             .unwrap()
         else {
             panic!("expected a standalone Restore plan");
@@ -238,6 +250,7 @@ mod journal {
                     &BTreeMap::new(),
                     false,
                     [8; 16],
+                    &mut RebirthCounter::default(),
                 )
                 .unwrap()
             else {
@@ -248,7 +261,7 @@ mod journal {
         } else {
             assert!(plain.local_delete(PATH).is_none());
             assert!(matches!(journaled.draft_text(PATH, VisibleBase::Missing, DraftTextInput::SavedDelete,
-                &BTreeMap::new(), false, [8; 16]).unwrap(), TextDraft::Unchanged { replies } if replies.is_empty()));
+                &BTreeMap::new(), false, [8; 16], &mut RebirthCounter::default()).unwrap(), TextDraft::Unchanged { replies } if replies.is_empty()));
         }
     }
 
@@ -262,6 +275,52 @@ mod journal {
         finish_restore_racing_checkout(Some("transient local file"), None);
     }
 
+    #[test]
+    fn replayed_delete_leaves_checked_empty_file_after_restore() {
+        let (mut plain, mut a, _) = deleted();
+        let old_delete = plain.full_state().into_iter().find(|m| matches!(m, SyncMsg::Delete { .. })).unwrap();
+        let (restore, _) = rebirth(&plain, &mut a);
+        plain.receive(copy_msg(&restore));
+        assert!(plain.local_text(PATH, "").is_none());
+        let ordinary = plain.receive(copy_msg(&old_delete));
+        assert!(ordinary.change.is_none() && ordinary.save.is_none() && !plain.is_tombstoned(PATH));
+        let (syncer, _, _) = deleted();
+        let mut journaled = Receiver::new(syncer);
+        journaled.receive(restore);
+        let record = journaled.syncer.durable(PATH).unwrap();
+        let draft = |base, msg| {
+            journaled
+                .syncer
+                .draft_text(
+                    PATH,
+                    base,
+                    DraftTextInput::Admitted(msg),
+                    &BTreeMap::new(),
+                    false,
+                    [11; 16],
+                    &mut RebirthCounter::default(),
+                )
+                .unwrap()
+        };
+        let TextDraft::Unchanged { replies } = draft(VisibleBase::EmptyUntracked, copy_msg(&old_delete)) else {
+            panic!("replayed Delete must not reserve or remove the checked empty file");
+        };
+        assert!(matches!(replies.as_slice(), [SyncMsg::Restore { .. }]), "only metadata is sent, no text ops");
+        assert_eq!(journaled.syncer.durable(PATH).as_ref(), Some(&record));
+        assert!(
+            matches!(draft(VisibleBase::Missing, copy_msg(&old_delete)), TextDraft::Planned(_)),
+            "without a file the ordinary Syncer keeps the Delete"
+        );
+        let SyncMsg::Delete { path, mut ids, seen, origin, vv, version } = old_delete else { unreachable!() };
+        ids.push(ids[0].wrapping_add(1));
+        assert!(
+            matches!(
+                draft(VisibleBase::EmptyUntracked, SyncMsg::Delete { path, ids, seen, origin, vv, version }),
+                TextDraft::Planned(_)
+            ),
+            "a Delete with a new ID is not an old replay"
+        );
+    }
     #[test]
     fn committed_restore_allows_file_only_empty_create() {
         let (mut plain, mut a, _) = deleted();
@@ -279,6 +338,7 @@ mod journal {
             &BTreeMap::new(),
             false,
             [8; 16],
+            &mut RebirthCounter::default(),
         );
         assert!(matches!(draft, Ok(TextDraft::CreateUntrackedEmpty)), "zero-byte create after Restore is file-only");
         assert_eq!(journaled.syncer.durable(PATH), Some(record));
@@ -293,8 +353,15 @@ mod journal {
         rx.receive(restore);
         let record = rx.syncer.durable(PATH).unwrap();
         for input in [DraftTextInput::StartupScan, DraftTextInput::SavedSnapshot("")] {
-            let draft =
-                rx.syncer.draft_text(PATH, VisibleBase::EmptyUntracked, input, &BTreeMap::new(), false, [8; 16]);
+            let draft = rx.syncer.draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                input,
+                &BTreeMap::new(),
+                false,
+                [8; 16],
+                &mut RebirthCounter::default(),
+            );
             assert!(
                 matches!(draft, Ok(TextDraft::Unchanged { replies }) if replies.is_empty()),
                 "a checked zero-byte file neither blocks nor produces ops after Restore"
@@ -307,7 +374,8 @@ mod journal {
                 DraftTextInput::LocalDelete,
                 &BTreeMap::new(),
                 false,
-                [8; 16]
+                [8; 16],
+                &mut RebirthCounter::default(),
             ),
             Ok(TextDraft::RemoveUntrackedEmpty)
         ));
@@ -322,6 +390,7 @@ mod journal {
                 &BTreeMap::new(),
                 false,
                 [8; 16],
+                &mut RebirthCounter::default(),
             )
             .unwrap()
         else {

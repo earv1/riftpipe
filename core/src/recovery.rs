@@ -33,7 +33,11 @@
 //! `EmptyUntracked` is a checked zero-byte file with no live text or active tomb. It can coexist
 //! with an empty-op Restore record. Fence `CreateUntrackedEmpty` and `RemoveUntrackedEmpty` as
 //! file-only operations: no record or journal changes and no publishable ops. Keep the Restore
-//! history; typing at that base inserts, never deletes unseen text.
+//! history; typing at that base inserts, never deletes unseen text. A checked empty file
+//! overrules a replayed Delete only if every deletion ID is already superseded.
+//! Rebirth order matches the ordinary Syncer: guaranteed within a writer session. Adapters
+//! keep one `RebirthCounter` per board writer session and pass it into every detached draft.
+//! Only allocations by this session advance its counter. The counter is not journaled.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -1109,9 +1113,27 @@ pub fn stage_text(
     Ok(projection)
 }
 
+fn hex_recovery_id(id: [u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub(crate) fn recovery_agent(writer: &str, phase: char, id: [u8; 16]) -> String {
-    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{writer}~{phase}{hex}")
+    format!("{writer}~{phase}{}", hex_recovery_id(id))
+}
+
+/// One counter per long-lived board writer session, shared by its detached drafts.
+/// Allocation may leave gaps when a draft is discarded. Do not reset it when reloading the journal.
+#[derive(Debug, Default)]
+pub struct RebirthCounter(u64);
+
+impl RebirthCounter {
+    pub(crate) fn next_agent(&mut self, writer: &str, id: IntentId) -> Result<String, &'static str> {
+        // A committed root can have a remotely supplied agent name. Only local allocation
+        // advances the counter. The fixed-width generation sorts before the uniqueness suffix.
+        let generation = self.0.checked_add(1).ok_or("text rebirth generation overflow")?;
+        self.0 = generation;
+        Ok(format!("{writer}~z{generation:016x}-{}", hex_recovery_id(id)))
+    }
 }
 
 #[cfg(test)]
@@ -1125,6 +1147,16 @@ mod tests {
     const TOPIC: [u8; 32] = [42; 32];
     const ID: IntentId = [1; 16];
     const REVISION: ProjectionId = [2; 16];
+
+    #[test]
+    fn rebirth_order_is_monotone_until_counter_exhaustion() {
+        let mut counter = RebirthCounter(u64::MAX - 2);
+        let penultimate = counter.next_agent("writer", [255; 16]).unwrap();
+        let last = counter.next_agent("writer", [1; 16]).unwrap();
+        assert!(penultimate < last, "generation, not intent ID, orders rebirths at the limit");
+        assert_eq!(counter.next_agent("writer", [2; 16]), Err("text rebirth generation overflow"));
+        assert_eq!(counter.next_agent("writer", [3; 16]), Err("text rebirth generation overflow"));
+    }
 
     fn record(doc: &EgWalkerText) -> DurablePath {
         DurablePath {
@@ -1412,6 +1444,7 @@ mod planning_tests {
                 state.cuts(),
                 true,
                 ID,
+                &mut RebirthCounter::default(),
             )
             .unwrap(),
         );
@@ -1456,6 +1489,7 @@ mod planning_tests {
                 state.cuts(),
                 true,
                 [6; 16],
+                &mut RebirthCounter::default(),
             )
             .unwrap(),
         );
@@ -1488,6 +1522,7 @@ mod planning_tests {
                 state.cuts(),
                 true,
                 ID,
+                &mut RebirthCounter::default(),
             )
             .unwrap(),
         );
@@ -1611,6 +1646,7 @@ mod planning_tests {
                     state.cuts(),
                     false,
                     ID,
+                    &mut RebirthCounter::default(),
                 )
                 .unwrap(),
         );
@@ -1687,11 +1723,28 @@ mod planning_tests {
         let tomb = r.durable(PATH).unwrap();
         let cuts = BTreeMap::new();
         assert!(
-            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).is_err(),
+            r.draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::LocalSnapshot(""),
+                &cuts,
+                false,
+                ID,
+                &mut RebirthCounter::default()
+            )
+            .is_err(),
             "an active tombstone cannot be covered by a file-only empty create"
         );
         assert!(r
-            .draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::StartupScan, &cuts, false, ID)
+            .draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::StartupScan,
+                &cuts,
+                false,
+                ID,
+                &mut RebirthCounter::default()
+            )
             .is_err());
         assert_eq!(r.durable(PATH).as_ref(), Some(&tomb));
 
@@ -1699,7 +1752,16 @@ mod planning_tests {
         let restored = r.durable(PATH).unwrap();
         assert!(is_restore_metadata(&restored));
         assert!(matches!(
-            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, false, ID).unwrap(),
+            r.draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::LocalSnapshot(""),
+                &cuts,
+                false,
+                ID,
+                &mut RebirthCounter::default()
+            )
+            .unwrap(),
             TextDraft::CreateUntrackedEmpty
         ));
         assert_eq!(r.durable(PATH).as_ref(), Some(&restored));
@@ -1711,15 +1773,33 @@ mod planning_tests {
         let mut r = Syncer::new("admin");
         let cuts = BTreeMap::new();
         assert!(matches!(
-            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, true, ID).unwrap(),
+            r.draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::LocalSnapshot(""),
+                &cuts,
+                true,
+                ID,
+                &mut RebirthCounter::default()
+            )
+            .unwrap(),
             TextDraft::CreateUntrackedEmpty
         ));
         assert!(matches!(
-            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::LocalDelete, &cuts, true, ID).unwrap(),
+            r.draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::LocalDelete,
+                &cuts,
+                true,
+                ID,
+                &mut RebirthCounter::default()
+            )
+            .unwrap(),
             TextDraft::RemoveUntrackedEmpty
         ));
         assert!(matches!(
-            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::SavedDelete, &cuts, true, ID).unwrap(),
+            r.draft_text(PATH, VisibleBase::EmptyUntracked, DraftTextInput::SavedDelete, &cuts, true, ID, &mut RebirthCounter::default()).unwrap(),
             TextDraft::Unchanged { replies } if replies.is_empty()
         ));
         assert!(r.durable(PATH).is_none());
@@ -1731,6 +1811,7 @@ mod planning_tests {
                 &cuts,
                 true,
                 ID,
+                &mut RebirthCounter::default(),
             )
             .unwrap(),
         );
@@ -1748,6 +1829,7 @@ mod planning_tests {
                     &cuts,
                     true,
                     ID,
+                    &mut RebirthCounter::default(),
                 )
                 .unwrap(),
         );
