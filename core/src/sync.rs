@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::image::{ImageSv, TileImage};
 use crate::record::{self, Field, Fields};
+use crate::recovery::{
+    self, ActiveCut, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase, RestoreHint,
+    TextDraft, TextIntent, VisibleBase,
+};
 use crate::text::EgWalkerText;
 
 /// THE text-vs-LWW classification: `.md` files merge as text CRDTs, everything
@@ -264,6 +268,18 @@ impl SyncMsg {
     /// [`Syncer::receive_untrusted_read`] — but nothing else it sends is applied.
     pub fn is_read_request(&self) -> bool {
         matches!(self, SyncMsg::Hello { .. } | SyncMsg::Resync { .. })
+    }
+
+    /// Final publication filter, including the inventory of a Hello. Use it before signing
+    /// or enqueueing, for both unsolicited messages and direct/read-only replies.
+    pub fn without_blocked_paths(mut self, mut blocked: impl FnMut(&str) -> bool) -> Option<Self> {
+        if let Self::Hello { versions, lww_versions } = &mut self {
+            versions.retain(|(path, _)| !blocked(path));
+            lww_versions.retain(|(path, _)| !blocked(path));
+        } else if self.path().is_some_and(&mut blocked) {
+            return None;
+        }
+        Some(self)
     }
 
     /// The single path this message names, if any.
@@ -1032,20 +1048,36 @@ impl Syncer {
         if self.late.marks.iter().any(|m| m.device == device) {
             return false;
         }
-        let tag = crate::provenance::device_tag(&device);
-        let mut held = BTreeMap::new();
-        let mut origins = BTreeMap::new();
-        let tomb_docs = self.tombs.iter().filter_map(|(p, t)| t.doc.as_ref().map(|d| (p, d)));
-        for (path, doc) in self.docs.iter().chain(tomb_docs) {
-            let ends = doc.agent_seq_ends(&tag);
-            if let (false, Some((agent, seq))) = (ends.is_empty(), doc.origin()) {
-                held.insert(path.clone(), ends);
-                origins.insert(path.clone(), (agent, seq as u64));
-            }
+        let LateCut { paths, .. } = self.snapshot_revoked(device);
+        let (mut held, mut origins) = (BTreeMap::new(), BTreeMap::new());
+        for (path, cut) in paths {
+            origins.insert(path.clone(), cut.origin);
+            held.insert(path, cut.ends);
         }
         self.late.marks.push(crate::provenance::LateMark { device, held, origins, pending: Vec::new() });
         self.late_dirty = true;
         true
+    }
+
+    /// Snapshot the revoking session's exact view, including retained text tomb histories.
+    /// Does not install a cut, change trust, or mutate the publishing Syncer.
+    pub fn snapshot_revoked(&self, device: crate::identity::DeviceId) -> LateCut {
+        let tag = crate::provenance::device_tag(&device);
+        let tomb_docs = self.tombs.iter().filter_map(|(p, t)| t.doc.as_ref().map(|d| (p, d)));
+        let paths = self
+            .docs
+            .iter()
+            .chain(tomb_docs)
+            .filter_map(|(path, doc)| {
+                if !recovery::valid_text_path(path) {
+                    return None;
+                }
+                let origin = recovery::portable_origin(doc)?;
+                let ends = doc.agent_seq_ends(&tag);
+                (!ends.is_empty()).then(|| (path.clone(), PathCut { origin, ends }))
+            })
+            .collect();
+        LateCut { device, paths }
     }
 
     /// Drop marks of devices authorized again (re-granted).
@@ -1547,6 +1579,106 @@ impl Syncer {
         None
     }
 
+    /// Install one validated committed text record without diffing tree bytes. Neither an
+    /// unreadable record nor a record from an unfinished journal may be installed by the driver.
+    pub fn import_committed_text(&mut self, record: &DurablePath) -> Result<(), &'static str> {
+        let doc = recovery::record_history(record, &self.agent)?;
+        let path = &record.path;
+        if self.durable(path).as_ref() == Some(record) {
+            return Ok(());
+        }
+        self.drop_live(path);
+        self.records.remove(path);
+        self.tombs.remove(path);
+        self.superseded.remove(path);
+        self.past.remove(path);
+        match &record.kind {
+            DurableKind::Text { .. } => {
+                self.install_text_live(path, doc.expect("checked text history"), Vec::new(), Vec::new())
+            }
+            DurableKind::TextReborn { superseded, past, .. } => {
+                self.install_text_live(path, doc.expect("checked text history"), superseded.clone(), past.clone());
+            }
+            DurableKind::Deleted { tomb, past, .. } => self.install_text_tomb(path, tomb.clone(), doc, past.clone()),
+            _ => unreachable!("checked text record kind"),
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    fn install_text_live(&mut self, path: &str, doc: EgWalkerText, superseded: Vec<u64>, past: Vec<PastTomb>) {
+        if !superseded.is_empty() {
+            self.superseded.insert(path.into(), superseded);
+        }
+        if !past.is_empty() {
+            self.past.insert(path.into(), past);
+        }
+        self.docs.insert(path.into(), doc);
+    }
+
+    fn install_text_tomb(&mut self, path: &str, tomb: TreeTombstone, doc: Option<EgWalkerText>, past: Vec<PastTomb>) {
+        if !past.is_empty() {
+            self.past.insert(path.into(), past);
+        }
+        self.bury(path, tomb, doc);
+    }
+
+    /// The record's projected base, not an observation of the file. Only use it once checked
+    /// storage establishes that this record is what was installed; inspect the disk separately.
+    pub fn committed_text_base(&self, path: &str) -> VisibleBase {
+        match self.docs.get(path).and_then(recovery::portable_origin) {
+            Some(origin) => {
+                let d = &self.docs[path];
+                VisibleBase::Present { origin, frontier: d.portable_frontier(&d.version()) }
+            }
+            None => VisibleBase::Missing,
+        }
+    }
+
+    /// Materialize and frame a current path afresh. A native WAL retry must use its existing
+    /// read/observe/merge writer before using any resulting frames; nothing here queues bytes.
+    pub fn current_path_write(&self, path: &str) -> Applied {
+        let bytes = if self.tombs.contains_key(path) {
+            None
+        } else if let Some(doc) = self.docs.get(path) {
+            Some(doc.content().into_bytes())
+        } else if let Some(row) = self.records.get(path) {
+            Some(record::materialize(row))
+        } else if let Some(img) = self.images.get(path) {
+            Some(img.materialize())
+        } else if let Some((_, bytes)) = self.lww.get(path) {
+            Some(bytes.clone())
+        } else if let Some(text) = self.wal_text(path) {
+            Some(text.into_bytes())
+        } else {
+            return Applied::default();
+        };
+        let change = Some(match bytes {
+            Some(bytes) => Change::Write { path: path.into(), bytes },
+            None => Change::Remove { path: path.into() },
+        });
+        Applied { change, replies: self.current_path_reply(path), save: (!is_wal_path(path)).then(|| path.into()) }
+    }
+
+    /// Fresh full path state, including a Restore before a recreated doc's full state.
+    /// In the new driver this also answers Resync, so a lost Restore hint is refetched.
+    pub fn current_path_reply(&self, path: &str) -> Vec<SyncMsg> {
+        if self.tombs.contains_key(path) {
+            return vec![self.tomb_msg(path)];
+        }
+        if let Some(wal) = self.wals.get(path) {
+            let mut budget = WAL_REPLY_MAX_BYTES;
+            return wal_batches(path, wal_capped(wal.frames(), &mut budget));
+        }
+        let mut full = self.full_msgs(path);
+        if !full.is_empty() {
+            if let Some(ids) = self.superseded.get(path).filter(|ids| !ids.is_empty()) {
+                full.insert(0, SyncMsg::Restore { path: path.into(), ids: ids.clone() });
+            }
+        }
+        full
+    }
+
     /// Restore `rec` given the file's current bytes (`None` if it is gone — an offline delete).
     /// Call BEFORE any apply/local_* for that path (drivers restore before the session starts).
     /// New local ops are authored under THIS syncer's agent; the record's ops (and so the origin)
@@ -1581,10 +1713,8 @@ impl Syncer {
                 self.restore_record(rec.path, fields, superseded, rec.disk, file, now)
             }
             DurableKind::Deleted { tomb, ops, past } => {
-                if !past.is_empty() {
-                    self.past.insert(rec.path.clone(), past);
-                }
                 if is_image_path(&rec.path) {
+                    if !past.is_empty() { self.past.insert(rec.path.clone(), past); }
                     let img = if ops.is_empty() { None } else { TileImage::decode_state(&ops) };
                     self.bury_image(&rec.path, tomb, img);
                 } else {
@@ -1594,7 +1724,7 @@ impl Syncer {
                         let mut d = EgWalkerText::new(&self.agent);
                         (d.merge(&ops) && d.origin().is_some()).then_some(d)
                     };
-                    self.bury(&rec.path, tomb, doc);
+                    self.install_text_tomb(&rec.path, tomb, doc, past);
                 }
                 let Some(file) = file else {
                     self.generation += 1;
@@ -1634,13 +1764,7 @@ impl Syncer {
         if !doc.merge(&ops) || doc.origin().is_none() {
             return Restored::Unusable;
         }
-        if !superseded.is_empty() {
-            self.superseded.insert(path.clone(), superseded);
-        }
-        if !past.is_empty() {
-            self.past.insert(path.clone(), past);
-        }
-        self.docs.insert(path.clone(), doc);
+        self.install_text_live(&path, doc, superseded, past);
         let Some(file) = file else {
             return match self.local_delete(&path) {
                 Some(m) => Restored::Deleted(m),
@@ -2087,6 +2211,270 @@ impl Syncer {
             }
         }
         out
+    }
+
+    /// Plan from only this committed path and the exact checked visible base. Neither
+    /// the publishing Syncer (including peer vectors) nor any committed cut is mutated.
+    pub fn draft_text(
+        &self,
+        path: &str,
+        mut visible: VisibleBase,
+        input: DraftTextInput<'_>,
+        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        can_plan_undo: bool,
+        id: IntentId,
+    ) -> Result<TextDraft, String> {
+        if !recovery::valid_text_path(path) {
+            return Err("invalid recovery text path".into());
+        }
+        let original = self.durable(path);
+        let agent = if matches!(input, DraftTextInput::LocalSnapshot(_) | DraftTextInput::SavedSnapshot(_))
+            && self.tombs.contains_key(path)
+        {
+            recovery::recovery_agent(&self.agent, 'i', id)
+        } else {
+            self.agent.clone()
+        };
+        let mut scratch = Self::new(agent);
+        scratch.defer_conflicts = self.defer_conflicts;
+        if let Some(record) = &original {
+            scratch.import_committed_text(record)?;
+        }
+        match &visible {
+            VisibleBase::Present { .. } => {
+                scratch.visible_doc_frontier(path, &visible)?;
+            }
+            VisibleBase::Missing | VisibleBase::EmptyUntracked if scratch.docs.contains_key(path) => {
+                return Err("live text record has no proven installed checkout".into());
+            }
+            _ => {}
+        }
+        let mut replies = Vec::new();
+        match input {
+            DraftTextInput::Admitted(SyncMsg::Restore { path: target, mut ids }) => {
+                if target != path || ids.len() > TREE_SUPERSEDED_CAP || ids.is_empty() {
+                    return Err("invalid text Restore".into());
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                if let Some(t) = scratch.tombs.get(path).filter(|t| t.t.ids.iter().all(|id| ids.contains(id))) {
+                    return Ok(TextDraft::AwaitingRestore {
+                        hint: RestoreHint { path: path.into(), ids, tomb: t.t.clone() },
+                        request: SyncMsg::Resync { path: path.into() },
+                    });
+                }
+                return Ok(TextDraft::Unchanged { replies });
+            }
+            DraftTextInput::AfterRestore { hint, delta } => {
+                let resync = || TextDraft::Unchanged { replies: vec![SyncMsg::Resync { path: path.into() }] };
+                let SyncMsg::TextDelta { path: target, ops, vv, origin } = delta else {
+                    return Ok(resync());
+                };
+                let Some(t) = scratch.tombs.get(path).filter(|t| t.t == hint.tomb) else {
+                    return Ok(resync());
+                };
+                if hint.path != path || target != path {
+                    return Ok(resync());
+                }
+                let mut full = EgWalkerText::new(scratch.agent());
+                if !full.merge(&ops) {
+                    // A compatible patch may depend on the history kept in this same-origin tomb.
+                    // Reframe the exact merged operations before the scratch Restore drops it.
+                    let Some(kept) = t.doc.as_ref().filter(|d| d.origin() == origin) else {
+                        return Ok(resync());
+                    };
+                    full = EgWalkerText::new(scratch.agent());
+                    if !full.merge(&kept.encode_full()) || !full.merge(&ops) {
+                        return Ok(resync());
+                    }
+                }
+                if full.origin().is_none()
+                    || full.origin() != origin
+                    || (t.t.origin == origin && seen_by(&full, &t.t.vv))
+                    || scratch.past_delete_covering(path, &full).is_some()
+                {
+                    return Ok(resync());
+                }
+                scratch.receive_inner(SyncMsg::Restore { path: path.into(), ids: hint.ids.clone() });
+                let applied =
+                    scratch.receive_inner(SyncMsg::TextDelta { path: target, ops: full.encode_full(), vv, origin });
+                if applied.save.is_none() {
+                    return Ok(resync());
+                }
+            }
+            DraftTextInput::Admitted(msg) => {
+                if msg.path() != Some(path) || !matches!(msg, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. }) {
+                    return Err("message is not an admitted mutation for this text path".into());
+                }
+                let applied = scratch.receive_inner(msg);
+                // A failed decoder can leave scratch partially changed. Do not persist it.
+                if applied.save.is_none() {
+                    return Ok(TextDraft::Unchanged { replies: applied.replies });
+                }
+                replies = applied.replies;
+            }
+            DraftTextInput::LocalSnapshot(text) | DraftTextInput::SavedSnapshot(text) => {
+                if text.is_empty() && !matches!(visible, VisibleBase::Present { .. }) {
+                    return Ok(
+                        if matches!(input, DraftTextInput::LocalSnapshot(_)) && matches!(visible, VisibleBase::Missing)
+                        {
+                            TextDraft::CreateUntrackedEmpty
+                        } else {
+                            TextDraft::Unchanged { replies }
+                        },
+                    );
+                }
+                let saved_base = scratch.apply_recovery_snapshot(path, &visible, text)?;
+                if matches!(input, DraftTextInput::SavedSnapshot(_)) {
+                    visible = saved_base;
+                }
+            }
+            DraftTextInput::LocalDelete | DraftTextInput::SavedDelete => {
+                scratch.apply_recovery_delete(path, &visible)?;
+                if matches!(input, DraftTextInput::SavedDelete) {
+                    visible = VisibleBase::Missing;
+                }
+            }
+            DraftTextInput::StartupScan => {}
+        }
+        let (undo, cut_updates) =
+            if can_plan_undo { scratch.draft_compensation(path, cuts)? } else { Default::default() };
+        let Some(initial) = scratch.durable(path) else {
+            return Ok(TextDraft::Unchanged { replies });
+        };
+        if original.as_ref() == Some(&initial) && cut_updates.is_empty() {
+            return Ok(TextDraft::Unchanged { replies });
+        }
+        let doc = recovery::record_history(&initial, "")?;
+        let target_frontier = doc.as_ref().map(|d| d.portable_frontier(&d.version())).unwrap_or_default();
+        let prior_visible = if recovery::resolve_visible(&visible, doc.as_ref()).is_err() { original } else { None };
+        let intent = TextIntent {
+            id,
+            path: path.into(),
+            initial_visible: visible,
+            initial,
+            target_frontier,
+            prior_visible,
+            undo,
+            cut_updates,
+            phase: ProjectionPhase::Planned { previous: None },
+        };
+        // Refuse an independent replacement if neither history can establish the old checkout.
+        intent.checkout(&intent.initial_visible, &intent.initial)?;
+        Ok(TextDraft::Planned(Box::new(intent)))
+    }
+
+    fn draft_compensation(
+        &mut self,
+        path: &str,
+        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+    ) -> Result<(Vec<OpSpan>, BTreeMap<crate::identity::DeviceId, CutUpdate>), &'static str> {
+        let Some(doc) = self.docs.get_mut(path) else {
+            return Ok(Default::default());
+        };
+        let Some(origin) = recovery::portable_origin(doc) else {
+            return Ok(Default::default());
+        };
+        let mut updates = BTreeMap::new();
+        let mut late = vec![false; doc.op_count()];
+        for (device, active) in cuts {
+            let held = active.cut.paths.get(path).filter(|p| p.origin == origin);
+            let tag = crate::provenance::device_tag(device);
+            if doc.flag_late(&tag, held.map(|p| &p.ends), &mut late) {
+                updates.insert(
+                    *device,
+                    CutUpdate {
+                        revoke_id: active.revoke_id,
+                        origin: origin.clone(),
+                        sources: recovery::source_spans(doc, device, held),
+                    },
+                );
+            }
+        }
+        if updates.is_empty() {
+            return Ok(Default::default());
+        }
+        let agent = doc.agent_name();
+        let start = doc.next_seq(&agent);
+        doc.undo_late(&late).ok_or("cannot reproduce text history for late undo")?;
+        let end = doc.next_seq(&agent);
+        let undo = (start < end).then_some(OpSpan { agent, start, end }).into_iter().collect();
+        Ok((undo, updates))
+    }
+
+    fn visible_doc_frontier(&self, path: &str, base: &VisibleBase) -> Result<Vec<usize>, String> {
+        let VisibleBase::Present { origin, frontier } = base else {
+            return Err("missing text checkout".into());
+        };
+        let doc = self.docs.get(path).or_else(|| self.tombs.get(path).and_then(|t| t.doc.as_ref()));
+        let actual = doc.and_then(recovery::portable_origin);
+        if actual.as_ref() != Some(origin) {
+            return Err(format!("{path}: visible origin {origin:?} differs from candidate {actual:?}"));
+        }
+        doc.and_then(|d| d.resolve_frontier(frontier))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{path}: unresolved visible frontier"))
+    }
+
+    pub(crate) fn apply_recovery_snapshot(
+        &mut self,
+        path: &str,
+        base: &VisibleBase,
+        text: &str,
+    ) -> Result<VisibleBase, String> {
+        if matches!(base, VisibleBase::Missing) {
+            if self.docs.contains_key(path) {
+                return Err("saved text has no proven visible base".into());
+            }
+            self.local_text(path, text);
+            return Ok(self.committed_text_base(path));
+        }
+        let v = if matches!(base, VisibleBase::EmptyUntracked) {
+            Vec::new()
+        } else {
+            self.visible_doc_frontier(path, base)?
+        };
+        if let Some(t) = self.tombs.get(path) {
+            if matches!(base, VisibleBase::EmptyUntracked) {
+                self.local_text(path, text);
+                return Ok(self.committed_text_base(path));
+            }
+            let d = t.doc.as_ref().expect("validated tomb checkout");
+            if d.content_at(&v) == text {
+                return Ok(base.clone());
+            }
+            // A concurrent save at the deleted branch wins. Keep the original tomb metadata and
+            // its earlier oplog in `past`, then grow the same origin rather than a fresh document.
+            let doc = self.untomb(path).and_then(|t| t.doc).expect("validated tomb checkout");
+            self.docs.insert(path.into(), doc);
+        }
+        let doc = self.doc(path);
+        let edited = doc.edit_to_at_version(&v, text);
+        Ok(VisibleBase::Present {
+            origin: recovery::portable_origin(doc).ok_or("saved text has no operation origin")?,
+            frontier: doc.portable_frontier(&edited),
+        })
+    }
+
+    pub(crate) fn apply_recovery_delete(&mut self, path: &str, base: &VisibleBase) -> Result<(), String> {
+        if !matches!(base, VisibleBase::Present { .. }) {
+            return Ok(());
+        }
+        let v = self.visible_doc_frontier(path, base)?;
+        let Some(doc) = self.docs.get(path) else {
+            return Ok(());
+        };
+        if v == doc.version() {
+            self.local_delete(path);
+        } else {
+            // Model a delete from the actual visible branch. Existing delete conflict rules
+            // decide whether unseen CRDT edits win; do not delete as if the user saw the tip.
+            let fp = fingerprint(doc.content_at(&v).as_bytes());
+            let vv = doc.portable_frontier(&v).into_iter().map(|(a, s)| (a, s as usize)).collect();
+            let id = tree_deletion_id(path, &fp, self.superseded.get(path).map(Vec::as_slice).unwrap_or_default());
+            self.remote_delete(path.into(), vec![id], vec![fp], doc.origin(), vv, 0);
+        }
+        Ok(())
     }
 
     fn receive_inner(&mut self, msg: SyncMsg) -> Applied {

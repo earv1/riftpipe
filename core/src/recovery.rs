@@ -1,9 +1,20 @@
-//! Shared write-ahead protocol for native and browser drivers. The journal is board/device-bound;
-//! only a checked `Lookup::Missing` permits initializing it. Persist each successful transition
-//! before running its effect. Pending paths stay out of restore and publication until `finish`
-//! is durable. Store only path IDs in retry queues; the journal owns replayable candidates.
-//! A Ready projection's adapter witness must be resolved before it can be made Visible or reset.
-//! The record proof is exact history, not the equality of two on-disk file snapshots.
+//! Shared native/browser write-ahead protocol. Read `RecoveryState` with checked `Lookup`;
+//! only Missing permits initialization. Draft from a committed text record using
+//! `Syncer::import_committed_text` and `draft_text` without mutating the publishing Syncer.
+//! Persist `plan`, then use `next_text_effect` and `stage_text`, persisting each successful
+//! transition before executing the next effect. A Ready adapter witness must be resolved before
+//! `visible` or `reset_ready`; use `Projection::before` for uninstalled saves and `after` once
+//! installed, not a tip fallback. Publish only after durable `finish`, fresh import and
+//! `SyncMsg::without_blocked_paths`. Use `current_path_reply`/`current_path_write` and queue only
+//! path IDs; a retry must re-read the journal, record and file, never saved bytes or frames.
+//!
+//! Text Restore can return a `RestoreHint`, not a journal entry. Keep it only in memory keyed
+//! by path and Restore identity; consume with the next admitted text delta (even in one batch),
+//! drop it on an incompatible delta, a newer delete/tomb, restart, or takeover. Resync fetches
+//! both Restore and full state via `current_path_reply`; never publish a draft or drop a live
+//! tomb on the hint alone. `EmptyUntracked` is only a checked, visible zero-byte file with no
+//! text history. A local create can produce `CreateUntrackedEmpty`: fence the explicit empty
+//! save without a .rec or publishable ops. Typing at that base inserts, never deletes unseen text.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry};
 use crate::provenance::{agent_tag, device_tag};
-use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath};
+use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer, TreeTombstone};
 use crate::text::EgWalkerText;
 
 pub const RECOVERY_MAGIC: &str = "riftpipe-recovery-v2";
@@ -84,6 +95,7 @@ pub struct CutUpdate {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum VisibleBase {
     Missing,
+    EmptyUntracked,
     Present { origin: OpId, frontier: Frontier },
 }
 
@@ -520,9 +532,10 @@ pub(crate) fn base_at_tip(rec: &DurablePath, doc: Option<&EgWalkerText>) -> Visi
     }
 }
 
-fn resolve_visible(base: &VisibleBase, doc: Option<&EgWalkerText>) -> Result<Option<String>, &'static str> {
+pub(crate) fn resolve_visible(base: &VisibleBase, doc: Option<&EgWalkerText>) -> Result<Option<String>, &'static str> {
     match base {
         VisibleBase::Missing => Ok(None),
+        VisibleBase::EmptyUntracked => Ok(Some(String::new())),
         VisibleBase::Present { origin, frontier } => {
             let d = doc
                 .filter(|d| portable_origin(d).as_ref() == Some(origin))
@@ -587,7 +600,10 @@ impl TextIntent {
     }
 
     fn valid_projection(&self, p: &Projection) -> bool {
-        if p.candidate.path != self.path {
+        if p.candidate.path != self.path
+            || (matches!(p.before, VisibleBase::EmptyUntracked)
+                && !matches!(self.initial_visible, VisibleBase::EmptyUntracked))
+        {
             return false;
         }
         let Ok(doc) = record_history(&p.candidate, "") else {
@@ -613,6 +629,169 @@ impl TextIntent {
 /// original history and all compensation/source ranges must be present. No file bytes are proof.
 pub fn record_proves_intent(record: &DurablePath, intent: &TextIntent, projection: &Projection) -> bool {
     record == &projection.candidate && intent.valid_projection(projection)
+}
+
+/// A validated standalone Restore, held only until the next matching admitted text message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoreHint {
+    pub(crate) path: String,
+    pub(crate) ids: Vec<u64>,
+    pub(crate) tomb: TreeTombstone,
+}
+
+impl RestoreHint {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+}
+
+pub enum DraftTextInput<'a> {
+    Admitted(SyncMsg),
+    AfterRestore {
+        hint: &'a RestoreHint,
+        delta: SyncMsg,
+    },
+    LocalSnapshot(&'a str),
+    /// An explicitly checked snapshot already on disk, including a first native create.
+    SavedSnapshot(&'a str),
+    LocalDelete,
+    /// A confirmed local removal; native observes its usual two-observation rule first.
+    SavedDelete,
+    StartupScan,
+}
+
+pub enum TextDraft {
+    Planned(Box<TextIntent>),
+    Unchanged {
+        replies: Vec<SyncMsg>,
+    },
+    AwaitingRestore {
+        hint: RestoreHint,
+        request: SyncMsg,
+    },
+    /// No CRDT state, so an explicit zero-byte app create needs only the operation fence.
+    CreateUntrackedEmpty,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextEffect {
+    Stage,
+    WriteRecord,
+    MarkReady,
+    Project,
+    MarkVisible,
+    Finish,
+    Blocked(String),
+    Done,
+}
+
+/// Drives a single effect from the latest persisted phase. For Ready, first prove the record;
+/// the adapter then supplies a checked witness. Project must recheck the observation against
+/// `before`; if changed and still NotInstalled, persist `reset_ready` and observe again.
+pub fn next_text_effect(
+    intent: Option<&TextIntent>,
+    record: Lookup<DurablePath>,
+    witness: Option<ProjectionWitness>,
+) -> TextEffect {
+    let Some(intent) = intent else {
+        return TextEffect::Done;
+    };
+    let record = match record {
+        Lookup::Missing => None,
+        Lookup::Unreadable(error) => return TextEffect::Blocked(error),
+        Lookup::Found(record) => {
+            if record.path != intent.path || record_history(&record, "").is_err() {
+                return TextEffect::Blocked("invalid checked text record".into());
+            }
+            Some(record)
+        }
+    };
+    match &intent.phase {
+        ProjectionPhase::Planned { .. } => TextEffect::Stage,
+        ProjectionPhase::Staged(p) => {
+            if record.as_ref().is_some_and(|r| record_proves_intent(r, intent, p)) {
+                TextEffect::MarkReady
+            } else {
+                TextEffect::WriteRecord
+            }
+        }
+        ProjectionPhase::Ready { projection: p, .. } | ProjectionPhase::Visible(p) => {
+            let Some(record) = record else {
+                return TextEffect::WriteRecord;
+            };
+            if !record_proves_intent(&record, intent, p) {
+                return TextEffect::Blocked("canonical record contradicts acknowledged projection".into());
+            }
+            if matches!(intent.phase, ProjectionPhase::Visible(_)) {
+                return TextEffect::Finish;
+            }
+            match witness {
+                Some(ProjectionWitness::NotInstalled) => TextEffect::Project,
+                Some(ProjectionWitness::Installed) => TextEffect::MarkVisible,
+                None => TextEffect::Blocked("Ready requires a checked projection witness".into()),
+            }
+        }
+    }
+}
+
+/// Observe and stage one attempt without modifying the journal or the publishing Syncer.
+/// `revision` is a fresh random ID and also namespaces new edit ops; unchanged Staged
+/// observations reuse the already stored revision (including its ops) instead.
+pub fn stage_text(
+    intent: &TextIntent,
+    observed: Lookup<String>,
+    revision: ProjectionId,
+    writer: &str,
+) -> Result<Projection, String> {
+    if !matches!(intent.phase, ProjectionPhase::Planned { .. } | ProjectionPhase::Staged(_)) {
+        return Err("resolve the Ready/Visible projection before staging".into());
+    }
+    let previous = intent.phase.projection();
+    let (before, record) = previous.map_or((&intent.initial_visible, &intent.initial), |p| (&p.before, &p.candidate));
+    let bytes = intent.checkout(before, record)?;
+    let observed = match observed {
+        Lookup::Found(text) => Some(text),
+        Lookup::Missing => None,
+        Lookup::Unreadable(error) => return Err(error),
+    };
+    if bytes == observed {
+        if let ProjectionPhase::Staged(p) = &intent.phase {
+            return Ok(p.clone());
+        }
+    }
+    let mut scratch = Syncer::new(recovery_agent(writer, 'r', revision));
+    scratch.import_committed_text(record)?;
+    let before = if bytes == observed {
+        before.clone()
+    } else {
+        match observed {
+            Some(text) if !matches!(before, VisibleBase::Missing) => {
+                scratch.apply_recovery_snapshot(&intent.path, before, &text)?
+            }
+            Some(_) => return Err("saved text has no proven visible base".into()),
+            None => {
+                scratch.apply_recovery_delete(&intent.path, before)?;
+                VisibleBase::Missing
+            }
+        }
+    };
+    let candidate = scratch.durable(&intent.path).ok_or("staging lost its text record")?;
+    let doc = record_history(&candidate, "")?;
+    let target_frontier = doc.as_ref().map(|d| d.portable_frontier(&d.version())).unwrap_or_default();
+    let after = base_at_tip(&candidate, doc.as_ref());
+    let projection = Projection { id: revision, before, after, candidate, target_frontier };
+    if !intent.valid_projection(&projection) {
+        return Err("staged projection lost its original operations or checkout".into());
+    }
+    Ok(projection)
+}
+
+pub(crate) fn recovery_agent(writer: &str, phase: char, id: [u8; 16]) -> String {
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{writer}~{phase}{hex}")
 }
 
 #[cfg(test)]
@@ -783,5 +962,322 @@ mod tests {
         .unwrap();
         assert!(RecoveryState::decode(&duplicate_cut, &TOPIC, &device).is_err());
         assert!(RecoveryState::decode(&crate::provenance::LateMarks::default().encode(), &TOPIC, &device).is_err());
+    }
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+    use crate::identity::DeviceKey;
+    use crate::provenance::device_agent;
+    use crate::sync::Change;
+
+    const PATH: &str = "card.md";
+    const OLD: &str = "hello world\n";
+    const TOPIC: [u8; 32] = [53; 32];
+    const ID: IntentId = [1; 16];
+
+    fn planned(draft: TextDraft) -> TextIntent {
+        let TextDraft::Planned(intent) = draft else {
+            panic!("expected a planned text transaction");
+        };
+        *intent
+    }
+
+    fn delta(syncer: &Syncer) -> SyncMsg {
+        syncer.current_path_reply(PATH).into_iter().find(|m| matches!(m, SyncMsg::TextDelta { .. })).unwrap()
+    }
+
+    fn board() -> (Syncer, Syncer, Syncer, RecoveryState, DeviceId) {
+        let admin = DeviceKey::from_seed(&[1; 32]);
+        let removed = DeviceKey::from_seed(&[3; 32]).id();
+        let mut r = Syncer::new(&device_agent(&admin.id(), 1));
+        let mut c = Syncer::new(&device_agent(&removed, 3));
+        let mut b = Syncer::new("teammate");
+        r.local_text(PATH, OLD).unwrap();
+        c.receive(delta(&r));
+        b.receive(delta(&r));
+        let mut state = RecoveryState::new(TOPIC, admin.id());
+        let revoke = RevokeIntent::new(admin.revoke(removed, [1; 16]), r.snapshot_revoked(removed));
+        let id = revoke.id;
+        state.prepare_revoke(revoke).unwrap();
+        state.finish_revoke(id).unwrap();
+        (r, c, b, state, removed)
+    }
+
+    #[test]
+    fn recovery_stage_uses_visible_frontier() {
+        let (r, mut c, mut b, mut state, _) = board();
+        c.local_text(PATH, "world\n").unwrap();
+        b.local_text(PATH, "hello world\nteammate\n").unwrap();
+        b.receive(delta(&c));
+        let intent = planned(
+            r.draft_text(
+                PATH,
+                r.committed_text_base(PATH),
+                DraftTextInput::Admitted(delta(&b)),
+                state.cuts(),
+                true,
+                ID,
+            )
+            .unwrap(),
+        );
+        assert!(!intent.undo.is_empty());
+        state.plan(intent).unwrap();
+        let save = "my work\nhello world\n";
+        let p = stage_text(&state.text_intents()[PATH], Lookup::Found(save.into()), [2; 16], r.agent()).unwrap();
+        assert_eq!(state.text_intents()[PATH].checkout(&p.before, &p.candidate).unwrap().as_deref(), Some(save));
+        let first = record_history(&p.candidate, "").unwrap().unwrap();
+        assert!(
+            first.content().contains("teammate"),
+            "save against old visible bytes must not delete unseen teammate text"
+        );
+        assert!(first.content().contains("my work"));
+        let user = recovery_agent(r.agent(), 'r', [2; 16]);
+        assert!(first.next_seq(&user) > 0);
+        assert!(first.next_seq(b.agent()) > 0);
+        state.stage(PATH, ID, p.clone()).unwrap();
+        let state = RecoveryState::decode(&state.encode(), &TOPIC, &state.device).unwrap();
+        let i = &state.text_intents()[PATH];
+        assert_eq!(stage_text(i, Lookup::Found(save.into()), [3; 16], r.agent()).unwrap(), p);
+        let save2 = "my work\nsecond save\nhello world\n";
+        let next = stage_text(i, Lookup::Found(save2.into()), [3; 16], r.agent()).unwrap();
+        let second = record_history(&next.candidate, "").unwrap().unwrap();
+        assert!(second.contains_op_spans(&first.op_spans()));
+        assert!(second.contains_op_spans(&i.undo));
+        assert!(second.next_seq(&recovery_agent(r.agent(), 'r', [3; 16])) > 0);
+        assert!(second.content().contains("teammate") && second.content().contains("second save"));
+        assert_eq!(second.content().matches("hello").count(), 1);
+        assert!(stage_text(i, Lookup::Unreadable("file read".into()), [4; 16], r.agent()).is_err());
+        let mut no_checkout = i.clone();
+        no_checkout.phase = ProjectionPhase::Planned { previous: None };
+        no_checkout.initial_visible = VisibleBase::Missing;
+        assert!(stage_text(&no_checkout, Lookup::Found(save.into()), [4; 16], r.agent()).is_err());
+        let mut foreign = Syncer::new("z-foreign");
+        foreign.local_text(PATH, OLD).unwrap();
+        let foreign_intent = planned(
+            r.draft_text(
+                PATH,
+                r.committed_text_base(PATH),
+                DraftTextInput::Admitted(delta(&foreign)),
+                state.cuts(),
+                true,
+                [6; 16],
+            )
+            .unwrap(),
+        );
+        assert!(foreign_intent.prior_visible.is_some());
+        assert!(stage_text(&foreign_intent, Lookup::Found(OLD.into()), [8; 16], r.agent()).is_ok());
+        assert!(stage_text(&foreign_intent, Lookup::Found(save.into()), [8; 16], r.agent())
+            .unwrap_err()
+            .contains("differs from candidate"));
+    }
+
+    #[test]
+    fn recovery_draft_does_not_publish() {
+        let (mut r, mut c, _, mut state, removed) = board();
+        r.local_text("other.md", "other").unwrap();
+        r.local_lww("row.toml", b"x=2\n".to_vec(), 1);
+        r.local_lww("keep.toml", b"other".to_vec(), 1);
+        c.local_text(PATH, "hello world!\n").unwrap();
+        c.local_text(PATH, OLD).unwrap();
+        let hello = |r: &Syncer| postcard::to_allocvec(&r.hello()).unwrap();
+        let before = hello(&r);
+        let generation = r.generation();
+        let old_record = r.durable(PATH).unwrap();
+        let i = planned(
+            r.draft_text(
+                PATH,
+                r.committed_text_base(PATH),
+                DraftTextInput::Admitted(delta(&c)),
+                state.cuts(),
+                true,
+                ID,
+            )
+            .unwrap(),
+        );
+        assert!(i.undo.is_empty(), "fixture generates no undo ops");
+        assert!(!i.cut_updates[&removed].sources.is_empty());
+        assert!(before == hello(&r), "draft source ops must not appear in the committed Hello vector");
+        assert_eq!(r.generation(), generation);
+        assert_eq!(r.durable(PATH).unwrap(), old_record);
+        let gate = |path: &str| path == PATH || path == "row.toml";
+        let Some(SyncMsg::Hello { versions, lww_versions }) = r.hello().without_blocked_paths(gate) else {
+            panic!("filtered Hello");
+        };
+        assert_eq!(versions[0].0, "other.md");
+        assert_eq!(lww_versions[0].0, "keep.toml");
+        assert!(delta(&r).without_blocked_paths(gate).is_none());
+        state.plan(i).unwrap();
+        let i = &state.text_intents()[PATH];
+        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None), TextEffect::Stage);
+        assert!(matches!(
+            next_text_effect(Some(i), Lookup::Unreadable("read fault".into()), None),
+            TextEffect::Blocked(_)
+        ));
+        let p = stage_text(i, Lookup::Found(OLD.into()), [2; 16], r.agent()).unwrap();
+        assert_eq!(old_record.disk, p.candidate.disk);
+        state.stage(PATH, ID, p.clone()).unwrap();
+        let i = &state.text_intents()[PATH];
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(old_record.clone()), None), TextEffect::WriteRecord);
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None), TextEffect::MarkReady);
+        state.ready(PATH, ID, p.id, ReadyAck { record: &p.candidate, native_parent: None }).unwrap();
+        let i = &state.text_intents()[PATH];
+        assert_eq!(next_text_effect(Some(i), Lookup::Missing, None), TextEffect::WriteRecord);
+        assert!(matches!(
+            next_text_effect(Some(i), Lookup::Found(old_record), Some(ProjectionWitness::Installed)),
+            TextEffect::Blocked(_)
+        ));
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::NotInstalled)),
+            TextEffect::Project
+        );
+        assert_eq!(
+            next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), Some(ProjectionWitness::Installed)),
+            TextEffect::MarkVisible
+        );
+        state
+            .visible(PATH, ID, p.id, VisibleAck { record: &p.candidate, witness: ProjectionWitness::Installed })
+            .unwrap();
+        assert!(state.cuts()[&removed].cut.paths.is_empty());
+        let i = &state.text_intents()[PATH];
+        assert_eq!(next_text_effect(Some(i), Lookup::Found(p.candidate.clone()), None), TextEffect::Finish);
+        state.finish(PATH, ID, p.id, &p.candidate).unwrap();
+        assert_eq!(state.cuts()[&removed].cut.paths[PATH].ends[c.agent()], 2);
+        r.import_committed_text(&p.candidate).unwrap();
+        assert_ne!(before, hello(&r));
+        assert_eq!(next_text_effect(state.text_intents().get(PATH), Lookup::Missing, None), TextEffect::Done);
+    }
+
+    #[test]
+    fn recovery_restore_hint_survives_lost_message_via_resync() {
+        let (mut receiver, _, mut sender, state, _) = board();
+        let delete = sender.local_delete(PATH).unwrap();
+        receiver.receive(delete);
+        let tomb = receiver.durable(PATH).unwrap();
+        sender.local_text(PATH, OLD).unwrap(); // same bytes, new history
+        let mut batch = sender.current_path_reply(PATH).into_iter();
+        let restore = batch.next().unwrap();
+        let TextDraft::AwaitingRestore { hint: _, request } = receiver
+            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), state.cuts(), false, ID)
+            .unwrap()
+        else {
+            panic!("expected restore hint");
+        };
+        assert!(matches!(request, SyncMsg::Resync { .. }));
+        assert_eq!(receiver.durable(PATH).as_ref(), Some(&tomb));
+        assert!(matches!(receiver.current_path_write(PATH).change, Some(Change::Remove { .. })));
+        assert!(matches!(receiver.current_path_reply(PATH).as_slice(), [SyncMsg::Delete { .. }]));
+        // Crash before the text; the old hint was not persisted. An unrelated message can still run.
+        let mut reopened = Syncer::new("reopened");
+        reopened.import_committed_text(&tomb).unwrap();
+        assert!(reopened.local_text("other.md", "not blocked").is_some());
+        let request_path = request.path().unwrap();
+        let mut batch = sender.current_path_reply(request_path).into_iter();
+        let TextDraft::AwaitingRestore { hint, .. } = reopened
+            .draft_text(
+                PATH,
+                VisibleBase::Missing,
+                DraftTextInput::Admitted(batch.next().unwrap()),
+                state.cuts(),
+                false,
+                ID,
+            )
+            .unwrap()
+        else {
+            panic!("refetched restore hint");
+        };
+        // Restore plus TextDelta in a single batch use the same detached path protocol.
+        let i = planned(
+            reopened
+                .draft_text(
+                    PATH,
+                    VisibleBase::Missing,
+                    DraftTextInput::AfterRestore { hint: &hint, delta: batch.next().unwrap() },
+                    state.cuts(),
+                    false,
+                    ID,
+                )
+                .unwrap(),
+        );
+        let p = stage_text(&i, Lookup::Missing, [2; 16], reopened.agent()).unwrap();
+        assert_eq!(i.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some(OLD));
+        assert!(matches!(&p.candidate.kind, DurableKind::TextReborn { past, .. } if !past.is_empty()));
+        assert_eq!(reopened.durable(PATH).as_ref(), Some(&tomb));
+        reopened.import_committed_text(&p.candidate).unwrap();
+        assert!(matches!(
+            reopened.current_path_reply(PATH).as_slice(),
+            [SyncMsg::Restore { .. }, SyncMsg::TextDelta { .. }]
+        ));
+    }
+
+    #[test]
+    fn recovery_restore_requires_matching_tomb_and_compatible_text() {
+        let (mut receiver, mut old_peer, mut restorer, state, _) = board();
+        receiver.receive(restorer.local_delete(PATH).unwrap());
+        restorer.local_text(PATH, OLD).unwrap();
+        let restore = restorer.current_path_reply(PATH).remove(0);
+        let TextDraft::AwaitingRestore { hint, .. } = receiver
+            .draft_text(PATH, VisibleBase::Missing, DraftTextInput::Admitted(restore), state.cuts(), false, ID)
+            .unwrap()
+        else {
+            panic!("expected restore hint");
+        };
+        let request = |s: &Syncer, delta| {
+            assert!(matches!(
+                s.draft_text(PATH, VisibleBase::Missing, DraftTextInput::AfterRestore { hint: &hint, delta }, state.cuts(), false, ID).unwrap(),
+                TextDraft::Unchanged { replies } if matches!(replies.as_slice(), [SyncMsg::Resync { .. }])
+            ));
+        };
+        request(&receiver, delta(&old_peer)); // stale copy, not a rebirth
+        old_peer.local_text(PATH, "different content").unwrap();
+        receiver.receive(old_peer.local_delete(PATH).unwrap());
+        request(&receiver, delta(&restorer)); // a newer independent delete invalidated the hint
+        assert!(receiver.is_tombstoned(PATH));
+    }
+
+    #[test]
+    fn recovery_untracked_empty_is_not_absence_or_a_guessed_checkout() {
+        let mut r = Syncer::new("admin");
+        let cuts = BTreeMap::new();
+        assert!(matches!(
+            r.draft_text(PATH, VisibleBase::Missing, DraftTextInput::LocalSnapshot(""), &cuts, true, ID).unwrap(),
+            TextDraft::CreateUntrackedEmpty
+        ));
+        assert!(r.durable(PATH).is_none());
+        let typed = planned(
+            r.draft_text(
+                PATH,
+                VisibleBase::EmptyUntracked,
+                DraftTextInput::SavedSnapshot("my first edit"),
+                &cuts,
+                true,
+                ID,
+            )
+            .unwrap(),
+        );
+        r.local_text(PATH, "my first edit").unwrap();
+        assert_eq!(r.durable(PATH).as_ref(), Some(&typed.initial)); // exact ordinary ops, no synthetic genesis
+        let mut member = Syncer::new("member");
+        member.local_text(PATH, "teammate text").unwrap();
+        let empty_local = Syncer::new("empty local");
+        let remote = planned(
+            empty_local
+                .draft_text(
+                    PATH,
+                    VisibleBase::EmptyUntracked,
+                    DraftTextInput::Admitted(delta(&member)),
+                    &cuts,
+                    true,
+                    ID,
+                )
+                .unwrap(),
+        );
+        assert!(stage_text(&remote, Lookup::Unreadable("permission error".into()), [2; 16], r.agent()).is_err());
+        let p = stage_text(&remote, Lookup::Found("my first edit".into()), [2; 16], r.agent()).unwrap();
+        let text = remote.checkout(&p.after, &p.candidate).unwrap().unwrap();
+        assert!(text.contains("my first edit") && text.contains("teammate text"));
+        let p = stage_text(&remote, Lookup::Found("".into()), [3; 16], r.agent()).unwrap();
+        assert_eq!(remote.checkout(&p.after, &p.candidate).unwrap().as_deref(), Some("teammate text"));
     }
 }
