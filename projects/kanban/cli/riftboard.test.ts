@@ -1051,6 +1051,34 @@ Deno.test("riftboard write — running peer with no neighbor, or held edits: war
   });
 });
 
+Deno.test("riftboard create — one sync line on stderr, the card line alone on stdout", async () => {
+  await withFixture(async ({ dir }) => {
+    const lock = await fakePeer(dir, "alpha", { state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: null });
+    try {
+      const { code, out, err } = await runCli(dir, ["create", "alpha", "--title", "n", "--author", "agent-1"]);
+      assert.equal(code, 0);
+      assert.equal(out.length, 1);
+      assert.match(out[0], /^alpha\//);
+      assert.deepEqual(err, ["sync: connected to 1 peer; this edit goes out now"]);
+    } finally {
+      lock.close();
+    }
+  });
+});
+
+Deno.test("riftboard write — an old riftpipe (boards-run.json, no lock files): says it's too old, nothing to install", async () => {
+  await withFixture(async ({ dir, ids }) => {
+    const cfg = `${dir}/.cfg`;
+    await Deno.mkdir(cfg);
+    await Deno.writeTextFile(`${cfg}/boards-run.json`, '{"pid":874,"ts":1,"boards":{"alpha":{"state":"running","since":1,"error":null}}}');
+    const { code, err } = await runCli(dir, ["tag", "alpha", ids.a2, "x", "--author", "agent-1"], "", { RIFTPIPE_CONFIG_DIR: cfg });
+    assert.equal(code, 0);
+    assert.deepEqual(err, ["saved here; not synced yet: riftpipe on this machine is too old to report sync state"]);
+    const boards = await runCli(dir, ["boards"], "", { RIFTPIPE_CONFIG_DIR: cfg });
+    assert.match(boards.out[0], /  sync: unknown \(update riftpipe\)$/);
+  });
+});
+
 Deno.test("riftboard archive — a sync line when it moved cards, none when there was nothing to archive", async () => {
   await withFixture(async ({ dir }) => {
     const lock = await fakePeer(dir, "alpha", { state: "connected", peers: 1, connectedSince: 1, lastPeerAt: null, blocked: null });
