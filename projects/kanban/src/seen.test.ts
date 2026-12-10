@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { isChanged, lastChangeByOthers, loadSeen, markSeen, parseSeen, reviewCount, tabTitle, type SeenState } from "./seen.ts";
+import { isChanged, lastChangeByOthers, loadSeen, markSeen, parseSeen, readSeen, reviewCount, tabTitle, type SeenState } from "./seen.ts";
 
 const kv = () => {
   const m = new Map<string, string>();
@@ -35,6 +35,15 @@ Deno.test("loadSeen — a storage that throws gives a fresh state", () => {
     setItem: () => { throw new Error("no storage"); },
   };
   assert.deepEqual(loadSeen(throwing, "topic1", T0), { since: T0, cards: {} });
+});
+
+Deno.test("readSeen — what is stored, else null without storing anything", () => {
+  const s = kv();
+  assert.equal(readSeen(s, "topic1"), null);
+  assert.equal(s.m.size, 0);
+  s.m.set("riftboard:seen:topic1", JSON.stringify({ since: "2026-12-01T00:00:00.000Z", cards: { a: "2026-12-02T00:00:00.000Z" } }));
+  assert.deepEqual(readSeen(s, "topic1"), { since: "2026-12-01T00:00:00.000Z", cards: { a: "2026-12-02T00:00:00.000Z" } });
+  assert.equal(readSeen({ getItem: () => { throw new Error("no storage"); } }, "topic1"), null);
 });
 
 Deno.test("isChanged — after since / after the card's seen time; never without a last change", () => {

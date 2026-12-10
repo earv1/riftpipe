@@ -68,7 +68,7 @@ import {
 } from "./api.ts";
 import { archiveSearch, parseArchiveParam } from "./archive.ts";
 import { boardFilterStatus, matchesBoardSearch } from "./boardSearch.ts";
-import { isChanged, lastChangeByOthers, loadSeen, markSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
+import { isChanged, lastChangeByOthers, loadSeen, markSeen, readSeen, reviewCount, saveSeen, seenKey, tabTitle, type SeenState } from "./seen.ts";
 import { isDoingColumn, lastActivity } from "./worker.ts";
 import { findPos, isDir, isTypingTarget, neighbourColumn, newCardColumn, SHORTCUTS, shortcutFor, stepFocus, type ShortcutAction } from "./shortcuts.ts";
 import { ArchivePage } from "./ArchivePage.tsx";
@@ -865,11 +865,14 @@ export function App() {
     const s = seen();
     return s !== null && !card.readonly && isChanged(s, card.id, othersChange().get(card.id));
   };
-  /** Mark live-board card `id` seen now (`markSeen`), dropping entries of cards no longer on the board. */
+  /** Mark live-board card `id` seen now (`markSeen`), dropping entries of cards no longer on the board.
+   *  Built on what is stored, not this tab's copy: another tab's mark whose `storage` event hasn't
+   *  arrived yet stays. */
   const markCardSeen = (id: string) => untrack(() => {
     const lv = liveBoard();
-    const s = seen();
-    if (lv === null || s === null) return;
+    const mine = seen();
+    if (lv === null || mine === null) return;
+    const s = readSeen(localStorage, lv.topic) ?? mine;
     const keep = new Set(board.cards.filter((c) => c.project === lv.slug).map((c) => c.id));
     const next = markSeen(s, id, new Date().toISOString(), othersChange().get(id), keep);
     saveSeen(localStorage, lv.topic, next);
@@ -883,9 +886,10 @@ export function App() {
     for (const r of [seenOpen, c]) if (r !== null && lv !== null && r.project === lv.slug) markCardSeen(r.id);
     seenOpen = c;
   });
-  // The tab title: the board and how many of its cards wait in Review, e.g. "(3) riftpipe".
+  // The tab title: the board and how many of its cards wait in Review, e.g. "(3) riftpipe"; index.html's
+  // title while the board has none.
   createEffect(() => {
-    if (!board.loaded || board.title === "") return;
+    if (!board.loaded) return;
     document.title = tabTitle(board.title, noAccess() ? 0 : reviewCount(board.cards));
   });
   const titleOf = (id: string) => board.cards.find((c) => c.id === id)?.title ?? pastTitles().get(id) ?? id;

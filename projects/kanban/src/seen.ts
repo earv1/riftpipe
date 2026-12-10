@@ -38,12 +38,18 @@ export function saveSeen(kv: KV, topic: string, s: SeenState): void {
   } catch { /* no storage, or full */ }
 }
 
+/** Board `topic`'s stored state, or null: none stored, a malformed entry, or no storage. */
+export function readSeen(kv: Pick<Storage, "getItem">, topic: string): SeenState | null {
+  try {
+    return parseSeen(kv.getItem(seenKey(topic)));
+  } catch {
+    return null; /* no storage */
+  }
+}
+
 /** Board `topic`'s stored state. A first visit (or a malformed entry) starts one at `nowIso`, stored. */
 export function loadSeen(kv: KV, topic: string, nowIso: string): SeenState {
-  let state: SeenState | null = null;
-  try {
-    state = parseSeen(kv.getItem(seenKey(topic)));
-  } catch { /* no storage */ }
+  const state = readSeen(kv, topic);
   if (state !== null) return state;
   const fresh: SeenState = { since: nowIso, cards: {} };
   saveSeen(kv, topic, fresh);
