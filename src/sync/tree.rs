@@ -1466,7 +1466,7 @@ impl TreePeer {
     pub(crate) fn local_changes(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
         let Some(rel) = rel_of(path, dir) else { return Vec::new() };
         if self.held_checkout_alias(dir, &rel)
-            || (self.text.unknown && !is_text_path(&rel) && recovery::resembles_text_path(&rel))
+            || (self.text.unknown && !is_text_path(&rel) && self.text.blocks(&rel))
         {
             return Vec::new();
         }
@@ -1476,7 +1476,7 @@ impl TreePeer {
         if !path.is_file() {
             return Vec::new();
         }
-        let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+        let Ok(bytes) = self.text.read_unheld_file(dir, path) else { return Vec::new() };
         let hash = *blake3::hash(&bytes).as_bytes();
         // Same content we last pushed or persisted (remote-write echo / no-op event).
         if self.seen.get(&rel) == Some(&hash) {
@@ -1582,6 +1582,7 @@ impl TreePeer {
     }
 
     fn text_state(&mut self, dir: &Path) -> std::io::Result<RecoveryState> {
+        self.text.checkout_root.get_or_insert_with(|| dir.to_path_buf());
         if self.recovery_auth_blocked {
             self.request_rescan();
             return Err(recovery::storage_error("waiting for prepared revoke to resolve"));
@@ -2035,7 +2036,7 @@ impl TreePeer {
         let retry: HashSet<_> = self.failed_writes.iter().chain(self.failed_removes.iter()).cloned().collect();
         for path in retry {
             if !is_text_path(&path) && !self.held_checkout_alias(dir, &path)
-                && !(self.text.unknown && recovery::resembles_text_path(&path))
+                && !(self.text.unknown && self.text.blocks(&path))
             {
                 self.failed_writes.remove(&path);
                 self.failed_removes.remove(&path);
@@ -2123,7 +2124,7 @@ impl TreePeer {
     /// is now so raw lines appended but not yet reported are framed (and returned to send)
     /// rather than overwritten. Prints `SYNCED:{path}` on success.
     fn write_wal_merged(&mut self, dir: &Path, path: String) -> Option<SyncMsg> {
-        let current = std::fs::read(dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
+        let current = self.text.read_unheld_file(dir, &dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
         let (msg, text) = match current {
             Some(text) => {
                 let obs = self.syncer.wal_observe(&path, &text);
@@ -2387,7 +2388,7 @@ impl TreePeer {
             let Some(rel) = rel_of(&p, dir) else { continue };
             if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
                 || self.held_checkout_alias(dir, &rel)
-                || (self.text.unknown && recovery::resembles_text_path(&rel))
+                || (self.text.unknown && self.text.blocks(&rel))
             {
                 recs.remove(&rel);
                 continue;
@@ -2407,7 +2408,7 @@ impl TreePeer {
                 let _ = self.local_change(&p, dir);
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&p) else { continue };
+            let Ok(bytes) = self.text.read_unheld_file(dir, &p) else { continue };
             let hash = *blake3::hash(&bytes).as_bytes();
             match recs.remove(&rel).map(|r| self.syncer.restore(r, Some(&bytes), now)) {
                 Some(Restored::Clean) => {
@@ -2427,7 +2428,7 @@ impl TreePeer {
         for (rel, rec) in rest {
             if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
                 || self.held_checkout_alias(dir, &rel)
-                || (self.text.unknown && recovery::resembles_text_path(&rel))
+                || (self.text.unknown && self.text.blocks(&rel))
             {
                 continue;
             }
@@ -5783,6 +5784,36 @@ mod tests {
         peer.text.faults.insert(("Card.md".into(), Barrier::Finish));
         assert!(peer.apply_and_persist(lww("card.MD", b"replace"), &d).is_empty());
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "unpublished\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_lww_alias_cannot_publish_held_text() {
+        let d = dir("held-text-lww-alias");
+        let mut peer = TreePeer::new();
+        let direct = d.join("preview.bin");
+        std::os::unix::fs::symlink("content/Card.md", &direct).unwrap();
+        let linked_dir = d.join("mirror");
+        std::os::unix::fs::symlink("content", &linked_dir).unwrap();
+        std::fs::create_dir(d.join("content")).unwrap();
+        let card = d.join("content/Card.md");
+        std::fs::write(&card, "held bytes\n").unwrap();
+        peer.text.faults.insert(("content/Card.md".into(), Barrier::Projected));
+        assert!(peer.local_changes(&card, &d).is_empty());
+        assert!(peer.text_busy("content/Card.md"));
+        assert!(peer.local_changes(&direct, &d).is_empty(), "an LWW alias must not read held checkout bytes");
+        assert!(peer.local_changes(&linked_dir.join("Card.md"), &d).is_empty());
+        assert!(!record_path(&peer.records_dir(&d), "preview.bin").exists());
+        assert!(peer.publishable(lww("preview.bin", b"held bytes\n")).is_none(), "an already-collected frame must also be gated");
+        let independent = d.join("independent.bin");
+        std::fs::write(&independent, b"independent").unwrap();
+        let safe_link = d.join("unrelated.bin");
+        std::os::unix::fs::symlink("independent.bin", &safe_link).unwrap();
+        assert_eq!(peer.local_changes(&safe_link, &d)[0].path(), Some("unrelated.bin"));
+        peer.text.faults.insert(("content/Card.md".into(), Barrier::Finish));
+        assert!(peer.apply_and_persist(lww("preview.bin", b"replacement"), &d).is_empty());
+        assert_eq!(std::fs::read(&card).unwrap(), b"held bytes\n");
         std::fs::remove_dir_all(d).unwrap();
     }
 

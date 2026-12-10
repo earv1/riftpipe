@@ -199,24 +199,41 @@ fn same_folded_path(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
 }
 
-/// Case variants of a held path aren't independent checkouts. Also ask the filesystem
-/// when both exist: its Unicode case/normalization rules may differ from Rust's.
-pub(super) fn checkout_alias(root: &Path, candidate: &str, held: &str) -> bool {
-    candidate != held && resembles_text_path(candidate)
-        && (same_folded_path(candidate, held) || same_file(&root.join(candidate), &root.join(held)))
+fn safe_alias_path(candidate: &str) -> bool {
+    Path::new(candidate).components().all(|component| {
+        matches!(component, std::path::Component::Normal(name) if !name.to_string_lossy().starts_with('.'))
+    })
 }
 
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
+fn traverses_symlink(root: &Path, candidate: &str) -> bool {
+    let mut path = root.to_path_buf();
+    Path::new(candidate).components().any(|component| {
+        path.push(component.as_os_str());
+        fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink())
+    })
+}
+
+/// Sync supports symlinks; compare the resolved file, regardless of the alias's extension.
+/// If a dangling link cannot be resolved, don't read through it or write through it while held.
+pub(super) fn checkout_alias(root: &Path, candidate: &str, held: &str) -> bool {
+    if candidate == held || !safe_alias_path(candidate) { return false; }
+    if same_folded_path(candidate, held) { return true; }
+    match fs::metadata(root.join(candidate)) {
+        Ok(meta) => same_checkout_file(&meta, &root.join(held)),
+        Err(_) => traverses_symlink(root, candidate),
     }
 }
 
+#[cfg(unix)]
+fn same_checkout_file(file: &fs::Metadata, held: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.is_file() && fs::metadata(held).is_ok_and(|meta| {
+        meta.is_file() && file.dev() == meta.dev() && file.ino() == meta.ino()
+    })
+}
+
 #[cfg(not(unix))]
-fn same_file(_: &Path, _: &Path) -> bool { false }
+fn same_checkout_file(_: &fs::Metadata, _: &Path) -> bool { false }
 
 pub(super) fn read_text(path: &Path) -> Lookup<String> {
     read_checked(path, |p| fs::read_to_string(p))
@@ -256,6 +273,7 @@ fn remove_orphan_stage(full: &Path, id: ProjectionId) -> io::Result<()> {
 
 #[derive(Default)]
 pub(super) struct TextRecovery {
+    pub(super) checkout_root: Option<PathBuf>,
     pub(super) unknown: bool,
     pub(super) rescan_records: bool,
     pub(super) reserved: HashSet<String>,
@@ -296,7 +314,27 @@ pub(super) struct InstalledText {
 
 impl TextRecovery {
     pub(super) fn blocks(&self, path: &str) -> bool {
-        resembles_text_path(path) && (self.unknown || self.held_paths().any(|held| same_folded_path(path, held)))
+        let root = self.checkout_root.as_deref().filter(|_| safe_alias_path(path));
+        if self.unknown && (resembles_text_path(path) || root.is_some_and(|r| traverses_symlink(r, path))) {
+            return true;
+        }
+        self.held_paths().any(|held| {
+            same_folded_path(path, held) || root.is_some_and(|root| checkout_alias(root, path, held))
+        })
+    }
+
+    pub(super) fn read_unheld_file(&self, root: &Path, full: &Path) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut held = self.held_paths().peekable();
+        if held.peek().is_none() { return fs::read(full); }
+        let mut file = File::open(full)?;
+        let meta = file.metadata()?;
+        if held.any(|name| same_checkout_file(&meta, &root.join(name))) {
+            return Err(storage_error("file aliases a checkout held for recovery"));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     pub(super) fn held_paths(&self) -> impl Iterator<Item = &String> {
