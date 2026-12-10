@@ -1652,6 +1652,9 @@ impl TreePeer {
             if !self.install_text_intent(dir, path, state)? {
                 return Ok(Vec::new());
             }
+            if self.draft_confirmed_delete(path, state)? {
+                continue;
+            }
             let mut empty_over_tomb = false;
             if self.text.follow_up.contains(path) {
                 // A metadata-only commit did not touch the file. Admit a recreation
@@ -1837,22 +1840,28 @@ impl TreePeer {
         Ok((observed, base, differs))
     }
 
+    fn draft_confirmed_delete(&mut self, path: &str, state: &RecoveryState) -> std::io::Result<bool> {
+        if !self.text.confirmed_deletes.contains(path) { return Ok(false); }
+        // Exact redo is imported first; use that committed base, not a recreation
+        // that may already be visible after the second missing stat.
+        let base = self.syncer.committed_text_base(path);
+        let draft = self.plan_text(path, state, base, DraftTextInput::SavedDelete)?;
+        self.text.confirmed_deletes.remove(path);
+        if let TextDraft::Planned(intent) = draft {
+            self.text.drafts.insert(path.into(), *intent);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     // Observe the user's saved checkout before an inbound mutation, including unreported saves.
     fn observe_text(
         &mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool, incoming_restore: bool,
     ) -> std::io::Result<(Vec<SyncMsg>, TextAdmissionBase)> {
         self.hydrate_text(dir, path, false)?;
         let mut replies = Vec::new();
-        if self.text.confirmed_deletes.contains(path) {
-            // The second successful missing stat is the local deletion event. Do not
-            // let a recreation replace that evidence before planning the tombstone.
-            let base = self.syncer.committed_text_base(path);
-            let draft = self.plan_text(path, state, base, DraftTextInput::SavedDelete)?;
-            self.text.confirmed_deletes.remove(path);
-            if let TextDraft::Planned(intent) = draft {
-                self.text.drafts.insert(path.into(), *intent);
-                replies.extend(self.retry_text(dir, path, state)?);
-            }
+        if self.draft_confirmed_delete(path, state)? {
+            replies.extend(self.retry_text(dir, path, state)?);
         }
         let (observed, mut base, differs) = self.text_observation(dir, path)?;
         if incoming_restore && observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
@@ -2434,10 +2443,10 @@ impl TreePeer {
 
     fn confirm_text_removal(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
         self.text.confirmed_missing.insert(path.to_owned());
+        self.text.confirmed_deletes.insert(path.to_owned());
         if self.text_busy(path) {
             Vec::new()
         } else {
-            self.text.confirmed_deletes.insert(path.to_owned());
             self.local_text_change(dir, path)
         }
     }
@@ -6549,5 +6558,36 @@ mod tests {
         drop(workspace);
         TreePeer::new().lock_recovery_namespace(&d).unwrap();
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_busy_confirmed_absence_precedes_recreation() {
+        let d = dir("busy-recreation-after-confirmed-stat");
+        let remote_dir = dir("busy-recreation-remote");
+        let path = "card.md";
+        let card = d.join(path);
+        let mut peer = TreePeer::new();
+        let mut remote = TreePeer::new();
+        let first = save_text(&mut peer, &d, "original\n");
+        let original = text_origin(&first, path).unwrap();
+        for msg in first { remote.apply_and_persist(msg, &remote_dir); }
+        peer.text.faults.insert((path.into(), Barrier::Projected));
+        for msg in save_text(&mut remote, &remote_dir, "projected\n") {
+            peer.apply_and_persist(msg, &d);
+        }
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "projected\n");
+        assert!(peer.text_busy(path));
+        std::fs::remove_file(&card).unwrap();
+        assert!(peer.retry_tick(&d, None).is_empty());
+        assert!(peer.load_recovery(&d).unwrap().text_intents().is_empty(), "exact redo finished");
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(peer.text.confirmed_missing.contains(path));
+        std::fs::write(&card, "projected\n").unwrap();
+        let replies = peer.retry_tick(&d, None);
+        assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "busy recovery must commit the confirmed deletion before recreation");
+        assert_ne!(text_origin(&replies, path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "projected\n");
+        for d in [d, remote_dir] { std::fs::remove_dir_all(d).unwrap(); }
     }
 }
