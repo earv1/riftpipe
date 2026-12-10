@@ -379,21 +379,25 @@ impl Rendezvous {
                             continue;
                         }
                         let rec = resolve_once(&backends, &secret).await;
-                        let mut ids = Vec::new();
-                        let mut new = 0;
-                        let mut dialable = false;
-                        for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
-                            if let Some(addr) = addr_of(e) {
-                                dialable |= addr.addrs.iter().any(TransportAddr::is_relay);
-                                ids.push(addr.id);
-                                lookup.add_endpoint_addr(addr);
-                                if known.insert(e.id) {
-                                    new += 1;
-                                }
-                            }
-                        }
+                        let addrs: Vec<_> = rec.entries.iter()
+                            .filter(|e| e.id != *me.as_bytes())
+                            .filter_map(addr_of)
+                            .collect();
+                        let new = addrs.iter().filter(|addr| known.insert(*addr.id.as_bytes())).count();
                         gate.on_found(new);
-                        gate.on_record_dialable(dialable);
+                        gate.on_record_dialable(addrs.iter().any(|addr| addr.relay_urls().next().is_some()));
+                        if gate.has_quick_retry() {
+                            relay_updates.get_or_insert_with(|| lookup.start_relay_updates());
+                        }
+                        let ids: Vec<_> = addrs.into_iter().map(|addr| {
+                            let id = addr.id;
+                            lookup.add_endpoint_addr(addr);
+                            id
+                        }).collect();
+                        // Deliver any relay from the final resolve before ending the phase.
+                        if !gate.has_quick_retry() {
+                            relay_updates = None;
+                        }
                         if !ids.is_empty() {
                             eprintln!("[rendezvous] found {} peer(s) in the board record", ids.len());
                             if let Err(e) = sender.join_peers(ids).await {
@@ -405,8 +409,10 @@ impl Rendezvous {
                         dht_start = None;
                         match dht {
                             Some(dht) => {
+                                if backends.is_empty() {
+                                    relay_updates = Some(lookup.start_relay_updates());
+                                }
                                 backends.push(Backend::Dht(dht));
-                                relay_updates.get_or_insert_with(|| lookup.start_relay_updates());
                                 eprintln!("[rendezvous] BitTorrent DHT ready (client-only)");
                                 let _ = rewant.send(());
                             }
@@ -768,6 +774,89 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the first resolve waited behind a publish");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn third_quick_resolve_delivers_a_relay_after_slow_publish_verification() {
+        use riftpipe_core::rendezvous::RESOLVE_UNDIALABLE_GAPS_MS;
+        use tiny_http::{Method, Response, Server};
+        use tokio::time::{sleep, timeout, Instant};
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let gossip = iroh_gossip::Gossip::builder().spawn(ep.clone());
+        let (sender, _receiver) = gossip.subscribe(iroh_gossip::TopicId::from_bytes([8; 32]), vec![]).await.unwrap().split();
+        timeout(Duration::from_secs(5), async {
+            while ep.addr().ip_addrs().next().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the first tick can publish");
+
+        let s = secret();
+        let lan = EndpointAddr::new(SecretKey::generate().public()).with_ip_addr("192.0.2.1:4242".parse().unwrap());
+        let other = EndpointAddr::new(SecretKey::generate().public()).with_ip_addr("192.0.2.2:4242".parse().unwrap());
+        let relayed = lan.clone().with_relay_url("https://relay.example/".parse().unwrap());
+        let packet = |addr: &EndpointAddr| {
+            let now = now_ms();
+            let rec = Record { entries: vec![entry_of(addr, now), entry_of(&other, now)] };
+            sign_record(&s, &seal_txt(&s, &rec).unwrap(), None).unwrap().to_relay_payload().to_vec()
+        };
+        let (lan_record, relay_record) = (packet(&lan), packet(&relayed));
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let cfg = DiscoveryConfig {
+            mode: DiscoveryMode::Dht,
+            pkarr_relays: Some(vec![format!("http://{}", server.server_addr().to_ip().unwrap())]),
+            ..Default::default()
+        };
+        let backend = tokio::task::spawn_blocking(move || {
+            let next = |method: Method| {
+                let req = server.recv_timeout(Duration::from_secs(14)).unwrap().expect("next board-record request");
+                assert_eq!(*req.method(), method);
+                req
+            };
+            next(Method::Get).respond(Response::from_data(lan_record.clone())).unwrap(); // Initial resolve.
+            next(Method::Get).respond(Response::from_data(lan_record.clone())).unwrap(); // Publish pre-read.
+            let mut put = next(Method::Put);
+            let mut published = Vec::new();
+            put.as_reader().read_to_end(&mut published).unwrap();
+            put.respond(Response::empty(204)).unwrap();
+            let verify = next(Method::Get);
+            // The verification GET follows VERIFY_DELAY_MS. Its own delay pushes
+            // the first quick resolve well past the nominal 2 s gap.
+            std::thread::sleep(Duration::from_secs(3));
+            verify.respond(Response::from_data(published)).unwrap();
+            for payload in [lan_record.clone(), lan_record, relay_record] {
+                next(Method::Get).respond(Response::from_data(payload)).unwrap();
+            }
+        });
+
+        let lookup = MeshAddressLookup::default();
+        let _rendezvous = Rendezvous::spawn(ep, lookup.clone(), sender, s, &cfg).expect("board-record producer");
+        let mut watch = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(watch) = lookup.resolve(lan.id) {
+                    break watch;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("initial resolve seeds the LAN address");
+        let opened = Instant::now();
+        assert_eq!(watch.next().await.unwrap().unwrap().into_endpoint_addr(), lan);
+        let mut other_watch = lookup.resolve(other.id).unwrap();
+        assert!(other_watch.next().await.is_some());
+        assert!(other_watch.next().now_or_never().is_none());
+
+        let relay = timeout(Duration::from_secs(30), watch.next()).await.unwrap();
+        assert_eq!(relay.expect("the original watch did not close before the third quick resolve").unwrap().into_endpoint_addr(), relayed);
+        let former_deadline = Duration::from_millis(RESOLVE_UNDIALABLE_GAPS_MS.iter().sum::<u64>() + TICK_MS);
+        assert!(opened.elapsed() > former_deadline, "the third retry arrived after the former deadline");
+        eprintln!("the original lookup received the third-retry relay after {:?}", opened.elapsed());
+        assert!(timeout(Duration::from_secs(1), other_watch.next()).await.unwrap().is_none(), "the other watch ends when the quick-resolve phase ends");
+        assert_eq!(lookup.resolve(other.id).unwrap().count().now_or_never(), Some(1));
+        backend.await.unwrap();
     }
 
     /// `dht` mode's endpoint has exactly one address-lookup service — our

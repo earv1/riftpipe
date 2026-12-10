@@ -490,6 +490,11 @@ impl ResolveGate {
         }
     }
 
+    /// Whether a quick resolve is scheduled, including before it becomes due.
+    pub fn has_quick_retry(&self) -> bool {
+        self.retry
+    }
+
     /// `true` once a quick gap ([`ResolveGate::on_record_dialable`]) has passed: the
     /// driver resolves then without waiting for the caller to ask.
     pub fn retry_due(&self, now: u64) -> bool {
@@ -793,6 +798,7 @@ mod tests {
         gate.on_found(1);
         gate.on_record_dialable(false);
         for gap in RESOLVE_UNDIALABLE_GAPS_MS {
+            assert!(gate.has_quick_retry());
             assert!(!gate.retry_due(t + gap - 1), "not before {gap} ms");
             assert!(gate.retry_due(t + gap), "due after {gap} ms");
             t += gap;
@@ -800,7 +806,8 @@ mod tests {
             gate.on_found(0);
             gate.on_record_dialable(false);
         }
-        assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS), "the quick retries are used up");
+        assert!(!gate.has_quick_retry(), "the quick retries are used up");
+        assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS));
         assert!(!gate.allow(t + RESOLVE_MIN_GAP_MS - 1), "back to the usual gap");
         assert!(gate.allow(t + RESOLVE_MIN_GAP_MS));
         t += RESOLVE_MIN_GAP_MS;

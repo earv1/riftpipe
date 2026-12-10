@@ -5,19 +5,15 @@ use std::sync::{Arc, RwLock};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use iroh::address_lookup::{AddressLookup, Error, Item};
 use iroh::{EndpointAddr, EndpointId};
-use riftpipe_core::rendezvous::{RESOLVE_UNDIALABLE_GAPS_MS, TICK_MS};
 use tokio::sync::watch;
 use tokio::time::{timeout_at, Duration, Instant};
 
-/// Cover the 2, 5 and 10 s quick resolves, plus one tick for the last resolve.
-/// Iroh won't start a fresh lookup (including other services) while ours is open.
-const RELAY_UPDATE_WINDOW: Duration = {
-    let [first, second, last] = RESOLVE_UNDIALABLE_GAPS_MS;
-    Duration::from_millis(first + second + last + TICK_MS)
-};
+/// Backstop if rendezvous stalls. Normally its quick-resolve phase closes the
+/// watch. Iroh won't refresh other lookup services while ours is open.
+const RELAY_UPDATE_HARD_CAP: Duration = Duration::from_secs(120);
 
-/// Native mesh address book. If a board-record producer is active, emit an IP-only
-/// address immediately and watch for its first relay during the quick retry window.
+/// Native mesh address book. Emit an IP-only address immediately and watch
+/// for its first relay while rendezvous is in its quick-resolve phase.
 /// Iroh uses subsequent results in the pending QUIC handshake; a new gossip
 /// join request alone does not refresh a dial already in flight.
 #[derive(Clone, Debug, Default)]
@@ -32,8 +28,8 @@ struct LookupState {
 }
 
 impl MeshAddressLookup {
-    /// Keep the returned guard alive only while a board-record backend can
-    /// produce updates. Dropping it also ends existing waits for a relay.
+    /// Keep the returned guard alive until the quick resolves are done or the
+    /// producer stops. Dropping it ends waits that did not receive a relay.
     pub fn start_relay_updates(&self) -> impl Send + 'static {
         let (producer, receiver) = watch::channel(());
         self.state
@@ -72,19 +68,21 @@ impl AddressLookup for MeshAddressLookup {
         let addr = updates.borrow_and_update().clone();
         let wait_for_relay = addr.ip_addrs().next().is_some() && addr.relay_urls().next().is_none();
         let initial = stream::iter([Ok(lookup_item(addr))]);
-        let Some(mut producer) = producer.filter(|p| wait_for_relay && p.has_changed().is_ok())
-        else {
+        let Some(mut producer) = producer.filter(|_| wait_for_relay) else {
             return Some(initial.boxed());
         };
-        let deadline = Instant::now() + RELAY_UPDATE_WINDOW;
+        let deadline = Instant::now() + RELAY_UPDATE_HARD_CAP;
         let relay = stream::once(async move {
-            tokio::select! {
+            let update = tokio::select! {
                 res = timeout_at(deadline, updates.wait_for(|addr| addr.relay_urls().next().is_some())) => {
-                    let addr = res.ok()?.ok()?.clone();
-                    Some(Ok(lookup_item(addr)))
+                    Some(res.ok()?.ok()?.clone())
                 }
                 _ = producer.changed() => None,
-            }
+            };
+            // The final resolve can add the relay and end the phase together.
+            let addr = update.unwrap_or_else(|| updates.borrow().clone());
+            addr.relay_urls().next()?;
+            Some(Ok(lookup_item(addr)))
         })
         .filter_map(ready);
         Some(initial.chain(relay).boxed())
@@ -106,7 +104,7 @@ mod tests {
         let lan = EndpointAddr::new(id).with_ip_addr("192.168.1.2:4242".parse().unwrap());
         let relay: iroh::RelayUrl = "https://relay.example/".parse().unwrap();
         let lookup = MeshAddressLookup::default();
-        let _producer = lookup.start_relay_updates();
+        let producer = lookup.start_relay_updates();
         lookup.add_endpoint_addr(lan.clone());
         let mut stream = lookup.resolve(id).unwrap();
         assert_eq!(
@@ -118,6 +116,7 @@ mod tests {
             "lookup stays open for the first relay"
         );
         lookup.add_endpoint_addr(EndpointAddr::new(id).with_relay_url(relay.clone()));
+        drop(producer);
         assert_eq!(
             stream.next().await.unwrap().unwrap().into_endpoint_addr(),
             lan.with_relay_url(relay)
@@ -142,5 +141,21 @@ mod tests {
         drop(producer);
         assert!(matches!(stream.next().now_or_never(), Some(None)));
         assert_eq!(lookup.resolve(id).unwrap().count().now_or_never(), Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_producer_cannot_keep_a_lookup_open_past_the_hard_cap() {
+        let id = iroh::SecretKey::generate().public();
+        let lookup = MeshAddressLookup::default();
+        lookup.add_endpoint_addr(
+            EndpointAddr::new(id).with_ip_addr("192.168.1.2:4242".parse().unwrap()),
+        );
+        let _producer = lookup.start_relay_updates();
+        let mut stream = lookup.resolve(id).unwrap();
+        assert!(stream.next().await.is_some());
+        tokio::time::advance(RELAY_UPDATE_HARD_CAP - Duration::from_secs(1)).await;
+        assert!(stream.next().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(stream.next().now_or_never(), Some(None)));
     }
 }

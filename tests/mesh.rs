@@ -2053,18 +2053,33 @@ async fn late_relay_completes_the_original_quic_dial() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_later_quic_dial_refreshes_other_resolvers_when_no_board_relay_arrives() {
-    use iroh::address_lookup::MemoryLookup;
+    use futures_util::stream::{self, BoxStream, StreamExt};
+    use iroh::address_lookup::{AddressLookup, Error, Item, MemoryLookup};
     use riftpipe::net::mesh_address_lookup::MeshAddressLookup;
-    use riftpipe_core::rendezvous::{RESOLVE_UNDIALABLE_GAPS_MS, TICK_MS};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct ObserveLookupEnd(MeshAddressLookup, Arc<Notify>);
+
+    impl AddressLookup for ObserveLookupEnd {
+        fn resolve(&self, id: iroh::EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
+            let ended = self.1.clone();
+            let notify = stream::once(async move { ended.notify_one() })
+                .filter_map(|()| std::future::ready(None));
+            Some(self.0.resolve(id)?.chain(notify).boxed())
+        }
+    }
 
     let host = RelayDialHost::start().await;
     let board = MeshAddressLookup::default();
-    let _producer = board.start_relay_updates();
+    let producer = board.start_relay_updates();
+    let lookup_ended = Arc::new(Notify::new());
     let other = MemoryLookup::new();
     let id = host.endpoint.id();
     board.add_endpoint_addr(host.lan_addr());
     let joiner = RelayDialHost::builder(host.relay_map.clone())
-        .address_lookup(board)
+        .address_lookup(ObserveLookupEnd(board, lookup_ended.clone()))
         .address_lookup(other.clone())
         .bind()
         .await
@@ -2081,10 +2096,12 @@ async fn a_later_quic_dial_refreshes_other_resolvers_when_no_board_relay_arrives
         .await
         .expect("first dial starts without a relay");
     }
-    // Leave the board producer active but silent. Wait out the quick resolves
-    // without waiting long enough for iroh to discard the idle remote actor.
-    let quick_window_ms = RESOLVE_UNDIALABLE_GAPS_MS.iter().sum::<u64>() + TICK_MS;
-    tokio::time::sleep(Duration::from_millis(quick_window_ms + TICK_MS)).await;
+    // End the quick-resolve phase without a relay. Wait for the original remote
+    // actor to consume the end of the lookup before requesting another dial.
+    drop(producer);
+    tokio::time::timeout(Duration::from_secs(5), lookup_ended.notified())
+        .await
+        .expect("the original remote actor drains the board lookup");
     let info = joiner
         .remote_info(id)
         .await
