@@ -18,6 +18,7 @@
 //! Backends are pkarr relays (HTTP GET/PUT of a signed packet; the default) and,
 //! opt-in with `--direct-dht`, a client-only BitTorrent-DHT node (`net::dht`),
 //! started on a blocking thread so a slow bootstrap never stalls the mesh.
+//! Direct DHT is best-effort: keep using the relays while retrying sparse puts.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -42,6 +43,8 @@ use super::{anyerr, Result};
 
 /// A DHT get/put walks the network (tens of hops), so it gets longer than a relay.
 const DHT_TIMEOUT_MS: u64 = 30_000;
+/// Fewer acknowledgments leave the record too easy for a reader to miss.
+const DHT_MIN_REPLICAS: u32 = 3;
 /// Starting the DHT resolves its bootstrap hosts synchronously; give up after this.
 const DHT_START_TIMEOUT_MS: u64 = 20_000;
 
@@ -139,15 +142,21 @@ impl Backend {
         }
     }
 
-    pub async fn put(&self, p: &SignedPacket) -> Result<()> {
+    /// Return the acknowledged replica count for a DHT put, or `None` for a relay.
+    async fn put(&self, p: &SignedPacket) -> Result<Option<u32>> {
         match self {
             Backend::Relay(c) => tokio::time::timeout(Duration::from_millis(BACKEND_TIMEOUT_MS), c.publish(p))
                 .await
                 .map_err(|_| anyerr("pkarr relay timed out"))?
+                .map(|()| None)
                 .map_err(anyerr),
-            Backend::Dht(d) => tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.put(p))
-                .await
-                .map_err(|_| anyerr("BitTorrent DHT timed out"))?,
+            Backend::Dht(d) => match tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.put(p)).await {
+                Ok(result) => result.map(Some),
+                Err(_) => {
+                    eprintln!("[rendezvous] BitTorrent DHT publish: stored_at=unknown (timed out)");
+                    Err(anyerr("BitTorrent DHT timed out"))
+                }
+            },
         }
     }
 }
@@ -224,8 +233,20 @@ pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64
 
 /// Resolve, put `me` first, seal, sign (beating the newest stored packet), and
 /// PUT to every backend. Returns `(backends that accepted, peers listed)`;
-/// `Err` if none accepted.
+/// `Err` if none accepted. Even a single DHT acknowledgment counts here;
+/// the running rendezvous task separately retries under-replicated writes.
 pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
+    let out = publish(backends, secret, me).await?;
+    Ok((out.accepted, out.listed))
+}
+
+struct PublishOutcome {
+    accepted: usize,
+    listed: usize,
+    retry_dht: bool,
+}
+
+async fn publish(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<PublishOutcome> {
     let (mut rec, newest) = resolve_with_seq(backends, secret).await;
     let now = now_ms();
     rec.upsert(entry_of(me, now), now);
@@ -233,29 +254,43 @@ pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &Endpoint
     let packet = sign_record(secret, &txt, newest)?;
     let mut accepted = 0;
     let mut last_err = None;
+    let mut retry_dht = false;
     for b in backends {
         match b.put(&packet).await {
-            Ok(()) => accepted += 1,
-            Err(e) => last_err = Some(e),
+            Ok(stored_at) => {
+                accepted += 1;
+                retry_dht |= stored_at.is_some_and(|count| count < DHT_MIN_REPLICAS);
+            }
+            Err(e) => {
+                retry_dht |= matches!(b, Backend::Dht(_));
+                last_err = Some(e);
+            }
         }
     }
     if accepted == 0 {
         return Err(last_err.unwrap_or_else(|| anyerr("no backends")));
     }
-    Ok((accepted, rec.entries.len()))
+    Ok(PublishOutcome { accepted, listed: rec.entries.len(), retry_dht })
 }
 
-/// [`publish_once`], then resolve again after `VERIFY_DELAY_MS`: our entry
-/// missing means a concurrent publisher overwrote us (the key is shared), which
+/// Publish, then resolve again after `VERIFY_DELAY_MS`: our entry missing
+/// means a concurrent publisher overwrote us (the key is shared), which
 /// counts as a failure so the schedule retries.
-async fn publish_and_verify(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
-    let out = publish_once(backends, secret, me).await?;
+async fn publish_and_verify(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<PublishOutcome> {
+    let out = publish(backends, secret, me).await?;
     tokio::time::sleep(Duration::from_millis(VERIFY_DELAY_MS)).await;
     let rec = resolve_once(backends, secret).await;
     if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
         return Err(anyerr("clobbered by a concurrent publish"));
     }
     Ok(out)
+}
+
+fn schedule_publish_result(sched: &mut PublishSchedule, now: u64, fp: Option<u64>, result: &Result<PublishOutcome>) {
+    match result {
+        Ok(out) if out.retry_dht => sched.on_partial_success(now, fp),
+        _ => sched.on_result(now, fp, result.is_ok()),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -396,9 +431,15 @@ impl Rendezvous {
                         }
                         let result = publish_and_verify(&backends, &secret, &addr).await;
                         let now = now_ms();
-                        sched.on_result(now, fp, result.is_ok());
+                        schedule_publish_result(&mut sched, now, fp, &result);
                         match result {
-                            Ok((accepted, listed)) => {
+                            Ok(PublishOutcome { accepted, listed, retry_dht }) => {
+                                if retry_dht {
+                                    eprintln!(
+                                        "[rendezvous] BitTorrent DHT publish not sufficiently replicated — retrying in {}s",
+                                        sched.retry_in_ms(now) / 1000
+                                    );
+                                }
                                 if last != Some((true, listed)) {
                                     eprintln!(
                                         "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{} backend(s)",
@@ -460,6 +501,85 @@ mod tests {
         assert_eq!(addr.id, ep.id());
         assert_eq!(relay.len(), 1);
         assert!(relay.get(&board_key(&s).public()).and_then(|p| open_packet(&s, &p)).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_replicated_dht_publish_backs_off_while_the_relay_serves_the_record() {
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use riftpipe_core::rendezvous::{PUBLISH_EVERY_MS, PUBLISH_RETRY_MIN_MS};
+        use tokio::{net::UdpSocket, task::JoinSet};
+
+        // Use independent one-node testnets so their replies never advertise an
+        // unproxied address for another node. Two proxies drop only KRPC puts;
+        // both nodes are still visible during discovery and reads.
+        let nodes: [mainline::Testnet; 3] = tokio::task::spawn_blocking(|| {
+            std::array::from_fn(|_| mainline::Testnet::builder(1).build().expect("testnet node"))
+        })
+        .await
+        .unwrap();
+        let mut bootstrap = nodes[0].bootstrap.clone();
+        let drop_puts = Arc::new(AtomicBool::new(true));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut proxies = JoinSet::new();
+        for node in &nodes[1..] {
+            let upstream: SocketAddr = node.bootstrap[0].parse().unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            bootstrap.push(socket.local_addr().unwrap().to_string());
+            let (drop_puts, dropped) = (drop_puts.clone(), dropped.clone());
+            proxies.spawn(async move {
+                let mut buf = [0; 1500];
+                let mut client = None;
+                while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                    let packet = &buf[..len];
+                    if from == upstream {
+                        if let Some(to) = client {
+                            socket.send_to(packet, to).await.unwrap();
+                        }
+                    } else if drop_puts.load(Ordering::Relaxed) && packet.windows(8).any(|w| w == b"1:q3:put") {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        client = Some(from);
+                        socket.send_to(packet, upstream).await.unwrap();
+                    }
+                }
+            });
+        }
+
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let mut backends = relay_backends(&ep, &[relay.url().to_string()]);
+        backends.push(Backend::Dht(DirectDht::on_testnet(&bootstrap)));
+        let (s, me) = (secret(), ep.addr());
+        let fp = Some(1);
+        let mut sched = PublishSchedule::new(0, 1);
+        let mut now = 0;
+        for delay in [PUBLISH_RETRY_MIN_MS, PUBLISH_RETRY_MIN_MS * 2] {
+            let result = publish_and_verify(&backends, &s, &me).await;
+            let out = result.as_ref().expect("one DHT node and the relay still accept the packet");
+            assert_eq!((out.accepted, out.listed), (2, 1));
+            assert!(out.retry_dht, "one acknowledgment is not enough");
+            let rec = resolve_once(&backends[..1], &s).await;
+            assert_eq!(rec.entries[0].id, *me.id.as_bytes(), "the relay alone serves the record");
+            schedule_publish_result(&mut sched, now, fp, &result);
+            assert_eq!(sched.retry_in_ms(now), delay);
+            assert!(!sched.due(now + delay - 1, fp));
+            let mut relay_arrival = sched.clone();
+            relay_arrival.on_relay(now + 1, true);
+            assert!(relay_arrival.due(now + 1, fp), "the first relay address still publishes immediately");
+            now += delay;
+            assert!(sched.due(now, fp));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 4, "two nodes dropped each of two puts");
+
+        drop_puts.store(false, Ordering::Relaxed);
+        let result = publish_and_verify(&backends, &s, &me).await;
+        let out = result.as_ref().expect("publish after loss recovers");
+        assert_eq!(out.accepted, 2);
+        assert!(!out.retry_dht, "three acknowledgments are enough");
+        schedule_publish_result(&mut sched, now, fp, &result);
+        assert!(sched.retry_in_ms(now) >= PUBLISH_EVERY_MS * 8 / 10, "back to the periodic schedule");
     }
 
     #[tokio::test(flavor = "multi_thread")]
