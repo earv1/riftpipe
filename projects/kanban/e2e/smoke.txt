@@ -12,3 +12,6 @@ themes
 quarantine
 archive
 offline-board
+board-list
+card-links
+card-images

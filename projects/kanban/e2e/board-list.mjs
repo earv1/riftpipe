@@ -1,5 +1,5 @@
 // Board list e2e: new board, switch, All view read-only, rename syncs, add with a clashing slug.
-import { chromium } from "playwright";
+import { launchBrowser } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8165";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -15,7 +15,7 @@ const step = async (name, fn) => {
   }
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();

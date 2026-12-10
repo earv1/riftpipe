@@ -3,7 +3,7 @@
 // Share links: the address bar never holds the board's link (its secret) — a link arriving in
 // the hash is stored, then dropped; "Copy link" copies `?b=<board>&card=<id>`, which opens the
 // card on a device with the board and says so (creating nothing) on one without it.
-import { chromium } from "playwright";
+import { launchBrowser } from "./boards.mjs";
 
 const PORT = process.env.PORT || "8167";
 const base = `http://127.0.0.1:${PORT}/`;
@@ -19,7 +19,7 @@ const step = async (name, fn) => {
   }
 };
 
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
   const ctxB = await browser.newContext();
