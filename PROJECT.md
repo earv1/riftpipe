@@ -339,6 +339,8 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
     browser bind sites, unpublish on clean shutdown (roadmap item 3 *Remaining*).
 12. **Fast loop + periodic tier** (docs/ci.md): ship with `deploy/fastloop.sh`; check
     `deploy/ci/periodic-status.sh` before starting, and file a card for a periodic failure that has none.
+13. **Provenance phase 2** — per-op device signatures for LWW/records/WAL/images/Delete
+    (wire v8), see plan-provenance.md § Out of scope.
 Older/parallel: file-mirror reconnection;
 verify connect-anywhere on real networks (§14.1); verify reconnection on real
 networks (see roadmap, "Live reconnection — done"); domain + landing page —

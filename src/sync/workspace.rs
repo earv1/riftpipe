@@ -162,6 +162,7 @@ impl Resource {
 
 pub struct Workspace {
     root: PathBuf,
+    _checkout_lock: std::fs::File,
     manifest: Manifest,
     /// Global in-memory mode (`--memory`): hold bytes in RAM (and surface them
     /// via the `process` file) instead of mirroring to disk. A rule-level
@@ -178,11 +179,17 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Open `root` with `manifest`. Seeds a resource for every file currently on
-    /// disk (in memory mode, their bytes are read once into RAM).
+    /// Lock and check the checkout before loading resources for folder sync.
+    /// In memory mode their bytes are read once into RAM.
     pub fn new(root: impl Into<PathBuf>, manifest: Manifest, memory: bool) -> std::io::Result<Self> {
+        let root = root.into();
+        let checkout_lock = super::control::lock_peer(&root).ok_or_else(|| {
+            super::recovery::storage_error(format!("cannot lock folder checkout {}", root.display()))
+        })?;
+        super::recovery::check_other_namespaces(&root.join(super::tree::SYNC_DIR), None)?;
         let mut ws = Workspace {
-            root: root.into(),
+            root,
+            _checkout_lock: checkout_lock,
             manifest,
             memory,
             registry: MemoryRegistry::new(),

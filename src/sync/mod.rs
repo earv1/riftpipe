@@ -33,6 +33,7 @@ pub mod manifest;
 pub mod mesh;
 pub mod mirror;
 pub mod pipe;
+mod recovery;
 pub mod status;
 pub mod strategy;
 pub mod tree;

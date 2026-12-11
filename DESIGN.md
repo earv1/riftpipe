@@ -832,6 +832,12 @@ concurrent edits to different parts of a picture.
   Without a watcher every check is full. The browser file API has
   `deleteFile`. A delete is ordinary content: signed, sealed and trust-gated
   like a write.
+
+  Native startup journals text whose history has not yet been committed. This
+  first import does durable writes per text path and can take time on a large
+  local checkout. An unchanged restart reads the committed records without
+  rewriting the checkouts. The startup scan uses one checked recovery journal
+  snapshot under the namespace lock unless an error requires a fresh read.
   Repeated rounds (delete → re-create → delete) are guarded three ways. A
   `Delete` is overruled only if **every** id is one this peer's re-creation
   superseded, a `Restore` drops a tombstone only if it covers **all** its ids,

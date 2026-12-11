@@ -222,6 +222,83 @@ impl EgWalkerText {
             .collect()
     }
 
+    /// Portable IDs at an arbitrary local frontier produced by this document.
+    pub(crate) fn portable_frontier(&self, version: &[usize]) -> crate::recovery::Frontier {
+        version
+            .iter()
+            .map(|&t| {
+                let id = self.oplog.local_to_remote_time(t);
+                (id.agent.to_string(), id.seq as u64)
+            })
+            .collect()
+    }
+
+    /// Resolve a saved checkout exactly: no unknown, duplicate or causally redundant IDs.
+    pub fn resolve_frontier(&self, frontier: &[(String, u64)]) -> Option<Vec<usize>> {
+        let mut times = frontier
+            .iter()
+            .map(|(agent, seq)| {
+                let seq = usize::try_from(*seq).ok()?;
+                if seq == usize::MAX {
+                    return None;
+                }
+                let t = self
+                    .oplog
+                    .try_remote_to_local_time(&RemoteId {
+                        agent: agent.as_str().into(),
+                        seq,
+                    })
+                    .ok()?;
+                (t < self.op_count()).then_some(t)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        times.sort_unstable();
+        for (i, &t) in times.iter().enumerate() {
+            let newer = &times[i + 1..];
+            if !newer.is_empty() && self.oplog.version_contains_time(newer, t) {
+                return None;
+            }
+        }
+        Some(times)
+    }
+
+    /// Every ID in every half-open span must exist, including IDs between the endpoints.
+    pub fn contains_op_spans(&self, spans: &[crate::recovery::OpSpan]) -> bool {
+        let mappings = self.op_spans();
+        spans.iter().all(|span| {
+            span.valid()
+                && mappings
+                    .iter()
+                    .any(|m| m.agent == span.agent && m.start <= span.start && m.end >= span.end)
+        })
+    }
+
+    pub(crate) fn op_spans(&self) -> Vec<crate::recovery::OpSpan> {
+        use crate::recovery::OpSpan;
+        let mut mapped: Vec<_> = self
+            .oplog
+            .iter_mappings()
+            .map(|s| OpSpan {
+                agent: self.oplog.get_agent_name(s.agent).to_string(),
+                start: s.seq_range.start as u64,
+                end: s.seq_range.end as u64,
+            })
+            .collect();
+        mapped.sort_unstable();
+        let mut spans: Vec<OpSpan> = Vec::new();
+        for m in mapped {
+            if let Some(last) = spans
+                .last_mut()
+                .filter(|s| s.agent == m.agent && s.end == m.start)
+            {
+                last.end = m.end;
+            } else {
+                spans.push(m);
+            }
+        }
+        spans
+    }
+
     /// Encode exactly the ops a peer is missing, given THEIR version vector. We
     /// map their frontier into our frame best-effort (tips we don't have are ops
     /// *they* have and we lack — irrelevant to what we send) and encode
@@ -307,6 +384,187 @@ impl EgWalkerText {
     pub fn merge(&mut self, bytes: &[u8]) -> bool {
         self.oplog.decode_and_add(bytes).is_ok()
     }
+
+    /// Number of ops in the history (local versions `0..op_count()`).
+    pub fn op_count(&self) -> usize {
+        self.oplog.len()
+    }
+
+    /// The agent this doc authors local edits under.
+    pub fn agent_name(&self) -> String {
+        self.oplog.get_agent_name(self.agent).to_string()
+    }
+
+    /// Next seq `agent` would use here: the largest seq end over its ops, 0 if it has none.
+    pub fn next_seq(&self, agent: &str) -> u64 {
+        self.oplog
+            .iter_mappings()
+            .filter(|s| self.oplog.get_agent_name(s.agent) == agent)
+            .map(|s| s.seq_range.end as u64)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Per agent whose [`crate::provenance::agent_tag`] is `tag`: the seq end of its ops here.
+    pub fn agent_seq_ends(&self, tag: &str) -> std::collections::BTreeMap<String, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for s in self.oplog.iter_mappings() {
+            let name = self.oplog.get_agent_name(s.agent);
+            if crate::provenance::agent_tag(name) == Some(tag) {
+                let e = out.entry(name.to_string()).or_insert(0u64);
+                *e = (*e).max(s.seq_range.end as u64);
+            }
+        }
+        out
+    }
+
+    /// Flag in `late` (indexed by local version, `late.len() == op_count()`) every op of an agent
+    /// tagged `tag` whose seq is ≥ `held[agent]` (missing = 0). `true` if any op was flagged.
+    pub fn flag_late(
+        &self,
+        tag: &str,
+        held: Option<&std::collections::BTreeMap<String, u64>>,
+        late: &mut [bool],
+    ) -> bool {
+        let mut lv = 0usize;
+        let mut any = false;
+        for s in self.oplog.iter_mappings() {
+            let len = s.seq_range.end - s.seq_range.start;
+            let name = self.oplog.get_agent_name(s.agent);
+            if crate::provenance::agent_tag(name) == Some(tag) {
+                let from = held.and_then(|h| h.get(name)).copied().unwrap_or(0) as usize;
+                for k in 0..len {
+                    if s.seq_range.start + k >= from {
+                        if let Some(slot) = late.get_mut(lv + k) {
+                            *slot = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            lv += len;
+        }
+        any
+    }
+
+    /// The text as if every op flagged in `late` never happened: late inserts are absent, chars
+    /// that late ops deleted are present. `None` if the replay doesn't reproduce `content()`.
+    pub fn content_without(&self, late: &[bool]) -> Option<String> {
+        Some(self.late_cells(late)?.iter().filter(|c| c.keep).map(|c| c.ch).collect())
+    }
+
+    /// Edit the doc (as its own agent) to [`content_without`](Self::content_without), built from
+    /// the cells rather than a text diff: it deletes exactly the visible chars late ops inserted
+    /// and re-inserts the chars late ops deleted at their own positions — so of two equal
+    /// adjacent chars, the late one is the one removed. `Some(true)` if the doc changed, `None`
+    /// if the replay doesn't reproduce `content()` (then nothing is edited).
+    pub fn undo_late(&mut self, late: &[bool]) -> Option<bool> {
+        let cells = self.late_cells(late)?;
+        let mut pos = 0usize;
+        let mut changed = false;
+        let mut i = 0;
+        while i < cells.len() {
+            let c = &cells[i];
+            match (c.real, c.keep) {
+                (true, true) => {
+                    pos += 1;
+                    i += 1;
+                }
+                (false, false) => i += 1,
+                (true, false) => {
+                    let mut n = 0;
+                    while i < cells.len() && cells[i].real && !cells[i].keep {
+                        n += 1;
+                        i += 1;
+                    }
+                    self.oplog.add_delete_without_content(self.agent, pos..pos + n);
+                    changed = true;
+                }
+                (false, true) => {
+                    let mut s = String::new();
+                    while i < cells.len() && !cells[i].real && cells[i].keep {
+                        s.push(cells[i].ch);
+                        i += 1;
+                    }
+                    let n = s.chars().count();
+                    self.oplog.add_insert(self.agent, pos, &s);
+                    pos += n;
+                    changed = true;
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    /// Replay the transformed history (`iter_xf_operations`) into cells tracking "visible in the
+    /// real doc" (`real`) and "visible were the `late` ops never made" (`keep`), in document
+    /// order. `None` if the replay doesn't reproduce `content()` (never expected; callers then
+    /// skip). A char that a late op deleted and a non-late op deleted afterwards (a no-op delete
+    /// in the history) comes back.
+    fn late_cells(&self, late: &[bool]) -> Option<Vec<LateCell>> {
+        use diamond_types::list::operation::OpKind;
+        // Index of the `n`-th cell visible in the real doc; `cells.len()` past the end.
+        fn nth_real(cells: &[LateCell], n: usize) -> usize {
+            let mut seen = 0;
+            for (i, c) in cells.iter().enumerate() {
+                if c.real {
+                    if seen == n {
+                        return i;
+                    }
+                    seen += 1;
+                }
+            }
+            cells.len()
+        }
+        let is_late = |lv: usize| late.get(lv).copied().unwrap_or(false);
+        let mut cells: Vec<LateCell> = Vec::new();
+        for (lvs, op) in self.oplog.iter_xf_operations() {
+            let Some(op) = op else { continue };
+            let (start, end) = (op.loc.span.start, op.loc.span.end);
+            match op.kind {
+                OpKind::Ins => {
+                    let text = op.content.as_deref()?;
+                    let at = nth_real(&cells, start);
+                    for (i, ch) in text.chars().enumerate() {
+                        cells.insert(at + i, LateCell { ch, real: true, keep: !is_late(lvs.start + i) });
+                    }
+                }
+                OpKind::Del => {
+                    let len = end - start;
+                    let mut idx = Vec::with_capacity(len);
+                    let mut i = nth_real(&cells, start);
+                    while idx.len() < len && i < cells.len() {
+                        if cells[i].real {
+                            idx.push(i);
+                        }
+                        i += 1;
+                    }
+                    if idx.len() != len {
+                        return None;
+                    }
+                    for k in 0..len {
+                        let cell = if op.loc.fwd { idx[k] } else { idx[len - 1 - k] };
+                        cells[cell].real = false;
+                        if !is_late(lvs.start + k) {
+                            cells[cell].keep = false;
+                        }
+                    }
+                }
+            }
+        }
+        let real: String = cells.iter().filter(|c| c.real).map(|c| c.ch).collect();
+        if real != self.content() {
+            return None;
+        }
+        Some(cells)
+    }
+}
+
+/// One char ever inserted, for [`EgWalkerText::late_cells`].
+struct LateCell {
+    ch: char,
+    real: bool,
+    keep: bool,
 }
 
 #[cfg(test)]
@@ -546,5 +804,135 @@ mod tests {
                 .collect();
             assert_eq!(all.frontier_of(&theirs), pairwise, "subset starting at {start}");
         }
+    }
+
+    fn revokee() -> (crate::identity::DeviceId, String) {
+        let c = crate::identity::DeviceKey::from_seed(&[3; 32]).id();
+        let ca = crate::provenance::device_agent(&c, 1);
+        (c, ca)
+    }
+
+    /// Steps 1–4 of `flag_late_matches_each_ops_remote_id`: `a` (legacy agent) and `cd` (the
+    /// revokee's device agent) interleave edits and end with `a` holding everything.
+    fn interleaved() -> (EgWalkerText, EgWalkerText) {
+        let (_, ca) = revokee();
+        let mut a = EgWalkerText::new("n00000000000000aa");
+        a.edit_to("one\n");
+        let mut cd = EgWalkerText::new(&ca);
+        assert!(cd.merge(&a.encode_full()));
+        cd.edit_to("one\ntwo\n");
+        assert!(a.merge(&cd.encode_full()));
+        a.edit_to("zero\none\ntwo\n");
+        assert!(cd.merge(&a.encode_full()));
+        cd.edit_to("zero\none\ntwo\nthree\n");
+        assert!(a.merge(&cd.encode_full()));
+        (a, cd)
+    }
+
+    #[test]
+    fn flag_late_matches_each_ops_remote_id() {
+        let (c, ca) = revokee();
+        let (a, _) = interleaved();
+        let held = std::collections::BTreeMap::from([(ca.clone(), 2u64)]);
+        let mut late = vec![false; a.op_count()];
+        assert!(a.flag_late(&crate::provenance::device_tag(&c), Some(&held), &mut late));
+        for lv in 0..a.op_count() {
+            let r = a.oplog.local_to_remote_time(lv);
+            assert_eq!(late[lv], r.agent.as_str() == ca && r.seq >= 2, "lv {lv}");
+        }
+    }
+
+    /// A base doc `"hello world\n"` by `n1`, then the revokee's `cd` edits it to `edited` and the
+    /// base merges that back.
+    fn late_edit(edited: &str) -> EgWalkerText {
+        let (_, ca) = revokee();
+        let mut base = EgWalkerText::new("n1");
+        base.edit_to("hello world\n");
+        let mut cd = EgWalkerText::new(&ca);
+        assert!(cd.merge(&base.encode_full()));
+        cd.edit_to(edited);
+        assert!(base.merge(&cd.encode_full()));
+        base
+    }
+
+    fn all_late(doc: &EgWalkerText) -> Vec<bool> {
+        let (c, _) = revokee();
+        let mut late = vec![false; doc.op_count()];
+        doc.flag_late(&crate::provenance::device_tag(&c), None, &mut late);
+        late
+    }
+
+    #[test]
+    fn content_without_removes_late_inserts() {
+        let base = late_edit("hello evil world\n");
+        assert_eq!(base.content(), "hello evil world\n");
+        assert_eq!(base.content_without(&all_late(&base)), Some("hello world\n".into()));
+    }
+
+    #[test]
+    fn content_without_restores_late_deletes() {
+        let base = late_edit("world\n");
+        assert_eq!(base.content(), "world\n");
+        assert_eq!(base.content_without(&all_late(&base)), Some("hello world\n".into()));
+    }
+
+    #[test]
+    fn content_without_keeps_edits_made_on_top_of_late_text() {
+        let mut base = late_edit("hello evil world\n");
+        base.edit_to("hello evil world\nmine\n");
+        assert_eq!(base.content_without(&all_late(&base)), Some("hello world\nmine\n".into()));
+    }
+
+    #[test]
+    fn content_without_is_identity_without_late_ops() {
+        let base = late_edit("hello evil world\n");
+        let late = vec![false; base.op_count()];
+        assert_eq!(base.content_without(&late), Some(base.content()));
+    }
+
+    /// "hello" by `n1`, then the revokee inserts an "h" at 0 ("hhello"). The undo must remove
+    /// the revokee's "h": a member that concurrently deletes the late "h" too then converges on
+    /// "hello", not "ello" (a text diff would keep the late "h" and delete the honest one).
+    #[test]
+    fn undo_late_removes_the_late_copy_of_a_repeated_char() {
+        let (_, ca) = revokee();
+        let mut base = EgWalkerText::new("n1");
+        base.edit_to("hello");
+        let mut cd = EgWalkerText::new(&ca);
+        assert!(cd.merge(&base.encode_full()));
+        cd.insert_at(0, "h");
+        assert!(base.merge(&cd.encode_full()));
+        let mut member = EgWalkerText::new("n2");
+        assert!(member.merge(&base.encode_full()));
+        assert_eq!(base.content(), "hhello");
+        assert_eq!(base.undo_late(&all_late(&base)), Some(true));
+        assert_eq!(base.content(), "hello");
+        member.delete_at(0, 1); // the late "h" (cd's insert sits before n1's)
+        assert_eq!(member.content(), "hello");
+        assert!(base.merge(&member.encode_full()));
+        assert!(member.merge(&base.encode_full()));
+        assert_eq!(base.content(), "hello");
+        assert_eq!(member.content(), "hello");
+    }
+
+    #[test]
+    fn undo_late_restores_deletes_in_place_and_is_a_no_op_without_late_ops() {
+        let mut base = late_edit("world\n");
+        assert_eq!(base.undo_late(&all_late(&base)), Some(true));
+        assert_eq!(base.content(), "hello world\n");
+        let mut clean = late_edit("hello evil world\n");
+        let late = vec![false; clean.op_count()];
+        assert_eq!(clean.undo_late(&late), Some(false));
+        assert_eq!(clean.content(), "hello evil world\n");
+    }
+
+    #[test]
+    fn agent_seq_ends_and_next_seq() {
+        let (c, ca) = revokee();
+        let (a, cd) = interleaved();
+        let ends = a.agent_seq_ends(&crate::provenance::device_tag(&c));
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends.get(&ca).copied(), Some(cd.next_seq(&ca)));
+        assert_eq!(a.next_seq("nope"), 0);
     }
 }

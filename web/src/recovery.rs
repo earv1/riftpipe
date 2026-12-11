@@ -1,0 +1,1672 @@
+//! Checked IndexedDB state, serialized with the OPFS recovery operations for one board.
+
+use std::{cell::RefCell, future::Future, rc::Rc};
+
+use futures_channel::oneshot;
+use js_sys::{Function, Promise, Reflect, Uint8Array};
+use riftpipe_core::{
+    identity::DeviceId,
+    recovery::{Lookup, RecoveryState, RECOVERY_MAGIC},
+};
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+use wasm_bindgen_futures::{future_to_promise, JsFuture};
+use web_sys::{IdbCursorWithValue, IdbDatabase, IdbTransaction};
+
+const BOARDS: &str = "boards";
+
+pub(crate) fn describe_error(error: &JsValue) -> String {
+    if let Some(error) = error.dyn_ref::<web_sys::DomException>() {
+        format!("{}: {}", error.name(), error.message())
+    } else {
+        error.as_string().unwrap_or_else(|| format!("{error:?}"))
+    }
+}
+
+fn error(message: &str) -> JsValue {
+    JsValue::from_str(message)
+}
+
+fn board_key(topic: &[u8; 32]) -> String {
+    topic.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn lock_name(topic: &[u8; 32]) -> String {
+    format!("{RECOVERY_MAGIC}-{}", board_key(topic))
+}
+
+pub(crate) struct RecoveryLock {
+    topic: [u8; 32],
+}
+
+/// The callback returns the operation's promise itself, not a signal that the lock was acquired.
+/// Even if the awaiting caller goes away, the operation owns its lock until it settles.
+pub(crate) async fn with_recovery_lock<T, F, Fut>(topic: [u8; 32], f: F) -> Result<T, JsValue>
+where
+    T: 'static,
+    F: FnOnce(RecoveryLock) -> Fut + 'static,
+    Fut: Future<Output = Result<T, JsValue>> + 'static,
+{
+    let window = web_sys::window().ok_or_else(|| error("no window"))?;
+    let locks = Reflect::get(&window.navigator(), &"locks".into())?;
+    with_recovery_lock_in(locks, topic, f).await
+}
+
+async fn with_recovery_lock_in<T, F, Fut>(
+    locks: JsValue,
+    topic: [u8; 32],
+    f: F,
+) -> Result<T, JsValue>
+where
+    T: 'static,
+    F: FnOnce(RecoveryLock) -> Fut + 'static,
+    Fut: Future<Output = Result<T, JsValue>> + 'static,
+{
+    let request: Function = Reflect::get(&locks, &"request".into())?.dyn_into()?;
+    let result = Rc::new(RefCell::new(None));
+    let callback = Closure::once_into_js({
+        let result = result.clone();
+        move |lock: JsValue| -> Promise {
+            future_to_promise(async move {
+                if lock.is_null() || lock.is_undefined() {
+                    return Err(error("recovery lock was not granted"));
+                }
+                result.replace(Some(f(RecoveryLock { topic }).await?));
+                Ok(JsValue::UNDEFINED)
+            })
+        }
+    });
+    let promise = request.call2(&locks, &lock_name(&topic).into(), &callback)?;
+    // A same-origin iframe may return a promise from a different JS realm.
+    JsFuture::from(Promise::resolve(&promise)).await?;
+    let value = result.borrow_mut().take();
+    value.ok_or_else(|| error("recovery lock completed without running the operation"))
+}
+
+struct Database(IdbDatabase);
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+async fn open_database() -> Result<Database, JsValue> {
+    let window = web_sys::window().ok_or_else(|| error("no window"))?;
+    let idb = window
+        .indexed_db()?
+        .ok_or_else(|| error("IndexedDB unavailable"))?;
+    let request = idb.open_with_u32(RECOVERY_MAGIC, 1)?;
+    let upgrade = Closure::once({
+        let request = request.clone();
+        move || {
+            let result = request
+                .result()
+                .and_then(|db| db.dyn_into::<IdbDatabase>())
+                .and_then(|db| db.create_object_store(BOARDS));
+            if result.is_err() {
+                if let Some(tx) = request.transaction() {
+                    let _ = tx.abort();
+                }
+            }
+        }
+    });
+    let (send, recv) = oneshot::channel();
+    let send = Rc::new(RefCell::new(Some(send)));
+    let success = Closure::once({
+        let (send, request) = (send.clone(), request.clone());
+        move || {
+            let db = request
+                .result()
+                .and_then(|db| db.dyn_into::<IdbDatabase>())
+                .map(Database);
+            if let Some(send) = send.borrow_mut().take() {
+                let _ = send.send(db);
+            }
+        }
+    });
+    let failure = Closure::once({
+        let (send, request) = (send.clone(), request.clone());
+        move || {
+            if let Some(send) = send.borrow_mut().take() {
+                let reason = request
+                    .error()
+                    .ok()
+                    .flatten()
+                    .map(JsValue::from)
+                    .unwrap_or_else(|| error("could not open recovery database"));
+                let _ = send.send(Err(reason));
+            }
+        }
+    });
+    let blocked = Closure::once(move || {
+        if let Some(send) = send.borrow_mut().take() {
+            let _ = send.send(Err(error(
+                "opening the recovery database is blocked by another tab",
+            )));
+        }
+    });
+    request.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
+    request.set_onsuccess(Some(success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(failure.as_ref().unchecked_ref()));
+    request.set_onblocked(Some(blocked.as_ref().unchecked_ref()));
+    let result = recv.await;
+    request.set_onupgradeneeded(None);
+    request.set_onsuccess(None);
+    request.set_onerror(None);
+    request.set_onblocked(None);
+    result.map_err(|_| error("recovery database open was interrupted"))?
+}
+
+fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue> {
+    // The third argument is not in web-sys's stable transaction bindings.
+    let transaction: Function = Reflect::get(db, &"transaction".into())?.dyn_into()?;
+    let options = js_sys::Object::new();
+    Reflect::set(&options, &"durability".into(), &"strict".into())?;
+    let tx: IdbTransaction = transaction
+        .call3(db, &BOARDS.into(), &"readwrite".into(), &options)?
+        .dyn_into()?;
+    if Reflect::get(&tx, &"durability".into())?
+        .as_string()
+        .as_deref()
+        != Some("strict")
+    {
+        let _ = tx.abort();
+        return Err(error("strict IndexedDB durability unavailable"));
+    }
+    Ok(tx)
+}
+
+impl RecoveryLock {
+    pub(crate) async fn load(&self, device: DeviceId) -> Lookup<RecoveryState> {
+        match self.access(device, false, |state| Ok((state, ()))).await {
+            Ok((Some(state), ())) => Lookup::Found(state),
+            Ok((None, ())) => Lookup::Missing,
+            Err(error) => Lookup::Unreadable(describe_error(&error)),
+        }
+    }
+
+    /// Read and validate the current value and put the result in one strict transaction.
+    /// The mutation runs synchronously in the request callback while the transaction is active.
+    pub(crate) async fn update<T: 'static>(
+        &self,
+        device: DeviceId,
+        change: impl FnOnce(&mut RecoveryState) -> Result<T, JsValue> + 'static,
+    ) -> Result<T, JsValue> {
+        let topic = self.topic;
+        self.access(device, true, move |old| {
+            let mut state = old.unwrap_or_else(|| RecoveryState::new(topic, device));
+            let output = change(&mut state)?;
+            Ok((Some(state), output))
+        })
+        .await
+        .map(|(_, output)| output)
+    }
+
+    async fn access<T: 'static>(
+        &self,
+        device: DeviceId,
+        write: bool,
+        change: impl FnOnce(Option<RecoveryState>) -> Result<(Option<RecoveryState>, T), JsValue>
+            + 'static,
+    ) -> Result<(Option<RecoveryState>, T), JsValue> {
+        let db = open_database().await?;
+        let tx = if write {
+            strict_write_transaction(&db.0)?
+        } else {
+            db.0.transaction_with_str(BOARDS)?
+        };
+        let store = tx.object_store(BOARDS)?;
+        let topic = self.topic;
+        let key: JsValue = board_key(&topic).into();
+        // A cursor distinguishes absence from a present but malformed JS undefined value.
+        let request = store.open_cursor_with_range(&key)?;
+        let result = Rc::new(RefCell::new(None));
+        let read = Closure::once({
+            let (tx, result, request) = (tx.clone(), result.clone(), request.clone());
+            move || {
+                let evaluated: Result<_, JsValue> = (|| {
+                    let cursor = request.result()?;
+                    let old = if cursor.is_null() {
+                        None
+                    } else {
+                        let bytes: Uint8Array = cursor
+                            .dyn_into::<IdbCursorWithValue>()?
+                            .value()?
+                            .dyn_into()
+                            .map_err(|_| error("invalid IndexedDB recovery value type"))?;
+                        Some(
+                            RecoveryState::decode(&bytes.to_vec(), &topic, &device)
+                                .map_err(|e| error(&e))?,
+                        )
+                    };
+                    let output = change(old)?;
+                    if write {
+                        let state = output
+                            .0
+                            .as_ref()
+                            .ok_or_else(|| error("no updated recovery value"))?;
+                        let bytes = state.encode();
+                        RecoveryState::decode(&bytes, &topic, &device).map_err(|e| error(&e))?;
+                        store.put_with_key(&Uint8Array::from(bytes.as_slice()), &key)?;
+                    }
+                    Ok(output)
+                })();
+                let failed = evaluated.is_err();
+                result.replace(Some(evaluated));
+                if failed || (write && fail_next_write(&topic)) {
+                    let _ = tx.abort();
+                }
+            }
+        });
+        let (send, recv) = oneshot::channel();
+        let send = Rc::new(RefCell::new(Some(send)));
+        let complete = Closure::once({
+            let send = send.clone();
+            move || {
+                if let Some(send) = send.borrow_mut().take() {
+                    let _ = send.send(true);
+                }
+            }
+        });
+        let abort = Closure::once(move || {
+            if let Some(send) = send.borrow_mut().take() {
+                let _ = send.send(false);
+            }
+        });
+        request.set_onsuccess(Some(read.as_ref().unchecked_ref()));
+        tx.set_oncomplete(Some(complete.as_ref().unchecked_ref()));
+        tx.set_onabort(Some(abort.as_ref().unchecked_ref()));
+        let completed = recv.await;
+        request.set_onsuccess(None);
+        tx.set_oncomplete(None);
+        tx.set_onabort(None);
+        let result = result.borrow_mut().take().transpose()?;
+        if completed.ok() == Some(true) {
+            result.ok_or_else(|| error("no recovery transaction result"))
+        } else {
+            Err(tx
+                .error()
+                .map(JsValue::from)
+                .unwrap_or_else(|| error("recovery transaction aborted")))
+        }
+    }
+}
+
+use crate::opfs;
+use riftpipe_core::{
+    crypto::generate_secret,
+    recovery::{
+        next_text_effect, record_proves_intent, stage_text, valid_text_path, DraftTextInput,
+        ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck, ReadyFence,
+        RebirthCounter, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
+    },
+    sync::{Change, DurableKind, DurablePath, SyncMsg, Syncer},
+};
+
+pub(crate) type SessionRebirths = Rc<RefCell<RebirthCounter>>;
+
+pub(crate) enum TextInput {
+    Admitted {
+        message: SyncMsg,
+        defer_conflicts: bool,
+        resync_cache: Option<Rc<RefCell<Syncer>>>,
+    },
+    Save(String),
+    Remove,
+    Scan,
+    Retry,
+}
+
+pub(crate) enum TextOutcome {
+    Committed {
+        record: DurablePath,
+        notify: Option<Change>,
+        resync: bool,
+        observe_again: bool,
+    },
+    NoChange {
+        record: Option<DurablePath>,
+        resync_for_record: Option<Box<Syncer>>,
+        replies: Vec<SyncMsg>,
+        saved: bool,
+        pending: bool,
+    },
+    Blocked(String),
+}
+
+fn new_id() -> [u8; 16] {
+    generate_secret()[..16].try_into().expect("16-byte ID")
+}
+
+fn observed_text(observed: Lookup<String>) -> Result<Option<String>, JsValue> {
+    match observed {
+        Lookup::Found(s) => Ok(Some(s)),
+        Lookup::Missing => Ok(None),
+        Lookup::Unreadable(e) => Err(error(&e)),
+    }
+}
+
+fn standalone_restore(record: &DurablePath) -> bool {
+    // The executor only uses this after core validated the record or journal.
+    matches!(&record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())
+}
+
+fn checked_record(record: Lookup<DurablePath>) -> Result<Option<DurablePath>, JsValue> {
+    match record {
+        Lookup::Found(record) => Ok(Some(record)),
+        Lookup::Missing => Ok(None),
+        Lookup::Unreadable(e) => Err(error(&e)),
+    }
+}
+
+impl RecoveryLock {
+    pub(crate) async fn load_or_new(&self, device: DeviceId) -> Result<RecoveryState, JsValue> {
+        match self.load(device).await {
+            Lookup::Found(s) => Ok(s),
+            Lookup::Missing => Ok(RecoveryState::new(self.topic, device)),
+            Lookup::Unreadable(e) => Err(error(&e)),
+        }
+    }
+
+    pub(crate) async fn resume_text_locked(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        input: TextInput,
+        lease: bool,
+        rebirths: &SessionRebirths,
+    ) -> TextOutcome {
+        self.run_text(device, writer, path, input, lease, rebirths)
+            .await
+            .unwrap_or_else(|e| TextOutcome::Blocked(describe_error(&e)))
+    }
+
+    async fn run_text(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        input: TextInput,
+        lease: bool,
+        rebirths: &SessionRebirths,
+    ) -> Result<TextOutcome, JsValue> {
+        if !valid_text_path(path) {
+            return Err(error("invalid recovery text path"));
+        }
+        let state = self.load_or_new(device).await?;
+        if let Some(intent) = state.text_intents().get(path) {
+            let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
+            if local && !standalone_restore(intent.initial()) {
+                let base = self.fence_producer(device, path, intent).await?;
+                return match input {
+                    TextInput::Save(text) => {
+                        let observed =
+                            observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+                        if base == VisibleBase::Missing || observed.is_none() {
+                            return Err(error("recovery file is not installed yet"));
+                        }
+                        opfs::write_text_path_checked(&self.topic, path, &text).await?;
+                        Ok(pending_save(true))
+                    }
+                    TextInput::Remove => {
+                        self.record_pending_remove(device, writer, path, lease, rebirths)
+                            .await
+                    }
+                    _ => unreachable!("fenced producer"),
+                };
+            }
+            if let Some(mut committed) = self
+                .resume_intent(device, writer, path, Some(lease), rebirths)
+                .await?
+            {
+                if local {
+                    return Box::pin(self.run_text(device, writer, path, input, lease, rebirths))
+                        .await;
+                }
+                if let TextOutcome::Committed { resync, .. } = &mut committed {
+                    *resync = true;
+                }
+                return Ok(committed);
+            }
+        }
+        let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
+        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let mut scratch = Syncer::new(writer);
+        scratch.set_defer_conflicts(matches!(
+            input,
+            TextInput::Admitted {
+                defer_conflicts: true,
+                ..
+            }
+        ));
+        if let Some(record) = &record {
+            scratch.import_committed_text(record).map_err(error)?;
+        }
+        let mut base = scratch.committed_text_base(path);
+        if record.as_ref().is_none_or(standalone_restore) && observed.as_deref() == Some("") {
+            base = VisibleBase::EmptyUntracked;
+        }
+        let projected = match scratch.current_path_write(path).change {
+            Some(Change::Write { bytes, .. }) => {
+                Some(String::from_utf8(bytes).map_err(|e| error(&e.to_string()))?)
+            }
+            _ if base == VisibleBase::EmptyUntracked => Some(String::new()),
+            _ => None,
+        };
+        // A detached scan imports offline saves before a new peer delta can choose a base.
+        // An empty file beside a tomb is not an admissible save. Restore can still
+        // resolve the tomb without projecting; its Finish will reobserve the file.
+        let restore_over_empty_tomb = observed.as_deref() == Some("")
+            && scratch.is_tombstoned(path)
+            && matches!(
+                input,
+                TextInput::Admitted {
+                    message: SyncMsg::Restore { .. },
+                    ..
+                }
+            );
+        let plan = if observed != projected && !restore_over_empty_tomb {
+            let draft = match &observed {
+                Some(s) => DraftTextInput::SavedSnapshot(s),
+                None => DraftTextInput::SavedDelete,
+            };
+            self.plan_text(
+                device,
+                writer,
+                path,
+                &mut scratch,
+                base.clone(),
+                draft,
+                &state,
+                lease,
+                None,
+                rebirths,
+            )
+            .await?
+        } else {
+            None
+        };
+        if let Some(mut outcome) = plan {
+            match input {
+                TextInput::Save(_) | TextInput::Remove => {
+                    // Observe the app edit again at the installed checkout from that scan.
+                    return Box::pin(self.run_text(device, writer, path, input, lease, rebirths))
+                        .await;
+                }
+                TextInput::Admitted { .. } => {
+                    if let TextOutcome::Committed { resync, .. } = &mut outcome {
+                        *resync = true;
+                    }
+                    return Ok(outcome);
+                }
+                TextInput::Scan | TextInput::Retry => return Ok(outcome),
+            }
+        }
+        let saved = matches!(input, TextInput::Save(_));
+        let resync_cache = match &input {
+            TextInput::Admitted { resync_cache, .. } => resync_cache.clone(),
+            _ => None,
+        };
+        let snapshot;
+        let draft = match input {
+            TextInput::Admitted { message, .. } => DraftTextInput::Admitted(message),
+            TextInput::Save(text) => {
+                snapshot = text;
+                DraftTextInput::LocalSnapshot(&snapshot)
+            }
+            TextInput::Remove => DraftTextInput::LocalDelete,
+            TextInput::Scan | TextInput::Retry => DraftTextInput::StartupScan,
+        };
+        Ok(self
+            .plan_text(
+                device,
+                writer,
+                path,
+                &mut scratch,
+                base,
+                draft,
+                &state,
+                lease,
+                resync_cache,
+                rebirths,
+            )
+            .await?
+            .unwrap_or_else(|| no_change(record, saved)))
+    }
+
+    async fn plan_text(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        scratch: &mut Syncer,
+        base: VisibleBase,
+        draft: DraftTextInput<'_>,
+        state: &RecoveryState,
+        lease: bool,
+        resync_cache: Option<Rc<RefCell<Syncer>>>,
+        rebirths: &SessionRebirths,
+    ) -> Result<Option<TextOutcome>, JsValue> {
+        let planned = if let Some(cache) = &resync_cache {
+            let cache = cache.borrow();
+            if scratch.durable(path) == cache.durable(path) {
+                scratch.copy_text_resync(path, &cache);
+            }
+            scratch.draft_text_with_resync(
+                path,
+                base,
+                draft,
+                state.cuts(),
+                lease,
+                new_id(),
+                &mut rebirths.borrow_mut(),
+            )
+        } else {
+            scratch.draft_text(
+                path,
+                base,
+                draft,
+                state.cuts(),
+                lease,
+                new_id(),
+                &mut rebirths.borrow_mut(),
+            )
+        };
+        match planned.map_err(|e| error(&e))? {
+            TextDraft::Planned(intent) => {
+                self.update(device, move |s| s.plan(*intent).map_err(error))
+                    .await?;
+                checkpoint(self.topic, path, TextBarrier::Planned)?;
+                self.resume_intent(device, writer, path, None, rebirths)
+                    .await
+            }
+            TextDraft::Unchanged { replies } if resync_cache.is_some() || !replies.is_empty() => {
+                let resync_for_record = resync_cache.map(|_| {
+                    let mut progress = Box::new(Syncer::new(writer));
+                    progress.copy_text_resync(path, scratch);
+                    progress
+                });
+                Ok(Some(TextOutcome::NoChange {
+                    record: scratch.durable(path),
+                    resync_for_record,
+                    replies,
+                    saved: false,
+                    pending: false,
+                }))
+            }
+            TextDraft::Unchanged { .. } => Ok(None),
+            TextDraft::CreateUntrackedEmpty => {
+                opfs::write_text_path_checked(&self.topic, path, "").await?;
+                Ok(Some(no_change(scratch.durable(path), true)))
+            }
+            TextDraft::RemoveUntrackedEmpty => {
+                let removed = opfs::remove_text_path_checked(&self.topic, path).await?;
+                Ok(Some(no_change(scratch.durable(path), removed)))
+            }
+        }
+    }
+
+    async fn fence_producer(
+        &self,
+        device: DeviceId,
+        path: &str,
+        intent: &TextIntent,
+    ) -> Result<VisibleBase, JsValue> {
+        let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
+        match intent.phase() {
+            ProjectionPhase::Planned { previous } => Ok(previous
+                .as_ref()
+                .map_or(intent.initial_visible(), |p| p.before())
+                .clone()),
+            ProjectionPhase::Staged(p) => Ok(p.before().clone()),
+            ProjectionPhase::Visible(p) => {
+                if !record
+                    .as_ref()
+                    .is_some_and(|rec| record_proves_intent(rec, intent, p))
+                {
+                    return Err(error("installed record failed producer verification"));
+                }
+                Ok(p.after().clone())
+            }
+            ProjectionPhase::Ready { projection: p, .. } => {
+                let record =
+                    record.ok_or_else(|| error("Ready record missing during producer fence"))?;
+                let id = intent.id();
+                let rev = p.id();
+                for _ in 0..2 {
+                    let observed = opfs::read_text_path_checked(&self.topic, path).await;
+                    let (path_owned, record) = (path.to_owned(), record.clone());
+                    let base = self
+                        .update(device, move |s| {
+                            s.normalize_for_producer(&path_owned, id, rev, &record, &observed)
+                                .map_err(|e| error(&e))
+                        })
+                        .await?;
+                    match base {
+                        ProducerBase::Before => {
+                            checkpoint(self.topic, path, TextBarrier::ProducerFence)?;
+                            return Ok(p.before().clone());
+                        }
+                        ProducerBase::After => {
+                            checkpoint(self.topic, path, TextBarrier::ProducerFence)?;
+                            return Ok(p.after().clone());
+                        }
+                        ProducerBase::IncompleteCreate => {
+                            opfs::remove_text_path_checked(&self.topic, path).await?;
+                        }
+                    }
+                }
+                Err(error("could not clear incomplete recovery file"))
+            }
+        }
+    }
+
+    async fn record_pending_remove(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        lease: bool,
+        rebirths: &SessionRebirths,
+    ) -> Result<TextOutcome, JsValue> {
+        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let removed = if observed.is_some() {
+            opfs::remove_text_path_checked(&self.topic, path).await?
+        } else {
+            false
+        };
+        let state = self.load_or_new(device).await?;
+        let intent = state
+            .text_intents()
+            .get(path)
+            .ok_or_else(|| error("missing fenced removal intent"))?;
+        if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+            // Retire the proven installation before journaling the checked absence
+            // at its installed base. No app save can interleave under this lock.
+            self.resume_intent(device, writer, path, Some(lease), rebirths)
+                .await?;
+            let mut outcome =
+                Box::pin(self.run_text(device, writer, path, TextInput::Scan, lease, rebirths))
+                    .await?;
+            if let TextOutcome::NoChange { saved, .. } = &mut outcome {
+                *saved = removed;
+            }
+            return Ok(outcome);
+        }
+        let staged =
+            stage_text(intent, Lookup::Missing, new_id(), writer).map_err(|e| error(&e))?;
+        let id = intent.id();
+        let path = path.to_owned();
+        self.update(device, move |s| s.stage(&path, id, staged).map_err(error))
+            .await?;
+        Ok(pending_save(removed))
+    }
+
+    async fn resume_intent(
+        &self,
+        device: DeviceId,
+        writer: &str,
+        path: &str,
+        redo_lease: Option<bool>,
+        rebirths: &SessionRebirths,
+    ) -> Result<Option<TextOutcome>, JsValue> {
+        for _ in 0..16 {
+            let state = self.load_or_new(device).await?;
+            let Some(intent) = state.text_intents().get(path) else {
+                return Ok(None);
+            };
+            let record = opfs::read_record_checked(&self.topic, path).await;
+            let witness = if let (
+                ProjectionPhase::Ready {
+                    projection,
+                    native_parent: None,
+                },
+                Lookup::Found(rec),
+            ) = (intent.phase(), &record)
+            {
+                if record_proves_intent(rec, intent, projection) {
+                    Some(self.observe_ready(path, intent, projection).await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut effect = next_text_effect(Some(intent), record.clone(), witness, None);
+            let id = intent.id();
+            let projection = || {
+                intent
+                    .phase()
+                    .projection()
+                    .ok_or_else(|| error("no staged text revision"))
+            };
+            let found =
+                || checked_record(record.clone())?.ok_or_else(|| error("no checked text record"));
+            let fence = ReadyFence::new(self);
+            let mut checked_before = None;
+            if effect == TextEffect::CheckBefore {
+                checked_before = Some(opfs::read_text_path_checked(&self.topic, path).await);
+                effect = next_text_effect(
+                    Some(intent),
+                    record.clone(),
+                    witness,
+                    checked_before.as_ref().map(|observed| (observed, &fence)),
+                );
+            }
+            let path_owned = path.to_owned();
+            match effect {
+                TextEffect::Stage => {
+                    let observed = match checked_before {
+                        Some(observed) => observed,
+                        None => opfs::read_text_path_checked(&self.topic, path).await,
+                    };
+                    let staged =
+                        stage_text(intent, observed, new_id(), writer).map_err(|e| error(&e))?;
+                    self.update(device, move |s| {
+                        s.stage(&path_owned, id, staged).map_err(error)
+                    })
+                    .await?;
+                    checkpoint(self.topic, path, TextBarrier::Staged)?;
+                }
+                TextEffect::WriteRecord => {
+                    opfs::write_record_checked(&self.topic, projection()?.candidate()).await?;
+                    checkpoint(self.topic, path, TextBarrier::Record)?;
+                }
+                TextEffect::CheckBefore => return Err(error("missing checked before observation")),
+                TextEffect::MarkReady(before) => {
+                    let rev = projection()?.id();
+                    let record = found()?;
+                    self.update(device, move |s| {
+                        s.ready(
+                            &path_owned,
+                            id,
+                            rev,
+                            ReadyAck {
+                                record: &record,
+                                native_parent: None,
+                                before,
+                            },
+                        )
+                        .map_err(error)
+                    })
+                    .await?;
+                    checkpoint(self.topic, path, TextBarrier::Ready)?;
+                }
+                TextEffect::Project => {
+                    let p = projection()?;
+                    let after = intent.checkout(p.after(), p.candidate()).map_err(error)?;
+                    match after {
+                        Some(text) => {
+                            opfs::write_text_path_checked(&self.topic, path, &text).await?
+                        }
+                        None => {
+                            opfs::remove_text_path_checked(&self.topic, path).await?;
+                        }
+                    }
+                    checkpoint(self.topic, path, TextBarrier::Project)?;
+                }
+                TextEffect::MarkVisible => {
+                    let rev = projection()?.id();
+                    let record = found()?;
+                    self.update(device, move |s| {
+                        s.visible(
+                            &path_owned,
+                            id,
+                            rev,
+                            VisibleAck {
+                                record: &record,
+                                witness: ProjectionWitness::Installed,
+                            },
+                        )
+                        .map_err(error)
+                    })
+                    .await?;
+                    checkpoint(self.topic, path, TextBarrier::Visible)?;
+                }
+                TextEffect::Finish => {
+                    let p = projection()?;
+                    let (notify, observe_again) =
+                        if !matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+                            // No checkout was installed. Observe it only after committing and
+                            // importing the metadata so the save has the correct causal base.
+                            (None, true)
+                        } else {
+                            let installed =
+                                intent.checkout(p.after(), p.candidate()).map_err(error)?;
+                            let current = observed_text(
+                                opfs::read_text_path_checked(&self.topic, path).await,
+                            )?;
+                            let observe_again = current != installed;
+                            let notify = match installed {
+                                Some(text) => Change::Write {
+                                    path: path_owned.clone(),
+                                    bytes: text.into_bytes(),
+                                },
+                                None => Change::Remove {
+                                    path: path_owned.clone(),
+                                },
+                            };
+                            (Some(notify), observe_again)
+                        };
+                    let rev = p.id();
+                    let record = found()?;
+                    let writer = writer.to_owned();
+                    let rebirths = rebirths.clone();
+                    let (record, reconciles) = self
+                        .update(device, move |s| {
+                            s.finish(&path_owned, id, rev, &record).map_err(error)?;
+                            // Check cuts after crediting the exact redo. Keep the path reserved
+                            // across crashes by committing a follow-up in the same IDB update.
+                            if let Some(lease) = redo_lease.filter(|_| !s.cuts().is_empty()) {
+                                let mut committed = Syncer::new(writer);
+                                committed.import_committed_text(&record).map_err(error)?;
+                                let draft = committed
+                                    .draft_text(
+                                        &path_owned,
+                                        committed.committed_text_base(&path_owned),
+                                        // StartupScan only plans compensation; it never allocates a rebirth.
+                                        DraftTextInput::StartupScan,
+                                        s.cuts(),
+                                        true,
+                                        new_id(),
+                                        &mut rebirths.borrow_mut(),
+                                    )
+                                    .map_err(|e| error(&e))?;
+                                if let TextDraft::Planned(next) = draft {
+                                    if !lease {
+                                        return Err(error(
+                                            "redo awaits the compensator for a newer revoke cut",
+                                        ));
+                                    }
+                                    s.plan(*next).map_err(error)?;
+                                    return Ok((record, true));
+                                }
+                            }
+                            Ok((record, false))
+                        })
+                        .await?;
+                    checkpoint(self.topic, path, TextBarrier::Finish)?;
+                    if reconciles {
+                        continue;
+                    }
+                    return Ok(Some(TextOutcome::Committed {
+                        record,
+                        notify,
+                        resync: false,
+                        observe_again,
+                    }));
+                }
+                TextEffect::Blocked(e) => return Err(error(&e)),
+                TextEffect::Done => return Ok(None),
+            }
+        }
+        Err(error("recovery transition batch exhausted"))
+    }
+
+    async fn observe_ready(
+        &self,
+        path: &str,
+        intent: &TextIntent,
+        p: &Projection,
+    ) -> Result<ProjectionWitness, JsValue> {
+        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let before = intent.checkout(p.before(), p.candidate()).map_err(error)?;
+        let after = intent.checkout(p.after(), p.candidate()).map_err(error)?;
+        if observed == after {
+            Ok(ProjectionWitness::Installed)
+        } else if observed == before || (before.is_none() && observed.as_deref() == Some("")) {
+            Ok(ProjectionWitness::NotInstalled)
+        } else {
+            Err(error("file matches neither recovery checkout"))
+        }
+    }
+}
+
+impl RecoveryLock {
+    pub(crate) async fn read_visible_text(
+        &self,
+        device: DeviceId,
+        path: &str,
+    ) -> Result<Option<String>, JsValue> {
+        let state = self.load_or_new(device).await?;
+        self.read_visible_from(&state, path).await
+    }
+
+    async fn read_visible_from(
+        &self,
+        state: &RecoveryState,
+        path: &str,
+    ) -> Result<Option<String>, JsValue> {
+        let raw = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        let Some(intent) = state.text_intents().get(path) else {
+            return Ok(raw);
+        };
+        let ProjectionPhase::Ready {
+            projection,
+            native_parent: None,
+        } = intent.phase()
+        else {
+            return Ok(raw);
+        };
+        let before = intent
+            .checkout(projection.before(), projection.candidate())
+            .map_err(error)?;
+        let after = intent
+            .checkout(projection.after(), projection.candidate())
+            .map_err(error)?;
+        let record = opfs::read_record_checked(&self.topic, path).await;
+        if matches!(record, Lookup::Found(ref r) if record_proves_intent(r, intent, projection))
+            && raw == after
+        {
+            return Ok(raw);
+        }
+        // With unresolved Ready, an empty handle may be a failed first create.
+        // The journal's prior checkout is safe to show even if the record cannot
+        // currently witness the install; it is not permission to write.
+        Ok(before)
+    }
+
+    pub(crate) async fn require_unreserved_text(
+        &self,
+        device: DeviceId,
+        path: &str,
+    ) -> Result<(), JsValue> {
+        let state = self.load_or_new(device).await?;
+        if state.text_intents().contains_key(path) {
+            return Err(error(
+                "text recovery is pending; reconnect to the mesh and retry",
+            ));
+        }
+        checked_record(opfs::read_record_checked(&self.topic, path).await)?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<String> {
+    let device = crate::tree_sync::load_or_create_device().id();
+    let fenced = with_recovery_lock(topic, {
+        let path = path.clone();
+        move |lock| async move {
+            match lock.load_or_new(device).await {
+                Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
+                Err(e) => {
+                    web_sys::console::warn_1(
+                        &format!(
+                            "riftpipe: recovery ledger unreadable; read-only raw text view: {}",
+                            describe_error(&e)
+                        )
+                        .into(),
+                    );
+                    Ok(None)
+                }
+            }
+        }
+    })
+    .await;
+    match fenced {
+        Ok(Some(Ok(text))) => text,
+        Ok(Some(Err(e))) => {
+            web_sys::console::warn_1(&e);
+            None
+        }
+        Err(e) => {
+            web_sys::console::warn_1(
+                &format!(
+                    "riftpipe: recovery lock unavailable; read-only raw text view: {}",
+                    describe_error(&e)
+                )
+                .into(),
+            );
+            String::from_utf8(opfs::read_path_bytes_in(&topic, &path).await?).ok()
+        }
+        Ok(None) => String::from_utf8(opfs::read_path_bytes_in(&topic, &path).await?).ok(),
+    }
+}
+
+pub(crate) fn wake_siblings(topic: [u8; 32]) {
+    if let Ok(channel) = web_sys::BroadcastChannel::new(&lock_name(&topic)) {
+        let _ = channel.post_message(&JsValue::NULL);
+        channel.close();
+    }
+}
+
+pub(crate) struct WakeListener {
+    channel: web_sys::BroadcastChannel,
+    _event: Closure<dyn FnMut(web_sys::MessageEvent)>,
+}
+
+impl WakeListener {
+    pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
+        let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| wake());
+        channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
+        Some(Self {
+            channel,
+            _event: event,
+        })
+    }
+}
+
+impl Drop for WakeListener {
+    fn drop(&mut self) {
+        self.channel.set_onmessage(None);
+        self.channel.close();
+    }
+}
+
+fn pending_save(saved: bool) -> TextOutcome {
+    TextOutcome::NoChange {
+        record: None,
+        resync_for_record: None,
+        replies: Vec::new(),
+        saved,
+        pending: true,
+    }
+}
+
+fn no_change(record: Option<DurablePath>, saved: bool) -> TextOutcome {
+    TextOutcome::NoChange {
+        record,
+        resync_for_record: None,
+        replies: Vec::new(),
+        saved,
+        pending: false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextBarrier {
+    Planned,
+    Staged,
+    Record,
+    Ready,
+    Project,
+    Visible,
+    Finish,
+    ProducerFence,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STOP_AFTER: RefCell<Option<([u8; 32], String, TextBarrier)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn stop_after(topic: [u8; 32], path: &str, barrier: TextBarrier) {
+    STOP_AFTER.with(|s| assert!(s.replace(Some((topic, path.to_owned(), barrier))).is_none()));
+}
+
+fn checkpoint(_topic: [u8; 32], _path: &str, _barrier: TextBarrier) -> Result<(), JsValue> {
+    #[cfg(test)]
+    if STOP_AFTER.with(|s| {
+        let mut s = s.borrow_mut();
+        s.as_ref()
+            .is_some_and(|(t, p, b)| (*t, p.as_str(), *b) == (_topic, _path, _barrier))
+            && s.take().is_some()
+    }) {
+        return Err(error(&format!("interrupted after {_barrier:?}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_WRITE: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn abort_next_write(topic: [u8; 32]) {
+    FAIL_NEXT_WRITE.with(|fail| assert!(fail.replace(Some(topic)).is_none()));
+}
+
+fn fail_next_write(_topic: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    return FAIL_NEXT_WRITE.with(|fail| {
+        let mut fail = fail.borrow_mut();
+        fail.as_ref() == Some(_topic) && fail.take().is_some()
+    });
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opfs;
+    use riftpipe_core::{
+        crypto::generate_secret,
+        identity::{DeviceKey, TrustLog},
+        recovery::{LateCut, RevokeIntent},
+    };
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn cut_intent(key: &DeviceKey, target: DeviceId, nonce: u8) -> RevokeIntent {
+        RevokeIntent::new(
+            key.revoke(target, [nonce; 16]),
+            LateCut {
+                device: target,
+                paths: Default::default(),
+            },
+        )
+    }
+
+    fn append_cut(
+        state: &mut RecoveryState,
+        key: &DeviceKey,
+        target: DeviceId,
+        nonce: u8,
+    ) -> Result<[u8; 32], JsValue> {
+        let intent = cut_intent(key, target, nonce);
+        let id = intent.id;
+        state
+            .prepare_revoke(intent, &TrustLog::new())
+            .map_err(error)?;
+        state.finish_revoke(id).map_err(error)?;
+        Ok(id)
+    }
+
+    async fn assert_waiting_for_recovery_lock(locks: &JsValue, topic: &[u8; 32]) {
+        let query: Function = Reflect::get(locks, &"query".into())
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        let snapshot = JsFuture::from(Promise::resolve(&query.call0(locks).unwrap()))
+            .await
+            .unwrap();
+        let pending = js_sys::Array::from(&Reflect::get(&snapshot, &"pending".into()).unwrap());
+        assert!(
+            pending.iter().any(|entry| {
+                Reflect::get(&entry, &"name".into()).unwrap().as_string() == Some(lock_name(topic))
+            }),
+            "sibling must be queued while the recovery operation holds the lock"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_serializes_mark_mutations() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let seed = key.seed();
+        let device = key.id();
+        let a = DeviceKey::generate().id();
+        let b = DeviceKey::generate().id();
+        let (read_tx, read_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let a_done = JsFuture::from(future_to_promise(async move {
+            with_recovery_lock(topic, move |lock| async move {
+                assert!(matches!(lock.load(device).await, Lookup::Missing));
+                read_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                lock.update(device, move |s| append_cut(s, &key, a, 1))
+                    .await?;
+                Ok(())
+            })
+            .await?;
+            Ok(JsValue::UNDEFINED)
+        }));
+        read_rx.await.unwrap();
+
+        let frame = Function::new_no_args(
+            "const f = document.createElement('iframe'); document.body.append(f); return f;",
+        )
+        .call0(&JsValue::NULL)
+        .unwrap();
+        let other = Reflect::get(&frame, &"contentWindow".into()).unwrap();
+        let nav = Reflect::get(&other, &"navigator".into()).unwrap();
+        let locks = Reflect::get(&nav, &"locks".into()).unwrap();
+        let (requested_tx, requested_rx) = oneshot::channel();
+        let b_done = JsFuture::from(future_to_promise(async move {
+            requested_tx.send(()).unwrap();
+            with_recovery_lock_in(locks, topic, move |lock| async move {
+                let key = DeviceKey::from_seed(&seed);
+                let Lookup::Found(s) = lock.load(device).await else {
+                    panic!("B read before A committed")
+                };
+                assert!(s.cuts().contains_key(&a));
+                abort_next_write(topic);
+                assert!(lock
+                    .update(device, move |s| append_cut(s, &key, b, 2))
+                    .await
+                    .is_err());
+                let Lookup::Found(s) = lock.load(device).await else {
+                    panic!("abort lost A's update")
+                };
+                assert!(
+                    !s.cuts().contains_key(&b),
+                    "put success before abort was not durable"
+                );
+                lock.update(device, move |s| {
+                    append_cut(s, &DeviceKey::from_seed(&seed), b, 2)
+                })
+                .await?;
+                Ok(())
+            })
+            .await?;
+            Ok(JsValue::UNDEFINED)
+        }));
+        requested_rx.await.unwrap();
+        let locks = Reflect::get(&nav, &"locks".into()).unwrap();
+        assert_waiting_for_recovery_lock(&locks, &topic).await;
+        release_tx.send(()).unwrap();
+        a_done.await.unwrap();
+        b_done.await.unwrap();
+        Function::new_with_args("frame", "frame.remove()")
+            .call1(&JsValue::NULL, &frame)
+            .unwrap();
+
+        with_recovery_lock(topic, move |lock| async move {
+            let Lookup::Found(s) = lock.load(device).await else {
+                panic!("both marks must survive")
+            };
+            assert!(s.cuts().contains_key(&a) && s.cuts().contains_key(&b));
+            let original = cut_intent(&DeviceKey::from_seed(&seed), a, 1).id;
+            lock.update(device, move |s| {
+                assert!(s.drop_cut(&a, original)); // committed re-grant
+                append_cut(s, &DeviceKey::from_seed(&seed), a, 3)
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |s| {
+                let original = cut_intent(&DeviceKey::from_seed(&seed), a, 1).id;
+                assert!(
+                    !s.drop_cut(&a, original),
+                    "a retried re-grant must not drop a replacement cut"
+                );
+                assert_eq!(s.cuts().len(), 2);
+                Ok(())
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_checked_reads() {
+        let topic = generate_secret();
+        with_recovery_lock(topic, move |_| async move {
+            let path = "cards/card.md";
+            assert_eq!(
+                opfs::read_text_path_checked(&topic, path).await,
+                Lookup::Missing
+            );
+            assert_eq!(
+                opfs::read_record_checked(&topic, path).await,
+                Lookup::Missing
+            );
+            let root = opfs::board_root(&topic).await?;
+            opfs::subdir(&root, "odd.md", true).await?;
+            let lookup = opfs::read_text_path_checked(&topic, "odd.md").await;
+            assert!(
+                matches!(lookup, Lookup::Unreadable(_)),
+                "type mismatch is not an absent file: {lookup:?}"
+            );
+            assert!(matches!(
+                opfs::read_text_path_checked(&topic, "cards//card.md").await,
+                Lookup::Unreadable(_)
+            ));
+            opfs::write_text_path_checked(&topic, path, "").await?;
+            assert_eq!(
+                opfs::read_text_path_checked(&topic, path).await,
+                Lookup::Found(String::new())
+            );
+            opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::ReadText);
+            assert!(matches!(
+                opfs::read_text_path_checked(&topic, path).await,
+                Lookup::Unreadable(_)
+            ));
+            opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::WriteText);
+            assert!(opfs::write_text_path_checked(&topic, path, "unsaved")
+                .await
+                .is_err());
+            assert_eq!(
+                opfs::read_text_path_checked(&topic, path).await,
+                Lookup::Found(String::new())
+            );
+            assert!(opfs::remove_text_path_checked(&topic, path).await?);
+            assert_eq!(
+                opfs::read_text_path_checked(&topic, path).await,
+                Lookup::Missing
+            );
+            let sync_dir = opfs::subdir(&root, ".riftpipe-sync", true).await?;
+            let record_name = format!("{}.rec", riftpipe_core::sync::record_name(path));
+            opfs::write_bytes(&sync_dir, &record_name, b"invalid postcard").await?;
+            assert!(matches!(
+                opfs::read_record_checked(&topic, path).await,
+                Lookup::Unreadable(_)
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    const CARD: &str = "card.md";
+    const OLD: &str = "hello world\n";
+
+    async fn run(
+        topic: [u8; 32],
+        device: DeviceId,
+        writer: &str,
+        input: TextInput,
+        lease: bool,
+    ) -> TextOutcome {
+        let writer = writer.to_owned();
+        with_recovery_lock(topic, move |lock| async move {
+            Ok(lock
+                .resume_text_locked(
+                    device,
+                    &writer,
+                    CARD,
+                    input,
+                    lease,
+                    &SessionRebirths::default(),
+                )
+                .await)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn delta(s: &Syncer) -> SyncMsg {
+        s.current_path_reply(CARD)
+            .into_iter()
+            .find(|m| matches!(m, SyncMsg::TextDelta { .. }))
+            .unwrap()
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_two_revisions_reuse_undo() {
+        use riftpipe_core::{provenance::device_agent, sync::DurableKind, text::EgWalkerText};
+        for fault in [opfs::RecoveryIo::WriteRecord, opfs::RecoveryIo::WriteText] {
+            let topic = generate_secret();
+            let key = DeviceKey::generate();
+            let device = key.id();
+            let removed = DeviceKey::generate().id();
+            let writer = device_agent(&device, 1);
+            let mut r = Syncer::new(&writer);
+            let mut c = Syncer::new(device_agent(&removed, 2));
+            let mut b = Syncer::new("teammate");
+            r.local_text(CARD, OLD).unwrap();
+            b.receive(delta(&r));
+            c.receive(delta(&r));
+            c.local_text(CARD, "world\n").unwrap();
+            b.local_text(CARD, "hello world\nteammate\n").unwrap();
+            b.receive(delta(&c));
+            let old = r.durable(CARD).unwrap();
+            let intent =
+                RevokeIntent::new(key.revoke(removed, [1; 16]), r.snapshot_revoked(removed));
+            with_recovery_lock(topic, move |lock| async move {
+                opfs::write_record_checked(&topic, &old).await?;
+                opfs::write_text_path_checked(&topic, CARD, OLD).await?;
+                lock.update(device, move |s| {
+                    let id = intent.id;
+                    s.prepare_revoke(intent, &TrustLog::new()).map_err(error)?;
+                    s.finish_revoke(id).map_err(error)
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            opfs::inject_recovery_io(topic, CARD, fault);
+            let first = run(
+                topic,
+                device,
+                &writer,
+                TextInput::Admitted {
+                    message: delta(&b),
+                    defer_conflicts: false,
+                    resync_cache: None,
+                },
+                true,
+            )
+            .await;
+            assert!(matches!(first, TextOutcome::Blocked(_)));
+            let original = with_recovery_lock(topic, move |lock| async move {
+                assert_eq!(
+                    opfs::read_text_path_checked(&topic, CARD).await,
+                    Lookup::Found(OLD.into())
+                );
+                let s = lock.load_or_new(device).await?;
+                assert!(!s.text_intents()[CARD].undo().is_empty());
+                Ok(s.text_intents()[CARD].undo().to_vec())
+            })
+            .await
+            .unwrap();
+
+            if fault == opfs::RecoveryIo::WriteText {
+                stop_after(topic, CARD, TextBarrier::ProducerFence);
+                assert!(matches!(
+                    run(
+                        topic,
+                        device,
+                        &writer,
+                        TextInput::Save("not saved".into()),
+                        false
+                    )
+                    .await,
+                    TextOutcome::Blocked(_)
+                ));
+                assert_eq!(
+                    opfs::read_text_path_checked(&topic, CARD).await,
+                    Lookup::Found(OLD.into())
+                );
+            }
+            let save = run(
+                topic,
+                device,
+                &writer,
+                TextInput::Save("hello world\nmy work\n".into()),
+                false,
+            )
+            .await;
+            assert!(matches!(
+                save,
+                TextOutcome::NoChange {
+                    saved: true,
+                    pending: true,
+                    ..
+                }
+            ));
+            stop_after(topic, CARD, TextBarrier::Visible);
+            let new_writer = device_agent(&device, 9);
+            let frame = Function::new_no_args(
+                "const f = document.createElement('iframe'); document.body.append(f); return f;",
+            )
+            .call0(&JsValue::NULL)
+            .unwrap();
+            let other = Reflect::get(&frame, &"contentWindow".into()).unwrap();
+            let nav = Reflect::get(&other, &"navigator".into()).unwrap();
+            let locks = Reflect::get(&nav, &"locks".into()).unwrap();
+            let (visible_tx, visible_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let projection = with_recovery_lock(topic, {
+                let writer = new_writer.clone();
+                move |lock| async move {
+                    assert!(matches!(
+                        lock.resume_text_locked(
+                            device,
+                            &writer,
+                            CARD,
+                            TextInput::Retry,
+                            false,
+                            &SessionRebirths::default()
+                        )
+                        .await,
+                        TextOutcome::Blocked(_)
+                    ));
+                    let visible = lock
+                        .read_visible_text(device, CARD)
+                        .await?
+                        .expect("installed checkout");
+                    assert!(visible.contains("teammate") && visible.contains("my work"));
+                    visible_tx.send(visible).unwrap();
+                    release_rx.await.unwrap();
+                    Ok(())
+                }
+            });
+            let second_save = async {
+                let visible = visible_rx.await.unwrap();
+                let writer = new_writer.clone();
+                let mut save = Box::pin(with_recovery_lock_in(
+                    locks.clone(),
+                    topic,
+                    move |lock| async move {
+                        Ok(lock
+                            .resume_text_locked(
+                                device,
+                                &writer,
+                                CARD,
+                                TextInput::Save(format!("{visible}second save\n")),
+                                false,
+                                &SessionRebirths::default(),
+                            )
+                            .await)
+                    },
+                ));
+                assert!(
+                    futures_util::poll!(&mut save).is_pending(),
+                    "sibling cannot save while the projection owns the lane"
+                );
+                assert_waiting_for_recovery_lock(&locks, &topic).await;
+                release_tx.send(()).unwrap();
+                save.await.unwrap()
+            };
+            let (projection, saved_again) = futures_util::join!(projection, second_save);
+            projection.unwrap();
+            Function::new_with_args("frame", "frame.remove()")
+                .call1(&JsValue::NULL, &frame)
+                .unwrap();
+            assert!(matches!(
+                saved_again,
+                TextOutcome::NoChange {
+                    saved: true,
+                    pending: true,
+                    ..
+                }
+            ));
+            let first_commit = run(topic, device, &new_writer, TextInput::Retry, false).await;
+            assert!(matches!(
+                first_commit,
+                TextOutcome::Committed {
+                    observe_again: true,
+                    ..
+                }
+            ));
+            let outcome = run(topic, device, &new_writer, TextInput::Scan, false).await;
+            let TextOutcome::Committed { record, .. } = outcome else {
+                panic!("save after Visible was not committed")
+            };
+            let DurableKind::Text { ops } = &record.kind else {
+                panic!("text record")
+            };
+            let mut decoded = EgWalkerText::new("proof");
+            assert!(decoded.merge(ops));
+            assert!(decoded.contains_op_spans(&original));
+            let text = decoded.content();
+            assert!(
+                text.contains("teammate")
+                    && text.contains("my work")
+                    && text.contains("second save")
+            );
+            assert_eq!(text.matches("hello").count(), 1);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_failed_record_write_cleans_its_temp() {
+        let topic = generate_secret();
+        let path = "card.md";
+        let mut syncer = Syncer::new("temp-cleanup");
+        syncer.local_text(path, "old");
+        let old = syncer.durable(path).unwrap();
+        syncer.local_text(path, "new");
+        let new = syncer.durable(path).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &old).await?;
+            opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::WriteRecord);
+            assert!(opfs::write_record_checked(&topic, &new).await.is_err());
+            let dir =
+                opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
+            assert_eq!(
+                opfs::list(&dir).await.len(),
+                1,
+                "rejected record install must reclaim its own temp"
+            );
+            assert_eq!(
+                opfs::read_record_checked(&topic, path).await,
+                Lookup::Found(old)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_atomic_record_move() {
+        let topic = generate_secret();
+        let path = "card.md";
+        let mut s = riftpipe_core::sync::Syncer::new("record-move");
+        s.local_text(path, "old");
+        let old = s.durable(path).unwrap();
+        s.local_text(path, "new");
+        let new = s.durable(path).unwrap();
+        with_recovery_lock(topic, {
+            let (old, new) = (old.clone(), new.clone());
+            move |_| async move {
+                opfs::write_record_checked(&topic, &old).await?;
+                opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::MoveRecord);
+                assert!(opfs::write_record_checked(&topic, &new).await.is_err());
+                assert_eq!(
+                    opfs::read_record_checked(&topic, path).await,
+                    Lookup::Found(old)
+                );
+                let dir =
+                    opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
+                assert_eq!(
+                    opfs::list(&dir).await.len(),
+                    2,
+                    "interrupted move left only a noncanonical temp"
+                );
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::clear_recovery_record_temps(&topic).await?;
+            let dir =
+                opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
+            assert_eq!(
+                opfs::list(&dir).await.len(),
+                1,
+                "stale temp cleaned under takeover lock"
+            );
+            let reader = async {
+                for _ in 0..12 {
+                    let r = opfs::read_record_checked(&topic, path).await;
+                    assert!(
+                        r == Lookup::Found(old.clone()) || r == Lookup::Found(new.clone()),
+                        "record move exposed an absent or partial record: {r:?}"
+                    );
+                }
+            };
+            let (result, ()) =
+                futures_util::join!(opfs::write_record_checked(&topic, &new), reader);
+            result?;
+            assert_eq!(
+                opfs::read_record_checked(&topic, path).await,
+                Lookup::Found(new)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

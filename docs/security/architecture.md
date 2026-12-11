@@ -174,7 +174,10 @@ format is sent the winning entry again (`AccessResend`).
   `Version`/the trust log (including its own `Revoke`)/`Request`s/`Epoch`
   announces, so it learns device ids and wrap counts but not the keys. Its
   own writes are rejected everywhere immediately (once the revoke
-  propagates); it can't open content sealed under the new epoch, but during
+  propagates); its late **text** edits that a member accepted and re-sent are
+  removed by the revoking device
+  (SECURITY.md §"Late edits from a revoked device"); it can't open content
+  sealed under the new epoch, but during
   the propagation window still reads content sealed by a remaining member
   who hasn't seen the revoke yet (inherent to eventual consistency). A member
   that has seen the revoke but not the new epoch holds its writes instead of

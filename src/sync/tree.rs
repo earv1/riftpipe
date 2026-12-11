@@ -28,12 +28,17 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochBook, Ingested, OpenError, Writer};
 use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
+use riftpipe_core::recovery::{
+    valid_text_path, DraftTextInput, Lookup, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextDraft, VisibleBase,
+};
 use riftpipe_core::sync::{
-    is_record_path, is_wal_path, record_name, Applied, Change, DurablePath, HelloCmp, MeshMsg, Restored, SyncMsg, Syncer,
+    is_record_path, is_text_path, is_wal_path, record_name, Applied, Change, DurableKind, DurablePath, HelloCmp, MeshMsg, Restored,
+    SyncMsg, Syncer,
 };
 
 use crate::net::{anyerr, Result, Sink, Source};
-use crate::sync::auth_store;
+use crate::sync::{auth_store, recovery};
+use crate::sync::recovery::{Barrier, TextRecovery};
 use crate::sync::control::{clean_name, is_canonical_name, NAME_MAX_BYTES};
 
 /// Most verified join requests a peer keeps waiting (one per device); later ones
@@ -142,7 +147,9 @@ fn load_records(records: &Path) -> HashMap<String, DurablePath> {
         }
         let Ok(bytes) = std::fs::read(&p) else { continue };
         let Ok(rec) = postcard::from_bytes::<DurablePath>(&bytes) else { continue };
-        out.insert(rec.path.clone(), rec);
+        if p == record_path(records, &rec.path) {
+            out.insert(rec.path.clone(), rec);
+        }
     }
     out
 }
@@ -185,6 +192,8 @@ pub fn prepare_dir(dir: &Path) -> Result<PathBuf> {
 /// folder mode): the protocol `Syncer` plus a content-hash memo.
 pub struct TreePeer {
     syncer: Syncer,
+    /// Rebirth order belongs to the writer session, not a draft or journal snapshot.
+    rebirths: RebirthCounter,
     /// blake3 of the last-known content per rel path — updated on every push
     /// and every remote persist. A push is skipped when the on-disk hash equals
     /// this (covers both the echo of a remote write and a no-op event), and it
@@ -195,10 +204,8 @@ pub struct TreePeer {
     /// `Syncer`), so the stderr breadcrumb fires once per park — and again if a
     /// path recovers and later parks anew.
     parked_reported: HashSet<String>,
-    /// Merged bytes whose disk write failed, by rel path, retried before every
-    /// later apply. (A duplicate delivery used to rewrite the file; a merge that
-    /// adds nothing now persists nothing, so this is what repairs a failed write.)
-    failed_writes: HashMap<String, Vec<u8>>,
+    /// Non-text paths whose current state needs to be materialized again.
+    failed_writes: HashSet<String>,
     /// Rel paths whose `remove_file` failed (anything but `NotFound`), retried before every later
     /// apply. `seen` and the old record are kept while a path is in here, so the retry doesn't
     /// look like a re-creation.
@@ -284,6 +291,23 @@ pub struct TreePeer {
     /// image, a renamed JPEG, …): not synced, and merged images are NOT written over them
     /// until a decodable version is saved again. Warned once per transition.
     undecodable: HashSet<String>,
+    /// Mesh directory lock, taken before startup trust actions or touching the managed tree.
+    mesh_lock: Option<std::fs::File>,
+    /// No live trust actions or wire output while a prepared revoke or its commit is uncertain.
+    recovery_auth_blocked: bool,
+    // Trust is append-only and normal auth ingress is held during revoke recovery.
+    // A failed recovery may already have refreshed live trust, but it owes these sends.
+    revoke_publication: Option<(usize, bool)>,
+    #[cfg(test)]
+    revoke_stop: Option<RevokeStop>,
+    /// The board's compensator lock (`<records>/late.lock`, flock), held for the process's life.
+    late_lock: Option<std::fs::File>,
+    text: TextRecovery,
+}
+
+enum TextAdmissionBase {
+    Observed(VisibleBase),
+    EmptyOverTomb,
 }
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
@@ -318,13 +342,23 @@ impl Outbound {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevokeStop {
+    AfterIntent,
+    AuthWrite,
+    AfterAuth,
+    AfterRefresh,
+}
+
 impl TreePeer {
     pub fn new() -> Self {
         TreePeer {
             syncer: Syncer::new(format!("n{:016x}", rand::random::<u64>())),
+            rebirths: RebirthCounter::default(),
             seen: HashMap::new(),
             parked_reported: HashSet::new(),
-            failed_writes: HashMap::new(),
+            failed_writes: HashSet::new(),
             failed_removes: HashSet::new(),
             missing: HashSet::new(),
             touched: HashSet::new(),
@@ -357,6 +391,13 @@ impl TreePeer {
             auth_resend: AuthResend::new(),
             access_resend: AccessResend::new(),
             undecodable: HashSet::new(),
+            mesh_lock: None,
+            recovery_auth_blocked: false,
+            revoke_publication: None,
+            #[cfg(test)]
+            revoke_stop: None,
+            late_lock: None,
+            text: TextRecovery::default(),
         }
     }
 
@@ -368,6 +409,7 @@ impl TreePeer {
         self.claimed_hint = restricted;
         self.epochs = Some(EpochBook::new(&key));
         self.my_request = Some(JoinRequest::create(&key, "cli"));
+        self.syncer.set_agent(riftpipe_core::provenance::device_agent(&key.id(), rand::random::<u64>()));
         self.identity = Some(key);
     }
 
@@ -505,6 +547,9 @@ impl TreePeer {
     /// an identity and a bound board only. A failure is reported once and retried
     /// on the next call (the mesh driver also calls this every second).
     pub fn save_auth(&mut self, dir: &Path) {
+        if self.recovery_auth_blocked {
+            return;
+        }
         let now = self.auth_counts();
         if now == self.auth_saved {
             return;
@@ -512,6 +557,12 @@ impl TreePeer {
         match self.write_auth(dir, None) {
             None => {}
             Some(Ok(())) => {
+                if self.late_lock.is_some() {
+                    if let Err(e) = self.drop_regranted_cuts(dir) {
+                        eprintln!("[provenance] recording durable re-grants under {}: {e} — retrying", dir.display());
+                        return;
+                    }
+                }
                 self.auth_saved = now;
                 if std::mem::take(&mut self.auth_save_failing) {
                     eprintln!("[auth] the trust log + epochs are persisted again");
@@ -564,6 +615,9 @@ impl TreePeer {
     /// drop them), `"no-key"` (a sealed board whose current epoch key this device doesn't hold:
     /// `sign_local` holds them). Written to `.riftpipe-sync.json` as `blocked`.
     pub fn write_block(&self) -> Option<&'static str> {
+        if self.recovery_auth_blocked {
+            return Some("recovery-storage");
+        }
         if self.view_only() {
             return Some("view-only");
         }
@@ -662,6 +716,9 @@ impl TreePeer {
     /// joiner must be re-sent it): every trust entry, then every accepted epoch
     /// announce — trust first, so the announces' signers are known Admins.
     pub(crate) fn auth_catchup(&self) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
         let trust = self.trust_entries.iter().cloned().map(MeshMsg::Trust);
         let epochs = self.epochs.iter().flat_map(|b| b.announces().iter().cloned().map(MeshMsg::Epoch));
         trust.chain(epochs).collect()
@@ -684,6 +741,9 @@ impl TreePeer {
     /// Admin (maybe not a direct neighbor) can wrap us in once we're granted. On a Viewer board
     /// this is how a link-holder with an identity asks to edit.
     pub(crate) fn read_request(&self) -> Option<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return None;
+        }
         if self.mode() == AccessMode::LinkEditor || self.epochs.as_ref().is_some_and(|b| b.holds_latest()) {
             return None;
         }
@@ -703,6 +763,10 @@ impl TreePeer {
     /// key yet (the edit stays in the syncer and goes out with our full state once
     /// we're wrapped in), and for anything but a read request while view-only.
     pub(crate) fn sign_mesh(&self, msg: SyncMsg) -> Option<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return None;
+        }
+        let msg = self.publishable(msg)?;
         if self.view_only() && !msg.is_read_request() {
             return None;
         }
@@ -770,9 +834,13 @@ impl TreePeer {
         match self.mode().admit(&inner, writer) {
             Admit::Drop => Outbound::default(),
             Admit::ReadOnly => {
+                let Some(inner) = self.publishable(inner) else { return Outbound::default() };
                 let view_only = self.view_only();
                 let hello = self.syncer.compare_hello(&inner).and_then(|c| c.from_reader(view_only));
-                let replies = self.syncer.receive_untrusted_read(inner).replies;
+                let replies = match &inner {
+                    SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
+                    _ => self.syncer.receive_untrusted_read(inner).replies,
+                };
                 let (swarm_keys, swarm) = replies
                     .into_iter()
                     .filter_map(|r| {
@@ -788,7 +856,12 @@ impl TreePeer {
 
     /// Apply + persist one admitted content message; replies wrapped for the wire.
     fn apply_admitted(&mut self, inner: SyncMsg, dir: &Path) -> Outbound {
-        let hello = self.syncer.compare_hello(&inner);
+        let hello = match &inner {
+            SyncMsg::Hello { versions, lww_versions } => self
+                .publishable(SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() })
+                .and_then(|m| self.syncer.compare_hello(&m)),
+            _ => None,
+        };
         let (swarm_keys, swarm) = self
             .apply_and_persist(inner, dir)
             .into_iter()
@@ -807,6 +880,9 @@ impl TreePeer {
     /// wrapped for the wire. `Presence`/`Version`/`Chunk` are handled by the driver.
     /// Persists auth-state changes before returning (so before anything is broadcast).
     pub(crate) fn authorize_and_apply(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
+        if self.recovery_auth_blocked {
+            return Outbound::default(); // the control tick retries the exact durable revoke first
+        }
         let out = self.route(msg, dir);
         self.save_auth(dir);
         out
@@ -1013,7 +1089,7 @@ impl TreePeer {
     /// device, add-wrap newly authorized devices. After an add-wrap our full state goes
     /// out (sealed on a restricted board), so the newcomer catches up.
     fn maintenance(&mut self) -> Vec<MeshMsg> {
-        if self.trust.founder().is_none() {
+        if self.recovery_auth_blocked || self.trust.founder().is_none() {
             return Vec::new();
         }
         let (Some(key), Some(book)) = (self.identity.as_ref(), self.epochs.as_mut()) else {
@@ -1042,6 +1118,9 @@ impl TreePeer {
     /// the follow-ups (on a restricted board: rotate to a new epoch the revoked
     /// device isn't wrapped into). Returns everything to broadcast.
     pub(crate) fn revoke_device(&mut self, id: [u8; 32], dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return self.retry_revokes(dir); // do not sign a second entry after uncertain preparation
+        }
         let entry = {
             let Some(key) = self.identity.as_ref() else {
                 eprintln!("[auth] revoke ignored: no device identity (not --restricted)");
@@ -1057,30 +1136,179 @@ impl TreePeer {
             }
             key.revoke(id, rand::random::<[u8; 16]>())
         };
-        // On disk before it is applied or sent: a revoke that went out but isn't
-        // persisted would be undone by a restart (the restored log still grants it).
-        if let Some(Err(e)) = self.write_auth(dir, Some(&entry)) {
-            eprintln!(
-                "[auth] revoke of {} aborted: persisting it under {} failed ({e}) — nothing was applied or sent; \
-                 fix the disk and run the revoke again",
-                hex32(&id),
-                dir.display()
-            );
+        if let Err(e) = self.prepare_revoke(dir, RevokeIntent::new(entry, self.syncer.snapshot_revoked(id))) {
+            eprintln!("[auth] revoke of {} not confirmed: {e} — nothing was sent", hex32(&id));
             return Vec::new();
         }
-        let was_held = self.writes_held();
-        self.add_trust(entry.clone());
-        eprintln!("[auth] revoked device {}", hex32(&id));
-        let mut out = vec![MeshMsg::Trust(entry)];
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AfterIntent) {
+            return Vec::new();
+        }
+        self.retry_revokes(dir)
+    }
+
+    /// Hold the directory lock across auth restore, startup actions and the mesh loop.
+    pub fn lock_mesh_tree(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.mesh_lock.is_none() {
+            self.mesh_lock = Some(super::control::lock_peer(dir)
+                .ok_or_else(|| recovery::storage_error(format!("cannot lock mesh tree {}", dir.display())))?);
+        }
+        Ok(())
+    }
+
+    /// Open a checkout namespace under the shared writer lock, before reading or advertising it.
+    pub fn lock_recovery_namespace(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.lock_mesh_tree(dir)?;
+        recovery::check_other_namespaces(&dir.join(SYNC_DIR), Some(&self.records_dir(dir)))?;
+        self.lock_late(dir)
+    }
+
+    pub(crate) fn mesh_status_lock(&self) -> std::io::Result<Option<std::fs::File>> {
+        self.mesh_lock.as_ref().map(std::fs::File::try_clone).transpose()
+    }
+
+    fn load_recovery(&self, dir: &Path) -> std::io::Result<RecoveryState> {
+        #[cfg(test)]
+        self.text.journal_loads.set(self.text.journal_loads.get() + 1);
+        recovery::load(&self.records_dir(dir), self.board.unwrap_or_default(), self.device_id().unwrap_or_default())
+    }
+
+    fn prepare_revoke(&mut self, dir: &Path, intent: RevokeIntent) -> std::io::Result<()> {
+        let Some(board) = self.board else {
+            return Err(recovery::storage_error("no board bound for revoke recovery"));
+        };
+        self.lock_mesh_tree(dir)?;
+        self.lock_late(dir)?;
+        self.save_auth(dir);
+        if self.auth_counts() != self.auth_saved {
+            return Err(recovery::storage_error("could not confirm earlier trust changes before revoke"));
+        }
+        let key = self.identity.as_ref().ok_or_else(|| recovery::storage_error("no identity for revoke recovery"))?;
+        let auth = match auth_store::load(&auth_store::auth_path(dir, &board), &board, key) {
+            auth_store::Loaded::Found(auth) => auth,
+            auth_store::Loaded::Absent => return Err(recovery::storage_error("authoritative auth state is missing")),
+            auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
+        };
+        let mut authoritative = TrustLog::new();
+        authoritative.set_board(board);
+        for entry in auth.trust {
+            authoritative.apply(entry);
+        }
+        if authoritative.role(&key.id()) != Some(Role::Admin) {
+            return Err(recovery::storage_error("authoritative trust does not confirm the Admin"));
+        }
+        self.recovery_auth_blocked = true;
+        let mut state = self.load_recovery(dir)?;
+        state.prepare_revoke(intent, &authoritative).map_err(recovery::storage_error)?;
+        recovery::save(&self.records_dir(dir), &state)
+    }
+
+    fn finish_revoke(&mut self, dir: &Path, state: &mut RecoveryState) -> std::io::Result<()> {
+        let Some(intent) = state.prepared_revoke().cloned() else { return Ok(()) };
+        self.recovery_auth_blocked = true;
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AuthWrite) {
+            return Err(recovery::storage_error("injected auth write failure"));
+        }
+        let (Some(board), Some(key)) = (self.board, self.identity.as_ref()) else {
+            return Err(recovery::storage_error("auth store is not bound"));
+        };
+        let auth_path = auth_store::auth_path(dir, &board);
+        let auth_id = auth_store::trust_id(&intent.entry);
+        let stored = match auth_store::load(&auth_path, &board, key) {
+            auth_store::Loaded::Found(s) => s.trust.iter().any(|e| auth_store::trust_id(e) == auth_id),
+            auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
+            auth_store::Loaded::Absent => false,
+        };
+        if !stored && self.trust.role(&key.id()) != Some(Role::Admin) {
+            return Err(recovery::storage_error("cannot confirm the prepared revoke's Admin in auth state"));
+        }
+        // Repeat the checked write on an ambiguous result, using the same signed entry.
+        self.write_auth(dir, Some(&intent.entry))
+            .ok_or_else(|| recovery::storage_error("auth store is not bound"))??;
+        if !matches!(auth_store::load(&auth_path, &board, key), auth_store::Loaded::Found(s)
+            if s.trust.iter().any(|e| auth_store::trust_id(e) == auth_id))
+        {
+            return Err(recovery::storage_error("auth store did not confirm the exact revoke"));
+        }
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AfterAuth) {
+            return Err(recovery::storage_error("stopped after auth write"));
+        }
+        state.finish_revoke(intent.id).map_err(recovery::storage_error)?;
+        recovery::save(&self.records_dir(dir), state)
+    }
+
+    /// Startup calls this before grants, access settings, maintenance or catch-up.
+    pub fn recover_auth(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.lock_recovery_namespace(dir)?;
+        if self.identity.is_none() || self.board.is_none() {
+            return Ok(());
+        }
+        let was_blocked = self.recovery_auth_blocked;
+        self.recovery_auth_blocked = true;
+        let mut state = self.load_recovery(dir)?;
+        let refresh = was_blocked || state.prepared_revoke().is_some();
+        self.finish_revoke(dir, &mut state)?;
+        if refresh {
+            // Also confirms an ambiguous final journal replacement before resuming.
+            recovery::sync_dir(&self.records_dir(dir))?;
+        }
+        if refresh {
+            if let AuthRestore::Rejected(e) = self.restore_auth(dir) {
+                return Err(recovery::storage_error(e));
+            }
+        }
+        #[cfg(test)]
+        if self.stop_revoke_at(RevokeStop::AfterRefresh) {
+            return Err(recovery::storage_error("injected failure after auth refresh"));
+        }
+        self.drop_regranted_cuts(dir)?;
+        self.recovery_auth_blocked = false;
+        Ok(())
+    }
+
+    pub(crate) fn auth_recovery_blocked(&self) -> bool {
+        self.recovery_auth_blocked
+    }
+
+    pub(crate) fn retry_revokes(&mut self, dir: &Path) -> Vec<MeshMsg> {
+        if !self.recovery_auth_blocked {
+            return Vec::new();
+        }
+        let current = (self.trust_entries.len(), self.writes_held());
+        self.revoke_publication.get_or_insert(current);
+        if let Err(e) = self.recover_auth(dir) {
+            eprintln!("[auth] pending revoke under {}: {e} — withholding sends and retrying", dir.display());
+            return Vec::new();
+        }
+        let (before, was_held) = self.revoke_publication.take().expect("saved publication position");
+        if self.trust_entries.len() == before {
+            return Vec::new();
+        }
+        let mut out: Vec<_> = self.trust_entries[before..].iter().cloned().map(MeshMsg::Trust).collect();
         out.extend(self.after_trust_change(dir, was_held));
         self.save_auth(dir);
         out
+    }
+
+    #[cfg(test)]
+    fn stop_revoke_at(&mut self, stop: RevokeStop) -> bool {
+        if self.revoke_stop == Some(stop) {
+            self.revoke_stop = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Admin action on a live board: grant `id` as a Member and run the follow-ups
     /// (on a restricted board: wrap it into the current epoch once its request is
     /// known). Returns everything to broadcast.
     pub(crate) fn grant_device(&mut self, id: [u8; 32], dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
         let entry = {
             let Some(key) = self.identity.as_ref() else {
                 eprintln!("[auth] grant ignored: no device identity (not --restricted)");
@@ -1110,6 +1338,9 @@ impl TreePeer {
     /// (like a revoke), apply it and run the follow-ups (full state for the new mode). Entering
     /// `Restricted` from a link mode also rotates the epoch key. Returns what to broadcast.
     pub fn set_access(&mut self, mode: AccessMode, dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
         let entry = {
             let Some(key) = self.identity.as_ref() else {
                 eprintln!("[access] change ignored: no device identity (start with --restricted or --access)");
@@ -1246,6 +1477,14 @@ impl TreePeer {
     /// is several patches. Drivers send all of them.
     pub(crate) fn local_changes(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
         let Some(rel) = rel_of(path, dir) else { return Vec::new() };
+        if self.held_checkout_alias(dir, &rel)
+            || (self.text.unknown && !is_text_path(&rel) && self.text.blocks(&rel))
+        {
+            return Vec::new();
+        }
+        if is_text_path(&rel) {
+            return if valid_text_path(&rel) { self.local_text_change(dir, &rel) } else { Vec::new() };
+        }
         if !path.is_file() {
             return Vec::new();
         }
@@ -1259,7 +1498,7 @@ impl TreePeer {
         // the retry must never remove it.
         self.failed_removes.remove(&rel);
         if is_wal_path(&rel) {
-            if self.failed_writes.contains_key(&rel) {
+            if self.failed_writes.contains(&rel) {
                 return self.write_wal_merged(dir, rel).into_iter().collect();
             }
             let Ok(text) = String::from_utf8(bytes) else {
@@ -1289,10 +1528,9 @@ impl TreePeer {
             self.save_record(dir, &rel); // durable() is None for .wal: drops any pre-v7 record
             return obs.msg.into_iter().collect();
         }
+        self.failed_writes.remove(&rel);
         let mut write_back = None;
-        let msgs = if riftpipe_core::sync::is_text_path(&rel) {
-            self.syncer.local_text(&rel, &String::from_utf8_lossy(&bytes)).into_iter().collect()
-        } else if riftpipe_core::sync::is_image_path(&rel) {
+        let msgs = if riftpipe_core::sync::is_image_path(&rel) {
             let out = self.syncer.local_image_outcome(&rel, &bytes);
             self.note_decodable(&rel, !(out.undecodable && !bytes.is_empty()));
             write_back = out.write_back;
@@ -1306,7 +1544,7 @@ impl TreePeer {
             // A stale copy (it predates tiles a peer's merge replaced): those tiles weren't taken
             // as edits — put the merged image back on disk.
             eprintln!("[tree] {rel}: kept tiles merged from peers over an older copy");
-            self.write_merged(dir, rel, merged);
+            self.write_merged(dir, rel.clone(), merged);
         }
         msgs
     }
@@ -1333,23 +1571,463 @@ impl TreePeer {
         }
     }
 
+    fn lock_late(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.late_lock.is_some() {
+            return Ok(());
+        }
+        self.late_lock = Some(recovery::lock(&self.records_dir(dir))?);
+        Ok(())
+    }
+
+    // Called only after authoritative auth was loaded or successfully persisted.
+    fn drop_regranted_cuts(&mut self, dir: &Path) -> std::io::Result<()> {
+        let mut state = self.load_recovery(dir)?;
+        let granted: Vec<_> = state.cuts().iter().filter(|(d, _)| self.trust.is_authorized(d))
+            .map(|(d, c)| (*d, c.revoke_id)).collect();
+        if !granted.is_empty() {
+            for (device, id) in granted {
+                state.drop_cut(&device, id);
+            }
+            recovery::save(&self.records_dir(dir), &state)?;
+        }
+        Ok(())
+    }
+
+    fn text_state(&mut self, dir: &Path) -> std::io::Result<RecoveryState> {
+        self.text.checkout_root.get_or_insert_with(|| dir.to_path_buf());
+        if self.recovery_auth_blocked {
+            self.request_rescan();
+            return Err(recovery::storage_error("waiting for prepared revoke to resolve"));
+        }
+        let state = (|| {
+            self.lock_late(dir)?;
+            let state = self.load_recovery(dir)?;
+            let holds = recovery::load_checkout_holds(&self.records_dir(dir), true)?;
+            Ok::<_, std::io::Error>((state, holds))
+        })();
+        match state {
+            Ok((state, holds)) => {
+                if std::mem::take(&mut self.text.unknown) {
+                    self.text.rescan_records = true;
+                    self.request_rescan();
+                    self.text.releases += 1;
+                }
+                self.text.reserved.extend(state.text_intents().keys().cloned());
+                self.text.reserved.extend(holds.iter().cloned());
+                self.text.checkout_holds = holds;
+                Ok(state)
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.text.unknown, true) {
+                    eprintln!("[recovery] {}: {e} — holding managed text", dir.display());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn held_checkout_alias(&self, dir: &Path, path: &str) -> bool {
+        !escapes(path) && !hidden(path) && self.text.blocks_alias(dir, path)
+    }
+
+    fn publishable(&self, msg: SyncMsg) -> Option<SyncMsg> {
+        msg.without_blocked_paths(|path| self.text.blocks(path))
+    }
+
+    fn block_text(&mut self, path: &str, error: std::io::Error) {
+        if self.text.blocked.insert(path.to_owned()) {
+            eprintln!("[recovery] {path}: {error} — holding this path");
+        }
+    }
+
+    fn release_text(&mut self, path: &str, mut replies: Vec<SyncMsg>) -> Vec<SyncMsg> {
+        let reserved = self.text.reserved.remove(path);
+        let blocked = self.text.blocked.remove(path);
+        if reserved || blocked {
+            self.text.releases += 1;
+        }
+        if self.text.deferred.remove(path) {
+            replies.push(SyncMsg::Resync { path: path.into() });
+        }
+        replies
+    }
+
+    fn retry_text(&mut self, dir: &Path, path: &str, state: &mut RecoveryState) -> std::io::Result<Vec<SyncMsg>> {
+        loop {
+            if !self.install_text_intent(dir, path, state)? {
+                return Ok(Vec::new());
+            }
+            if self.draft_confirmed_delete(path, state)? {
+                continue;
+            }
+            let mut empty_over_tomb = false;
+            if self.text.follow_up.contains(path) {
+                // A metadata-only commit did not touch the file. Admit a recreation
+                // as a separate intent, without releasing this path between commits.
+                let (observed, base, differs) = self.text_observation(dir, path)?;
+                empty_over_tomb = observed.as_deref() == Some("") && self.syncer.is_tombstoned(path);
+                if differs && !empty_over_tomb {
+                    let input = match observed.as_deref() {
+                        Some(text) => DraftTextInput::SavedSnapshot(text),
+                        None if self.text.confirmed_missing.contains(path) => DraftTextInput::SavedDelete,
+                        None => return Err(recovery::storage_error("waiting for confirmed local removal")),
+                    };
+                    if let TextDraft::Planned(next) = self.plan_text(path, state, base, input)? {
+                        self.text.follow_up.remove(path);
+                        self.text.drafts.insert(path.into(), *next);
+                        continue;
+                    }
+                }
+                if !empty_over_tomb {
+                    self.note_installed(path, observed.as_deref());
+                }
+                self.text.follow_up.remove(path);
+            }
+            // A revoke can snapshot the old committed view while this merge is
+            // blocked. The durable hold survives until this checked scan finds
+            // no compensation needed, even across another Finished -> Plan gap.
+            if !state.cuts().is_empty() {
+                let visible = self.syncer.committed_text_base(path);
+                // The normal admission filter uses live trust. A re-grant does not
+                // discharge this hold until its cut has been durably removed.
+                let draft = self.syncer.draft_text_with_resync(
+                    path, visible, DraftTextInput::StartupScan, state.cuts(), self.identity.is_some(), rand::random(),
+                    &mut self.rebirths,
+                ).map_err(recovery::storage_error)?;
+                if let TextDraft::Planned(next) = draft {
+                    self.text.drafts.insert(path.into(), *next);
+                    continue;
+                }
+            }
+            let records = self.records_dir(dir);
+            self.text.complete_checkout_hold(&records, path)?;
+            if empty_over_tomb {
+                // The intent is durably finished, but the empty file is not a save.
+                // Keep publication held without preventing a later valid Restore.
+                self.text.reserved.remove(path);
+                self.block_text(path, recovery::storage_error("empty checkout over an active tomb"));
+                return Ok(Vec::new());
+            }
+            return Ok(self.release_text(path, self.syncer.current_path_reply(path)));
+        }
+    }
+
+    fn install_text_intent(&mut self, dir: &Path, path: &str, state: &mut RecoveryState) -> std::io::Result<bool> {
+        let records = self.records_dir(dir);
+        let record = record_path(&records, path);
+        let full = recovery::tree_path(dir, path)?;
+        if state.text_intents().contains_key(path) {
+            self.text.drafts.remove(path); // the previous intent write may have completed
+        } else if let Some(draft) = self.text.drafts.get(path) {
+            if draft.cut_updates().iter().any(|(d, u)| state.cuts().get(d).is_none_or(|c| c.revoke_id != u.revoke_id)) {
+                self.text.drafts.remove(path);
+                self.text.deferred.insert(path.into());
+                self.text.follow_up.insert(path.into());
+                return Ok(false);
+            }
+            state.plan(draft.clone()).map_err(recovery::storage_error)?;
+            self.text.checkpoint(path, Barrier::WriteIntent)?;
+            recovery::save(&records, state)?;
+            self.text.drafts.remove(path);
+            self.text.reserved.insert(path.into());
+            self.text.checkpoint(path, Barrier::Planned)?;
+        }
+        let was_reserved = self.text.reserved.contains(path);
+        let guard = self.late_lock.as_ref().ok_or_else(|| recovery::storage_error("recovery lock not held"))?;
+        let fence = ReadyFence::new(guard);
+        let committed = self.text.resume(&records, &record, &full, path, state, self.syncer.agent(), &fence)?;
+        if let Some(done) = committed {
+            self.syncer.import_committed_text(&done.record).map_err(recovery::storage_error)?;
+            if let Some(installed) = done.projection {
+                self.note_installed(path, installed.text.as_deref());
+                if installed.observe_again {
+                    self.text.follow_up.insert(path.into());
+                }
+                if installed.text.is_some() {
+                    println!("SYNCED:{path}");
+                } else {
+                    if !installed.observe_again {
+                        prune_empty_dirs(&full, dir);
+                    }
+                    println!("DELETED:{path}");
+                }
+            } else {
+                self.note_installed(path, None);
+                self.text.follow_up.insert(path.into());
+            }
+        } else if was_reserved {
+            // Finish may have replaced the journal but returned an ambiguous sync result.
+            recovery::sync_dir(&records)?;
+            self.hydrate_text(dir, path, true)?;
+            self.text.follow_up.insert(path.into());
+        }
+        Ok(true)
+    }
+
+    fn note_installed(&mut self, path: &str, text: Option<&str>) {
+        self.failed_writes.remove(path);
+        self.failed_removes.remove(path);
+        self.text.confirmed_missing.remove(path);
+        if let Some(text) = text {
+            self.missing.remove(path);
+            self.seen.insert(path.into(), *blake3::hash(text.as_bytes()).as_bytes());
+        } else {
+            self.seen.remove(path);
+        }
+    }
+
+    fn hydrate_text(&mut self, dir: &Path, path: &str, finishing: bool) -> std::io::Result<()> {
+        match recovery::read_record(&record_path(&self.records_dir(dir), path), path) {
+            Lookup::Found(rec) => {
+                if !finishing && self.syncer.durable(path).is_some_and(|live| live != rec) {
+                    return Err(recovery::storage_error("canonical record contradicts committed history"));
+                }
+                self.syncer.import_committed_text(&rec).map_err(recovery::storage_error)
+            }
+            Lookup::Missing if !finishing && self.syncer.durable(path).is_none() => Ok(()),
+            Lookup::Missing => Err(recovery::storage_error("committed text record disappeared")),
+            Lookup::Unreadable(e) => Err(recovery::storage_error(e)),
+        }
+    }
+
+    fn plan_text(
+        &mut self, path: &str, state: &RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
+    ) -> std::io::Result<TextDraft> {
+        // A live re-grant suppresses new plans immediately; the persisted cut is only dropped
+        // after the authoritative auth write. Already durable intents still run to completion.
+        let mut cuts = state.cuts().clone();
+        cuts.retain(|device, _| !self.trust.is_authorized(device));
+        self.syncer.draft_text_with_resync(
+            path, visible, input, &cuts, self.identity.is_some(), rand::random(), &mut self.rebirths,
+        ).map_err(recovery::storage_error)
+    }
+
+    fn draft_text(
+        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
+    ) -> std::io::Result<Vec<SyncMsg>> {
+        let inbound = matches!(input, DraftTextInput::Admitted(_));
+        let delete = matches!(input, DraftTextInput::Admitted(SyncMsg::Delete { .. }));
+        match self.plan_text(path, state, visible, input)? {
+            TextDraft::Planned(intent) => {
+                // An accepted Delete doesn't echo, but a live result reasserts the
+                // surviving document after recording the foreign deletion it overruled.
+                let may_echo = delete && !matches!(intent.initial().kind, DurableKind::Deleted { .. });
+                let ordinary_merge = (inbound && !may_echo && intent.undo().is_empty() && intent.cut_updates().is_empty())
+                    .then(|| intent.initial().clone());
+                self.text.drafts.insert(path.into(), *intent);
+                let replies = self.retry_text(dir, path, state)?;
+                if ordinary_merge.is_some() && self.syncer.durable(path) == ordinary_merge {
+                    return Ok(replies.into_iter().filter(SyncMsg::is_read_request).collect());
+                }
+                Ok(replies)
+            }
+            TextDraft::Unchanged { replies } => Ok(self.release_text(path, replies)),
+            TextDraft::CreateUntrackedEmpty | TextDraft::RemoveUntrackedEmpty => {
+                Err(recovery::storage_error("native saves are already visible"))
+            }
+        }
+    }
+
+    fn text_observation(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+        let full = recovery::tree_path(dir, path)?;
+        let observed = recovery::observed_text(recovery::read_text(&full))?;
+        let current = self.syncer.current_path_write(path).change;
+        let checkout = match &current {
+            Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
+            _ => None,
+        };
+        let base = self.syncer.committed_text_base(path);
+        if base == VisibleBase::Missing && observed.as_deref() == Some("")
+            && self.syncer.durable(path).is_none_or(|record| {
+                matches!(record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())
+            })
+        {
+            return Ok((observed, VisibleBase::EmptyUntracked, false));
+        }
+        let differs = observed.as_deref().map(str::as_bytes) != checkout;
+        Ok((observed, base, differs))
+    }
+
+    fn draft_confirmed_delete(&mut self, path: &str, state: &RecoveryState) -> std::io::Result<bool> {
+        if !self.text.confirmed_deletes.contains(path) { return Ok(false); }
+        // Exact redo is imported first; use that committed base, not a recreation
+        // that may already be visible after the second missing stat.
+        let base = self.syncer.committed_text_base(path);
+        let draft = self.plan_text(path, state, base, DraftTextInput::SavedDelete)?;
+        self.text.confirmed_deletes.remove(path);
+        if let TextDraft::Planned(intent) = draft {
+            self.text.drafts.insert(path.into(), *intent);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    // Observe the user's saved checkout before an inbound mutation, including unreported saves.
+    fn observe_text(
+        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, startup: bool, incoming_restore: bool,
+    ) -> std::io::Result<(Vec<SyncMsg>, TextAdmissionBase)> {
+        self.hydrate_text(dir, path, false)?;
+        let mut replies = Vec::new();
+        if self.draft_confirmed_delete(path, state)? {
+            replies.extend(self.retry_text(dir, path, state)?);
+        }
+        let (observed, mut base, differs) = self.text_observation(dir, path)?;
+        if incoming_restore && observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
+            // Don't submit an empty saved edit over an active tomb. Only a checked
+            // metadata Restore can pass; it commits the absence before reobservation.
+            return Ok((replies, TextAdmissionBase::EmptyOverTomb));
+        }
+        let untracked_empty = base == VisibleBase::EmptyUntracked;
+        let observed_replies;
+        match observed.as_deref() {
+            Some(text) if differs => {
+                observed_replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::SavedSnapshot(text))?;
+                base = self.syncer.committed_text_base(path);
+            }
+            None if differs => {
+                if !startup && !self.text.confirmed_missing.contains(path) {
+                    return Err(recovery::storage_error("waiting for confirmed local removal"));
+                }
+                observed_replies = self.draft_text(dir, path, state, base, DraftTextInput::SavedDelete)?;
+                base = self.syncer.committed_text_base(path);
+            }
+            _ if startup || self.text.blocked.contains(path) => {
+                self.note_installed(path, observed.as_deref());
+                observed_replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::StartupScan)?;
+                base = self.syncer.committed_text_base(path);
+                if base == VisibleBase::Missing && untracked_empty {
+                    base = VisibleBase::EmptyUntracked;
+                }
+            }
+            _ => {
+                self.note_installed(path, observed.as_deref());
+                observed_replies = self.release_text(path, Vec::new());
+            }
+        }
+        replies.extend(observed_replies);
+        Ok((replies, TextAdmissionBase::Observed(base)))
+    }
+
+    fn restore_over_empty(
+        &mut self, dir: &Path, path: &str, state: &mut RecoveryState, msg: SyncMsg,
+    ) -> std::io::Result<Vec<SyncMsg>> {
+        let draft = self.plan_text(path, state, VisibleBase::Missing, DraftTextInput::Admitted(msg))?;
+        if let TextDraft::Planned(intent) = draft {
+            if matches!(&intent.initial().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()) {
+                self.text.drafts.insert(path.into(), *intent);
+                return self.retry_text(dir, path, state);
+            }
+        }
+        Err(recovery::storage_error("empty checkout over an active tomb; waiting for a Restore covering the tomb"))
+    }
+
+    fn text_busy(&self, path: &str) -> bool {
+        self.text.reserved.contains(path) || self.text.drafts.contains_key(path)
+    }
+
+    fn local_text_change(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
+        self.retry_or_observe_text(dir, path, false)
+    }
+
+    fn retry_or_observe_text(&mut self, dir: &Path, path: &str, startup: bool) -> Vec<SyncMsg> {
+        let Ok(mut state) = self.text_state(dir) else { return Vec::new() };
+        match self.retry_or_observe_text_with_state(dir, path, startup, &mut state) {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                self.block_text(path, e);
+                Vec::new()
+            }
+        }
+    }
+
+    fn retry_or_observe_text_with_state(
+        &mut self, dir: &Path, path: &str, startup: bool, state: &mut RecoveryState,
+    ) -> std::io::Result<Vec<SyncMsg>> {
+        if self.text_busy(path) {
+            self.retry_text(dir, path, state)
+        } else {
+            self.text.follow_up.remove(path);
+            self.observe_text(dir, path, state, startup, false).map(|(msgs, _)| msgs)
+        }
+    }
+
+    fn seed_text(&mut self, dir: &Path, path: &str, journal: &mut Option<RecoveryState>) {
+        if journal.is_none() {
+            *journal = self.text_state(dir).ok();
+        }
+        if let Some(state) = journal {
+            if let Err(e) = self.retry_or_observe_text_with_state(dir, path, true, state) {
+                // A failed transition may leave the snapshot ahead of disk, or the replace
+                // may have landed despite the error. Reload both journal and holds next time.
+                *journal = None;
+                self.block_text(path, e);
+            }
+        }
+    }
+
+    fn apply_text(&mut self, dir: &Path, path: &str, msg: SyncMsg) -> Vec<SyncMsg> {
+        let Ok(mut state) = self.text_state(dir) else {
+            self.text.deferred.insert(path.into());
+            return Vec::new();
+        };
+        let incoming_restore = matches!(msg, SyncMsg::Restore { .. });
+        let mut replies = Vec::new();
+        if self.text_busy(path) {
+            self.text.deferred.insert(path.into());
+            replies = self.retry_or_observe_text(dir, path, false);
+            if !incoming_restore || self.text_busy(path)
+                || !self.text.blocked.contains(path) || !self.syncer.is_tombstoned(path)
+            {
+                return replies;
+            }
+            // A finished delete may still be holding an untracked empty checkout.
+            // Re-open the latest journal before admitting the Restore that can unblock it.
+            let Ok(current) = self.text_state(dir) else { return replies };
+            state = current;
+        }
+        let base = match self.observe_text(dir, path, &mut state, false, incoming_restore) {
+            Ok((observed, base)) => { replies.extend(observed); base }
+            Err(e) => {
+                self.block_text(path, e);
+                self.text.deferred.insert(path.into());
+                return replies;
+            }
+        };
+        let empty_over_tomb = matches!(base, TextAdmissionBase::EmptyOverTomb);
+        let admitted = match base {
+            TextAdmissionBase::Observed(base) => self.draft_text(dir, path, &mut state, base, DraftTextInput::Admitted(msg)),
+            TextAdmissionBase::EmptyOverTomb => self.restore_over_empty(dir, path, &mut state, msg),
+        };
+        match admitted {
+            Ok(msgs) => replies.extend(msgs),
+            Err(e) => {
+                if self.text_busy(path) || empty_over_tomb {
+                    self.block_text(path, e);
+                } else {
+                    eprintln!("[recovery] ignored text mutation for {path}: {e}");
+                }
+            }
+        }
+        replies
+    }
+
+
     /// Write `rel`'s durable sync record under [`records_dir`](Self::records_dir), replacing any
     /// existing one for that path (tmp file + rename, so a crash never leaves a
     /// half-written record), or remove it when `rel` no longer has durable state (a
     /// `Deleted` record with no tombstone doc is still a record — only a dropped
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
-    fn save_record(&self, dir: &Path, rel: &str) {
+    fn save_record(&mut self, dir: &Path, rel: &str) {
+        debug_assert!(!is_text_path(rel), "managed text records go through recovery");
         let records = self.records_dir(dir);
         let path = record_path(&records, rel);
         let Some(rec) = self.syncer.durable(rel) else {
             let _ = std::fs::remove_file(&path);
             return;
         };
-        let _ = std::fs::create_dir_all(&records);
-        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-        if std::fs::write(&tmp, postcard::to_allocvec(&rec).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if let Err(e) = recovery::write_private(&path, &postcard::to_allocvec(&rec).expect("encode durable record")) {
+            eprintln!("[tree] saving {rel}'s record: {e}");
         }
     }
 
@@ -1359,21 +2037,32 @@ impl TreePeer {
     /// `DELETED:{path}` on a persisted remove. A failed write or remove is retried before every
     /// later apply. Returns the replies to send back out.
     pub(crate) fn apply_and_persist(&mut self, msg: SyncMsg, dir: &Path) -> Vec<SyncMsg> {
-        let mut replies = Vec::new();
-        for (path, bytes) in std::mem::take(&mut self.failed_writes) {
-            if is_wal_path(&path) {
-                replies.extend(self.write_wal_merged(dir, path));
-            } else {
-                self.write_merged(dir, path, bytes);
-            }
+        let target = msg.path().map(str::to_owned);
+        // Check before retrying: a successful redo could release the original name
+        // during this call, but this alias was not a separate checkout on arrival.
+        let alias = target.as_deref().is_some_and(|p| self.held_checkout_alias(dir, p));
+        let mut replies = self.retry_tick(dir, target.as_deref().filter(|p| is_text_path(p)));
+        if alias || target.as_deref().is_some_and(|p| self.held_checkout_alias(dir, p)) {
+            return replies;
         }
-        for path in std::mem::take(&mut self.failed_removes) {
-            if self.syncer.is_tombstoned(&path) {
-                // The file may have been saved again since (the watcher hasn't reported it yet):
-                // that edit re-creates it rather than being removed.
-                replies.extend(self.remove_merged_or_recreate(dir, path).unwrap_or_default());
+        if let Some(path) = target.as_deref().filter(|p| is_text_path(p)) {
+            if valid_text_path(path) {
+                match msg {
+                    SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. } | SyncMsg::Restore { .. } => {
+                        replies.extend(self.apply_text(dir, path, msg));
+                    }
+                    SyncMsg::Resync { .. } if self.text_busy(path) => replies.extend(self.local_text_change(dir, path)),
+                    SyncMsg::Resync { .. } => replies.extend(self.syncer.current_path_reply(path)),
+                    _ => {}
+                }
             }
+            self.report_parked();
+            return replies.into_iter().filter_map(|m| self.publishable(m)).collect();
         }
+        if matches!(msg, SyncMsg::TextDelta { .. }) {
+            return replies;
+        }
+        let Some(msg) = self.publishable(msg) else { return replies };
         // A delete of a file we've edited but not pushed yet: record that edit FIRST, so it lands in
         // the same doc (a `local_change` after the delete would start a re-created doc under a new
         // origin, and the origin rule would then drop one side's concurrent edits). The delete
@@ -1405,7 +2094,8 @@ impl TreePeer {
                 }
             }
         }
-        let Applied { change, replies: merged, save } = self.syncer.receive(msg);
+        let Applied { change, replies: merged, save } =
+            self.syncer.receive_with_blocked_paths(msg, |path| self.text.blocks(path));
         replies.extend(merged);
         self.report_parked();
         let mut saved_by_change = None;
@@ -1435,27 +2125,82 @@ impl TreePeer {
         if let Some(p) = save.filter(|p| !escapes(p) && !hidden(p) && saved_by_change.as_ref() != Some(p)) {
             self.save_record(dir, &p);
         }
+        replies.into_iter().filter_map(|m| self.publishable(m)).collect()
+    }
+
+    fn retry_tick(&mut self, dir: &Path, except_text: Option<&str>) -> Vec<SyncMsg> {
+        let mut out = Vec::new();
+        if self.text.unknown || !self.text.reserved.is_empty() || !self.text.blocked.is_empty()
+            || !self.text.drafts.is_empty() || !self.text.follow_up.is_empty() || !self.text.deferred.is_empty()
+            || !self.text.confirmed_deletes.is_empty()
+        {
+            if self.text_state(dir).is_ok() {
+                for path in self.text_retry_paths() {
+                    if Some(path.as_str()) != except_text {
+                        out.extend(self.retry_or_observe_text(dir, &path, false));
+                    }
+                }
+            }
+        }
+        let retry: HashSet<_> = self.failed_writes.iter().chain(self.failed_removes.iter()).cloned().collect();
+        for path in retry {
+            if !is_text_path(&path) && !self.held_checkout_alias(dir, &path)
+                && !(self.text.unknown && self.text.blocks(&path))
+            {
+                self.failed_writes.remove(&path);
+                self.failed_removes.remove(&path);
+                out.extend(self.retry_current_write(dir, path));
+            }
+        }
+        out.into_iter().filter_map(|m| self.publishable(m)).collect()
+    }
+
+    fn text_retry_paths(&self) -> HashSet<String> {
+        self.text.reserved.iter().chain(self.text.blocked.iter()).chain(self.text.drafts.keys())
+            .chain(self.text.follow_up.iter()).chain(self.text.deferred.iter())
+            .chain(self.text.confirmed_deletes.iter()).cloned().collect()
+    }
+
+    fn retry_current_write(&mut self, dir: &Path, path: String) -> Vec<SyncMsg> {
+        if is_wal_path(&path) {
+            return self.write_wal_merged(dir, path).into_iter().collect();
+        }
+        let mut replies = Vec::new();
+        if is_record_path(&path) || riftpipe_core::sync::is_image_path(&path) {
+            let file = dir.join(&path);
+            if std::fs::read(&file).ok().map(|b| *blake3::hash(&b).as_bytes()).as_ref() != self.seen.get(&path) {
+                replies.extend(self.local_changes(&file, dir));
+            }
+        }
+        match self.syncer.current_path_write(&path).change {
+            Some(Change::Write { bytes, .. }) if !self.undecodable.contains(&path) => self.write_merged(dir, path, bytes),
+            Some(Change::Remove { .. }) => replies.extend(self.remove_merged_or_recreate(dir, path).unwrap_or_default()),
+            _ => {}
+        }
         replies
     }
 
-    /// Write merged bytes to disk, then their record. On failure the file keeps
-    /// its old bytes, so neither `seen` (the poll would push the old bytes back
-    /// as a local edit) nor the record (a restart would restore a state the
-    /// disk doesn't hold) moves; the bytes wait in `failed_writes` for a retry.
+    /// Apply an ordinary non-text merge; its retry contains only the path.
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
+        debug_assert!(!is_text_path(&path), "managed text is always journaled");
         let full = dir.join(&path);
-        if let Some(parent) = full.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::write(&full, &bytes) {
+        let result = (|| {
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&full, &bytes)
+        })();
+        match result {
             Ok(()) => {
+                self.failed_writes.remove(&path);
+                self.failed_removes.remove(&path);
                 self.seen.insert(path.clone(), *blake3::hash(&bytes).as_bytes());
                 self.save_record(dir, &path);
                 println!("SYNCED:{path}");
             }
             Err(e) => {
-                eprintln!("[sync] writing {path} failed: {e} — retrying on the next message");
-                self.failed_writes.insert(path, bytes);
+                eprintln!("[sync] writing {path} failed: {e} — retrying");
+                self.failed_writes.insert(path);
             }
         }
     }
@@ -1479,7 +2224,7 @@ impl TreePeer {
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 eprintln!("[sync] writing {rel} failed: {e} — retrying on the next message");
-                self.failed_writes.insert(rel.to_string(), text.into_bytes());
+                self.failed_writes.insert(rel.to_string());
                 false
             }
         }
@@ -1549,25 +2294,30 @@ impl TreePeer {
     /// The whole tree as self-contained messages — how a mesh driver catches a
     /// new neighbor up (the link driver's `hello()` handshake does it lazily).
     pub(crate) fn full_state(&self) -> Vec<SyncMsg> {
-        self.syncer.full_state()
+        self.syncer.full_state().into_iter().filter_map(|m| self.publishable(m)).flat_map(|msg| match &msg {
+            SyncMsg::TextDelta { path, .. } if self.syncer.durable(path).is_some_and(|r| {
+                matches!(r.kind, riftpipe_core::sync::DurableKind::TextReborn { .. })
+            }) => self.syncer.current_path_reply(path),
+            _ => vec![msg],
+        }).collect()
     }
 
     /// Version vectors + LWW inventory, no bodies — sent on `NeighborUp` so a
     /// one-sided reconnect becomes bidirectional (the peer replies with
     /// exactly what we lack).
     pub(crate) fn hello(&self) -> SyncMsg {
-        self.syncer.hello()
+        self.publishable(self.syncer.hello()).expect("filtering Hello keeps the envelope")
     }
 
     /// The syncer's change counter — the mesh driver feeds it to `AntiEntropy::poll`.
     pub(crate) fn generation(&self) -> u64 {
-        self.syncer.generation()
+        self.syncer.generation().wrapping_add(self.text.releases)
     }
 
     /// Local deletes, full check: every memo path is stat'ed. The poll fallback (no watcher) calls
     /// this once a second; with a watcher, [`periodic`](Self::periodic) stats only what changed.
     pub(crate) fn detect_missing(&mut self, dir: &Path) -> Vec<SyncMsg> {
-        self.detect_missing_in(dir, true)
+        self.housekeeping(dir, true)
     }
 
     /// One path from the watcher: what to push for it, and remember it so the next
@@ -1616,8 +2366,14 @@ impl TreePeer {
     /// [`request_rescan`](Self::request_rescan) asked for one (lost events) and every
     /// `safety_scan` as a safety net. Returns the messages to send: edits, then deletes.
     pub(crate) fn periodic(&mut self, dir: &Path) -> Vec<SyncMsg> {
-        let full = self.rescan_requested || self.last_full.elapsed() >= self.safety_scan;
-        let mut out = Vec::new();
+        self.housekeeping(dir, false)
+    }
+
+    fn housekeeping(&mut self, dir: &Path, poll: bool) -> Vec<SyncMsg> {
+        let mut tried = self.text_retry_paths();
+        let mut out = self.retry_tick(dir, None);
+        tried.extend(self.text_retry_paths());
+        let full = self.rescan_requested || (!poll && self.last_full.elapsed() >= self.safety_scan);
         if full {
             self.rescan_requested = false;
             self.last_full = std::time::Instant::now();
@@ -1625,13 +2381,29 @@ impl TreePeer {
             scan_files(dir, &mut files);
             self.scanned_files += files.len() as u64;
             for p in files {
-                out.extend(self.local_changes(&p, dir));
+                if rel_of(&p, dir).is_some_and(|rel| !tried.contains(&rel)) {
+                    out.extend(self.local_changes(&p, dir));
+                }
+            }
+            if self.text.rescan_records && !self.text.unknown {
+                // An earlier scan could not read the journal. Files absent from the tree
+                // also need their previously committed checkout restored.
+                let records = load_records(&self.records_dir(dir));
+                if self.text_state(dir).is_ok() {
+                    self.text.rescan_records = false;
+                    for p in records.into_keys().filter(|p| valid_text_path(p) && !tried.contains(p)) {
+                        if recovery::file_missing(&dir.join(&p)) {
+                            let startup = self.syncer.durable(&p).is_none();
+                            out.extend(self.retry_or_observe_text(dir, &p, startup));
+                        }
+                    }
+                }
             }
             if !out.is_empty() {
                 eprintln!("[tree] rescan: {} change(s) the watcher didn't report", out.len());
             }
         }
-        out.extend(self.detect_missing_in(dir, full));
+        out.extend(self.detect_missing_in(dir, full || poll));
         out
     }
 
@@ -1641,7 +2413,7 @@ impl TreePeer {
     /// touched directory covers every memo path under it).
     fn detect_missing_in(&mut self, dir: &Path, full: bool) -> Vec<SyncMsg> {
         let touched = std::mem::take(&mut self.touched);
-        let candidates: HashSet<String> = if full {
+        let mut candidates: HashSet<String> = if full {
             self.seen.keys().cloned().collect()
         } else {
             let mut c: HashSet<String> =
@@ -1656,13 +2428,25 @@ impl TreePeer {
             }
             c
         };
+        candidates.extend(self.text.blocked.iter().chain(self.text.reserved.iter()).cloned());
         self.stat_checks += candidates.len() as u64;
-        let now: HashSet<String> = candidates.into_iter().filter(|r| !dir.join(r).exists()).collect();
+        let now: HashSet<String> = candidates.into_iter().filter(|r| {
+            if is_text_path(r) {
+                recovery::tree_path(dir, r).is_ok_and(|p| recovery::file_missing(&p))
+            } else {
+                !dir.join(r).exists()
+            }
+        }).collect();
+        self.text.confirmed_missing.retain(|p| now.contains(p));
         let mut confirmed: Vec<String> = now.intersection(&self.missing).cloned().collect();
         confirmed.sort();
         self.missing = now.difference(&confirmed.iter().cloned().collect()).cloned().collect();
         let mut out = Vec::new();
         for rel in confirmed {
+            if is_text_path(&rel) {
+                out.extend(self.confirm_text_removal(dir, &rel));
+                continue;
+            }
             if is_wal_path(&rel) {
                 self.seen.remove(&rel);
                 if let Some(t) = self.syncer.wal_text(&rel) {
@@ -1682,6 +2466,30 @@ impl TreePeer {
         out
     }
 
+    fn confirm_text_removal(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
+        self.text.confirmed_missing.insert(path.to_owned());
+        // A first create may not be in the committed view yet. Only its checked
+        // install (not merely a staged candidate) proves there was a checkout.
+        if !self.seen.contains_key(path)
+            && !matches!(self.syncer.committed_text_base(path), VisibleBase::Present { .. })
+        {
+            let installed = (|| {
+                let state = self.text_state(dir)?;
+                let Some(intent) = state.text_intents().get(path) else { return Ok(false) };
+                recovery::installed_text_checkout(&recovery::tree_path(dir, path)?, intent)
+            })();
+            if !installed.unwrap_or(false) {
+                return Vec::new();
+            }
+        }
+        self.text.confirmed_deletes.insert(path.to_owned());
+        if self.text_busy(path) {
+            Vec::new()
+        } else {
+            self.local_text_change(dir, path)
+        }
+    }
+
     /// Load every file already on disk into the syncer — the native mirror of
     /// the browser's `opfs::prime_all`. Restores durable records first, so
     /// history and LWW versions survive a restart; files changed while down
@@ -1691,6 +2499,19 @@ impl TreePeer {
     /// produced messages are discarded — the handshake (link) or the
     /// `NeighborUp` catch-up (mesh) does the actual transfer.
     pub(crate) fn seed(&mut self, dir: &Path) {
+        // `text_state` checks the journal and holds under the exclusive namespace lock.
+        // This scan is synchronous: only its confirmed transitions can change them.
+        let mut journal = self.text_state(dir).ok();
+        let text_available = journal.is_some();
+        let reserved = self.text.reserved.clone();
+        if text_available {
+            for path in &reserved {
+                self.seed_text(dir, path, &mut journal);
+                if self.text.follow_up.contains(path) {
+                    self.seed_text(dir, path, &mut journal);
+                }
+            }
+        }
         self.last_full = std::time::Instant::now(); // the startup full scan
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
@@ -1699,6 +2520,20 @@ impl TreePeer {
         let now = now_ms();
         for p in files {
             let Some(rel) = rel_of(&p, dir) else { continue };
+            if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
+                || self.held_checkout_alias(dir, &rel)
+                || (self.text.unknown && self.text.blocks(&rel))
+            {
+                recs.remove(&rel);
+                continue;
+            }
+            if is_text_path(&rel) {
+                recs.remove(&rel);
+                if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
+                    self.seed_text(dir, &rel, &mut journal);
+                }
+                continue;
+            }
             if is_wal_path(&rel) {
                 // `.wal` files carry their own state: drop any pre-v7 record, frame the file.
                 if recs.remove(&rel).is_some() {
@@ -1725,6 +2560,18 @@ impl TreePeer {
         let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
         rest.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, rec) in rest {
+            if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
+                || self.held_checkout_alias(dir, &rel)
+                || (self.text.unknown && self.text.blocks(&rel))
+            {
+                continue;
+            }
+            if is_text_path(&rel) {
+                if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
+                    self.seed_text(dir, &rel, &mut journal);
+                }
+                continue;
+            }
             if is_wal_path(&rel) {
                 let _ = std::fs::remove_file(record_path(&records, &rel));
                 continue;
@@ -1826,9 +2673,11 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
     (Some(watcher), rx)
 }
 
-/// Send `msgs` over the link, in order.
-async fn send_all(msgs: Vec<SyncMsg>, sink: &mut dyn Sink) -> Result<()> {
+/// Send the still-publishable messages over the raw link, in order. Collecting
+/// a batch can encounter a journal error after collecting an earlier reply.
+async fn send_all(peer: &mut TreePeer, msgs: Vec<SyncMsg>, sink: &mut dyn Sink) -> Result<()> {
     for msg in msgs {
+        let Some(msg) = peer.publishable(msg) else { continue };
         if let Ok(b) = postcard::to_allocvec(&msg) {
             sink.send(b).await?;
         }
@@ -1872,7 +2721,9 @@ pub async fn run(
     let mut rx_open = true;
 
     // Files that predate the session must be in the syncer BEFORE the
-    // handshake, or the hello advertises an empty tree.
+    // handshake, or the hello advertises an empty tree. Share both writer
+    // fences with mesh; the unbound journal has its own board-local lock.
+    peer.lock_recovery_namespace(dir)?;
     peer.seed(dir);
 
     // Announce our protocol version, then the handshake: advertise our
@@ -1882,9 +2733,8 @@ pub async fn run(
     {
         sink.send(b).await?;
     }
-    if let Ok(b) = postcard::to_allocvec(&peer.syncer.hello()) {
-        sink.send(b).await?;
-    }
+    let hello = peer.hello();
+    send_all(peer, vec![hello], sink).await?;
 
     loop {
         tokio::select! {
@@ -1905,7 +2755,7 @@ pub async fn run(
                 }
                 for p in batch {
                     let msgs = peer.watch_event(&p, dir);
-                    send_all(msgs, sink).await?;
+                    send_all(peer, msgs, sink).await?;
                 }
             }
             // Fallback poll: rescan for files whose content drifted from `seen`.
@@ -1914,14 +2764,14 @@ pub async fn run(
                 scan_files(dir, &mut files);
                 for p in files {
                     let msgs = peer.local_changes(&p, dir);
-                    send_all(msgs, sink).await?;
+                    send_all(peer, msgs, sink).await?;
                 }
             }
             // Local deletes (a path missing on two consecutive checks), and with a watcher the
             // rare full rescan.
             _ = delete_tick.tick() => {
                 let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
-                send_all(msgs, sink).await?;
+                send_all(peer, msgs, sink).await?;
             }
             // Remote edits → disk (+ any handshake replies go back out).
             msg = source.recv() => {
@@ -1940,11 +2790,8 @@ pub async fn run(
                     }
                     continue;
                 }
-                for reply in peer.apply_and_persist(msg, dir) {
-                    if let Ok(b) = postcard::to_allocvec(&reply) {
-                        sink.send(b).await?;
-                    }
-                }
+                let replies = peer.apply_and_persist(msg, dir);
+                send_all(peer, replies, sink).await?;
             }
         }
     }
@@ -2017,15 +2864,30 @@ mod tests {
         d
     }
 
-    /// tk_d089f7cd step 1: an idle board costs nothing between safety-net rescans. 30 one-second
-    /// ticks (30 s idle) stat no file and read no file, at 10 or 1,000 tickets; only the full
-    /// check — what every tick did before — stats one path per file.
+    /// An idle, already-synced board costs nothing between safety-net rescans.
+    /// At either size, only the full check stats every path. First-time journaling
+    /// of a local checkout is not part of the idle workload.
     #[test]
     fn idle_board_ticks_dont_scale_with_tickets() {
         for n in [10usize, 1000] {
             let d = ticket_board(&format!("idle-scale-{n}"), n);
             let mut p = TreePeer::new();
+            let records = p.records_dir(&d);
+            std::fs::create_dir_all(&records).unwrap();
+            let mut committed = Syncer::new("idle-board-fixture");
+            let mut files = Vec::new();
+            scan_files(&d, &mut files);
+            for file in files {
+                let path = rel_of(&file, &d).unwrap();
+                if is_text_path(&path) {
+                    let text = std::fs::read_to_string(file).unwrap();
+                    committed.local_text(&path, &text).unwrap();
+                    let record = committed.durable(&path).unwrap();
+                    std::fs::write(record_path(&records, &path), postcard::to_allocvec(&record).unwrap()).unwrap();
+                }
+            }
             p.seed(&d);
+            assert_eq!(p.text.checkout_writes, 0, "the board starts with committed text");
             for _ in 0..30 {
                 assert!(p.periodic(&d).is_empty());
             }
@@ -2033,6 +2895,49 @@ mod tests {
             assert!(p.detect_missing(&d).is_empty());
             assert_eq!(p.stat_checks(), 3 * n as u64, "the full check stats every file");
             std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn recovery_native_clean_startup_reuses_journal_and_idle_ticks_do_not_read_it() {
+        let d = ticket_board("clean-startup", 10);
+        let mut peer = TreePeer::new();
+        peer.seed(&d);
+        drop(peer);
+
+        let mut restarted = TreePeer::new();
+        restarted.seed(&d);
+        let startup_reads = restarted.text.journal_loads.get();
+        assert_eq!(restarted.text.checkout_writes, 0, "an unchanged restart must not project checkouts");
+        for _ in 0..30 {
+            assert!(restarted.retry_revokes(&d).is_empty());
+            assert!(restarted.periodic(&d).is_empty());
+        }
+        assert_eq!(restarted.text.journal_loads.get(), startup_reads, "idle ticks must not load recovery state");
+        assert_eq!(startup_reads, 1, "one checked journal read covers the locked startup scan");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_startup_reloads_journal_after_failed_plan() {
+        for barrier in [Barrier::WriteIntent, Barrier::Planned] {
+            let d = dir(&format!("failed-startup-plan-{barrier:?}"));
+            std::fs::write(d.join("a.md"), "held text\n").unwrap();
+            std::fs::write(d.join("b.md"), "independent text\n").unwrap();
+            let mut peer = TreePeer::new();
+            let mut journal = Some(peer.text_state(&d).unwrap());
+            peer.text.faults.insert(("a.md".into(), barrier));
+
+            peer.seed_text(&d, "a.md", &mut journal);
+            assert!(journal.is_none(), "a failed plan invalidates the cache");
+            peer.seed_text(&d, "b.md", &mut journal);
+            let confirmed = journal.as_ref().expect("the independent checkout committed");
+            assert_eq!(peer.text.journal_loads.get(), 2);
+            assert_eq!(confirmed.text_intents().contains_key("a.md"), barrier == Barrier::Planned);
+            let published = peer.full_state();
+            assert!(text_origin(&published, "b.md").is_some());
+            assert!(published.iter().all(|m| m.path() != Some("a.md")));
+            std::fs::remove_dir_all(d).unwrap();
         }
     }
 
@@ -2258,6 +3163,7 @@ mod tests {
         let founder_key = DeviceKey::from_seed(&[1u8; 32]);
         let (df, dm, dc) = (dir(&format!("{tag}-f")), dir(&format!("{tag}-m")), dir(&format!("{tag}-c")));
         let mut founder = restricted_peer(1);
+        founder.set_board(BOARD);
         founder.add_trust(founder_key.genesis());
         founder.add_trust(founder_key.grant(DeviceKey::from_seed(&[2u8; 32]).id(), Role::Member, [7u8; 16]));
         founder.add_trust(founder_key.grant(DeviceKey::from_seed(&[3u8; 32]).id(), Role::Member, [8u8; 16]));
@@ -3611,7 +4517,8 @@ mod tests {
         std::fs::write(da.join(".site"), "site-a\n").unwrap();
         std::fs::write(da.join("tickets/.hidden"), "shh\n").unwrap();
         // riftpipe's own machine-local files, e.g. the peer lock and the auth state snapshot.
-        let lock = crate::sync::control::lock_peer(&da).expect("free lock");
+        let lock_name = crate::sync::control::PEER_LOCK_FILE;
+        std::fs::write(da.join(lock_name), "A's local lock\n").unwrap();
         std::fs::write(da.join(crate::sync::control::STATE_FILE), "{}\n").unwrap();
         std::fs::write(da.join(crate::sync::mesh::ENDPOINT_KEY_FILE), "00".repeat(32)).unwrap();
         std::fs::write(da.join(crate::sync::status::SYNC_FILE), "{}\n").unwrap();
@@ -3634,11 +4541,10 @@ mod tests {
 
         assert!(!db.join(".site").exists(), "top-level .site must never sync");
         assert!(!db.join("tickets/.hidden").exists(), "nested dotfile must never sync");
-        assert!(!db.join(".riftpipe-peer.lock").exists(), "the peer lock must never sync");
+        assert_eq!(std::fs::read(db.join(lock_name)).unwrap(), b"", "B creates its own lock without syncing A's");
         assert!(!db.join(".riftpipe-auth.json").exists(), "the auth snapshot must never sync");
         assert!(!db.join(".riftpipe-endpoint").exists(), "a joiner's endpoint key must never sync");
         assert!(!db.join(".riftpipe-sync.json").exists(), "the sync file must never sync");
-        drop(lock);
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();
     }
@@ -3664,6 +4570,7 @@ mod tests {
         let state1 = p1.full_state();
         let origin1 = text_origin(&state1, "a.md");
         let version1 = lww_version(&state1, "m.toml");
+        drop(p1);
 
         let mut p2 = TreePeer::new();
         p2.seed(&d);
@@ -3730,10 +4637,12 @@ mod tests {
         let mut p1 = TreePeer::new();
         p1.seed(&d);
         let s1 = record_fields(&p1.full_state(), ROW_P);
+        drop(p1);
 
         let mut p2 = TreePeer::new();
         p2.seed(&d);
         assert_eq!(record_fields(&p2.full_state(), ROW_P), s1, "restart keeps every stamp");
+        drop(p2);
 
         write_row(&d, "a = 2\nb = 1\n");
         let mut p3 = TreePeer::new();
@@ -3814,6 +4723,7 @@ mod tests {
         p1.seed(&d);
         let state1 = p1.full_state();
         let origin1 = text_origin(&state1, "a.md");
+        drop(p1);
 
         std::fs::write(d.join("a.md"), "# two\n").unwrap();
         let mut p2 = TreePeer::new();
@@ -3861,6 +4771,7 @@ mod tests {
         let mut p1 = TreePeer::new();
         p1.seed(&d);
         let stale = p1.full_state();
+        drop(p1);
         std::fs::remove_file(d.join("a.md")).unwrap();
 
         let mut p2 = TreePeer::new();
@@ -3871,6 +4782,7 @@ mod tests {
         let rec = std::fs::read(record_path(&d.join(SYNC_DIR), "a.md")).unwrap();
         let decoded: DurablePath = postcard::from_bytes(&rec).unwrap();
         assert!(matches!(decoded.kind, DurableKind::Deleted { .. }));
+        drop(p2);
 
         let mut p3 = TreePeer::new();
         p3.seed(&d);
@@ -3894,9 +4806,11 @@ mod tests {
         std::fs::write(d.join("m.toml"), "v1").unwrap();
         let mut p1 = TreePeer::new();
         p1.seed(&d);
+        drop(p1);
         std::fs::remove_file(d.join("a.md")).unwrap();
         let mut p2 = TreePeer::new();
         p2.seed(&d);
+        drop(p2);
 
         std::fs::write(d.join("a.md"), "# back\n").unwrap();
         let mut p3 = TreePeer::new();
@@ -3980,24 +4894,27 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// A `Delete` for a path we never held leaves the disk alone, but is still remembered (as a
-    /// tombstone record) so a later re-creation gets overruled.
+    /// Remember a never-held Delete without inventing a file. If the user already saved
+    /// a checkout, observe it first and retain the foreign Delete in its origin history.
     #[test]
     fn unknown_path_delete_leaves_disk_alone_and_is_recorded() {
         let d = dir("unknown-delete");
         std::fs::write(d.join("x.md"), "# mine\n").unwrap();
         let mut p = TreePeer::new();
-
         let mut other = Syncer::new("other");
-        other.local_text("x.md", "# theirs\n");
-        let del = other.local_delete("x.md").unwrap();
-
-        p.apply_and_persist(del, &d);
+        for path in ["x.md", "missing.md"] {
+            other.local_text(path, "# theirs\n");
+            p.apply_and_persist(other.local_delete(path).unwrap(), &d);
+        }
         assert_eq!(std::fs::read_to_string(d.join("x.md")).unwrap(), "# mine\n");
-
-        let rec = std::fs::read(record_path(&d.join(SYNC_DIR), "x.md")).unwrap();
-        let decoded: DurablePath = postcard::from_bytes(&rec).unwrap();
-        assert!(matches!(decoded.kind, DurableKind::Deleted { .. }));
+        assert!(!d.join("missing.md").exists());
+        let load = |path| recovery::read_record(&record_path(&d.join(SYNC_DIR), path), path);
+        let Lookup::Found(DurablePath { kind: DurableKind::TextReborn { past, .. }, .. }) = load("x.md") else {
+            panic!("the local checkout must overrule the earlier origin's Delete");
+        };
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].tomb.origin.as_ref().map(|(agent, _)| agent.as_str()), Some("other"));
+        assert!(matches!(load("missing.md"), Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })));
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -4082,6 +4999,7 @@ mod tests {
         on_a.set_board([0xa; 32]);
         on_a.seed(&d);
         let origin_a = text_origin(&on_a.full_state(), "a.md");
+        drop(on_a);
 
         let mut on_b = TreePeer::new();
         on_b.set_board([0xb; 32]);
@@ -4358,26 +5276,89 @@ mod tests {
         }
     }
 
-    /// A revoke that can't be persisted is aborted whole: nothing applied, nothing
-    /// to send — a restart would otherwise restore the pre-revoke log. Once the
-    /// disk works again the same revoke goes through and is on disk first.
     #[test]
-    fn a_revoke_that_cannot_be_persisted_is_aborted_and_not_sent() {
+    fn recovery_native_revoke_crash() {
+        let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("recovery-revoke");
+        founder.set_board(BOARD);
+        founder.save_auth(&df);
+        let before = stored_trust(&df);
+        let journal = founder.records_dir(&df).join("recovery.bin");
+        std::fs::create_dir(&journal).unwrap();
+        let removed = DeviceKey::from_seed(&[3; 32]).id();
+        let out = founder.revoke_device(removed, &df);
+        assert!(out.is_empty(), "failed intent write must not publish a revoke or epoch");
+        assert_eq!(stored_trust(&df), before, "failed intent write must not commit auth");
+        for d in [&df, &dm, &dc] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        for (tag, stop) in [("intent", RevokeStop::AfterIntent), ("auth", RevokeStop::AfterAuth), ("auth-error", RevokeStop::AuthWrite)] {
+            let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board(tag);
+            let file = df.join("card.md");
+            std::fs::write(&file, "hello world\n").unwrap();
+            let first = founder.local_change(&file, &df).unwrap();
+            let first = founder.sign_mesh(first).unwrap();
+            member.authorize_and_apply(wire(&first), &dm);
+            revokee.authorize_and_apply(first, &dc);
+            let held = revokee.syncer.local_text("card.md", "hello held world\n").unwrap();
+            let held = revokee.sign_mesh(held).unwrap();
+            founder.authorize_and_apply(wire(&held), &df);
+            member.authorize_and_apply(held, &dm);
+            let cut = founder.syncer.snapshot_revoked(removed);
+            assert!(cut.paths.contains_key("card.md"));
+            let late = revokee.syncer.local_text("card.md", "held world\n").unwrap();
+            member.authorize_and_apply(revokee.sign_mesh(late).unwrap(), &dm);
+            founder.save_auth(&df);
+            founder.revoke_stop = Some(stop);
+            assert!(founder.revoke_device(removed, &df).is_empty());
+            assert!(founder.auth_catchup().is_empty());
+            assert!(founder.sign_mesh(founder.hello()).is_none());
+            assert!(founder.trust.is_authorized(&removed), "live trust was not touched");
+            let entry = founder.load_recovery(&df).unwrap().prepared_revoke().unwrap().clone();
+            assert_eq!(entry.cut, cut);
+            let auth_id = auth_store::trust_id(&entry.entry);
+            assert_eq!(stored_trust(&df).contains(&auth_id), stop == RevokeStop::AfterAuth);
+            drop(founder);
+
+            let mut fresh = restricted_peer(1);
+            fresh.set_board(BOARD);
+            fresh.restore_auth(&df);
+            fresh.recover_auth(&df).unwrap();
+            fresh.seed(&df);
+            fresh.startup();
+            let state = fresh.load_recovery(&df).unwrap();
+            assert!(state.prepared_revoke().is_none());
+            assert_eq!(state.cuts()[&removed].revoke_id, entry.id);
+            assert_eq!(state.cuts()[&removed].cut, cut);
+            assert_eq!(stored_trust(&df).iter().filter(|id| **id == auth_id).count(), 1);
+            for m in fresh.auth_catchup() {
+                member.authorize_and_apply(m, &dm);
+            }
+            hello_round(&mut fresh, &df, &mut member, &dm);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello held world\n");
+            for d in [&df, &dm, &dc] {
+                std::fs::remove_dir_all(d).unwrap();
+            }
+        }
+    }
+
+    /// An auth failure after preparation holds sends until the exact prepared entry commits.
+    #[test]
+    fn an_auth_write_failure_retries_the_prepared_revoke_before_sending() {
         let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("persist-abort");
         let c_id = DeviceKey::from_seed(&[3u8; 32]).id();
         founder.set_board(BOARD);
         founder.save_auth(&df);
         let before = stored_trust(&df);
 
-        let tmp = break_auth_writes(&df);
+        founder.revoke_stop = Some(RevokeStop::AuthWrite);
         assert!(founder.revoke_device(c_id, &df).is_empty(), "nothing goes out");
         assert!(founder.members().iter().any(|(d, _)| *d == c_id), "the revoke wasn't applied");
         assert!(!founder.trust.is_revoked(&c_id));
         assert_eq!(founder.epoch_held(), Some(1), "no rotation");
         assert_eq!(stored_trust(&df), before, "the file is unchanged");
 
-        fix_auth_writes(&tmp);
-        let out = founder.revoke_device(c_id, &df);
+        let out = founder.retry_revokes(&df);
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(_))));
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)));
         let mut f2 = restricted_peer(1);
@@ -4814,5 +5795,1193 @@ mod tests {
         founder.save_auth(&df);
         assert!(stored_trust(&df).contains(&auth_store::trust_id(&e)));
         std::fs::remove_dir_all(&df).ok();
+    }
+
+    #[test]
+    fn identity_makes_the_syncer_agent_device_bound() {
+        let mut p = restricted_peer(5);
+        let Some(SyncMsg::WalFrames { frames, .. }) = p.syncer.local_wal("x.wal", &["a"]) else {
+            panic!("expected WalFrames")
+        };
+        let w = &frames[0].writer;
+        let tag = riftpipe_core::provenance::device_tag(&DeviceKey::from_seed(&[5; 32]).id());
+        assert!(w.starts_with(&tag), "{w}");
+        assert_eq!(w.len(), 34, "{w}");
+    }
+
+    #[tokio::test]
+    async fn recovery_native_link_excludes_link_and_mesh_writers() {
+        async fn run_closed(peer: &mut TreePeer, dir: &Path) -> Result<()> {
+            let (local, remote) = mock_pair();
+            let (mut sink, mut source) = local.into_halves();
+            let (remote_sink, _remote_source) = remote.into_halves();
+            drop(remote_sink);
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            run(peer, &mut rx, false, &mut sink, &mut source, dir).await
+        }
+        let d = dir("link-writer-lock");
+        let (first, remote) = mock_pair();
+        let (mut sink, mut source) = first.into_halves();
+        let (_remote_sink, mut remote_source) = remote.into_halves();
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = TreePeer::new();
+        let existing = run(&mut first, &mut rx, false, &mut sink, &mut source, &d);
+        tokio::pin!(existing);
+        tokio::select! {
+            frame = remote_source.recv() => assert!(frame.unwrap().is_some()),
+            result = &mut existing => panic!("first link exited: {result:?}"),
+        }
+        assert!(run_closed(&mut TreePeer::new(), &d).await.is_err(), "a second link must fail before seed");
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        assert!(mesh.recover_auth(&d).is_err(), "mesh cannot overlap a link");
+        let dm = dir("mesh-link-writer-lock");
+        mesh.recover_auth(&dm).unwrap();
+        assert!(run_closed(&mut TreePeer::new(), &dm).await.is_err(), "link cannot overlap mesh");
+        for dir in [&d, &dm] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn recovery_native_namespace_switch_requires_completion() {
+        for (from, to) in [(Some(BOARD), None), (None, Some(BOARD)), (Some(BOARD), Some([42; 32]))] {
+            let d = dir("pending-namespace-switch");
+            let mut original = if from.is_some() { restricted_peer(1) } else { TreePeer::new() };
+            if let Some(topic) = from { original.set_board(topic); }
+            original.text.faults.insert(("card.md".into(), Barrier::Projected));
+            assert!(save_text(&mut original, &d, "projected but not committed\n").is_empty());
+            assert!(original.text_busy("card.md"));
+            drop(original);
+
+            let mut other = TreePeer::new();
+            let result = if let Some(topic) = to {
+                other.set_board(topic);
+                other.recover_auth(&d).map_err(Into::into)
+            } else {
+                let (link, remote) = mock_pair();
+                let (mut sink, mut source) = link.into_halves();
+                let (remote_sink, _remote_source) = remote.into_halves();
+                drop(remote_sink);
+                let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                run(&mut other, &mut rx, false, &mut sink, &mut source, &d).await
+            };
+            let error = result.expect_err("cannot switch namespaces with projected recovery pending").to_string();
+            assert!(error.contains("card.md") && error.contains("resume"), "{error}");
+            assert!(!record_path(&other.records_dir(&d), "card.md").exists());
+            drop(other);
+
+            let mut original = if from.is_some() { restricted_peer(1) } else { TreePeer::new() };
+            if let Some(topic) = from { original.set_board(topic); }
+            original.recover_auth(&d).unwrap();
+            original.seed(&d);
+            assert!(!original.text_busy("card.md"));
+            drop(original);
+            let mut other = TreePeer::new();
+            if let Some(topic) = to { other.set_board(topic); }
+            other.recover_auth(&d).unwrap();
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        let d = dir("pending-fresh-host");
+        let (_, secret) = super::super::mesh::load_or_create_host(&d, false).unwrap();
+        let mut original = TreePeer::new();
+        original.set_board(riftpipe_core::crypto::topic_from_secret(&secret));
+        original.text.faults.insert(("card.md".into(), Barrier::Projected));
+        assert!(save_text(&mut original, &d, "pending host checkout\n").is_empty());
+        drop(original);
+        let error = super::super::mesh::load_or_create_host(&d, true).expect_err("old host key is needed for recovery");
+        assert!(error.to_string().contains("card.md"));
+        assert_eq!(super::super::mesh::load_or_create_host(&d, false).unwrap().1, secret);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_unbound_text_takes_journal_lock() {
+        let d = dir("unbound-journal-lock");
+        let lock = recovery::lock(&d.join(SYNC_DIR)).unwrap();
+        let mut peer = TreePeer::new();
+        std::fs::write(d.join("card.md"), "blocked").unwrap();
+        peer.seed(&d);
+        assert!(peer.full_state().is_empty(), "seed must not pass an unbound journal lock");
+        drop(lock);
+        assert!(peer.periodic(&d).iter().any(|m| m.path() == Some("card.md")));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_revoke_keeps_publication_after_auth_refresh_failure() {
+        let (mut founder, df, mut member, dm, _revokee, dc) = restricted_board("revoke-after-refresh");
+        let removed = DeviceKey::from_seed(&[3u8; 32]).id();
+        founder.revoke_stop = Some(RevokeStop::AfterRefresh);
+        assert!(founder.revoke_device(removed, &df).is_empty());
+        assert!(founder.auth_recovery_blocked());
+        let id = founder.load_recovery(&df).unwrap().cuts()[&removed].revoke_id;
+        let out = founder.retry_revokes(&df);
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(TrustEntry::Revoke { sig, .. }) if *blake3::hash(sig).as_bytes() == id)), "retry must publish the durable revoke");
+        assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)), "retry must rotate the epoch");
+        for msg in out { member.authorize_and_apply(msg, &dm); }
+        assert!(member.trust.is_revoked(&removed));
+        assert_eq!(member.epoch_held(), Some(2));
+        assert!(founder.retry_revokes(&df).is_empty());
+        for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_redo_checks_new_revoke_before_publication() {
+        for restart in [false, true] {
+            let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("old-intent-new-revoke");
+            let removed = revokee.device_id().unwrap();
+            for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+            founder.text.faults.insert(("card.md".into(), Barrier::Ready));
+            for msg in save_text(&mut revokee, &dc, "world\n") {
+                founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+            }
+            assert!(founder.text_busy("card.md"));
+            assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
+            assert!(!founder.revoke_device(removed, &df).is_empty());
+            assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.is_empty(), "the blocked merge is not part of the cut");
+            if restart {
+                drop(founder);
+                founder = restart_founder(&df);
+            } else {
+                founder.text.faults.insert(("card.md".into(), Barrier::WriteIntent));
+                assert!(founder.retry_tick(&df, None).is_empty(), "failed follow-up must suppress the old candidate");
+                assert!(founder.full_state().is_empty());
+                founder.retry_tick(&df, None);
+            }
+            assert_eq!(assert_text_record(&df, &[]), "hello world\n", "old redo must not release newly revoked ops without undo");
+            assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.contains_key("card.md"));
+            for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }
+        }
+    }
+
+    fn crash_after_redo_finish_before_cut_reconciliation() -> PathBuf {
+        let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("finished-redo-new-cut");
+        let path = "card.md";
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+        founder.text.faults.insert((path.into(), Barrier::Ready));
+        for msg in save_text(&mut revokee, &dc, "world\n") {
+            founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+        }
+        assert!(founder.text_busy(path));
+        assert!(!founder.revoke_device(removed, &df).is_empty());
+        founder.text.faults.insert((path.into(), Barrier::Finished));
+        assert!(founder.retry_tick(&df, None).is_empty());
+        let state = founder.load_recovery(&df).unwrap();
+        assert!(state.text_intents().is_empty(), "the exact redo Finished before the crash");
+        assert!(state.cuts()[&removed].cut.paths.is_empty(), "compensation was not yet planned");
+        assert_eq!(std::fs::read_to_string(df.join(path)).unwrap(), "world\n");
+        drop(founder);
+        drop(revokee);
+        for dir in [dm, dc] { std::fs::remove_dir_all(dir).unwrap(); }
+        df
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_finished_redo_stays_held_on_same_board_restart() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let path = "card.md";
+        let alias = d.join("preview.bin");
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        let mut fresh = restricted_peer(1);
+        fresh.set_board(BOARD);
+        fresh.restore_auth(&d);
+        fresh.recover_auth(&d).unwrap();
+        fresh.text_state(&d).unwrap();
+        assert!(fresh.local_changes(&alias, &d).is_empty(), "startup must not treat the held projection as an LWW file");
+        fresh.text.faults.insert((path.into(), Barrier::WriteIntent));
+        fresh.seed(&d);
+        assert!(fresh.full_state().is_empty(), "a new compensation could not be planned yet");
+        assert_eq!(std::fs::read_to_string(d.join(path)).unwrap(), "world\n");
+        fresh.retry_tick(&d, None);
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        assert!(!fresh.full_state().is_empty());
+        assert!(!fresh.text.blocks(path));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_native_finished_redo_blocks_namespace_switch() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let (link, remote) = mock_pair();
+        let (mut sink, mut source) = link.into_halves();
+        let (remote_sink, _remote_source) = remote.into_halves();
+        drop(remote_sink);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut link_peer = TreePeer::new();
+        let error = run(&mut link_peer, &mut rx, false, &mut sink, &mut source, &d).await
+            .expect_err("the original board's cut reconciliation is pending");
+        assert!(error.to_string().contains("card.md"));
+        assert!(!record_path(&link_peer.records_dir(&d), "card.md").exists());
+        drop(link_peer);
+        let fresh = restart_founder(&d);
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        drop(fresh);
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_case_alias_cannot_publish_projected_candidate() {
+        let d = dir("case-alias-gate");
+        let mut peer = TreePeer::new();
+        let original = d.join("Card.md");
+        std::fs::write(&original, "unpublished\n").unwrap();
+        peer.text.faults.insert(("Card.md".into(), Barrier::Projected));
+        assert!(peer.local_changes(&original, &d).is_empty());
+        assert!(peer.text_busy("Card.md"));
+        let alias = "card.md";
+        let file = d.join(alias);
+        if file.exists() {
+            // This spelling resolves to the same directory entry on this disk.
+            assert!(peer.local_changes(&file, &d).is_empty());
+            assert!(!record_path(&peer.records_dir(&d), alias).exists());
+            assert!(peer.publishable(lww(alias, b"unpublished\n")).is_none());
+            peer.text.faults.insert(("Card.md".into(), Barrier::Finish));
+            assert!(peer.apply_and_persist(lww("card.MD", b"replace"), &d).is_empty());
+        } else {
+            // Here the user can make a separate directory entry with that spelling.
+            std::fs::hard_link(&original, &file).unwrap();
+            assert!(!peer.local_changes(&file, &d).is_empty());
+        }
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "unpublished\n");
+
+        let nfc = "notes/café.md";
+        let nfd = "notes/cafe\u{0301}.md";
+        std::fs::create_dir(d.join("notes")).unwrap();
+        std::fs::write(d.join(nfc), "held NFC\n").unwrap();
+        peer.text.faults.insert((nfc.into(), Barrier::Projected));
+        assert!(peer.local_changes(&d.join(nfc), &d).is_empty());
+        assert!(peer.text_busy(nfc));
+        if d.join(nfd).exists() {
+            assert!(peer.local_changes(&d.join(nfd), &d).is_empty());
+            assert!(!record_path(&peer.records_dir(&d), nfd).exists());
+            assert!(peer.publishable(lww(nfd, b"held NFC\n")).is_none());
+        } else {
+            // Model two lookups of the same inode on a normalization-sensitive disk.
+            assert!(recovery::same_entry_alias(&d, nfd, nfc, || true));
+            std::fs::hard_link(d.join(nfc), d.join(nfd)).unwrap();
+            assert!(!recovery::checkout_alias(&d, nfd, nfc), "two directory entries are independent");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_lww_alias_cannot_publish_held_text() {
+        let d = dir("held-text-lww-alias");
+        let mut peer = TreePeer::new();
+        let direct = d.join("preview.bin");
+        std::os::unix::fs::symlink("content/Card.md", &direct).unwrap();
+        let linked_dir = d.join("mirror");
+        std::os::unix::fs::symlink("content", &linked_dir).unwrap();
+        std::fs::create_dir(d.join("content")).unwrap();
+        let card = d.join("content/Card.md");
+        std::fs::write(&card, "held bytes\n").unwrap();
+        peer.text.faults.insert(("content/Card.md".into(), Barrier::Projected));
+        assert!(peer.local_changes(&card, &d).is_empty());
+        assert!(peer.text_busy("content/Card.md"));
+        assert!(peer.local_changes(&direct, &d).is_empty(), "an LWW alias must not read held checkout bytes");
+        assert!(peer.local_changes(&linked_dir.join("Card.md"), &d).is_empty());
+        assert!(!record_path(&peer.records_dir(&d), "preview.bin").exists());
+        assert!(peer.publishable(lww("preview.bin", b"held bytes\n")).is_none(), "an already-collected frame must also be gated");
+        let independent = d.join("independent.bin");
+        std::fs::write(&independent, b"independent").unwrap();
+        let safe_link = d.join("unrelated.bin");
+        std::os::unix::fs::symlink("independent.bin", &safe_link).unwrap();
+        assert_eq!(peer.local_changes(&safe_link, &d)[0].path(), Some("unrelated.bin"));
+        peer.text.faults.insert(("content/Card.md".into(), Barrier::Finish));
+        assert!(peer.apply_and_persist(lww("preview.bin", b"replacement"), &d).is_empty());
+        assert_eq!(std::fs::read(&card).unwrap(), b"held bytes\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_symlink_to_own_stage_cannot_publish_candidate() {
+        let d = dir("held-stage-symlink");
+        let mut peer = TreePeer::new();
+        let mut remote = Syncer::new("remote");
+        peer.text.faults.insert(("card.md".into(), Barrier::Project));
+        peer.apply_and_persist(remote.local_text("card.md", "unpublished\n").unwrap(), &d);
+        let stage = std::fs::read_dir(&d).unwrap().map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(".riftpipe-projection-"))
+            .expect("stalled Ready stage").file_name();
+        let alias = d.join("preview.bin");
+        std::os::unix::fs::symlink(stage, &alias).unwrap();
+        assert!(peer.local_changes(&alias, &d).is_empty());
+        assert!(peer.publishable(lww("preview.bin", b"unpublished\n")).is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_native_raw_link_gates_collected_batch() {
+        let d = dir("link-gates-batch");
+        let mut peer = TreePeer::new();
+        let mut collected = save_text(&mut peer, &d, "committed\n");
+        assert!(!collected.is_empty());
+        collected.push(lww("other.bin", b"independent"));
+        let records = d.join(SYNC_DIR).join(recovery::RECOVERY_FILE);
+        std::fs::write(&records, b"corrupt").unwrap();
+        assert!(peer.text_state(&d).is_err());
+        let (local, remote) = mock_pair();
+        let (mut sink, _source) = local.into_halves();
+        let (_sink, mut source) = remote.into_halves();
+        send_all(&mut peer, collected, &mut sink).await.unwrap();
+        drop(sink);
+        let first: SyncMsg = postcard::from_bytes(&source.recv().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first.path(), Some("other.bin"), "late gate suppresses collected text");
+        assert!(source.recv().await.unwrap().is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_detached_text_retains_resync_budget() {
+        let d = dir("detached-resync-budget");
+        let mut peer = TreePeer::new();
+        let mut remote = riftpipe_core::text::EgWalkerText::new("remote");
+        remote.edit_to("one\n");
+        let ancestor = remote.version();
+        remote.edit_to("one\ntwo\n");
+        let mut requests = 0;
+        for _ in 0..32 {
+            let msg = SyncMsg::TextDelta {
+                path: "card.md".into(), ops: remote.encode_delta(&ancestor), vv: remote.version_vector(), origin: remote.origin(),
+            };
+            requests += peer.apply_and_persist(msg, &d).iter().filter(|m| matches!(m, SyncMsg::Resync { .. })).count();
+        }
+        assert_eq!(requests, 3, "detached decoding must share the bounded retry budget");
+        assert!(peer.parked_reported.contains("card.md"));
+        let good = SyncMsg::TextDelta { path: "card.md".into(), ops: remote.encode_full(), vv: remote.version_vector(), origin: remote.origin() };
+        peer.apply_and_persist(good, &d);
+        assert_eq!(std::fs::read_to_string(d.join("card.md")).unwrap(), "one\ntwo\n");
+        assert!(!peer.parked_reported.contains("card.md"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_empty_checkout_beside_tomb_is_not_untracked() {
+        let d = dir("empty-checkout-tracked-tomb");
+        let mut peer = TreePeer::new();
+        save_text(&mut peer, &d, "deleted\n");
+        std::fs::remove_file(d.join("card.md")).unwrap();
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(matches!(&peer.detect_missing(&d)[..], [SyncMsg::Delete { .. }]));
+        let card = d.join("card.md");
+        std::fs::write(&card, "").unwrap();
+        assert!(peer.local_changes(&card, &d).is_empty());
+        assert!(peer.text.blocks("card.md"), "an empty save over a tomb is unproven");
+        assert!(peer.syncer.is_tombstoned("card.md"));
+        assert_eq!(std::fs::read(&card).unwrap(), b"", "rejection must not touch the user's file");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn founder_records(d: &Path) -> PathBuf {
+        auth_store::auth_path(d, &BOARD).parent().unwrap().to_path_buf()
+    }
+
+    fn state_hello() -> SyncMsg {
+        SyncMsg::Hello { versions: vec![], lww_versions: vec![] }
+    }
+
+    fn save_text(peer: &mut TreePeer, dir: &Path, text: &str) -> Vec<SyncMsg> {
+        std::fs::write(dir.join("card.md"), text).unwrap();
+        peer.local_changes(&dir.join("card.md"), dir)
+    }
+
+    fn held_text_board(tag: &str, late: &str) -> (TreePeer, PathBuf, TreePeer, PathBuf, TreePeer, PathBuf, [u8; 32]) {
+        let (mut founder, df, mut member, dm, mut revokee, dc) = restricted_board(tag);
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") {
+            let signed = founder.sign_mesh(msg).unwrap();
+            member.authorize_and_apply(wire(&signed), &dm);
+            revokee.authorize_and_apply(signed, &dc);
+        }
+        for msg in save_text(&mut revokee, &dc, late) {
+            member.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &dm);
+        }
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), late);
+        for msg in founder.revoke_device(removed, &df) {
+            member.authorize_and_apply(msg, &dm);
+        }
+        (founder, df, member, dm, revokee, dc, removed)
+    }
+
+    fn hello_round(founder: &mut TreePeer, df: &Path, member: &mut TreePeer, dm: &Path) {
+        let hello = founder.sign_mesh(founder.hello()).unwrap();
+        for msg in member.authorize_and_apply(hello, dm).swarm {
+            for back in founder.authorize_and_apply(msg, df).swarm {
+                member.authorize_and_apply(back, dm);
+            }
+        }
+    }
+
+    fn restart_founder(dir: &Path) -> TreePeer {
+        let mut fresh = restricted_peer(1);
+        fresh.set_board(BOARD);
+        fresh.restore_auth(dir);
+        fresh.recover_auth(dir).unwrap();
+        fresh.seed(dir);
+        fresh
+    }
+
+    fn disk_text_record(dir: &Path) -> DurablePath {
+        let Lookup::Found(record) = recovery::read_record(&record_path(&founder_records(dir), "card.md"), "card.md") else {
+            panic!("expected a checked text record")
+        };
+        record
+    }
+
+    fn assert_text_record(dir: &Path, undo: &[riftpipe_core::recovery::OpSpan]) -> String {
+        let record = disk_text_record(dir);
+        let DurableKind::Text { ops } = record.kind else { panic!("expected live text") };
+        let mut doc = riftpipe_core::text::EgWalkerText::new("proof");
+        assert!(doc.merge(&ops));
+        assert!(doc.contains_op_spans(undo), "the record must retain the original undo IDs");
+        let text = std::fs::read_to_string(dir.join("card.md")).unwrap();
+        assert_eq!(doc.content(), text);
+        text
+    }
+
+    #[test]
+    fn a_revoked_devices_late_text_is_compensated_by_the_revoker() {
+        let (mut founder, df, mut member, dm, _revokee, dc, removed) = held_text_board("prov", "hello evil world\n");
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert_eq!(assert_text_record(&df, &[]), "hello world\n");
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "hello world\n");
+        let state = founder.load_recovery(&df).unwrap();
+        assert!(state.text_intents().is_empty(), "landed compensation leaves no pending entry");
+        assert_eq!(state.cuts()[&removed].cut.paths.len(), 1);
+        drop(founder);
+        let fresh = restart_founder(&df);
+        assert_eq!(fresh.load_recovery(&df).unwrap().cuts(), state.cuts(), "the cut survives restart");
+        for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_retry_keeps_saved_edit() {
+        let (mut founder, df, mut member, dm, _revokee, dc, _) = held_text_board("retry-saved", "world\n");
+        let mut ordinary = Syncer::new("ordinary");
+        for msg in founder.full_state() { ordinary.receive(msg); }
+        founder.text.faults.insert(("card.md".into(), Barrier::Project));
+        founder.apply_and_persist(ordinary.local_text("card.md", "hello world\nteammate\n").unwrap(), &df);
+        assert!(founder.text_busy("card.md"), "the ordinary failed projection is reserved");
+        assert!(!founder.failed_writes.contains("card.md"), "no ordinary byte retry can compete");
+        // A late delta arriving while the path is reserved is deferred, not consumed and cached.
+        founder.text.faults.insert(("card.md".into(), Barrier::Project));
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert!(founder.text.deferred.contains("card.md"));
+        std::fs::write(df.join("card.md"), "hello world\nmy work\n").unwrap();
+        let replies = founder.retry_tick(&df, None);
+        assert!(replies.iter().any(|m| matches!(m, SyncMsg::Resync { path } if path == "card.md")));
+        for msg in replies { member.apply_and_persist(msg, &dm); }
+        founder.text.faults.insert(("card.md".into(), Barrier::WriteIntent));
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert!(founder.text.drafts.contains_key("card.md"));
+        let undo = founder.text.drafts["card.md"].undo().to_vec();
+        assert!(!undo.is_empty());
+        founder.retry_tick(&df, None);
+        let text = assert_text_record(&df, &undo);
+        for part in ["hello world\n", "my work\n", "teammate\n"] { assert!(text.contains(part), "lost {part:?}: {text:?}"); }
+        drop(founder);
+        let fresh = restart_founder(&df);
+        assert!(fresh.load_recovery(&df).unwrap().text_intents().is_empty());
+        assert_eq!(assert_text_record(&df, &undo), text);
+        for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_crash_matrix() {
+        for barrier in [Barrier::Planned, Barrier::Staged, Barrier::Record, Barrier::Ready, Barrier::Projected,
+            Barrier::Visible, Barrier::Finished]
+        {
+            let tag = format!("text-crash-{barrier:?}");
+            let (mut founder, df, mut member, dm, mut revokee, dc, removed) = held_text_board(&tag, "world\n");
+            save_text(&mut member, &dm, "world\nteammate\n");
+            let before = disk_text_record(&df);
+            founder.text.faults.insert(("card.md".into(), Barrier::Planned));
+            hello_round(&mut founder, &df, &mut member, &dm);
+            let planned = founder.load_recovery(&df).unwrap().text_intents()["card.md"].clone();
+            assert!(!planned.undo().is_empty());
+            if barrier != Barrier::Planned {
+                founder.text.faults.insert(("card.md".into(), barrier));
+                assert!(founder.retry_tick(&df, None).is_empty(), "stop must emit nothing: {barrier:?}");
+            }
+            let card = df.join("card.md");
+            let user_base = std::fs::read_to_string(&card).unwrap();
+            if matches!(barrier, Barrier::Planned | Barrier::Staged | Barrier::Record | Barrier::Ready) {
+                assert_eq!(user_base, "hello world\n", "record first, file second");
+            } else {
+                assert!(user_base.contains("teammate"));
+            }
+            if barrier != Barrier::Finished {
+                let mid = founder.load_recovery(&df).unwrap();
+                assert_eq!(mid.text_intents()["card.md"].undo(), planned.undo());
+                assert!(mid.cuts()[&removed].cut.paths.is_empty(), "the cut is not ahead of the file");
+            }
+            assert!(founder.full_state().iter().all(|m| m.path() != Some("card.md")));
+            assert!(matches!(founder.hello(), SyncMsg::Hello { versions, .. } if versions.is_empty()));
+            if matches!(barrier, Barrier::Planned | Barrier::Staged) { assert_eq!(disk_text_record(&df), before); }
+            std::fs::write(&card, format!("{user_base}first save\n")).unwrap();
+            drop(founder);
+
+            let mut fresh = restart_founder(&df);
+            let text = assert_text_record(&df, planned.undo());
+            assert!(text.contains("first save\n") && text.contains("teammate\n"), "{barrier:?}: {text:?}");
+            for msg in save_text(&mut fresh, &df, &format!("{text}second save\n")) {
+                member.apply_and_persist(msg, &dm);
+            }
+            for msg in save_text(&mut revokee, &dc, "world\nmore late\n") { member.apply_and_persist(msg, &dm); }
+            hello_round(&mut fresh, &df, &mut member, &dm);
+            let text = assert_text_record(&df, planned.undo());
+            for part in ["teammate\n", "first save\n", "second save\n"] { assert!(text.contains(part), "{barrier:?}: {text:?}"); }
+            assert_eq!(text.matches("hello ").count(), 1, "a restored span is not authored twice");
+            assert!(!text.contains("more late"));
+            assert!(fresh.load_recovery(&df).unwrap().text_intents().is_empty());
+            for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn recovery_native_record_error_is_scoped_and_missing_redoes_the_plan() {
+        let (mut founder, df, mut member, dm, _revokee, dc, _) = held_text_board("record-error", "world\n");
+        save_text(&mut member, &dm, "world\nteammate\n");
+        let record = record_path(&founder_records(&df), "card.md");
+        founder.text.faults.insert(("card.md".into(), Barrier::WriteRecord));
+        hello_round(&mut founder, &df, &mut member, &dm);
+        let undo = founder.load_recovery(&df).unwrap().text_intents()["card.md"].undo().to_vec();
+        assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let other = member.syncer.local_text("other.md", "another card\n").unwrap();
+        founder.authorize_and_apply(member.sign_mesh(other).unwrap(), &df);
+        assert!(record_path(&founder_records(&df), "other.md").is_file());
+        assert!(founder.apply_and_persist(state_hello(), &df).iter().all(|m| m.path() != Some("card.md")));
+        assert!(founder.apply_and_persist(SyncMsg::Resync { path: "card.md".into() }, &df).is_empty());
+        assert!(founder.sign_mesh(SyncMsg::Resync { path: "card.md".into() }).is_none());
+        drop(founder);
+        let mut fresh = restart_founder(&df);
+        assert!(fresh.text_busy("card.md"));
+        assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "hello world\n");
+        std::fs::remove_dir(&record).unwrap();
+        assert!(fresh.retry_tick(&df, None).iter().any(|m| m.path() == Some("card.md")));
+        assert!(assert_text_record(&df, &undo).contains("teammate\n"));
+        for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_noop_cut_waits_for_exact_sources() {
+        let (mut founder, df, mut member, dm, _revokee, dc, removed) =
+            held_text_board("no-undo", "hello evil world\n");
+        save_text(&mut member, &dm, "hello world\n"); // authorized deletion already hides the late insertion
+        let old = disk_text_record(&df);
+        founder.text.faults.insert(("card.md".into(), Barrier::WriteRecord));
+        hello_round(&mut founder, &df, &mut member, &dm);
+        let state = founder.load_recovery(&df).unwrap();
+        let intent = state.text_intents()["card.md"].clone();
+        assert!(intent.undo().is_empty());
+        assert!(!intent.cut_updates()[&removed].sources.is_empty());
+        assert!(state.cuts()[&removed].cut.paths.is_empty());
+        assert_eq!(disk_text_record(&df), old);
+        assert!(founder.full_state().is_empty());
+        founder.retry_tick(&df, None);
+        assert_eq!(assert_text_record(&df, &intent.cut_updates()[&removed].sources), "hello world\n");
+        assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.contains_key("card.md"));
+        for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_delete_witness_spares_a_recreation() {
+        let (df, dm) = (dir("delete-witness-founder"), dir("delete-witness-member"));
+        let (mut founder, mut member) = (TreePeer::new(), TreePeer::new());
+        for m in save_text(&mut founder, &df, "old origin\n") { member.apply_and_persist(m, &dm); }
+        std::fs::remove_file(dm.join("card.md")).unwrap();
+        assert!(member.detect_missing(&dm).is_empty());
+        founder.text.faults.insert(("card.md".into(), Barrier::Projected));
+        for m in member.detect_missing(&dm) { assert!(founder.apply_and_persist(m, &df).is_empty()); }
+        assert!(founder.text_busy("card.md"));
+        assert!(!df.join("card.md").exists());
+        std::fs::write(df.join("card.md"), "recreated\n").unwrap();
+        drop(founder);
+        let mut fresh = TreePeer::new();
+        fresh.seed(&df);
+        assert_eq!(std::fs::read_to_string(df.join("card.md")).unwrap(), "recreated\n");
+        let mut state = fresh.full_state().into_iter();
+        let restore = state.next().unwrap();
+        assert!(matches!(restore, SyncMsg::Restore { .. }));
+        member.apply_and_persist(restore, &dm);
+        assert!(!dm.join("card.md").exists(), "standalone Restore must not create a file");
+        assert!(!member.syncer.is_tombstoned("card.md"));
+        assert!(matches!(
+            recovery::read_record(&record_path(&dm.join(SYNC_DIR), "card.md"), "card.md"),
+            Lookup::Found(DurablePath { kind: DurableKind::TextReborn { ops, .. }, .. }) if ops.is_empty()
+        ));
+        std::fs::write(dm.join("card.md"), b"").unwrap();
+        assert!(member.local_changes(&dm.join("card.md"), &dm).is_empty());
+        assert!(!member.text.blocks("card.md"), "an empty file after Restore is untracked");
+        member.apply_and_persist(state.next().unwrap(), &dm);
+        assert_eq!(std::fs::read_to_string(dm.join("card.md")).unwrap(), "recreated\n");
+        for d in [&df, &dm] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_confirmed_absence_precedes_recreation() {
+        for recreated in ["original\n", "different bytes\n"] {
+            let d = dir("recreation-after-confirmed-stat");
+            let path = "card.md";
+            let card = d.join(path);
+            let mut peer = TreePeer::new();
+            let original = text_origin(&save_text(&mut peer, &d, "original\n"), path).unwrap();
+            std::fs::remove_file(&card).unwrap();
+            assert!(peer.detect_missing(&d).is_empty());
+            assert!(recovery::file_missing(&card), "the second stat confirms removal");
+            std::fs::write(&card, recreated).unwrap();
+            let replies = peer.confirm_text_removal(&d, path);
+            assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "must record the confirmed deletion before treating the file as a recreation");
+            assert_ne!(text_origin(&replies, path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), recreated);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_native_restore_unblocks_empty_checkout_over_tomb() {
+        for pending_delete in [false, true] {
+            let d = dir("restore-over-empty-checkout");
+            let card = d.join("card.md");
+            let path = "card.md";
+            let mut peer = TreePeer::new();
+            save_text(&mut peer, &d, "old text\n");
+            std::fs::remove_file(&card).unwrap();
+            assert!(peer.detect_missing(&d).is_empty());
+            let ids = if pending_delete {
+                peer.text.faults.insert((path.into(), Barrier::WriteRecord));
+                assert!(peer.detect_missing(&d).is_empty());
+                let state = peer.load_recovery(&d).unwrap();
+                let DurableKind::Deleted { tomb, .. } = &state.text_intents()[path].initial().kind else {
+                    panic!("expected pending Delete");
+                };
+                tomb.ids.clone()
+            } else {
+                let [SyncMsg::Delete { ids, .. }] = &peer.detect_missing(&d)[..] else { panic!("expected Delete") };
+                ids.clone()
+            };
+            std::fs::write(&card, b"").unwrap();
+            if !pending_delete {
+                assert!(peer.local_changes(&card, &d).is_empty());
+                assert!(peer.text.blocks(path));
+                peer.apply_and_persist(SyncMsg::Restore { path: path.into(), ids: Vec::new() }, &d);
+                assert!(peer.syncer.is_tombstoned(path), "invalid Restore must not clear the tomb");
+                assert!(peer.text.blocks(path));
+            }
+            peer.text.faults.insert((path.into(), Barrier::Project));
+            peer.apply_and_persist(SyncMsg::Restore { path: path.into(), ids }, &d);
+            assert!(!peer.syncer.is_tombstoned(path), "valid Restore must clear the tomb without admitting the empty save");
+            assert!(!peer.text.blocks(path));
+            assert!(peer.text.faults.remove(&(path.into(), Barrier::Project)), "metadata must not project the checkout");
+            assert_eq!(peer.text_observation(&d, path).unwrap().1, VisibleBase::EmptyUntracked);
+            assert_eq!(std::fs::read(&card).unwrap(), b"");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_native_two_rebirths_converge_on_newest_without_deletes() {
+        let writer_dir = dir("two-rebirths-writer");
+        let peer_dir = dir("two-rebirths-peer");
+        let mut writer = TreePeer::new();
+        let mut peer = TreePeer::new();
+        let path = "card.md";
+        for msg in save_text(&mut writer, &writer_dir, "original\n") {
+            peer.apply_and_persist(msg, &peer_dir);
+        }
+        assert_eq!(std::fs::read_to_string(peer_dir.join(path)).unwrap(), "original\n");
+
+        let mut generations = Vec::new();
+        for text in ["first recreation\n", "second recreation\n"] {
+            std::fs::remove_file(writer_dir.join(path)).unwrap();
+            assert!(writer.detect_missing(&writer_dir).is_empty());
+            let deletes = writer.detect_missing(&writer_dir);
+            assert!(matches!(&deletes[..], [SyncMsg::Delete { path: p, .. }] if p == path));
+            assert_ne!(std::fs::read_to_string(peer_dir.join(path)).unwrap(), text);
+            // The peer receives the recreation but neither of the two Deletes.
+            let recreated = save_text(&mut writer, &writer_dir, text);
+            let (agent, _) = text_origin(&recreated, path).unwrap();
+            // Ignore the random intent ID so a reset counter cannot pass by chance.
+            generations.push(agent.rsplit_once('-').unwrap().0.to_owned());
+            for msg in recreated {
+                peer.apply_and_persist(msg, &peer_dir);
+            }
+            assert_eq!(std::fs::read_to_string(peer_dir.join(path)).unwrap(), text);
+        }
+        assert!(generations[0] < generations[1], "both recreations must advance the same session counter");
+        std::fs::remove_dir_all(writer_dir).unwrap();
+        std::fs::remove_dir_all(peer_dir).unwrap();
+    }
+    #[test]
+    fn recovery_native_confirmed_delete_reobserves_same_byte_recreation() {
+        let d = dir("confirmed-delete-recreation");
+        let card = d.join("card.md");
+        let path = "card.md";
+        let mut peer = TreePeer::new();
+        let original = text_origin(&save_text(&mut peer, &d, "same text\n"), path).unwrap();
+        std::fs::remove_file(&card).unwrap();
+        assert!(peer.detect_missing(&d).is_empty());
+        peer.text.faults.insert((path.into(), Barrier::WriteRecord));
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(peer.text_busy(path));
+
+        std::fs::write(&card, "same text\n").unwrap();
+        peer.text.faults.insert((path.into(), Barrier::Planned));
+        assert!(peer.retry_tick(&d, None).is_empty(), "hold publication during the recreation intent");
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "same text\n");
+        assert!(matches!(
+            recovery::read_record(&record_path(&d.join(SYNC_DIR), path), path),
+            Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })
+        ));
+        assert!(peer.full_state().is_empty());
+        let replies = peer.retry_tick(&d, None);
+        assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })));
+        assert_ne!(text_origin(&replies, path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "same text\n");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_failed_transition_does_not_leak_into_another_path_commit() {
+        let d = dir("journal-path-isolation");
+        let mut old = TreePeer::new();
+        for path in ["a.md", "b.md"] {
+            let full = d.join(path);
+            std::fs::write(&full, path).unwrap();
+            old.local_changes(&full, &d);
+            std::fs::remove_file(full).unwrap();
+        }
+        let before = old.syncer.durable("a.md").unwrap();
+        drop(old);
+        let mut fresh = TreePeer::new();
+        // Startup checks absent records in path order. The second path succeeds in the
+        // same startup pass without accidentally saving the first path's failed plan.
+        fresh.text.faults.insert(("a.md".into(), Barrier::WriteIntent));
+        fresh.seed(&d);
+        assert!(fresh.text_busy("a.md"));
+        assert!(fresh.load_recovery(&d).unwrap().text_intents().is_empty());
+        assert_eq!(recovery::read_record(&record_path(&fresh.records_dir(&d), "a.md"), "a.md"), Lookup::Found(before));
+        assert!(matches!(&fresh.full_state()[..], [SyncMsg::Delete { path, .. }] if path == "b.md"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_unknown_journal_suppresses_text_until_rescan() {
+        let d = dir("unknown-journal");
+        let mut founder = TreePeer::new();
+        save_text(&mut founder, &d, "before\n");
+        let path = founder.records_dir(&d).join(recovery::RECOVERY_FILE);
+        let good = std::fs::read(&path).unwrap();
+        drop(founder);
+        std::fs::write(&path, "unreadable journal").unwrap();
+        std::fs::write(d.join("card.md"), "offline edit\n").unwrap();
+        std::fs::write(d.join("other.bin"), "ordinary content").unwrap();
+        let mut fresh = TreePeer::new();
+        fresh.seed(&d);
+        assert!(fresh.text.unknown);
+        assert_eq!(fresh.full_state().iter().filter_map(SyncMsg::path).collect::<Vec<_>>(), vec!["other.bin"]);
+        std::fs::write(&path, good).unwrap();
+        assert!(fresh.periodic(&d).iter().any(|m| m.path() == Some("card.md")));
+        assert!(!fresh.text.unknown);
+        assert_eq!(std::fs::read_to_string(d.join("card.md")).unwrap(), "offline edit\n");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn regranting_clears_only_the_cut_and_new_writes_are_untouched() {
+        let (mut founder, df, mut member, dm, mut revokee, dc, removed) = held_text_board("regrant-late", "hello evil world\n");
+        founder.text.faults.insert(("card.md".into(), Barrier::Ready));
+        hello_round(&mut founder, &df, &mut member, &dm);
+        let intent = founder.load_recovery(&df).unwrap().text_intents()["card.md"].clone();
+        for m in founder.grant_device(removed, &df) { member.authorize_and_apply(m, &dm); }
+        let state = founder.load_recovery(&df).unwrap();
+        assert!(state.cuts().is_empty(), "the durable re-grant dropped the cut");
+        assert_eq!(state.text_intents()["card.md"], intent, "durable redo is not discarded");
+        for m in founder.retry_tick(&df, None) { member.apply_and_persist(m, &dm); }
+        for m in save_text(&mut revokee, &dc, "hello evil world\nmore\n") { member.apply_and_persist(m, &dm); }
+        hello_round(&mut founder, &df, &mut member, &dm);
+        assert_eq!(assert_text_record(&df, intent.undo()), "hello world\nmore\n");
+        for d in [&df, &dm, &dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn only_one_process_per_dir_compensates() {
+        let d = dir("recovery-lock");
+        let mut a = restricted_peer(1);
+        a.set_board(BOARD);
+        a.recover_auth(&d).unwrap();
+        let mut b = restricted_peer(1);
+        b.set_board([0x44; 32]);
+        assert!(b.recover_auth(&d).is_err(), "the directory lock also covers a different topic");
+        drop(a);
+        b.recover_auth(&d).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_ambiguous_finish_then_revoke_blocks_namespace_switch() {
+        let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("ambiguous-finish-then-revoke");
+        let path = "card.md";
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+        founder.text.faults.insert((path.into(), Barrier::Finished));
+        for msg in save_text(&mut revokee, &dc, "world\n") {
+            founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+        }
+        let state = founder.load_recovery(&df).unwrap();
+        assert!(state.text_intents().is_empty() && state.cuts().is_empty());
+        assert_eq!(std::fs::read_to_string(df.join(path)).unwrap(), "world\n");
+        assert!(founder.text_busy(path));
+        assert!(!founder.revoke_device(removed, &df).is_empty());
+        assert!(founder.load_recovery(&df).unwrap().cuts()[&removed].cut.paths.is_empty());
+        drop(founder);
+        let mut link = TreePeer::new();
+        let error = link.lock_recovery_namespace(&df).expect_err("unimported Finish must survive the later revoke");
+        assert!(error.to_string().contains(path));
+        drop(link);
+        let fresh = restart_founder(&df);
+        assert_eq!(assert_text_record(&df, &[]), "hello world\n");
+        drop(fresh);
+        for d in [df, dm, dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_undurable_regrant_keeps_reconciliation_pending() {
+        let (mut founder, df, _member, dm, mut revokee, dc) = restricted_board("undurable-regrant");
+        let path = "card.md";
+        let removed = revokee.device_id().unwrap();
+        for msg in save_text(&mut founder, &df, "hello world\n") { revokee.apply_and_persist(msg, &dc); }
+        founder.text.faults.insert((path.into(), Barrier::Ready));
+        for msg in save_text(&mut revokee, &dc, "world\n") {
+            founder.authorize_and_apply(revokee.sign_mesh(msg).unwrap(), &df);
+        }
+        assert!(!founder.revoke_device(removed, &df).is_empty());
+        founder.text.faults.insert((path.into(), Barrier::Finished));
+        assert!(founder.retry_tick(&df, None).is_empty());
+        let auth = auth_store::auth_path(&df, &BOARD);
+        let backup = auth.with_extension("backup");
+        std::fs::rename(&auth, &backup).unwrap();
+        std::fs::create_dir(&auth).unwrap();
+        founder.grant_device(removed, &df);
+        assert!(founder.trust.is_authorized(&removed) && founder.auth_save_failing);
+        assert!(founder.load_recovery(&df).unwrap().cuts().contains_key(&removed));
+        founder.text.faults.insert((path.into(), Barrier::WriteIntent));
+        assert!(founder.retry_tick(&df, None).is_empty(), "a volatile grant must not release the late bytes");
+        std::fs::remove_dir(&auth).unwrap();
+        std::fs::rename(backup, auth).unwrap();
+        drop(founder);
+        let mut link = TreePeer::new();
+        assert!(link.lock_recovery_namespace(&df).is_err(), "a volatile grant must not clear the durable hold");
+        drop(link);
+        let fresh = restart_founder(&df);
+        assert_eq!(assert_text_record(&df, &[]), "hello world\n");
+        drop(fresh);
+        for d in [df, dm, dc] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_folder_workspace_refuses_pending_tree_namespace() {
+        use crate::sync::{manifest::Manifest, workspace::Workspace};
+        let d = dir("pending-tree-folder-switch");
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        mesh.lock_recovery_namespace(&d).unwrap();
+        mesh.text.faults.insert(("card.md".into(), Barrier::Projected));
+        assert!(save_text(&mut mesh, &d, "projected\n").is_empty());
+        drop(mesh);
+        let error = Workspace::new(&d, Manifest::default(), false).err().expect("folder open must refuse a pending tree journal");
+        assert!(error.to_string().contains("card.md"));
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        mesh.lock_recovery_namespace(&d).unwrap();
+        mesh.seed(&d);
+        drop(mesh);
+        let workspace = Workspace::new(&d, Manifest::default(), false).unwrap();
+        assert!(TreePeer::new().lock_recovery_namespace(&d).is_err(), "the folder session keeps the shared lock");
+        drop(workspace);
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_busy_confirmed_absence_precedes_recreation() {
+        let d = dir("busy-recreation-after-confirmed-stat");
+        let remote_dir = dir("busy-recreation-remote");
+        let path = "card.md";
+        let card = d.join(path);
+        let mut peer = TreePeer::new();
+        let mut remote = TreePeer::new();
+        let first = save_text(&mut peer, &d, "original\n");
+        let original = text_origin(&first, path).unwrap();
+        for msg in first { remote.apply_and_persist(msg, &remote_dir); }
+        peer.text.faults.insert((path.into(), Barrier::Projected));
+        for msg in save_text(&mut remote, &remote_dir, "projected\n") {
+            peer.apply_and_persist(msg, &d);
+        }
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "projected\n");
+        assert!(peer.text_busy(path));
+        std::fs::remove_file(&card).unwrap();
+        assert!(peer.retry_tick(&d, None).is_empty());
+        assert!(peer.load_recovery(&d).unwrap().text_intents().is_empty(), "exact redo finished");
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(peer.detect_missing(&d).is_empty());
+        assert!(peer.text.confirmed_missing.contains(path));
+        std::fs::write(&card, "projected\n").unwrap();
+        let replies = peer.retry_tick(&d, None);
+        assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })), "busy recovery must commit the confirmed deletion before recreation");
+        assert_ne!(text_origin(&replies, path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), "projected\n");
+        for d in [d, remote_dir] { std::fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_corrupt_namespace_requires_repair_or_clean_checkout() {
+        let d = dir("corrupt-namespace-switch");
+        let ns = d.join(SYNC_DIR);
+        std::fs::create_dir_all(&ns).unwrap();
+        std::fs::write(ns.join(recovery::RECOVERY_FILE), b"not a journal").unwrap();
+        let mut mesh = restricted_peer(1);
+        mesh.set_board(BOARD);
+        let error = mesh.lock_recovery_namespace(&d).unwrap_err().to_string();
+        assert!(error.contains("unreadable") && error.contains("verified backup") && error.contains("clean checkout"), "{error}");
+        assert!(!error.contains("resume"), "a corrupt journal cannot be resumed: {error}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_absence_during_stalled_first_create_is_not_a_delete() {
+        let d = dir("stalled-first-create");
+        let remote_dir = dir("stalled-first-create-remote");
+        let path = "card.md";
+        let mut peer = TreePeer::new();
+        let mut remote = TreePeer::new();
+        let create = save_text(&mut remote, &remote_dir, "first checkout\n");
+        let original = text_origin(&create, path).unwrap();
+        peer.text.faults.insert((path.into(), Barrier::Project));
+        for msg in create { peer.apply_and_persist(msg, &d); }
+        assert!(peer.text_busy(path) && !d.join(path).exists());
+        assert!(peer.detect_missing_in(&d, true).is_empty());
+        assert!(peer.detect_missing_in(&d, true).is_empty());
+        assert!(peer.text.confirmed_missing.contains(path));
+        peer.retry_tick(&d, None);
+        assert_eq!(std::fs::read_to_string(d.join(path)).unwrap(), "first checkout\n");
+        assert_eq!(text_origin(&peer.full_state(), path).unwrap(), original,
+            "a stalled first create must retain the remote origin after two misses");
+        for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_native_identical_recreation_after_stalled_first_projection_rebirths() {
+        for barrier in [Barrier::Projected, Barrier::Finish] {
+            let d = dir("stalled-first-projection");
+            let remote_dir = dir("stalled-first-projection-remote");
+            let path = "card.md";
+            let card = d.join(path);
+            let body = "first checkout\n";
+            let mut peer = TreePeer::new();
+            let mut remote = TreePeer::new();
+            let create = save_text(&mut remote, &remote_dir, body);
+            let original = text_origin(&create, path).unwrap();
+            peer.text.faults.insert((path.into(), barrier));
+            for msg in create { peer.apply_and_persist(msg, &d); }
+            assert!(peer.text_busy(path) && !peer.seen.contains_key(path));
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), body);
+            std::fs::remove_file(&card).unwrap();
+            assert!(peer.detect_missing_in(&d, true).is_empty());
+            assert!(peer.detect_missing_in(&d, true).is_empty());
+            std::fs::write(&card, body).unwrap();
+            let replies = peer.retry_tick(&d, None);
+            assert!(matches!(replies.first(), Some(SyncMsg::Restore { .. })),
+                "a projected checkout existed before the confirmed delete: {barrier:?}");
+            assert_ne!(text_origin(&replies, path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), body);
+            for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn recovery_native_observes_editor_save_after_projection_hold() {
+        let d = dir("editor-save-after-hold");
+        let remote_dir = dir("editor-save-after-hold-remote");
+        let mut peer = TreePeer::new();
+        let mut remote = TreePeer::new();
+        for msg in save_text(&mut peer, &d, "alpha\nmiddle\nomega\n") {
+            remote.apply_and_persist(msg, &remote_dir);
+        }
+        peer.text.save_after_projection_hold = Some("alpha\nmiddle\nOMEGA\n".into());
+        for msg in save_text(&mut remote, &remote_dir, "ALPHA\nmiddle\nomega\n") {
+            peer.apply_and_persist(msg, &d);
+        }
+        assert_eq!(std::fs::read_to_string(d.join("card.md")).unwrap(), "ALPHA\nmiddle\nOMEGA\n",
+            "the rename save during projection preflight must be observed, not overwritten");
+        for dir in [d, remote_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_unreadable_subtree_does_not_hold_reconciled_card() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let unreadable = d.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::read_dir(&unreadable).is_err());
+        let fresh = restart_founder(&d);
+        let held = fresh.text.blocks("card.md");
+        let published = fresh.full_state().iter().any(|msg| msg.path() == Some("card.md"));
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        assert!(!held && published, "an unrelated unreadable directory must not hold the reconciled card");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn legacy_inode_holds(pending: bool, dev: u64, ino: u64) -> [Vec<u8>; 2] {
+        use std::collections::{BTreeMap, BTreeSet};
+        let v2 = BTreeMap::from([("card.md", (pending, BTreeSet::from([(dev, ino)])))]);
+        let v3 = BTreeMap::from([("card.md", (pending, BTreeSet::from([(dev, ino, Some((0u64, 0i64, 0i64)))])))]);
+        [
+            postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v2", v2)).unwrap(),
+            postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v3", v3)).unwrap(),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_legacy_resolved_inode_holds_are_released_at_startup() {
+        use std::os::unix::fs::MetadataExt;
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let fresh = restart_founder(&d);
+        let hold_file = fresh.records_dir(&d).join("cut-reconciliation.bin");
+        drop(fresh);
+        let alias = d.join("preview.bin");
+        std::fs::write(&alias, b"local preview\n").unwrap();
+        let meta = std::fs::metadata(&alias).unwrap();
+        for legacy in legacy_inode_holds(false, meta.dev(), meta.ino()) {
+            std::fs::write(&hold_file, legacy).unwrap();
+            TreePeer::new().lock_recovery_namespace(&d).unwrap();
+            let fresh = restart_founder(&d);
+            assert!(!hold_file.exists(), "a resolved legacy marker must be released at startup");
+            assert!(fresh.full_state().iter().any(|msg| msg.path() == Some("preview.bin")));
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_pending_legacy_inode_holds_migrate_without_releasing_card() {
+        use std::collections::BTreeSet;
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let hold_file = founder_records(&d).join("cut-reconciliation.bin");
+        let path = "card.md";
+        let expected = postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v1", BTreeSet::from([path]))).unwrap();
+        let switch_error = || TreePeer::new().lock_recovery_namespace(&d).unwrap_err().to_string();
+        for legacy in legacy_inode_holds(true, 1, 2) {
+            std::fs::write(&hold_file, &legacy).unwrap();
+            assert!(switch_error().contains("pending paths: card.md"));
+            assert_eq!(std::fs::read(&hold_file).unwrap(), legacy, "a namespace switch may not migrate another board");
+
+            let mut fresh = restricted_peer(1);
+            fresh.set_board(BOARD);
+            fresh.restore_auth(&d);
+            fresh.recover_auth(&d).unwrap();
+            assert!(fresh.text_state(&d).unwrap().text_intents().is_empty(), "only the marker reserves this card");
+            assert_eq!(std::fs::read(&hold_file).unwrap(), expected);
+            assert!(fresh.text_busy(path) && fresh.text.blocks(path));
+            drop(fresh);
+            assert!(switch_error().contains("pending paths: card.md"));
+        }
+        let fresh = restart_founder(&d);
+        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
+        assert!(!fresh.text.blocks(path) && !hold_file.exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_truncate_save_to_hard_link_is_local_authorship() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let card = d.join("card.md");
+        let alias = d.join("preview.bin");
+        let edited = "world\nfirst save\n";
+        std::fs::hard_link(&card, &alias).unwrap();
+        std::fs::write(&card, edited).unwrap(); // ordinary truncate-save changes both names
+        for _ in 0..2 {
+            let fresh = restart_founder(&d);
+            assert_eq!(assert_text_record(&d, &[]), "hello world\nfirst save\n");
+            assert_eq!(std::fs::read_to_string(&alias).unwrap(), edited);
+            assert!(fresh.full_state().iter().any(|msg| matches!(msg,
+                SyncMsg::Lww { path, bytes, .. } if path == "preview.bin" && bytes == edited.as_bytes()
+            )), "the user's distinct name is an ordinary LWW file");
+            assert!(!fresh.records_dir(&d).join("cut-reconciliation.bin").exists());
+        }
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_hard_linked_row_keeps_field_tombstones_during_recovery() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let preview = d.join("preview.bin");
+        std::fs::hard_link(d.join("card.md"), &preview).unwrap();
+        let mut before = restart_founder(&d);
+        write_row(&d, "keep = 1\nremoved = 2\n");
+        before.local_changes(&d.join(ROW_P), &d);
+        write_row(&d, "keep = 1\n");
+        before.local_changes(&d.join(ROW_P), &d);
+        let fields = record_fields(&before.full_state(), ROW_P);
+        assert!(fields.iter().any(|(name, field)| name == "removed" && field.value.is_none()));
+        std::fs::hard_link(d.join(ROW_P), d.join("row-copy.bin")).unwrap();
+        drop(before);
+        let mut fresh = restart_founder(&d);
+        std::fs::remove_file(preview).unwrap();
+        fresh.request_rescan();
+        fresh.periodic(&d);
+        assert_eq!(record_fields(&fresh.full_state(), ROW_P), fields, "same field clocks and tombstone");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_raw_link_does_not_drop_updates_to_user_hard_links() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        std::fs::hard_link(d.join("card.md"), d.join("preview.bin")).unwrap();
+        let mut peer = restart_founder(&d);
+        let path = "other.bin".to_owned();
+        peer.apply_and_persist(SyncMsg::Lww { path: path.clone(), version: 1, bytes: b"old".to_vec() }, &d);
+        std::fs::hard_link(d.join(&path), d.join("other-copy.bin")).unwrap();
+        peer.apply_and_persist(SyncMsg::Lww { path: path.clone(), version: 2, bytes: b"new".to_vec() }, &d);
+        assert_eq!(std::fs::read(d.join(&path)).unwrap(), b"new", "no reconnect or resync required");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_unreadable_canonical_path_stays_held_and_requests_raw_resync() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("unreadable-canonical-card");
+        let path = "cards/card.md";
+        let mut peer = TreePeer::new();
+        let mut remote = Syncer::new("remote");
+        peer.apply_and_persist(remote.local_text(path, "one\n").unwrap(), &d);
+        peer.text.faults.insert((path.into(), Barrier::Finish));
+        peer.apply_and_persist(remote.local_text(path, "one\ntwo\n").unwrap(), &d);
+        assert!(peer.text_busy(path));
+        let parent = d.join("cards");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::metadata(d.join(path)).is_err());
+        let published = peer.full_state().iter().any(|msg| msg.path() == Some(path));
+        peer.apply_and_persist(remote.local_text(path, "one\ntwo\nthree\n").unwrap(), &d);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!published, "an unreadable canonical path still has a checked name reservation");
+        let resync = peer.retry_tick(&d, None).into_iter().find(|msg| matches!(msg,
+            SyncMsg::Resync { path: name } if name == path
+        )).expect("a raw link must request the deferred update when canonical redo completes");
+        for msg in remote.receive(resync).replies { peer.apply_and_persist(msg, &d); }
+        assert_eq!(std::fs::read_to_string(d.join(path)).unwrap(), "one\ntwo\nthree\n");
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

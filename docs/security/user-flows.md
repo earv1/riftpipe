@@ -126,7 +126,12 @@ epoch on.
 Caveats (inherent to an offline-first distributed system): write-revoke is
 eventually-consistent — a partitioned peer keeps accepting the revoked key until
 the revoke reaches it, and writes already accepted stay in history; and past
-content the revoked party already decrypted can't be clawed back.
+content the revoked party already decrypted can't be clawed back. Late **text**
+edits the removed device made before a member saw the revoke are undone by the
+Admin device that removed it — measured against that device's own view, so
+**sync before removing a device**: its edits the removing device hasn't received
+yet are undone too, even ones made before the removal (SECURITY.md, "Late edits
+from a revoked device").
 
 ## How the flows relate
 

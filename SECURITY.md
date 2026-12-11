@@ -11,9 +11,9 @@ via `npm run diagrams` — edit the model, not the images.
 
 ## TL;DR
 
-- **The share link is a bearer capability.** Anyone who has the URL can join a
-  board, read everything, and write anything. There are no accounts, roles, or
-  per-person access.
+- **The share link is a bearer capability.** It grants full read and write
+  access on an unclaimed board. On a claimed board, the Admin chooses what
+  the link alone grants; membership is per device.
 - **But only link-holders can find or read a board.** The gossip topic is
   `H(secret)` and every message is AEAD-sealed with a key derived from the same
   secret — so a stranger who only learns the host's public key (or a node storing
@@ -25,9 +25,11 @@ via `npm run diagrams` — edit the model, not the images.
   that needs **signing** (below), which isn't built yet.
 - **Restricted (claimed) boards seal content under a rotating epoch key.** Each
   approved device gets the key wrapped to its own encryption key; removing a
-  device rotates to a new epoch wrapped only to those remaining, so the removed
-  device decrypts nothing from then on (`PROTOCOL_VERSION` 4). **Open boards are
-  unchanged:** an unclaimed board is still Editor-by-link — the link is full
+  device rotates to a new epoch wrapped only to those remaining. The removed
+  device cannot decrypt new Restricted content sealed under that epoch
+  (`PROTOCOL_VERSION` 4); it still has any access the link grants in Viewer or
+  Editor mode. **Open boards are unchanged:** an unclaimed board is still
+  Editor-by-link — the link is full
   read + write access, and removing one person there still means minting a new
   board (new secret ⇒ new link) and re-sharing with everyone else.
 - **A claimed board has a general-access dial** (`PROTOCOL_VERSION` 7):
@@ -36,8 +38,8 @@ via `npm run diagrams` — edit the model, not the images.
   `TrustEntry::Access`, set from the kanban's Share → General access, with
   `connect --accept --access <mode>`, or live with `riftpipe access <dir> <mode>`.
 
-If a board is sensitive, treat the URL like a password: possession is full access,
-and anyone you share it with is fully trusted until signing lands.
+If a board is sensitive, treat the URL like a password. In Editor mode,
+anyone you share it with can read and write the board.
 
 ## Today: sealed to link-holders
 
@@ -255,13 +257,26 @@ rotates.
 - **What a revoked device sees.** It stays a gossip member — it still opens
   `Presence`/`Version`/the trust log (including its own `Revoke`)/`Request`s/
   `Epoch` announces, so it learns device ids and how many devices are wrapped
-  in, but not the keys. Every content message sealed under the new epoch fails
-  to open (native logs `[epoch] no key for epoch N — this device is not
-  wrapped in`; the browser reports `canRead: false`), and every peer that has
-  seen the revoke rejects its writes. A write it made before a peer saw the
-  revoke can survive: that peer accepts it, and later re-sends it under its own
-  signature (content isn't tagged with its original author), so it reaches
-  peers that had already revoked it. It keeps whatever it already decrypted. During the
+  in, but not the new epoch key. On a Restricted board, content sealed under
+  the new epoch fails to open (native logs `[epoch] no key for epoch N — this
+  device is not wrapped in`; the browser reports `canRead: false`). Peers that
+  have seen the revoke reject its writes in Restricted and Viewer modes. With
+  the link it still reads in Viewer mode, or reads and writes in Editor mode.
+  A **text** edit it made after the revoke but that reached a member before
+  the member saw the revoke is accepted there and re-sent under the member's
+  signature. Each text op still names its author
+  device: the CRDT agent is `d<device tag>.<session>`. The Admin device that
+  signed the revoke took a snapshot of the revoked device's ops it already
+  held. When a later op from that device reaches it, it normally undoes it
+  with an ordinary edit (late insertions deleted, late deletions restored),
+  and that edit then reaches everyone; the caveats under "Late edits from a
+  revoked device" below list where it falls short. "Later" means later than
+  the revoker's own view, not later than the revoke: an edit the revoked
+  device made *before* the revoke, but that the revoker hadn't received yet,
+  is undone too. Until the revoker next syncs, late edits stay visible on the
+  peers that took them in. Not covered yet: LWW files,
+  `row.toml` records, `.wal` logs, images and file deletes, which a member can
+  still re-send without the author. It keeps whatever it already decrypted. During the
   propagation window, a remaining member that hasn't yet seen the revoke
   still seals under the old epoch, which the revoked device can still read —
   inherent to eventual consistency, not a bug. A member that has seen the
@@ -269,11 +284,85 @@ rotates.
   epoch that still wraps a revoked device) and sends them once the new epoch
   arrives.
 - **Deletes are content.** A tree/mesh `Delete` (and its `Restore`) travels
-  inside `SignedSync`/`Sealed` exactly like a write, so it is signed, sealed
-  under the epoch and trust-gated: an authorized device's delete lands, a
-  removed (or never-granted) device's delete is rejected everywhere, and its
+  inside `SignedSync`/`Sealed` exactly like a write. On a Restricted board it
+  is signed, sealed under the epoch and trust-gated: an authorized device's
+  delete lands, a removed (or never-granted) device's delete is rejected
+  everywhere, and its
   removal stays local to that device (`e2e/delete-claimed.mjs`,
   `run-restricted-mesh.sh`).
+
+### Late edits from a revoked device (provenance, phase 1)
+
+- **Stops:** an honest-but-revoked device, meaning a removed member or a lost
+  device that keeps editing offline through the normal app.
+- **Does not stop:** a malicious holder of the revoked key. Agent names aren't
+  signed per op, so during the propagation window it can label ops with
+  another device's agent name, and those survive. A revoked device running a
+  build older than this change uses random agent names and isn't covered.
+- **Who compensates:** only the device that signed the revoke. Natively, the
+  board writer holds `.riftpipe-sync/<hex topic>/late.lock` and stores the
+  snapshot in `recovery.bin` in the same directory. In the browser the snapshot
+  lives in IndexedDB (`riftpipe-recovery-v2`, `boards` store, keyed by topic).
+  One tab holds a board's compensator Web Lock to plan new undos. Any current
+  tab can finish a saved undo under the separate, short-lived operation lock.
+  Re-granting the device drops the snapshot; it does not cancel a saved undo.
+- **If that device is gone for good:** another Admin re-revokes from a CLI
+  device, `riftpipe revoke <dir> <device id>`. That device takes over from its
+  own current view: late edits it already holds stay. Don't re-revoke while
+  the original revoker is still in use, because both would then restore late
+  deletions (duplicated text).
+- **Sync before you revoke.** The snapshot is the revoking device's view at
+  the moment of the revoke. Every op of the revoked device it doesn't hold yet
+  counts as late — including edits made well before the revoke that every
+  other member already has. Revoking from a device (or tab) that was offline
+  for a week undoes everything the revoked device wrote that week, on every
+  member. Open the board and let it sync first. The kanban member list warns
+  while the browser isn't connected to any peer; being connected doesn't
+  prove a sync round has finished, and the snapshot isn't delayed until one
+  has (that needs the revoke to wait on anti-entropy state it doesn't see).
+- **Crash and storage recovery.** The revoking device first stores the signed
+  removal and its text snapshot as one recoverable intent. If it cannot store
+  that intent, it does not send the removal. For an undo, it stores the exact
+  CRDT operations and the version of the file that was visible before the
+  write. It verifies that the new record contains those operations before
+  replacing the file or publishing the undo. A restart or browser tab takeover
+  resumes the same intent, rather than inventing edits from matching file
+  bytes. While a known card is blocked, its uncommitted state is left out of
+  sync; an unreadable recovery store pauses managed text recovery for the
+  board. A saved edit is based on the last version that was visible, not on an
+  unseen merge. If storage cannot establish that version, recovery waits
+  rather than overwriting the file; a browser save can report an error instead
+  of claiming it was saved. Browser tabs serialize recovery changes. This does
+  not protect against deleted or rolled-back local storage or an external
+  native writer racing the final file replacement.
+- **Native recovery scope.** Recovery guarantees cover the board's canonical
+  paths and its own staging files; content the local user duplicates under
+  another name (`cp`, hard link, rename) is local authorship, as on main.
+- **Pair mode.** The recovery protocol above is for the board mesh, not
+  WebRTC pair sync. Pair writes to shared browser storage are fenced against
+  mesh recovery; a failed inbound pair projection can still need another
+  sync, as before.
+
+#### Caveats (phase 1)
+
+- **A concurrent honest delete can be undone.** If an honest member and the
+  revoked device delete the same characters concurrently, the revoker treats
+  whichever delete comes first in its own history as the real one. When that
+  is the revoked device's, the text comes back although the honest member
+  deleted it too; the member has to delete it again.
+- **A re-grant by another Admin can arrive too late.** The revoker drops its
+  snapshot only when its own trust log shows the device authorized again. If
+  another Admin re-grants the device while the revoker is offline, and the
+  device's new writes reach the revoker (relayed by a member) before the
+  `Grant` entry does, those writes are undone everywhere, and dropping the
+  snapshot afterwards doesn't bring them back.
+- **The signing tab records its own view.** Another tab on this device can
+  finish a saved undo; only the tab holding the compensator lock plans new
+  ones. Until that tab sees the affected text, the late changes may remain
+  visible.
+- **Equal characters.** The compensating edit is built from the characters
+  themselves (not a text diff), so of two equal adjacent characters it removes
+  the late one.
 
 ## General access (protocol v7)
 
@@ -520,13 +609,13 @@ same board. None of it ever syncs (dot-paths are machine-local):
     a raw epoch key**. Wraps are ciphertext to each recipient, and this device
     re-opens its own with its `.device` seed, the same as the browser's
     `riftpipe:epochs:<topic>`.
-  - It is mode `0600`, written atomically (tmp file, fsync, rename, then
-    fsync of the dir) and read-union-write, and saved before the change is
-    broadcast. A revoke is written to it **before** it is applied: if that
-    write fails the revoke is aborted (nothing applied or sent) and reported,
-    and other failed saves are retried every second. A restricted host saves
-    its genesis and `--grant`s before going online, so a first run killed
-    while going online can still be resumed.
+  - It is mode `0600`, updated by read-union-write, with a synced temporary
+    file, atomic rename, and checked parent-directory sync before publication.
+    A local revoke and its cut are stored together in `recovery.bin` **before**
+    `auth.state` is changed. If the auth save fails after that, recovery retries
+    the same signed revoke before resuming trust and sync effects. A restricted
+    host saves its genesis and `--grant`s before going online, so an interrupted
+    first run can still be resumed.
   - Rollback: the item count only grows, and a restricted host records it in
     `.riftpipe-host` after each save. On resume a state with fewer items than
     that mark (an older copy of `auth.state`, e.g. restored to undo a live
@@ -547,6 +636,15 @@ same board. None of it ever syncs (dot-paths are machine-local):
     host refuses to resume; a joiner ignores it and relearns from the board.
   - The tag doesn't stop someone who can read `.device`; guard the dir.
   - Not wire-visible; `PROTOCOL_VERSION` is unchanged.
+- **Recovery stores** are local, not synced. Native `recovery.bin` and the
+  browser's `riftpipe-recovery-v2` IndexedDB store contain signed removal
+  intents, cuts and exact text histories for pending projections, not raw
+  epoch keys. In the browser, IndexedDB holds the authoritative accepted trust
+  log; localStorage is a notification mirror and can supply the existing trust
+  log on first use. Recovery protects completed storage operations across a
+  restart, not disk failure, profile eviction or a rolled-back backup. The
+  unreleased phase-1 recovery format is not migrated. Close older tabs before
+  opening the board with a new build; older tabs don't honor the recovery locks.
 - **`<dir>/.riftpipe-peers`** and the browser's `riftpipe:peers:<topic>`
   localStorage key hold a per-board list of recently seen peer EndpointIds —
   public ids, no secrets. The native file also keeps each id's last-seen

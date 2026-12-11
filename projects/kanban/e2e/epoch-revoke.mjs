@@ -106,6 +106,16 @@ try {
   // 5. A removes C — rotates the read key to epoch 2, wrapped to {A, B} only.
   const revokeBtn = a.locator(".member", { hasText: cId.slice(0, 8) }).locator(".revoke-btn");
   await revokeBtn.waitFor({ timeout: 8000 });
+  const removeTitle = await revokeBtn.getAttribute("title");
+  if (!removeTitle?.includes("cannot read new Restricted content") ||
+      !removeTitle.includes("With the link it can still read as a Viewer or read and write as an Editor")) {
+    fail(`Remove tooltip must distinguish Restricted, Link Viewer and Link Editor access: ${removeTitle}`);
+  }
+  console.log("✓ Remove tooltip qualifies Restricted and both link modes");
+  if (!removeTitle.includes("Its card-text edits that this browser hasn't received yet may be undone, so sync first.")) {
+    fail(`Remove tooltip must identify the revoking browser's view as the undo cutoff: ${removeTitle}`);
+  }
+  console.log("✓ Remove tooltip identifies the revoking browser's view as the undo cutoff");
   await revokeBtn.click();
   const aAfterRevoke = await waitState(a, (s) => s.epoch >= 2);
   if (!(aAfterRevoke.epoch >= 2)) fail(`A should have rotated to epoch >= 2, got ${JSON.stringify(aAfterRevoke)}`);
