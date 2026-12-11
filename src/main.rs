@@ -946,10 +946,10 @@ fn entry_without_name(
     c
 }
 
-/// Before `boards run` starts a board: seal its dir (`secrets::seal_dir`, creating the dir
-/// as `connect` would) and open its link. `list_seal_error` = why the list's plaintext links
-/// couldn't be sealed; a board still holding one isn't started. Returns the plaintext link
-/// (a join) or None (a host); Err = why the board isn't started (no secret in it).
+/// Before `boards run` starts a board: seal its dir, seed a missing host board.md, and open the
+/// link. `list_seal_error` = why the list's plaintext links couldn't be sealed; a board still
+/// holding one isn't started. Returns the plaintext link (a join) or None (a host);
+/// Err = why the board isn't started (no secret in it).
 fn prepare_managed_board(
     entry: &riftpipe::boards::list::BoardEntry,
     list_seal_error: Option<&str>,
@@ -958,6 +958,13 @@ fn prepare_managed_board(
     std::fs::create_dir_all(&entry.dir)
         .and_then(|()| seal_dir(&entry.dir))
         .map_err(|e| format!("sealing its secrets in {}: {e}", entry.dir.display()))?;
+    if entry.role == riftpipe::boards::list::Role::Host {
+        use riftpipe::boards::meta::{read_name, write_board_md_if_absent};
+        let name = read_name(&entry.dir);
+        let name = name.as_deref().or(entry.name.as_deref()).unwrap_or(&entry.slug);
+        write_board_md_if_absent(&entry.dir, name)
+            .map_err(|e| format!("seeding {}: {e}", entry.dir.join("board.md").display()))?;
+    }
     let Some(link) = entry.link.as_deref() else {
         return Ok(None);
     };

@@ -75,6 +75,13 @@ export function cardsToReread(loaded: LoadedBoard, paths: Iterable<string>): Set
   return ids;
 }
 
+export type LoadedColumns = { topic: string; hasBoardMd: boolean; caughtUp: boolean };
+
+/** A joiner may use fallback columns only after catch-up and a reload of that topic's files. */
+export function boardColumnsReady(loaded: LoadedColumns | null, topic: string, useLocalDefaults: boolean): boolean {
+  return loaded?.topic === topic && (loaded.hasBoardMd || useLocalDefaults || loaded.caughtUp);
+}
+
 export interface BoardFs extends FileApi {
   readBytes(p: string): Promise<Uint8Array | null>;
   writeBytes(p: string, data: Uint8Array): Promise<boolean>;
@@ -245,9 +252,10 @@ export function createBoard(deps: BoardDeps) {
 
   /** `project`'s board, read whole, with what `patchBoard` needs to patch it later. */
   async function loadBoard(project: string): Promise<LoadedBoard> {
-    const { title, columns, repo } = parseBoardMd(await boardText(project));
+    const text = await deps.fsOf(project).read("board.md");
+    const { title, columns, repo } = parseBoardMd(text ?? boardMd(project, DEFAULT_COLUMNS));
     const { cards, leftovers, archivedIds } = await allCards(project, columns);
-    return { board: { title, columns, repo, cards, leftovers, archived: archivedIds.size }, archivedIds };
+    return { board: { title, columns, hasBoardMd: text !== null, repo, cards, leftovers, archived: archivedIds.size }, archivedIds };
   }
 
   async function getBoard(project: string): Promise<Board> {

@@ -337,6 +337,7 @@ pub struct PublishSchedule {
     last_ok_at: Option<u64>,
     last_fp: Option<u64>,
     retry: u64,
+    jitter_retries: bool,
     rng: u64,
     relay_seen: bool,
 }
@@ -348,9 +349,16 @@ impl PublishSchedule {
             last_ok_at: None,
             last_fp: None,
             retry: PUBLISH_RETRY_MIN_MS,
+            jitter_retries: false,
             rng: seed | 1,
             relay_seen: false,
         }
+    }
+
+    /// Opt in to seeded retry jitter (±10%, still capped at `PUBLISH_EVERY_MS`).
+    pub fn with_retry_jitter(mut self) -> Self {
+        self.jitter_retries = true;
+        self
     }
 
     /// Call before [`PublishSchedule::due`] with whether our address has a relay URL.
@@ -390,7 +398,15 @@ impl PublishSchedule {
             self.retry = PUBLISH_RETRY_MIN_MS;
             self.next_at = now + jitter(PUBLISH_EVERY_MS, &mut self.rng);
         } else {
-            self.next_at = now + self.retry;
+            let delay = if self.jitter_retries {
+                let spread = self.retry / 10;
+                let min = self.retry - spread;
+                let max = (self.retry + spread).min(PUBLISH_EVERY_MS);
+                min + xorshift64(&mut self.rng) % (max - min + 1)
+            } else {
+                self.retry
+            };
+            self.next_at = now + delay;
             self.retry = (self.retry * 2).min(PUBLISH_EVERY_MS);
         }
     }
@@ -488,6 +504,11 @@ impl ResolveGate {
             self.gap = gap;
             self.retry = true;
         }
+    }
+
+    /// Whether a quick resolve is scheduled, including before it becomes due.
+    pub fn has_quick_retry(&self) -> bool {
+        self.retry
     }
 
     /// `true` once a quick gap ([`ResolveGate::on_record_dialable`]) has passed: the
@@ -741,6 +762,46 @@ mod tests {
     }
 
     #[test]
+    fn publish_schedule_retry_jitter_stays_in_bounds_through_the_cap() {
+        let initial_delay = |seed| {
+            let mut sched = PublishSchedule::new(0, seed).with_retry_jitter();
+            sched.on_result(0, Some(1), false);
+            sched.retry_in_ms(0)
+        };
+        assert_ne!(initial_delay(1), initial_delay(3), "different seeds spread out the first retry");
+
+        let mut sched = PublishSchedule::new(0, 13).with_retry_jitter();
+        let (mut now, mut base) = (0, PUBLISH_RETRY_MIN_MS);
+        for _ in 0..10 {
+            sched.on_partial_success(now, Some(1));
+            let delay = sched.retry_in_ms(now);
+            let bounds = (base - base / 10)..=(base + base / 10).min(PUBLISH_EVERY_MS);
+            assert!(bounds.contains(&delay), "{delay} ms outside {bounds:?}");
+            assert!(!sched.due(now + delay - 1, Some(1)));
+            now += delay;
+            assert!(sched.due(now, Some(1)));
+            base = (base * 2).min(PUBLISH_EVERY_MS);
+        }
+        sched.on_result(now, Some(1), true);
+        sched.on_result(sched.next_at, Some(1), false);
+        assert!(sched.retry <= 2 * PUBLISH_RETRY_MIN_MS, "a full success resets the backoff");
+    }
+
+    #[test]
+    fn publish_schedule_retry_jitter_preserves_relay_and_address_preemption() {
+        let mut sched = PublishSchedule::new(0, 13).with_retry_jitter();
+        for _ in 0..5 {
+            sched.on_partial_success(0, Some(1));
+        }
+        let gap = PUBLISH_MIN_GAP_MS;
+        assert!(!sched.due(gap, Some(1)), "the retry deadline is still in the future");
+        assert!(!sched.due(gap - 1, Some(2)), "address changes still respect the minimum gap");
+        assert!(sched.due(gap, Some(2)), "an address change publishes as soon as the gap elapses");
+        sched.on_relay(1, true);
+        assert!(sched.due(1, Some(2)), "a first relay URL publishes without waiting for the gap");
+    }
+
+    #[test]
     fn resolve_gate_backs_off_without_new_peers() {
         let mut gate = ResolveGate::new();
         assert!(gate.allow(0), "first resolve always allowed");
@@ -793,6 +854,7 @@ mod tests {
         gate.on_found(1);
         gate.on_record_dialable(false);
         for gap in RESOLVE_UNDIALABLE_GAPS_MS {
+            assert!(gate.has_quick_retry());
             assert!(!gate.retry_due(t + gap - 1), "not before {gap} ms");
             assert!(gate.retry_due(t + gap), "due after {gap} ms");
             t += gap;
@@ -800,7 +862,8 @@ mod tests {
             gate.on_found(0);
             gate.on_record_dialable(false);
         }
-        assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS), "the quick retries are used up");
+        assert!(!gate.has_quick_retry(), "the quick retries are used up");
+        assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS));
         assert!(!gate.allow(t + RESOLVE_MIN_GAP_MS - 1), "back to the usual gap");
         assert!(gate.allow(t + RESOLVE_MIN_GAP_MS));
         t += RESOLVE_MIN_GAP_MS;

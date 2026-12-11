@@ -349,23 +349,34 @@ fn set_plain(key: &str, val: &str) -> Result<(), JsValue> {
         .set_item(key, val)
 }
 
-/// Store secret `key`: in the cache now, sealed in the background (other tabs are told once it is
-/// stored); in localStorage when there is no sealed store.
-pub(crate) fn set(key: &str, val: &str) {
+/// Update the cache immediately and enqueue the seal. The future finishes the write and notifies
+/// other tabs once it commits. Without a sealed store, the localStorage write is synchronous.
+fn cache_and_queue_set(
+    key: &str,
+    val: &str,
+) -> Option<impl std::future::Future<Output = ()> + 'static> {
     if mode() != Mode::Sealed {
         let _ = set_plain(key, val);
-        return;
+        return None;
     }
     CACHE.with(|c| c.borrow_mut().insert(key.to_string(), val.to_string()));
     // Queued now (not inside the spawned task), so a later read is ordered after this write.
     let put = JsFuture::from(seal_put(key, val));
     let key = key.to_string();
-    wasm_bindgen_futures::spawn_local(async move {
+    Some(async move {
         match put.await {
             Ok(_) => seal_announce(&key),
-            Err(e) => web_sys::console::error_1(&describe(&format!("[secrets] sealing {key}"), &e).into()),
+            Err(e) => {
+                web_sys::console::error_1(&describe(&format!("[secrets] sealing {key}"), &e).into())
+            }
         }
-    });
+    })
+}
+
+pub(crate) fn set(key: &str, val: &str) {
+    if let Some(write) = cache_and_queue_set(key, val) {
+        wasm_bindgen_futures::spawn_local(write);
+    }
 }
 
 /// Remove secret `key` from the cache, the sealed store and localStorage.
@@ -396,10 +407,17 @@ pub fn secret_get(key: String) -> Option<String> {
     get(&key)
 }
 
-/// JS: store secret `key` (see [`set`]); call after `unlockSecrets()`.
+/// JS: update a secret's cache now and resolve after its write attempt. Call after
+/// `unlockSecrets()`. A failed seal is logged and leaves the cached value usable in this tab.
 #[wasm_bindgen(js_name = secretSet)]
-pub fn secret_set(key: String, val: String) {
-    set(&key, &val)
+pub fn secret_set(key: String, val: String) -> js_sys::Promise {
+    let Some(write) = cache_and_queue_set(&key, &val) else {
+        return js_sys::Promise::resolve(&JsValue::UNDEFINED);
+    };
+    wasm_bindgen_futures::future_to_promise(async move {
+        write.await;
+        Ok(JsValue::UNDEFINED)
+    })
 }
 
 /// JS: store a secret, resolving only after it can be read by a new document. Call after

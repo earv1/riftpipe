@@ -8,7 +8,6 @@
 // knows what a "board" or "card" is — the kanban model is built on top in
 // `board.ts`, exactly as any other file-based app would build its own.
 import init, { readFile, writeFile as wasmWriteFile, readFileBytes, writeFileBytes as wasmWriteFileBytes, isFile as wasmIsFile, deleteFile as wasmDeleteFile, isDeleted as wasmIsDeleted, listDir, listQuarantine as wasmListQuarantine, restoreQuarantine as wasmRestoreQuarantine, activeBoard, walAppend as wasmWalAppend, walEntries as wasmWalEntries, readFileIn, readFileBytesIn, listDirIn, isFileIn as wasmIsFileIn, linkTopic as wasmLinkTopic, unlockSecrets, secretGet, secretSet, secretSetPersisted } from "../wasm/pkg/kanban_wasm.js";
-import type { KV } from "./boardList.ts";
 import { measured } from "./perfTrace.ts";
 
 // Initialize the wasm module once, lazily — every file op awaits it, so callers
@@ -162,10 +161,10 @@ export async function restoreQuarantine(paths: string[]): Promise<string[]> {
 }
 
 /** KV backed by the sealed secret store. Call after `ready()`. */
-export function secretKV(): KV {
+export function secretKV() {
   return {
-    getItem: (k) => secretGet(k) ?? null,
-    setItem: (k, v) => secretSet(k, v),
+    getItem: (key: string) => secretGet(key) ?? null,
+    setItem: secretSet,
   };
 }
 

@@ -60,6 +60,9 @@ riftpipe boards host --name "My App" [--access restricted]
 riftpipe boards run
 ```
 
+If you delete `board.md` while the host is stopped, the next `boards run`
+recreates it with default columns instead of syncing the deletion.
+
 `boards join -` reads the link from stdin (`pbpaste | riftpipe boards join - …` works
 too), `--link-file <file>` from a file. The link holds the board secret: given as an
 argument (`riftpipe boards join '<share-link>'`, still accepted) it shows in `ps` to

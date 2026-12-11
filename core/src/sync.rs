@@ -1242,6 +1242,11 @@ impl Syncer {
         msgs
     }
 
+    /// A peer has nothing newer for us, and the digest comparison didn't skip the board schema.
+    pub fn has_caught_up_to(&self, cmp: HelloCmp) -> bool {
+        !cmp.they_ahead && !self.parked.contains("board.md")
+    }
+
     /// Paths whose full-resync retry budget is exhausted — parked until a merge
     /// for them succeeds. Sorted for stable reporting. Core is no-I/O, so the
     /// driver (which owns stderr/metrics) turns a newly-parked path into a
@@ -4759,30 +4764,34 @@ mod tests {
         probe.edit_to("one\n");
         let v1 = probe.version();
         probe.edit_to("one\ntwo\n");
-        let bad = |probe: &EgWalkerText| SyncMsg::TextDelta {
-            path: "note.md".into(),
+        let bad = |path: &str, probe: &EgWalkerText| SyncMsg::TextDelta {
+            path: path.into(),
             ops: probe.encode_delta(&v1),
             vv: probe.version_vector(),
             origin: probe.origin(),
         };
 
-        let mut dst = Syncer::new("d");
-        let (_, first) = dst.apply(bad(&probe));
-        assert!(matches!(first.as_slice(), [SyncMsg::Resync { .. }]));
-        let mut fed = 0;
-        while dst.parked_paths().is_empty() {
-            dst.apply(bad(&probe));
-            fed += 1;
-            assert!(fed < 32, "must park after the cap, not loop forever");
+        for (path, can_confirm) in [("note.md", true), ("board.md", false)] {
+            let mut dst = Syncer::new("d");
+            let (_, first) = dst.apply(bad(path, &probe));
+            assert!(matches!(first.as_slice(), [SyncMsg::Resync { .. }]));
+            let mut fed = 0;
+            while dst.parked_paths().is_empty() {
+                dst.apply(bad(path, &probe));
+                fed += 1;
+                assert!(fed < 32, "must park after the cap, not loop forever");
+            }
+            assert_eq!(dst.parked_paths(), vec![path.to_string()]);
+
+            let mut src = Syncer::new("s");
+            src.local_text(path, "one\n");
+            src.local_text(path, "one\ntwo\n");
+
+            let cmp = dst.compare_hello(&src.hello()).unwrap();
+            assert!(!cmp.they_ahead, "a parked path is ignored by compare_hello");
+            assert_eq!(dst.has_caught_up_to(cmp), can_confirm, "parked {path}");
+            assert!(src.has_caught_up_to(src.compare_hello(&src.hello()).unwrap()));
         }
-        assert_eq!(dst.parked_paths(), vec!["note.md".to_string()]);
-
-        let mut src = Syncer::new("s");
-        src.local_text("note.md", "one\n");
-        src.local_text("note.md", "one\ntwo\n");
-
-        let cmp = dst.compare_hello(&src.hello()).unwrap();
-        assert!(!cmp.they_ahead, "a parked path is ignored by compare_hello");
     }
 
     #[test]

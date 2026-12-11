@@ -5,8 +5,14 @@ use crate::{
     opfs,
     recovery::{self, SessionRebirths, TextOutcome},
 };
-use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath};
-use std::collections::BTreeSet;
+use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloCmp};
+use std::{cell::Cell, collections::BTreeSet};
+
+pub(super) enum DirectHello {
+    /// `None` invalidates an earlier confirmation when recovery holds any path.
+    Writer(Option<HelloCmp>),
+    Reader(HelloCmp),
+}
 
 pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
     match msg {
@@ -388,7 +394,7 @@ impl MeshText {
         acc: Accepted,
         direct: Option<[u8; 32]>,
         notify: &mut Vec<Delivery>,
-    ) -> Result<Vec<riftpipe_core::sync::HelloCmp>, JsValue> {
+    ) -> Result<Vec<DirectHello>, JsValue> {
         if self.session.strong_count() == 0 {
             return Ok(Vec::new());
         }
@@ -430,12 +436,10 @@ impl MeshText {
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
                 };
-                comparisons.extend(
-                    self.sy
-                        .borrow()
-                        .compare_hello(&msg)
-                        .filter(|_| direct.is_some() && paths.is_empty()),
-                );
+                if direct.is_some() && matches!(&msg, SyncMsg::Hello { .. }) {
+                    let cmp = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
+                    comparisons.push(DirectHello::Writer(cmp));
+                }
                 self.receive(msg, &blocked, notify);
             }
         }
@@ -450,7 +454,8 @@ impl MeshText {
                     .borrow()
                     .compare_hello(&msg)
                     .filter(|_| direct.is_some() && paths.is_empty())
-                    .and_then(|c| c.from_reader(defer)),
+                    .and_then(|c| c.from_reader(defer))
+                    .map(DirectHello::Reader),
             );
             let replies = self.sy.borrow_mut().receive_untrusted_read(msg).replies;
             for reply in replies {
@@ -467,13 +472,61 @@ impl MeshText {
         Ok(comparisons)
     }
 
+    pub(super) fn confirm_after_pending_writes(
+        self: &Rc<Self>,
+        cmp: HelloCmp,
+        host_confirmation: Rc<Cell<Option<HelloCmp>>>,
+        caught_up: Weak<Cell<bool>>,
+    ) {
+        let generation = self.sy.borrow().generation();
+        let lane = Rc::downgrade(self);
+        opfs::after_pending_writes(self.topic, move || {
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(lane) = lane.upgrade() else { return };
+                if lane.clone().confirm_host_catch_up(cmp, generation, host_confirmation, caught_up).await
+                    && lane.session.strong_count() != 0
+                {
+                    dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
+                }
+            });
+        });
+    }
+
+    async fn confirm_host_catch_up(
+        self: Rc<Self>,
+        cmp: HelloCmp,
+        generation: u64,
+        host_confirmation: Rc<Cell<Option<HelloCmp>>>,
+        caught_up: Weak<Cell<bool>>,
+    ) -> bool {
+        with_recovery_lock(self.topic, move |lock| async move {
+            if self.session.strong_count() == 0 || host_confirmation.get() != Some(cmp) {
+                return Ok(false);
+            }
+            // Text commits are synchronous with the checked lane, not the ordinary write
+            // queue. A path can become held while we wait for those other writes to settle.
+            if !self.checked_publication_locked(&lock).await?.is_empty() {
+                return Ok(false);
+            }
+            let Some(caught_up) = caught_up.upgrade() else { return Ok(false) };
+            let sy = self.sy.borrow();
+            Ok(self.session.strong_count() != 0
+                && host_confirmation.get() == Some(cmp)
+                && sy.generation() == generation
+                && sy.has_caught_up_to(cmp)
+                && !caught_up.replace(true))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub(super) async fn process(
         self: Rc<Self>,
         action: TrustAction,
         incoming: Option<MeshMsg>,
         direct: Option<[u8; 32]>,
         publish: Publish,
-    ) -> Result<(bool, Vec<riftpipe_core::sync::HelloCmp>), JsValue> {
+    ) -> Result<(bool, Vec<DirectHello>), JsValue> {
         let this = self.clone();
         let (ok, comparisons, notify, changed) =
             with_recovery_lock(self.topic, move |lock| async move {
@@ -1529,6 +1582,49 @@ mod tests {
         );
     }
 
+    #[wasm_bindgen_test]
+    async fn recovery_web_host_catch_up_refuses_a_path_held_after_comparison() {
+        async fn writer_hello(lane: Rc<MeshText>) -> Vec<DirectHello> {
+            with_recovery_lock(lane.topic, move |lock| async move {
+                let hello = lane.sy.borrow().hello();
+                let writer = Accepted { apply: vec![hello], ..Default::default() };
+                lane.apply_locked(&lock, writer, Some([22; 32]), &mut Vec::new()).await
+            }).await.unwrap()
+        }
+
+        let (topic, seed, cache, incoming) = fixture(true, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        let hellos = writer_hello(tab.lane.clone()).await;
+        let [DirectHello::Writer(Some(cmp))] = hellos.as_slice() else {
+            panic!("a committed checkout can confirm the direct host digest");
+        };
+        let cmp = *cmp;
+        let generation = tab.lane.sy.borrow().generation();
+        let host_confirmation = Rc::new(Cell::new(Some(cmp)));
+        let caught_up = Rc::new(Cell::new(false));
+
+        inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
+        tab.event(Some(incoming), Publish::None).await;
+        assert_eq!(tab.lane.sy.borrow().generation(), generation, "the held draft is not published");
+        assert!(matches!(writer_hello(tab.lane.clone()).await.as_slice(), [DirectHello::Writer(None)]));
+        assert!(!tab.lane.clone().confirm_host_catch_up(
+            cmp, generation, host_confirmation.clone(), Rc::downgrade(&caught_up),
+        ).await, "the old comparison cannot confirm while the path is held");
+        assert!(!caught_up.get());
+
+        tab.lane.clone().retry().await;
+        let hellos = writer_hello(tab.lane.clone()).await;
+        let [DirectHello::Writer(Some(cmp))] = hellos.as_slice() else {
+            panic!("the host can confirm a newly committed checkout");
+        };
+        host_confirmation.set(Some(*cmp));
+        let generation = tab.lane.sy.borrow().generation();
+        assert!(tab.lane.clone().confirm_host_catch_up(
+            *cmp, generation, host_confirmation, Rc::downgrade(&caught_up),
+        ).await);
+        assert!(caught_up.get());
+    }
     #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
         let (topic, seed, cache, incoming) = fixture(true, false).await;

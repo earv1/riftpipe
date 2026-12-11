@@ -42,14 +42,26 @@ pub fn read_name(dir: &Path) -> Option<String> {
 
 /// Write `<dir>/riftpipe-board.toml` with `name` unless the file exists. Returns whether it wrote.
 pub fn write_name_if_absent(dir: &Path, name: &str) -> std::io::Result<bool> {
-    let path = dir.join(BOARD_FILE);
+    write_if_absent(&dir.join(BOARD_FILE), &render(name))
+}
+
+/// Seed the same title and columns as the web's `boardMd(name, DEFAULT_COLUMNS)`.
+pub fn write_board_md_if_absent(dir: &Path, name: &str) -> std::io::Result<bool> {
+    write_if_absent(
+        &dir.join("board.md"),
+        // Keep the columns in sync with DEFAULT_COLUMNS in projects/kanban/src/boardFormat.ts.
+        &format!("# {name}\n\n- Todo\n- Doing\n- Done\n"),
+    )
+}
+
+fn write_if_absent(path: &Path, text: &str) -> std::io::Result<bool> {
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
     {
         Ok(mut file) => {
-            file.write_all(render(name).as_bytes())?;
+            file.write_all(text.as_bytes())?;
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),

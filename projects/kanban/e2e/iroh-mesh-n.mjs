@@ -5,11 +5,10 @@
 //   2. LIVE — after ALL peers are in, every peer adds a second card; everyone
 //      must see everything WITHOUT any reload. (The reported bug: a third
 //      peer needed a refresh to sync.)
-// On failure, each missing card is diagnosed: present in the page's OPFS
-// (tickets/<id>/card.md) but not the DOM = stale-UI bug; absent from OPFS = sync
-// bug (for a page's own add: the add never wrote it). Routing map + connected peers are dumped either way.
-import { chromium } from "playwright";
-import { openBoard } from "./boards.mjs";
+// On a timeout, sample OPFS and the DOM again: a card already materialized but still
+// not visible has a different failure path from a card that hasn't reached OPFS.
+import assert from "node:assert/strict";
+import { launchBrowser, openBoard } from "./boards.mjs";
 import { pageNow, phaseSummary, tracePerf } from "./addTiming.mjs";
 
 const PORT = process.env.PORT || "8129";
@@ -26,6 +25,25 @@ const ownAddMs = [];
 // is harsher than the periodic tier), most adds took 1-12 s, but the second tab's (A2's) phase 4 add
 // took up to 41.9 s. 60 s covers that and matches this test's other convergence waits.
 const OWN_ADD_TIMEOUT_MS = 60000;
+const BOARD_OPEN_TIMEOUT_MS = 20000;
+
+async function openMeshBoard(name, pg) {
+  const t0 = Date.now();
+  try {
+    await openBoard(pg, { timeout: BOARD_OPEN_TIMEOUT_MS });
+  } catch (e) {
+    const state = await pg.evaluate(() => ({
+      firstBoard: !!document.querySelector(".first-board"),
+      syncingColumns: !!document.querySelector(".board-columns-syncing"),
+      loading: !!document.querySelector(".loading"),
+      mesh: globalThis.riftpipe?.meshStatus?.(),
+      refreshes: globalThis.riftpipe?.boardRefreshes?.(),
+    })).catch(() => null);
+    console.log(`DIAG ${name} board open: ${JSON.stringify(state)} · ${await phaseSummary(pg, 0)}`);
+    throw e;
+  }
+  console.log(`OPEN ${name} ${Date.now() - t0} ms after load: ${await phaseSummary(pg, 0)}`);
+}
 
 // Add a card on `pg` and wait for the page to show it; a timeout is diagnosed, then thrown.
 async function addCard(name, pg, title) {
@@ -78,26 +96,18 @@ async function opfsTitles(pg) {
   }).catch(() => null);
 }
 
-// ownAdd: `missing` is the page's own new card — not in OPFS means its add never wrote it, and an
-// add input still holding the title means the add's submit hasn't returned.
 async function diagnose(name, pg, missing, { ownAdd = false } = {}) {
   const opfs = await opfsTitles(pg);
   const inOpfs = opfs ? opfs.includes(missing) : "unknown";
+  const inDom = await pg.locator(".card .title", { hasText: missing }).first().isVisible().catch(() => "unknown");
   const peers = await pg.evaluate(() => globalThis.riftpipe.connectedPeers()).catch(() => "n/a");
   const stats = await pg.evaluate(() => globalThis.riftpipe.meshStats()).catch(() => "n/a");
-  const verdict = inOpfs === true ? "STALE-UI BUG" : inOpfs === false ? (ownAdd ? "ADD NOT WRITTEN" : "SYNC BUG") : "?";
-  const pending = ownAdd
-    ? ` · add input still holds it: ${await pg.locator(".add-card input").first().inputValue().then((v) => v === missing).catch(() => "n/a")}`
-    : "";
-  // Board refreshes started over 2 s: a steady stream means each one is superseded before it paints.
-  const refreshes = () => pg.evaluate(() => globalThis.riftpipe.boardRefreshes()).catch(() => NaN);
-  const r0 = await refreshes();
-  await pg.waitForTimeout(2000);
-  const r1 = await refreshes();
+  const addError = ownAdd ? await pg.locator(".add-card .form-error").allTextContents().catch(() => []) : [];
+  const refreshes = await pg.evaluate(() => globalThis.riftpipe.boardRefreshes()).catch(() => "n/a");
   console.log(
-    `DIAG ${name}: missing "${missing}" in DOM · in OPFS: ${inOpfs} (${verdict})${pending} · ` +
-    `board refreshes started in 2 s: ${r1 - r0} (${r1} total) · ` +
-    `connectedPeers: ${JSON.stringify(peers)} · meshStats: ${JSON.stringify(stats)}`,
+    `DIAG ${name}: timed out seeing "${missing}" · at diagnosis in OPFS: ${inOpfs}, visible: ${inDom} · ` +
+    `board refreshes: ${refreshes} · connectedPeers: ${JSON.stringify(peers)} · meshStats: ${JSON.stringify(stats)} · ` +
+    `addErrors: ${JSON.stringify(addError)} · ${await phaseSummary(pg, 0)}`,
   );
 }
 
@@ -117,7 +127,7 @@ async function expectAll(pages, titles) {
   return failed;
 }
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 // A browser context (profile) whose pages record long tasks for the ADD lines.
 const newContext = async () => {
   const c = await browser.newContext();
@@ -130,9 +140,13 @@ try {
   const a = await (await newContext()).newPage();
   a.on("pageerror", (e) => console.log("A pageerror:", e.message));
   await a.goto(base, { waitUntil: "load" });
-  await openBoard(a, { timeout: 20000 });
-  await a.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
+  await openMeshBoard("A", a);
+  // A host can edit before the endpoint reaches a relay. Join with the addressed ticket,
+  // not the earlier id-only ticket (which requires endpoint discovery to work).
+  await a.waitForFunction(() => parseInt(globalThis.riftpipe?.boardLink?.()?.slice(128, 130) ?? "0", 16) > 0, null, { timeout: 40000 });
   const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
+  await a.evaluate(() => globalThis.riftpipe.writeFile("board.md", "# My Board\n\n- Backlog\n- Doing\n- Done\n"));
+  await a.waitForSelector('section[data-column="Backlog"] .add-card input', { timeout: BOARD_OPEN_TIMEOUT_MS });
   const pages = [["A", a]];
   const round1 = ["A-" + rnd()];
   await addCard("A", a, round1[0]);
@@ -143,9 +157,30 @@ try {
     const name = names[i];
     const pg = await (await newContext()).newPage();
     pg.on("pageerror", (e) => console.log(`${name} pageerror:`, e.message));
+    if (i === 1) {
+      // Keep the real board.md in flight on B until we can inspect the UI. Deleting it on A
+      // would instead simulate a legacy board, where catch-up can legitimately allow Todo.
+      await pg.addInitScript(() => {
+        const getFileHandle = FileSystemDirectoryHandle.prototype.getFileHandle;
+        const release = new Promise((resolve) => { globalThis.releaseBoardMd = resolve; });
+        FileSystemDirectoryHandle.prototype.getFileHandle = async function (name, options) {
+          if (name === "board.md" && options?.create) {
+            globalThis.boardMdInFlight = true;
+            await release;
+          }
+          return getFileHandle.call(this, name, options);
+        };
+      });
+    }
     await pg.goto(base + "#" + ticket, { waitUntil: "load" });
-    await openBoard(pg, { timeout: 20000 });
-    await pg.waitForTimeout(2500); // let the swarm admit the newcomer
+    if (i === 1) {
+      await pg.waitForFunction(() => globalThis.boardMdInFlight === true, null, { timeout: BOARD_OPEN_TIMEOUT_MS });
+      await pg.waitForSelector(".board-columns-syncing", { timeout: BOARD_OPEN_TIMEOUT_MS });
+      assert.equal(await pg.locator(".add-card input").count(), 0, "B cannot add before board.md arrives");
+      await pg.evaluate(() => { globalThis.releaseBoardMd(); });
+    }
+    await openMeshBoard(name, pg);
+    assert.equal(await pg.locator(".column-title").first().textContent(), "Backlog", `${name} adds to the synced first column`);
     pages.push([name, pg]);
     const t = `${name}-` + rnd();
     round1.push(t);
@@ -169,9 +204,7 @@ try {
   const solo = await (await newContext()).newPage();
   solo.on("pageerror", (e) => console.log("SOLO pageerror:", e.message));
   await solo.goto(base, { waitUntil: "load" }); // no hash → it hosts its own board
-  await openBoard(solo, { timeout: 20000 });
-  await solo.waitForFunction(() => !!globalThis.riftpipe?.boardLink?.(), { timeout: 40000 });
-  await solo.waitForTimeout(1500); // established solo host
+  await openMeshBoard("SOLO (host)", solo);
   // Simulate pasting A's link into the address bar of the open tab.
   await solo.evaluate((t) => { location.hash = t; }, ticket);
   // Its URL says ?b=my-board, which its list already has (its own board): the Add-board dialog
@@ -179,7 +212,7 @@ try {
   await solo.waitForSelector(".add-board-dialog", { timeout: 20000 });
   await solo.locator(".add-board-dialog button[type=submit]").click();
   await solo.waitForURL(/[?&]b=my-board-2/, { timeout: 20000 });
-  await solo.waitForTimeout(4000); // let the hashchange reconnect settle
+  await solo.waitForSelector('section[data-column="Backlog"] .add-card input', { timeout: BOARD_OPEN_TIMEOUT_MS });
   const soloCard = "SOLO-live-" + rnd();
   const t2 = `A-after-solo-` + rnd();
   await addCard("A", a, t2); // A edits after the paste — does the solo tab get it?
@@ -204,7 +237,7 @@ try {
   const a2 = await a.context().newPage();
   a2.on("pageerror", (e) => console.log("A2 pageerror:", e.message));
   await a2.goto(base, { waitUntil: "load" });
-  await openBoard(a2, { timeout: 20000 });
+  await openMeshBoard("A2", a2);
   const tTab = "A2-tab-" + rnd();
   let tabFailures = 0;
   let since = Date.now();
