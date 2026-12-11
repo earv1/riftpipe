@@ -18,6 +18,46 @@ const step = async (name, fn) => {
   }
 };
 
+// Intercept only this invite's first seal; a reload or a retry can write it.
+function interceptInviteSeal({ ticket, marker, fail, release }) {
+  if (sessionStorage.getItem(marker)) return;
+  const encrypt = SubtleCrypto.prototype.encrypt;
+  const decoder = new TextDecoder();
+  SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
+    if (algorithm.additionalData && decoder.decode(algorithm.additionalData) === "riftpipe-secrets:riftboard:boards" &&
+        JSON.parse(decoder.decode(data)).boards.some((entry) => entry.slug === "alpha" && entry.link === ticket)) {
+      sessionStorage.setItem(marker, "1");
+      SubtleCrypto.prototype.encrypt = encrypt;
+      if (fail) throw new Error("Synthetic board list seal failure");
+      await new Promise((resolve) => {
+        if (release) globalThis[release] = resolve;
+      });
+    }
+    return encrypt.call(this, algorithm, key, data);
+  };
+}
+
+// Keep the transaction active after its put succeeds, without stopping other browser tasks.
+function holdBoardListCommit() {
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (...args) {
+    const request = put.apply(this, args);
+    const key = args[1];
+    if (this.transaction.db.name !== "riftpipe-secrets" || this.name !== "vals" || key !== "riftboard:boards") return request;
+    IDBObjectStore.prototype.put = put;
+    request.addEventListener("success", () => {
+      let held = true;
+      globalThis.releaseBoardListCommit = () => { held = false; };
+      this.transaction.addEventListener("complete", () => { globalThis.boardListCommitFinished = true; }, { once: true });
+      const keepAlive = () => {
+        if (held) this.get(key).addEventListener("success", keepAlive, { once: true });
+      };
+      keepAlive();
+    }, { once: true });
+    return request;
+  };
+}
+
 const browser = await launchBrowser({ headless: true });
 try {
   const ctxA = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
@@ -145,8 +185,16 @@ try {
   });
 
   await step("7 a fresh browser opens an invite with a card: the link is stored, then dropped from the URL", async () => {
+    const marker = "firstInviteSealHeld";
+    await b.addInitScript(interceptInviteSeal, { ticket, marker });
     await b.goto(`${base}?b=alpha&card=${cardId}#${ticket}`, { waitUntil: "load" });
-    await drawerShows(b, "c1");
+    await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+    await b.reload({ waitUntil: "load" });
+    const reopened = await b.waitForFunction(() => {
+      if (document.querySelector(".first-board")) return "missing";
+      return document.querySelector(".drawer .detail-title")?.value === "c1" ? "joined" : null;
+    }, null, { timeout: TIMEOUT });
+    if (await reopened.jsonValue() === "missing") throw new Error("reload during the first invite's sealed write lost the joined board");
     if (params(b).get("card") !== cardId || params(b).get("b") !== "alpha") throw new Error("card or board lost");
     await noSecret(b);
     if ((await boardLink(b)) !== ticket) throw new Error("b isn't live on the invite's board");
@@ -158,6 +206,49 @@ try {
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
     await noSecret(b);
+  });
+
+  await step("7a the first invite reports a failed seal and can be retried", async () => {
+    const ctx = await browser.newContext();
+    try {
+      const checkConsole = recordCardLinkConsole(ctx);
+      await recordCardLinkHistory(ctx);
+      const page = await ctx.newPage();
+      await page.addInitScript(interceptInviteSeal, { ticket, marker: "firstInviteSealFailed", fail: true });
+      await page.goto(`${base}?b=alpha&card=${cardId}#${ticket}`, { waitUntil: "load" });
+      const dialog = page.locator(".add-board-dialog");
+      const error = await dialog.locator(".form-error").textContent({ timeout: TIMEOUT });
+      if (!error?.includes("Synthetic board list seal failure")) throw new Error("the failed first seal was not reported");
+      if (new URL(page.url()).hash !== `#${ticket}`) throw new Error("the failed seal removed the invite");
+      if (await boardLink(page)) throw new Error("a failed seal opened the board");
+      if (await dialog.getByRole("textbox", { name: "Link", exact: true }).isEditable()) {
+        throw new Error("a route-bound retry let the user replace its invite");
+      }
+      const submit = dialog.getByRole("button", { name: "Add board" });
+      const cancel = dialog.getByRole("button", { name: "Cancel" });
+      const release = "releaseRetrySeal";
+      const marker = "retrySealHeld";
+      await page.evaluate(interceptInviteSeal, { ticket, marker, release });
+      await submit.click();
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      if (await cancel.isEnabled()) throw new Error("Cancel was enabled during a pending board save");
+      if (await submit.isEnabled()) throw new Error("Add board could submit again during a pending save");
+      await page.keyboard.press("Escape");
+      if (!await dialog.isVisible()) throw new Error("Escape cancelled a pending board save");
+      await page.locator(".add-board-backdrop").evaluate((backdrop) => backdrop.click());
+      if (!await dialog.isVisible()) throw new Error("clicking the backdrop cancelled a pending board save");
+      await page.evaluate(holdBoardListCommit);
+      await page.evaluate((key) => globalThis[key](), release);
+      await page.waitForFunction(() => typeof globalThis.releaseBoardListCommit === "function", null, { timeout: TIMEOUT });
+      if (new URL(page.url()).hash !== `#${ticket}`) throw new Error("the invite was removed after put but before transaction commit");
+      await page.evaluate(() => globalThis.releaseBoardListCommit());
+      await drawerShows(page, "c1");
+      if (params(page).get("b") !== "alpha") throw new Error("the failed seal left a board entry behind");
+      await noSecret(page);
+      checkConsole(secrets);
+    } finally {
+      await ctx.close();
+    }
   });
 
   await step("7b a newer link for a board B joined, under another ?b=: it opens alpha and is stored", async () => {
@@ -182,12 +273,98 @@ try {
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
     await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, other, { timeout: TIMEOUT });
-    // The invite's link again: stored back, so B syncs with A on it.
-    await b.goto(`${base}?b=alpha#${ticket}`, { waitUntil: "load" });
-    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticket, { timeout: TIMEOUT });
+    // Restore the original invite and reload while its sealed board-list write is still pending.
+    // The new document must see the invite either in the URL or in the committed list.
+    const search = b.locator(".board-search");
+    await search.fill("c");
+    await b.waitForFunction(() => new URLSearchParams(location.search).get("q") === "c", null, { timeout: TIMEOUT });
+    const marker = "refreshedInviteSealHeld";
+    await b.evaluate(interceptInviteSeal, { ticket, marker });
+    await b.evaluate((invite) => { location.hash = invite; }, ticket);
+    await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+    // Clearing Search writes its URL synchronously; the pending invite must survive that rewrite.
+    await search.press("Escape");
+    if (new URL(b.url()).hash !== `#${ticket}`) throw new Error("Search erased the pending refreshed invite");
     await b.reload({ waitUntil: "load" });
     await hasTitle(b, "c2");
-    await b.waitForFunction((t) => globalThis.riftpipe.boardLink() === t, ticket, { timeout: TIMEOUT });
+    const restored = await boardLink(b);
+    if (restored === other) throw new Error("reload during the sealed write reopened the alternate invite");
+    if (restored !== ticket) throw new Error("reload during the sealed write did not open the original invite");
+    await noSecret(b);
+    // Once the hash is gone, a clean URL must reopen the committed original invite too.
+    await b.reload({ waitUntil: "load" });
+    await hasTitle(b, "c2");
+    if (await boardLink(b) !== ticket) throw new Error("the restored invite was removed before it was durable");
+  });
+
+  await step("7c Back dismisses a stalled retry without cancelling its save", async () => {
+    const ctx = await browser.newContext();
+    try {
+      await recordCardLinkHistory(ctx);
+      const page = await ctx.newPage();
+      await page.goto(`${base}?b=alpha`, { waitUntil: "load" });
+      await page.locator(".first-board").waitFor({ timeout: TIMEOUT });
+      await page.evaluate(interceptInviteSeal, { ticket, marker: "backFirstSealFailed", fail: true });
+      await page.evaluate((invite) => { location.hash = invite; }, ticket);
+      const dialog = page.locator(".add-board-dialog");
+      await dialog.locator(".form-error").waitFor({ timeout: TIMEOUT });
+      const marker = "backRetrySealHeld";
+      const release = "releaseBackRetrySeal";
+      await page.clock.install();
+      await page.evaluate(interceptInviteSeal, { ticket, marker, release });
+      await dialog.getByRole("button", { name: "Add board" }).click();
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      await page.clock.fastForward(10_001);
+      const saving = await dialog.getByText("Saving…", { exact: true }).isVisible();
+      const reload = await dialog.getByRole("button", { name: "Reload", exact: true }).isVisible();
+      await page.evaluate(() => window.addEventListener("popstate", () => { globalThis.backObserved = true; }, { once: true }));
+      await page.goBack();
+      await page.waitForFunction(() => globalThis.backObserved === true && !location.hash, null, { timeout: TIMEOUT });
+      if (await dialog.isVisible()) throw new Error("Back left the stalled invite retry open");
+      if (!saving || !reload) throw new Error("a stalled save did not offer Reload");
+      if (await boardLink(page)) throw new Error("the superseded retry opened the board before saving");
+      await page.evaluate(holdBoardListCommit);
+      await page.evaluate((key) => globalThis[key](), release);
+      await page.waitForFunction(() => typeof globalThis.releaseBoardListCommit === "function", null, { timeout: TIMEOUT });
+      await page.evaluate(() => globalThis.releaseBoardListCommit());
+      await page.waitForFunction(() => globalThis.boardListCommitFinished === true, null, { timeout: TIMEOUT });
+      if (await boardLink(page)) throw new Error("the superseded retry opened the board after saving");
+      await noSecret(page);
+      await page.reload({ waitUntil: "load" });
+      await hasTitle(page, "c1");
+      if (await boardLink(page) !== ticket) throw new Error("navigation discarded the pending invite save");
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  await step("7d card and archive pushes carry Search without copying a held invite", async () => {
+    await a.evaluate(async () => {
+      const dir = "archive/tk_2450fdf1";
+      await globalThis.riftpipe.writeFile(`${dir}/row.toml`, 'column = "Done"\ndone = true\nposition = 1\n');
+      await globalThis.riftpipe.writeFile(`${dir}/card.md`, "# Archived fixture\n");
+    });
+    const alternate = ticket.slice(0, 128) + "00";
+    const lostSearch = [];
+    for (const [name, target] of [
+      ["card", b.locator(".card .title-link", { hasText: "c1" })],
+      ["archive", b.locator(".archive-link")],
+    ]) {
+      await b.goto(`${base}?b=alpha`, { waitUntil: "load" });
+      await target.waitFor({ timeout: TIMEOUT });
+      const marker = `${name}PushSealHeld`;
+      await b.evaluate(interceptInviteSeal, { ticket: alternate, marker });
+      await b.evaluate((invite) => { location.hash = invite; }, alternate);
+      await b.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      await b.locator(".board-search").fill("c1");
+      await target.click();
+      if (name === "card") await drawerShows(b, "c1");
+      else await b.locator(".archive-page").waitFor({ timeout: TIMEOUT });
+      if (params(b).get("q") !== "c1") lostSearch.push(name);
+      await noSecret(b);
+      // The next full navigation discards the held write, leaving the original invite stored.
+    }
+    if (lostSearch.length) throw new Error(`${lostSearch.join(" and ")} discarded the deferred Search`);
   });
 
   await step("8 the copied card link opens the card on a device that has the board", async () => {
@@ -296,7 +473,7 @@ try {
     if (listed.join() !== "b:alpha") throw new Error(`a cancelled link was added: ${listed.join()}`);
   });
 
-  await step("13b Back during Add Board then Cancel rejects the actual route, not the invite's cached route", async () => {
+  await step("13b Back dismisses Add Board and rejects the actual route, not the invite's cached route", async () => {
     const secret = crypto.randomUUID().replaceAll("-", "").repeat(2);
     const invite = secret + ticket.slice(64, 128) + "00";
     secrets.push({ ticket: invite, secret });
@@ -311,8 +488,7 @@ try {
     }, { id: cardId, invite });
     await a.waitForSelector(".add-board-dialog", { timeout: TIMEOUT });
     await a.goBack({ waitUntil: "commit" });
-    await a.waitForURL((url) => url.searchParams.has("fp") && !url.hash, { timeout: TIMEOUT });
-    await a.locator(".add-board-cancel").click();
+    await a.waitForSelector(".add-board-dialog", { state: "detached", timeout: TIMEOUT });
     await a.waitForSelector(".missing-board, .drawer", { timeout: TIMEOUT });
     if (await a.locator(".drawer").count()) throw new Error("the stale invite opened the live board's card");
     const notice = await a.locator(".missing-board span").textContent();
