@@ -135,7 +135,7 @@ impl MeshText {
             resync,
             saved,
             reflect_sibling,
-            scan_after_metadata,
+            scan_after_commit,
         ) = match outcome {
             TextOutcome::Committed {
                 record,
@@ -154,7 +154,7 @@ impl MeshText {
                     resync || was_blocked,
                     !remove || removed,
                     false,
-                    metadata_only,
+                    metadata_only || observe_again,
                 )
             }
             TextOutcome::NoChange {
@@ -218,9 +218,9 @@ impl MeshText {
             work.retry.remove(path);
             work.awaiting_compensator.remove(path);
         }
-        if scan_after_metadata {
-            // The metadata is durable and imported. Only now may we interpret
-            // a file that survived or appeared while that intent was pending.
+        if scan_after_commit {
+            // Only after importing the commit can we interpret a later save
+            // against the correct visible base.
             let rescanned = Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
             if rescanned == PathOutcome::AwaitingCompensator {
                 return Ok(rescanned);
@@ -1376,6 +1376,33 @@ mod tests {
         assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Missing);
         assert!(tab.lane.sy.borrow().is_tombstoned(CARD));
     }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_visible_finish_rescans_saved_text_before_publish() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        stop_after(topic, CARD, TextBarrier::Visible);
+        tab.event(Some(incoming), Publish::None).await;
+        let Lookup::Found(installed) = opfs::read_text_path_checked(&topic, CARD).await else {
+            panic!("installed checkout");
+        };
+        let saved = format!("{installed}my work\n");
+        assert!(tab.lane.clone().produce(CARD.into(), TextInput::Save(saved.clone())).await.unwrap());
+        assert!(!tab.drain().iter().any(contains_card));
+        tab.lane.clone().retry().await;
+        let mut sent = false;
+        for msg in tab.drain() {
+            if let SyncMsg::TextDelta { ops, .. } = msg {
+                let mut doc = EgWalkerText::new("reader");
+                assert!(doc.merge(&ops));
+                assert_eq!(doc.content(), saved, "the first published record must include the Visible save");
+                sent = true;
+            }
+        }
+        assert!(sent, "recovery must publish without waiting for another tick");
+    }
+
     #[wasm_bindgen_test]
     async fn recovery_web_pending_remove_blocks_incomplete_recreate() {
         let (topic, seed, cache, incoming) = fixture(false, false).await;
