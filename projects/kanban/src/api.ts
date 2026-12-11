@@ -29,6 +29,7 @@ import {
   linkWithPasskey,
   meshStatus as wasmMeshStatus,
   meshCaughtUpTopic,
+  meshCatchUpHeldTopic,
   meshStats as wasmMeshStats,
   secretGet,
   secretRemove,
@@ -64,10 +65,16 @@ export function onMeshStatus(cb: (s: MeshStatus) => void): void {
     }
   });
 }
-export { meshCaughtUpTopic };
+export { meshCaughtUpTopic, meshCatchUpHeldTopic };
 /** The lib fires this once the session has caught up with a peer and the merges have landed. */
 export function onMeshCaughtUp(cb: (topic: string) => void): void {
   window.addEventListener("riftpipe:mesh-caught-up", (e) => cb((e as CustomEvent<string>).detail));
+}
+/** A direct host comparison is waiting on unresolved local text.
+ */
+export function onMeshCatchUpHold(cb: (topic: string, held: boolean) => void): void {
+  window.addEventListener("riftpipe:mesh-catch-up-held", (e) => cb((e as CustomEvent<string>).detail, true));
+  window.addEventListener("riftpipe:mesh-catch-up-released", (e) => cb((e as CustomEvent<string>).detail, false));
 }
 // The shared, live history store (Activity panel + per-card History) and the
 // pure history helpers (labels, relative time, describe, filters) it's built on.

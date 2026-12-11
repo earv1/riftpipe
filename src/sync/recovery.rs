@@ -4,7 +4,7 @@
 //! files; content the local user duplicates under another name (`cp`, hard link,
 //! rename) is local authorship, as on main.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,6 @@ pub(super) const RECOVERY_FILE: &str = "recovery.bin";
 const LOCK_FILE: &str = "late.lock";
 const CUT_RECONCILIATION_FILE: &str = "cut-reconciliation.bin";
 const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v1";
-const CUT_RECONCILIATION_INODES: &str = "riftpipe-native-cut-reconciliation-v2";
-const CUT_RECONCILIATION_STAMPED: &str = "riftpipe-native-cut-reconciliation-v3";
 
 pub(super) fn storage_error(error: impl Into<String>) -> io::Error {
     io::Error::other(error.into())
@@ -60,6 +58,11 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PRIVATE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent(path)?;
     ensure_dir(dir)?;
@@ -69,7 +72,10 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    sync_dir(dir)
+    sync_dir(dir)?;
+    #[cfg(test)]
+    PRIVATE_WRITES.with(|count| count.set(count.get() + 1));
+    Ok(())
 }
 
 pub(super) fn lock(records: &Path) -> io::Result<File> {
@@ -118,48 +124,23 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
     }
 }
 
-fn decode_checkout_holds(bytes: &[u8]) -> io::Result<(BTreeSet<String>, bool)> {
-    if let Ok((CUT_RECONCILIATION_MAGIC, paths)) = postcard::from_bytes::<(&str, BTreeSet<String>)>(bytes) {
-        if paths.iter().all(|path| valid_text_path(path))
-            && postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &paths)).expect("encode checkout holds") == bytes
-        {
-            return Ok((paths, false));
-        }
+fn decode_checkout_holds(bytes: &[u8]) -> io::Result<BTreeSet<String>> {
+    let (magic, paths): (&str, BTreeSet<String>) =
+        postcard::from_bytes(bytes).map_err(|_| storage_error("invalid checkout holds"))?;
+    if magic != CUT_RECONCILIATION_MAGIC
+        || !paths.iter().all(|path| valid_text_path(path))
+        || postcard::to_allocvec(&(magic, &paths)).expect("encode checkout holds") != bytes
+    {
+        return Err(storage_error("invalid checkout holds"));
     }
-
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct LegacyHold<I: Ord> {
-        pending: bool,
-        projections: BTreeSet<I>,
-    }
-    fn legacy_pending<I: Ord + serde::Serialize + serde::de::DeserializeOwned>(
-        bytes: &[u8], magic: &str,
-    ) -> Option<BTreeSet<String>> {
-        let (version, holds): (&str, BTreeMap<String, LegacyHold<I>>) = postcard::from_bytes(bytes).ok()?;
-        if version != magic || !holds.iter().all(|(path, hold)| valid_text_path(path)
-            && (hold.pending || !hold.projections.is_empty()))
-            || postcard::to_allocvec(&(version, &holds)).expect("encode legacy checkout holds") != bytes
-        {
-            return None;
-        }
-        Some(holds.into_iter().filter_map(|(path, hold)| hold.pending.then_some(path)).collect())
-    }
-    // The journal already owns any active stage. A completed recovery no longer
-    // owns a displaced inode at a name the local user created.
-    type StampedIdentity = (u64, u64, Option<(u64, i64, i64)>);
-    legacy_pending::<(u64, u64)>(bytes, CUT_RECONCILIATION_INODES)
-        .or_else(|| legacy_pending::<StampedIdentity>(bytes, CUT_RECONCILIATION_STAMPED))
-        .map(|paths| (paths, true))
-        .ok_or_else(|| storage_error("invalid checkout holds"))
+    Ok(paths)
 }
 
-/// The adapter-only hold bridges Finish and reconciliation. Only the owner of
-/// this namespace's journal lock may rewrite a legacy marker.
-pub(super) fn load_checkout_holds(records: &Path, migrate: bool) -> io::Result<BTreeSet<String>> {
+/// The adapter-only hold bridges Finish and reconciliation.
+pub(super) fn load_checkout_holds(records: &Path) -> io::Result<BTreeSet<String>> {
     match read_checked(&records.join(CUT_RECONCILIATION_FILE), |path| {
-        let (paths, legacy) = decode_checkout_holds(&fs::read(path)?)?;
+        let paths = decode_checkout_holds(&fs::read(path)?)?;
         sync_dir(records)?;
-        if migrate && legacy { save_checkout_holds(records, &paths)?; }
         Ok(paths)
     }) {
         Lookup::Found(paths) => Ok(paths),
@@ -192,7 +173,7 @@ fn other_namespace_work(records: &Path, topic: &[u8; 32]) -> io::Result<(BTreeSe
         Lookup::Missing => (Vec::new(), false),
         Lookup::Unreadable(error) => return Err(storage_error(error)),
     };
-    let mut paths = load_checkout_holds(records, false)?;
+    let mut paths = load_checkout_holds(records)?;
     paths.extend(journal_paths);
     Ok((paths, revoke))
 }

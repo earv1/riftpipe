@@ -50,7 +50,7 @@ async fn produce_text(
     let rebirths = SessionRebirths::default();
     let link = crate::tree_sync::link_sync_up();
     let removing = snapshot.is_none();
-    let saved = with_recovery_lock(topic, {
+    let Some(saved) = with_recovery_lock(topic, {
         let (path, input) = (path.clone(), input());
         move |lock| async move {
             if link {
@@ -58,8 +58,8 @@ async fn produce_text(
                 return match input {
                     TextInput::Save(text) => opfs::write_text_path_checked(&topic, &path, &text)
                         .await
-                        .map(|()| true),
-                    TextInput::Remove => opfs::remove_text_path_checked(&topic, &path).await,
+                        .map(|()| Some(true)),
+                    TextInput::Remove => opfs::remove_text_path_checked(&topic, &path).await.map(Some),
                     _ => unreachable!("file API text producer"),
                 };
             }
@@ -72,8 +72,9 @@ async fn produce_text(
                 .resume_text_locked(device, &writer, &path, input, false, &rebirths)
                 .await
             {
-                TextOutcome::Committed { .. } => Ok(!removing || removed),
-                TextOutcome::NoChange { saved, .. } => Ok(saved),
+                TextOutcome::Committed { .. } => Ok(Some(!removing || removed)),
+                TextOutcome::NoChange { saved, .. } => Ok(Some(saved)),
+                TextOutcome::AwaitingCompensator => Ok(None),
                 TextOutcome::Blocked(e) => Err(e.into()),
             }
         }
@@ -82,7 +83,10 @@ async fn produce_text(
     .map_err(|e| {
         web_sys::console::warn_1(&e);
         JsValue::from_str("Unable to save text safely. Check browser storage and retry.")
-    })?;
+    })? else {
+        crate::recovery::wake_siblings(topic);
+        return Err(crate::recovery::AWAITING_COMPENSATOR.into());
+    };
     if opfs::active_board() == topic {
         if link && crate::tree_sync::link_sync_up() {
             match snapshot {

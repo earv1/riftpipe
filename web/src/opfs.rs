@@ -1144,6 +1144,7 @@ pub(crate) async fn restore_text_path(
                 web_sys::console::warn_1(&JsValue::from_str(e));
             }
         }
+        Ok(TextOutcome::AwaitingCompensator) => crate::recovery::wake_siblings(topic),
         Ok(TextOutcome::Blocked(e)) => web_sys::console::warn_1(&e.into()),
         Ok(TextOutcome::NoChange { record: None, .. }) => {}
         Err(e) => web_sys::console::warn_1(&e),

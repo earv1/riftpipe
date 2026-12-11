@@ -9,8 +9,7 @@ use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloC
 use std::{cell::Cell, collections::BTreeSet};
 
 pub(super) enum DirectHello {
-    /// `None` invalidates an earlier confirmation when recovery holds any path.
-    Writer(Option<HelloCmp>),
+    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg },
     Reader(HelloCmp),
 }
 
@@ -30,15 +29,23 @@ pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
 #[derive(Default)]
 struct Work {
     retry: BTreeSet<String>,
+    awaiting_compensator: BTreeSet<String>,
     cursor: Option<String>,
 }
 
 enum Delivery {
     Text(Change),
+    WakeCompensator,
     Ordinary {
         change: Option<Change>,
         record: Option<(String, Option<DurablePath>)>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PathOutcome {
+    Saved(bool),
+    AwaitingCompensator,
 }
 
 pub(super) struct MeshText {
@@ -51,6 +58,17 @@ pub(super) struct MeshText {
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
     rebirths: SessionRebirths,
+    host_hello: RefCell<Option<Rc<SyncMsg>>>,
+    catch_up_held: Cell<bool>,
+    caught_up: Cell<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUp {
+    Held,
+    Recheck,
+    Pending,
+    Confirmed,
 }
 
 fn warn(e: &JsValue) {
@@ -80,6 +98,9 @@ impl MeshText {
             on_merged,
             work: RefCell::new(Work::default()),
             rebirths,
+            host_hello: RefCell::new(None),
+            catch_up_held: Cell::new(false),
+            caught_up: Cell::new(false),
         }
     }
 
@@ -103,7 +124,7 @@ impl MeshText {
         path: &str,
         input: TextInput,
         notify: &mut Vec<Delivery>,
-    ) -> Result<bool, JsValue> {
+    ) -> Result<PathOutcome, JsValue> {
         let device = self.au.borrow().my_id();
         let writer = self.sy.borrow().agent().to_owned();
         let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
@@ -118,7 +139,7 @@ impl MeshText {
             .resume_text_locked(device, &writer, path, input, self.lease(), &self.rebirths)
             .await;
         if self.session.strong_count() == 0 {
-            return Ok(!remove || removed);
+            return Ok(PathOutcome::Saved(!remove || removed));
         }
         let (
             record,
@@ -127,7 +148,7 @@ impl MeshText {
             resync,
             saved,
             reflect_sibling,
-            scan_after_metadata,
+            scan_after_commit,
         ) = match outcome {
             TextOutcome::Committed {
                 record,
@@ -146,7 +167,7 @@ impl MeshText {
                     resync || was_blocked,
                     !remove || removed,
                     false,
-                    metadata_only,
+                    metadata_only || observe_again,
                 )
             }
             TextOutcome::NoChange {
@@ -158,7 +179,7 @@ impl MeshText {
             } => {
                 if pending {
                     self.work.borrow_mut().retry.insert(path.to_owned());
-                    return Ok(saved);
+                    return Ok(PathOutcome::Saved(saved));
                 }
                 (
                     record,
@@ -169,6 +190,15 @@ impl MeshText {
                     !local,
                     false,
                 )
+            }
+            TextOutcome::AwaitingCompensator => {
+                let mut work = self.work.borrow_mut();
+                work.retry.insert(path.to_owned());
+                // Wake once while a path is held so waiting tabs don't wake one another repeatedly.
+                if work.awaiting_compensator.insert(path.to_owned()) {
+                    notify.push(Delivery::WakeCompensator);
+                }
+                return Ok(PathOutcome::AwaitingCompensator);
             }
             TextOutcome::Blocked(e) => {
                 self.work.borrow_mut().retry.insert(path.to_owned());
@@ -196,11 +226,18 @@ impl MeshText {
             // These counters came from decoding against the exact checked record.
             self.sy.borrow_mut().copy_text_resync(path, &progress);
         }
-        self.work.borrow_mut().retry.remove(path);
-        if scan_after_metadata {
-            // The metadata is durable and imported. Only now may we interpret
-            // a file that survived or appeared while that intent was pending.
-            Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
+        {
+            let mut work = self.work.borrow_mut();
+            work.retry.remove(path);
+            work.awaiting_compensator.remove(path);
+        }
+        if scan_after_commit {
+            // Only after importing the commit can we interpret a later save
+            // against the correct visible base.
+            let rescanned = Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
+            if rescanned == PathOutcome::AwaitingCompensator {
+                return Ok(rescanned);
+            }
         }
         if changed_record && reflect_sibling {
             if let Some(change) = self.sy.borrow().current_path_write(path).change {
@@ -220,7 +257,7 @@ impl MeshText {
         for msg in replies {
             self.sign(Scope::Swarm, msg, &|p| p != path);
         }
-        Ok(saved)
+        Ok(PathOutcome::Saved(saved))
     }
 
     fn notify(&self, deliveries: Vec<Delivery>) {
@@ -230,6 +267,7 @@ impl MeshText {
             }
             match delivery {
                 Delivery::Text(change) => (self.on_merged)(change),
+                Delivery::WakeCompensator => recovery::wake_siblings(self.topic),
                 Delivery::Ordinary { change, record } => {
                     if let Some(change) = change {
                         (self.on_merged)(change);
@@ -251,7 +289,7 @@ impl MeshText {
         input: TextInput,
         released: Accepted,
         notify: &mut Vec<Delivery>,
-    ) -> Result<bool, JsValue> {
+    ) -> Result<PathOutcome, JsValue> {
         // Refresh released these messages, but the app snapshot still describes
         // the checkout before any of them are applied.
         let saved = self.path_locked(lock, path, input, notify).await;
@@ -296,13 +334,17 @@ impl MeshText {
             }
             Err(e) => Err(e),
         };
-        if saved.is_ok() {
-            recovery::wake_siblings(self.topic);
+        match saved {
+            Ok(PathOutcome::Saved(saved)) => {
+                recovery::wake_siblings(self.topic);
+                Ok(saved)
+            }
+            Ok(PathOutcome::AwaitingCompensator) => Err(storage_error(recovery::AWAITING_COMPENSATOR)),
+            Err(e) => {
+                warn(&e);
+                Err(storage_error("Unable to save text safely. Check browser storage and retry."))
+            }
         }
-        saved.map_err(|e| {
-            warn(&e);
-            storage_error("Unable to save text safely. Check browser storage and retry.")
-        })
     }
 
     fn receive(&self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool, notify: &mut Vec<Delivery>) {
@@ -432,14 +474,15 @@ impl MeshText {
                 }
             } else {
                 let paths = self.checked_reply_locked(lock, &msg).await?;
+                if let (Some(_), SyncMsg::Hello { versions, lww_versions }) = (direct, &msg) {
+                    let comparison = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
+                    let inventory = SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() };
+                    comparisons.push(DirectHello::Writer { comparison, inventory });
+                }
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
                 };
-                if direct.is_some() && matches!(&msg, SyncMsg::Hello { .. }) {
-                    let cmp = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
-                    comparisons.push(DirectHello::Writer(cmp));
-                }
                 self.receive(msg, &blocked, notify);
             }
         }
@@ -472,52 +515,92 @@ impl MeshText {
         Ok(comparisons)
     }
 
-    pub(super) fn confirm_after_pending_writes(
-        self: &Rc<Self>,
-        cmp: HelloCmp,
-        host_confirmation: Rc<Cell<Option<HelloCmp>>>,
-        caught_up: Weak<Cell<bool>>,
-    ) {
+    pub(super) fn caught_up(&self) -> bool {
+        self.caught_up.get()
+    }
+
+    pub(super) fn catch_up_held(&self) -> bool {
+        self.catch_up_held.get()
+    }
+
+    pub(super) fn forget_host_hello(&self) {
+        self.host_hello.take();
+    }
+
+    pub(super) fn remember_host_hello(self: &Rc<Self>, inventory: SyncMsg, comparison: Option<HelloCmp>) {
+        if self.caught_up() || self.session.strong_count() == 0 {
+            return;
+        }
+        let inventory = Rc::new(inventory);
+        self.host_hello.replace(Some(inventory.clone()));
+        self.set_catch_up_held(comparison.is_none());
+        if comparison.is_some_and(|cmp| self.sy.borrow().has_caught_up_to(cmp)) {
+            self.confirm_after_pending_writes(inventory);
+        }
+    }
+
+    fn set_catch_up_held(&self, held: bool) {
+        if self.catch_up_held.replace(held) != held {
+            let event = if held { "riftpipe:mesh-catch-up-held" } else { "riftpipe:mesh-catch-up-released" };
+            dispatch_mesh_event(event, &hex32(&self.topic));
+        }
+    }
+
+    fn is_current_host_hello(&self, inventory: &Rc<SyncMsg>) -> bool {
+        self.session.strong_count() != 0
+            && self.host_hello.borrow().as_ref().is_some_and(|last| Rc::ptr_eq(last, inventory))
+    }
+
+    fn confirm_after_pending_writes(self: &Rc<Self>, inventory: Rc<SyncMsg>) {
         let generation = self.sy.borrow().generation();
         let lane = Rc::downgrade(self);
         opfs::after_pending_writes(self.topic, move || {
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(lane) = lane.upgrade() else { return };
-                if lane.clone().confirm_host_catch_up(cmp, generation, host_confirmation, caught_up).await
-                    && lane.session.strong_count() != 0
-                {
-                    dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
+                let result = lane.clone().confirm_host_catch_up(inventory.clone(), generation).await;
+                if !lane.is_current_host_hello(&inventory) {
+                    return;
+                }
+                match result {
+                    CatchUp::Held => lane.set_catch_up_held(true),
+                    CatchUp::Recheck => lane.confirm_after_pending_writes(inventory),
+                    CatchUp::Pending => lane.set_catch_up_held(false),
+                    CatchUp::Confirmed => {
+                        lane.set_catch_up_held(false);
+                        lane.forget_host_hello();
+                        dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
+                    }
                 }
             });
         });
     }
 
-    async fn confirm_host_catch_up(
-        self: Rc<Self>,
-        cmp: HelloCmp,
-        generation: u64,
-        host_confirmation: Rc<Cell<Option<HelloCmp>>>,
-        caught_up: Weak<Cell<bool>>,
-    ) -> bool {
+    async fn confirm_host_catch_up(self: Rc<Self>, inventory: Rc<SyncMsg>, generation: u64) -> CatchUp {
         with_recovery_lock(self.topic, move |lock| async move {
-            if self.session.strong_count() == 0 || host_confirmation.get() != Some(cmp) {
-                return Ok(false);
+            if !self.is_current_host_hello(&inventory) || self.caught_up() {
+                return Ok(CatchUp::Pending);
             }
-            // Text commits are synchronous with the checked lane, not the ordinary write
-            // queue. A path can become held while we wait for those other writes to settle.
+            // Never confirm from a filtered Hello. Retain the last admitted host inventory
+            // only to compare it again under the publication gate once recovery releases it.
             if !self.checked_publication_locked(&lock).await?.is_empty() {
-                return Ok(false);
+                return Ok(CatchUp::Held);
             }
-            let Some(caught_up) = caught_up.upgrade() else { return Ok(false) };
+            if !self.is_current_host_hello(&inventory) {
+                return Ok(CatchUp::Pending);
+            }
             let sy = self.sy.borrow();
-            Ok(self.session.strong_count() != 0
-                && host_confirmation.get() == Some(cmp)
-                && sy.generation() == generation
-                && sy.has_caught_up_to(cmp)
-                && !caught_up.replace(true))
+            if sy.generation() != generation {
+                return Ok(CatchUp::Recheck);
+            }
+            if sy.compare_hello(&inventory).is_some_and(|cmp| sy.has_caught_up_to(cmp)) {
+                self.caught_up.set(true);
+                Ok(CatchUp::Confirmed)
+            } else {
+                Ok(CatchUp::Pending)
+            }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(CatchUp::Held)
     }
 
     pub(super) async fn process(
@@ -602,7 +685,7 @@ impl MeshText {
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
             if this.session.strong_count() == 0 {
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), false, true));
             }
             let (_, acc) = update_trust_locked(
                 &lock,
@@ -640,17 +723,23 @@ impl MeshText {
                 }
                 this.work.borrow_mut().cursor = Some(path.clone());
             }
-            let released = blocked
-                .difference(&this.blocked_locked(&lock).await?)
-                .next()
-                .is_some();
-            Ok((notify, released || this.sy.borrow().generation() != prev))
+            let remaining = this.blocked_locked(&lock).await?;
+            let released = blocked.difference(&remaining).next().is_some();
+            Ok((notify, released || this.sy.borrow().generation() != prev, !remaining.is_empty()))
         })
         .await;
         match result {
-            Ok((notify, changed)) => {
+            Ok((notify, changed, held)) => {
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
+                if !held && !self.caught_up() && (changed || self.catch_up_held()) {
+                    let inventory = self.host_hello.borrow().clone();
+                    if let Some(inventory) = inventory {
+                        self.confirm_after_pending_writes(inventory);
+                    } else {
+                        self.set_catch_up_held(false);
+                    }
+                }
                 if changed {
                     recovery::wake_siblings(self.topic);
                 }
@@ -681,6 +770,7 @@ mod tests {
         sync::{DurableKind, MeshAssembler, Syncer},
         text::EgWalkerText,
     };
+    use wasm_bindgen::JsCast;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     const CARD: &str = "card.md";
@@ -1219,7 +1309,7 @@ mod tests {
                 apply: vec![incoming],
                 ..Accepted::default()
             };
-            assert!(
+            assert_eq!(
                 lane.produce_locked(
                     &lock,
                     CARD,
@@ -1227,7 +1317,8 @@ mod tests {
                     released,
                     &mut Vec::new()
                 )
-                .await?
+                .await?,
+                PathOutcome::Saved(true),
             );
             Ok(())
         })
@@ -1276,6 +1367,32 @@ mod tests {
         })
         .await
         .unwrap();
+        let other = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("sibling"));
+        let (result, deliveries, pending, repeated, repeated_deliveries) = with_recovery_lock(topic, {
+            let lane = other.lane.clone();
+            move |lock| async move {
+                let mut deliveries = Vec::new();
+                let result = lane.path_locked(&lock, CARD, TextInput::Retry, &mut deliveries).await;
+                let pending = lock.load_or_new(device).await?.text_intents().contains_key(CARD);
+                let mut repeated_deliveries = Vec::new();
+                let repeated = lane.path_locked(&lock, CARD, TextInput::Retry, &mut repeated_deliveries).await;
+                Ok((result, deliveries, pending, repeated, repeated_deliveries))
+            }
+        }).await.unwrap();
+        assert!(matches!(deliveries.as_slice(), [Delivery::WakeCompensator]),
+            "blocked redo must schedule a sibling wake");
+        assert_eq!(result.unwrap(), PathOutcome::AwaitingCompensator);
+        assert!(pending, "waiting must preserve the original journal intent");
+        assert_eq!(repeated.unwrap(), PathOutcome::AwaitingCompensator);
+        assert!(repeated_deliveries.is_empty(), "waiting tabs must not wake each other in a loop");
+        let (send, wake) = futures_channel::oneshot::channel();
+        let mut send = Some(send);
+        let _listener = recovery::WakeListener::new(topic, move || {
+            if let Some(send) = send.take() { let _ = send.send(()); }
+        }).unwrap();
+        other.lane.notify(deliveries);
+        wake.await.unwrap();
+        assert!(!other.drain().iter().any(contains_card));
         tab.lane.clone().retry().await;
         let mut sent_text = false;
         for msg in tab.drain() {
@@ -1290,6 +1407,61 @@ mod tests {
             }
         }
         assert!(sent_text, "corrected text must eventually publish");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_visible_remove_finishes_before_deleting() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        stop_after(topic, CARD, TextBarrier::Visible);
+        tab.event(Some(incoming), Publish::None).await;
+        let installed = opfs::read_text_path_checked(&topic, CARD).await;
+        assert!(matches!(installed, Lookup::Found(_)));
+        let lane = tab.lane.clone();
+        let result = with_recovery_lock(topic, move |lock| async move {
+            crate::recovery::abort_next_write(topic);
+            Ok(lane.path_locked(&lock, CARD, TextInput::Remove, &mut Vec::new()).await)
+        }).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, installed,
+            "a failed Visible finish must not delete the installed file");
+        assert!(!tab.drain().iter().any(contains_card));
+        inject_recovery_io(topic, CARD, RecoveryIo::RemoveText);
+        assert!(tab.lane.clone().produce(CARD.into(), TextInput::Remove).await.is_err());
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, installed);
+        assert!(matches!(opfs::read_record_checked(&topic, CARD).await,
+            Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })),
+            "the removal must write a tombstone before trying to delete the checkout");
+        tab.lane.clone().retry().await;
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Missing);
+        assert!(tab.lane.sy.borrow().is_tombstoned(CARD));
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_visible_finish_rescans_saved_text_before_publish() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        stop_after(topic, CARD, TextBarrier::Visible);
+        tab.event(Some(incoming), Publish::None).await;
+        let Lookup::Found(installed) = opfs::read_text_path_checked(&topic, CARD).await else {
+            panic!("installed checkout");
+        };
+        let saved = format!("{installed}my work\n");
+        assert!(tab.lane.clone().produce(CARD.into(), TextInput::Save(saved.clone())).await.unwrap());
+        assert!(!tab.drain().iter().any(contains_card));
+        tab.lane.clone().retry().await;
+        let mut sent = false;
+        for msg in tab.drain() {
+            if let SyncMsg::TextDelta { ops, .. } = msg {
+                let mut doc = EgWalkerText::new("reader");
+                assert!(doc.merge(&ops));
+                assert_eq!(doc.content(), saved, "the first published record must include the Visible save");
+                sent = true;
+            }
+        }
+        assert!(sent, "recovery must publish without waiting for another tick");
     }
 
     #[wasm_bindgen_test]
@@ -1595,35 +1767,41 @@ mod tests {
         let (topic, seed, cache, incoming) = fixture(true, false).await;
         let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         tab.hold_lease().await;
-        let hellos = writer_hello(tab.lane.clone()).await;
-        let [DirectHello::Writer(Some(cmp))] = hellos.as_slice() else {
+        let mut hellos = writer_hello(tab.lane.clone()).await;
+        let Some(DirectHello::Writer { comparison: Some(_), inventory }) = hellos.pop() else {
             panic!("a committed checkout can confirm the direct host digest");
         };
-        let cmp = *cmp;
+        let inventory = Rc::new(inventory);
         let generation = tab.lane.sy.borrow().generation();
-        let host_confirmation = Rc::new(Cell::new(Some(cmp)));
-        let caught_up = Rc::new(Cell::new(false));
+        tab.lane.host_hello.replace(Some(inventory.clone()));
 
         inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
         tab.event(Some(incoming), Publish::None).await;
         assert_eq!(tab.lane.sy.borrow().generation(), generation, "the held draft is not published");
-        assert!(matches!(writer_hello(tab.lane.clone()).await.as_slice(), [DirectHello::Writer(None)]));
-        assert!(!tab.lane.clone().confirm_host_catch_up(
-            cmp, generation, host_confirmation.clone(), Rc::downgrade(&caught_up),
-        ).await, "the old comparison cannot confirm while the path is held");
-        assert!(!caught_up.get());
+        assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Held,
+            "the old comparison cannot confirm while the path is held");
 
-        tab.lane.clone().retry().await;
-        let hellos = writer_hello(tab.lane.clone()).await;
-        let [DirectHello::Writer(Some(cmp))] = hellos.as_slice() else {
-            panic!("the host can confirm a newly committed checkout");
+        let mut hellos = writer_hello(tab.lane.clone()).await;
+        let Some(DirectHello::Writer { comparison: None, inventory }) = hellos.pop() else {
+            panic!("a held path must prevent host comparison");
         };
-        host_confirmation.set(Some(*cmp));
-        let generation = tab.lane.sy.borrow().generation();
-        assert!(tab.lane.clone().confirm_host_catch_up(
-            *cmp, generation, host_confirmation, Rc::downgrade(&caught_up),
-        ).await);
-        assert!(caught_up.get());
+        assert!(inventory.path().is_none() && contains_card(&inventory), "retain the unfiltered host inventory");
+        tab.lane.remember_host_hello(inventory, None);
+        assert!(tab.lane.catch_up_held() && !tab.lane.caught_up());
+
+        let (send, caught_up) = futures_channel::oneshot::channel();
+        let mut send = Some(send);
+        let topic_hex = hex32(&topic);
+        let _listener = WindowListener::add("riftpipe:mesh-caught-up", move |e| {
+            let detail = e.dyn_into::<web_sys::CustomEvent>().unwrap().detail();
+            if detail.as_string().as_deref() == Some(topic_hex.as_str()) {
+                if let Some(send) = send.take() { let _ = send.send(()); }
+            }
+        }).unwrap();
+        tab.lane.clone().retry().await;
+        caught_up.await.unwrap();
+        assert!(tab.lane.caught_up() && !tab.lane.catch_up_held(),
+            "a released path must not wait for another host Hello");
     }
     #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
