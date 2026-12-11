@@ -318,6 +318,7 @@ try {
       const saving = await dialog.getByText("Saving…", { exact: true }).isVisible();
       const reload = await dialog.getByRole("button", { name: "Reload", exact: true }).isVisible();
       if (await dialog.getByRole("button", { name: "Copy invite", exact: true }).isVisible()) throw new Error("a route-bound retry offered to copy a draft");
+      if (!(await dialog.getByRole("textbox", { name: "Link", exact: true }).isDisabled())) throw new Error("a route-bound retry enabled the invite field during the save");
       await page.evaluate(() => window.addEventListener("popstate", () => { globalThis.backObserved = true; }, { once: true }));
       await page.goBack();
       await page.waitForFunction(() => globalThis.backObserved === true && !location.hash, null, { timeout: TIMEOUT });
@@ -403,6 +404,11 @@ try {
       }
       assertNoBoardLinkSecrets(confirmation.message, "the reload confirmation", secrets);
       if (await linkInput.inputValue() !== draft) throw new Error("dismissing Reload lost the pasted invite");
+      if (!(await linkInput.evaluate((input) => input.readOnly && !input.disabled))) throw new Error("a stalled pasted invite must be read-only and enabled");
+      await linkInput.press("ControlOrMeta+A");
+      if (!(await linkInput.evaluate((input) => input === document.activeElement && input.selectionStart === 0 && input.selectionEnd === input.value.length))) {
+        throw new Error("the pasted invite could not be selected for manual copying");
+      }
       await dialog.getByRole("button", { name: "Copy invite", exact: true }).click();
       await dialog.getByText("Invite copied.", { exact: true }).waitFor({ timeout: TIMEOUT });
       if (await page.evaluate(() => navigator.clipboard.readText()) !== draft) throw new Error("Copy invite did not preserve the pasted link");

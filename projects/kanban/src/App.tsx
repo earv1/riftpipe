@@ -2303,7 +2303,15 @@ function AddBoardDialog(props: {
         <h3>Add a board</h3>
         <label>
           Link
-          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} readOnly={routeBound} disabled={props.saving} onInput={(e) => void onLink(e.currentTarget.value)} />
+          <input
+            name="board-link"
+            type="text"
+            placeholder="https://…#… or a ticket"
+            value={link()}
+            readOnly={routeBound || props.saving}
+            disabled={routeBound && props.saving}
+            onInput={(e) => void onLink(e.currentTarget.value)}
+          />
         </label>
         <label>
           Label on this device
