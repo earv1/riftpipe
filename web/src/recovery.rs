@@ -1029,9 +1029,16 @@ pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<St
     }
 }
 
+thread_local! {
+    // BroadcastChannel suppresses only the sending object, not other objects in this tab.
+    static RECOVERY_TAB: String = format!("{:016x}", crate::tree_sync::random_u64());
+}
+
 pub(crate) fn wake_siblings(topic: [u8; 32]) {
     if let Ok(channel) = web_sys::BroadcastChannel::new(&lock_name(&topic)) {
-        let _ = channel.post_message(&JsValue::NULL);
+        RECOVERY_TAB.with(|tab| {
+            let _ = channel.post_message(&JsValue::from_str(tab));
+        });
         channel.close();
     }
 }
@@ -1042,9 +1049,22 @@ pub(crate) struct WakeListener {
 }
 
 impl WakeListener {
-    pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
+    pub(crate) fn new(topic: [u8; 32], wake: impl FnMut() + 'static) -> Option<Self> {
+        RECOVERY_TAB.with(|tab| Self::listen(topic, tab.clone(), wake))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_sibling_tab(topic: [u8; 32], wake: impl FnMut() + 'static) -> Option<Self> {
+        Self::listen(topic, "test-sibling-tab".into(), wake)
+    }
+
+    fn listen(topic: [u8; 32], tab: String, mut wake: impl FnMut() + 'static) -> Option<Self> {
         let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
-        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| wake());
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+            if event.data().as_string().as_deref() != Some(tab.as_str()) {
+                wake();
+            }
+        });
         channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
         Some(Self {
             channel,

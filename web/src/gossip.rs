@@ -1506,6 +1506,14 @@ fn save_local_delete_record(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_co
     }
 }
 
+fn recovery_wake_signal() -> (impl Fn() + Clone, futures_channel::mpsc::Receiver<()>) {
+    // A bounded channel grants one slot per sender. Share the one sender so
+    // concurrent sources can leave at most one follow-up recovery pending.
+    let (sender, receiver) = futures_channel::mpsc::channel(0);
+    let sender = Rc::new(RefCell::new(sender));
+    (move || { let _ = sender.borrow_mut().try_send(()); }, receiver)
+}
+
 /// The sync's one outbound queue (see `core::outqueue`) + the drain task's wakeup.
 #[derive(Clone)]
 struct Out {
@@ -1717,17 +1725,14 @@ impl GossipTreeSync {
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
         let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
-        let (recovery_tx, mut recovery_rx) = futures_channel::mpsc::channel(1);
+        let (wake_recovery, mut recovery_rx) = recovery_wake_signal();
         {
-            let mut wake = recovery_tx.clone();
+            let wake = wake_recovery.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if acquire.await.is_some() { let _ = wake.try_send(()); }
+                if acquire.await.is_some() { wake(); }
             });
         }
-        let recovery_wake = crate::recovery::WakeListener::new(topic, {
-            let mut wake = recovery_tx.clone();
-            move || { let _ = wake.try_send(()); }
-        });
+        let recovery_wake = crate::recovery::WakeListener::new(topic, wake_recovery.clone());
 
         let (sy, nb, rt, vs, snd, cph, st, ot, ms, lane) = (
             syncer.clone(),
@@ -2011,14 +2016,11 @@ impl GossipTreeSync {
         // Sibling tabs on this board persist claims/grants/revokes/epochs to
         // localStorage; their `storage` events feed them in here. Weak refs:
         // the listener must not keep a torn-down sync alive.
-        let storage = {
-            let mut wake = recovery_tx;
-            StorageListener::add(move |ev: web_sys::StorageEvent| {
-                let Some(key) = ev.key() else { return };
-                if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
-                let _ = wake.try_send(());
-            })
-        };
+        let storage = StorageListener::add(move |ev: web_sys::StorageEvent| {
+            let Some(key) = ev.key() else { return };
+            if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
+            wake_recovery();
+        });
 
         GossipTreeSync {
             syncer,
@@ -2595,6 +2597,24 @@ mod tests {
     use super::*;
     use riftpipe_core::sync::Change;
     use wasm_bindgen_test::*;
+
+    #[wasm_bindgen_test]
+    fn recovery_web_wake_coalesces_until_the_pending_signal_is_consumed() {
+        let (wake, mut pending) = recovery_wake_signal();
+        let other_source = wake.clone();
+        wake();
+        other_source();
+        assert!(pending.try_recv().is_ok());
+        assert!(pending.try_recv().is_err(), "only one recovery may be queued");
+
+        // With the first signal consumed, recovery can await OPFS while both
+        // producers request another pass. One follow-up covers both.
+        other_source();
+        wake();
+        other_source();
+        assert!(pending.try_recv().is_ok());
+        assert!(pending.try_recv().is_err(), "only one follow-up may be queued");
+    }
 
     /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
     /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.

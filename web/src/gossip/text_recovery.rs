@@ -671,9 +671,11 @@ impl MeshText {
     }
 
     pub(super) async fn retry_on_wake(self: Rc<Self>, ae: &mut AntiEntropy) {
-        self.retry().await;
-        ae.on_loss(js_sys::Date::now() as u64);
+        if self.retry().await {
+            ae.on_loss(js_sys::Date::now() as u64);
+        }
     }
+
     pub(super) async fn retry(self: Rc<Self>) -> bool {
         if self.session.strong_count() == 0 {
             return false;
@@ -1400,7 +1402,7 @@ mod tests {
         assert!(repeated_deliveries.is_empty(), "waiting tabs must not wake each other in a loop");
         let (send, wake) = futures_channel::oneshot::channel();
         let mut send = Some(send);
-        let _listener = recovery::WakeListener::new(topic, move || {
+        let _listener = recovery::WakeListener::for_sibling_tab(topic, move || {
             if let Some(send) = send.take() { let _ = send.send(()); }
         }).unwrap();
         other.lane.notify(deliveries);
