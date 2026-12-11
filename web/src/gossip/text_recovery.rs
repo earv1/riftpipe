@@ -1349,6 +1349,34 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_visible_remove_finishes_before_deleting() {
+        let (topic, seed, cache, incoming) = fixture(false, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        stop_after(topic, CARD, TextBarrier::Visible);
+        tab.event(Some(incoming), Publish::None).await;
+        let installed = opfs::read_text_path_checked(&topic, CARD).await;
+        assert!(matches!(installed, Lookup::Found(_)));
+        let lane = tab.lane.clone();
+        let result = with_recovery_lock(topic, move |lock| async move {
+            crate::recovery::abort_next_write(topic);
+            Ok(lane.path_locked(&lock, CARD, TextInput::Remove, &mut Vec::new()).await)
+        }).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, installed,
+            "a failed Visible finish must not delete the installed file");
+        assert!(!tab.drain().iter().any(contains_card));
+        inject_recovery_io(topic, CARD, RecoveryIo::RemoveText);
+        assert!(tab.lane.clone().produce(CARD.into(), TextInput::Remove).await.is_err());
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, installed);
+        assert!(matches!(opfs::read_record_checked(&topic, CARD).await,
+            Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })),
+            "the removal must write a tombstone before trying to delete the checkout");
+        tab.lane.clone().retry().await;
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Missing);
+        assert!(tab.lane.sy.borrow().is_tombstoned(CARD));
+    }
+    #[wasm_bindgen_test]
     async fn recovery_web_pending_remove_blocks_incomplete_recreate() {
         let (topic, seed, cache, incoming) = fixture(false, false).await;
         let tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);

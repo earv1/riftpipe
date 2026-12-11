@@ -670,34 +670,31 @@ impl RecoveryLock {
         lease: bool,
         rebirths: &SessionRebirths,
     ) -> Result<TextOutcome, JsValue> {
+        let state = self.load_or_new(device).await?;
+        let intent = state
+            .text_intents()
+            .get(path)
+            .ok_or_else(|| error("missing fenced removal intent"))?;
+        match intent.phase() {
+            ProjectionPhase::Visible(_) => {
+                // Finish the installed checkout first. A new intent then owns the removal.
+                if let Some(TextOutcome::AwaitingCompensator) = self
+                    .resume_intent(device, writer, path, Some(lease), rebirths)
+                    .await?
+                {
+                    return Ok(TextOutcome::AwaitingCompensator);
+                }
+                return Box::pin(self.run_text(device, writer, path, TextInput::Remove, lease, rebirths)).await;
+            }
+            ProjectionPhase::Planned { .. } | ProjectionPhase::Staged(_) => {}
+            ProjectionPhase::Ready { .. } => return Err(error("removal was not fenced")),
+        }
         let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
         let removed = if observed.is_some() {
             opfs::remove_text_path_checked(&self.topic, path).await?
         } else {
             false
         };
-        let state = self.load_or_new(device).await?;
-        let intent = state
-            .text_intents()
-            .get(path)
-            .ok_or_else(|| error("missing fenced removal intent"))?;
-        if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
-            // Retire the proven installation before journaling the checked absence
-            // at its installed base. No app save can interleave under this lock.
-            if let Some(TextOutcome::AwaitingCompensator) = self
-                .resume_intent(device, writer, path, Some(lease), rebirths)
-                .await?
-            {
-                return Ok(TextOutcome::AwaitingCompensator);
-            }
-            let mut outcome =
-                Box::pin(self.run_text(device, writer, path, TextInput::Scan, lease, rebirths))
-                    .await?;
-            if let TextOutcome::NoChange { saved, .. } = &mut outcome {
-                *saved = removed;
-            }
-            return Ok(outcome);
-        }
         let staged =
             stage_text(intent, Lookup::Missing, new_id(), writer).map_err(|e| error(&e))?;
         let id = intent.id();
