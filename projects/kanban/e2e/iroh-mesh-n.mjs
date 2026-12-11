@@ -27,10 +27,14 @@ const ownAddMs = [];
 const OWN_ADD_TIMEOUT_MS = 60000;
 const BOARD_OPEN_TIMEOUT_MS = 20000;
 
-async function openMeshBoard(name, pg) {
+async function openMeshBoard(name, pg, onSettled) {
   const t0 = Date.now();
   try {
-    await openBoard(pg, { timeout: BOARD_OPEN_TIMEOUT_MS });
+    try {
+      await openBoard(pg, { timeout: BOARD_OPEN_TIMEOUT_MS });
+    } finally {
+      onSettled?.();
+    }
   } catch (e) {
     const state = await pg.evaluate(() => ({
       firstBoard: !!document.querySelector(".first-board"),
@@ -46,12 +50,14 @@ async function openMeshBoard(name, pg) {
 }
 
 // Add a card on `pg` and wait for the page to show it; a timeout is diagnosed, then thrown.
-async function addCard(name, pg, title) {
+async function addCard(name, pg, title, delivery) {
   const since = await pageNow(pg);
   const t0 = Date.now();
   const inp = pg.locator(".add-card input").first();
   await inp.fill(title);
+  delivery?.("submit-start", title);
   await inp.press("Enter");
+  delivery?.("submit-end", title);
   try {
     await pg.waitForSelector(`text=${title}`, { timeout: OWN_ADD_TIMEOUT_MS });
   } catch (e) {
@@ -64,9 +70,9 @@ async function addCard(name, pg, title) {
 }
 
 // addCard, not thrown: the ms it took, or null after diagnose() on a timeout.
-async function addCardSeen(name, pg, title) {
+async function addCardSeen(name, pg, title, delivery) {
   try {
-    await addCard(name, pg, title);
+    await addCard(name, pg, title, delivery);
     return ownAddMs[ownAddMs.length - 1];
   } catch {
     return null;
@@ -127,6 +133,10 @@ async function expectAll(pages, titles) {
   return failed;
 }
 
+const meshCpu = process.env.TRACE_MESH_CPU === "1" ? (await import("./trace-mesh-cpu.mjs")).traceMeshCpu() : null;
+const protocol = process.env.TRACE_A2_PROTOCOL === "1";
+const traceDelivery = protocol || process.env.TRACE_A2_OPEN === "1"
+  ? (await import("./trace-mesh-delivery.mjs")).traceMeshDelivery : null;
 const browser = await launchBrowser();
 // A browser context (profile) whose pages record long tasks for the ADD lines.
 const newContext = async () => {
@@ -236,12 +246,24 @@ try {
   // must find out via BroadcastChannel, not a manual refresh.
   const a2 = await a.context().newPage();
   a2.on("pageerror", (e) => console.log("A2 pageerror:", e.message));
-  await a2.goto(base, { waitUntil: "load" });
-  await openMeshBoard("A2", a2);
+  const deliveryA2 = await traceDelivery?.(a2, "A2", { boardOpen: true, protocol });
+  meshCpu?.("navigation-start");
+  deliveryA2?.("navigation-start", "document");
+  try {
+    await a2.goto(base, { waitUntil: "load" });
+  } finally {
+    deliveryA2?.("navigation-settled", "document");
+    meshCpu?.("navigation-settled");
+  }
+  meshCpu?.("selector-start");
+  await openMeshBoard("A2", a2, () => meshCpu?.("open-settled"));
+  if (traceDelivery) await traceDelivery(a, "A1", { protocol });
+  const deliveryB = await traceDelivery?.(pages[1][1], "B", { protocol });
+  meshCpu?.("start", "phase4");
   const tTab = "A2-tab-" + rnd();
   let tabFailures = 0;
   let since = Date.now();
-  const tabAddMs = await addCardSeen("A2", a2, tTab);
+  const tabAddMs = await addCardSeen("A2", a2, tTab, deliveryA2);
   if (tabAddMs === null) tabFailures++;
   const siblingMs = await seen("A1(sibling)", a, tTab, 15000, since); // no reload!
   if (siblingMs === null) tabFailures++;
@@ -249,7 +271,7 @@ try {
   // And the reverse: a REMOTE peer's edit must reach BOTH same-profile tabs.
   const tRemote = "B-to-tabs-" + rnd();
   since = Date.now();
-  const remoteAddMs = await addCardSeen("B", pages[1][1], tRemote);
+  const remoteAddMs = await addCardSeen("B", pages[1][1], tRemote, deliveryB);
   if (remoteAddMs === null) tabFailures++;
   const remoteMs = [`B ${remoteAddMs}`];
   for (const [nm, pg] of [["A1", a], ["A2", a2]]) {
@@ -259,6 +281,7 @@ try {
   }
   console.log(`${tabFailures ? "phase 4 sightings" : "remote edit reached both same-profile tabs"} (ms from B's add: ${remoteMs.join(", ")})`);
   failures += tabFailures;
+  meshCpu?.("settled", "phase4");
 
   const rm = await a.evaluate(() => globalThis.riftpipe.routingMap()).catch(() => null);
   console.log("routing map (A's view):", JSON.stringify(rm));
