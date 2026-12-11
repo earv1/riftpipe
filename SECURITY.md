@@ -325,6 +325,9 @@ rotates.
   compensation. A browser tab taking over checks the previous tab's saved OPFS
   state before retrying its pending compensations. Browser retries preserve
   marks for other devices that another tab added while storage was unavailable.
+- **Native recovery scope.** Recovery guarantees cover the board's canonical
+  paths and its own staging files; content the local user duplicates under
+  another name (`cp`, hard link, rename) is local authorship, as on main.
 
 #### Caveats (phase 1)
 
