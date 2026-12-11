@@ -10,8 +10,11 @@
 //! tabs. The path API ([`read_path`] / [`write_path`] / [`list_path`]) addresses
 //! the active board's tree.
 
-use std::cell::RefCell;
+use std::{cell::{Cell, RefCell}, collections::BTreeSet};
 
+use crate::recovery::{with_recovery_lock, SessionRebirths, TextInput, TextOutcome};
+
+use riftpipe_core::recovery::{valid_text_path, Lookup};
 use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
 
 use wasm_bindgen::prelude::*;
@@ -29,22 +32,38 @@ const BOARDS_DIR: &str = ".boards";
 /// skips it.
 const SYNC_DIR: &str = ".riftpipe-sync";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoardActivation {
+    pub(crate) topic: [u8; 32],
+    generation: u64,
+}
+
 thread_local! {
-    /// The board (topic) the path API is scoped to — set on connect. Unset before
-    /// the first connect: then it's the board this page will connect to
-    /// ([`crate::tree_sync::page_board_topic`]), so pre-connect reads see the
-    /// same tree.
-    static ACTIVE_BOARD: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
+    /// Set on connect; before then the path API uses the board this page will connect to.
+    static ACTIVE_BOARD: Cell<Option<BoardActivation>> = const { Cell::new(None) };
 }
 
 /// Scope the path API to board `topic` (on connect).
 pub(crate) fn set_active_board(topic: [u8; 32]) {
-    ACTIVE_BOARD.with(|b| *b.borrow_mut() = Some(topic));
+    ACTIVE_BOARD.with(|board| {
+        let current = board.get();
+        if current.is_some_and(|active| active.topic == topic) { return; }
+        // A return to a previously opened topic is a new activation.
+        let generation = current.map_or(1, |active| active.generation.wrapping_add(1));
+        board.set(Some(BoardActivation { topic, generation }));
+    });
+}
+
+pub(crate) fn active_board_activation() -> BoardActivation {
+    ACTIVE_BOARD.with(Cell::get).unwrap_or_else(|| BoardActivation {
+        topic: crate::tree_sync::page_board_topic(),
+        generation: 0,
+    })
 }
 
 /// The board the path API currently addresses.
 pub(crate) fn active_board() -> [u8; 32] {
-    ACTIVE_BOARD.with(|b| *b.borrow()).unwrap_or_else(crate::tree_sync::page_board_topic)
+    active_board_activation().topic
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -102,23 +121,43 @@ pub async fn write_text(dir: &FileSystemDirectoryHandle, name: &str, content: &s
 /// Write bytes to a file in `dir` (created if absent). A failed write aborts its stream, so it
 /// leaves no browser swap file ([`is_browser_swap_file`]) behind.
 pub async fn write_bytes(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    write_bytes_with_close(dir, name, bytes, false).await
+}
+
+async fn write_bytes_with_close(dir: &FileSystemDirectoryHandle, name: &str, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
+    let handle = create_file_handle(dir, name).await?;
+    write_handle_with_close(&handle, bytes, fail_close).await
+}
+
+async fn create_file_handle(dir: &FileSystemDirectoryHandle, name: &str) -> Result<FileSystemFileHandle, JsValue> {
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(true);
-    let handle: FileSystemFileHandle =
-        JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await?.unchecked_into();
+    Ok(JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await?.unchecked_into())
+}
+
+async fn write_handle_with_close(handle: &FileSystemFileHandle, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
     let w: FileSystemWritableFileStream =
         JsFuture::from(handle.create_writable()).await?.unchecked_into();
-    let written = write_and_close(&w, bytes).await;
+    let written = write_and_close(&w, bytes, fail_close).await;
     if written.is_err() {
         let _ = JsFuture::from(w.abort()).await;
     }
     written
 }
 
-async fn write_and_close(w: &FileSystemWritableFileStream, bytes: &[u8]) -> Result<(), JsValue> {
+async fn write_and_close(w: &FileSystemWritableFileStream, bytes: &[u8], fail_close: bool) -> Result<(), JsValue> {
     JsFuture::from(w.write_with_u8_array(bytes)?).await?;
+    if fail_close {
+        return Err(JsValue::from_str("injected OPFS close failure"));
+    }
     JsFuture::from(w.close()).await?;
     Ok(())
+}
+
+/// The older raw helpers skip empty components. A path cannot use that
+/// spelling to bypass the text fence (e.g. `card.md/` aliases `card.md`).
+pub(crate) fn addresses_text(path: &str) -> bool {
+    is_text_path(path.trim_end_matches('/'))
 }
 
 /// Write bytes to a path like `notes/<id>/doc.md` on the active board's tree,
@@ -211,6 +250,204 @@ pub(crate) async fn read_record(topic: &[u8; 32], path: &str) -> Option<DurableP
     let dir = subdir(&root, SYNC_DIR, false).await.ok()?;
     let bytes = read_bytes(&dir, &format!("{}.rec", riftpipe_core::sync::record_name(path))).await?;
     postcard::from_bytes::<DurablePath>(&bytes).ok().filter(|rec| rec.path == path)
+}
+
+/// An expected missing handle is the only OPFS error that can establish absence.
+fn missing_handle(error: &JsValue) -> bool {
+    error.dyn_ref::<web_sys::DomException>().is_some_and(|e| e.name() == "NotFoundError")
+}
+
+fn lookup_result<T>(result: Result<Option<T>, JsValue>) -> Lookup<T> {
+    match result {
+        Ok(Some(value)) => Lookup::Found(value),
+        Ok(None) => Lookup::Missing,
+        Err(error) => Lookup::Unreadable(crate::recovery::describe_error(&error)),
+    }
+}
+
+async fn checked_dir(parent: &FileSystemDirectoryHandle, name: &str) -> Result<Option<FileSystemDirectoryHandle>, JsValue> {
+    match subdir(parent, name, false).await {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if missing_handle(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn checked_board_root(topic: &[u8; 32]) -> Result<Option<FileSystemDirectoryHandle>, JsValue> {
+    let Some(boards) = checked_dir(&opfs_root().await?, BOARDS_DIR).await? else { return Ok(None) };
+    checked_dir(&boards, &hex(topic)).await
+}
+
+async fn checked_parent(topic: &[u8; 32], path: &str) -> Result<Option<FileSystemDirectoryHandle>, JsValue> {
+    let Some(mut parent) = checked_board_root(topic).await? else { return Ok(None) };
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        for name in dirs.split('/') {
+            let Some(dir) = checked_dir(&parent, name).await? else { return Ok(None) };
+            parent = dir;
+        }
+    }
+    Ok(Some(parent))
+}
+
+fn text_leaf(path: &str) -> Result<&str, JsValue> {
+    if !valid_text_path(path) {
+        return Err(JsValue::from_str("invalid recovery text path"));
+    }
+    Ok(path.rsplit('/').next().expect("validated nonempty path"))
+}
+
+async fn checked_file(parent: &FileSystemDirectoryHandle, name: &str) -> Result<Option<FileSystemFileHandle>, JsValue> {
+    match JsFuture::from(parent.get_file_handle(name)).await {
+        Ok(handle) => Ok(Some(handle.unchecked_into())),
+        Err(error) if missing_handle(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn read_checked_bytes(parent: &FileSystemDirectoryHandle, name: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    let Some(handle) = checked_file(parent, name).await? else { return Ok(None) };
+    let file: File = JsFuture::from(handle.get_file()).await?.unchecked_into();
+    let buf = JsFuture::from(file.array_buffer()).await?;
+    Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
+}
+
+pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Lookup<String> {
+    lookup_result(async {
+        let name = text_leaf(path)?;
+        if fail_recovery_io(topic, path, RecoveryIo::ReadText) {
+            return Err(JsValue::from_str("injected OPFS read failure"));
+        }
+        let Some(parent) = checked_parent(topic, path).await? else { return Ok(None) };
+        read_checked_bytes(&parent, name).await?
+            .map(|bytes| String::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string())))
+            .transpose()
+    }.await)
+}
+
+pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
+    lookup_result(async {
+        text_leaf(path)?;
+        if fail_recovery_io(topic, path, RecoveryIo::ReadRecord) {
+            return Err(JsValue::from_str("injected OPFS read failure"));
+        }
+        let Some(root) = checked_board_root(topic).await? else { return Ok(None) };
+        let Some(parent) = checked_dir(&root, SYNC_DIR).await? else { return Ok(None) };
+        let name = format!("{}.rec", riftpipe_core::sync::record_name(path));
+        let Some(bytes) = read_checked_bytes(&parent, &name).await? else { return Ok(None) };
+        let (record, rest) = postcard::take_from_bytes::<DurablePath>(&bytes)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if record.path != path || !rest.is_empty() {
+            return Err(JsValue::from_str("invalid recovery record path or trailing data"));
+        }
+        Ok(Some(record))
+    }.await)
+}
+
+pub(crate) async fn write_record_checked(topic: &[u8; 32], record: &DurablePath) -> Result<(), JsValue> {
+    text_leaf(&record.path)?;
+    let dir = subdir(&board_root(topic).await?, SYNC_DIR, true).await?;
+    let bytes = postcard::to_allocvec(record).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let name = format!("{}.rec", riftpipe_core::sync::record_name(&record.path));
+    let temporary = format!("{RECOVERY_RECORD_TEMP}{}", hex(&riftpipe_core::crypto::generate_secret()));
+    let handle = create_file_handle(&dir, &temporary).await?;
+    let result = async {
+        // Refuse unsupported atomic installation before writing the payload.
+        let move_file: js_sys::Function = js_sys::Reflect::get(&handle, &"move".into())?.dyn_into()?;
+        write_handle_with_close(&handle, &bytes, fail_recovery_io(topic, &record.path, RecoveryIo::WriteRecord)).await?;
+        if fail_recovery_io(topic, &record.path, RecoveryIo::MoveRecord) {
+            // Model an interrupted tab: ordinary retries reclaim this temp.
+            return Ok(false);
+        }
+        let moved = move_file.call1(&handle, &name.into())?;
+        JsFuture::from(js_sys::Promise::resolve(&moved)).await?;
+        Ok(true)
+    }.await;
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(JsValue::from_str("injected interruption before OPFS record move")),
+        Err(error) => {
+            if let Err(cleanup) = JsFuture::from(dir.remove_entry(&temporary)).await {
+                if !missing_handle(&cleanup) { web_sys::console::warn_1(&cleanup); }
+            }
+            Err(error)
+        }
+    }
+}
+
+const RECOVERY_RECORD_TEMP: &str = ".recovery-record-";
+
+/// Only call while holding the board operation lock; no live temp can then belong to a sibling.
+pub(crate) async fn clear_recovery_record_temps(topic: &[u8; 32]) -> Result<(), JsValue> {
+    let Some(root) = checked_board_root(topic).await? else { return Ok(()) };
+    let Some(dir) = checked_dir(&root, SYNC_DIR).await? else { return Ok(()) };
+    for name in list(&dir).await {
+        if let Some(suffix) = name.strip_prefix(RECOVERY_RECORD_TEMP) {
+            if suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                JsFuture::from(dir.remove_entry(&name)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_text_path_checked(topic: &[u8; 32], path: &str, content: &str) -> Result<(), JsValue> {
+    let name = text_leaf(path)?;
+    let mut parent = board_root(topic).await?;
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        for dir in dirs.split('/') {
+            parent = subdir(&parent, dir, true).await?;
+        }
+    }
+    write_bytes_with_close(&parent, name, content.as_bytes(), fail_recovery_io(topic, path, RecoveryIo::WriteText)).await
+}
+
+pub(crate) async fn remove_text_path_checked(topic: &[u8; 32], path: &str) -> Result<bool, JsValue> {
+    let name = text_leaf(path)?;
+    let Some(parent) = checked_parent(topic, path).await? else { return Ok(false) };
+    let Some(_) = checked_file(&parent, name).await? else { return Ok(false) };
+    if fail_recovery_io(topic, path, RecoveryIo::RemoveText) {
+        return Err(JsValue::from_str("injected OPFS remove failure"));
+    }
+    JsFuture::from(parent.remove_entry(name)).await?;
+    // Directory cleanup is not part of the projection witness. Only remove
+    // empty ancestors; another file (or a browser swap) keeps the directory.
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        let Ok(Some(mut parent)) = checked_board_root(topic).await else { return Ok(true) };
+        let mut chain = Vec::new();
+        for name in dirs.split('/') {
+            let Ok(Some(child)) = checked_dir(&parent, name).await else { break };
+            chain.push((parent, name));
+            parent = child;
+        }
+        for (parent, name) in chain.into_iter().rev() {
+            if JsFuture::from(parent.remove_entry(name)).await.is_err() { break; }
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryIo { ReadText, ReadRecord, WriteText, WriteRecord, MoveRecord, RemoveText }
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_RECOVERY_IO: RefCell<Option<([u8; 32], String, RecoveryIo)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_recovery_io(topic: [u8; 32], path: &str, effect: RecoveryIo) {
+    FAIL_RECOVERY_IO.with(|fail| assert!(fail.replace(Some((topic, path.into(), effect))).is_none()));
+}
+
+fn fail_recovery_io(_topic: &[u8; 32], _path: &str, _effect: RecoveryIo) -> bool {
+    #[cfg(test)]
+    return FAIL_RECOVERY_IO.with(|fail| {
+        let mut fail = fail.borrow_mut();
+        fail.as_ref().is_some_and(|(topic, path, effect)| (topic, path.as_str(), *effect) == (_topic, _path, _effect))
+            && fail.take().is_some()
+    });
+    #[cfg(not(test))]
+    false
 }
 
 /// Is there (still) a file at `path` on board `topic`'s tree?
@@ -369,19 +606,13 @@ pub async fn board_claimed(topic: &[u8; 32]) -> bool {
     }
 }
 
-/// Push **every** file of board `topic`'s tree into the active sync, so a peer
-/// we connect to merges with our pre-existing state — not just live edits. This
-/// is **folder-generic**: `.md` files sync as text CRDTs, everything else as LWW,
-/// with no knowledge of any app's layout. Only that board's own tree is read, so
-/// another board's files (claimed or not) never reach this board's swarm.
-/// Kept only for the legacy WebRTC `connect_and_sync` path — `iroh_connect` uses
-/// [`restore_syncer`] instead, which resumes durable history/LWW versions.
-pub async fn prime_all(topic: [u8; 32]) {
+/// Prime non-text channels after the pair link is installed. The link observes
+/// text separately from checked storage under the operation lock.
+pub(crate) async fn prime_pair_nontext(topic: [u8; 32]) {
     let Ok(root) = board_root(&topic).await else { return };
     for (path, bytes) in tree_files(root).await {
-        // The text-vs-LWW channel comes from the library's single
-        // classification rule, inside `push`.
-        crate::tree_sync::push(&path, &bytes);
+        if active_board() != topic { break; }
+        if !is_text_path(&path) { crate::tree_sync::push(&path, &bytes); }
     }
 }
 
@@ -406,8 +637,8 @@ struct PendingWrite {
     after: Vec<Box<dyn FnOnce()>>,
 }
 
-/// Every durable write of the mesh path — merged files AND their records — goes
-/// through ONE serialized queue, latest-wins per `(board, path)`, and each entry
+/// Ordinary (non-mesh-text) writes go through one serialized queue, latest-wins
+/// per `(board, path)`. Mesh text uses the recovery lane instead. Each entry
 /// writes/removes its file BEFORE its record. So a record never lands ahead of the
 /// file it describes: a reload mid-write can only see the new file with the old record
 /// (restore treats it as a local edit = the merge again: duplication, never loss),
@@ -451,6 +682,25 @@ pub(crate) fn queue_merged_file(topic: [u8; 32], path: String, bytes: Vec<u8>, a
         e.file = Some(FileOp::Write(bytes));
         e.after.push(Box::new(after));
     });
+}
+
+/// Install a pair projection under the board operation lock.
+pub(crate) async fn install_pair_text(
+    topic: [u8; 32], change: &riftpipe_core::sync::Change, before: &Lookup<String>,
+) -> Result<(), JsValue> {
+    use riftpipe_core::sync::Change;
+    let path = match change { Change::Write { path, .. } | Change::Remove { path } => path };
+    let current = read_text_path_checked(&topic, path).await;
+    if &current != before || matches!(current, Lookup::Unreadable(_)) {
+        return Err(JsValue::from_str("pair merge has a stale checkout"));
+    }
+    match change {
+        Change::Write { bytes, .. } => {
+            let text = std::str::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            write_text_path_checked(&topic, path, text).await
+        }
+        Change::Remove { .. } => remove_text_path_checked(&topic, path).await.map(|_| ()),
+    }
 }
 
 thread_local! {
@@ -552,6 +802,38 @@ async fn drain_writes() {
             next
         });
         let Some(((topic, path), w)) = next else { break };
+        if addresses_text(&path) {
+            // Legacy record maintenance must not touch a mesh intent. Inbound
+            // text commits in the pair or mesh receive lane, not this queue.
+            let device = crate::tree_sync::load_or_create_device().id();
+            let result = with_recovery_lock(topic, move |lock| async move {
+                lock.require_unreserved_text(device, &path).await?;
+                match w.file {
+                    Some(FileOp::Write(bytes)) => write_path_in(&topic, &path, &bytes).await?,
+                    Some(FileOp::Remove) => { remove_text_path_checked(&topic, &path).await?; }
+                    None => {}
+                }
+                match w.record {
+                    Some(RecordOp::Write(bytes)) => {
+                        let record: DurablePath = postcard::from_bytes(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                        write_record_checked(&topic, &record).await?;
+                    }
+                    Some(RecordOp::Remove) => {
+                        let root = board_root(&topic).await?;
+                        if let Ok(dir) = subdir(&root, SYNC_DIR, false).await {
+                            JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&path)))).await?;
+                        }
+                    }
+                    None => {}
+                }
+                Ok(w.after)
+            }).await;
+            match result {
+                Ok(after) => for f in after { f(); },
+                Err(e) => web_sys::console::warn_1(&e),
+            }
+            continue;
+        }
         let mut record = w.record;
         match &w.file {
             Some(FileOp::Write(bytes)) => {
@@ -684,13 +966,19 @@ pub(crate) async fn flush_records() {
 /// Rebuild board `topic`'s Syncer from its durable records + OPFS files, BEFORE the
 /// mesh starts: unchanged files resume their exact history (same CRDT origin, same LWW
 /// version); files changed while closed become local edits on top; files without a
-/// usable record are primed as new (the old `prime_all` behaviour); files deleted
+/// usable record are primed as new (ordinary initial priming); files deleted
 /// while closed become tombstones (the NeighborUp catch-up ships their `Delete`);
 /// tombstone records stay deleted, and one whose file is back is a re-creation;
 /// unusable records are dropped. `.wal` files carry their own state (no record): their
 /// frames are re-read and raw lines are framed (the file rewritten when that changes it).
 /// Nothing is broadcast — the NeighborUp catch-up ships the whole state.
 pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
+    restore_syncer_with_rebirths(topic, agent, &SessionRebirths::default()).await
+}
+
+pub(crate) async fn restore_syncer_with_rebirths(
+    topic: [u8; 32], agent: String, rebirths: &SessionRebirths,
+) -> Syncer {
     let mut syncer = Syncer::new(agent);
     // Held until the `.wal` rewrites below have landed: an offline append racing them would
     // otherwise be erased (or framed twice).
@@ -711,7 +999,12 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
         }
     }
     let now = js_sys::Date::now() as u64;
+    let mut text_paths = BTreeSet::new();
     for (path, bytes) in tree_files(root.clone()).await {
+        if is_text_path(&path) {
+            text_paths.insert(path);
+            continue;
+        }
         if is_wal_path(&path) {
             if recs.remove(&path).is_some() {
                 queue_record_removal(topic, path.clone());
@@ -730,9 +1023,7 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
                 }
             }
             Some(Restored::Unusable) | None => {
-                if is_text_path(&path) {
-                    let _ = syncer.local_text(&path, &String::from_utf8_lossy(&bytes));
-                } else if riftpipe_core::sync::is_image_path(&path) {
+                if riftpipe_core::sync::is_image_path(&path) {
                     let _ = syncer.local_image(&path, &bytes);
                 } else {
                     let _ = syncer.local_lww(&path, bytes, now);
@@ -748,6 +1039,10 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
     let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
     rest.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, rec) in rest {
+        if is_text_path(&path) {
+            text_paths.insert(path);
+            continue;
+        }
         if is_wal_path(&path) {
             queue_record_removal(topic, path);
             continue;
@@ -766,7 +1061,62 @@ pub async fn restore_syncer(topic: [u8; 32], agent: String) -> Syncer {
         }
     }
     writes_settled(topic, None).await;
+    let device = crate::tree_sync::load_or_create_device().id();
+    let pending = with_recovery_lock(topic, move |lock| async move {
+        let state = lock.load_or_new(device).await?;
+        clear_recovery_record_temps(&topic).await?;
+        Ok(state.text_intents().keys().cloned().collect::<BTreeSet<_>>())
+    }).await;
+    match pending {
+        Ok(paths) => {
+            text_paths.retain(|path| !paths.contains(path));
+            for path in paths.into_iter().chain(text_paths) {
+                restore_text_path(topic, &mut syncer, path, rebirths).await;
+            }
+        }
+        Err(e) => web_sys::console::warn_1(&e),
+    }
     syncer
+}
+
+pub(crate) async fn restore_text_path(
+    topic: [u8; 32], syncer: &mut Syncer, path: String, rebirths: &SessionRebirths,
+) {
+    let device = crate::tree_sync::load_or_create_device().id();
+    let writer = syncer.agent().to_owned();
+    let rebirths = rebirths.clone();
+    let outcome = with_recovery_lock(topic, move |lock| async move {
+        Ok(lock.resume_text_locked(device, &writer, &path, TextInput::Scan, false, &rebirths).await)
+    }).await;
+    match outcome {
+        Ok(TextOutcome::Committed { record, .. } | TextOutcome::NoChange { record: Some(record), .. }) => {
+            if let Err(e) = syncer.import_committed_text(&record) {
+                web_sys::console::warn_1(&JsValue::from_str(e));
+            }
+        }
+        Ok(TextOutcome::Blocked(e)) => web_sys::console::warn_1(&e.into()),
+        Ok(TextOutcome::NoChange { record: None, .. }) => {}
+        Err(e) => web_sys::console::warn_1(&e),
+    }
+}
+
+/// Find live text paths without opening (or importing) their bytes. Known
+/// tombstones and journal paths come from the caller's cache and ledger.
+pub(crate) async fn recovery_text_paths(topic: [u8; 32]) -> Result<BTreeSet<String>, JsValue> {
+    let mut paths = BTreeSet::new();
+    let mut stack = vec![(board_root(&topic).await?, String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for name in list(&dir).await {
+            if name.starts_with('.') { continue; }
+            let path = format!("{prefix}{name}");
+            if let Ok(sub) = subdir(&dir, &name, false).await {
+                stack.push((sub, format!("{path}/")));
+            } else if valid_text_path(&path) {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Every syncable file under `root` as `(path, bytes)`. Iterative DFS (a name is
@@ -821,7 +1171,7 @@ async fn legacy_root_entries(root: &FileSystemDirectoryHandle) -> Vec<String> {
 pub async fn adopt_legacy_root(into: &[u8; 32]) -> bool {
     let (Ok(root), Ok(dest)) = (opfs_root().await, board_root(into).await) else { return false };
     let names = legacy_root_entries(&root).await;
-    move_entries(&root, names, &dest).await
+    move_entries(&root, names, &dest, Some(*into)).await
 }
 
 /// Where a pre-scoping root tree goes when it can't safely be adopted by a
@@ -842,7 +1192,7 @@ pub async fn quarantine_legacy_root() -> bool {
     let Ok(root) = opfs_root().await else { return false };
     let Ok(dest) = subdir(&root, LEGACY_QUARANTINE_DIR, true).await else { return false };
     let names = legacy_root_entries(&root).await;
-    move_entries(&root, names, &dest).await
+    move_entries(&root, names, &dest, None).await
 }
 
 /// Every file kept in [`LEGACY_QUARANTINE_DIR`], as sorted `/`-separated paths
@@ -869,6 +1219,23 @@ pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<
     let Ok(q) = subdir(&opfs_root().await?, LEGACY_QUARANTINE_DIR, false).await else { return Ok(None) };
     let Some(text) = read_path_under(&q, path).await else { return Ok(None) };
     writes_settled(*topic, Some(path)).await;
+    if addresses_text(path) {
+        let (topic, path) = (*topic, path.to_owned());
+        let device = crate::tree_sync::load_or_create_device().id();
+        return with_recovery_lock(topic, move |lock| async move {
+            if active_board() != topic { return Ok(None); }
+            lock.require_unreserved_text(device, &path).await?;
+            match read_text_path_checked(&topic, &path).await {
+                Lookup::Missing => {}
+                Lookup::Found(_) => return Ok(None),
+                Lookup::Unreadable(e) => return Err(e.into()),
+            }
+            if active_board() != topic { return Ok(None); }
+            write_text_path_checked(&topic, &path, &text).await?;
+            remove_path_under(&q, &path).await?;
+            Ok(Some(text))
+        }).await;
+    }
     if active_board() != *topic || file_still_there(topic, path).await {
         return Ok(None);
     }
@@ -882,7 +1249,7 @@ pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<
 /// its copy was written; dot-prefixed and non-UTF-8 files are left where they
 /// are; a directory is then removed only if it ended up empty (non-recursive —
 /// a failure just leaves it). Returns whether any file moved.
-async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest: &FileSystemDirectoryHandle) -> bool {
+async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest: &FileSystemDirectoryHandle, board: Option<[u8; 32]>) -> bool {
     let mut moved = false;
     // (parent, name) of every directory visited, parents before children.
     let mut dirs: Vec<(FileSystemDirectoryHandle, String)> = Vec::new();
@@ -894,8 +1261,16 @@ async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest:
             }
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             if let Some(text) = read_text(&dir, &name).await {
-                if write_path_under(dest, &path, text.as_bytes()).await.is_ok()
-                    && JsFuture::from(dir.remove_entry(&name)).await.is_ok()
+                let result = if let (Some(topic), true) = (board, is_text_path(&path)) {
+                    let device = crate::tree_sync::load_or_create_device().id();
+                    with_recovery_lock(topic, move |lock| async move {
+                        lock.require_unreserved_text(device, &path).await?;
+                        write_text_path_checked(&topic, &path, &text).await
+                    }).await
+                } else {
+                    write_path_under(dest, &path, text.as_bytes()).await
+                };
+                if result.is_ok() && JsFuture::from(dir.remove_entry(&name)).await.is_ok()
                 {
                     moved = true;
                 }
@@ -1387,6 +1762,22 @@ mod tests {
         let rec = s.durable(path).expect("a tombstone record");
         assert!(matches!(rec.kind, riftpipe_core::sync::DurableKind::Deleted { .. }));
         rec
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_stale_pair_projection_preserves_new_checkout() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        with_recovery_lock(topic, move |_| async move {
+            write_text_path_checked(&topic, path, "old").await?;
+            let old = read_text_path_checked(&topic, path).await;
+            write_text_path_checked(&topic, path, "mesh edit").await?;
+            let stale = riftpipe_core::sync::Change::Write { path: path.into(), bytes: b"pair edit".to_vec() };
+            assert!(install_pair_text(topic, &stale, &old).await.is_err());
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(read_text_path_checked(&topic, path).await, Lookup::Found("mesh edit".into()),
+            "pair write must not overwrite a new mesh checkout");
     }
 
     /// A queued removal and its tombstone record land in order: file gone, then record.

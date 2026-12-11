@@ -12,10 +12,10 @@ use std::rc::Rc;
 
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::StreamExt;
-use riftpipe_core::sync::{Change, SyncMsg, Syncer};
+use riftpipe_core::{recovery::Lookup, sync::{Change, SyncMsg, Syncer}};
 use wasm_bindgen::prelude::*;
 
-use crate::WebrtcLink;
+use crate::{recovery::SessionRebirths, WebrtcLink};
 
 thread_local! {
     /// The active tree connection, if any (single-threaded wasm).
@@ -33,12 +33,43 @@ pub async fn connect_and_sync(
     on_change: js_sys::Function,
 ) -> Result<(), JsValue> {
     let link = crate::connect_via_signaling(&ws_url, &room).await?;
+    crate::gossip::clear_active();
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
-    SYNC.with(|c| *c.borrow_mut() = Some(TreeSync::new(link, opfs_on_merged(on_change, board))));
-    wasm_bindgen_futures::spawn_local(crate::opfs::prime_all(board));
+    let session = TreeSync::webrtc(link, Syncer::new(make_agent()), opfs_on_merged(on_change, board, true), Some(board));
+    SYNC.with(|c| *c.borrow_mut() = Some(session));
+    // As in the ordinary pair startup, saves can push before priming awaits OPFS.
+    wasm_bindgen_futures::spawn_local(TreeSync::prime_pair(board));
     Ok(())
+}
+
+/// Use this pair session's history, or seed a fresh origin from the checked file.
+/// Mesh records do not establish a pair's causal base, even when their bytes match.
+async fn pair_text_base(
+    topic: [u8; 32], path: &str, writer: String, cached: Option<riftpipe_core::sync::DurablePath>,
+) -> Result<(Syncer, Lookup<String>), JsValue> {
+    use crate::opfs;
+    let before = opfs::read_text_path_checked(&topic, path).await;
+    let snapshot = match &before {
+        Lookup::Found(text) => Some(text.as_str()),
+        Lookup::Missing => None,
+        Lookup::Unreadable(e) => return Err(JsValue::from_str(e)),
+    };
+    let matches_file = |scratch: &Syncer| match scratch.current_path_write(path).change {
+        Some(Change::Write { bytes, .. }) => snapshot.is_some_and(|text| text.as_bytes() == bytes),
+        _ => snapshot.is_none(),
+    };
+    let mut scratch = Syncer::new(writer.as_str());
+    if let Some(record) = &cached {
+        scratch.import_committed_text(record).map_err(JsValue::from_str)?;
+        if matches_file(&scratch) { return Ok((scratch, before)); }
+    }
+    match snapshot {
+        Some(text) => { scratch.local_text(path, text); }
+        None => { scratch.local_delete(path); }
+    }
+    Ok((scratch, before))
 }
 
 /// A merge handler: lands a peer's [`Change`] (a merged write or a delete).
@@ -49,7 +80,7 @@ pub type OnChange = Rc<dyn Fn(Change)>;
 /// removes the peer-deleted one, fires a per-path `riftpipe:file-changed` event (the
 /// file API's `watch`), and nudges the UI to refetch via the legacy `on_change`
 /// callback.
-fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
+fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], text_installed: bool) -> OnChange {
     let on_change = Rc::new(on_change);
     Rc::new(move |change: Change| {
         let cb = on_change.clone();
@@ -77,18 +108,23 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32]) -> OnChange {
                     ));
                     return;
                 }
+                if text_installed && riftpipe_core::sync::is_text_path(&path) {
+                    after(); // Text was installed before exposing the change.
+                    return;
+                }
                 // Queued (not spawned) so the path's record, queued right after by the
                 // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
                 crate::opfs::queue_merged_file(board, path, bytes, after);
             }
             Change::Remove { path } => {
                 let p = path.clone();
-                // Queued like a write: the file goes before its tombstone record.
-                crate::opfs::queue_removed_file(board, path, move || {
+                let after = move || {
                     crate::events::log_delete(&p);
                     dispatch_file_changed(&p);
                     let _ = cb.call0(&JsValue::NULL);
-                });
+                };
+                if text_installed && riftpipe_core::sync::is_text_path(&path) { after(); }
+                else { crate::opfs::queue_removed_file(board, path, after); }
             }
         }
     })
@@ -186,8 +222,17 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
     let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
-    let on_merged = opfs_on_merged(on_change, topic);
-    let mut syncer = crate::opfs::restore_syncer(topic, crate::gossip::device_gossip_agent(&load_or_create_device())).await;
+    let on_merged = opfs_on_merged(on_change, topic, true);
+    // Device-linking auth: always carry this device's identity + the trust log
+    // and epoch announces persisted for this board (its topic). The board is
+    // "open" until someone locks it (adds a genesis); `lockBoard()` does that
+    // live. See `web::gossip::Auth`.
+    let claimed = crate::opfs::board_claimed(&topic).await;
+    let auth = crate::gossip::Auth::load_authoritative(load_or_create_device(), topic, claimed).await?;
+    // Bootstrap and the live text lane share one writer identity and rebirth order.
+    let rebirths = SessionRebirths::default();
+    let writer = crate::gossip::device_gossip_agent(&load_or_create_device());
+    let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, writer, &rebirths).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
     // bootstrap of its own — this is how it finds its joiners again).
@@ -213,22 +258,14 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         (mesh, None)
     };
 
-    // Device-linking auth: always carry this device's identity + the trust log
-    // and epoch announces persisted for this board (its topic). The board is
-    // "open" until someone locks it (adds a genesis); `lockBoard()` does that
-    // live. See `web::gossip::Auth`.
-    let mut auth = crate::gossip::Auth::load(load_or_create_device(), topic);
-    if crate::opfs::board_claimed(&topic).await {
-        auth.set_claimed_hint();
-    }
     // Under the board's `.wal` lock: read the `.wal` files, go live, then re-observe them —
     // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
     let wal_lock = crate::opfs::wal_lock(topic).await;
     let wal_files = crate::opfs::wal_files(topic).await;
     // Files written or deleted with no session up (after the restore read the tree) join the
     // Syncer before any merge can land; no await between this and going live.
-    apply_unsent(topic, &mut syncer).await;
-    crate::gossip::set_active(GossipTreeSync::new(mesh, syncer, on_merged, auth));
+    apply_unsent(topic, &mut syncer, &rebirths).await;
+    crate::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
@@ -362,28 +399,28 @@ pub fn device_id() -> String {
 /// the genesis live so every peer starts enforcing. Returns `true` if it locked,
 /// `false` if the board already has an author.
 #[wasm_bindgen(js_name = lockBoard)]
-pub fn lock_board() -> bool {
-    let ok = crate::gossip::active_lock();
+pub async fn lock_board() -> Result<bool, JsValue> {
+    let ok = crate::gossip::active_lock().await?;
     if ok {
         crate::events::log("auth.claim", serde_json::json!({}));
     }
-    ok
+    Ok(ok)
 }
 
 /// **Grant** a device (its hex id) write access on this board. Only the author
 /// (Admin) can; broadcasts the grant live. `false` if we can't grant or the id
 /// is malformed.
 #[wasm_bindgen(js_name = grantDevice)]
-pub fn grant_device(hex_id: String) -> bool {
+pub async fn grant_device(hex_id: String) -> Result<bool, JsValue> {
     match hex32(&hex_id) {
         Some(id) => {
-            let ok = crate::gossip::active_grant(id);
+            let ok = crate::gossip::active_grant(id).await?;
             if ok {
                 crate::events::log("auth.grant", serde_json::json!({ "target": hex_id }));
             }
-            ok
+            Ok(ok)
         }
-        None => false,
+        None => Ok(false),
     }
 }
 
@@ -391,16 +428,16 @@ pub fn grant_device(hex_id: String) -> bool {
 /// anything new. Owner/Admin only; the founder can't be removed. `false` if we
 /// can't remove it or the id is malformed.
 #[wasm_bindgen(js_name = revokeDevice)]
-pub fn revoke_device(hex_id: String) -> bool {
+pub async fn revoke_device(hex_id: String) -> Result<bool, JsValue> {
     match hex32(&hex_id) {
         Some(id) => {
-            let ok = crate::gossip::active_revoke(id);
+            let ok = crate::gossip::active_revoke(id).await?;
             if ok {
                 crate::events::log("auth.revoke", serde_json::json!({ "target": hex_id }));
             }
-            ok
+            Ok(ok)
         }
-        None => false,
+        None => Ok(false),
     }
 }
 
@@ -409,13 +446,13 @@ pub fn revoke_device(hex_id: String) -> bool {
 /// `"editor"` (anyone with the link reads and writes). Admin only; `"restricted"` from a
 /// link mode rotates the read key. `false` if we can't or `mode` is unknown.
 #[wasm_bindgen(js_name = setBoardAccess)]
-pub fn set_board_access(mode: String) -> bool {
-    let Some(m) = riftpipe_core::epoch::AccessMode::parse(&mode) else { return false };
-    let ok = crate::gossip::active_set_access(m);
+pub async fn set_board_access(mode: String) -> Result<bool, JsValue> {
+    let Some(m) = riftpipe_core::epoch::AccessMode::parse(&mode) else { return Ok(false) };
+    let ok = crate::gossip::active_set_access(m).await?;
     if ok {
         crate::events::log("auth.access", serde_json::json!({ "mode": m.as_str() }));
     }
-    ok
+    Ok(ok)
 }
 
 /// Authorized devices as JSON `[{device, role, founder, me}]` (`role` is
@@ -522,7 +559,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 /// point-to-point link (no-op if neither is connected). THE app-facing entry:
 /// the text / image / LWW channel is chosen by the library's single classification
 /// rule (`core::sync::is_text_path` / `is_image_path`), the same one the native CLI and
-/// `prime_all` use — an app never picks a channel, so it can never diverge
+/// `prime_pair_nontext` use — an app never picks a channel, so it can never diverge
 /// from what a UI-less CLI peer does with the same path. `false` when the content won't sync:
 /// a `.png` that isn't a decodable PNG within the image caps (kept locally, never sent).
 pub fn push(path: &str, bytes: &[u8]) -> bool {
@@ -552,7 +589,7 @@ thread_local! {
 /// Restoring a session's Syncer reads the tree, but a write landing after that read and before
 /// the session goes live (e.g. a file the app creates while connecting) would otherwise never
 /// reach the Syncer, so peers would never be sent it.
-fn note_unsent(path: &str) {
+pub(crate) fn note_unsent(path: &str) {
     if crate::gossip::is_active() || SYNC.with(|c| c.borrow().is_some()) {
         return;
     }
@@ -567,7 +604,7 @@ fn note_unsent(path: &str) {
 /// local write, it would overwrite the file (or bring back a deleted one). Nothing is sent here
 /// — the catch-up ships the Syncer's whole state. Loops until no path is left, and returns with
 /// none noted, so the caller can go live (synchronously) before any other write is noted.
-pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer) {
+pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths: &SessionRebirths) {
     let Ok(root) = crate::opfs::board_root(&topic).await else { return };
     loop {
         let mut paths: Vec<String> = UNSENT.with(|u| {
@@ -581,15 +618,17 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer) {
         }
         paths.sort();
         for path in paths {
+            if riftpipe_core::sync::is_text_path(&path) {
+                crate::opfs::restore_text_path(topic, syncer, path, rebirths).await;
+                continue;
+            }
             crate::opfs::writes_settled(topic, Some(&path)).await;
             let bytes = crate::opfs::read_path_bytes_under(&root, &path).await;
             let exists = bytes.is_some() || crate::opfs::file_exists_in(&root, &path).await;
             let held = syncer.durable(&path).map(|d| d.disk);
             match bytes {
                 Some(b) if held != Some(*blake3::hash(&b).as_bytes()) => {
-                    if riftpipe_core::sync::is_text_path(&path) {
-                        let _ = syncer.local_text(&path, &String::from_utf8_lossy(&b));
-                    } else if riftpipe_core::sync::is_image_path(&path) {
+                    if riftpipe_core::sync::is_image_path(&path) {
                         let _ = syncer.local_image(&path, &b);
                     } else {
                         let _ = syncer.local_lww(&path, b.clone(), js_sys::Date::now() as u64);
@@ -824,8 +863,60 @@ pub(crate) fn is_tombstoned(path: &str) -> Option<bool> {
 }
 
 /// Whether a signaling-link session ([`connect_and_sync`]) is up.
-fn link_sync_up() -> bool {
+pub(crate) fn link_sync_up() -> bool {
     SYNC.with(|c| c.borrow().is_some())
+}
+
+/// Retry the checked observation if a save straddled pair activation.
+pub(crate) async fn try_observe_pair_save(board: [u8; 32], path: String) -> Option<Result<(), JsValue>> {
+    try_observe_pair_text(board, path, &[25, 100]).await
+}
+
+/// Never replay bytes captured before the board lock.
+async fn try_observe_pair_text(
+    board: [u8; 32], path: String, retry_delays_ms: &[u32],
+) -> Option<Result<(), JsValue>> {
+    let (syncer, outbound) = SYNC.with(|c| {
+        let active = c.borrow();
+        let session = active.as_ref().filter(|s| s.board == Some(board))?;
+        Some((session.syncer.clone(), session.outbound.clone()))
+    })?;
+    let activation = crate::opfs::active_board_activation();
+    if activation.topic != board { return Some(Ok(())); }
+    let device = load_or_create_device().id();
+    let mut retry_delays = retry_delays_ms.iter().copied();
+    loop {
+        if !is_live_pair(activation, &syncer) { return Some(Ok(())); }
+        let result = crate::recovery::with_recovery_lock(board, {
+            let (path, syncer, outbound) = (path.clone(), syncer.clone(), outbound.clone());
+            move |lock| async move {
+                if !is_live_pair(activation, &syncer) { return Ok(()); }
+                lock.require_unreserved_text(device, &path).await?;
+                let checkout = crate::opfs::read_text_path_checked(&board, &path).await;
+                if !is_live_pair(activation, &syncer) { return Ok(()); }
+                let message = match checkout {
+                    Lookup::Found(text) => syncer.borrow_mut().local_text(&path, &text),
+                    Lookup::Missing => syncer.borrow_mut().local_delete(&path),
+                    Lookup::Unreadable(e) => return Err(JsValue::from_str(&e)),
+                };
+                if let Some(bytes) = message.and_then(|msg| postcard::to_allocvec(&msg).ok()) {
+                    let _ = outbound.unbounded_send(bytes);
+                }
+                Ok(())
+            }
+        }).await;
+        if result.is_ok() || !is_live_pair(activation, &syncer) { return Some(Ok(())); }
+        let Some(delay_ms) = retry_delays.next() else { return Some(result); };
+        // Release the board lock between attempts. The next attempt reads the
+        // current path again, without carrying a snapshot across the delay.
+        gloo_timers::future::TimeoutFuture::new(delay_ms).await;
+    }
+}
+
+fn is_live_pair(activation: crate::opfs::BoardActivation, syncer: &Rc<RefCell<Syncer>>) -> bool {
+    crate::opfs::active_board_activation() == activation && SYNC.with(|c| {
+        c.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(&s.syncer, syncer))
+    })
 }
 
 /// 64 random bits from two `Math.random` draws (32 bits each). Session agents use it: they
@@ -849,6 +940,7 @@ fn make_agent() -> String {
 pub struct TreeSync {
     outbound: UnboundedSender<Vec<u8>>,
     syncer: Rc<RefCell<Syncer>>,
+    board: Option<[u8; 32]>,
     /// Lands a local stale image re-save's merged bytes (as a merge would).
     on_merged: OnChange,
 }
@@ -856,7 +948,11 @@ pub struct TreeSync {
 impl TreeSync {
     /// Over a WebRTC link.
     pub fn new(link: WebrtcLink, on_merged: OnChange) -> TreeSync {
-        let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
+        Self::webrtc(link, Syncer::new(make_agent()), on_merged, None)
+    }
+
+    fn webrtc(link: WebrtcLink, syncer: Syncer, on_merged: OnChange, board: Option<[u8; 32]>) -> TreeSync {
+        let syncer = Rc::new(RefCell::new(syncer));
         let keep = on_merged.clone();
         let (outbound, mut rx) = unbounded::<Vec<u8>>();
         let sender = link.sender();
@@ -870,11 +966,29 @@ impl TreeSync {
         wasm_bindgen_futures::spawn_local(async move {
             let mut link = link;
             while let Some(bytes) = link.recv().await {
-                Self::apply_inbound(&sy, &bytes, &on_merged, &ob);
+                let Ok(msg) = postcard::from_bytes(&bytes) else { continue; };
+                if let Some(board) = board {
+                    if let Err(e) = Self::apply_board_inbound(board, &sy, msg, &on_merged, &ob).await {
+                        web_sys::console::warn_1(&e);
+                    }
+                } else {
+                    Self::apply_inbound(&sy, msg, &on_merged, &ob);
+                }
             }
         });
         Self::greet(&syncer, &outbound);
-        TreeSync { outbound, syncer, on_merged: keep }
+        TreeSync { outbound, syncer, board, on_merged: keep }
+    }
+
+    async fn prime_pair(board: [u8; 32]) {
+        match crate::opfs::recovery_text_paths(board).await {
+            Ok(paths) => for path in paths {
+                let Some(result) = try_observe_pair_text(board, path, &[]).await else { return };
+                if let Err(e) = result { web_sys::console::warn_1(&e); }
+            },
+            Err(e) => web_sys::console::warn_1(&e),
+        }
+        crate::opfs::prime_pair_nontext(board).await;
     }
 
     /// Over a relay-brokered iroh link (no signaling server, no host).
@@ -895,11 +1009,13 @@ impl TreeSync {
         let ob = outbound.clone();
         wasm_bindgen_futures::spawn_local(async move {
             while let Some(bytes) = source.recv().await {
-                Self::apply_inbound(&sy, &bytes, &on_merged, &ob);
+                if let Ok(msg) = postcard::from_bytes(&bytes) {
+                    Self::apply_inbound(&sy, msg, &on_merged, &ob);
+                }
             }
         });
         Self::greet(&syncer, &outbound);
-        TreeSync { outbound, syncer, on_merged: keep }
+        TreeSync { outbound, syncer, board: None, on_merged: keep }
     }
 
     /// Send the connect handshake — advertises our version vectors so the peer
@@ -911,20 +1027,57 @@ impl TreeSync {
         }
     }
 
-    fn apply_inbound(
-        syncer: &Rc<RefCell<Syncer>>,
-        bytes: &[u8],
-        on_merged: &OnChange,
-        outbound: &UnboundedSender<Vec<u8>>,
-    ) {
-        let Ok(msg) = postcard::from_bytes::<SyncMsg>(bytes) else {
-            return;
+    fn apply_inbound(syncer: &RefCell<Syncer>, msg: SyncMsg, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>) {
+        let applied = syncer.borrow_mut().receive(msg);
+        Self::deliver(applied, on_merged, outbound);
+    }
+
+    async fn apply_board_inbound(
+        board: [u8; 32], syncer: &Rc<RefCell<Syncer>>, msg: SyncMsg, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let Some(path) = msg.path().filter(|p| crate::opfs::addresses_text(p)).map(str::to_owned) else {
+            Self::apply_inbound(syncer, msg, on_merged, outbound);
+            return Ok(());
         };
-        let a = syncer.borrow_mut().receive(msg);
-        if let Some(c) = a.change {
-            on_merged(c);
+        if msg.is_read_request() {
+            Self::apply_inbound(syncer, msg, on_merged, outbound);
+            return Ok(());
         }
-        for reply in a.replies {
+        if !matches!(msg, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. } | SyncMsg::Restore { .. }) {
+            return Ok(());
+        }
+        let device = load_or_create_device().id();
+        let live = syncer.clone();
+        let applied = crate::recovery::with_recovery_lock(board, move |lock| async move {
+            lock.require_unreserved_text(device, &path).await?;
+            let (writer, cached) = {
+                let sy = live.borrow();
+                (sy.agent().to_owned(), sy.durable(&path))
+            };
+            let (mut scratch, before) = pair_text_base(board, &path, writer, cached).await?;
+            if scratch.durable(&path) == live.borrow().durable(&path) {
+                scratch.copy_text_resync(&path, &live.borrow());
+            }
+            let applied = scratch.receive(msg);
+            if let Some(change) = &applied.change {
+                crate::opfs::install_pair_text(board, change, &before).await?;
+            }
+            // Only install the pair's in-memory tip after the checked file
+            // projection. This transport does not own the mesh's causal records.
+            let mut sy = live.borrow_mut();
+            if let Some(record) = scratch.durable(&path) {
+                sy.import_committed_text(&record).map_err(JsValue::from_str)?;
+            }
+            sy.copy_text_resync(&path, &scratch);
+            Ok(applied)
+        }).await?;
+        Self::deliver(applied, on_merged, outbound);
+        Ok(())
+    }
+
+    fn deliver(applied: riftpipe_core::sync::Applied, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>) {
+        if let Some(change) = applied.change { on_merged(change); }
+        for reply in applied.replies {
             if let Ok(bytes) = postcard::to_allocvec(&reply) {
                 let _ = outbound.unbounded_send(bytes);
             }
@@ -1012,6 +1165,242 @@ impl TreeSync {
 mod tests {
     use super::*;
     use wasm_bindgen_test::*;
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_review_pair_seeds_before_admitting_text() {
+        use crate::opfs;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        let mut peer = Syncer::new("z-peer");
+        peer.local_text(path, "x\n").unwrap();
+        opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
+        peer.local_text(path, "x\nteammate\n").unwrap();
+        let incoming = peer.current_path_reply(path).into_iter().find(|msg| matches!(msg, SyncMsg::TextDelta { .. })).unwrap();
+        let incoming = postcard::to_allocvec(&incoming).unwrap();
+        let pair = Rc::new(RefCell::new(Syncer::new("a-pair")));
+        let land: OnChange = Rc::new(|_| {});
+        let (out, mut sent) = unbounded();
+        opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::WriteText);
+        assert!(TreeSync::apply_board_inbound(topic, &pair, postcard::from_bytes(&incoming).unwrap(), &land, &out).await.is_err());
+        assert!(pair.borrow().durable(path).is_none(), "a failed checked write must not advance the pair tip");
+        use futures_util::FutureExt;
+        assert!(sent.next().now_or_never().is_none(), "no replies to a failed checked write");
+        TreeSync::apply_board_inbound(topic, &pair, postcard::from_bytes(&incoming).unwrap(), &land, &out).await.unwrap();
+        assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found("x\nteammate\n".into()),
+            "pair admission before priming must not lose the teammate's text");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_review_pair_without_record_uses_ordinary_origin_order() {
+        use crate::opfs;
+        for (local, remote) in [("pair-z", "pair-a"), ("pair-a", "pair-z")] {
+            let topic = riftpipe_core::crypto::generate_secret();
+            let path = "card.md";
+            opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
+            assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Missing);
+            let mut peer = Syncer::new(remote);
+            peer.local_text(path, "x\n").unwrap();
+            peer.local_text(path, "x\nteammate\n").unwrap();
+            let incoming = peer.current_path_reply(path).into_iter().find(|msg| matches!(msg, SyncMsg::TextDelta { .. })).unwrap();
+            let bytes = postcard::to_allocvec(&incoming).unwrap();
+
+            // origin/HEAD (3925e4a5): prime_all -> push -> push_text seeds
+            // via local_text, then apply_inbound receives on that Syncer.
+            let mut ordinary = Syncer::new(local);
+            ordinary.local_text(path, "x\n").unwrap();
+            ordinary.receive(postcard::from_bytes(&bytes).unwrap());
+            let Some(Change::Write { bytes: expected, .. }) = ordinary.current_path_write(path).change else { panic!("ordinary text checkout") };
+
+            let pair = Rc::new(RefCell::new(Syncer::new(local)));
+            let (out, _) = unbounded();
+            let notify: OnChange = Rc::new(|_| {});
+            TreeSync::apply_board_inbound(topic, &pair, incoming, &notify, &out).await.unwrap();
+            assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(String::from_utf8(expected).unwrap()));
+            assert_eq!(pair.borrow().durable(path), ordinary.durable(path));
+            assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Missing,
+                "ordinary pair projection must not create a mesh record");
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_reconnect_does_not_reauthor_a_sent_append() {
+        use crate::opfs;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        let mut peer = Syncer::new("z-peer");
+        peer.local_text(path, "x\n").unwrap();
+        let before_append = peer.durable(path).unwrap();
+        opfs::write_record_checked(&topic, &before_append).await.unwrap();
+        let mut pair = Syncer::new("old-pair");
+        pair.import_committed_text(&before_append).unwrap();
+        peer.receive(pair.local_text(path, "x\nappend\n").unwrap());
+        opfs::write_text_path_checked(&topic, path, "x\nappend\n").await.unwrap();
+
+        let (reconnect, _) = pair_text_base(topic, path, "a-reconnect".into(), None).await.unwrap();
+        for msg in reconnect.current_path_reply(path) {
+            peer.receive(msg);
+        }
+        let Some(Change::Write { bytes, .. }) = peer.current_path_write(path).change else { panic!("peer lost the card") };
+        assert_eq!(String::from_utf8(bytes).unwrap(), "x\nappend\n",
+            "a reconnect must not re-author an already delivered append against a stale .rec");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_does_not_replace_a_sibling_recreation_record() {
+        use crate::opfs;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let path = "card.md";
+        let mut peer = Syncer::new("peer");
+        peer.local_text(path, "x\n").unwrap();
+        let mut pair = Syncer::new("pair");
+        pair.import_committed_text(&peer.durable(path).unwrap()).unwrap();
+        let mut sibling = Syncer::new("sibling");
+        sibling.local_text(path, "x\n").unwrap();
+        sibling.local_delete(path).unwrap();
+        sibling.local_text(path, "x\n").unwrap();
+        let recreated = sibling.durable(path).unwrap();
+        assert_ne!(pair.durable(path), Some(recreated.clone()));
+        opfs::write_record_checked(&topic, &recreated).await.unwrap();
+        opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
+        let incoming = peer.local_text(path, "x\nold-pair edit\n").unwrap();
+        let (out, _) = unbounded();
+        let notify: OnChange = Rc::new(|_| {});
+        TreeSync::apply_board_inbound(topic, &Rc::new(RefCell::new(pair)), incoming, &notify, &out).await.unwrap();
+        assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(recreated),
+            "a pair projection must not replace the sibling's mesh history");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_primes_a_save_made_after_startup_read() {
+        use crate::{opfs, recovery::with_recovery_lock};
+        use futures_util::FutureExt;
+        crate::gossip::clear_active();
+        let previous = SYNC.with(|c| c.borrow_mut().take());
+        for (straddles_activation, fail_post_save_read) in [(false, false), (true, false), (true, true)] {
+            let topic = riftpipe_core::crypto::generate_secret();
+            let path = "card.md";
+            let saved_text = "old\nsaved during startup\n";
+            opfs::set_active_board(topic);
+            let mut seeded = Syncer::new("pair");
+            let mut peer = Syncer::new("peer");
+            if !fail_post_save_read {
+                opfs::write_text_path_checked(&topic, path, "old\n").await.unwrap();
+                peer.receive(seeded.local_text(path, "old\n").unwrap());
+            }
+            let (outbound, mut sent) = unbounded();
+            let pair = TreeSync {
+                outbound,
+                board: Some(topic),
+                syncer: Rc::new(RefCell::new(seeded)),
+                on_merged: Rc::new(|_| {}),
+            };
+            let mut save = Box::pin(crate::file::write_file(path.into(), saved_text.into()));
+            if fail_post_save_read {
+                let (save, inject) = with_recovery_lock(topic, move |_| async move {
+                    // Queue the offline save, then the fault, before either can acquire
+                    // the lock. Priming the live pair sees an empty checkout.
+                    assert!(futures_util::poll!(&mut save).is_pending());
+                    let mut inject = Box::pin(with_recovery_lock(topic, move |_| async move {
+                        assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(saved_text.into()));
+                        opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::ReadText);
+                        Ok(())
+                    }));
+                    assert!(futures_util::poll!(&mut inject).is_pending());
+                    SYNC.with(|c| *c.borrow_mut() = Some(pair));
+                    TreeSync::prime_pair(topic).await;
+                    Ok((save, inject))
+                }).await.unwrap();
+                let (saved, injected) = futures_util::join!(save, inject);
+                saved.unwrap();
+                injected.unwrap();
+                // The checkout is present and the post-save observation consumed the fault.
+                assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(saved_text.into()));
+            } else if straddles_activation {
+                // The save chose the offline lane; the connection becomes live
+                // before it returns. Do not give it a second chance by priming.
+                assert!(futures_util::poll!(&mut save).is_pending());
+                SYNC.with(|c| *c.borrow_mut() = Some(pair));
+                save.await.unwrap();
+            } else {
+                save.await.unwrap();
+                SYNC.with(|c| *c.borrow_mut() = Some(pair));
+                TreeSync::prime_pair(topic).await;
+            }
+            SYNC.with(|c| c.borrow_mut().take());
+            while let Some(Some(bytes)) = sent.next().now_or_never() {
+                peer.receive(postcard::from_bytes::<SyncMsg>(&bytes).unwrap());
+            }
+            let visible = match peer.current_path_write(path).change {
+                Some(Change::Write { bytes, .. }) => Some(String::from_utf8(bytes).unwrap()),
+                other => { assert!(other.is_none()); None }
+            };
+            assert_eq!(visible.as_deref(), Some(saved_text),
+                "pair startup must publish the committed save (activation race: {straddles_activation}, failed post-save read: {fail_post_save_read})");
+        }
+        SYNC.with(|c| *c.borrow_mut() = previous);
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pair_priming_skips_blocked_text_without_retry() {
+        use crate::opfs;
+        use futures_util::FutureExt;
+
+        crate::gossip::clear_active();
+        let topic = riftpipe_core::crypto::generate_secret();
+        opfs::set_active_board(topic);
+        opfs::write_text_path_checked(&topic, "a-blocked.md", "blocked").await.unwrap();
+        opfs::write_text_path_checked(&topic, "b-next.md", "next").await.unwrap();
+        let root = opfs::board_root(&topic).await.unwrap();
+        opfs::write_bytes(&root, "next.bin", b"nontext").await.unwrap();
+
+        let (outbound, mut sent) = unbounded();
+        let pair = TreeSync {
+            outbound,
+            board: Some(topic),
+            syncer: Rc::new(RefCell::new(Syncer::new("pair"))),
+            on_merged: Rc::new(|_| {}),
+        };
+        let previous = SYNC.with(|c| c.borrow_mut().replace(pair));
+        // A retry would succeed and send a-blocked.md before priming the other files.
+        opfs::inject_recovery_io(topic, "a-blocked.md", opfs::RecoveryIo::ReadText);
+        TreeSync::prime_pair(topic).await;
+        SYNC.with(|c| *c.borrow_mut() = previous);
+
+        let mut paths = Vec::new();
+        while let Some(Some(bytes)) = sent.next().now_or_never() {
+            let msg: SyncMsg = postcard::from_bytes(&bytes).unwrap();
+            paths.push(msg.path().unwrap().to_owned());
+        }
+        assert_eq!(paths, ["b-next.md", "next.bin"],
+            "priming must continue to the next text and non-text paths without retrying the blocked path");
+    }
+
+    #[wasm_bindgen_test]
+    fn recovery_web_pair_observation_ends_on_board_switch() {
+        use crate::opfs;
+
+        let topic = riftpipe_core::crypto::generate_secret();
+        opfs::set_active_board(topic);
+        let (outbound, _) = unbounded();
+        let syncer = Rc::new(RefCell::new(Syncer::new("pair")));
+        let pair = TreeSync {
+            outbound,
+            board: Some(topic),
+            syncer: syncer.clone(),
+            on_merged: Rc::new(|_| {}),
+        };
+        let previous = SYNC.with(|c| c.borrow_mut().replace(pair));
+        let activation = opfs::active_board_activation();
+        assert!(is_live_pair(activation, &syncer));
+        opfs::set_active_board(riftpipe_core::crypto::generate_secret());
+        opfs::set_active_board(topic);
+        let old_is_live = is_live_pair(activation, &syncer);
+        let resumed_is_live = is_live_pair(opfs::active_board_activation(), &syncer);
+        SYNC.with(|c| *c.borrow_mut() = previous);
+
+        assert!(!old_is_live, "returning to a board must not revive an old retry");
+        assert!(resumed_is_live, "a fresh observation can use the active board");
+    }
 
     /// The legacy-root decision: adopt only where no other device's claim was
     /// ever seen; otherwise quarantine.
@@ -1144,15 +1533,16 @@ mod tests {
         crate::opfs::set_active_board(topic);
         crate::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
         crate::file::write_file("p/gone.md".into(), "# gone\n".into()).await.unwrap();
-        let mut syncer = crate::opfs::restore_syncer(topic, gossip_agent()).await;
+        let rebirths = SessionRebirths::default();
+        let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, gossip_agent(), &rebirths).await;
         // Connecting: the restore has read the tree, no session is up yet.
         crate::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
         assert!(crate::file::delete_file("p/gone.md".into()).await.unwrap());
         assert!(syncer.durable("p/board.md").is_none(), "the restored Syncer lacks the late file");
         let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
         let device = load_or_create_device();
-        apply_unsent(topic, &mut syncer).await;
-        set_active(GossipTreeSync::new(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic)));
+        apply_unsent(topic, &mut syncer, &rebirths).await;
+        set_active(GossipTreeSync::with_rebirths(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic), rebirths));
         let late = try_held_disk(topic, "p/board.md");
         let kept = try_held_disk(topic, "p/kept.md");
         let gone = try_is_tombstoned(topic, "p/gone.md");
@@ -1182,7 +1572,7 @@ mod tests {
         // Connecting: this device moves the card and deletes a file; no session is up yet.
         crate::file::write_file(row.into(), "column = \"Done\"\n".into()).await.unwrap();
         assert!(crate::file::delete_file("p/gone.json".into()).await.unwrap());
-        apply_unsent(topic, &mut syncer).await;
+        apply_unsent(topic, &mut syncer, &SessionRebirths::default()).await;
         assert!(UNSENT.with(|u| u.borrow().iter().all(|k| k.0 != topic)), "nothing is left unsent");
 
         // The peer's merge lands first.
