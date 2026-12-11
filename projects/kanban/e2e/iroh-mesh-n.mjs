@@ -26,6 +26,7 @@ const ownAddMs = [];
 // took up to 41.9 s. 60 s covers that and matches this test's other convergence waits.
 const OWN_ADD_TIMEOUT_MS = 60000;
 const BOARD_OPEN_TIMEOUT_MS = 20000;
+const BOARD_MD = "# My Board\n\n- Backlog\n- Doing\n- Done\n";
 
 async function openMeshBoard(name, pg, onSettled) {
   const t0 = Date.now();
@@ -155,7 +156,7 @@ try {
   // not the earlier id-only ticket (which requires endpoint discovery to work).
   await a.waitForFunction(() => parseInt(globalThis.riftpipe?.boardLink?.()?.slice(128, 130) ?? "0", 16) > 0, null, { timeout: 40000 });
   const ticket = await a.evaluate(() => globalThis.riftpipe.boardLink());
-  await a.evaluate(() => globalThis.riftpipe.writeFile("board.md", "# My Board\n\n- Backlog\n- Doing\n- Done\n"));
+  await a.evaluate((md) => globalThis.riftpipe.writeFile("board.md", md), BOARD_MD);
   await a.waitForSelector('section[data-column="Backlog"] .add-card input', { timeout: BOARD_OPEN_TIMEOUT_MS });
   const pages = [["A", a]];
   const round1 = ["A-" + rnd()];
@@ -209,6 +210,7 @@ try {
     await addCard(name, pg, t);
   }
   failures += await expectAll(pages, round2);
+  if (failures === 0) console.log("PASS PHASES 1-2: all established peers converged");
 
   console.log("== phase 3: solo tab pastes the share link (hashchange join, no reload) ==");
   const solo = await (await newContext()).newPage();
@@ -223,6 +225,10 @@ try {
   await solo.locator(".add-board-dialog button[type=submit]").click();
   await solo.waitForURL(/[?&]b=my-board-2/, { timeout: 20000 });
   await solo.waitForSelector('section[data-column="Backlog"] .add-card input', { timeout: BOARD_OPEN_TIMEOUT_MS });
+  assert.equal(await solo.evaluate(() => globalThis.riftpipe.readFile("board.md")), BOARD_MD);
+  assert.equal(await solo.locator('.column-title').first().textContent(), "Backlog");
+  assert.ok(await solo.locator('section[data-column="Backlog"] .add-card input').isEnabled());
+  console.log("PASS PHASE 3 BOARD OPEN: SOLO Backlog and durable host metadata");
   const soloCard = "SOLO-live-" + rnd();
   const t2 = `A-after-solo-` + rnd();
   await addCard("A", a, t2); // A edits after the paste — does the solo tab get it?
@@ -239,6 +245,7 @@ try {
   else if ((await seen("A", a, soloCard, 60000, Date.now())) === null) soloFailures++;
   else console.log("A received the solo tab's card");
   failures += soloFailures;
+  if (soloFailures === 0) console.log("PASS PHASE 3: SOLO hashchange join and two-way edits");
 
   console.log("== phase 4: second tab in the SAME profile (shared OPFS + identity) ==");
   // Same context = same browser profile: this is the reported repro — a
@@ -282,6 +289,7 @@ try {
   console.log(`${tabFailures ? "phase 4 sightings" : "remote edit reached both same-profile tabs"} (ms from B's add: ${remoteMs.join(", ")})`);
   failures += tabFailures;
   meshCpu?.("settled", "phase4");
+  if (tabFailures === 0) console.log("PASS PHASE 4: same-profile tabs and remote edit");
 
   const rm = await a.evaluate(() => globalThis.riftpipe.routingMap()).catch(() => null);
   console.log("routing map (A's view):", JSON.stringify(rm));
