@@ -49,14 +49,11 @@ try {
 
   const earlyCard = b.locator('section[data-column="Done"] .card .title-link', { hasText: "Early card" });
   await earlyCard.press("[");
-  const movedWhileSyncing = await b.waitForFunction(async (id) => {
-    const row = await globalThis.riftpipe.readFile(`tickets/${id}/row.toml`);
-    return row?.includes('column = "Doing"');
-  }, seedId, { timeout: 2500 }).then(() => true, (error) => {
-    if (error.name === "TimeoutError") return false;
-    throw error;
-  });
-  assert.equal(movedWhileSyncing, false, "the [ shortcut cannot move a card while columns are syncing");
+  const movedCard = b.locator('section[data-column="Doing"] .card .title-link', { hasText: "Early card" });
+  const stillInDone = "the [ shortcut cannot move a card while columns are syncing";
+  await assert.rejects(movedCard.waitFor({ state: "visible", timeout: 2500 }), { name: "TimeoutError" }, stillInDone);
+  const row = await b.evaluate((id) => globalThis.riftpipe.readFile(`tickets/${id}/row.toml`), seedId);
+  assert.match(row, /^column\s*=\s*"Done"$/m, stillInDone);
   console.log("PASS: column move shortcut waits for real columns");
 
   // Reopen the original host on the same topic. Its real columns now arrive.
