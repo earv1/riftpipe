@@ -1486,7 +1486,7 @@ impl TreePeer {
         if !path.is_file() {
             return Vec::new();
         }
-        let Ok(bytes) = self.text.read_unheld_file(dir, path) else { return Vec::new() };
+        let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
         let hash = *blake3::hash(&bytes).as_bytes();
         // Same content we last pushed or persisted (remote-write echo / no-op event).
         if self.seen.get(&rel) == Some(&hash) {
@@ -1600,7 +1600,7 @@ impl TreePeer {
         let state = (|| {
             self.lock_late(dir)?;
             let state = self.load_recovery(dir)?;
-            let holds = recovery::load_checkout_holds(&self.records_dir(dir))?;
+            let holds = recovery::load_checkout_holds(&self.records_dir(dir), true)?;
             Ok::<_, std::io::Error>((state, holds))
         })();
         match state {
@@ -1611,7 +1611,7 @@ impl TreePeer {
                     self.text.releases += 1;
                 }
                 self.text.reserved.extend(state.text_intents().keys().cloned());
-                self.text.reserved.extend(holds.pending_paths().cloned());
+                self.text.reserved.extend(holds.iter().cloned());
                 self.text.checkout_holds = holds;
                 Ok(state)
             }
@@ -1624,19 +1624,8 @@ impl TreePeer {
         }
     }
 
-    fn prune_resolved_checkout_holds(&mut self, dir: &Path) {
-        if self.text.checkout_holds.has_resolved() && self.text_state(dir).is_ok() {
-            let records = self.records_dir(dir);
-            if let Err(e) = self.text.prune_resolved_checkout_holds(&records, dir) {
-                eprintln!("[recovery] {}: cannot prune resolved projection holds: {e}", dir.display());
-            }
-        }
-    }
-
     fn held_checkout_alias(&self, dir: &Path, path: &str) -> bool {
-        !escapes(path) && !hidden(path)
-            && (self.text.held_paths().any(|held| recovery::checkout_alias(dir, path, held))
-                || self.text.held_projection_alias(dir, path))
+        !escapes(path) && !hidden(path) && self.text.blocks_alias(dir, path)
     }
 
     fn publishable(&self, msg: SyncMsg) -> Option<SyncMsg> {
@@ -1673,7 +1662,7 @@ impl TreePeer {
             if self.text.follow_up.contains(path) {
                 // A metadata-only commit did not touch the file. Admit a recreation
                 // as a separate intent, without releasing this path between commits.
-                let (observed, base, differs) = self.text_observation(dir, path, true)?;
+                let (observed, base, differs) = self.text_observation(dir, path)?;
                 empty_over_tomb = observed.as_deref() == Some("") && self.syncer.is_tombstoned(path);
                 if differs && !empty_over_tomb {
                     let input = match observed.as_deref() {
@@ -1709,7 +1698,7 @@ impl TreePeer {
                 }
             }
             let records = self.records_dir(dir);
-            self.text.complete_checkout_hold(&records, dir, path)?;
+            self.text.complete_checkout_hold(&records, path)?;
             if empty_over_tomb {
                 // The intent is durably finished, but the empty file is not a save.
                 // Keep publication held without preventing a later valid Restore.
@@ -1837,15 +1826,14 @@ impl TreePeer {
         }
     }
 
-    fn text_observation(&self, dir: &Path, path: &str, finishing: bool) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+    fn text_observation(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+        let full = recovery::tree_path(dir, path)?;
+        let observed = recovery::observed_text(recovery::read_text(&full))?;
         let current = self.syncer.current_path_write(path).change;
         let checkout = match &current {
             Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
             _ => None,
         };
-        let expected = checkout.filter(|_| finishing).and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let full = recovery::tree_path(dir, path)?;
-        let observed = recovery::observed_text(self.text.read_checkout_text(path, &full, expected))?;
         let base = self.syncer.committed_text_base(path);
         if base == VisibleBase::Missing && observed.as_deref() == Some("")
             && self.syncer.durable(path).is_none_or(|record| {
@@ -1881,7 +1869,7 @@ impl TreePeer {
         if self.draft_confirmed_delete(path, state)? {
             replies.extend(self.retry_text(dir, path, state)?);
         }
-        let (observed, mut base, differs) = self.text_observation(dir, path, false)?;
+        let (observed, mut base, differs) = self.text_observation(dir, path)?;
         if incoming_restore && observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
             // Don't submit an empty saved edit over an active tomb. Only a checked
             // metadata Restore can pass; it commits the absence before reobservation.
@@ -2227,7 +2215,7 @@ impl TreePeer {
     /// is now so raw lines appended but not yet reported are framed (and returned to send)
     /// rather than overwritten. Prints `SYNCED:{path}` on success.
     fn write_wal_merged(&mut self, dir: &Path, path: String) -> Option<SyncMsg> {
-        let current = self.text.read_unheld_file(dir, &dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
+        let current = std::fs::read(dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
         let (msg, text) = match current {
             Some(text) => {
                 let obs = self.syncer.wal_observe(&path, &text);
@@ -2366,14 +2354,10 @@ impl TreePeer {
         let mut tried = self.text_retry_paths();
         let mut out = self.retry_tick(dir, None);
         tried.extend(self.text_retry_paths());
-        let safety_scan_due = self.last_full.elapsed() >= self.safety_scan;
-        let full = self.rescan_requested || (!poll && safety_scan_due);
-        if full || (safety_scan_due && self.text.checkout_holds.has_resolved()) {
-            self.last_full = std::time::Instant::now();
-            self.prune_resolved_checkout_holds(dir);
-        }
+        let full = self.rescan_requested || (!poll && self.last_full.elapsed() >= self.safety_scan);
         if full {
             self.rescan_requested = false;
+            self.last_full = std::time::Instant::now();
             let mut files = Vec::new();
             scan_files(dir, &mut files);
             self.scanned_files += files.len() as u64;
@@ -2506,7 +2490,6 @@ impl TreePeer {
                 }
             }
         }
-        self.prune_resolved_checkout_holds(dir);
         self.last_full = std::time::Instant::now(); // the startup full scan
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
@@ -2537,7 +2520,7 @@ impl TreePeer {
                 let _ = self.local_change(&p, dir);
                 continue;
             }
-            let Ok(bytes) = self.text.read_unheld_file(dir, &p) else { continue };
+            let Ok(bytes) = std::fs::read(&p) else { continue };
             let hash = *blake3::hash(&bytes).as_bytes();
             match recs.remove(&rel).map(|r| self.syncer.restore(r, Some(&bytes), now)) {
                 Some(Restored::Clean) => {
@@ -5968,18 +5951,20 @@ mod tests {
         peer.text.faults.insert(("Card.md".into(), Barrier::Projected));
         assert!(peer.local_changes(&original, &d).is_empty());
         assert!(peer.text_busy("Card.md"));
-        for alias in ["card.md", "card.MD"] {
-            let file = d.join(alias);
-            if !file.exists() {
-                // On case-sensitive NAS reproduce the same inode reached through a second name.
-                std::fs::hard_link(&original, &file).unwrap();
-            }
-            assert!(peer.local_changes(&file, &d).is_empty(), "alias {alias} must not read or publish candidate bytes");
+        let alias = "card.md";
+        let file = d.join(alias);
+        if file.exists() {
+            // This spelling resolves to the same directory entry on this disk.
+            assert!(peer.local_changes(&file, &d).is_empty());
             assert!(!record_path(&peer.records_dir(&d), alias).exists());
             assert!(peer.publishable(lww(alias, b"unpublished\n")).is_none());
+            peer.text.faults.insert(("Card.md".into(), Barrier::Finish));
+            assert!(peer.apply_and_persist(lww("card.MD", b"replace"), &d).is_empty());
+        } else {
+            // Here the user can make a separate directory entry with that spelling.
+            std::fs::hard_link(&original, &file).unwrap();
+            assert!(!peer.local_changes(&file, &d).is_empty());
         }
-        peer.text.faults.insert(("Card.md".into(), Barrier::Finish));
-        assert!(peer.apply_and_persist(lww("card.MD", b"replace"), &d).is_empty());
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "unpublished\n");
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -6011,6 +5996,24 @@ mod tests {
         peer.text.faults.insert(("content/Card.md".into(), Barrier::Finish));
         assert!(peer.apply_and_persist(lww("preview.bin", b"replacement"), &d).is_empty());
         assert_eq!(std::fs::read(&card).unwrap(), b"held bytes\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_symlink_to_own_stage_cannot_publish_candidate() {
+        let d = dir("held-stage-symlink");
+        let mut peer = TreePeer::new();
+        let mut remote = Syncer::new("remote");
+        peer.text.faults.insert(("card.md".into(), Barrier::Project));
+        peer.apply_and_persist(remote.local_text("card.md", "unpublished\n").unwrap(), &d);
+        let stage = std::fs::read_dir(&d).unwrap().map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(".riftpipe-projection-"))
+            .expect("stalled Ready stage").file_name();
+        let alias = d.join("preview.bin");
+        std::os::unix::fs::symlink(stage, &alias).unwrap();
+        assert!(peer.local_changes(&alias, &d).is_empty());
+        assert!(peer.publishable(lww("preview.bin", b"unpublished\n")).is_none());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -6379,7 +6382,7 @@ mod tests {
             assert!(!peer.syncer.is_tombstoned(path), "valid Restore must clear the tomb without admitting the empty save");
             assert!(!peer.text.blocks(path));
             assert!(peer.text.faults.remove(&(path.into(), Barrier::Project)), "metadata must not project the checkout");
-            assert_eq!(peer.text_observation(&d, path, false).unwrap().1, VisibleBase::EmptyUntracked);
+            assert_eq!(peer.text_observation(&d, path).unwrap().1, VisibleBase::EmptyUntracked);
             assert_eq!(std::fs::read(&card).unwrap(), b"");
             std::fs::remove_dir_all(&d).unwrap();
         }
@@ -6586,27 +6589,6 @@ mod tests {
     }
 
     #[test]
-    fn recovery_native_projected_inode_stays_held_after_compensation_replaces_it() {
-        let d = crash_after_redo_finish_before_cut_reconciliation();
-        let alias = d.join("preview.bin");
-        std::fs::hard_link(d.join("card.md"), &alias).unwrap();
-        for _ in 0..2 {
-            let mut fresh = restart_founder(&d);
-            assert_eq!(assert_text_record(&d, &[]), "hello world\n");
-            assert_eq!(std::fs::read_to_string(&alias).unwrap(), "world\n");
-            assert!(fresh.full_state().iter().all(|msg| msg.path() != Some("preview.bin")),
-                "a retained projection inode must not be seeded as an LWW file");
-            assert!(fresh.local_changes(&alias, &d).is_empty());
-        }
-        let mut other = TreePeer::new();
-        assert!(other.lock_recovery_namespace(&d).is_err(), "a driver switch must still hold the retained inode");
-        drop(other);
-        std::fs::remove_file(&alias).unwrap();
-        TreePeer::new().lock_recovery_namespace(&d).unwrap();
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
     fn recovery_native_folder_workspace_refuses_pending_tree_namespace() {
         use crate::sync::{manifest::Manifest, workspace::Workspace};
         let d = dir("pending-tree-folder-switch");
@@ -6758,75 +6740,117 @@ mod tests {
         let published = fresh.full_state().iter().any(|msg| msg.path() == Some("card.md"));
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(assert_text_record(&d, &[]), "hello world\n");
-        assert!(!held && published, "an inconclusive alias sweep must not hold the reconciled card");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn recovery_native_prunes_resolved_projection_hold_without_card_edit() {
-        let d = crash_after_redo_finish_before_cut_reconciliation();
-        let alias = d.join("preview.bin");
-        std::fs::hard_link(d.join("card.md"), &alias).unwrap();
-        let mut fresh = restart_founder(&d);
-        let hold_file = fresh.records_dir(&d).join("cut-reconciliation.bin");
-        assert!(hold_file.is_file() && fresh.text.blocks("preview.bin"));
-        std::fs::remove_file(alias).unwrap();
-        fresh.request_rescan();
-        fresh.periodic(&d);
-        assert!(!hold_file.exists(), "rescan must prune the resolved hold after its last alias disappears");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn recovery_native_displaced_inode_withholds_unrelated_hard_links_until_swept() {
-        let d = crash_after_redo_finish_before_cut_reconciliation();
-        let displaced = d.join("preview.bin");
-        std::fs::hard_link(d.join("card.md"), &displaced).unwrap();
-        let mut fresh = restart_founder(&d);
-        assert!(fresh.text.blocks("preview.bin"));
-
-        for (path, alias) in [("other.md", "other-copy.md"), ("image.bin", "image-copy.bin")] {
-            let full = d.join(path);
-            std::fs::write(&full, "unrelated\n").unwrap();
-            std::fs::hard_link(&full, d.join(alias)).unwrap();
-            assert!(fresh.local_changes(&full, &d).is_empty(), "{path} must not be admitted");
-            assert!(fresh.publishable(lww(path, b"already collected")).is_none());
-            assert!(!record_path(&fresh.records_dir(&d), path).exists());
-        }
-        std::fs::remove_file(displaced).unwrap();
-        fresh.request_rescan();
-        let replies = fresh.periodic(&d);
-        for path in ["other.md", "other-copy.md", "image.bin", "image-copy.bin"] {
-            assert!(replies.iter().any(|m| m.path() == Some(path)), "{path} must resume after the sweep");
-        }
+        assert!(!held && published, "an unrelated unreadable directory must not hold the reconciled card");
         std::fs::remove_dir_all(d).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn recovery_native_truncate_save_does_not_release_a_projection_alias() {
+    fn recovery_native_legacy_resolved_inode_holds_are_released_at_startup() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::os::unix::fs::MetadataExt;
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let fresh = restart_founder(&d);
+        let hold_file = fresh.records_dir(&d).join("cut-reconciliation.bin");
+        drop(fresh);
+        let alias = d.join("preview.bin");
+        std::fs::write(&alias, b"local preview\n").unwrap();
+        let meta = std::fs::metadata(&alias).unwrap();
+        let v2 = BTreeMap::from([("card.md", (false, BTreeSet::from([(meta.dev(), meta.ino())])))]);
+        let v3 = BTreeMap::from([("card.md", (false, BTreeSet::from([(meta.dev(), meta.ino(), Some((0u64, 0i64, 0i64)))])))]);
+        for legacy in [
+            postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v2", v2)).unwrap(),
+            postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v3", v3)).unwrap(),
+        ] {
+            std::fs::write(&hold_file, legacy).unwrap();
+            TreePeer::new().lock_recovery_namespace(&d).unwrap();
+            let fresh = restart_founder(&d);
+            assert!(!hold_file.exists(), "a resolved legacy marker must be released at startup");
+            assert!(fresh.full_state().iter().any(|msg| msg.path() == Some("preview.bin")));
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_truncate_save_to_hard_link_is_local_authorship() {
         let d = crash_after_redo_finish_before_cut_reconciliation();
         let card = d.join("card.md");
         let alias = d.join("preview.bin");
         let edited = "world\nfirst save\n";
         std::fs::hard_link(&card, &alias).unwrap();
         std::fs::write(&card, edited).unwrap(); // ordinary truncate-save changes both names
-        let mut fresh = restart_founder(&d);
-        assert!(!fresh.full_state().iter().any(|msg| msg.path() == Some("preview.bin")),
-            "a truncate-save must not let an uncompensated projection seed an LWW alias");
-        assert!(fresh.local_changes(&alias, &d).is_empty());
-        assert!(fresh.text.blocks("card.md"), "the linked edit is not a new saved snapshot");
+        for _ in 0..2 {
+            let fresh = restart_founder(&d);
+            assert_eq!(assert_text_record(&d, &[]), "hello world\nfirst save\n");
+            assert_eq!(std::fs::read_to_string(&alias).unwrap(), edited);
+            assert!(fresh.full_state().iter().any(|msg| matches!(msg,
+                SyncMsg::Lww { path, bytes, .. } if path == "preview.bin" && bytes == edited.as_bytes()
+            )), "the user's distinct name is an ordinary LWW file");
+            assert!(!fresh.records_dir(&d).join("cut-reconciliation.bin").exists());
+        }
+        TreePeer::new().lock_recovery_namespace(&d).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
-        // A later rename save detaches the user's edit. The old alias is now
-        // single-linked, but still names the unreconciled projection inode.
-        let save = d.join(".editor-save");
-        std::fs::write(&save, edited).unwrap();
-        std::fs::rename(save, &card).unwrap();
-        fresh.retry_tick(&d, None);
-        assert_eq!(assert_text_record(&d, &[]), "hello world\nfirst save\n");
-        assert_eq!(std::fs::read_to_string(&alias).unwrap(), edited);
-        assert!(fresh.text.blocks("preview.bin"));
-        assert!(fresh.local_changes(&alias, &d).is_empty());
+    #[test]
+    fn recovery_native_hard_linked_row_keeps_field_tombstones_during_recovery() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        let preview = d.join("preview.bin");
+        std::fs::hard_link(d.join("card.md"), &preview).unwrap();
+        let mut before = restart_founder(&d);
+        write_row(&d, "keep = 1\nremoved = 2\n");
+        before.local_changes(&d.join(ROW_P), &d);
+        write_row(&d, "keep = 1\n");
+        before.local_changes(&d.join(ROW_P), &d);
+        let fields = record_fields(&before.full_state(), ROW_P);
+        assert!(fields.iter().any(|(name, field)| name == "removed" && field.value.is_none()));
+        std::fs::hard_link(d.join(ROW_P), d.join("row-copy.bin")).unwrap();
+        drop(before);
+        let mut fresh = restart_founder(&d);
+        std::fs::remove_file(preview).unwrap();
+        fresh.request_rescan();
+        fresh.periodic(&d);
+        assert_eq!(record_fields(&fresh.full_state(), ROW_P), fields, "same field clocks and tombstone");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_raw_link_does_not_drop_updates_to_user_hard_links() {
+        let d = crash_after_redo_finish_before_cut_reconciliation();
+        std::fs::hard_link(d.join("card.md"), d.join("preview.bin")).unwrap();
+        let mut peer = restart_founder(&d);
+        let path = "other.bin".to_owned();
+        peer.apply_and_persist(SyncMsg::Lww { path: path.clone(), version: 1, bytes: b"old".to_vec() }, &d);
+        std::fs::hard_link(d.join(&path), d.join("other-copy.bin")).unwrap();
+        peer.apply_and_persist(SyncMsg::Lww { path: path.clone(), version: 2, bytes: b"new".to_vec() }, &d);
+        assert_eq!(std::fs::read(d.join(&path)).unwrap(), b"new", "no reconnect or resync required");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_native_unreadable_canonical_path_stays_held_and_requests_raw_resync() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("unreadable-canonical-card");
+        let path = "cards/card.md";
+        let mut peer = TreePeer::new();
+        let mut remote = Syncer::new("remote");
+        peer.apply_and_persist(remote.local_text(path, "one\n").unwrap(), &d);
+        peer.text.faults.insert((path.into(), Barrier::Finish));
+        peer.apply_and_persist(remote.local_text(path, "one\ntwo\n").unwrap(), &d);
+        assert!(peer.text_busy(path));
+        let parent = d.join("cards");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::metadata(d.join(path)).is_err());
+        let published = peer.full_state().iter().any(|msg| msg.path() == Some(path));
+        peer.apply_and_persist(remote.local_text(path, "one\ntwo\nthree\n").unwrap(), &d);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!published, "an unreadable canonical path still has a checked name reservation");
+        let resync = peer.retry_tick(&d, None).into_iter().find(|msg| matches!(msg,
+            SyncMsg::Resync { path: name } if name == path
+        )).expect("a raw link must request the deferred update when canonical redo completes");
+        for msg in remote.receive(resync).replies { peer.apply_and_persist(msg, &d); }
+        assert_eq!(std::fs::read_to_string(d.join(path)).unwrap(), "one\ntwo\nthree\n");
         std::fs::remove_dir_all(d).unwrap();
     }
 }

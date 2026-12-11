@@ -1,4 +1,8 @@
 //! Checked native storage for write-ahead recovery.
+//!
+//! Recovery guarantees cover the board's canonical paths and its own staging
+//! files; content the local user duplicates under another name (`cp`, hard link,
+//! rename) is local authorship, as on main.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -14,8 +18,8 @@ use riftpipe_core::sync::DurablePath;
 pub(super) const RECOVERY_FILE: &str = "recovery.bin";
 const LOCK_FILE: &str = "late.lock";
 const CUT_RECONCILIATION_FILE: &str = "cut-reconciliation.bin";
-const CUT_RECONCILIATION_V1: &str = "riftpipe-native-cut-reconciliation-v1";
-const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v2";
+const CUT_RECONCILIATION_MAGIC: &str = "riftpipe-native-cut-reconciliation-v1";
+const CUT_RECONCILIATION_INODES: &str = "riftpipe-native-cut-reconciliation-v2";
 const CUT_RECONCILIATION_STAMPED: &str = "riftpipe-native-cut-reconciliation-v3";
 
 pub(super) fn storage_error(error: impl Into<String>) -> io::Error {
@@ -114,159 +118,68 @@ pub(super) fn load(records: &Path, topic: [u8; 32], device: [u8; 32]) -> io::Res
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-struct FileIdentity {
-    dev: u64,
-    ino: u64,
-}
-
-impl FileIdentity {
-    #[cfg(unix)]
-    fn of(meta: &fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        meta.is_file().then(|| Self {
-            dev: meta.dev(), ino: meta.ino(),
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn of(_: &fs::Metadata) -> Option<Self> { None }
-
-    fn at(path: &Path) -> Option<Self> {
-        Self::of(&fs::metadata(path).ok()?)
-    }
-}
-
-#[cfg(unix)]
-fn has_hard_links(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.is_file() && meta.nlink() > 1
-}
-
-#[cfg(not(unix))]
-fn has_hard_links(_: &fs::Metadata) -> bool { false }
-
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CheckoutHold {
-    pending: bool,
-    projections: BTreeSet<FileIdentity>,
-}
-
-/// Adapter-only hold under the same journal lock as the core envelope. Resolved paths
-/// may still hold displaced projection inodes, without reserving the reconciled path.
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct CheckoutHolds(BTreeMap<String, CheckoutHold>);
-
-impl CheckoutHolds {
-    pub(super) fn pending_paths(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().filter_map(|(path, hold)| hold.pending.then_some(path))
-    }
-
-    pub(super) fn has_resolved(&self) -> bool {
-        self.0.values().any(|hold| !hold.pending)
-    }
-
-    fn has_projections(&self) -> bool {
-        self.0.values().any(|hold| !hold.projections.is_empty())
-    }
-
-    fn contains_inode(&self, inode: FileIdentity) -> bool {
-        self.0.values().any(|hold| hold.projections.contains(&inode))
-    }
-
-    fn blocks_file(&self, meta: &fs::Metadata) -> bool {
-        has_hard_links(meta) || FileIdentity::of(meta).is_some_and(|id| self.contains_inode(id))
-    }
-
-    fn aliases_projection(&self, path: &str, meta: &fs::Metadata) -> bool {
-        FileIdentity::of(meta).is_some_and(|id| self.0.iter().any(|(name, hold)| {
-            (name != path || !hold.pending) && hold.projections.contains(&id)
-        }))
-    }
-}
-
-fn decode_checkout_holds(bytes: &[u8]) -> io::Result<CheckoutHolds> {
-    if let Ok((CUT_RECONCILIATION_MAGIC, holds)) = postcard::from_bytes::<(&str, CheckoutHolds)>(bytes) {
-        if holds.0.iter().all(|(path, hold)| valid_text_path(path) && (hold.pending || !hold.projections.is_empty()))
-            && postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &holds)).expect("encode checkout holds") == bytes
-        {
-            return Ok(holds);
-        }
-    }
-    #[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-    struct StampedIdentity {
-        dev: u64,
-        ino: u64,
-        stamp: Option<(u64, i64, i64)>,
-    }
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct StampedHold {
-        pending: bool,
-        projections: BTreeSet<StampedIdentity>,
-    }
-    if let Ok((CUT_RECONCILIATION_STAMPED, holds)) = postcard::from_bytes::<(&str, BTreeMap<String, StampedHold>)>(bytes) {
-        if holds.iter().all(|(path, hold)| valid_text_path(path) && (hold.pending || !hold.projections.is_empty()))
-            && postcard::to_allocvec(&(CUT_RECONCILIATION_STAMPED, &holds)).expect("encode stamped inode holds") == bytes
-        {
-            return Ok(CheckoutHolds(holds.into_iter().map(|(path, hold)| (path, CheckoutHold {
-                pending: hold.pending,
-                projections: hold.projections.into_iter().map(|id| FileIdentity { dev: id.dev, ino: id.ino }).collect(),
-            })).collect()));
-        }
-    }
-    if let Ok((CUT_RECONCILIATION_V1, paths)) = postcard::from_bytes::<(&str, BTreeSet<String>)>(bytes) {
+fn decode_checkout_holds(bytes: &[u8]) -> io::Result<(BTreeSet<String>, bool)> {
+    if let Ok((CUT_RECONCILIATION_MAGIC, paths)) = postcard::from_bytes::<(&str, BTreeSet<String>)>(bytes) {
         if paths.iter().all(|path| valid_text_path(path))
-            && postcard::to_allocvec(&(CUT_RECONCILIATION_V1, &paths)).expect("encode legacy checkout holds") == bytes
+            && postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &paths)).expect("encode checkout holds") == bytes
         {
-            return Ok(CheckoutHolds(paths.into_iter().map(|path| (path, CheckoutHold {
-                pending: true, ..CheckoutHold::default()
-            })).collect()));
+            return Ok((paths, false));
         }
     }
-    Err(storage_error("invalid checkout holds"))
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct LegacyHold<I: Ord> {
+        pending: bool,
+        projections: BTreeSet<I>,
+    }
+    fn legacy_pending<I: Ord + serde::Serialize + serde::de::DeserializeOwned>(
+        bytes: &[u8], magic: &str,
+    ) -> Option<BTreeSet<String>> {
+        let (version, holds): (&str, BTreeMap<String, LegacyHold<I>>) = postcard::from_bytes(bytes).ok()?;
+        if version != magic || !holds.iter().all(|(path, hold)| valid_text_path(path)
+            && (hold.pending || !hold.projections.is_empty()))
+            || postcard::to_allocvec(&(version, &holds)).expect("encode legacy checkout holds") != bytes
+        {
+            return None;
+        }
+        Some(holds.into_iter().filter_map(|(path, hold)| hold.pending.then_some(path)).collect())
+    }
+    // The journal already owns any active stage. A completed recovery no longer
+    // owns a displaced inode at a name the local user created.
+    type StampedIdentity = (u64, u64, Option<(u64, i64, i64)>);
+    legacy_pending::<(u64, u64)>(bytes, CUT_RECONCILIATION_INODES)
+        .or_else(|| legacy_pending::<StampedIdentity>(bytes, CUT_RECONCILIATION_STAMPED))
+        .map(|paths| (paths, true))
+        .ok_or_else(|| storage_error("invalid checkout holds"))
 }
 
-pub(super) fn load_checkout_holds(records: &Path) -> io::Result<CheckoutHolds> {
+/// The adapter-only hold bridges Finish and reconciliation. Only the owner of
+/// this namespace's journal lock may rewrite a legacy marker.
+pub(super) fn load_checkout_holds(records: &Path, migrate: bool) -> io::Result<BTreeSet<String>> {
     match read_checked(&records.join(CUT_RECONCILIATION_FILE), |path| {
-        let holds = decode_checkout_holds(&fs::read(path)?)?;
+        let (paths, legacy) = decode_checkout_holds(&fs::read(path)?)?;
         sync_dir(records)?;
-        Ok(holds)
+        if migrate && legacy { save_checkout_holds(records, &paths)?; }
+        Ok(paths)
     }) {
-        Lookup::Found(holds) => Ok(holds),
-        Lookup::Missing => Ok(CheckoutHolds::default()),
+        Lookup::Found(paths) => Ok(paths),
+        Lookup::Missing => Ok(BTreeSet::new()),
         Lookup::Unreadable(error) => Err(storage_error(error)),
     }
 }
 
-/// Check only displaced projection identities, without keeping an inode index of the tree.
-/// Do not recurse through directory symlinks; ordinary file symlinks still resolve.
-fn find_visible_projections(dir: &Path, missing: &mut BTreeSet<FileIdentity>) -> io::Result<()> {
-    if missing.is_empty() { return Ok(()); }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with('.') { continue; }
-        let kind = match entry.file_type() {
-            Ok(kind) => kind,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if kind.is_dir() {
-            find_visible_projections(&entry.path(), missing)?;
-        } else if kind.is_file() || kind.is_symlink() {
-            match fs::metadata(entry.path()) {
-                Ok(meta) => {
-                    if let Some(inode) = FileIdentity::of(&meta) { missing.remove(&inode); }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if missing.is_empty() { break; }
+fn save_checkout_holds(records: &Path, paths: &BTreeSet<String>) -> io::Result<()> {
+    let file = records.join(CUT_RECONCILIATION_FILE);
+    if paths.is_empty() {
+        fs::remove_file(&file)?;
+        sync_dir(records)
+    } else {
+        write_private(&file, &postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, paths))
+            .expect("encode checkout holds"))
     }
-    Ok(())
 }
 
-fn other_namespace_work(checkout: &Path, records: &Path, topic: &[u8; 32]) -> io::Result<(BTreeSet<String>, bool)> {
+fn other_namespace_work(records: &Path, topic: &[u8; 32]) -> io::Result<(BTreeSet<String>, bool)> {
     if !fs::symlink_metadata(records)?.is_dir() {
         return Err(storage_error(format!("{} is not a real recovery directory", records.display())));
     }
@@ -279,14 +192,8 @@ fn other_namespace_work(checkout: &Path, records: &Path, topic: &[u8; 32]) -> io
         Lookup::Missing => (Vec::new(), false),
         Lookup::Unreadable(error) => return Err(storage_error(error)),
     };
-    let holds = load_checkout_holds(records)?;
-    let mut paths: BTreeSet<String> = holds.pending_paths().cloned().chain(journal_paths).collect();
-    let mut missing = holds.0.values().filter(|hold| !hold.pending)
-        .flat_map(|hold| hold.projections.iter().copied()).collect();
-    find_visible_projections(checkout, &mut missing)?;
-    paths.extend(holds.0.into_iter().filter_map(|(path, hold)| {
-        hold.projections.iter().any(|id| !missing.contains(id)).then_some(path)
-    }));
+    let mut paths = load_checkout_holds(records, false)?;
+    paths.extend(journal_paths);
     Ok((paths, revoke))
 }
 
@@ -314,7 +221,7 @@ pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io:
         if current == Some(records.as_path()) {
             continue;
         }
-        match other_namespace_work(parent(root).unwrap_or(Path::new(".")), &records, &topic) {
+        match other_namespace_work(&records, &topic) {
             Ok((paths, revoke)) if !paths.is_empty() || revoke => {
                 let mut work = Vec::new();
                 if !paths.is_empty() {
@@ -395,27 +302,44 @@ fn traverses_symlink(root: &Path, candidate: &str) -> bool {
     })
 }
 
-/// Sync supports symlinks; compare the resolved file, regardless of the alias's extension.
-/// If a dangling link cannot be resolved, don't read through it or write through it while held.
+/// Unlike a hard link, a symlink resolving to a held name is still an access to
+/// the canonical path. The same applies to alternate case on insensitive disks.
 pub(super) fn checkout_alias(root: &Path, candidate: &str, held: &str) -> bool {
     if candidate == held || !safe_alias_path(candidate) { return false; }
-    if same_folded_path(candidate, held) { return true; }
-    match fs::metadata(root.join(candidate)) {
-        Ok(meta) => same_checkout_file(&meta, &root.join(held)),
-        Err(_) => traverses_symlink(root, candidate),
+    if traverses_symlink(root, candidate) {
+        match fs::canonicalize(root.join(candidate)) {
+            Ok(path) => if fs::canonicalize(root.join(held)).is_ok_and(|held| path == held) { return true; },
+            Err(_) => return true, // a dangling link could resolve to the held path once installed
+        }
     }
+    same_folded_path(candidate, held) && !distinct_case_names(root, candidate, held)
 }
 
-#[cfg(unix)]
-fn same_checkout_file(file: &fs::Metadata, held: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    file.is_file() && fs::metadata(held).is_ok_and(|meta| {
-        meta.is_file() && file.dev() == meta.dev() && file.ino() == meta.ino()
+fn distinct_case_names(root: &Path, a: &str, b: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    for (a, b) in a.split('/').zip(b.split('/')) {
+        if a != b {
+            let Ok(entries) = fs::read_dir(&dir) else { return false };
+            let (mut found_a, mut found_b) = (false, false);
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                found_a |= name == a;
+                found_b |= name == b;
+                if found_a && found_b { return true; }
+            }
+        }
+        dir.push(a);
+    }
+    false
+}
+
+fn projection_stage_alias(root: &Path, path: &str) -> bool {
+    safe_alias_path(path) && traverses_symlink(root, path) && fs::canonicalize(root.join(path)).is_ok_and(|target| {
+        target.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(PROJECTION_PREFIX)?.strip_suffix(".tmp"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     })
 }
-
-#[cfg(not(unix))]
-fn same_checkout_file(_: &fs::Metadata, _: &Path) -> bool { false }
 
 pub(super) fn read_text(path: &Path) -> Lookup<String> {
     read_checked(path, |p| fs::read_to_string(p))
@@ -435,9 +359,11 @@ pub(super) fn read_record(path: &Path, rel: &str) -> Lookup<DurablePath> {
     })
 }
 
+const PROJECTION_PREFIX: &str = ".riftpipe-projection-";
+
 fn projection_path(full: &Path, id: ProjectionId) -> PathBuf {
     let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    full.with_file_name(format!(".riftpipe-projection-{hex}.tmp"))
+    full.with_file_name(format!("{PROJECTION_PREFIX}{hex}.tmp"))
 }
 
 fn remove_orphan_stage(full: &Path, id: ProjectionId) -> io::Result<()> {
@@ -459,7 +385,7 @@ pub(super) struct TextRecovery {
     pub(super) unknown: bool,
     pub(super) rescan_records: bool,
     pub(super) reserved: HashSet<String>,
-    pub(super) checkout_holds: CheckoutHolds,
+    pub(super) checkout_holds: BTreeSet<String>,
     pub(super) drafts: HashMap<String, TextIntent>,
     pub(super) blocked: HashSet<String>,
     pub(super) deferred: HashSet<String>,
@@ -502,119 +428,34 @@ pub(super) struct InstalledText {
 impl TextRecovery {
     pub(super) fn blocks(&self, path: &str) -> bool {
         let root = self.checkout_root.as_deref().filter(|_| safe_alias_path(path));
-        if self.unknown && (resembles_text_path(path) || root.is_some_and(|r| traverses_symlink(r, path))) {
-            return true;
-        }
-        self.held_paths().any(|held| {
-            same_folded_path(path, held) || root.is_some_and(|root| checkout_alias(root, path, held))
-        }) || (self.checkout_holds.has_projections() && root.and_then(|root| fs::metadata(root.join(path)).ok())
-            .is_some_and(|meta| self.checkout_holds.blocks_file(&meta)))
+        (self.unknown && (resembles_text_path(path) || root.is_some_and(|r| traverses_symlink(r, path))))
+            || self.held_paths().any(|held| held == path)
+            || root.is_some_and(|root| self.blocks_alias(root, path))
     }
 
-    pub(super) fn read_unheld_file(&self, root: &Path, full: &Path) -> io::Result<Vec<u8>> {
-        use std::io::Read;
-        let mut held = self.held_paths().peekable();
-        let has_projections = self.checkout_holds.has_projections();
-        if held.peek().is_none() && !has_projections { return fs::read(full); }
-        let mut file = File::open(full)?;
-        let meta = file.metadata()?;
-        if (has_projections && self.checkout_holds.blocks_file(&meta))
-            || held.any(|name| same_checkout_file(&meta, &root.join(name)))
-        {
-            return Err(storage_error("file aliases a checkout held for recovery"));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
+    pub(super) fn blocks_alias(&self, root: &Path, path: &str) -> bool {
+        projection_stage_alias(root, path) || self.held_paths().any(|held| checkout_alias(root, path, held))
     }
 
-    pub(super) fn held_paths(&self) -> impl Iterator<Item = &String> {
+    fn held_paths(&self) -> impl Iterator<Item = &String> {
         self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys())
-            .chain(self.confirmed_deletes.iter()).chain(self.checkout_holds.pending_paths())
+            .chain(self.confirmed_deletes.iter()).chain(self.checkout_holds.iter())
     }
 
-    pub(super) fn held_projection_alias(&self, root: &Path, path: &str) -> bool {
-        if !self.checkout_holds.has_projections() || !safe_alias_path(path) { return false; }
-        let Ok(meta) = fs::metadata(root.join(path)) else { return false };
-        has_hard_links(&meta) || self.checkout_holds.aliases_projection(path, &meta)
-    }
-
-    pub(super) fn read_checkout_text(&self, path: &str, full: &Path, expected: Option<&str>) -> Lookup<String> {
-        use std::io::Read;
-        if !self.checkout_holds.has_projections() { return read_text(full); }
-        read_checked(full, |full| {
-            let mut file = File::open(full)?;
-            let meta = file.metadata()?;
-            if self.checkout_holds.aliases_projection(path, &meta) {
-                return Err(storage_error("file aliases a checkout held for recovery"));
-            }
-            let linked = has_hard_links(&meta);
-            let held_error = || storage_error("hard-linked checkout is held for recovery");
-            if linked && expected.is_none() { return Err(held_error()); }
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            // Redo may verify an exact base, but must not turn changed linked
-            // bytes into a new local edit while a projection identity is held.
-            if linked && Some(text.as_str()) != expected { return Err(held_error()); }
-            Ok(text)
-        })
-    }
-
-    fn hold_checkout(&mut self, records: &Path, path: &str, projection: Option<FileIdentity>) -> io::Result<()> {
+    fn hold_checkout(&mut self, records: &Path, path: &str) -> io::Result<()> {
+        if self.checkout_holds.contains(path) { return Ok(()); }
         let mut holds = self.checkout_holds.clone();
-        let hold = holds.0.entry(path.into()).or_default();
-        hold.pending = true;
-        hold.projections.extend(projection);
-        self.save_checkout_holds(records, holds)
+        holds.insert(path.into());
+        save_checkout_holds(records, &holds)?;
+        self.checkout_holds = holds;
+        Ok(())
     }
 
-    pub(super) fn complete_checkout_hold(&mut self, records: &Path, root: &Path, path: &str) -> io::Result<()> {
+    pub(super) fn complete_checkout_hold(&mut self, records: &Path, path: &str) -> io::Result<()> {
+        if !self.checkout_holds.contains(path) { return Ok(()); }
         let mut holds = self.checkout_holds.clone();
-        let Some(hold) = holds.0.get_mut(path) else { return Ok(()) };
-        hold.pending = false;
-        // The final reconciled projection is not displaced. For every other
-        // projection, only a checked sweep can prove its inode is no longer visible.
-        if let Some(current) = FileIdentity::at(&root.join(path)) {
-            hold.projections.remove(&current);
-        }
-        let mut missing = hold.projections.clone();
-        if find_visible_projections(root, &mut missing).is_ok() {
-            hold.projections.retain(|id| !missing.contains(id));
-        }
-        // An inconclusive sweep retains the inode holds, not the reservation on
-        // the already reconciled canonical path.
-        if hold.projections.is_empty() { holds.0.remove(path); }
-        self.save_checkout_holds(records, holds)
-    }
-
-    pub(super) fn prune_resolved_checkout_holds(&mut self, records: &Path, root: &Path) -> io::Result<()> {
-        let mut missing: BTreeSet<_> = self.checkout_holds.0.values().filter(|hold| !hold.pending)
-            .flat_map(|hold| hold.projections.iter().copied()).collect();
-        if find_visible_projections(root, &mut missing).is_err() || missing.is_empty() {
-            return Ok(()); // no proved absence to act on
-        }
-        let mut holds = self.checkout_holds.clone();
-        holds.0.retain(|_, hold| {
-            if hold.pending { return true; }
-            hold.projections.retain(|id| !missing.contains(id));
-            !hold.projections.is_empty()
-        });
-        self.save_checkout_holds(records, holds)
-    }
-
-    fn save_checkout_holds(&mut self, records: &Path, holds: CheckoutHolds) -> io::Result<()> {
-        if self.checkout_holds == holds { return Ok(()); }
-        let file = records.join(CUT_RECONCILIATION_FILE);
-        if holds.0.is_empty() {
-            fs::remove_file(&file)?;
-            sync_dir(records)?;
-        } else {
-            write_private(&file, &postcard::to_allocvec(&(CUT_RECONCILIATION_MAGIC, &holds))
-                .expect("encode checkout holds"))?;
-        }
-        if self.checkout_holds.has_projections() && !holds.has_projections() {
-            self.releases += 1; // re-advertise unchanged paths that were withheld
-        }
+        holds.remove(path);
+        save_checkout_holds(records, &holds)?;
         self.checkout_holds = holds;
         Ok(())
     }
@@ -652,7 +493,7 @@ impl TextRecovery {
                 }
             }
             let observe = |recovery: &Self, before: &Option<String>| -> io::Result<Lookup<String>> {
-                let observed = recovery.read_checkout_text(path, full, before.as_deref());
+                let observed = read_text(full);
                 let confirmed = recovery.confirmed_missing.contains(path);
                 if matches!(observed, Lookup::Missing) && before.is_some() && !confirmed {
                     return Err(storage_error("waiting for a second observation of the missing checkout"));
@@ -715,16 +556,14 @@ impl TextRecovery {
                     let (stage, witness, before) = ready.ok_or_else(|| storage_error("missing native witness"))?;
                     self.checkpoint(path, Barrier::Project)?;
                     stage.prepare_project()?;
-                    // The staged identity and all preflight syncs must precede
-                    // the final observation so they cannot hide a later save.
-                    if let Some(inode) = stage.projection_identity()? {
-                        self.hold_checkout(records, path, Some(inode))?;
-                        #[cfg(test)]
-                        if let Some(text) = self.save_after_projection_hold.take() {
-                            let save = full.with_extension("editor-save");
-                            fs::write(&save, text)?;
-                            fs::rename(save, full)?;
-                        }
+                    // Durably reserve the canonical path before the final read;
+                    // never interpose this sync between that read and the rename.
+                    self.hold_checkout(records, path)?;
+                    #[cfg(test)]
+                    if let Some(text) = self.save_after_projection_hold.take() {
+                        let save = full.with_extension("editor-save");
+                        fs::write(&save, text)?;
+                        fs::rename(save, full)?;
                     }
                     let observed = observe(self, &before)?;
                     if observed_text(observed)? != before {
@@ -763,7 +602,7 @@ impl TextRecovery {
                     }
                     // A revoke may snapshot the old committed view after an ambiguous
                     // Finish. Hold even without cuts until import and reconciliation.
-                    self.hold_checkout(records, path, None)?;
+                    self.hold_checkout(records, path)?;
                     state.finish(path, intent.id(), p.id(), &record).map_err(storage_error)?;
                     save(records, state)?;
                     self.checkpoint(path, Barrier::Finished)?;
@@ -911,12 +750,6 @@ mod projection {
             self.checked_dir()?;
             let installed = if self.delete { self.absent || exists } else { !exists };
             Ok(if installed { ProjectionWitness::Installed } else { ProjectionWitness::NotInstalled })
-        }
-
-        pub(super) fn projection_identity(&self) -> io::Result<Option<FileIdentity>> {
-            if self.delete { return Ok(None); }
-            FileIdentity::of(&fs::symlink_metadata(&self.tmp)?)
-                .map(Some).ok_or_else(|| storage_error("projection stage is not a regular file"))
         }
 
         pub(super) fn prepare_project(&self) -> io::Result<()> {
