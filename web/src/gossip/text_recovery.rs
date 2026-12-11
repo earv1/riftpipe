@@ -6,7 +6,7 @@ use crate::{
     recovery::{self, SessionRebirths, TextOutcome},
 };
 use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloCmp};
-use std::{cell::Cell, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 pub(super) enum DirectHello {
     Writer { comparison: Option<HelloCmp>, inventory: SyncMsg },
@@ -53,7 +53,7 @@ pub(super) struct MeshText {
     sy: Rc<SyncerCell>,
     au: Rc<RefCell<Auth>>,
     session: Weak<()>,
-    holds_compensator: Rc<std::cell::Cell<bool>>,
+    late_lease: LateLeaseSlot,
     out: Out,
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
@@ -71,6 +71,47 @@ enum CatchUp {
     Confirmed,
 }
 
+#[cfg(test)]
+mod retry_pause {
+    use super::*;
+    use futures_channel::oneshot;
+    use std::collections::BTreeMap;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    pub(in crate::gossip) enum RetryPause {
+        Discovery,
+    }
+
+    type RetryHook = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    thread_local! {
+        static RETRY_PAUSES: RefCell<BTreeMap<([u8; 32], RetryPause), RetryHook>> =
+            const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub(in crate::gossip) fn pause_retry_at(
+        topic: [u8; 32],
+        point: RetryPause,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        RETRY_PAUSES.with(|hooks| {
+            assert!(hooks.borrow_mut().insert((topic, point), (entered_tx, release_rx)).is_none());
+        });
+        (entered, release)
+    }
+
+    pub(super) async fn wait_at(topic: [u8; 32], point: RetryPause) {
+        let hook = RETRY_PAUSES.with(|hooks| hooks.borrow_mut().remove(&(topic, point)));
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) use retry_pause::{pause_retry_at, RetryPause};
+
 fn warn(e: &JsValue) {
     web_sys::console::warn_1(
         &format!("riftpipe text recovery: {}", recovery::describe_error(e)).into(),
@@ -83,7 +124,7 @@ impl MeshText {
         sy: Rc<SyncerCell>,
         au: Rc<RefCell<Auth>>,
         session: Weak<()>,
-        holds_compensator: Rc<std::cell::Cell<bool>>,
+        late_lease: LateLeaseSlot,
         out: Out,
         on_merged: crate::tree_sync::OnChange,
         rebirths: SessionRebirths,
@@ -93,7 +134,7 @@ impl MeshText {
             sy,
             au,
             session,
-            holds_compensator,
+            late_lease,
             out,
             on_merged,
             work: RefCell::new(Work::default()),
@@ -104,11 +145,20 @@ impl MeshText {
         }
     }
 
-    fn lease(&self) -> bool {
-        self.holds_compensator.get()
+    pub(super) fn board_alive(&self) -> bool {
+        self.session.strong_count() != 0
+    }
+
+    pub(super) fn dispatcher_alive(&self) -> bool {
+        self.board_alive() && self.out.dispatcher_live.get()
+    }
+
+    fn pin_late_lease(&self) -> Option<LateLeasePin> {
+        self.late_lease.borrow().clone()
     }
 
     fn sign(&self, scope: Scope, msg: SyncMsg, blocked: &impl Fn(&str) -> bool) {
+        if !self.dispatcher_alive() { return; }
         let Some(msg) = msg.without_blocked_paths(blocked) else {
             return;
         };
@@ -124,7 +174,10 @@ impl MeshText {
         path: &str,
         input: TextInput,
         notify: &mut Vec<Delivery>,
+        owner: LaneOwner,
+        pin: Option<&LateLeasePin>,
     ) -> Result<PathOutcome, JsValue> {
+        owner.check(self)?;
         let device = self.au.borrow().my_id();
         let writer = self.sy.borrow().agent().to_owned();
         let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
@@ -134,11 +187,12 @@ impl MeshText {
         } else {
             false
         };
+        owner.check(self)?;
         let was_blocked = self.work.borrow().retry.contains(path);
         let outcome = lock
-            .resume_text_locked(device, &writer, path, input, self.lease(), &self.rebirths)
+            .resume_text_locked(device, &writer, path, input, pin.is_some(), &self.rebirths)
             .await;
-        if self.session.strong_count() == 0 {
+        if !owner.alive(self) {
             return Ok(PathOutcome::Saved(!remove || removed));
         }
         let (
@@ -234,7 +288,8 @@ impl MeshText {
         if scan_after_commit {
             // Only after importing the commit can we interpret a later save
             // against the correct visible base.
-            let rescanned = Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
+            let rescanned = Box::pin(self.path_locked(lock, path, TextInput::Scan, notify, owner, pin)).await?;
+            if !owner.alive(self) { return Ok(PathOutcome::Saved(saved)); }
             if rescanned == PathOutcome::AwaitingCompensator {
                 return Ok(rescanned);
             }
@@ -260,9 +315,9 @@ impl MeshText {
         Ok(PathOutcome::Saved(saved))
     }
 
-    fn notify(&self, deliveries: Vec<Delivery>) {
+    fn notify(&self, owner: LaneOwner, deliveries: Vec<Delivery>) {
         for delivery in deliveries {
-            if self.session.strong_count() == 0 {
+            if !owner.alive(self) {
                 break;
             }
             match delivery {
@@ -272,6 +327,7 @@ impl MeshText {
                     if let Some(change) = change {
                         (self.on_merged)(change);
                     }
+                    if !owner.alive(self) { break; }
                     match record {
                         Some((_, Some(rec))) => opfs::queue_record(self.topic, &rec),
                         Some((path, None)) => opfs::queue_record_removal(self.topic, path),
@@ -289,11 +345,13 @@ impl MeshText {
         input: TextInput,
         released: Accepted,
         notify: &mut Vec<Delivery>,
+        pin: Option<&LateLeasePin>,
     ) -> Result<PathOutcome, JsValue> {
         // Refresh released these messages, but the app snapshot still describes
         // the checkout before any of them are applied.
-        let saved = self.path_locked(lock, path, input, notify).await;
-        if let Err(e) = self.apply_locked(lock, released, None, notify).await {
+        let owner = LaneOwner::Board;
+        let saved = self.path_locked(lock, path, input, notify, owner, pin).await;
+        if let Err(e) = self.apply_locked(lock, released, None, notify, owner, pin).await {
             warn(&e);
         }
         saved
@@ -304,24 +362,25 @@ impl MeshText {
         path: String,
         input: TextInput,
     ) -> Result<bool, JsValue> {
+        let owner = LaneOwner::Board;
         let result = with_recovery_lock(self.topic, {
             let this = self.clone();
             move |lock| async move {
-                if this.session.strong_count() == 0 {
-                    return Err(storage_error("board session closed"));
-                }
+                owner.check(&this)?;
+                let pin = this.pin_late_lease();
                 let (_, acc) = update_trust_locked(
                     &lock,
                     this.topic,
                     &this.au,
                     &this.sy,
                     TrustAction::Refresh,
-                    &this.session,
+                    || owner.alive(&this),
                 )
                 .await?;
+                owner.check(&this)?;
                 let mut notify = Vec::new();
                 let result = this
-                    .produce_locked(&lock, &path, input, acc, &mut notify)
+                    .produce_locked(&lock, &path, input, acc, &mut notify, pin.as_ref())
                     .await;
                 Ok((result, notify))
             }
@@ -329,14 +388,14 @@ impl MeshText {
         .await;
         let saved = match result {
             Ok((saved, notify)) => {
-                self.notify(notify);
+                self.notify(owner, notify);
                 saved
             }
             Err(e) => Err(e),
         };
         match saved {
             Ok(PathOutcome::Saved(saved)) => {
-                recovery::wake_siblings(self.topic);
+                if owner.alive(&self) { recovery::wake_siblings(self.topic); }
                 Ok(saved)
             }
             Ok(PathOutcome::AwaitingCompensator) => Err(storage_error(recovery::AWAITING_COMPENSATOR)),
@@ -392,38 +451,44 @@ impl MeshText {
     async fn checked_publication_locked(
         &self,
         lock: &RecoveryLock,
+        owner: LaneOwner,
     ) -> Result<BTreeSet<String>, JsValue> {
         let mut blocked = self.blocked_locked(lock).await?;
+        owner.check(self)?;
         for path in self.cached_text_paths() {
-            self.check_cached_path(&path, &mut blocked).await;
+            self.check_cached_path(&path, &mut blocked, owner).await?;
         }
         Ok(blocked)
     }
 
-    async fn check_cached_path(&self, path: &str, blocked: &mut BTreeSet<String>) {
+    async fn check_cached_path(&self, path: &str, blocked: &mut BTreeSet<String>, owner: LaneOwner) -> Result<(), JsValue> {
         if blocked.contains(path) {
-            return;
+            return Ok(());
         }
         let Some(cached) = self.sy.borrow().durable(path) else {
-            return;
+            return Ok(());
         };
         let canonical = opfs::read_record_checked(&self.topic, path).await;
+        owner.check(self)?;
         if !matches!(canonical, Lookup::Found(record) if record == cached) {
             self.work.borrow_mut().retry.insert(path.to_owned());
             blocked.insert(path.to_owned());
         }
+        Ok(())
     }
 
     async fn checked_reply_locked(
         &self,
         lock: &RecoveryLock,
         msg: &SyncMsg,
+        owner: LaneOwner,
     ) -> Result<BTreeSet<String>, JsValue> {
         match msg {
-            SyncMsg::Hello { .. } => self.checked_publication_locked(lock).await,
+            SyncMsg::Hello { .. } => self.checked_publication_locked(lock, owner).await,
             SyncMsg::Resync { path } if is_text_path(path) => {
                 let mut blocked = self.blocked_locked(lock).await?;
-                self.check_cached_path(path, &mut blocked).await;
+                owner.check(self)?;
+                self.check_cached_path(path, &mut blocked, owner).await?;
                 Ok(blocked)
             }
             _ => self.blocked_locked(lock).await,
@@ -436,8 +501,10 @@ impl MeshText {
         acc: Accepted,
         direct: Option<[u8; 32]>,
         notify: &mut Vec<Delivery>,
+        owner: LaneOwner,
+        pin: Option<&LateLeasePin>,
     ) -> Result<Vec<DirectHello>, JsValue> {
-        if self.session.strong_count() == 0 {
+        if !owner.alive(self) {
             return Ok(Vec::new());
         }
         self.out.swarm_all(acc.send);
@@ -445,6 +512,7 @@ impl MeshText {
         let defer = self.au.borrow().view_only();
         self.sy.borrow_mut().set_defer_conflicts(defer);
         for msg in acc.apply {
+            if !owner.alive(self) { break; }
             // A wrong channel or noncanonical alias may not mutate a text
             // path through the ordinary file/record queue.
             if !msg.is_read_request()
@@ -467,13 +535,16 @@ impl MeshText {
                             resync_cache: Some(self.sy.clone()),
                         },
                         notify,
+                        owner,
+                        pin,
                     )
                     .await
                 {
                     warn(&e);
                 }
             } else {
-                let paths = self.checked_reply_locked(lock, &msg).await?;
+                let paths = self.checked_reply_locked(lock, &msg, owner).await?;
+                owner.check(self)?;
                 if let (Some(_), SyncMsg::Hello { versions, lww_versions }) = (direct, &msg) {
                     let comparison = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
                     let inventory = SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() };
@@ -487,7 +558,9 @@ impl MeshText {
             }
         }
         for msg in acc.read_only {
-            let paths = self.checked_reply_locked(lock, &msg).await?;
+            owner.check(self)?;
+            let paths = self.checked_reply_locked(lock, &msg, owner).await?;
+            owner.check(self)?;
             let blocked = |p: &str| paths.contains(p);
             let Some(msg) = msg.without_blocked_paths(blocked) else {
                 continue;
@@ -505,8 +578,9 @@ impl MeshText {
                 self.sign(Scope::Swarm, reply, &blocked);
             }
         }
-        if acc.send_full_state {
-            let paths = self.checked_publication_locked(lock).await?;
+        if acc.send_full_state && owner.alive(self) {
+            let paths = self.checked_publication_locked(lock, owner).await?;
+            owner.check(self)?;
             let blocked = |p: &str| paths.contains(p);
             for msg in self.sy.borrow().full_state() {
                 self.sign(Scope::Swarm, msg, &blocked);
@@ -519,6 +593,11 @@ impl MeshText {
         self.caught_up.get()
     }
 
+    #[cfg(test)]
+    pub(super) fn has_host_inventory(&self) -> bool {
+        self.host_hello.borrow().is_some() || self.caught_up()
+    }
+
     pub(super) fn catch_up_held(&self) -> bool {
         self.catch_up_held.get()
     }
@@ -528,13 +607,13 @@ impl MeshText {
     }
 
     pub(super) fn remember_host_hello(self: &Rc<Self>, inventory: SyncMsg, comparison: Option<HelloCmp>) {
-        if self.caught_up() || self.session.strong_count() == 0 {
+        if self.caught_up() || !self.dispatcher_alive() {
             return;
         }
         let inventory = Rc::new(inventory);
         self.host_hello.replace(Some(inventory.clone()));
         self.set_catch_up_held(comparison.is_none());
-        if comparison.is_some_and(|cmp| self.sy.borrow().has_caught_up_to(cmp)) {
+        if self.is_current_host_hello(&inventory) && comparison.is_some_and(|cmp| self.sy.borrow().has_caught_up_to(cmp)) {
             self.confirm_after_pending_writes(inventory);
         }
     }
@@ -547,11 +626,12 @@ impl MeshText {
     }
 
     fn is_current_host_hello(&self, inventory: &Rc<SyncMsg>) -> bool {
-        self.session.strong_count() != 0
+        self.dispatcher_alive()
             && self.host_hello.borrow().as_ref().is_some_and(|last| Rc::ptr_eq(last, inventory))
     }
 
     fn confirm_after_pending_writes(self: &Rc<Self>, inventory: Rc<SyncMsg>) {
+        if !self.is_current_host_hello(&inventory) { return; }
         let generation = self.sy.borrow().generation();
         let lane = Rc::downgrade(self);
         opfs::after_pending_writes(self.topic, move || {
@@ -567,6 +647,7 @@ impl MeshText {
                     CatchUp::Pending => lane.set_catch_up_held(false),
                     CatchUp::Confirmed => {
                         lane.set_catch_up_held(false);
+                        if !lane.is_current_host_hello(&inventory) { return; }
                         lane.forget_host_hello();
                         dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
                     }
@@ -582,7 +663,7 @@ impl MeshText {
             }
             // Never confirm from a filtered Hello. Retain the last admitted host inventory
             // only to compare it again under the publication gate once recovery releases it.
-            if !self.checked_publication_locked(&lock).await?.is_empty() {
+            if !self.checked_publication_locked(&lock, LaneOwner::Dispatcher).await?.is_empty() {
                 return Ok(CatchUp::Held);
             }
             if !self.is_current_host_hello(&inventory) {
@@ -605,6 +686,7 @@ impl MeshText {
 
     pub(super) async fn process(
         self: Rc<Self>,
+        owner: LaneOwner,
         action: TrustAction,
         incoming: Option<MeshMsg>,
         direct: Option<[u8; 32]>,
@@ -613,16 +695,18 @@ impl MeshText {
         let this = self.clone();
         let (ok, comparisons, notify, changed) =
             with_recovery_lock(self.topic, move |lock| async move {
+                owner.check(&this)?;
+                let pin = this.pin_late_lease();
                 let (ok, mut acc) = update_trust_locked(
                     &lock,
                     this.topic,
                     &this.au,
                     &this.sy,
                     action,
-                    &this.session,
+                    || owner.alive(&this),
                 )
                 .await?;
-                if this.session.strong_count() == 0 {
+                if !owner.alive(&this) {
                     return Ok((false, Vec::new(), Vec::new(), false));
                 }
                 if let Some(incoming) = incoming {
@@ -630,7 +714,7 @@ impl MeshText {
                 }
                 let mut notify = Vec::new();
                 let prev = this.sy.borrow().generation();
-                let comparisons = match this.apply_locked(&lock, acc, direct, &mut notify).await {
+                let comparisons = match this.apply_locked(&lock, acc, direct, &mut notify, owner, pin.as_ref()).await {
                     Ok(cmp) => cmp,
                     Err(e) if ok => {
                         warn(&e);
@@ -638,8 +722,9 @@ impl MeshText {
                     }
                     Err(e) => return Err(e),
                 };
-                if matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
-                    let paths = this.checked_publication_locked(&lock).await?;
+                if owner.alive(&this) && matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
+                    let paths = this.checked_publication_locked(&lock, owner).await?;
+                    owner.check(&this)?;
                     let blocked = |p: &str| paths.contains(p);
                     match publish {
                         Publish::Neighbor(id) => {
@@ -662,52 +747,56 @@ impl MeshText {
                 Ok((ok, comparisons, notify, changed))
             })
             .await?;
+        if !owner.alive(&self) { return Ok((false, Vec::new())); }
         mark_claimed_if_due(&self.au, self.topic);
-        self.notify(notify);
+        self.notify(owner, notify);
+        if !owner.alive(&self) { return Ok((false, Vec::new())); }
         if changed {
             recovery::wake_siblings(self.topic);
         }
         Ok((ok, comparisons))
     }
 
-    pub(super) async fn retry_on_wake(self: Rc<Self>, ae: &mut AntiEntropy) {
-        if self.retry().await {
-            ae.on_loss(js_sys::Date::now() as u64);
-        }
-    }
-
     pub(super) async fn retry(self: Rc<Self>) -> bool {
-        if self.session.strong_count() == 0 {
+        let owner = LaneOwner::Dispatcher;
+        if !owner.alive(&self) {
             return false;
         }
         // Directory discovery is a hint. Neither a partial listing nor a failed
         // read there decides whether a known record or file is missing.
+        #[cfg(test)]
+        retry_pause::wait_at(self.topic, RetryPause::Discovery).await;
+        if !owner.alive(&self) { return false; }
         let discovered = opfs::recovery_text_paths(self.topic)
             .await
             .unwrap_or_else(|e| {
                 warn(&e);
                 BTreeSet::new()
             });
+        if !owner.alive(&self) { return false; }
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
-            if this.session.strong_count() == 0 {
+            if !owner.alive(&this) {
                 return Ok((Vec::new(), false, true));
             }
+            let pin = this.pin_late_lease();
             let (_, acc) = update_trust_locked(
                 &lock,
                 this.topic,
                 &this.au,
                 &this.sy,
                 TrustAction::Refresh,
-                &this.session,
+                || owner.alive(&this),
             )
             .await?;
+            if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
             if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
                 warn(&e);
             }
             let prev = this.sy.borrow().generation();
             let mut notify = Vec::new();
-            this.apply_locked(&lock, acc, None, &mut notify).await?;
+            this.apply_locked(&lock, acc, None, &mut notify, owner, pin.as_ref()).await?;
+            if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
             let mut paths = this.blocked_locked(&lock).await?;
             let blocked = paths.clone();
             paths.extend(discovered);
@@ -721,12 +810,14 @@ impl MeshText {
                 .chain(paths.iter().filter(|p| !after(p)))
                 .take(BATCH)
             {
+                if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
                 if let Err(e) = this
-                    .path_locked(&lock, path, TextInput::Retry, &mut notify)
+                    .path_locked(&lock, path, TextInput::Retry, &mut notify, owner, pin.as_ref())
                     .await
                 {
                     warn(&e);
                 }
+                if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
                 this.work.borrow_mut().cursor = Some(path.clone());
             }
             let remaining = this.blocked_locked(&lock).await?;
@@ -734,10 +825,12 @@ impl MeshText {
             Ok((notify, released || this.sy.borrow().generation() != prev, !remaining.is_empty()))
         })
         .await;
+        if !owner.alive(&self) { return false; }
         match result {
             Ok((notify, changed, held)) => {
                 mark_claimed_if_due(&self.au, self.topic);
-                self.notify(notify);
+                self.notify(owner, notify);
+                if !owner.alive(&self) { return false; }
                 if !held && !self.caught_up() && (changed || self.catch_up_held()) {
                     let inventory = self.host_hello.borrow().clone();
                     if let Some(inventory) = inventory {
@@ -746,16 +839,35 @@ impl MeshText {
                         self.set_catch_up_held(false);
                     }
                 }
-                if changed {
+                if changed && owner.alive(&self) {
                     recovery::wake_siblings(self.topic);
                 }
-                changed
+                changed && owner.alive(&self)
             }
             Err(e) => {
                 warn(&e);
                 false
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LaneOwner {
+    Dispatcher,
+    Board,
+}
+
+impl LaneOwner {
+    fn alive(self, lane: &MeshText) -> bool {
+        match self {
+            Self::Dispatcher => lane.dispatcher_alive(),
+            Self::Board => lane.board_alive(),
+        }
+    }
+
+    fn check(self, lane: &MeshText) -> Result<(), JsValue> {
+        if self.alive(lane) { Ok(()) } else { Err(storage_error("board session closed")) }
     }
 }
 
@@ -800,10 +912,12 @@ mod tests {
                 Rc::new(RefCell::new(cache)),
                 Rc::new(RefCell::new(Auth::new(key, topic))),
                 Rc::downgrade(&session),
-                Rc::new(std::cell::Cell::new(false)),
+                Rc::new(RefCell::new(None)),
                 Out {
                     q: Rc::new(RefCell::new(OutQueue::new())),
                     wake,
+                    dispatcher_live: Rc::new(Cell::new(true)),
+                    admitted: Rc::new(Cell::new(0)),
                 },
                 Rc::new(move |change| captured.borrow_mut().push(change)),
                 SessionRebirths::default(),
@@ -820,7 +934,7 @@ mod tests {
             &mut self,
         ) -> impl std::future::Future<Output = Option<LateLockGrant>> + 'static {
             let (lease, grant) =
-                LateLease::start(self.lane.topic, self.lane.holds_compensator.clone());
+                LateLease::start(self.lane.topic, self.lane.late_lease.clone());
             assert!(self.lease.replace(lease).is_none());
             grant
         }
@@ -833,6 +947,7 @@ mod tests {
             self.lane
                 .clone()
                 .process(
+                    LaneOwner::Dispatcher,
                     TrustAction::Refresh,
                     msg.map(MeshMsg::Sync),
                     Some([19; 32]),
@@ -860,7 +975,9 @@ mod tests {
     async fn recovery_web_wake_noop_does_not_reset_anti_entropy() {
         let tab = Tab::new(generate_secret(), DeviceKey::generate(), Syncer::new("empty checkout"));
         let mut ae = AntiEntropy::new(0, 42);
-        tab.lane.clone().retry_on_wake(&mut ae).await;
+        let changed = tab.lane.clone().retry().await;
+        assert!(!changed);
+        note_recovery_progress(&Cell::new(changed), &mut ae, 0);
         assert_eq!(ae.stats().losses, 0, "a completed no-op recovery is not a gossip loss");
         assert_eq!(ae.stats().resets, 0, "a completed no-op recovery must not reset anti-entropy");
     }
@@ -923,6 +1040,243 @@ mod tests {
         .await
         .unwrap();
         (topic, seed, revoker, delta(&relay))
+    }
+
+    async fn ready_intent(secret: [u8; 32]) -> ([u8; 32], [u8; 32], Syncer, riftpipe_core::recovery::TextIntent) {
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let (topic, seed, cache, incoming) = fixture_on(topic, false, false).await;
+        let mut checkout = Syncer::new(cache.agent());
+        checkout.import_committed_text(&cache.durable(CARD).unwrap()).unwrap();
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), checkout);
+        tab.hold_lease().await;
+        stop_after(topic, CARD, TextBarrier::Ready);
+        tab.event(Some(incoming), Publish::None).await;
+        let device = DeviceKey::from_seed(&seed).id();
+        let intent = with_recovery_lock(topic, move |lock| async move {
+            Ok(lock.load_or_new(device).await?.text_intents()[CARD].clone())
+        }).await.unwrap();
+        assert!(matches!(intent.phase(), riftpipe_core::recovery::ProjectionPhase::Ready { .. }));
+        assert!(!intent.undo().is_empty());
+        assert!(intent.cut_updates().values().any(|cut| !cut.sources.is_empty()));
+        (topic, seed, cache, intent)
+    }
+
+    async fn injected_sync(
+        node: &Node, secret: [u8; 32], key: DeviceKey, cache: Syncer, changes: Rc<RefCell<Vec<Change>>>,
+    ) -> (GossipTreeSync, futures_channel::mpsc::UnboundedSender<Event>) {
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let mesh = node.join(secret, None, &[]).await.unwrap();
+        let inbox = super::super::tests::inject_mesh_events(topic);
+        let sync = GossipTreeSync::new(mesh, cache, Rc::new(move |change| changes.borrow_mut().push(change)), Auth::new(key, topic));
+        (sync, inbox)
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        let work = async {
+            while !condition() {
+                TimeoutFuture::new(0).await;
+            }
+        };
+        assert!(matches!(futures_util::future::select(Box::pin(work), TimeoutFuture::new(5_000)).await,
+            futures_util::future::Either::Left(_)), "condition not reached");
+    }
+
+    async fn inject_new_board_write(secret: [u8; 32], inbox: &mpsc::UnboundedSender<Event>, changes: &RefCell<Vec<Change>>) {
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let mut peer = Syncer::new("new topic peer");
+        peer.local_text("new.md", "new board").unwrap();
+        for message in peer.current_path_reply("new.md") {
+            super::super::tests::inject_message(inbox, &secret, SecretKey::generate().public(), MeshMsg::Sync(message));
+        }
+        wait_until(|| !changes.borrow().is_empty()).await;
+        assert_eq!(&*changes.borrow(), &[Change::Write { path: "new.md".into(), bytes: b"new board".to_vec() }]);
+        assert_eq!(opfs::read_text_path_checked(&topic, "new.md").await, Lookup::Found("new board".into()));
+        assert_eq!(opfs::read_record_checked(&topic, CARD).await, Lookup::Missing);
+    }
+
+    struct RecoveryEffects {
+        wakes: Rc<Cell<usize>>,
+        catch_up: Rc<Cell<usize>>,
+        _sibling: recovery::WakeListener,
+        _events: Vec<WindowListener>,
+    }
+
+    impl RecoveryEffects {
+        fn watch(topic: [u8; 32]) -> Self {
+            let wakes = Rc::new(Cell::new(0));
+            let seen = wakes.clone();
+            let sibling = recovery::WakeListener::for_sibling_tab(topic, move || seen.set(seen.get() + 1)).unwrap();
+            let catch_up = Rc::new(Cell::new(0));
+            let events = ["riftpipe:mesh-catch-up-held", "riftpipe:mesh-catch-up-released", "riftpipe:mesh-caught-up"]
+                .into_iter().map(|event| {
+                    let seen = catch_up.clone();
+                    let topic = hex32(&topic);
+                    WindowListener::add(event, move |ev| {
+                        if ev.dyn_into::<web_sys::CustomEvent>().unwrap().detail().as_string().as_deref() == Some(topic.as_str()) {
+                            seen.set(seen.get() + 1);
+                        }
+                    }).unwrap()
+                }).collect();
+            Self { wakes, catch_up, _sibling: sibling, _events: events }
+        }
+
+        fn assert_quiet(&self) {
+            assert_eq!(self.wakes.get(), 0, "old topic woke sibling tabs");
+            assert_eq!(self.catch_up.get(), 0, "old topic emitted catch-up status");
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_off_loop_switch_discards_pending_retry() {
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let old_secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&old_secret);
+        opfs::write_text_path_checked(&topic, CARD, OLD).await.unwrap();
+        let (entered, release) = pause_retry_at(topic, RetryPause::Discovery);
+        let old_changes = Rc::new(RefCell::new(Vec::new()));
+        let (old, _inbox) = injected_sync(&node, old_secret, DeviceKey::generate(), Syncer::new("old"), old_changes.clone()).await;
+        let old_lane = old.text.clone();
+        set_active(old);
+        entered.await.unwrap();
+        clear_active();
+        let effects = RecoveryEffects::watch(topic);
+        let new_secret = generate_secret();
+        let new_changes = Rc::new(RefCell::new(Vec::new()));
+        let (new, inbox) = injected_sync(&node, new_secret, DeviceKey::generate(), Syncer::new("new"), new_changes.clone()).await;
+        set_active(new);
+        drop(release);
+        inject_new_board_write(new_secret, &inbox, &new_changes).await;
+        clear_active();
+        assert_eq!(old_lane.out.admitted.get(), 0);
+        assert!(old_changes.borrow().is_empty());
+        assert_eq!(opfs::read_record_checked(&topic, CARD).await, Lookup::Missing);
+        effects.assert_quiet();
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_dispatcher_eof_fences_granted_retry() {
+        let secret = generate_secret();
+        let (topic, seed, cache, intent) = ready_intent(secret).await;
+        let key = DeviceKey::from_seed(&seed);
+        let device = key.id();
+        let expected = intent.phase().projection().unwrap().candidate().clone();
+        let before = cache.durable(CARD);
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let (visible, release) = recovery::pause_text_at(topic, CARD, TextBarrier::Visible);
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let (sync, inbox) = injected_sync(&node, secret, key, cache, changes.clone()).await;
+        sync.text.set_catch_up_held(true);
+        visible.await.unwrap();
+        let effects = RecoveryEffects::watch(topic);
+        let admitted = sync.out.admitted.get();
+        drop(inbox);
+        wait_until(|| !sync.dispatcher_live.get()).await;
+        assert!(sync.text.board_alive());
+        drop(release);
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(!lock.load_or_new(device).await?.text_intents().contains_key(CARD));
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(opfs::read_record_checked(&topic, CARD).await, Lookup::Found(expected));
+        assert_eq!(sync.text.sy.borrow().durable(CARD), before);
+        assert_eq!(sync.out.admitted.get(), admitted);
+        assert!(changes.borrow().is_empty());
+        assert!(sync.text.catch_up_held());
+        assert!(!sync.recovery_changed.get());
+        effects.assert_quiet();
+        assert!(sync.text.clone().produce("local.md".into(), TextInput::Save("offline".into())).await.unwrap());
+        assert_eq!(opfs::read_text_path_checked(&topic, "local.md").await, Lookup::Found("offline".into()));
+        assert_eq!(sync.out.admitted.get(), admitted);
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_switch_during_visible_retry_hands_over_exact_intent() {
+        use futures_util::future::{select, Either};
+        use recovery::pause_text_at;
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        for interrupt in [false, true] {
+            let secret = generate_secret();
+            let (topic, seed, cache, intent) = ready_intent(secret).await;
+            let key = DeviceKey::from_seed(&seed);
+            let device = key.id();
+            let expected = intent.phase().projection().unwrap().candidate().clone();
+            let (discovering, discover) = pause_retry_at(topic, RetryPause::Discovery);
+            let (visible, finish) = pause_text_at(topic, CARD, TextBarrier::Visible);
+            let name = format!("riftpipe-late-{}", hex32(&topic));
+            let (a_granted, a_holds) = oneshot::channel();
+            LATE_LOCK_GRANTED.with(|h| assert!(h.replace(Some((name.clone(), a_granted))).is_none()));
+            let old_changes = Rc::new(RefCell::new(Vec::new()));
+            let (old, _inbox) = injected_sync(&node, secret, DeviceKey::from_seed(&seed), cache, old_changes.clone()).await;
+            let old_lane = old.text.clone();
+            set_active(old);
+            discovering.await.unwrap();
+            a_holds.await.unwrap();
+            drop(discover);
+            visible.await.unwrap();
+
+            let mut waiter = Tab::new(topic, key, Syncer::new("waiting"));
+            let (requested, queued) = oneshot::channel();
+            let (granted, acquired) = oneshot::channel();
+            LATE_LOCK_REQUESTED.with(|h| assert!(h.replace(Some((name.clone(), requested))).is_none()));
+            LATE_LOCK_GRANTED.with(|h| assert!(h.replace(Some((name, granted))).is_none()));
+            let grant = waiter.start_lease();
+            let (done, result) = oneshot::channel();
+            wasm_bindgen_futures::spawn_local(async move { let _ = done.send(grant.await); });
+            queued.await.unwrap();
+            let admitted = old_lane.out.admitted.get();
+            clear_active();
+            let effects = RecoveryEffects::watch(topic);
+            let new_secret = generate_secret();
+            let new_changes = Rc::new(RefCell::new(Vec::new()));
+            let (new, inbox) = injected_sync(&node, new_secret, DeviceKey::generate(), Syncer::new("new board"), new_changes.clone()).await;
+            set_active(new);
+            let Either::Right(((), acquired)) = select(acquired, TimeoutFuture::new(100)).await else {
+                drop(finish);
+                clear_active();
+                panic!("B acquired the lifetime lease while A's Visible callback was still parked");
+            };
+            if interrupt { stop_after(topic, CARD, TextBarrier::Visible); }
+            drop(finish);
+            acquired.await.unwrap();
+            assert_eq!(result.await.unwrap(), Some(LateLockGrant::AfterWait));
+            assert!(old_changes.borrow().is_empty());
+            assert_ne!(old_lane.sy.borrow().durable(CARD).as_ref(), Some(&expected));
+            assert_eq!(old_lane.out.admitted.get(), admitted);
+            inject_new_board_write(new_secret, &inbox, &new_changes).await;
+            effects.assert_quiet();
+            drop(effects);
+
+            let pending = with_recovery_lock(topic, move |lock| async move {
+                Ok(lock.load_or_new(device).await?.text_intents().get(CARD).cloned())
+            }).await.unwrap();
+            if interrupt {
+                let pending = pending.expect("B must resume the same Visible intent");
+                assert_eq!(pending.id(), intent.id());
+                assert!(matches!(pending.phase(), riftpipe_core::recovery::ProjectionPhase::Visible(_)));
+                assert_eq!(pending.phase().projection().unwrap().candidate(), &expected);
+            } else {
+                assert!(pending.is_none(), "the already-started operation must finish");
+            }
+            assert!(waiter.lane.clone().retry().await);
+            assert!(waiter.drain().iter().any(contains_card));
+            assert_eq!(opfs::read_record_checked(&topic, CARD).await, Lookup::Found(expected.clone()));
+            let ops = match &expected.kind {
+                DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } => ops,
+                _ => panic!("expected a text candidate"),
+            };
+            let mut doc = EgWalkerText::new("check handoff");
+            assert!(doc.merge(ops));
+            assert!(doc.contains_op_spans(intent.undo()));
+            assert!(intent.cut_updates().values().all(|cut| doc.contains_op_spans(&cut.sources)));
+            assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Found(doc.content()));
+            with_recovery_lock(topic, move |lock| async move {
+                assert!(!lock.load_or_new(device).await?.text_intents().contains_key(CARD));
+                Ok(())
+            }).await.unwrap();
+            assert!(!waiter.lane.clone().retry().await);
+            assert_eq!(waiter.lane.sy.borrow().durable(CARD), Some(expected));
+            clear_active();
+        }
     }
 
     fn contains_card(message: &SyncMsg) -> bool {
@@ -1330,7 +1684,8 @@ mod tests {
                     CARD,
                     TextInput::Save(format!("{OLD}my work\n")),
                     released,
-                    &mut Vec::new()
+                    &mut Vec::new(),
+                    lane.pin_late_lease().as_ref(),
                 )
                 .await?,
                 PathOutcome::Saved(true),
@@ -1387,10 +1742,10 @@ mod tests {
             let lane = other.lane.clone();
             move |lock| async move {
                 let mut deliveries = Vec::new();
-                let result = lane.path_locked(&lock, CARD, TextInput::Retry, &mut deliveries).await;
+                let result = lane.path_locked(&lock, CARD, TextInput::Retry, &mut deliveries, LaneOwner::Dispatcher, None).await;
                 let pending = lock.load_or_new(device).await?.text_intents().contains_key(CARD);
                 let mut repeated_deliveries = Vec::new();
-                let repeated = lane.path_locked(&lock, CARD, TextInput::Retry, &mut repeated_deliveries).await;
+                let repeated = lane.path_locked(&lock, CARD, TextInput::Retry, &mut repeated_deliveries, LaneOwner::Dispatcher, None).await;
                 Ok((result, deliveries, pending, repeated, repeated_deliveries))
             }
         }).await.unwrap();
@@ -1405,7 +1760,7 @@ mod tests {
         let _listener = recovery::WakeListener::for_sibling_tab(topic, move || {
             if let Some(send) = send.take() { let _ = send.send(()); }
         }).unwrap();
-        other.lane.notify(deliveries);
+        other.lane.notify(LaneOwner::Dispatcher, deliveries);
         wake.await.unwrap();
         assert!(!other.drain().iter().any(contains_card));
         tab.lane.clone().retry().await;
@@ -1436,7 +1791,7 @@ mod tests {
         let lane = tab.lane.clone();
         let result = with_recovery_lock(topic, move |lock| async move {
             crate::recovery::abort_next_write(topic);
-            Ok(lane.path_locked(&lock, CARD, TextInput::Remove, &mut Vec::new()).await)
+            Ok(lane.path_locked(&lock, CARD, TextInput::Remove, &mut Vec::new(), LaneOwner::Board, lane.pin_late_lease().as_ref()).await)
         }).await.unwrap();
         assert!(result.is_err());
         assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, installed,
@@ -1620,6 +1975,8 @@ mod tests {
                         resync_cache: Some(lane.sy.clone()),
                     },
                     &mut Vec::new(),
+                    LaneOwner::Dispatcher,
+                    lane.pin_late_lease().as_ref(),
                 )
                 .await
                 .is_err();
@@ -1662,7 +2019,7 @@ mod tests {
             assert!(
                 b.lane
                     .clone()
-                    .process(action, None, None, Publish::None)
+                    .process(LaneOwner::Board, action, None, None, Publish::None)
                     .await
                     .unwrap()
                     .0
@@ -1775,7 +2132,7 @@ mod tests {
             with_recovery_lock(lane.topic, move |lock| async move {
                 let hello = lane.sy.borrow().hello();
                 let writer = Accepted { apply: vec![hello], ..Default::default() };
-                lane.apply_locked(&lock, writer, Some([22; 32]), &mut Vec::new()).await
+                lane.apply_locked(&lock, writer, Some([22; 32]), &mut Vec::new(), LaneOwner::Dispatcher, None).await
             }).await.unwrap()
         }
 
@@ -1851,7 +2208,7 @@ mod tests {
                     ],
                     ..Default::default()
                 };
-                lane.apply_locked(&lock, reader, Some([22; 32]), &mut Vec::new())
+                lane.apply_locked(&lock, reader, Some([22; 32]), &mut Vec::new(), LaneOwner::Dispatcher, None)
                     .await?;
                 Ok(())
             }

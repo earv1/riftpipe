@@ -823,6 +823,8 @@ impl RecoveryLock {
                         .map_err(error)
                     })
                     .await?;
+                    #[cfg(test)]
+                    wait_at_text_pause(self.topic, path, TextBarrier::Visible).await;
                     checkpoint(self.topic, path, TextBarrier::Visible)?;
                 }
                 TextEffect::Finish => {
@@ -1101,6 +1103,7 @@ fn no_change(record: Option<DurablePath>, saved: bool) -> TextOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(PartialOrd, Ord))]
 pub(crate) enum TextBarrier {
     Planned,
     Staged,
@@ -1120,6 +1123,38 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn stop_after(topic: [u8; 32], path: &str, barrier: TextBarrier) {
     STOP_AFTER.with(|s| assert!(s.replace(Some((topic, path.to_owned(), barrier))).is_none()));
+}
+
+#[cfg(test)]
+type TextPause = (futures_channel::oneshot::Sender<()>, futures_channel::oneshot::Receiver<()>);
+
+#[cfg(test)]
+thread_local! {
+    static TEXT_PAUSES: RefCell<std::collections::BTreeMap<([u8; 32], String, TextBarrier), TextPause>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn pause_text_at(
+    topic: [u8; 32],
+    path: &str,
+    barrier: TextBarrier,
+) -> (futures_channel::oneshot::Receiver<()>, futures_channel::oneshot::Sender<()>) {
+    let (entered_tx, entered) = futures_channel::oneshot::channel();
+    let (release, release_rx) = futures_channel::oneshot::channel();
+    TEXT_PAUSES.with(|hooks| {
+        assert!(hooks.borrow_mut().insert((topic, path.to_owned(), barrier), (entered_tx, release_rx)).is_none());
+    });
+    (entered, release)
+}
+
+#[cfg(test)]
+async fn wait_at_text_pause(topic: [u8; 32], path: &str, barrier: TextBarrier) {
+    let hook = TEXT_PAUSES.with(|hooks| hooks.borrow_mut().remove(&(topic, path.to_owned(), barrier)));
+    if let Some((entered, release)) = hook {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
 }
 
 fn checkpoint(_topic: [u8; 32], _path: &str, _barrier: TextBarrier) -> Result<(), JsValue> {

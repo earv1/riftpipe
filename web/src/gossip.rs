@@ -240,6 +240,40 @@ impl Mesh {
     }
 }
 
+struct MeshEventSource {
+    receiver: GossipReceiver,
+    #[cfg(test)]
+    injected: Option<futures_channel::mpsc::UnboundedReceiver<Event>>,
+}
+
+impl MeshEventSource {
+    fn new(receiver: GossipReceiver, _topic: [u8; 32]) -> Self {
+        Self {
+            receiver,
+            #[cfg(test)]
+            injected: EVENT_INJECTORS.with(|hooks| hooks.borrow_mut().remove(&_topic)),
+        }
+    }
+
+    async fn next(&mut self) -> Option<Result<Event, iroh_gossip::Error>> {
+        #[cfg(test)]
+        if let Some(injected) = &mut self.injected {
+            return injected.next().await.map(Ok);
+        }
+        self.receiver.next().await
+    }
+
+    fn neighbors(&self) -> impl Iterator<Item = EndpointId> + '_ {
+        self.receiver.neighbors()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EVENT_INJECTORS: RefCell<std::collections::BTreeMap<[u8; 32], futures_channel::mpsc::UnboundedReceiver<Event>>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 /// What travels over the gossip topic — the shared wire type, single-sourced in
 /// core so native and browser peers speak the same layout.
 use riftpipe_core::sync::MeshMsg;
@@ -251,8 +285,11 @@ use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
 use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
-use text_recovery::{DirectHello, MeshText, Publish};
-use std::{cell::RefCell, rc::{Rc, Weak}};
+use text_recovery::{DirectHello, LaneOwner, MeshText, Publish};
+use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
+use futures_channel::{mpsc, oneshot};
+use futures_util::future::{LocalBoxFuture, Shared};
+use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen::JsValue;
 use riftpipe_core::sync::SyncMsg;
 
@@ -1043,14 +1080,15 @@ enum TrustAction {
 
 async fn update_trust_locked(
     lock: &RecoveryLock, topic: [u8; 32], au: &RefCell<Auth>, sy: &SyncerCell,
-    action: TrustAction, session: &Weak<()>,
+    action: TrustAction, is_live: impl Fn() -> bool,
 ) -> Result<(bool, Accepted), JsValue> {
+    if !is_live() { return Ok((false, Accepted::default())); }
     let (seed, device, claimed, pending) = {
         let a = au.borrow();
         (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone())
     };
     let mut state = load_trust_locked(lock, topic, device).await?;
-    if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
+    if !is_live() { return Ok((false, Accepted::default())); }
     let entries = state.accepted_trust().expect("initialized trust");
     let mut draft = ordered_auth(topic, seed, entries)?;
     draft.claimed_hint = claimed;
@@ -1128,10 +1166,12 @@ async fn update_trust_locked(
                 s.set_accepted_trust(draft.entries).map_err(storage_error)?;
                 Ok(s.clone())
             }).await?;
-            store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
+            if is_live() {
+                store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
+            }
         }
     }
-    if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
+    if !is_live() { return Ok((false, Accepted::default())); }
     let mut a = au.borrow_mut();
     let mut acc = a.install_trust(&state, deferred, rotate);
     sent.append(&mut acc.send);
@@ -1145,7 +1185,7 @@ async fn trust_action(
 ) -> Result<(bool, Accepted), JsValue> {
     let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
     with_recovery_lock(topic, move |lock| async move {
-        update_trust_locked(&lock, topic, &au, &sy, action, &session).await
+        update_trust_locked(&lock, topic, &au, &sy, action, || session.strong_count() != 0).await
     }).await.map_err(|e| {
         web_sys::console::warn_1(&e);
         storage_error(public_error)
@@ -1190,40 +1230,40 @@ thread_local! {
     static LATE_LOCK_GRANTED: RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>> = const { RefCell::new(None) };
 }
 
-/// The owner is the board session, not the tab or the spawned request task.
+type LateLeaseSlot = Rc<RefCell<Option<LateLeasePin>>>;
+type LateLeasePin = Rc<oneshot::Sender<()>>;
+
+/// The session owns the grant. A live operation callback may pin an existing
+/// grant until its already-started transaction finishes.
 struct LateLease {
-    held: Rc<std::cell::Cell<bool>>,
+    slot: LateLeaseSlot,
     abort: Option<web_sys::AbortController>,
-    _release: futures_channel::oneshot::Sender<()>,
 }
 
 impl LateLease {
-    fn start(topic: [u8; 32], held: Rc<std::cell::Cell<bool>>) -> (Self, impl std::future::Future<Output = Option<LateLockGrant>>) {
+    fn start(topic: [u8; 32], slot: LateLeaseSlot) -> (Self, impl std::future::Future<Output = Option<LateLockGrant>>) {
         let name = format!("riftpipe-late-{}", hex32(&topic));
         let abort = web_sys::AbortController::new().ok();
         let signal = abort.as_ref().map(web_sys::AbortController::signal);
-        let (release, released) = futures_channel::oneshot::channel();
         let acquire = {
-            let held = held.clone();
+            let slot = slot.clone();
             async move {
                 let signal = signal?;
-                let released = Rc::new(RefCell::new(Some(released)));
-                match request_late_lock(&name, true, &signal, held.clone(), released.clone()).await {
+                match request_late_lock(&name, true, &signal, slot.clone()).await {
                     Some(true) => Some(LateLockGrant::Free),
-                    Some(false) => request_late_lock(&name, false, &signal, held, released).await.filter(|got| *got).map(|_| LateLockGrant::AfterWait),
+                    Some(false) => request_late_lock(&name, false, &signal, slot).await.filter(|got| *got).map(|_| LateLockGrant::AfterWait),
                     None => None,
                 }
             }
         };
-        (Self { held, abort, _release: release }, acquire)
+        (Self { slot, abort }, acquire)
     }
 }
 
 impl Drop for LateLease {
     fn drop(&mut self) {
-        self.held.set(false);
         if let Some(abort) = &self.abort { abort.abort(); }
-        // Dropping _release resolves the callback promise if already granted.
+        self.slot.borrow_mut().take();
     }
 }
 
@@ -1234,8 +1274,7 @@ async fn request_late_lock(
     name: &str,
     if_available: bool,
     signal: &web_sys::AbortSignal,
-    held: Rc<std::cell::Cell<bool>>,
-    released: Rc<RefCell<Option<futures_channel::oneshot::Receiver<()>>>>,
+    slot: LateLeaseSlot,
 ) -> Option<bool> {
     use futures_util::{future::{select, Either}, FutureExt};
     use wasm_bindgen::{JsCast, JsValue};
@@ -1254,11 +1293,11 @@ async fn request_late_lock(
                 let _ = tx.send(false);
                 return js_sys::Promise::resolve(&JsValue::UNDEFINED);
             }
-            held.set(true);
+            let (pin, released) = oneshot::channel();
+            assert!(slot.borrow_mut().replace(Rc::new(pin)).is_none());
             let _ = tx.send(true);
             #[cfg(test)]
             notify_late_lock(&LATE_LOCK_GRANTED, &name);
-            let released = released.borrow_mut().take().expect("only one lock granted per session");
             future_to_promise(async move {
                 let _ = released.await;
                 Ok(JsValue::UNDEFINED)
@@ -1416,6 +1455,9 @@ pub struct GossipTreeSync {
     /// incoming writes.
     auth: std::rc::Rc<std::cell::RefCell<Auth>>,
     session: Rc<()>,
+    dispatcher_live: Rc<Cell<bool>>,
+    #[cfg(test)]
+    recovery_changed: Rc<Cell<bool>>,
     _late_lease: LateLease,
     text: Rc<MeshText>,
     _recovery_wake: Option<crate::recovery::WakeListener>,
@@ -1514,16 +1556,67 @@ fn recovery_wake_signal() -> (impl Fn() + Clone, futures_channel::mpsc::Receiver
     (move || { let _ = sender.borrow_mut().try_send(()); }, receiver)
 }
 
+type SessionStop = Shared<LocalBoxFuture<'static, ()>>;
+
+fn spawn_session_task(stop: SessionStop, work: impl std::future::Future<Output = ()> + 'static) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let (stop, work) = (stop.fuse(), work.fuse());
+        futures_util::pin_mut!(stop, work);
+        futures_util::select_biased! {
+            _ = stop => {},
+            _ = work => {},
+        }
+    });
+}
+
+struct DispatcherLifetime {
+    live: Rc<Cell<bool>>,
+    _done: oneshot::Sender<()>,
+}
+
+impl Drop for DispatcherLifetime {
+    fn drop(&mut self) {
+        self.live.set(false);
+    }
+}
+
+fn spawn_recovery(stop: SessionStop, lane: Rc<MeshText>, mut wakes: mpsc::Receiver<()>, changed: Rc<Cell<bool>>) {
+    spawn_session_task(stop, async move {
+        while lane.dispatcher_alive() {
+            let wake = futures_util::select! {
+                wake = wakes.next().fuse() => wake,
+                _ = TimeoutFuture::new(1_000).fuse() => Some(()),
+            };
+            if wake.is_none() || !lane.dispatcher_alive() { break; }
+            if lane.clone().retry().await && lane.dispatcher_alive() {
+                changed.set(true);
+            }
+        }
+    });
+}
+
+fn note_recovery_progress(changed: &Cell<bool>, ae: &mut AntiEntropy, now: u64) {
+    if changed.replace(false) {
+        ae.on_loss(now);
+    }
+}
+
 /// The sync's one outbound queue (see `core::outqueue`) + the drain task's wakeup.
 #[derive(Clone)]
 struct Out {
     q: std::rc::Rc<std::cell::RefCell<OutQueue>>,
     wake: futures_channel::mpsc::UnboundedSender<()>,
+    dispatcher_live: Rc<Cell<bool>>,
+    #[cfg(test)]
+    admitted: Rc<Cell<usize>>,
 }
 
 impl Out {
     fn push(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
+        if !self.dispatcher_live.get() { return; }
         self.q.borrow_mut().push(scope, key, m);
+        #[cfg(test)]
+        self.admitted.set(self.admitted.get() + 1);
         let _ = self.wake.unbounded_send(());
     }
     fn swarm(&self, m: &MeshMsg) {
@@ -1536,22 +1629,25 @@ impl Out {
     }
 }
 
-/// Seal + send queued messages one at a time (frames back-to-back), until every
-/// `Out` is dropped. Every frame is AEAD-sealed so only link-holders can
+/// Seal + send queued messages one at a time (frames back-to-back), until
+/// the dispatcher or session stops. Every frame is AEAD-sealed so only link-holders can
 /// read/inject. A failed send must not kill the session (anti-entropy repairs
 /// it), but it must be VISIBLE — a silently dropped broadcast reads as "synced".
 fn spawn_drain(
+    stop: SessionStop,
+    dispatcher_live: Rc<Cell<bool>>,
     sender: GossipSender,
     cipher: std::rc::Rc<riftpipe_core::crypto::MeshCipher>,
     q: std::rc::Rc<std::cell::RefCell<OutQueue>>,
     mut wake: futures_channel::mpsc::UnboundedReceiver<()>,
 ) {
-    wasm_bindgen_futures::spawn_local(async move {
+    spawn_session_task(stop, async move {
         while wake.next().await.is_some() {
             loop {
                 let next = q.borrow_mut().pop();
                 let Some((scope, frames)) = next else { break };
                 for b in frames {
+                    if !dispatcher_live.get() { return; }
                     let sealed = cipher.seal(&b);
                     let n = sealed.len();
                     let r = match scope {
@@ -1689,13 +1785,20 @@ impl GossipTreeSync {
         use std::cell::RefCell;
         use std::rc::Rc;
         let my_id = *mesh.my_id().as_bytes();
-        let (sender, mut receiver, bootstrap, cipher, node, rendezvous) = mesh.into_parts();
-        let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
+        let (sender, receiver, bootstrap, cipher, node, rendezvous) = mesh.into_parts();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stop = stop_rx.map(|_| ()).boxed_local().shared();
+        let dispatcher_live = Rc::new(Cell::new(true));
+        let (done_tx, done_rx) = oneshot::channel();
+        let dispatcher = DispatcherLifetime { live: dispatcher_live.clone(), _done: done_tx };
+        let worker_stop = futures_util::future::select(stop.clone(), done_rx)
+            .map(|_| ()).boxed_local().shared();
         let syncer = Rc::new(RefCell::new(syncer));
         let neighbors = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
         let routing = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
         let topic = auth.topic;
+        let mut receiver = MeshEventSource::new(receiver, topic);
         let auth = Rc::new(RefCell::new(auth));
         let session = Rc::new(());
         mark_claimed_if_due(&auth, topic);
@@ -1719,13 +1822,20 @@ impl GossipTreeSync {
         // message's chunk frames are never interleaved with another's.
         let (wake_tx, wake_rx) = futures_channel::mpsc::unbounded::<()>();
         let queue = Rc::new(RefCell::new(OutQueue::new()));
-        spawn_drain(sender.clone(), cipher.clone(), queue.clone(), wake_rx);
-        let out = Out { q: queue, wake: wake_tx };
+        spawn_drain(worker_stop.clone(), dispatcher_live.clone(), sender.clone(), cipher.clone(), queue.clone(), wake_rx);
+        let out = Out {
+            q: queue, wake: wake_tx, dispatcher_live: dispatcher_live.clone(),
+            #[cfg(test)]
+            admitted: Rc::new(Cell::new(0)),
+        };
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
-        let held = Rc::new(std::cell::Cell::new(false));
-        let (late_lease, acquire) = LateLease::start(topic, held.clone());
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
-        let (wake_recovery, mut recovery_rx) = recovery_wake_signal();
+        let lease_slot = Rc::new(RefCell::new(None));
+        let (late_lease, acquire) = LateLease::start(topic, lease_slot.clone());
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), lease_slot, out.clone(), on_merged, rebirths));
+        let (wake_recovery, recovery_rx) = recovery_wake_signal();
+        let recovery_changed = Rc::new(Cell::new(false));
+        spawn_recovery(worker_stop.clone(), text.clone(), recovery_rx, recovery_changed.clone());
+        wake_recovery();
         {
             let wake = wake_recovery.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -1746,12 +1856,14 @@ impl GossipTreeSync {
             stats.clone(),
             text.clone(),
         );
-        wasm_bindgen_futures::spawn_local(async move {
+        #[cfg(test)]
+        let recovery_progress = recovery_changed.clone();
+        spawn_session_task(stop, async move {
+            let _dispatcher = dispatcher;
             let out = ot;
-            lane.clone().retry().await;
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
-            let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
+            let snapshot = |receiver: &MeshEventSource| -> Vec<[u8; 32]> {
                 receiver.neighbors().map(|n| *n.as_bytes()).collect()
             };
             // Reassembles incoming chunk frames into whole messages.
@@ -1791,33 +1903,21 @@ impl GossipTreeSync {
                 });
             };
             enum Wake {
-                Stop,
                 Tick,
                 Ae,
-                Recovery,
                 Net(Option<bool>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
-            let mut stop = stop_rx.fuse();
-            loop {
+            while lane.dispatcher_alive() {
                 let wake = futures_util::select! {
-                    _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
-                    _ = recovery_rx.next() => Wake::Recovery,
                     n = net_rx.next() => Wake::Net(n),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
-                    Wake::Stop => break,
-                    Wake::Recovery => {
-                        lane.clone().retry_on_wake(&mut ae).await;
-                        continue;
-                    }
                     Wake::Tick => {
-                        let released = lane.clone().retry().await;
                         let now = js_sys::Date::now() as u64;
-                        if released { ae.on_loss(now); }
                         if online && rejoin.due(now) {
                             if let Some(r) = &rendezvous {
                                 r.want_peers();
@@ -1867,11 +1967,13 @@ impl GossipTreeSync {
                         }
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
+                        note_recovery_progress(&recovery_changed, &mut ae, now);
                         if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            if lane.clone().process(TrustAction::Refresh, None, None, Publish::Hello(scope)).await.is_err() {
+                            if lane.clone().process(LaneOwner::Dispatcher, TrustAction::Refresh, None, None, Publish::Hello(scope)).await.is_err() {
                                 ae.on_loss(now);
                             }
                         }
+                        if !lane.dispatcher_alive() { break; }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
                     }
@@ -1909,7 +2011,9 @@ impl GossipTreeSync {
                                         report_mismatch(&p);
                                     }
                                 }
-                                rt.borrow_mut().insert(id, neighbors);
+                                if lane.dispatcher_alive() {
+                                    rt.borrow_mut().insert(id, neighbors);
+                                }
                             }
                             MeshMsg::Version { id, proto } => {
                                 if id != my_id {
@@ -1932,11 +2036,12 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                let Ok((_, hellos)) = lane.clone().process(action, other, direct.then_some(from), Publish::None).await else {
-                                    if from_host { lane.forget_host_hello(); }
+                                let Ok((_, hellos)) = lane.clone().process(LaneOwner::Dispatcher, action, other, direct.then_some(from), Publish::None).await else {
+                                    if lane.dispatcher_alive() && from_host { lane.forget_host_hello(); }
                                     continue;
                                 };
                                 for hello in hellos {
+                                    if !lane.dispatcher_alive() { break; }
                                     let cmp = match hello {
                                         DirectHello::Writer { comparison, inventory } => {
                                             if from_host {
@@ -1946,6 +2051,7 @@ impl GossipTreeSync {
                                         }
                                         DirectHello::Reader(cmp) => Some(cmp),
                                     };
+                                    if !lane.dispatcher_alive() { break; }
                                     if let Some(cmp) = cmp {
                                         ae.on_hello(js_sys::Date::now() as u64, from, cmp);
                                     }
@@ -1954,7 +2060,8 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
-                        let _ = lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
+                        let _ = lane.clone().process(LaneOwner::Dispatcher, TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
+                        if !lane.dispatcher_alive() { break; }
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
@@ -1978,6 +2085,7 @@ impl GossipTreeSync {
                         // peers we remember. The tick arm retries with backoff.
                         rejoin.on_neighbors(list.len(), js_sys::Date::now() as u64);
                         emit_status(&st, link_state(list.len(), ever, online), list.len());
+                        if !lane.dispatcher_alive() { break; }
                         rt.borrow_mut().insert(my_id, list.clone());
                         out.swarm(&MeshMsg::Presence { id: my_id, neighbors: list });
                     }
@@ -2000,14 +2108,15 @@ impl GossipTreeSync {
         });
 
         // Grace expiry for announcement-less (pre-versioning) peers: a quiet
-        // mesh may only ever see ONE presence from an old peer. The loop holds
-        // a Weak so it dies with the sync (no timer leak past teardown).
-        let weak_vs = Rc::downgrade(&versions);
-        wasm_bindgen_futures::spawn_local(async move {
+        // mesh may only ever see ONE presence from an old peer.
+        let vs = versions.clone();
+        let live = dispatcher_live.clone();
+        spawn_session_task(worker_stop, async move {
             loop {
-                gloo_timers::future::TimeoutFuture::new(5_000).await;
-                let Some(vs) = weak_vs.upgrade() else { break };
-                for p in vs.borrow_mut().tick(js_sys::Date::now() as u64) {
+                TimeoutFuture::new(5_000).await;
+                let expired = vs.borrow_mut().tick(js_sys::Date::now() as u64);
+                for p in expired {
+                    if !live.get() { return; }
                     report_mismatch(&p);
                 }
             }
@@ -2032,6 +2141,9 @@ impl GossipTreeSync {
             versions,
             auth,
             session,
+            dispatcher_live,
+            #[cfg(test)]
+            recovery_changed: recovery_progress,
             _late_lease: late_lease,
             text,
             _recovery_wake: recovery_wake,
@@ -2290,6 +2402,12 @@ impl GossipTreeSync {
     }
 }
 
+impl Drop for GossipTreeSync {
+    fn drop(&mut self) {
+        self.dispatcher_live.set(false);
+    }
+}
+
 fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -2416,7 +2534,7 @@ async fn active_trust(session: Weak<()>, action: TrustAction) -> Result<bool, Js
         .map(|bs| bs.text.clone()));
     let Some(text) = captured else { return Ok(false) };
     let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
-    text.process(action, None, None, Publish::None).await.map(|(ok, _)| ok).map_err(|e| {
+    text.process(LaneOwner::Board, action, None, None, Publish::None).await.map(|(ok, _)| ok).map_err(|e| {
         web_sys::console::warn_1(&e);
         storage_error(public_error)
     })
@@ -2597,6 +2715,75 @@ mod tests {
     use super::*;
     use riftpipe_core::sync::Change;
     use wasm_bindgen_test::*;
+
+    const BOARD_MD: &str = "# My Board\n\n- Backlog\n- Doing\n- Done\n";
+    const BOARD_PATH: &str = "board.md";
+
+    pub(super) fn inject_mesh_events(topic: [u8; 32]) -> futures_channel::mpsc::UnboundedSender<Event> {
+        let (tx, rx) = futures_channel::mpsc::unbounded();
+        EVENT_INJECTORS.with(|hooks| assert!(hooks.borrow_mut().insert(topic, rx).is_none()));
+        tx
+    }
+
+    fn sealed_event(sealed: Vec<u8>, from: EndpointId) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "Received": { "content": sealed, "scope": "Neighbors", "delivered_from": from }
+        })).unwrap()
+    }
+
+    pub(super) fn inject_message(
+        injector: &futures_channel::mpsc::UnboundedSender<Event>,
+        secret: &[u8; 32],
+        from: EndpointId,
+        message: MeshMsg,
+    ) {
+        let cipher = riftpipe_core::crypto::MeshCipher::from_secret(secret);
+        for frame in riftpipe_core::sync::encode_mesh_frames(&message) {
+            injector.unbounded_send(sealed_event(cipher.seal(&frame), from)).unwrap();
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_receive_during_discovery() {
+        use futures_util::future::{select, Either};
+        use gloo_timers::future::TimeoutFuture;
+        use riftpipe_core::{crypto::generate_secret, sync::Syncer};
+        use text_recovery::{pause_retry_at, RetryPause};
+
+        let secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let host = SecretKey::generate().public();
+        let mut mesh = node.join(secret, None, &[]).await.unwrap();
+        mesh.bootstrap = Some(host);
+        let inbox = inject_mesh_events(topic);
+        let (entered, release) = pause_retry_at(topic, RetryPause::Discovery);
+        let (merged, change) = futures_channel::oneshot::channel();
+        let merged = RefCell::new(Some(merged));
+        let sync = GossipTreeSync::new(mesh, Syncer::new("joiner"), Rc::new(move |change| {
+            if matches!(&change, Change::Write { path, .. } if path == BOARD_PATH) {
+                if let Some(tx) = merged.take() { let _ = tx.send(change); }
+            }
+        }), Auth::new(DeviceKey::generate(), topic));
+        let mut peer = Syncer::new("ticket host");
+        peer.local_text(BOARD_PATH, BOARD_MD).unwrap();
+        entered.await.unwrap();
+        let start = js_sys::Date::now();
+        inject_message(&inbox, &secret, host, MeshMsg::Sync(peer.hello()));
+        for reply in peer.current_path_reply(BOARD_PATH) {
+            inject_message(&inbox, &secret, host, MeshMsg::Sync(reply));
+        }
+        let result = select(change, TimeoutFuture::new(500)).await;
+        let elapsed = js_sys::Date::now() - start;
+        if !matches!(result, Either::Left((Ok(_), _))) || elapsed >= 500.0 {
+            drop(release);
+            panic!("board.md must commit during parked discovery in <500 ms; elapsed {elapsed} ms");
+        }
+        assert_eq!(crate::opfs::read_text_path_checked(&topic, BOARD_PATH).await, Lookup::Found(BOARD_MD.into()));
+        assert_eq!(crate::opfs::read_record_checked(&topic, BOARD_PATH).await, Lookup::Found(peer.durable(BOARD_PATH).unwrap()));
+        assert!(sync.text.has_host_inventory(), "retain the admitted ticket-host inventory");
+        drop(release);
+    }
 
     #[wasm_bindgen_test]
     fn recovery_web_wake_coalesces_until_the_pending_signal_is_consumed() {
@@ -3608,25 +3795,24 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn the_late_lock_cancels_a_departed_waiter_and_hands_over() {
-        use std::cell::Cell;
         let topic = riftpipe_core::crypto::generate_secret();
         let name = format!("riftpipe-late-{}", hex32(&topic));
-        let (holder, grant) = LateLease::start(topic, Rc::new(Cell::new(false)));
+        let (holder, grant) = LateLease::start(topic, Rc::new(RefCell::new(None)));
         assert_eq!(grant.await, Some(LateLockGrant::Free));
-        let (departed, grant) = LateLease::start(topic, Rc::new(Cell::new(false)));
+        let (departed, grant) = LateLease::start(topic, Rc::new(RefCell::new(None)));
         let (requested, queued) = futures_channel::oneshot::channel();
         LATE_LOCK_REQUESTED.with(|hook| hook.replace(Some((name.clone(), requested))));
         let close = async { queued.await.unwrap(); drop(departed); };
         let (grant, ()) = futures_util::join!(grant, close);
         assert_eq!(grant, None, "the queued request is aborted on teardown");
 
-        let (waiting, grant) = LateLease::start(topic, Rc::new(Cell::new(false)));
+        let (waiting, grant) = LateLease::start(topic, Rc::new(RefCell::new(None)));
         let (requested, queued) = futures_channel::oneshot::channel();
         LATE_LOCK_REQUESTED.with(|hook| hook.replace(Some((name, requested))));
         let release = async { queued.await.unwrap(); drop(holder); };
         let (grant, ()) = futures_util::join!(grant, release);
         assert_eq!(grant, Some(LateLockGrant::AfterWait));
-        assert!(waiting.held.get());
+        assert!(waiting.slot.borrow().is_some());
     }
 
     #[wasm_bindgen_test]
