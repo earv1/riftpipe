@@ -112,6 +112,10 @@ try {
     fail(`Remove tooltip must distinguish Restricted, Link Viewer and Link Editor access: ${removeTitle}`);
   }
   console.log("✓ Remove tooltip qualifies Restricted and both link modes");
+  if (!removeTitle.includes("Its card-text edits that this browser hasn't received yet may be undone, so sync first.")) {
+    fail(`Remove tooltip must identify the revoking browser's view as the undo cutoff: ${removeTitle}`);
+  }
+  console.log("✓ Remove tooltip identifies the revoking browser's view as the undo cutoff");
   await revokeBtn.click();
   const aAfterRevoke = await waitState(a, (s) => s.epoch >= 2);
   if (!(aAfterRevoke.epoch >= 2)) fail(`A should have rotated to epoch >= 2, got ${JSON.stringify(aAfterRevoke)}`);
