@@ -20,7 +20,7 @@ echo "== $SCRIPT × $RUNS, $BURN burners, load $(cut -d' ' -f1-3 /proc/loadavg 2
 
 sample_mesh_cpu() {
   [[ ${TRACE_MESH_CPU:-} == 1 ]] || return 0
-  local run=$1 phase=$2 scope dir stats quota
+  local run=$1 phase=$2 scope dir stats quota pressure weight
   printf 'MESH CPU run=%s phase=%s loadavg=%s\n' "$run" "$phase" "$(cat /proc/loadavg)"
   for scope in inner dind pod; do
     dir="/run/mesh-cpu/$scope"
@@ -29,7 +29,18 @@ sample_mesh_cpu() {
     stats=$(awk '$1 ~ /^(usage_usec|nr_periods|nr_throttled|throttled_usec)$/ { printf "%s=%s ", $1, $2 }' "$dir/cpu.stat")
     quota=$(tr ' ' / < "$dir/cpu.max")
     printf 'MESH CPU run=%s phase=%s scope=%s cpu.max=%s %s\n' "$run" "$phase" "$scope" "$quota" "$stats"
+    if [[ $scope != inner && -r $dir/cpu.pressure && -r $dir/cpu.weight ]]; then
+      weight=$(cat "$dir/cpu.weight")
+      while IFS= read -r pressure; do
+        printf 'MESH CPU PSI run=%s phase=%s scope=%s weight=%s %s\n' "$run" "$phase" "$scope" "$weight" "$pressure"
+      done < "$dir/cpu.pressure"
+    fi
   done
+  if [[ -r /proc/pressure/cpu ]]; then
+    while IFS= read -r pressure; do
+      printf 'MESH CPU PSI run=%s phase=%s scope=host %s\n' "$run" "$phase" "$pressure"
+    done < /proc/pressure/cpu
+  fi
 }
 
 P=0
