@@ -5966,6 +5966,24 @@ mod tests {
             assert!(!peer.local_changes(&file, &d).is_empty());
         }
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "unpublished\n");
+
+        let nfc = "notes/café.md";
+        let nfd = "notes/cafe\u{0301}.md";
+        std::fs::create_dir(d.join("notes")).unwrap();
+        std::fs::write(d.join(nfc), "held NFC\n").unwrap();
+        peer.text.faults.insert((nfc.into(), Barrier::Projected));
+        assert!(peer.local_changes(&d.join(nfc), &d).is_empty());
+        assert!(peer.text_busy(nfc));
+        if d.join(nfd).exists() {
+            assert!(peer.local_changes(&d.join(nfd), &d).is_empty());
+            assert!(!record_path(&peer.records_dir(&d), nfd).exists());
+            assert!(peer.publishable(lww(nfd, b"held NFC\n")).is_none());
+        } else {
+            // Model two lookups of the same inode on a normalization-sensitive disk.
+            assert!(recovery::same_entry_alias(&d, nfd, nfc, || true));
+            std::fs::hard_link(d.join(nfc), d.join(nfd)).unwrap();
+            assert!(!recovery::checkout_alias(&d, nfd, nfc), "two directory entries are independent");
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

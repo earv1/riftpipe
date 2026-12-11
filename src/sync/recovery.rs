@@ -303,7 +303,7 @@ fn traverses_symlink(root: &Path, candidate: &str) -> bool {
 }
 
 /// Unlike a hard link, a symlink resolving to a held name is still an access to
-/// the canonical path. The same applies to alternate case on insensitive disks.
+/// the canonical path. So is another spelling of the same directory entry.
 pub(super) fn checkout_alias(root: &Path, candidate: &str, held: &str) -> bool {
     if candidate == held || !safe_alias_path(candidate) { return false; }
     if traverses_symlink(root, candidate) {
@@ -312,8 +312,22 @@ pub(super) fn checkout_alias(root: &Path, candidate: &str, held: &str) -> bool {
             Err(_) => return true, // a dangling link could resolve to the held path once installed
         }
     }
-    same_folded_path(candidate, held) && !distinct_case_names(root, candidate, held)
+    same_entry_alias(root, candidate, held, || same_inode(&root.join(candidate), &root.join(held)))
 }
+
+pub(super) fn same_entry_alias(root: &Path, candidate: &str, held: &str, same_inode: impl FnOnce() -> bool) -> bool {
+    (same_folded_path(candidate, held) || same_inode()) && !distinct_case_names(root, candidate, held)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) else { return false };
+    a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &Path, _b: &Path) -> bool { false }
 
 fn distinct_case_names(root: &Path, a: &str, b: &str) -> bool {
     let mut dir = root.to_path_buf();
