@@ -117,6 +117,9 @@ async function expectAll(pages, titles) {
   return failed;
 }
 
+const meshCpu = process.env.TRACE_MESH_CPU === "1"
+  ? (await import("./trace-mesh-cpu.mjs")).traceMeshCpu()
+  : null;
 const browser = await chromium.launch();
 // A browser context (profile) whose pages record long tasks for the ADD lines.
 const newContext = async () => {
@@ -207,12 +210,15 @@ try {
     ? await (await import("./trace-a2-open.mjs")).traceA2Open(a2)
     : null;
   try {
+    meshCpu?.("navigation-start");
     a2Trace?.stamp("navigation:start");
     await a2.goto(base, { waitUntil: "load" });
+    meshCpu?.("selector-start");
     a2Trace?.stamp("navigation:end, openBoard:start");
     await openBoard(a2, { timeout: 20000 });
     a2Trace?.stamp("openBoard:end");
   } finally {
+    meshCpu?.("open-settled");
     a2Trace?.done();
   }
   const tTab = "A2-tab-" + rnd();
