@@ -1049,7 +1049,7 @@ impl Auth {
         with_recovery_lock(topic, move |lock| async move {
             let mut a = Self::new(identity, topic);
             if claimed { a.set_claimed_hint(); }
-            let state = load_trust_locked(&lock, topic, a.my_id()).await?;
+            let state = load_trust_locked(&lock, topic, a.my_id(), || true).await?;
             ordered_auth(topic, a.identity.seed(), state.accepted_trust().expect("initialized trust"))?;
             a.install_trust(&state, Vec::new(), false);
             Ok(a)
@@ -1095,8 +1095,19 @@ fn ordered_auth(topic: [u8; 32], seed: [u8; 32], entries: &[TrustEntry]) -> Resu
     Ok(a)
 }
 
+#[cfg(test)]
+type TrustMirrorPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+thread_local! {
+    static TRUST_MIRROR_PAUSES: RefCell<std::collections::BTreeMap<[u8; 32], TrustMirrorPause>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 /// Finish an already accepted revoke before doing anything with a newer trust entry.
-async fn load_trust_locked(lock: &RecoveryLock, topic: [u8; 32], device: [u8; 32]) -> Result<RecoveryState, JsValue> {
+async fn load_trust_locked(
+    lock: &RecoveryLock, topic: [u8; 32], device: [u8; 32], is_live: impl Fn() -> bool,
+) -> Result<RecoveryState, JsValue> {
     let mut state = match lock.load(device).await {
         Lookup::Found(s) => s,
         Lookup::Missing => RecoveryState::new(topic, device),
@@ -1122,8 +1133,19 @@ async fn load_trust_locked(lock: &RecoveryLock, topic: [u8; 32], device: [u8; 32
             Ok(s.clone())
         }).await?;
     }
-    // Notification mirror only. Rewriting the same value sends no storage event.
-    store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
+    #[cfg(test)]
+    {
+        let pause = TRUST_MIRROR_PAUSES.with(|pauses| pauses.borrow_mut().remove(&topic));
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+    // The notification mirror is rebuilt from authoritative IDB on each load.
+    // A stopped session can finish durable repair without waking sibling tabs.
+    if is_live() {
+        store_hex_postcard(&trust_store_key(&topic), &state.accepted_trust().expect("initialized trust"));
+    }
     Ok(state)
 }
 
@@ -1147,7 +1169,7 @@ async fn update_trust_locked(
         let a = au.borrow();
         (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone())
     };
-    let mut state = load_trust_locked(lock, topic, device).await?;
+    let mut state = load_trust_locked(lock, topic, device, &is_live).await?;
     if !is_live() { return Ok((false, Accepted::default())); }
     let entries = state.accepted_trust().expect("initialized trust");
     let mut draft = ordered_auth(topic, seed, entries)?;
@@ -1173,7 +1195,7 @@ async fn update_trust_locked(
                     return Err(e);
                 }
             }
-            state = load_trust_locked(lock, topic, device).await?;
+            state = load_trust_locked(lock, topic, device, &is_live).await?;
             sent.push(MeshMsg::Trust(entry));
             ok = true;
         }
@@ -3964,6 +3986,78 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn recovery_web_switch_during_trust_load_replays_notification_on_reopen() {
+        use futures_util::future::{select, Either};
+        use riftpipe_core::{crypto::generate_secret, sync::Syncer};
+        let secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let admin = DeviceKey::generate();
+        let seed = admin.seed();
+        let device = admin.id();
+        let target = DeviceKey::generate().id();
+        let entries = vec![admin.genesis(), admin.grant(target, Role::Member, [1; 16])];
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |state| state.set_accepted_trust(entries).map_err(storage_error)).await
+        }).await.unwrap();
+        let auth = Auth::load_authoritative(admin, topic, true).await.unwrap();
+        let cache = Syncer::new(device_gossip_agent(&auth.identity));
+        let mirror_key = trust_store_key(&topic);
+        let store = local_storage().unwrap();
+        let old_mirror = store.get_item(&mirror_key).unwrap().unwrap();
+        let revoke = RevokeIntent::new(auth.prepare_revoke(target).unwrap(), cache.snapshot_revoked(target));
+        let revoke_id = revoke.id;
+        let entry_id = trust_entry_id(&revoke.entry);
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |state| {
+                let auth = ordered_auth(topic, seed, state.accepted_trust().unwrap())?;
+                state.prepare_revoke(revoke, &auth.trust).map_err(storage_error)
+            }).await
+        }).await.unwrap();
+        let listener = js_sys::Function::new_with_args("key", "
+            const frame = document.createElement('iframe');
+            document.body.append(frame);
+            const notice = new Promise(resolve => frame.contentWindow.addEventListener('storage',
+                event => { if (event.key === key) resolve(event.newValue); }));
+            return [frame, notice];
+        ");
+        let holder = js_sys::Array::from(&listener.call1(&JsValue::NULL, &mirror_key.clone().into()).unwrap());
+        let notice = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&holder.get(1)));
+        let (loading, entered) = oneshot::channel();
+        let (release, waiting) = oneshot::channel();
+        TRUST_MIRROR_PAUSES.with(|hooks| assert!(hooks.borrow_mut().insert(topic, (loading, waiting)).is_none()));
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let mesh = node.join(secret, None, &[]).await.unwrap();
+        let _inbox = inject_mesh_events(topic);
+        set_active(GossipTreeSync::new(mesh, cache, Rc::new(|_| {}), auth));
+        entered.await.unwrap();
+        clear_active();
+        let other = generate_secret();
+        let other_topic = riftpipe_core::crypto::topic_from_secret(&other);
+        let mesh = node.join(other, None, &[]).await.unwrap();
+        let _other_inbox = inject_mesh_events(other_topic);
+        set_active(GossipTreeSync::new(mesh, Syncer::new("new board"), Rc::new(|_| {}), Auth::new(DeviceKey::generate(), other_topic)));
+        drop(release);
+        with_recovery_lock(topic, move |lock| async move {
+            let state = lock.load_or_new(device).await?;
+            assert!(state.prepared_revoke().is_none());
+            assert_eq!(state.cuts()[&target].revoke_id, revoke_id);
+            assert!(state.accepted_trust().unwrap().iter().any(|entry| trust_entry_id(entry) == entry_id));
+            Ok(())
+        }).await.unwrap();
+        clear_active();
+        assert_eq!(store.get_item(&mirror_key).unwrap().as_deref(), Some(old_mirror.as_str()),
+            "the departed topic posted its trust notification after the switch");
+        let reopened = Auth::load_authoritative(DeviceKey::from_seed(&seed), topic, true).await.unwrap();
+        assert!(reopened.trust.is_revoked(&target));
+        let notice = select(notice, TimeoutFuture::new(5_000)).await;
+        js_sys::Function::new_with_args("frame", "frame.remove()").call1(&JsValue::NULL, &holder.get(0)).unwrap();
+        let Either::Left((Ok(notice), _)) = notice else { panic!("reopen did not post a trust storage notification"); };
+        assert_eq!(notice.as_string(), store.get_item(&mirror_key).unwrap());
+        let entries: Vec<TrustEntry> = decode_hex_postcard(&notice.as_string().unwrap()).unwrap();
+        assert!(entries.iter().any(|entry| trust_entry_id(entry) == entry_id));
+    }
+
+    #[wasm_bindgen_test]
     async fn recovery_web_revoke_crash() {
         use riftpipe_core::{crypto::generate_secret, provenance::device_agent, sync::Syncer};
         let topic = generate_secret();
@@ -4001,7 +4095,7 @@ mod tests {
         assert_eq!(local_storage().unwrap().get_item(&trust_store_key(&topic)).unwrap().as_deref(), Some(old_mirror.as_str()));
 
         with_recovery_lock(topic, move |lock| async move {
-            let state = load_trust_locked(&lock, topic, device).await?;
+            let state = load_trust_locked(&lock, topic, device, || true).await?;
             assert_eq!(state.cuts()[&target].revoke_id, id);
             assert_eq!(state.cuts()[&target].cut, original_cut);
             assert!(state.accepted_trust().unwrap().iter().any(|e| trust_entry_id(e) == exact));
