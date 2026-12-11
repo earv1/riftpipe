@@ -490,6 +490,18 @@ export function App() {
     return liveReady() && lv !== null
       && boardColumnsReady(board.liveColumns, lv.topic, wsMode || bySlug(boardList(), lv.slug)?.hosted === true);
   };
+  const waitingForColumns = createMemo(() => {
+    const topic = liveBoard()?.topic;
+    return topic !== undefined && liveReady() && board.liveColumns?.topic === topic && !columnsSynced() && !noAccess() ? topic : null;
+  });
+  const [columnSyncWarningTopic, setColumnSyncWarningTopic] = createSignal<string | null>(null);
+  createEffect(() => {
+    const topic = waitingForColumns();
+    setColumnSyncWarningTopic(null);
+    if (topic === null) return;
+    const timer = setTimeout(() => setColumnSyncWarningTopic(topic), 3_000);
+    onCleanup(() => clearTimeout(timer));
+  });
   // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
   let boardSearchInput: HTMLInputElement | undefined;
 
@@ -1668,8 +1680,10 @@ export function App() {
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
-      <Show when={liveReady() && board.liveColumns?.topic === liveBoard()?.topic && !columnsSynced() && !noAccess()}>
-        <p class="board-columns-syncing" role="status">Connect to the board's host to add cards</p>
+      <Show when={waitingForColumns()}>
+        <p class="board-columns-syncing" role="status">{columnSyncWarningTopic() === waitingForColumns()
+          ? "Connect to the board’s host to add cards"
+          : "Waiting for this board’s columns to sync…"}</p>
       </Show>
       <Show when={boardLinkNotice()}>
         {(notice) => (
