@@ -1622,56 +1622,75 @@ mod tests {
         let old = s.durable(path).unwrap();
         s.local_text(path, "new");
         let new = s.durable(path).unwrap();
-        with_recovery_lock(topic, {
+
+        // Assert outside the lock callbacks: a panic there can strand their JS promises.
+        let (interrupted, before_move, with_temp) = with_recovery_lock(topic, {
             let (old, new) = (old.clone(), new.clone());
             move |_| async move {
                 opfs::write_record_checked(&topic, &old).await?;
                 opfs::inject_recovery_io(topic, path, opfs::RecoveryIo::MoveRecord);
-                assert!(opfs::write_record_checked(&topic, &new).await.is_err());
-                assert_eq!(
-                    opfs::read_record_checked(&topic, path).await,
-                    Lookup::Found(old)
-                );
+                let interrupted = opfs::write_record_checked(&topic, &new).await.is_err();
+                let before_move = opfs::read_record_checked(&topic, path).await;
                 let dir =
                     opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
-                assert_eq!(
-                    opfs::list(&dir).await.len(),
-                    2,
-                    "interrupted move left only a noncanonical temp"
-                );
-                Ok(())
+                Ok((interrupted, before_move, opfs::list(&dir).await.len()))
             }
         })
         .await
         .unwrap();
-        with_recovery_lock(topic, move |_| async move {
-            opfs::clear_recovery_record_temps(&topic).await?;
-            let dir =
-                opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
-            assert_eq!(
-                opfs::list(&dir).await.len(),
-                1,
-                "stale temp cleaned under takeover lock"
-            );
-            let reader = async {
-                for _ in 0..12 {
-                    let r = opfs::read_record_checked(&topic, path).await;
-                    assert!(
-                        r == Lookup::Found(old.clone()) || r == Lookup::Found(new.clone()),
-                        "record move exposed an absent or partial record: {r:?}"
-                    );
-                }
-            };
-            let (result, ()) =
-                futures_util::join!(opfs::write_record_checked(&topic, &new), reader);
-            result?;
-            assert_eq!(
-                opfs::read_record_checked(&topic, path).await,
-                Lookup::Found(new)
-            );
-            Ok(())
+        assert!(interrupted, "injected interruption must fail the move");
+        assert_eq!(before_move, Lookup::Found(old.clone()));
+        assert_eq!(
+            with_temp, 2,
+            "interrupted move left only a noncanonical temp"
+        );
+
+        let (after_cleanup, overlapping, after_move) = with_recovery_lock(topic, {
+            let new = new.clone();
+            move |_| async move {
+                opfs::clear_recovery_record_temps(&topic).await?;
+                let dir =
+                    opfs::subdir(&opfs::board_root(&topic).await?, ".riftpipe-sync", false).await?;
+                let after_cleanup = opfs::list(&dir).await.len();
+                let move_finished = std::cell::Cell::new(false);
+                let writer = async {
+                    let result = opfs::write_record_checked(&topic, &new).await;
+                    move_finished.set(true);
+                    result
+                };
+                let reader = async {
+                    let mut overlapping = Vec::new();
+                    for _ in 0..12 {
+                        if move_finished.get() {
+                            break;
+                        }
+                        overlapping.push(opfs::read_record_checked(&topic, path).await);
+                    }
+                    overlapping
+                };
+                let (result, overlapping) = futures_util::join!(writer, reader);
+                result?;
+                let after_move = opfs::read_record_checked(&topic, path).await;
+                Ok((after_cleanup, overlapping, after_move))
+            }
         })
         .await
         .unwrap();
+        assert_eq!(after_cleanup, 1, "stale temp cleaned under takeover lock");
+        assert!(!overlapping.is_empty(), "no read overlapped the move");
+        for read in overlapping {
+            match read {
+                Lookup::Found(record) if record == old || record == new => {}
+                // Chromium can invalidate a File snapshot before arrayBuffer() reads it.
+                // Only an overlapping read may return this error; it is not absence.
+                Lookup::Unreadable(reason) if reason.starts_with("NotReadableError: ") => {
+                    web_sys::console::log_1(
+                        &format!("overlapping OPFS record read: {reason}").into(),
+                    );
+                }
+                other => panic!("unexpected canonical record during move: {other:?}"),
+            }
+        }
+        assert_eq!(after_move, Lookup::Found(new));
     }
 }
