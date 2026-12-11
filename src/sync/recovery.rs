@@ -448,7 +448,8 @@ impl TextRecovery {
     }
 
     pub(super) fn blocks_alias(&self, root: &Path, path: &str) -> bool {
-        projection_stage_alias(root, path) || self.held_paths().any(|held| checkout_alias(root, path, held))
+        let mut held = self.held_paths().peekable();
+        held.peek().is_some() && (projection_stage_alias(root, path) || held.any(|name| checkout_alias(root, path, name)))
     }
 
     fn held_paths(&self) -> impl Iterator<Item = &String> {
@@ -822,6 +823,20 @@ mod projection {
 mod tests {
     use super::*;
     use riftpipe_core::recovery::ProjectionWitness::{Installed, NotInstalled};
+
+    #[test]
+    fn recovery_native_idle_alias_gate_does_not_inspect_stages() {
+        let dir = std::env::temp_dir().join(format!("riftpipe-idle-alias-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let stage = projection_path(&dir.join("card.md"), [1; 16]);
+        fs::write(&stage, "staged").unwrap();
+        std::os::unix::fs::symlink(stage, dir.join("preview.bin")).unwrap();
+        let mut recovery = TextRecovery::default();
+        assert!(!recovery.blocks_alias(&dir, "preview.bin"), "idle gate must not probe even a stage alias");
+        recovery.reserved.insert("card.md".into());
+        assert!(recovery.blocks_alias(&dir, "preview.bin"), "an active stage remains protected");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn recovery_native_incomplete_stage_retries_without_projecting() {
