@@ -174,6 +174,52 @@ fn split_signature(bytes: &[u8]) -> WireSignature {
 }
 
 #[test]
+fn seal_object_ref_is_typed_bounded_and_pinned() {
+    let bytes = b"fixture object";
+    let blob = object_ref(ObjectKind::BlobPiece, bytes).unwrap();
+    assert_eq!(blob.len, 14);
+    assert_eq!(
+        HEXLOWER.encode(&blob.hash),
+        "0859f23191b2e4103a56a5261e498cac9676ef229b3eb37baf9ce5b1332f1da7"
+    );
+    let png = object_ref(ObjectKind::Png, bytes).unwrap();
+    assert_eq!(png.len, blob.len);
+    assert_ne!(png.hash, blob.hash);
+    assert_eq!(
+        HEXLOWER.encode(&png.hash),
+        "92a9ecd125659c361b9201b3a7fa64c5f789b17eb5c92791b936a03e838cd1a6"
+    );
+
+    for kind in [ObjectKind::BlobPiece, ObjectKind::Png] {
+        assert_eq!(object_ref(kind, &[]), Err(SealError::Malformed));
+        assert_eq!(object_ref(kind, &[0]).unwrap().len, 1);
+        let limit = vec![0; MAX_OBJECT_BYTES as usize];
+        assert_eq!(object_ref(kind, &limit).unwrap().len, MAX_OBJECT_BYTES);
+        let oversized = vec![0; MAX_OBJECT_BYTES as usize + 1];
+        assert_eq!(object_ref(kind, &oversized), Err(SealError::Malformed));
+    }
+}
+
+#[test]
+fn seal_agent_encoding_is_pinned_and_is_a_valid_wal_writer() {
+    let id = SealId(std::array::from_fn(|i| i as u8));
+    let agent = id.agent();
+    assert_eq!(
+        agent,
+        "s8-aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypq"
+    );
+    assert_eq!(agent.len(), 55);
+    assert!(wal::valid_writer(&agent));
+}
+
+#[test]
+fn seal_signature_message_is_not_a_legacy_sync_message() {
+    let message = signature_message(FIRST).unwrap();
+    assert_eq!(message[0], 26);
+    assert!(postcard::from_bytes::<sync::SyncMsg>(&message).is_err());
+}
+
+#[test]
 fn seal_wire_bytes_are_pinned() {
     let key = signer();
     let trust = prefix(&key);
@@ -359,6 +405,47 @@ fn seal_rejects_noncanonical_or_incomplete_encoding() {
     );
     bytes.push(0);
     assert_eq!(check_range(&bytes, &context), Err(SealError::Malformed));
+}
+
+#[test]
+fn seal_rejects_huge_length_prefixes_without_items() {
+    let key = signer();
+    let trust = prefix(&key);
+    let context = SealContext::new(TOPIC, ACTIVATION, &trust);
+    let body = draft(
+        "card.md",
+        GenerationRef::Baseline,
+        1,
+        EditPayload::Restore(vec![FIRST]),
+    );
+    let header = postcard::to_allocvec(&(
+        body.topic,
+        body.activation,
+        body.author,
+        body.trust_head,
+        body.grant,
+        body.nonce,
+        &body.path,
+        body.generation,
+    ))
+    .unwrap();
+    let huge_len = postcard::to_allocvec(&u32::MAX).unwrap();
+
+    let mut huge_parents = header.clone();
+    huge_parents.extend_from_slice(&huge_len);
+    assert_eq!(
+        check_range(&huge_parents, &context),
+        Err(SealError::Malformed)
+    );
+
+    let mut huge_restore = header;
+    // Parents, count, then the Restore discriminant and its declared ID count.
+    huge_restore.extend(postcard::to_allocvec(&(&body.parents, body.count, 7u32)).unwrap());
+    huge_restore.extend_from_slice(&huge_len);
+    assert_eq!(
+        check_range(&huge_restore, &context),
+        Err(SealError::Malformed)
+    );
 }
 
 fn raw_envelope(body: SealBody) -> Vec<u8> {

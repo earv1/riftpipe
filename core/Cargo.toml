@@ -43,3 +43,7 @@ png = "0.18"
 # source — enable its `js` backend. Native targets are unaffected.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+# Parse the production manifests in the test-support feature guard.
+toml = "1.2"

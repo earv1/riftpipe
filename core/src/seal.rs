@@ -10,6 +10,7 @@ use identity::{DeviceId, DeviceKey};
 
 const BODY_DOMAIN: &str = "riftpipe-edit-range-v8";
 const SIGNATURE_DOMAIN: &str = "riftpipe-edit-signature-v8";
+const OBJECT_DOMAIN: &str = "riftpipe-object-v8";
 pub const MAX_RANGE_BYTES: usize = 48 * 1024;
 pub const MAX_RANGE_OPS: usize = 256;
 pub const MAX_RANGE_PARENTS: usize = 256;
@@ -18,6 +19,16 @@ pub const MAX_OBJECT_BYTES: u32 = 48 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SealId(pub [u8; 32]);
+
+impl SealId {
+    /// Shared text agent and WAL writer: `s8-` plus lowercase unpadded Base32.
+    pub fn agent(&self) -> String {
+        let mut agent = String::from("s8-");
+        data_encoding::BASE32_NOPAD.encode_append(&self.0, &mut agent);
+        agent.make_ascii_lowercase();
+        agent
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GrantId(pub [u8; 32]);
@@ -91,6 +102,29 @@ pub struct CharSpan {
 pub struct ObjectRef {
     pub hash: [u8; 32],
     pub len: u32,
+}
+
+/// Variant order is part of the object hash preimage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectKind {
+    BlobPiece,
+    Png,
+}
+
+/// Hash the canonical postcard tuple `(domain, kind, bytes)`. The kind is
+/// supplied by the payload slot; an object with identical bytes has a
+/// distinct reference in each kind. This does not validate PNG contents.
+pub fn object_ref(kind: ObjectKind, bytes: &[u8]) -> Result<ObjectRef, SealError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| SealError::Malformed)?;
+    if !valid_object_length(len) {
+        return Err(SealError::Malformed);
+    }
+    let encoded =
+        postcard::to_allocvec(&(OBJECT_DOMAIN, kind, bytes)).map_err(|_| SealError::Malformed)?;
+    Ok(ObjectRef {
+        hash: *blake3::hash(&encoded).as_bytes(),
+        len,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,7 +358,11 @@ fn strictly_sorted<T: Ord>(items: &[T]) -> bool {
 }
 
 fn valid_object(object: &ObjectRef) -> bool {
-    (1..=MAX_OBJECT_BYTES).contains(&object.len)
+    valid_object_length(object.len)
+}
+
+fn valid_object_length(len: u32) -> bool {
+    (1..=MAX_OBJECT_BYTES).contains(&len)
 }
 
 fn valid_text(steps: &[TextStep]) -> bool {

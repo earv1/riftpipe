@@ -3593,6 +3593,7 @@ dependencies = [
  "serde",
  "sha2",
  "similar",
+ "toml",
  "x25519-dalek",
 ]
 

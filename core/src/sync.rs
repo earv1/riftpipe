@@ -183,6 +183,10 @@ type Origin = Option<(String, usize)>;
 /// variants may only be APPENDED (an old peer fails to decode an unknown index
 /// and skips the message — every driver already does); existing variants must
 /// never change shape or position. Guarded by `wire_compat` tests below.
+///
+/// Reserve variant indexes 26 and up. The v8 author signature preimage starts
+/// with `0x1a` (26, the length of its postcard domain string) and must not
+/// decode as a legacy signed `SyncMsg` under the same device key.
 #[derive(Serialize, Deserialize)]
 pub enum SyncMsg {
     /// Connect handshake: "here are the version vectors of the text docs I have,
