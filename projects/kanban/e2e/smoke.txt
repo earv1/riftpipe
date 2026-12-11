@@ -22,3 +22,4 @@ card-links
 card-images
 board-isolation
 link-fingerprint
+recovery-banner

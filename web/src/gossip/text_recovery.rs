@@ -539,7 +539,7 @@ impl MeshText {
         }
     }
 
-    fn set_catch_up_held(&self, held: bool) {
+    pub(super) fn set_catch_up_held(&self, held: bool) {
         if self.catch_up_held.replace(held) != held {
             let event = if held { "riftpipe:mesh-catch-up-held" } else { "riftpipe:mesh-catch-up-released" };
             dispatch_mesh_event(event, &hex32(&self.topic));
