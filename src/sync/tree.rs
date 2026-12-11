@@ -1602,7 +1602,7 @@ impl TreePeer {
         let state = (|| {
             self.lock_late(dir)?;
             let state = self.load_recovery(dir)?;
-            let holds = recovery::load_checkout_holds(&self.records_dir(dir), true)?;
+            let holds = recovery::load_checkout_holds(&self.records_dir(dir))?;
             Ok::<_, std::io::Error>((state, holds))
         })();
         match state {
@@ -6839,66 +6839,6 @@ mod tests {
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(assert_text_record(&d, &[]), "hello world\n");
         assert!(!held && published, "an unrelated unreadable directory must not hold the reconciled card");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    fn legacy_inode_holds(pending: bool, dev: u64, ino: u64) -> [Vec<u8>; 2] {
-        use std::collections::{BTreeMap, BTreeSet};
-        let v2 = BTreeMap::from([("card.md", (pending, BTreeSet::from([(dev, ino)])))]);
-        let v3 = BTreeMap::from([("card.md", (pending, BTreeSet::from([(dev, ino, Some((0u64, 0i64, 0i64)))])))]);
-        [
-            postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v2", v2)).unwrap(),
-            postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v3", v3)).unwrap(),
-        ]
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn recovery_native_legacy_resolved_inode_holds_are_released_at_startup() {
-        use std::os::unix::fs::MetadataExt;
-        let d = crash_after_redo_finish_before_cut_reconciliation();
-        let fresh = restart_founder(&d);
-        let hold_file = fresh.records_dir(&d).join("cut-reconciliation.bin");
-        drop(fresh);
-        let alias = d.join("preview.bin");
-        std::fs::write(&alias, b"local preview\n").unwrap();
-        let meta = std::fs::metadata(&alias).unwrap();
-        for legacy in legacy_inode_holds(false, meta.dev(), meta.ino()) {
-            std::fs::write(&hold_file, legacy).unwrap();
-            TreePeer::new().lock_recovery_namespace(&d).unwrap();
-            let fresh = restart_founder(&d);
-            assert!(!hold_file.exists(), "a resolved legacy marker must be released at startup");
-            assert!(fresh.full_state().iter().any(|msg| msg.path() == Some("preview.bin")));
-        }
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn recovery_native_pending_legacy_inode_holds_migrate_without_releasing_card() {
-        use std::collections::BTreeSet;
-        let d = crash_after_redo_finish_before_cut_reconciliation();
-        let hold_file = founder_records(&d).join("cut-reconciliation.bin");
-        let path = "card.md";
-        let expected = postcard::to_allocvec(&("riftpipe-native-cut-reconciliation-v1", BTreeSet::from([path]))).unwrap();
-        let switch_error = || TreePeer::new().lock_recovery_namespace(&d).unwrap_err().to_string();
-        for legacy in legacy_inode_holds(true, 1, 2) {
-            std::fs::write(&hold_file, &legacy).unwrap();
-            assert!(switch_error().contains("pending paths: card.md"));
-            assert_eq!(std::fs::read(&hold_file).unwrap(), legacy, "a namespace switch may not migrate another board");
-
-            let mut fresh = restricted_peer(1);
-            fresh.set_board(BOARD);
-            fresh.restore_auth(&d);
-            fresh.recover_auth(&d).unwrap();
-            assert!(fresh.text_state(&d).unwrap().text_intents().is_empty(), "only the marker reserves this card");
-            assert_eq!(std::fs::read(&hold_file).unwrap(), expected);
-            assert!(fresh.text_busy(path) && fresh.text.blocks(path));
-            drop(fresh);
-            assert!(switch_error().contains("pending paths: card.md"));
-        }
-        let fresh = restart_founder(&d);
-        assert_eq!(assert_text_record(&d, &[]), "hello world\n");
-        assert!(!fresh.text.blocks(path) && !hold_file.exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 
