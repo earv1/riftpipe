@@ -1806,8 +1806,7 @@ impl GossipTreeSync {
                 let ev = match wake {
                     Wake::Stop => break,
                     Wake::Recovery => {
-                        lane.clone().retry().await;
-                        ae.on_loss(js_sys::Date::now() as u64);
+                        lane.clone().retry_on_wake(&mut ae).await;
                         continue;
                     }
                     Wake::Tick => {

@@ -1146,6 +1146,22 @@ mod tests {
     };
     use wasm_bindgen_test::wasm_bindgen_test;
 
+    #[wasm_bindgen_test]
+    async fn recovery_web_wake_only_notifies_other_tabs() {
+        let topic = generate_secret();
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let _listener = WakeListener::new(topic, {
+            let calls = calls.clone();
+            move || calls.set(calls.get() + 1)
+        }).unwrap();
+        wake_siblings(topic);
+        let sibling = web_sys::BroadcastChannel::new(&lock_name(&topic)).unwrap();
+        sibling.post_message(&JsValue::from_str("test-sibling-tab")).unwrap();
+        gloo_timers::future::TimeoutFuture::new(100).await;
+        sibling.close();
+        assert_eq!(calls.get(), 1, "the sibling wake, not the same-tab broadcast, requests recovery");
+    }
+
     fn cut_intent(key: &DeviceKey, target: DeviceId, nonce: u8) -> RevokeIntent {
         RevokeIntent::new(
             key.revoke(target, [nonce; 16]),

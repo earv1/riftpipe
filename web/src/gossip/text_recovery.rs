@@ -670,6 +670,10 @@ impl MeshText {
         Ok((ok, comparisons))
     }
 
+    pub(super) async fn retry_on_wake(self: Rc<Self>, ae: &mut AntiEntropy) {
+        self.retry().await;
+        ae.on_loss(js_sys::Date::now() as u64);
+    }
     pub(super) async fn retry(self: Rc<Self>) -> bool {
         if self.session.strong_count() == 0 {
             return false;
@@ -848,6 +852,15 @@ mod tests {
             }
             out
         }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_wake_noop_does_not_reset_anti_entropy() {
+        let tab = Tab::new(generate_secret(), DeviceKey::generate(), Syncer::new("empty checkout"));
+        let mut ae = AntiEntropy::new(0, 42);
+        tab.lane.clone().retry_on_wake(&mut ae).await;
+        assert_eq!(ae.stats().losses, 0, "a completed no-op recovery is not a gossip loss");
+        assert_eq!(ae.stats().resets, 0, "a completed no-op recovery must not reset anti-entropy");
     }
 
     fn delta(s: &Syncer) -> SyncMsg {
