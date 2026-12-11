@@ -19,13 +19,13 @@ const step = async (name, fn) => {
 };
 
 // Intercept only this invite's first seal; a reload or a retry can write it.
-function interceptInviteSeal({ ticket, marker, fail, release }) {
+function interceptInviteSeal({ ticket, marker, fail, release, slug = "alpha" }) {
   if (sessionStorage.getItem(marker)) return;
   const encrypt = SubtleCrypto.prototype.encrypt;
   const decoder = new TextDecoder();
   SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
     if (algorithm.additionalData && decoder.decode(algorithm.additionalData) === "riftpipe-secrets:riftboard:boards" &&
-        JSON.parse(decoder.decode(data)).boards.some((entry) => entry.slug === "alpha" && entry.link === ticket)) {
+        JSON.parse(decoder.decode(data)).boards.some((entry) => entry.slug === slug && entry.link === ticket)) {
       sessionStorage.setItem(marker, "1");
       SubtleCrypto.prototype.encrypt = encrypt;
       if (fail) throw new Error("Synthetic board list seal failure");
@@ -317,6 +317,7 @@ try {
       await page.clock.fastForward(10_001);
       const saving = await dialog.getByText("Saving…", { exact: true }).isVisible();
       const reload = await dialog.getByRole("button", { name: "Reload", exact: true }).isVisible();
+      if (await dialog.getByRole("button", { name: "Copy invite", exact: true }).isVisible()) throw new Error("a route-bound retry offered to copy a draft");
       await page.evaluate(() => window.addEventListener("popstate", () => { globalThis.backObserved = true; }, { once: true }));
       await page.goBack();
       await page.waitForFunction(() => globalThis.backObserved === true && !location.hash, null, { timeout: TIMEOUT });
@@ -365,6 +366,56 @@ try {
       // The next full navigation discards the held write, leaving the original invite stored.
     }
     if (lostSearch.length) throw new Error(`${lostSearch.join(" and ")} discarded the deferred Search`);
+  });
+
+  await step("7e Reload warns before discarding a stalled pasted invite and lets you copy it", async () => {
+    const ctx = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
+    try {
+      const checkConsole = recordCardLinkConsole(ctx);
+      await recordCardLinkHistory(ctx);
+      const page = await ctx.newPage();
+      await page.goto(`${base}?b=alpha#${ticket}`, { waitUntil: "load" });
+      await hasTitle(page, "c1");
+      const secret = crypto.randomUUID().replaceAll("-", "").repeat(2);
+      const other = secret + ticket.slice(64, 128) + "00";
+      const draft = `${base}?b=beta#${other}`;
+      secrets.push({ ticket: other, secret });
+      await page.clock.install();
+      await page.locator(".add-board").click();
+      const dialog = page.getByRole("dialog", { name: "Add a board" });
+      const linkInput = dialog.getByRole("textbox", { name: "Link", exact: true });
+      await linkInput.fill(draft);
+      await page.waitForFunction(() => document.querySelector('.add-board-dialog [name="board-slug"]')?.value === "beta", null, { timeout: TIMEOUT });
+      const marker = "pastedInviteSealHeld";
+      await page.evaluate(interceptInviteSeal, { ticket: other, marker, slug: "beta" });
+      await dialog.getByRole("button", { name: "Add board", exact: true }).click();
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === "1", marker, { timeout: TIMEOUT });
+      await page.clock.fastForward(10_001);
+      const reload = dialog.getByRole("button", { name: "Reload", exact: true });
+      let confirmation;
+      page.once("dialog", async (prompt) => {
+        confirmation = { type: prompt.type(), message: prompt.message() };
+        await prompt.dismiss();
+      });
+      await reload.click();
+      if (confirmation?.type !== "confirm" || !/discard.*invite/i.test(confirmation.message)) {
+        throw new Error("Reload did not warn before discarding the pasted invite");
+      }
+      assertNoBoardLinkSecrets(confirmation.message, "the reload confirmation", secrets);
+      if (await linkInput.inputValue() !== draft) throw new Error("dismissing Reload lost the pasted invite");
+      await dialog.getByRole("button", { name: "Copy invite", exact: true }).click();
+      await dialog.getByText("Invite copied.", { exact: true }).waitFor({ timeout: TIMEOUT });
+      if (await page.evaluate(() => navigator.clipboard.readText()) !== draft) throw new Error("Copy invite did not preserve the pasted link");
+      await noSecret(page);
+      page.once("dialog", (prompt) => void prompt.accept());
+      await Promise.all([page.waitForEvent("load", { timeout: TIMEOUT }), reload.click()]);
+      await hasTitle(page, "c1");
+      if (await dialog.isVisible()) throw new Error("confirming Reload did not dismiss the stalled dialog");
+      await noSecret(page);
+      checkConsole(secrets);
+    } finally {
+      await ctx.close();
+    }
   });
 
   await step("8 the copied card link opens the card on a device that has the board", async () => {
