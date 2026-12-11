@@ -1533,7 +1533,7 @@ export function App() {
                   <span class="member">
                     <span class="req-id" title={`device ${m.device}`}>{m.device.slice(0, 8)}… · {m.role}</span>
                     <Show when={!m.founder}>
-                      <button class="revoke-btn" title="Remove this device — it can't read anything new. Its card edits this device hasn't received yet are undone, so sync first" disabled={removing().has(m.device)} onClick={() => revoke(m.device)}>Remove</button>
+                      <button class="revoke-btn" title="Remove this device as a member. After revocation and key rotation, it cannot read new Restricted content. With the link it can still read as a Viewer or read and write as an Editor. Card-text edits this device has not received yet may be undone, so sync first." disabled={removing().has(m.device)} onClick={() => revoke(m.device)}>Remove</button>
                     </Show>
                   </span>
                 )}
