@@ -5,6 +5,11 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT"
 PORT=8131
+# The built-in Playwright logs pair CDP request/reply IDs with the selector's polling log.
+# Keep them off for normal runs: protocol payloads are verbose and can affect timings.
+if [[ ${TRACE_A2_PROTOCOL:-} == 1 ]]; then
+  export TRACE_A2_OPEN=1 DEBUG=pw:api,pw:protocol DEBUG_COLORS=0 DEBUG_HIDE_DATE=0
+fi
 export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-$(brew --prefix llvm)/bin/clang}"
 export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-$(brew --prefix llvm)/bin/llvm-ar}"
 

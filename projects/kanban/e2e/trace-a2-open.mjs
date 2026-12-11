@@ -6,6 +6,8 @@ export async function traceA2Open(page) {
   const eventLoop = monitorEventLoopDelay({ resolution: 100 });
   eventLoop.enable();
   const stamp = (label) => console.log(`A2 TRACE driver +${Date.now() - started}ms ${label}`);
+  // Match the relative A2 stamps to the ISO timestamps in Playwright's debug log.
+  if (process.env.TRACE_A2_PROTOCOL === "1") stamp(`clock:origin epoch_ms=${started}`);
   page.on("console", (msg) => {
     const text = msg.text();
     if (text.startsWith("A2 TRACE ")) console.log(`${text} (driver received +${Date.now() - started}ms)`);
