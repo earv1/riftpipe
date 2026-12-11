@@ -5,6 +5,9 @@ edition = "2021"
 license = "Elastic-2.0"
 description = "Wasm-compatible core of riftpipe: the eg-walker text CRDT + delta encoding (no transport)"
 
+[features]
+test-support = []
+
 # Pure-Rust, target-agnostic: this is the one piece of riftpipe that compiles for
 # BOTH native and wasm32. The native crate and the browser (wasm) crate both depend
 # on it, so the document model + wire encoding have a single source of truth.

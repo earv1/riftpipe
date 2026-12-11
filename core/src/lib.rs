@@ -18,8 +18,15 @@ pub mod reconnect;
 pub mod recovery;
 pub mod record;
 pub mod rendezvous;
+pub mod seal;
 pub mod sync;
 pub mod text;
+pub mod verified;
+pub mod verified_wire;
 pub mod wal;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use text::EgWalkerText;
