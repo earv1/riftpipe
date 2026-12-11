@@ -1285,7 +1285,7 @@ mod tests {
             let guard = ();
             let fence = ReadyFence::new(&guard);
             let mut observation = None;
-            for _ in 0..12 {
+            for _ in 0..20 {
                 let intent = journal.text_intents().get(PATH);
                 let witness =
                     if self.storage.installed { ProjectionWitness::Installed } else { ProjectionWitness::NotInstalled };
@@ -1297,7 +1297,14 @@ mod tests {
                 );
                 let (barrier, record) = match effect {
                     TextEffect::Stage => {
-                        let p = stage_text(intent.unwrap(), self.storage.file.clone(), REVISION, "admin").unwrap();
+                        let intent = intent.unwrap();
+                        let revision = intent.phase.projection().map_or(REVISION, |p| {
+                            let mut next = p.id;
+                            next[0] += 1;
+                            next
+                        });
+                        let file = observation.take().unwrap_or_else(|| self.storage.file.clone());
+                        let p = stage_text(intent, file, revision, "admin").unwrap();
                         journal.stage(PATH, ID, p).unwrap();
                         (B::Stage, None)
                     }
@@ -1311,17 +1318,20 @@ mod tests {
                     }
                     TextEffect::MarkReady(before) => {
                         let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
-                        journal.ready(PATH, ID, REVISION, ReadyAck { record, native_parent: None, before }).unwrap();
+                        let revision = intent.unwrap().phase.projection().unwrap().id;
+                        journal.ready(PATH, ID, revision, ReadyAck { record, native_parent: None, before }).unwrap();
+                        observation = None;
                         (B::Ready, None)
                     }
                     TextEffect::Project => {
                         let intent = intent.unwrap();
                         let p = intent.phase.projection().unwrap();
                         let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
-                        assert_eq!(
-                            self.storage.file,
-                            Lookup::Found(intent.checkout(&p.before, record).unwrap().unwrap())
-                        );
+                        if self.storage.file != Lookup::Found(intent.checkout(&p.before, record).unwrap().unwrap()) {
+                            journal.reset_ready(PATH, ID, p.id, witness).unwrap();
+                            self.storage.journal = journal.encode();
+                            continue;
+                        }
                         let file = intent.checkout(&p.after, record).unwrap().unwrap();
                         if !self.write(B::Project, |disk| {
                             assert!(!disk.installed, "restart must not project twice");
@@ -1334,12 +1344,14 @@ mod tests {
                     }
                     TextEffect::MarkVisible => {
                         let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
-                        journal.visible(PATH, ID, REVISION, VisibleAck { record, witness }).unwrap();
+                        let revision = intent.unwrap().phase.projection().unwrap().id;
+                        journal.visible(PATH, ID, revision, VisibleAck { record, witness }).unwrap();
                         (B::Visible, None)
                     }
                     TextEffect::Finish => {
                         let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
-                        journal.finish(PATH, ID, REVISION, record).unwrap();
+                        let revision = intent.unwrap().phase.projection().unwrap().id;
+                        journal.finish(PATH, ID, revision, record).unwrap();
                         (B::Finish, None)
                     }
                     TextEffect::Done => {
@@ -1364,12 +1376,23 @@ mod tests {
     #[test]
     fn recovery_contract_restarts_at_every_barrier() {
         use TextBarrier as B;
+
+        fn startup_draft(record: &DurablePath, state: &RecoveryState, visible: Option<VisibleBase>) -> TextDraft {
+            let mut peer = Syncer::new("admin");
+            peer.import_committed_text(record).unwrap();
+            peer.draft_text(
+                PATH, visible.unwrap_or_else(|| peer.committed_text_base(PATH)), DraftTextInput::StartupScan,
+                state.cuts(), true, ID, &mut RebirthCounter::default(),
+            ).unwrap()
+        }
         for barrier in [B::Plan, B::Stage, B::WriteRecord, B::Ready, B::Project, B::Visible, B::Finish] {
             for confirmed in [false, true] {
                 let (state, draft, projection, stale, removed) = fixture();
                 assert_eq!(stale.disk, projection.candidate.disk);
                 assert!(!record_proves_intent(&stale, &draft, &projection));
                 let device = state.device;
+                let original_admin = record_history(&stale, "").unwrap().unwrap().next_seq("admin");
+                assert_eq!(draft.undo[0].start, original_admin);
                 let saved = "x\nmy work\n";
                 let mut disk = ContractStorage {
                     journal: state.encode(),
@@ -1398,22 +1421,49 @@ mod tests {
                     // Also exercise typed Missing after Ready: install the stored candidate, not a new undo.
                     disk.record = if barrier == B::Ready && confirmed { Lookup::Missing } else { record };
                 }
-                let replay = (barrier == B::Plan && !confirmed).then_some(&draft);
+                let changed = matches!(barrier, B::Stage | B::WriteRecord | B::Ready);
+                if changed {
+                    disk.file = Lookup::Found(format!("{saved}another save\n"));
+                }
+                let replay = if barrier == B::Plan && !confirmed {
+                    let Lookup::Found(prior) = &disk.record else { panic!("checked prior record") };
+                    let TextDraft::Planned(retry) = startup_draft(prior, &reopened, Some(draft.initial_visible.clone())) else {
+                        panic!("failed Plan must be redrafted by a fresh peer");
+                    };
+                    assert_eq!(retry.undo, draft.undo);
+                    Some(retry)
+                } else {
+                    None
+                };
                 let record = ContractAdapter { storage: &mut disk, interruption: None }
-                    .run(replay, &device)
+                    .run(replay.as_deref(), &device)
                     .unwrap_or_else(|| panic!("failed to resume {label}"));
                 let done = RecoveryState::decode(&disk.journal, &TOPIC, &device).unwrap();
                 assert!(done.text_intents().is_empty(), "did not release {label}");
+                assert!(matches!(startup_draft(&record, &done, None), TextDraft::Unchanged { .. }),
+                    "startup must not plan another undo after {label}");
                 let cut = &done.cuts()[&removed].cut.paths[PATH];
                 let source = &draft.cut_updates[&removed].sources;
                 assert_eq!(cut.origin, draft.cut_updates[&removed].origin);
                 assert!(source.iter().all(|span| cut.ends[&span.agent] == span.end));
                 let doc = record_history(&record, "").unwrap().unwrap();
                 assert!(doc.contains_op_spans(&draft.undo));
+                let admin_spans: Vec<_> = doc.op_spans().into_iter().filter(|span| span.agent == "admin").collect();
+                assert_eq!(admin_spans, vec![OpSpan { agent: "admin".into(), start: 0, end: draft.undo[0].end }],
+                    "an equal-byte duplicate undo must still fail during {label}");
                 assert!(doc.contains_op_spans(source));
                 assert!(doc.next_seq(&recovery_agent("admin", 'r', REVISION)) > 0);
                 assert_eq!(doc.content().matches('x').count(), 1, "duplicated restoration during {label}");
                 assert!(doc.content().contains("my work\n"), "lost authorized save during {label}");
+                if changed {
+                    assert!(doc.content().contains("another save\n"), "lost later save during {label}");
+                    if barrier != B::Stage || confirmed {
+                        let mut next_revision = REVISION;
+                        next_revision[0] += 1;
+                        assert!(doc.next_seq(&recovery_agent("admin", 'r', next_revision)) > 0,
+                            "later save must extend the first staged branch during {label}");
+                    }
+                }
                 assert_eq!(disk.file, Lookup::Found(doc.content()));
             }
         }
