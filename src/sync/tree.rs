@@ -2899,6 +2899,31 @@ mod tests {
     }
 
     #[test]
+    fn recovery_native_first_import_has_bounded_writes_and_idle_ticks() {
+        let n = 10;
+        let d = ticket_board("raw-idle", n);
+        let mut peer = TreePeer::new();
+        assert!(!peer.records_dir(&d).exists());
+        recovery::PRIVATE_WRITES.with(|count| count.set(0));
+        peer.seed(&d);
+        let writes = recovery::PRIVATE_WRITES.with(|count| count.get());
+        // Five journal replaces, one canonical record and one checkout hold per text path;
+        // one canonical record per row. The native rename witness counts separately, once per text path.
+        assert!(writes <= 7 * 2 * n + n, "{writes} durable replaces for {} text files", 2 * n);
+        assert_eq!(peer.text.checkout_writes, 2 * n);
+        assert_eq!(peer.full_state().iter().filter(|msg| matches!(msg, SyncMsg::TextDelta { .. })).count(), 2 * n);
+        let journal_loads = peer.text.journal_loads.get();
+        peer.last_full = std::time::Instant::now();
+        for _ in 0..30 {
+            assert!(peer.retry_revokes(&d).is_empty());
+            assert!(peer.periodic(&d).is_empty());
+        }
+        assert_eq!((peer.stat_checks(), peer.scanned_files()), (0, 0));
+        assert_eq!(peer.text.journal_loads.get(), journal_loads);
+        assert_eq!(recovery::PRIVATE_WRITES.with(|count| count.get()), writes);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
     fn recovery_native_clean_startup_reuses_journal_and_idle_ticks_do_not_read_it() {
         let d = ticket_board("clean-startup", 10);
         let mut peer = TreePeer::new();

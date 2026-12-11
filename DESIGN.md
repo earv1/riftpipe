@@ -834,9 +834,13 @@ concurrent edits to different parts of a picture.
   like a write.
 
   Native startup journals text whose history has not yet been committed. This
-  first import does durable writes per text path and can take time on a large
-  local checkout. An unchanged restart reads the committed records without
-  rewriting the checkouts. The startup scan uses one checked recovery journal
+  first import does durable writes per text path before serving the checkout.
+  On nas-worker, a `TreePeer::seed` test with 1,000 tickets (2,000 short Markdown
+  files and 1,000 rows) took 51.6 s with no records and 2.7 s with records
+  written by the pre-recovery build (`0555b972`). These are single-run startup
+  measurements, excluding fixture creation, compilation and networking. An
+  unchanged checkout with committed records does not need a first import or
+  any checkout rewrites. The startup scan uses one checked recovery journal
   snapshot under the namespace lock unless an error requires a fresh read.
   Repeated rounds (delete → re-create → delete) are guarded three ways. A
   `Delete` is overruled only if **every** id is one this peer's re-creation

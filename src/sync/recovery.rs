@@ -58,6 +58,11 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PRIVATE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent(path)?;
     ensure_dir(dir)?;
@@ -67,7 +72,10 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    sync_dir(dir)
+    sync_dir(dir)?;
+    #[cfg(test)]
+    PRIVATE_WRITES.with(|count| count.set(count.get() + 1));
+    Ok(())
 }
 
 pub(super) fn lock(records: &Path) -> io::Result<File> {
