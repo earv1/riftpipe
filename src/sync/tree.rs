@@ -2864,15 +2864,30 @@ mod tests {
         d
     }
 
-    /// tk_d089f7cd step 1: an idle board costs nothing between safety-net rescans. 30 one-second
-    /// ticks (30 s idle) stat no file and read no file, at 10 or 1,000 tickets; only the full
-    /// check — what every tick did before — stats one path per file.
+    /// An idle, already-synced board costs nothing between safety-net rescans.
+    /// At either size, only the full check stats every path. First-time journaling
+    /// of a local checkout is not part of the idle workload.
     #[test]
     fn idle_board_ticks_dont_scale_with_tickets() {
         for n in [10usize, 1000] {
             let d = ticket_board(&format!("idle-scale-{n}"), n);
             let mut p = TreePeer::new();
+            let records = p.records_dir(&d);
+            std::fs::create_dir_all(&records).unwrap();
+            let mut committed = Syncer::new("idle-board-fixture");
+            let mut files = Vec::new();
+            scan_files(&d, &mut files);
+            for file in files {
+                let path = rel_of(&file, &d).unwrap();
+                if is_text_path(&path) {
+                    let text = std::fs::read_to_string(file).unwrap();
+                    committed.local_text(&path, &text).unwrap();
+                    let record = committed.durable(&path).unwrap();
+                    std::fs::write(record_path(&records, &path), postcard::to_allocvec(&record).unwrap()).unwrap();
+                }
+            }
             p.seed(&d);
+            assert_eq!(p.text.checkout_writes, 0, "the board starts with committed text");
             for _ in 0..30 {
                 assert!(p.periodic(&d).is_empty());
             }
@@ -2919,8 +2934,9 @@ mod tests {
             let confirmed = journal.as_ref().expect("the independent checkout committed");
             assert_eq!(peer.text.journal_loads.get(), 2);
             assert_eq!(confirmed.text_intents().contains_key("a.md"), barrier == Barrier::Planned);
-            assert!(text_origin(&peer.full_state(), "b.md").is_some());
-            assert!(text_origin(&peer.full_state(), "a.md").is_none());
+            let published = peer.full_state();
+            assert!(text_origin(&published, "b.md").is_some());
+            assert!(published.iter().all(|m| m.path() != Some("a.md")));
             std::fs::remove_dir_all(d).unwrap();
         }
     }
