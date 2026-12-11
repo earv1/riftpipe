@@ -2252,12 +2252,27 @@ function AddBoardDialog(props: {
   const [error, setError] = createSignal(props.request.error ?? "");
   const [known, setKnown] = createSignal<string | null>(null);
   const [saveStalled, setSaveStalled] = createSignal(false);
+  const [inviteCopyMessage, setInviteCopyMessage] = createSignal("");
   createEffect(() => {
     setSaveStalled(false);
+    setInviteCopyMessage("");
     if (!props.saving) return;
     const timer = setTimeout(() => setSaveStalled(true), 10_000);
     onCleanup(() => clearTimeout(timer));
   });
+  const copyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(link());
+      setInviteCopyMessage("Invite copied.");
+    } catch {
+      setInviteCopyMessage("Couldn't copy the invite.");
+    }
+  };
+  const reload = () => {
+    if (routeBound || window.confirm("Reloading will discard the invite you pasted. Copy it first if you want to keep it. Reload anyway?")) {
+      location.reload();
+    }
+  };
   let labelEdited = false;
   const onLink = async (v: string) => {
     if (routeBound) return;
@@ -2288,7 +2303,15 @@ function AddBoardDialog(props: {
         <h3>Add a board</h3>
         <label>
           Link
-          <input name="board-link" type="text" placeholder="https://…#… or a ticket" value={link()} readOnly={routeBound} disabled={props.saving} onInput={(e) => void onLink(e.currentTarget.value)} />
+          <input
+            name="board-link"
+            type="text"
+            placeholder="https://…#… or a ticket"
+            value={link()}
+            readOnly={routeBound || props.saving}
+            disabled={routeBound && props.saving}
+            onInput={(e) => void onLink(e.currentTarget.value)}
+          />
         </label>
         <label>
           Label on this device
@@ -2319,7 +2342,11 @@ function AddBoardDialog(props: {
         </div>
         <Show when={saveStalled()}>
           <p role="status">Saving…</p>
-          <button type="button" onClick={() => location.reload()}>Reload</button>
+          <Show when={!routeBound}>
+            <button type="button" onClick={() => void copyInvite()}>Copy invite</button>
+          </Show>
+          <button type="button" onClick={reload}>Reload</button>
+          <Show when={inviteCopyMessage()}>{(message) => <p role="status">{message()}</p>}</Show>
         </Show>
       </form>
     </>
