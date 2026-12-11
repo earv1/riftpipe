@@ -850,18 +850,6 @@ pub struct Applied {
     pub save: Option<String>,
 }
 
-pub struct CompensatedText {
-    pub path: String,
-    pub bytes: Vec<u8>,
-    pub base: TextEditBase,
-}
-
-/// A text frontier the user can still see while a newer merge is waiting to land.
-pub struct TextEditBase {
-    origin: Option<(String, usize)>,
-    version: Vec<usize>,
-}
-
 /// What [`Syncer::wal_observe`] made of a `.wal` file's text.
 pub struct WalObserved {
     /// The frames new to us (raw lines just framed, or frames copied in) — send it.
@@ -928,12 +916,6 @@ pub struct Syncer {
     image_answered: HashSet<(String, [u8; 16])>,
     /// Per record path ([`is_record_path`]): its per-field LWW state.
     records: HashMap<String, Fields>,
-    /// Revoked devices whose late text ops this device compensates (plan-provenance.md).
-    late: crate::provenance::LateMarks,
-    /// Holds the board's compensator lock (set by the driver): only then does it compensate.
-    compensator: bool,
-    /// `late` changed since the driver last persisted it ([`take_late_dirty`](Self::take_late_dirty)).
-    late_dirty: bool,
 }
 
 /// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
@@ -968,9 +950,6 @@ impl Syncer {
             images: HashMap::new(),
             image_answered: HashSet::new(),
             records: HashMap::new(),
-            late: crate::provenance::LateMarks::default(),
-            compensator: false,
-            late_dirty: false,
         }
     }
 
@@ -986,86 +965,6 @@ impl Syncer {
     pub fn agent(&self) -> &str {
         &self.agent
     }
-    pub fn set_compensator(&mut self, on: bool) {
-        self.compensator = on;
-    }
-    pub fn is_compensator(&self) -> bool {
-        self.compensator
-    }
-    /// Replace the marks (a driver loading its store). Doesn't count as a change.
-    pub fn set_late_marks(&mut self, marks: crate::provenance::LateMarks) {
-        self.late = marks;
-    }
-    pub fn late_marks(&self) -> &crate::provenance::LateMarks {
-        &self.late
-    }
-    pub fn has_pending_compensation(&self, path: &str) -> bool {
-        self.late.marks.iter().any(|m| m.pending.iter().any(|p| p.path == path))
-    }
-
-    pub fn text_edit_base(&self, path: &str) -> Option<TextEditBase> {
-        let doc = self.docs.get(path)?;
-        Some(TextEditBase { origin: doc.origin(), version: doc.version() })
-    }
-
-    pub fn edit_held_text(&mut self, path: &str, content: &str, base: &mut TextEditBase) -> bool {
-        let Some(doc) = self.docs.get_mut(path).filter(|d| d.origin() == base.origin) else { return false };
-        let version = doc.edit_to_at_version(&base.version, content);
-        if version != base.version {
-            self.generation += 1;
-            base.version = version;
-        }
-        true
-    }
-
-    /// Journal the bytes the driver is about to land. A pending undo can share a file write with
-    /// later edits; recovery compares against those actual bytes, not the initial undo's text.
-    pub fn prepare_compensation_write(&mut self, path: &str, bytes: &[u8]) {
-        let content = *blake3::hash(bytes).as_bytes();
-        for pending in self.late.marks.iter_mut().flat_map(|m| &mut m.pending).filter(|p| p.path == path) {
-            if pending.content != content {
-                pending.content = content;
-                self.late_dirty = true;
-            }
-        }
-    }
-
-    /// Current materialization and self-contained state of a deferred text write.
-    pub fn current_text_write(&self, path: &str) -> Applied {
-        let change = if let Some(doc) = self.docs.get(path) {
-            Change::Write { path: path.into(), bytes: doc.content().into_bytes() }
-        } else if self.tombs.contains_key(path) {
-            Change::Remove { path: path.into() }
-        } else {
-            return Applied::default();
-        };
-        let replies = if self.tombs.contains_key(path) { vec![self.tomb_msg(path)] } else { self.full_msgs(path) };
-        Applied { change: Some(change), replies, save: Some(path.into()) }
-    }
-
-    /// Whether the marks changed since the last call — the driver persists them when `true`,
-    /// BEFORE writing any file/record or sending anything.
-    pub fn take_late_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.late_dirty)
-    }
-
-    /// We signed a revoke of `device`: snapshot, per text doc (live and tombstoned), the seq end of
-    /// its ops we hold. `false` (no change) if a mark for it already exists.
-    pub fn mark_revoked(&mut self, device: crate::identity::DeviceId) -> bool {
-        if self.late.marks.iter().any(|m| m.device == device) {
-            return false;
-        }
-        let LateCut { paths, .. } = self.snapshot_revoked(device);
-        let (mut held, mut origins) = (BTreeMap::new(), BTreeMap::new());
-        for (path, cut) in paths {
-            origins.insert(path.clone(), cut.origin);
-            held.insert(path, cut.ends);
-        }
-        self.late.marks.push(crate::provenance::LateMark { device, held, origins, pending: Vec::new() });
-        self.late_dirty = true;
-        true
-    }
-
     /// Snapshot the revoking session's exact view, including retained text tomb histories.
     /// Does not install a cut, change trust, or mutate the publishing Syncer.
     pub fn snapshot_revoked(&self, device: crate::identity::DeviceId) -> LateCut {
@@ -1085,90 +984,6 @@ impl Syncer {
             })
             .collect();
         LateCut { device, paths }
-    }
-
-    /// Drop marks of devices authorized again (re-granted).
-    pub fn retain_late(&mut self, authorized: impl Fn(&crate::identity::DeviceId) -> bool) {
-        if self.late.retain_revoked(authorized) {
-            self.late_dirty = true;
-        }
-    }
-
-    /// Startup, after every doc is restored and before any network message: resolve pending
-    /// compensations. A compensation is durable if the restored doc holds it
-    /// ([`PendingComp::landed_in`](crate::provenance::PendingComp::landed_in)): its entry goes.
-    /// Otherwise its record never landed, so `held[path]` rolls back to before it (and later
-    /// pending entries for that path are dropped) and the next pass compensates again.
-    pub fn settle_late(&mut self) {
-        self.settle_late_with(|_| true);
-    }
-
-    /// The compensator role passed to this live session (its docs weren't just restored, so they
-    /// may lack a record the previous holder wrote): entries its docs hold go, the rest stay
-    /// pending — never rolled back here — for the next start's [`settle_late`](Self::settle_late).
-    pub fn settle_late_live(&mut self) {
-        self.settle_late_with(|_| false);
-    }
-
-    /// In a live tab, roll back only for paths whose old driver's record we just read.
-    pub fn settle_late_after_takeover(&mut self, checked: &HashSet<String>) {
-        self.settle_late_with(|path| checked.contains(path));
-    }
-
-    fn settle_late_with(&mut self, roll_back: impl Fn(&str) -> bool) {
-        let docs = &self.docs;
-        let mut changed = false;
-        for mark in &mut self.late.marks {
-            let mut rolled: HashSet<String> = HashSet::new();
-            let mut kept = Vec::new();
-            for p in std::mem::take(&mut mark.pending) {
-                if rolled.contains(&p.path) {
-                    changed = true;
-                    continue;
-                }
-                let doc = docs.get(&p.path).or_else(|| self.tombs.get(&p.path).and_then(|t| t.doc.as_ref()));
-                if doc.is_some_and(|d| p.landed_in(d)) {
-                    changed = true;
-                } else if roll_back(&p.path) {
-                    changed = true;
-                    mark.held.insert(p.path.clone(), p.prev);
-                    rolled.insert(p.path);
-                } else {
-                    kept.push(p);
-                }
-            }
-            mark.pending = kept;
-        }
-        if changed {
-            self.late_dirty = true;
-        }
-    }
-
-    /// The driver saved `rec` (its write landed): every pending compensation of `rec.path` that
-    /// `rec` holds ([`PendingComp::landed_in`](crate::provenance::PendingComp::landed_in)) is
-    /// durable now, so its entry goes (marks dirty). Without this, entries pile up until the
-    /// next start.
-    pub fn late_record_saved(&mut self, rec: &DurablePath) {
-        if !self.late.marks.iter().any(|m| m.pending.iter().any(|p| p.path == rec.path)) {
-            return;
-        }
-        let ops = match &rec.kind {
-            DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } | DurableKind::Deleted { ops, .. } => ops,
-            _ => return,
-        };
-        let mut saved = EgWalkerText::new("riftpipe-late-check");
-        if !saved.merge(ops) {
-            return;
-        }
-        let mut dropped = false;
-        for mark in &mut self.late.marks {
-            let before = mark.pending.len();
-            mark.pending.retain(|p| p.path != rec.path || !p.landed_in(&saved));
-            dropped |= mark.pending.len() != before;
-        }
-        if dropped {
-            self.late_dirty = true;
-        }
     }
 
     fn doc(&mut self, path: &str) -> &mut EgWalkerText {
@@ -2177,10 +1992,8 @@ impl Syncer {
     /// seen (else our edit wins: we answer with our full state); a tombstoned path answers stale
     /// copies, `Resync`s and `Hello`s naming it with its `Delete`, and revives on genuinely newer
     /// content. `generation` moves once per tombstone change (`save` set), never on a re-assert.
-    /// On the compensator, a text merge that brings a revoked device's late ops is followed by a
-    /// compensating edit (its delta is in `replies`, `change` carries the compensated text).
     pub fn receive(&mut self, msg: SyncMsg) -> Applied {
-        self.receive_guarded(msg, &|_| false)
+        self.receive_inner(msg, &|_| false)
     }
 
     /// Process admitted content while paths are reserved by recovery. In particular, a Hello
@@ -2189,113 +2002,9 @@ impl Syncer {
         let Some(msg) = msg.without_blocked_paths(&blocked) else {
             return Applied::default();
         };
-        let mut applied = self.receive_guarded(msg, &blocked);
+        let mut applied = self.receive_inner(msg, &blocked);
         applied.replies = applied.replies.into_iter().filter_map(|r| r.without_blocked_paths(&blocked)).collect();
         applied
-    }
-
-    fn receive_guarded(&mut self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool) -> Applied {
-        let text_path = match &msg {
-            SyncMsg::TextDelta { path, .. } => Some(path.clone()),
-            _ => None,
-        };
-        let mut applied = self.receive_inner(msg, blocked);
-        if let Some(path) = text_path {
-            let wrote = matches!(&applied.change, Some(Change::Write { path: p, .. }) if *p == path);
-            if wrote {
-                if let Some(delta) = self.compensate(&path) {
-                    let bytes = self.docs.get(&path).map(|d| d.content().into_bytes()).unwrap_or_default();
-                    applied.change = Some(Change::Write { path: path.clone(), bytes });
-                    applied.save = Some(path);
-                    applied.replies.push(delta);
-                }
-            }
-        }
-        applied
-    }
-
-    /// `mark.held[path]` if it counts seqs in the doc of `origin` (see `LateMark::origins`).
-    fn held_for<'m>(
-        mark: &'m crate::provenance::LateMark,
-        path: &str,
-        origin: Option<&(String, u64)>,
-    ) -> Option<&'m BTreeMap<String, u64>> {
-        mark.held.get(path).filter(|_| origin.is_some() && mark.origins.get(path) == origin)
-    }
-
-    /// One compensation pass over `path` (plan-provenance.md §2.3). `Some(delta)` when the doc changed.
-    fn compensate(&mut self, path: &str) -> Option<SyncMsg> {
-        if !self.compensator || self.late.marks.is_empty() {
-            return None;
-        }
-        let doc = self.docs.get(path)?;
-        let origin = doc.origin().map(|(a, s)| (a, s as u64));
-        let mut late = vec![false; doc.op_count()];
-        let mut hit: Vec<(usize, BTreeMap<String, u64>)> = Vec::new();
-        for (i, mark) in self.late.marks.iter().enumerate() {
-            let tag = crate::provenance::device_tag(&mark.device);
-            if doc.flag_late(&tag, Self::held_for(mark, path, origin.as_ref()), &mut late) {
-                hit.push((i, doc.agent_seq_ends(&tag)));
-            }
-        }
-        if hit.is_empty() {
-            return None;
-        }
-        let doc = self.docs.get_mut(path)?;
-        let agent = doc.agent_name();
-        let first = doc.next_seq(&agent);
-        let changed = doc.undo_late(&late)?;
-        let content = crate::provenance::content_fingerprint(&doc.content());
-        for (i, ends) in hit {
-            let mark = &mut self.late.marks[i];
-            let prev = Self::held_for(mark, path, origin.as_ref()).cloned().unwrap_or_default();
-            if changed {
-                mark.pending.push(crate::provenance::PendingComp {
-                    path: path.to_string(),
-                    prev,
-                    agent: agent.clone(),
-                    seq: first,
-                    content,
-                    ends: ends.clone(),
-                });
-            }
-            mark.held.insert(path.to_string(), ends);
-            match &origin {
-                Some(o) => mark.origins.insert(path.to_string(), o.clone()),
-                None => mark.origins.remove(path),
-            };
-        }
-        self.late_dirty = true;
-        if !changed {
-            return None;
-        }
-        self.generation += 1;
-        let doc = self.docs.get(path)?;
-        let peer = self.peer_vv.get(path).cloned().unwrap_or_default();
-        let ops = doc.ops_since(&peer)?;
-        let vv = doc.version_vector();
-        let origin = doc.origin();
-        self.advance_peer_vv(path, &vv);
-        Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
-    }
-
-    /// Startup pass (after [`settle_late`](Self::settle_late)): compensate every doc. Peers fetch
-    /// the new ops through anti-entropy, after the driver lands the returned files.
-    pub fn compensate_all(&mut self) -> Vec<CompensatedText> {
-        if !self.compensator || self.late.marks.is_empty() {
-            return Vec::new();
-        }
-        let mut paths: Vec<String> = self.docs.keys().cloned().collect();
-        paths.sort();
-        let mut out = Vec::new();
-        for p in paths {
-            let Some(base) = self.text_edit_base(&p) else { continue };
-            if self.compensate(&p).is_some() {
-                let bytes = self.docs[&p].content().into_bytes();
-                out.push(CompensatedText { path: p, bytes, base });
-            }
-        }
-        out
     }
 
     /// Plan from only this committed path and the exact checked visible base. Neither
@@ -4805,6 +4514,7 @@ mod tests {
 
     #[test]
     fn durable_record_layout_is_pinned() {
+        assert_eq!(PROTOCOL_VERSION, 7);
         let lww = DurablePath { path: "a".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
         let bytes = postcard::to_allocvec(&lww).unwrap();
         let mut expected = vec![1u8, 97, 1, 1];
@@ -4813,7 +4523,9 @@ mod tests {
 
         let text = DurablePath { path: "a".into(), kind: DurableKind::Text { ops: vec![7] }, disk: [0; 32] };
         let bytes = postcard::to_allocvec(&text).unwrap();
-        assert!(bytes.starts_with(&[1, 97, 0, 1, 7]), "got {bytes:?}");
+        let mut expected = vec![1u8, 97, 0, 1, 7];
+        expected.extend_from_slice(&[0u8; 32]);
+        assert_eq!(bytes, expected);
         assert_eq!(postcard::from_bytes::<DurablePath>(&bytes).unwrap(), text);
 
         let tomb = TreeTombstone { ids: vec![], seen: vec![], origin: None, vv: vec![], version: 0, prior: vec![] };
@@ -7218,330 +6930,224 @@ mod record_sync {
 #[cfg(test)]
 mod provenance_tests {
     use super::*;
-    use crate::identity::DeviceKey;
+    use crate::identity::{DeviceId, DeviceKey, TrustLog};
     use crate::provenance::device_agent;
+    use crate::recovery::{
+        Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextEffect,
+        VisibleAck,
+    };
 
     const P: &str = "card.md";
-    fn dev(n: u8) -> [u8; 32] {
+    const OLD: &str = "hello world\n";
+
+    fn dev(n: u8) -> DeviceId {
         DeviceKey::from_seed(&[n; 32]).id()
     }
     fn peer(n: u8, session: u64) -> Syncer {
         Syncer::new(device_agent(&dev(n), session))
     }
-    /// `SyncMsg` isn't `Clone`: a postcard round-trip copies one (what the wire does anyway).
-    fn copy(m: &SyncMsg) -> SyncMsg {
-        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
-    }
-    fn copies(ms: &[SyncMsg]) -> Vec<SyncMsg> {
-        ms.iter().map(copy).collect()
-    }
     fn text(s: &Syncer) -> String {
-        s.docs.get(P).map(|d| d.content()).unwrap_or_default()
+        s.docs[P].content()
     }
-    /// `s`'s full state of `P` (what a relaying member re-sends).
-    fn full(s: &Syncer) -> Vec<SyncMsg> {
-        s.full_state().into_iter().filter(|m| matches!(m, SyncMsg::TextDelta { path, .. } if path == P)).collect()
+    fn full(s: &Syncer) -> SyncMsg {
+        s.current_path_reply(P).into_iter().find(|m| matches!(m, SyncMsg::TextDelta { .. })).unwrap()
     }
-    /// Deliver every message to `to`; returns all replies.
-    fn give(to: &mut Syncer, msgs: Vec<SyncMsg>) -> Vec<SyncMsg> {
-        msgs.into_iter().flat_map(|m| to.receive(m).replies).collect()
-    }
-    /// R (seed 1, the compensator), B (seed 2), C (seed 3), all holding P = "hello world\n".
     fn board() -> (Syncer, Syncer, Syncer) {
         let (mut r, mut b, mut c) = (peer(1, 1), peer(2, 2), peer(3, 3));
-        r.set_compensator(true);
-        let seed = r.local_text(P, "hello world\n").unwrap();
-        give(&mut b, vec![copy(&seed)]);
-        give(&mut c, vec![seed]);
+        r.local_text(P, OLD).unwrap();
+        b.receive(full(&r));
+        c.receive(full(&r));
         (r, b, c)
     }
-
-    #[test]
-    fn mark_revoked_snapshots_held_ops() {
-        let (mut r, _, mut c) = board();
-        let edit = c.local_text(P, "hello there world\n").unwrap();
-        give(&mut r, vec![edit]);
-        assert!(r.mark_revoked(dev(3)));
-        assert!(!r.mark_revoked(dev(3)));
-        let held = &r.late_marks().marks[0].held[P];
-        assert_eq!(held.len(), 1);
-        assert_eq!(held.get(c.agent()).copied(), Some(c.docs[P].next_seq(c.agent())));
-        assert!(r.take_late_dirty());
-        assert!(!r.take_late_dirty());
+    fn revoke(r: &Syncer) -> RecoveryState {
+        let admin = DeviceKey::from_seed(&[1; 32]);
+        let mut state = RecoveryState::new([1; 32], admin.id());
+        let intent = RevokeIntent::new(admin.revoke(dev(3), [1; 16]), r.snapshot_revoked(dev(3)));
+        let id = intent.id;
+        state.prepare_revoke(intent, &TrustLog::new()).unwrap();
+        state.finish_revoke(id).unwrap();
+        state
     }
 
-    #[test]
-    fn retain_late_drops_regranted() {
-        let (mut r, _, _) = board();
-        r.mark_revoked(dev(3));
-        r.take_late_dirty();
-        r.retain_late(|d| *d == dev(3));
-        assert!(r.late_marks().marks.is_empty());
-        assert!(r.take_late_dirty());
-    }
-
-    #[test]
-    fn settle_late_keeps_durable_and_rolls_back_lost() {
-        use crate::provenance::{LateMark, LateMarks, PendingComp};
-        let (mut r, _, _) = board();
-        let agent = r.docs[P].agent_name();
-        let marks = LateMarks {
-            marks: vec![LateMark {
-                device: dev(3),
-                held: BTreeMap::from([(P.to_string(), BTreeMap::from([("y".to_string(), 5u64)]))]),
-                origins: BTreeMap::new(),
-                pending: vec![
-                    PendingComp {
-                        path: P.into(),
-                        prev: BTreeMap::new(),
-                        agent: agent.clone(),
-                        seq: 0,
-                        content: [0; 32],
-                        ends: BTreeMap::new(),
-                    },
-                    PendingComp {
-                        path: P.into(),
-                        prev: BTreeMap::from([("x".to_string(), 1u64)]),
-                        agent,
-                        seq: 999,
-                        content: [0; 32],
-                        ends: BTreeMap::new(),
-                    },
-                ],
-            }],
+    /// Commit one draft as a driver would, releasing text only after the exact record and
+    /// projection are confirmed. Report whether it generated any compensating ops.
+    fn commit(
+        r: &mut Syncer,
+        state: &mut RecoveryState,
+        input: DraftTextInput<'_>,
+        can_plan_undo: bool,
+        n: u8,
+    ) -> bool {
+        let id = [n; 16];
+        let observed = Lookup::Found(text(r));
+        let draft = r
+            .draft_text(
+                P,
+                r.committed_text_base(P),
+                input,
+                state.cuts(),
+                can_plan_undo,
+                id,
+                &mut RebirthCounter::default(),
+            )
+            .unwrap();
+        let TextDraft::Planned(i) = draft else { return false };
+        let compensated = !i.undo().is_empty();
+        let old = r.durable(P).unwrap();
+        state.plan(*i).unwrap();
+        let p = recovery::stage_text(&state.text_intents()[P], observed.clone(), id, r.agent()).unwrap();
+        state.stage(P, id, p.clone()).unwrap();
+        assert_eq!(
+            recovery::next_text_effect(state.text_intents().get(P), Lookup::Found(old), None, None),
+            TextEffect::WriteRecord
+        );
+        let record = p.candidate();
+        let fence = ReadyFence::new(&());
+        let TextEffect::MarkReady(before) = recovery::next_text_effect(
+            state.text_intents().get(P),
+            Lookup::Found(record.clone()),
+            None,
+            Some((&observed, &fence)),
+        ) else {
+            panic!("expected Ready")
         };
-        r.set_late_marks(marks);
-        r.settle_late();
-        let mark = &r.late_marks().marks[0];
-        assert!(mark.pending.is_empty());
-        assert_eq!(mark.held[P], BTreeMap::from([("x".to_string(), 1u64)]));
+        state.ready(P, id, p.id(), ReadyAck { record, native_parent: None, before }).unwrap();
+        state.visible(P, id, p.id(), VisibleAck { record, witness: ProjectionWitness::Installed }).unwrap();
+        state.finish(P, id, p.id(), record).unwrap();
+        r.import_committed_text(record).unwrap();
+        compensated
     }
 
     #[test]
-    fn a_saved_record_holding_the_compensation_drops_its_pending_entry() {
-        let (mut r, mut b, mut c) = board();
-        r.set_compensator(false);
-        r.mark_revoked(dev(3));
-        let late = c.local_text(P, "world\n").unwrap();
-        give(&mut b, vec![late]);
-        give(&mut r, full(&b));
-        let rec_before = r.durable(P).unwrap();
-        r.set_compensator(true);
-        assert_eq!(r.compensate_all().len(), 1);
-        assert_eq!(r.late_marks().marks[0].pending.len(), 1);
-        r.take_late_dirty();
-        r.late_record_saved(&rec_before);
-        assert_eq!(r.late_marks().marks[0].pending.len(), 1, "an older record doesn't hold it");
-        assert!(!r.take_late_dirty());
-        r.late_record_saved(&r.durable(P).unwrap());
-        assert!(r.late_marks().marks[0].pending.is_empty());
-        assert!(r.take_late_dirty());
+    fn snapshot_revoked_captures_held_live_and_tomb_ops() {
+        let (mut r, _, mut c) = board();
+        r.receive(c.local_text(P, "hello there world\n").unwrap());
+        let cut = r.snapshot_revoked(dev(3));
+        assert_eq!(cut.paths[P].ends[c.agent()], c.docs[P].next_seq(c.agent()));
+        assert_eq!(cut.paths[P].ends.len(), 1);
+        r.local_delete(P).unwrap();
+        assert_eq!(r.snapshot_revoked(dev(3)), cut);
     }
 
-    /// R holds C's own doc for P when it revokes C (the snapshot counts C's ops in it); then R
-    /// adopts B's independently created doc for P (an origin conflict), in which C — having adopted
-    /// it too — wrote late under the same agent, its seqs restarting at 0. The old doc's snapshot
-    /// must not hide them.
     #[test]
     fn an_adopted_doc_is_not_covered_by_the_replaced_docs_snapshot() {
         let (mut r, mut b, mut c) = (peer(1, 1), peer(2, 2), peer(3, 3));
-        r.set_compensator(true);
-        give(&mut r, vec![c.local_text(P, "c\n").unwrap()]);
-        r.mark_revoked(dev(3));
-        assert_eq!(r.late_marks().marks[0].held[P].get(c.agent()).copied(), Some(2));
-        let doc_b = b.local_text(P, "b\n").unwrap();
+        c.local_text(P, "c\n").unwrap();
+        r.receive(full(&c));
+        let mut state = revoke(&r);
+        let cut = &state.cuts()[&dev(3)].cut.paths[P];
+        assert_eq!(cut.ends[c.agent()], 2);
+        let old_origin = cut.origin.clone();
+        b.local_text(P, "b\n").unwrap();
         c.set_defer_conflicts(true);
-        give(&mut c, vec![doc_b]);
+        c.receive(full(&b));
         assert_eq!(text(&c), "b\n");
         c.local_text(P, "b\nevil\n").unwrap();
-        give(&mut b, full(&c));
+        b.receive(full(&c));
         assert_eq!(text(&b), "b\nevil\n");
         r.set_defer_conflicts(true);
-        give(&mut r, full(&b));
+        assert!(commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 1));
         assert_eq!(text(&r), "b\n");
+        assert_ne!(state.cuts()[&dev(3)].cut.paths[P].origin, old_origin);
     }
 
-    /// A live session taking over the compensator role keeps another session's unproven pending
-    /// entry (its record may simply not have reached this session yet) instead of rolling back.
-    #[test]
-    fn settle_late_live_keeps_unproven_entries() {
-        let (mut r, mut b, mut c) = board();
-        r.mark_revoked(dev(3));
-        let late = c.local_text(P, "world\n").unwrap();
-        give(&mut b, vec![late]);
-        give(&mut r, full(&b));
-        let marks = r.late_marks().clone();
-        assert_eq!(marks.marks[0].pending.len(), 1);
-
-        let mut tab = peer(1, 60);
-        give(&mut tab, full(&b));
-        tab.set_late_marks(marks.clone());
-        tab.set_compensator(true);
-        tab.settle_late_live();
-        assert_eq!(tab.late_marks(), &marks, "kept, not rolled back");
-        assert!(tab.compensate_all().is_empty(), "the other session's compensation isn't redone");
-
-        give(&mut tab, full(&r));
-        tab.settle_late_live();
-        assert!(tab.late_marks().marks[0].pending.is_empty(), "proven once its record arrives");
-        assert_eq!(text(&tab), "hello world\n");
-    }
-
-    fn has_text_delta(msgs: &[SyncMsg]) -> bool {
-        msgs.iter().any(|m| matches!(m, SyncMsg::TextDelta { .. }))
-    }
-
-    /// Every message any peer sends reaches every other peer, replies included, until quiet.
-    fn flood(peers: &mut [&mut Syncer], from: usize, msgs: Vec<SyncMsg>) {
-        let mut queue: Vec<(usize, SyncMsg)> = msgs.into_iter().map(|m| (from, m)).collect();
-        let mut rounds = 0;
-        while let Some((src, m)) = queue.pop() {
-            rounds += 1;
-            assert!(rounds < 10_000, "flood never went quiet");
-            for (i, p) in peers.iter_mut().enumerate() {
-                if i != src {
-                    queue.extend(p.receive(copy(&m)).replies.into_iter().map(|r| (i, r)));
-                }
-            }
-        }
-    }
-
-    /// The first test's steps 1–5: C's late insert reaches B and D (via B) before R revokes; R
-    /// then gets it relayed by B, compensates, and B and D take the compensation.
-    fn first_wave() -> (Syncer, Syncer, Syncer, Syncer, Vec<SyncMsg>) {
+    fn first_wave() -> (Syncer, Syncer, Syncer, RecoveryState) {
         let (mut r, mut b, mut c) = board();
         let mut d = peer(4, 4);
-        give(&mut d, full(&r));
-        let late = c.local_text(P, "hello evil world\n").unwrap();
-        give(&mut b, vec![late]);
-        give(&mut d, full(&b));
+        d.receive(full(&r));
+        b.receive(c.local_text(P, "hello evil world\n").unwrap());
+        d.receive(full(&b));
         assert_eq!(text(&d), "hello evil world\n");
-        r.mark_revoked(dev(3));
-        let comp = give(&mut r, full(&b));
-        assert_eq!(text(&r), "hello world\n");
-        assert!(has_text_delta(&comp));
-        give(&mut b, copies(&comp));
-        give(&mut d, copies(&comp));
-        assert_eq!(text(&b), "hello world\n");
-        assert_eq!(text(&d), "hello world\n");
-        (r, b, c, d, comp)
+        let mut state = revoke(&r);
+        assert!(commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 1));
+        assert_eq!(state.cuts()[&dev(3)].cut.paths[P].ends[c.agent()], c.docs[P].next_seq(c.agent()));
+        b.receive(full(&r));
+        d.receive(full(&r));
+        for s in [&r, &b, &d] {
+            assert_eq!(text(s), OLD);
+        }
+        (r, b, c, state)
     }
 
     #[test]
     fn late_insert_relayed_by_a_member_is_compensated_everywhere() {
-        let (mut r, ..) = first_wave();
-        assert!(r.take_late_dirty());
-        assert_eq!(r.late_marks().marks[0].pending.len(), 1);
+        first_wave();
     }
 
     #[test]
     fn late_delete_is_restored_exactly_once() {
         let (mut r, mut b, mut c) = board();
-        r.mark_revoked(dev(3));
-        let late = c.local_text(P, "world\n").unwrap();
-        give(&mut b, vec![late]);
-        let comp = give(&mut r, full(&b));
-        assert_eq!(text(&r), "hello world\n");
-        let again = give(&mut r, full(&b));
-        assert!(!has_text_delta(&again));
-        assert_eq!(text(&r), "hello world\n");
-        assert_eq!(text(&r).matches("hello").count(), 1);
-        give(&mut b, comp);
-        assert_eq!(text(&b), "hello world\n");
+        let mut state = revoke(&r);
+        b.receive(c.local_text(P, "world\n").unwrap());
+        assert!(commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 1));
+        let record = r.durable(P);
+        assert!(!commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 2));
+        assert_eq!(r.durable(P), record);
+        assert_eq!(text(&r), OLD);
+        b.receive(full(&r));
+        assert_eq!(text(&b), OLD);
     }
 
     #[test]
     fn ops_the_revoker_held_are_kept() {
         let (mut r, mut b, mut c) = board();
-        let kept = c.local_text(P, "hello kept world\n").unwrap();
-        give(&mut r, vec![copy(&kept)]);
-        give(&mut b, vec![kept]);
-        r.mark_revoked(dev(3));
-        let replies = give(&mut r, full(&b));
-        assert!(!has_text_delta(&replies));
+        c.local_text(P, "hello kept world\n").unwrap();
+        r.receive(full(&c));
+        b.receive(full(&c));
+        let mut state = revoke(&r);
+        assert!(!commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 1));
         assert_eq!(text(&r), "hello kept world\n");
     }
 
     #[test]
     fn a_second_wave_of_late_ops_is_compensated_too() {
-        let (mut r, mut b, mut c, _, _) = first_wave();
-        let again = c.local_text(P, "hello evil world again\n").unwrap();
-        give(&mut b, vec![again]);
-        let comp = give(&mut r, full(&b));
-        assert_eq!(text(&r), "hello world\n");
-        give(&mut b, comp);
-        assert_eq!(text(&b), "hello world\n");
-        assert!(!text(&r).contains("evil") && !text(&r).contains("again"));
+        let (mut r, mut b, mut c, mut state) = first_wave();
+        b.receive(c.local_text(P, "hello evil world again\n").unwrap());
+        assert!(commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 2));
+        b.receive(full(&r));
+        assert_eq!(text(&r), OLD);
+        assert_eq!(text(&b), OLD);
+        assert_eq!(state.cuts()[&dev(3)].cut.paths[P].ends[c.agent()], c.docs[P].next_seq(c.agent()));
     }
 
     #[test]
     fn the_revoker_offline_compensates_when_it_next_syncs() {
         let (mut r, mut b, mut c) = board();
         let mut d = peer(4, 4);
-        give(&mut d, full(&r));
-        let late = c.local_text(P, "hello evil world\n").unwrap();
-        give(&mut b, vec![late]);
-        give(&mut d, full(&b));
-        r.mark_revoked(dev(3));
-        let rep = give(&mut b, vec![r.hello()]);
-        let comp = give(&mut r, rep);
-        give(&mut b, copies(&comp));
-        give(&mut d, comp);
-        assert_eq!(text(&r), "hello world\n");
-        assert_eq!(text(&b), "hello world\n");
-        assert_eq!(text(&d), "hello world\n");
+        d.receive(full(&r));
+        b.receive(c.local_text(P, "hello evil world\n").unwrap());
+        d.receive(full(&b));
+        let mut state = revoke(&r);
+        let replies = b.receive(r.hello()).replies;
+        let late = replies.into_iter().find(|m| matches!(m, SyncMsg::TextDelta { .. })).unwrap();
+        assert!(commit(&mut r, &mut state, DraftTextInput::Admitted(late), true, 1));
+        b.receive(full(&r));
+        d.receive(full(&r));
+        assert_eq!(text(&b), OLD);
+        assert_eq!(text(&d), OLD);
     }
 
     #[test]
-    fn a_non_compensator_never_compensates() {
+    fn a_non_compensator_commits_the_late_ops_without_advancing_the_cut() {
         let (mut r, mut b, mut c) = board();
-        let mut d = peer(4, 4);
-        give(&mut d, full(&r));
-        let late = c.local_text(P, "hello evil world\n").unwrap();
-        give(&mut b, vec![late]);
-        give(&mut d, full(&b));
-        r.mark_revoked(dev(3));
-        r.set_compensator(false);
-        let comp = give(&mut r, full(&b));
-        give(&mut b, copies(&comp));
-        give(&mut d, comp);
-        for s in [&r, &b, &d] {
-            assert!(text(s).contains("evil"));
-        }
-        assert!(r.late_marks().marks.iter().all(|m| m.pending.is_empty()));
-    }
-
-    #[test]
-    fn two_sessions_of_the_revoker_restore_once() {
-        let (mut r1, mut r2, mut b, mut c) = (peer(1, 10), peer(1, 11), peer(2, 2), peer(3, 3));
-        r1.set_compensator(true);
-        let seed = r1.local_text(P, "hello world\n").unwrap();
-        give(&mut r2, vec![copy(&seed)]);
-        give(&mut b, vec![copy(&seed)]);
-        give(&mut c, vec![seed]);
-        r1.mark_revoked(dev(3));
-        r2.set_late_marks(r1.late_marks().clone());
-        let late = c.local_text(P, "world\n").unwrap();
-        give(&mut b, vec![late]);
-        let to_r1 = give(&mut r1, full(&b));
-        let to_r2 = give(&mut r2, full(&b));
-        let mut peers = [&mut r1, &mut r2, &mut b];
-        flood(&mut peers, 0, to_r1);
-        flood(&mut peers, 1, to_r2);
-        for s in [&r1, &r2, &b] {
-            assert_eq!(text(s), "hello world\n");
-            assert_eq!(text(s).matches("hello").count(), 1);
-        }
+        let mut state = revoke(&r);
+        b.receive(c.local_text(P, "world\n").unwrap());
+        assert!(!commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), false, 1));
+        assert_eq!(text(&r), "world\n");
+        assert!(state.cuts()[&dev(3)].cut.paths.is_empty());
+        // A holder can scan the already committed record, without a relay resend.
+        assert!(commit(&mut r, &mut state, DraftTextInput::StartupScan, true, 2));
+        assert_eq!(text(&r), OLD);
     }
 
     #[test]
     fn a_regranted_devices_new_writes_are_untouched() {
         let (mut r, mut b, mut c) = board();
-        r.mark_revoked(dev(3));
-        r.retain_late(|d| *d == dev(3));
-        let new = c.local_text(P, "hello new world\n").unwrap();
-        give(&mut b, vec![new]);
-        give(&mut r, full(&b));
+        let mut state = revoke(&r);
+        let id = state.cuts()[&dev(3)].revoke_id;
+        assert!(state.drop_cut(&dev(3), id));
+        b.receive(c.local_text(P, "hello new world\n").unwrap());
+        assert!(!commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 1));
         assert_eq!(text(&r), "hello new world\n");
     }
 
@@ -7549,85 +7155,23 @@ mod provenance_tests {
     fn legacy_agents_are_never_compensated() {
         let (mut r, mut b, _) = board();
         let mut c = Syncer::new("n00000000000000cc");
-        give(&mut c, full(&r));
-        let late = c.local_text(P, "hello evil world\n").unwrap();
-        give(&mut b, vec![late]);
-        r.mark_revoked(dev(3));
-        let replies = give(&mut r, full(&b));
+        c.receive(full(&r));
+        b.receive(c.local_text(P, "hello evil world\n").unwrap());
+        let mut state = revoke(&r);
+        assert!(!commit(&mut r, &mut state, DraftTextInput::Admitted(full(&b)), true, 1));
         assert_eq!(text(&r), "hello evil world\n");
-        let mut peers = [&mut r, &mut b, &mut c];
-        flood(&mut peers, 0, replies);
-        let hello = peers[0].hello();
-        flood(&mut peers, 0, vec![hello]);
-        assert_eq!(text(&r), "hello evil world\n");
-        assert_eq!(text(&b), text(&r));
-        assert_eq!(text(&c), text(&r));
+        assert!(state.cuts()[&dev(3)].cut.paths.is_empty());
     }
 
     #[test]
-    fn a_crash_before_the_record_landed_recompensates_without_duplicates() {
+    fn an_overlapping_honest_delete_can_be_restored_with_the_late_delete() {
         let (mut r, mut b, mut c) = board();
-        r.set_compensator(false);
-        r.mark_revoked(dev(3));
-        let rec_clean = r.durable(P).unwrap();
+        let mut state = revoke(&r);
         let late = c.local_text(P, "world\n").unwrap();
-        give(&mut b, vec![late]);
-        give(&mut r, full(&b));
-        assert_eq!(text(&r), "world\n");
-        let rec_before = r.durable(P).unwrap();
-        let bytes_before = text(&r).into_bytes();
-
-        r.set_compensator(true);
-        let writes = r.compensate_all();
-        assert_eq!(writes.len(), 1);
-        let marks_after = r.late_marks().clone();
-        assert_eq!(marks_after.marks[0].pending.len(), 1);
-
-        // The record was lost: the restored doc lacks the compensation, so it runs again.
-        let mut r2 = peer(1, 20);
-        r2.restore(rec_before.clone(), Some(&bytes_before), 0);
-        r2.set_late_marks(marks_after.clone());
-        r2.set_compensator(true);
-        r2.settle_late();
-        assert_eq!(r2.compensate_all().len(), 1);
-        assert_eq!(text(&r2), "hello world\n");
-
-        // The record landed: the compensation is durable and nothing runs again.
-        let mut r3 = peer(1, 30);
-        r3.restore(r.durable(P).unwrap(), Some(text(&r).as_bytes()), 0);
-        r3.set_late_marks(marks_after.clone());
-        r3.set_compensator(true);
-        r3.settle_late();
-        assert!(r3.compensate_all().is_empty());
-        assert_eq!(text(&r3), "hello world\n");
-        let mark = &r3.late_marks().marks[0];
-        assert!(mark.pending.is_empty());
-        assert_eq!(mark.held[P], marks_after.marks[0].held[P]);
-
-        // The file landed but the record didn't: the restore takes the compensated file in as a
-        // fresh local edit (a new agent), which the fingerprint recognizes — no second restore.
-        let mut r4 = peer(1, 40);
-        r4.restore(rec_before, Some(text(&r).as_bytes()), 0);
-        assert_eq!(text(&r4), "hello world\n");
-        r4.set_late_marks(marks_after.clone());
-        r4.set_compensator(true);
-        r4.settle_late();
-        assert!(r4.compensate_all().is_empty());
-        assert_eq!(text(&r4), "hello world\n");
-        let mark = &r4.late_marks().marks[0];
-        assert!(mark.pending.is_empty());
-        assert_eq!(mark.held[P], marks_after.marks[0].held[P]);
-
-        // Only a record from BEFORE the late ops survived: same text as the compensated one, but
-        // the compensation isn't there — it rolls back and runs again once the late ops return.
-        let mut r5 = peer(1, 50);
-        r5.restore(rec_clean, Some(b"hello world\n"), 0);
-        r5.set_late_marks(marks_after.clone());
-        r5.set_compensator(true);
-        r5.settle_late();
-        assert!(r5.late_marks().marks[0].pending.is_empty());
-        assert!(r5.late_marks().marks[0].held.get(P).is_none_or(|h| h.is_empty()));
-        give(&mut r5, full(&b));
-        assert_eq!(text(&r5), "hello world\n");
+        let concurrent = b.local_text(P, "world\n").unwrap();
+        // The late op deletes those characters first in the revoker's history.
+        assert!(!commit(&mut r, &mut state, DraftTextInput::Admitted(late), false, 1));
+        assert!(commit(&mut r, &mut state, DraftTextInput::Admitted(concurrent), true, 2));
+        assert_eq!(text(&r), OLD);
     }
 }

@@ -1239,6 +1239,186 @@ mod tests {
         (state, intent, projection, stale, removed)
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TextBarrier {
+        Plan,
+        Stage,
+        WriteRecord,
+        Ready,
+        Project,
+        Visible,
+        Finish,
+    }
+
+    // The only state surviving a fake adapter restart. `installed` is the projection witness:
+    // like native rename it distinguishes a completed install even if the file bytes didn't change.
+    struct ContractStorage {
+        journal: Vec<u8>,
+        record: Lookup<DurablePath>,
+        file: Lookup<String>,
+        installed: bool,
+    }
+
+    struct ContractAdapter<'a> {
+        storage: &'a mut ContractStorage,
+        interruption: Option<(TextBarrier, bool)>,
+    }
+
+    impl ContractAdapter<'_> {
+        fn write(&mut self, barrier: TextBarrier, save: impl FnOnce(&mut ContractStorage)) -> bool {
+            if self.interruption == Some((barrier, false)) {
+                return false; // Failed write: no durable change and no success acknowledgment.
+            }
+            save(self.storage);
+            self.interruption != Some((barrier, true)) // Crash after durable write, before acknowledgment.
+        }
+
+        fn run(&mut self, draft: Option<&TextIntent>, device: &DeviceId) -> Option<DurablePath> {
+            use TextBarrier as B;
+            let mut journal = RecoveryState::decode(&self.storage.journal, &TOPIC, device).unwrap();
+            if let Some(draft) = draft {
+                journal.plan(draft.clone()).unwrap();
+                if !self.write(B::Plan, |disk| disk.journal = journal.encode()) {
+                    return None;
+                }
+            }
+            let guard = ();
+            let fence = ReadyFence::new(&guard);
+            let mut observation = None;
+            for _ in 0..12 {
+                let intent = journal.text_intents().get(PATH);
+                let witness =
+                    if self.storage.installed { ProjectionWitness::Installed } else { ProjectionWitness::NotInstalled };
+                let effect = next_text_effect(
+                    intent,
+                    self.storage.record.clone(),
+                    Some(witness),
+                    observation.as_ref().map(|file| (file, &fence)),
+                );
+                let (barrier, record) = match effect {
+                    TextEffect::Stage => {
+                        let p = stage_text(intent.unwrap(), self.storage.file.clone(), REVISION, "admin").unwrap();
+                        journal.stage(PATH, ID, p).unwrap();
+                        (B::Stage, None)
+                    }
+                    TextEffect::WriteRecord => {
+                        let p = intent.unwrap().phase().projection().unwrap();
+                        (B::WriteRecord, Some(p.candidate.clone()))
+                    }
+                    TextEffect::CheckBefore => {
+                        observation = Some(self.storage.file.clone());
+                        continue;
+                    }
+                    TextEffect::MarkReady(before) => {
+                        let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
+                        journal.ready(PATH, ID, REVISION, ReadyAck { record, native_parent: None, before }).unwrap();
+                        (B::Ready, None)
+                    }
+                    TextEffect::Project => {
+                        let intent = intent.unwrap();
+                        let p = intent.phase.projection().unwrap();
+                        let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
+                        assert_eq!(
+                            self.storage.file,
+                            Lookup::Found(intent.checkout(&p.before, record).unwrap().unwrap())
+                        );
+                        let file = intent.checkout(&p.after, record).unwrap().unwrap();
+                        if !self.write(B::Project, |disk| {
+                            assert!(!disk.installed, "restart must not project twice");
+                            disk.file = Lookup::Found(file);
+                            disk.installed = true;
+                        }) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    TextEffect::MarkVisible => {
+                        let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
+                        journal.visible(PATH, ID, REVISION, VisibleAck { record, witness }).unwrap();
+                        (B::Visible, None)
+                    }
+                    TextEffect::Finish => {
+                        let Lookup::Found(record) = &self.storage.record else { panic!("checked record") };
+                        journal.finish(PATH, ID, REVISION, record).unwrap();
+                        (B::Finish, None)
+                    }
+                    TextEffect::Done => {
+                        return match &self.storage.record {
+                            Lookup::Found(record) => Some(record.clone()),
+                            _ => None,
+                        };
+                    }
+                    TextEffect::Blocked(_) => return None,
+                };
+                if !self.write(barrier, |disk| match record {
+                    Some(record) => disk.record = Lookup::Found(record),
+                    None => disk.journal = journal.encode(),
+                }) {
+                    return None;
+                }
+            }
+            panic!("recovery did not settle");
+        }
+    }
+
+    #[test]
+    fn recovery_contract_restarts_at_every_barrier() {
+        use TextBarrier as B;
+        for barrier in [B::Plan, B::Stage, B::WriteRecord, B::Ready, B::Project, B::Visible, B::Finish] {
+            for confirmed in [false, true] {
+                let (state, draft, projection, stale, removed) = fixture();
+                assert_eq!(stale.disk, projection.candidate.disk);
+                assert!(!record_proves_intent(&stale, &draft, &projection));
+                let device = state.device;
+                let saved = "x\nmy work\n";
+                let mut disk = ContractStorage {
+                    journal: state.encode(),
+                    record: Lookup::Found(stale),
+                    file: Lookup::Found(saved.into()),
+                    installed: false,
+                };
+                let label = format!("{barrier:?}, confirmed={confirmed}");
+                let mut adapter = ContractAdapter { storage: &mut disk, interruption: Some((barrier, confirmed)) };
+                assert!(adapter.run(Some(&draft), &device).is_none(), "published during {label}");
+                let mut reopened = RecoveryState::decode(&disk.journal, &TOPIC, &device).unwrap();
+                let finished = barrier == B::Finish && confirmed;
+                assert_eq!(
+                    reopened.cuts()[&removed].cut.paths.contains_key(PATH),
+                    finished,
+                    "cut advanced during {label}"
+                );
+                if let Some(pending) = reopened.text_intents().get(PATH) {
+                    assert_eq!(pending.undo, draft.undo, "changed undo identity during {label}");
+                    let rival = TextIntent { id: [99; 16], ..draft.clone() };
+                    assert!(reopened.plan(rival).is_err(), "replaced the in-flight undo during {label}");
+                    let record = std::mem::replace(&mut disk.record, Lookup::Unreadable("record fault".into()));
+                    let interrupted = disk.journal.clone();
+                    assert!(ContractAdapter { storage: &mut disk, interruption: None }.run(None, &device).is_none());
+                    assert_eq!(disk.journal, interrupted, "read failure moved the journal during {label}");
+                    // Also exercise typed Missing after Ready: install the stored candidate, not a new undo.
+                    disk.record = if barrier == B::Ready && confirmed { Lookup::Missing } else { record };
+                }
+                let replay = (barrier == B::Plan && !confirmed).then_some(&draft);
+                let record = ContractAdapter { storage: &mut disk, interruption: None }
+                    .run(replay, &device)
+                    .unwrap_or_else(|| panic!("failed to resume {label}"));
+                let done = RecoveryState::decode(&disk.journal, &TOPIC, &device).unwrap();
+                assert!(done.text_intents().is_empty(), "did not release {label}");
+                let cut = &done.cuts()[&removed].cut.paths[PATH];
+                let source = &draft.cut_updates[&removed].sources;
+                assert_eq!(cut.origin, draft.cut_updates[&removed].origin);
+                assert!(source.iter().all(|span| cut.ends[&span.agent] == span.end));
+                let doc = record_history(&record, "").unwrap().unwrap();
+                assert!(doc.contains_op_spans(&draft.undo));
+                assert!(doc.contains_op_spans(source));
+                assert!(doc.next_seq(&recovery_agent("admin", 'r', REVISION)) > 0);
+                assert_eq!(doc.content().matches('x').count(), 1, "duplicated restoration during {label}");
+                assert!(doc.content().contains("my work\n"), "lost authorized save during {label}");
+                assert_eq!(disk.file, Lookup::Found(doc.content()));
+            }
+        }
+    }
+
     #[test]
     fn recovery_exact_op_proof() {
         let (_, intent, projection, stale, _) = fixture();
@@ -1405,7 +1585,9 @@ mod tests {
         ))
         .unwrap();
         assert!(RecoveryState::decode(&duplicate_cut, &TOPIC, &device).is_err());
-        assert!(RecoveryState::decode(&crate::provenance::LateMarks::default().encode(), &TOPIC, &device).is_err());
+        // Phase 1 never shipped: the old envelope is unsupported even with an empty ledger.
+        let legacy = postcard::to_allocvec(&("riftpipe-late-v1", Vec::<()>::new())).unwrap();
+        assert!(RecoveryState::decode(&legacy, &TOPIC, &device).is_err());
     }
 }
 
