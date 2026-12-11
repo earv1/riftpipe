@@ -1168,6 +1168,8 @@ impl TreePeer {
     }
 
     fn load_recovery(&self, dir: &Path) -> std::io::Result<RecoveryState> {
+        #[cfg(test)]
+        self.text.journal_loads.set(self.text.journal_loads.get() + 1);
         recovery::load(&self.records_dir(dir), self.board.unwrap_or_default(), self.device_id().unwrap_or_default())
     }
 
@@ -1928,20 +1930,37 @@ impl TreePeer {
     }
 
     fn retry_or_observe_text(&mut self, dir: &Path, path: &str, startup: bool) -> Vec<SyncMsg> {
-        // Do not share a mutable journal snapshot across paths: an unsuccessful
-        // transition may have changed the in-memory value or ambiguously replaced disk.
         let Ok(mut state) = self.text_state(dir) else { return Vec::new() };
-        let result = if self.text_busy(path) {
-            self.retry_text(dir, path, &mut state)
-        } else {
-            self.text.follow_up.remove(path);
-            self.observe_text(dir, path, &mut state, startup, false).map(|(msgs, _)| msgs)
-        };
-        match result {
+        match self.retry_or_observe_text_with_state(dir, path, startup, &mut state) {
             Ok(msgs) => msgs,
             Err(e) => {
                 self.block_text(path, e);
                 Vec::new()
+            }
+        }
+    }
+
+    fn retry_or_observe_text_with_state(
+        &mut self, dir: &Path, path: &str, startup: bool, state: &mut RecoveryState,
+    ) -> std::io::Result<Vec<SyncMsg>> {
+        if self.text_busy(path) {
+            self.retry_text(dir, path, state)
+        } else {
+            self.text.follow_up.remove(path);
+            self.observe_text(dir, path, state, startup, false).map(|(msgs, _)| msgs)
+        }
+    }
+
+    fn seed_text(&mut self, dir: &Path, path: &str, journal: &mut Option<RecoveryState>) {
+        if journal.is_none() {
+            *journal = self.text_state(dir).ok();
+        }
+        if let Some(state) = journal {
+            if let Err(e) = self.retry_or_observe_text_with_state(dir, path, true, state) {
+                // A failed transition may leave the snapshot ahead of disk, or the replace
+                // may have landed despite the error. Reload both journal and holds next time.
+                *journal = None;
+                self.block_text(path, e);
             }
         }
     }
@@ -2480,13 +2499,16 @@ impl TreePeer {
     /// produced messages are discarded — the handshake (link) or the
     /// `NeighborUp` catch-up (mesh) does the actual transfer.
     pub(crate) fn seed(&mut self, dir: &Path) {
-        let text_available = self.text_state(dir).is_ok();
+        // `text_state` checks the journal and holds under the exclusive namespace lock.
+        // This scan is synchronous: only its confirmed transitions can change them.
+        let mut journal = self.text_state(dir).ok();
+        let text_available = journal.is_some();
         let reserved = self.text.reserved.clone();
         if text_available {
             for path in &reserved {
-                self.retry_or_observe_text(dir, path, true);
+                self.seed_text(dir, path, &mut journal);
                 if self.text.follow_up.contains(path) {
-                    self.retry_or_observe_text(dir, path, true);
+                    self.seed_text(dir, path, &mut journal);
                 }
             }
         }
@@ -2508,7 +2530,7 @@ impl TreePeer {
             if is_text_path(&rel) {
                 recs.remove(&rel);
                 if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
-                    self.retry_or_observe_text(dir, &rel, true);
+                    self.seed_text(dir, &rel, &mut journal);
                 }
                 continue;
             }
@@ -2546,7 +2568,7 @@ impl TreePeer {
             }
             if is_text_path(&rel) {
                 if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
-                    self.retry_or_observe_text(dir, &rel, true);
+                    self.seed_text(dir, &rel, &mut journal);
                 }
                 continue;
             }
@@ -2858,6 +2880,48 @@ mod tests {
             assert!(p.detect_missing(&d).is_empty());
             assert_eq!(p.stat_checks(), 3 * n as u64, "the full check stats every file");
             std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn recovery_native_clean_startup_reuses_journal_and_idle_ticks_do_not_read_it() {
+        let d = ticket_board("clean-startup", 10);
+        let mut peer = TreePeer::new();
+        peer.seed(&d);
+        drop(peer);
+
+        let mut restarted = TreePeer::new();
+        restarted.seed(&d);
+        let startup_reads = restarted.text.journal_loads.get();
+        assert_eq!(restarted.text.checkout_writes, 0, "an unchanged restart must not project checkouts");
+        for _ in 0..30 {
+            assert!(restarted.retry_revokes(&d).is_empty());
+            assert!(restarted.periodic(&d).is_empty());
+        }
+        assert_eq!(restarted.text.journal_loads.get(), startup_reads, "idle ticks must not load recovery state");
+        assert_eq!(startup_reads, 1, "one checked journal read covers the locked startup scan");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_native_startup_reloads_journal_after_failed_plan() {
+        for barrier in [Barrier::WriteIntent, Barrier::Planned] {
+            let d = dir(&format!("failed-startup-plan-{barrier:?}"));
+            std::fs::write(d.join("a.md"), "held text\n").unwrap();
+            std::fs::write(d.join("b.md"), "independent text\n").unwrap();
+            let mut peer = TreePeer::new();
+            let mut journal = Some(peer.text_state(&d).unwrap());
+            peer.text.faults.insert(("a.md".into(), barrier));
+
+            peer.seed_text(&d, "a.md", &mut journal);
+            assert!(journal.is_none(), "a failed plan invalidates the cache");
+            peer.seed_text(&d, "b.md", &mut journal);
+            let confirmed = journal.as_ref().expect("the independent checkout committed");
+            assert_eq!(peer.text.journal_loads.get(), 2);
+            assert_eq!(confirmed.text_intents().contains_key("a.md"), barrier == Barrier::Planned);
+            assert!(text_origin(&peer.full_state(), "b.md").is_some());
+            assert!(text_origin(&peer.full_state(), "a.md").is_none());
+            std::fs::remove_dir_all(d).unwrap();
         }
     }
 

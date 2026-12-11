@@ -409,6 +409,10 @@ pub(super) struct TextRecovery {
     pub(super) confirmed_deletes: HashSet<String>,
     pub(super) releases: u64,
     #[cfg(test)]
+    pub(super) journal_loads: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) checkout_writes: usize,
+    #[cfg(test)]
     pub(super) faults: HashSet<(String, Barrier)>,
     #[cfg(test)]
     pub(super) save_after_projection_hold: Option<String>,
@@ -588,6 +592,10 @@ impl TextRecovery {
                         continue;
                     }
                     stage.project()?;
+                    #[cfg(test)]
+                    {
+                        self.checkout_writes += 1;
+                    }
                     self.checkpoint(path, Barrier::Projected)?;
                 }
                 TextEffect::MarkVisible => {
