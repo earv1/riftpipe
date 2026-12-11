@@ -30,15 +30,23 @@ pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
 #[derive(Default)]
 struct Work {
     retry: BTreeSet<String>,
+    awaiting_compensator: BTreeSet<String>,
     cursor: Option<String>,
 }
 
 enum Delivery {
     Text(Change),
+    WakeCompensator,
     Ordinary {
         change: Option<Change>,
         record: Option<(String, Option<DurablePath>)>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PathOutcome {
+    Saved(bool),
+    AwaitingCompensator,
 }
 
 pub(super) struct MeshText {
@@ -103,7 +111,7 @@ impl MeshText {
         path: &str,
         input: TextInput,
         notify: &mut Vec<Delivery>,
-    ) -> Result<bool, JsValue> {
+    ) -> Result<PathOutcome, JsValue> {
         let device = self.au.borrow().my_id();
         let writer = self.sy.borrow().agent().to_owned();
         let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
@@ -118,7 +126,7 @@ impl MeshText {
             .resume_text_locked(device, &writer, path, input, self.lease(), &self.rebirths)
             .await;
         if self.session.strong_count() == 0 {
-            return Ok(!remove || removed);
+            return Ok(PathOutcome::Saved(!remove || removed));
         }
         let (
             record,
@@ -158,7 +166,7 @@ impl MeshText {
             } => {
                 if pending {
                     self.work.borrow_mut().retry.insert(path.to_owned());
-                    return Ok(saved);
+                    return Ok(PathOutcome::Saved(saved));
                 }
                 (
                     record,
@@ -169,6 +177,15 @@ impl MeshText {
                     !local,
                     false,
                 )
+            }
+            TextOutcome::AwaitingCompensator => {
+                let mut work = self.work.borrow_mut();
+                work.retry.insert(path.to_owned());
+                // Wake once while a path is held so waiting tabs don't wake one another repeatedly.
+                if work.awaiting_compensator.insert(path.to_owned()) {
+                    notify.push(Delivery::WakeCompensator);
+                }
+                return Ok(PathOutcome::AwaitingCompensator);
             }
             TextOutcome::Blocked(e) => {
                 self.work.borrow_mut().retry.insert(path.to_owned());
@@ -196,11 +213,18 @@ impl MeshText {
             // These counters came from decoding against the exact checked record.
             self.sy.borrow_mut().copy_text_resync(path, &progress);
         }
-        self.work.borrow_mut().retry.remove(path);
+        {
+            let mut work = self.work.borrow_mut();
+            work.retry.remove(path);
+            work.awaiting_compensator.remove(path);
+        }
         if scan_after_metadata {
             // The metadata is durable and imported. Only now may we interpret
             // a file that survived or appeared while that intent was pending.
-            Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
+            let rescanned = Box::pin(self.path_locked(lock, path, TextInput::Scan, notify)).await?;
+            if rescanned == PathOutcome::AwaitingCompensator {
+                return Ok(rescanned);
+            }
         }
         if changed_record && reflect_sibling {
             if let Some(change) = self.sy.borrow().current_path_write(path).change {
@@ -220,7 +244,7 @@ impl MeshText {
         for msg in replies {
             self.sign(Scope::Swarm, msg, &|p| p != path);
         }
-        Ok(saved)
+        Ok(PathOutcome::Saved(saved))
     }
 
     fn notify(&self, deliveries: Vec<Delivery>) {
@@ -230,6 +254,7 @@ impl MeshText {
             }
             match delivery {
                 Delivery::Text(change) => (self.on_merged)(change),
+                Delivery::WakeCompensator => recovery::wake_siblings(self.topic),
                 Delivery::Ordinary { change, record } => {
                     if let Some(change) = change {
                         (self.on_merged)(change);
@@ -251,7 +276,7 @@ impl MeshText {
         input: TextInput,
         released: Accepted,
         notify: &mut Vec<Delivery>,
-    ) -> Result<bool, JsValue> {
+    ) -> Result<PathOutcome, JsValue> {
         // Refresh released these messages, but the app snapshot still describes
         // the checkout before any of them are applied.
         let saved = self.path_locked(lock, path, input, notify).await;
@@ -296,13 +321,17 @@ impl MeshText {
             }
             Err(e) => Err(e),
         };
-        if saved.is_ok() {
-            recovery::wake_siblings(self.topic);
+        match saved {
+            Ok(PathOutcome::Saved(saved)) => {
+                recovery::wake_siblings(self.topic);
+                Ok(saved)
+            }
+            Ok(PathOutcome::AwaitingCompensator) => Err(storage_error(recovery::AWAITING_COMPENSATOR)),
+            Err(e) => {
+                warn(&e);
+                Err(storage_error("Unable to save text safely. Check browser storage and retry."))
+            }
         }
-        saved.map_err(|e| {
-            warn(&e);
-            storage_error("Unable to save text safely. Check browser storage and retry.")
-        })
     }
 
     fn receive(&self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool, notify: &mut Vec<Delivery>) {
@@ -1219,7 +1248,7 @@ mod tests {
                 apply: vec![incoming],
                 ..Accepted::default()
             };
-            assert!(
+            assert_eq!(
                 lane.produce_locked(
                     &lock,
                     CARD,
@@ -1227,7 +1256,8 @@ mod tests {
                     released,
                     &mut Vec::new()
                 )
-                .await?
+                .await?,
+                PathOutcome::Saved(true),
             );
             Ok(())
         })
@@ -1276,6 +1306,32 @@ mod tests {
         })
         .await
         .unwrap();
+        let other = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("sibling"));
+        let (result, deliveries, pending, repeated, repeated_deliveries) = with_recovery_lock(topic, {
+            let lane = other.lane.clone();
+            move |lock| async move {
+                let mut deliveries = Vec::new();
+                let result = lane.path_locked(&lock, CARD, TextInput::Retry, &mut deliveries).await;
+                let pending = lock.load_or_new(device).await?.text_intents().contains_key(CARD);
+                let mut repeated_deliveries = Vec::new();
+                let repeated = lane.path_locked(&lock, CARD, TextInput::Retry, &mut repeated_deliveries).await;
+                Ok((result, deliveries, pending, repeated, repeated_deliveries))
+            }
+        }).await.unwrap();
+        assert!(matches!(deliveries.as_slice(), [Delivery::WakeCompensator]),
+            "blocked redo must schedule a sibling wake");
+        assert_eq!(result.unwrap(), PathOutcome::AwaitingCompensator);
+        assert!(pending, "waiting must preserve the original journal intent");
+        assert_eq!(repeated.unwrap(), PathOutcome::AwaitingCompensator);
+        assert!(repeated_deliveries.is_empty(), "waiting tabs must not wake each other in a loop");
+        let (send, wake) = futures_channel::oneshot::channel();
+        let mut send = Some(send);
+        let _listener = recovery::WakeListener::new(topic, move || {
+            if let Some(send) = send.take() { let _ = send.send(()); }
+        }).unwrap();
+        other.lane.notify(deliveries);
+        wake.await.unwrap();
+        assert!(!other.drain().iter().any(contains_card));
         tab.lane.clone().retry().await;
         let mut sent_text = false;
         for msg in tab.drain() {

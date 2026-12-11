@@ -240,20 +240,17 @@ impl RecoveryLock {
                         )
                     };
                     let output = change(old)?;
-                    if write {
-                        let state = output
-                            .0
-                            .as_ref()
-                            .ok_or_else(|| error("no updated recovery value"))?;
+                    if let (true, Some(state)) = (write, output.0.as_ref()) {
                         let bytes = state.encode();
                         RecoveryState::decode(&bytes, &topic, &device).map_err(|e| error(&e))?;
                         store.put_with_key(&Uint8Array::from(bytes.as_slice()), &key)?;
                     }
                     Ok(output)
                 })();
+                let wrote = write && evaluated.as_ref().is_ok_and(|(state, _)| state.is_some());
                 let failed = evaluated.is_err();
                 result.replace(Some(evaluated));
-                if failed || (write && fail_next_write(&topic)) {
+                if failed || (wrote && fail_next_write(&topic)) {
                     let _ = tx.abort();
                 }
             }
@@ -331,8 +328,11 @@ pub(crate) enum TextOutcome {
         saved: bool,
         pending: bool,
     },
+    AwaitingCompensator,
     Blocked(String),
 }
+
+pub(crate) const AWAITING_COMPENSATOR: &str = "Text recovery is waiting for the tab handling a device removal.";
 
 fn new_id() -> [u8; 16] {
     generate_secret()[..16].try_into().expect("16-byte ID")
@@ -420,11 +420,11 @@ impl RecoveryLock {
                 .resume_intent(device, writer, path, Some(lease), rebirths)
                 .await?
             {
-                if local {
-                    return Box::pin(self.run_text(device, writer, path, input, lease, rebirths))
-                        .await;
-                }
                 if let TextOutcome::Committed { resync, .. } = &mut committed {
+                    if local {
+                        return Box::pin(self.run_text(device, writer, path, input, lease, rebirths))
+                            .await;
+                    }
                     *resync = true;
                 }
                 return Ok(committed);
@@ -684,8 +684,12 @@ impl RecoveryLock {
         if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
             // Retire the proven installation before journaling the checked absence
             // at its installed base. No app save can interleave under this lock.
-            self.resume_intent(device, writer, path, Some(lease), rebirths)
-                .await?;
+            if let Some(TextOutcome::AwaitingCompensator) = self
+                .resume_intent(device, writer, path, Some(lease), rebirths)
+                .await?
+            {
+                return Ok(TextOutcome::AwaitingCompensator);
+            }
             let mut outcome =
                 Box::pin(self.run_text(device, writer, path, TextInput::Scan, lease, rebirths))
                     .await?;
@@ -853,8 +857,9 @@ impl RecoveryLock {
                     let record = found()?;
                     let writer = writer.to_owned();
                     let rebirths = rebirths.clone();
-                    let (record, reconciles) = self
-                        .update(device, move |s| {
+                    let (_, completion) = self
+                        .access(device, true, move |state| {
+                            let mut s = state.ok_or_else(|| error("missing recovery journal during finish"))?;
                             s.finish(&path_owned, id, rev, &record).map_err(error)?;
                             // Check cuts after crediting the exact redo. Keep the path reserved
                             // across crashes by committing a follow-up in the same IDB update.
@@ -875,17 +880,20 @@ impl RecoveryLock {
                                     .map_err(|e| error(&e))?;
                                 if let TextDraft::Planned(next) = draft {
                                     if !lease {
-                                        return Err(error(
-                                            "redo awaits the compensator for a newer revoke cut",
-                                        ));
+                                        // No put: retain the old intent and cuts together until
+                                        // a lease holder can reconcile in the same transaction.
+                                        return Ok((None, None));
                                     }
                                     s.plan(*next).map_err(error)?;
-                                    return Ok((record, true));
+                                    return Ok((Some(s), Some((record, true))));
                                 }
                             }
-                            Ok((record, false))
+                            Ok((Some(s), Some((record, false))))
                         })
                         .await?;
+                    let Some((record, reconciles)) = completion else {
+                        return Ok(Some(TextOutcome::AwaitingCompensator));
+                    };
                     checkpoint(self.topic, path, TextBarrier::Finish)?;
                     if reconciles {
                         continue;
