@@ -28,6 +28,7 @@ import {
   claimWithPasskey,
   linkWithPasskey,
   meshStatus as wasmMeshStatus,
+  meshCaughtUpTopic,
   meshStats as wasmMeshStats,
   secretGet,
   secretRemove,
@@ -62,6 +63,11 @@ export function onMeshStatus(cb: (s: MeshStatus) => void): void {
       /* ignore */
     }
   });
+}
+export { meshCaughtUpTopic };
+/** The lib fires this once the session has caught up with a peer and the merges have landed. */
+export function onMeshCaughtUp(cb: (topic: string) => void): void {
+  window.addEventListener("riftpipe:mesh-caught-up", (e) => cb((e as CustomEvent<string>).detail));
 }
 // The shared, live history store (Activity panel + per-card History) and the
 // pure history helpers (labels, relative time, describe, filters) it's built on.
@@ -145,6 +151,7 @@ export const auth = {
   claimWithPasskey: () => claimWithPasskey(),
   linkWithPasskey: () => linkWithPasskey(),
   meshStatus: () => meshStatus(),
+  meshCaughtUpTopic,
   // Whether this browser has a board secret (hosts a board of its own).
   hostsOwnBoard: () => hostsOwnBoard(),
   // Anti-entropy + outbound-queue counters (diagnostics; see the lib's `meshStats`).

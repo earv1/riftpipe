@@ -58,6 +58,8 @@ export interface Comment {
 export interface Board {
   title: string;
   columns: string[];
+  /** Whether the columns came from board.md, not the fallback for an absent file. */
+  hasBoardMd: boolean;
   /** The board's GitHub repo (`owner/name`, from board.md's `repo:` line), or null. */
   repo: string | null;
   cards: Card[];
@@ -87,6 +89,7 @@ export interface CardDetail extends Card {
   attachments: Attachment[];
 }
 
+// Keep in sync with write_board_md_if_absent in src/boards/meta.rs.
 export const DEFAULT_COLUMNS = ["Todo", "Doing", "Done"];
 
 /** The board's Done column: the one named "Done" (any case), else the last; undefined when the

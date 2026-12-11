@@ -420,8 +420,15 @@ struct WriteQueue {
     pending: std::collections::BTreeMap<([u8; 32], String), PendingWrite>,
     /// The entry being written right now (already popped from `pending`).
     in_flight: Option<([u8; 32], String)>,
+    on_settled: std::collections::HashMap<[u8; 32], Settle>,
     draining: bool,
 }
+struct Settle {
+    /// Each path can have both a queued and an in-flight entry.
+    remaining: std::collections::BTreeMap<String, u8>,
+    after: Box<dyn FnOnce()>,
+}
+
 thread_local! {
     static WRITES: RefCell<WriteQueue> = RefCell::new(WriteQueue::default());
 }
@@ -540,6 +547,28 @@ pub(crate) fn queue_local_record(topic: [u8; 32], rec: &DurablePath, written: &[
     });
 }
 
+/// Wait for writes already queued for this topic, not future writes. A newer digest can
+/// replace the callback and take a fresh snapshot without accumulating callbacks.
+pub(crate) fn after_pending_writes(topic: [u8; 32], after: impl FnOnce() + 'static) {
+    let immediate = WRITES.with(|q| {
+        let mut q = q.borrow_mut();
+        let mut remaining = std::collections::BTreeMap::new();
+        for (_, path) in q.pending.keys().chain(q.in_flight.iter()).filter(|(t, _)| *t == topic) {
+            *remaining.entry(path.clone()).or_default() += 1;
+        }
+        if remaining.is_empty() {
+            q.on_settled.remove(&topic);
+            Some(after)
+        } else {
+            q.on_settled.insert(topic, Settle { remaining, after: Box::new(after) });
+            None
+        }
+    });
+    if let Some(after) = immediate {
+        after();
+    }
+}
+
 /// Drain [`WRITES`] one entry at a time until it's empty: file op, then record op.
 async fn drain_writes() {
     loop {
@@ -589,6 +618,21 @@ async fn drain_writes() {
                 }
             }
             None => {}
+        }
+        let settled = WRITES.with(|q| {
+            let mut q = q.borrow_mut();
+            q.in_flight = None;
+            let settle = q.on_settled.get_mut(&topic)?;
+            if let Some(count) = settle.remaining.get_mut(&path) {
+                *count -= 1;
+                if *count == 0 {
+                    settle.remaining.remove(&path);
+                }
+            }
+            settle.remaining.is_empty().then(|| q.on_settled.remove(&topic).unwrap().after)
+        });
+        if let Some(after) = settled {
+            after();
         }
     }
 }

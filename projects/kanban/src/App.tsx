@@ -14,6 +14,8 @@ import {
   auth,
   meshStatus,
   onMeshStatus,
+  meshCaughtUpTopic,
+  onMeshCaughtUp,
   historyEvents,
   historyNow,
   startHistory,
@@ -29,7 +31,9 @@ import {
   loadBoard,
   patchBoard,
   cardsToReread,
+  boardColumnsReady,
   type LoadedBoard,
+  type LoadedColumns,
   type ProjectBoard,
   boardName,
   backfillBoardName,
@@ -248,8 +252,9 @@ export function App() {
     cards: ProjCard[];
     leftovers: { project: string; id: string }[];
     archived: number;
+    liveColumns: LoadedColumns | null;
     loaded: boolean;
-  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, loaded: false });
+  }>({ title: "", columns: [], colsOf: {}, repoOf: {}, cards: [], leftovers: [], archived: 0, liveColumns: null, loaded: false });
 
   const [open, setOpen] = createSignal<CardRef | null>(null);
   /** `open()`, changing only when another card (or none) is open: the key of the card view. */
@@ -478,6 +483,13 @@ export function App() {
     return e ? boardFingerprint(e.topic) : null;
   };
   const liveName = () => { const lv = liveBoard(); return lv ? projectTitle(lv.slug) : ""; };
+  // Paint early cards with fallback columns, but wait until we have the real columns or
+  // catch-up has confirmed that this legacy board can use its defaults.
+  const columnsSynced = () => {
+    const lv = liveBoard();
+    return liveReady() && lv !== null
+      && boardColumnsReady(board.liveColumns, lv.topic, wsMode || bySlug(boardList(), lv.slug)?.hosted === true);
+  };
   // The board search's box (both views; its text is the view filter's query). `/` focuses it, Esc clears it.
   let boardSearchInput: HTMLInputElement | undefined;
 
@@ -488,26 +500,28 @@ export function App() {
   // the tree with no link would mint a board secret.
   /** What one reload read: the boards to show (the live one, or every one in the All view), the
    *  live board's name, and (board view) the live board as `patchBoard` patches it. */
-  type Reloaded = { boards: ProjectBoard[]; live: LoadedBoard | null; name: string | null };
+  type Reloaded = { boards: ProjectBoard[]; live: LoadedBoard | null; name: string | null; caughtUp: boolean };
   const reload = boardReload<[{ slug: string; topic: string }, View], Reloaded>({
     scope: () => {
       const lv = liveBoard();
-      return lv === null ? null : [lv, view()];
+      return lv === null || !liveReady() ? null : [lv, view()];
     },
     load: async ([lv, v]) => {
-      const live = v.kind === "all" ? null : await loadBoard(lv.slug);
+      // Only a load that starts after catch-up can confirm board.md is still absent.
+      const caughtUp = !wsMode && meshCaughtUpTopic() === lv.topic;
+      const [live, name] = await Promise.all([v.kind === "all" ? null : loadBoard(lv.slug), boardName(lv.slug)]);
       const boards = live === null
         ? await getAllBoards(wsMode ? [{ slug: lv.slug, title: lv.slug }] : projects())
         : [{ project: lv.slug, ...live.board }];
-      return { boards, live, name: await boardName(lv.slug) };
+      return { boards, live, name, caughtUp };
     },
     patch: async ([lv], prev, paths) => {
       const ids = prev.live === null ? null : cardsToReread(prev.live, paths);
       if (prev.live === null || ids === null) return null;
       const live = await patchBoard(lv.slug, prev.live, ids);
-      return { boards: [{ project: lv.slug, ...live.board }], live, name: prev.name };
+      return { ...prev, boards: [{ project: lv.slug, ...live.board }], live };
     },
-    paint: async ([lv, v], { boards, name }) => {
+    paint: async ([lv, v], { boards, name, caughtUp }) => {
       setBoard("title", v.kind === "all" ? "All boards" : name ?? boards[0]?.title ?? lv.slug);
       setBoard("columns", reconcile(unionColumns(boards)));
       setBoard("colsOf", reconcile(Object.fromEntries(boards.map((b) => [b.project, b.columns]))));
@@ -521,6 +535,7 @@ export function App() {
       );
       setBoard("leftovers", reconcile(boards.filter((b) => b.project === lv.slug).flatMap((b) => b.leftovers.map((id) => ({ project: b.project, id })))));
       setBoard("archived", v.kind === "board" ? (boards[0]?.archived ?? 0) : 0);
+      setBoard("liveColumns", { topic: lv.topic, hasBoardMd: boards.find((b) => b.project === lv.slug)?.hasBoardMd ?? false, caughtUp });
       setBoard("loaded", true);
       // The tiles' staleness reads the history store: start it once a board has painted (not
       // before one is live: reading the log would open a tree).
@@ -619,7 +634,7 @@ export function App() {
     await flushPendingEdits();
     let res = { connected: false, hostTicket: null as string | null };
     try {
-      res = await connectPeer(link);
+      res = await measured("open:connect", () => connectPeer(link));
     } catch (_e) {
       // no peer / signaling unavailable — runs fine solo
     }
@@ -650,6 +665,7 @@ export function App() {
     const entry = bySlug(loadList(secretKV()), slug);
     if (!entry) return;
     setNeedFirstBoard(false);
+    setLiveReady(false);
     setLiveBoard({ slug, topic: entry.topic });
     const res = await connect(link);
     if (!isCurrentRoute(route)) return;
@@ -665,7 +681,7 @@ export function App() {
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
-    await refresh();
+    await measured("open:reload", refresh);
   };
 
   /** `?b=<slug>` (or the All view, unless this is a fingerprint card link), replacing this
@@ -776,11 +792,11 @@ export function App() {
     if (latestLink && latestLink !== link) void updateBoards((l) => updateEntry(l, slug, { link: latestLink }));
     setNeedFirstBoard(false);
     setBoardLinkNotice(null);
-    try { await initBoard(slug, name); } catch (e) { console.warn("couldn't write the new board's name:", e); }
+    try { await measured("open:initBoard", () => initBoard(slug, name)); } catch (e) { console.warn("couldn't write the new board's name:", e); }
     setLiveReady(true);
     setMesh(meshStatus());
     void refreshQuarantine();
-    await refresh();
+    await measured("open:reload", refresh);
     return null;
   });
 
@@ -963,7 +979,7 @@ export function App() {
       await refresh();
       return;
     }
-    const start = await resolveStart(route, fp.kind === "valid" ? fp.value : null);
+    const start = await measured("open:route", () => resolveStart(route, fp.kind === "valid" ? fp.value : null));
     if (!isCurrentRoute(route) || start === "blocked") return;
     if (start === "host") return openOwnBoard(route);
     if (start === null) {
@@ -1024,9 +1040,13 @@ export function App() {
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);
+    onMeshCaughtUp((topic) => {
+      const lv = liveBoard();
+      if (liveReady() && lv?.topic === topic && !columnsSynced()) void refresh();
+    });
 
     void (async () => {
-      await ready();
+      await measured("open:ready", ready);
       migrateList(localStorage, secretKV());
       setBoardList(loadList(secretKV()));
       setMyId(auth.deviceId());
@@ -1202,7 +1222,7 @@ export function App() {
 
   // Drop a card into a column: move it (and append to the bottom of that column).
   const moveToColumn = async (key: string, col: string) => {
-    if (readOnly()) return;
+    if (readOnly() || !columnsSynced()) return;
     const card = board.cards.find((c) => c.key === key);
     if (!card || card.readonly || (card.column === col && card.lostColumn === undefined)) return;
     if (!(board.colsOf[card.project] ?? []).includes(col)) {
@@ -1273,7 +1293,8 @@ export function App() {
 
   // ── Column edits (`columnEdit.ts`, written to board.md like the CLI writes it) ──
   /** Columns can be edited: the board view of a live board this device may write, not the archive page. */
-  const canEditColumns = () => view().kind === "board" && liveBoard() !== null && !readOnly() && !noAccess() && !archiveShown();
+  const canEditColumns = () => view().kind === "board" && columnsSynced() && board.liveColumns?.hasBoardMd === true
+    && !readOnly() && !noAccess() && !archiveShown();
   /** Run column edit `op` on the live board; its error (a taken name, a column that still holds cards) is shown. */
   const editColumns = async (op: (slug: string) => Promise<unknown>) => {
     const lv = liveBoard();
@@ -1647,6 +1668,9 @@ export function App() {
       <Show when={noAccess()}>
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
+      <Show when={liveReady() && board.liveColumns?.topic === liveBoard()?.topic && !columnsSynced() && !noAccess()}>
+        <p class="board-columns-syncing" role="status">Connect to the board's host to add cards</p>
+      </Show>
       <Show when={boardLinkNotice()}>
         {(notice) => (
           <div class="missing-board" role="status">
@@ -1825,7 +1849,7 @@ export function App() {
                   if (movedCol !== col) moveColumnTo(movedCol, board.columns.indexOf(col));
                   return;
                 }
-                if (readOnly()) return;
+                if (readOnly() || !columnsSynced()) return;
                 const key = e.dataTransfer?.getData("text/plain") || draggedId();
                 setDragOverCol(null);
                 setDraggedId(null);
@@ -2005,7 +2029,7 @@ export function App() {
                   )}
                 </For>
               </div>
-              <Show when={!readOnly() && liveBoard() !== null}>
+              <Show when={!readOnly() && columnsSynced() && (board.colsOf[liveBoard()?.slug ?? ""] ?? []).includes(col)}>
                 <AddCard
                   col={col}
                   project={view().kind === "all" ? null : project()}
@@ -2073,6 +2097,7 @@ export function App() {
 
 function AddCard(props: { col: string; project: string | null; choices: () => ProjectInfo[] }) {
   const [text, setText] = createSignal("");
+  const [error, setError] = createSignal("");
   const [pick, setPick] = createSignal(""); // "" = not chosen yet; else "p:<slug>"
   // A picked project that no longer has this column (its board.md changed) is un-picked.
   createEffect(() => {
@@ -2097,11 +2122,12 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
     // row.toml and logs the event, and a title typed in that time mustn't be wiped. On a failure
     // the title comes back, unless something new was typed.
     setText("");
+    setError("");
     try {
       await measured("add:total", () => addCard(t, props.col, title));
     } catch (err) {
       if (text() === "") setText(title);
-      throw err;
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -2120,6 +2146,7 @@ function AddCard(props: { col: string; project: string | null; choices: () => Pr
         onInput={(e) => setText(e.currentTarget.value)}
       />
       <button type="submit">+</button>
+      <Show when={error()}><p class="form-error" role="alert">{error()}</p></Show>
     </form>
   );
 }

@@ -1,11 +1,13 @@
-// The CLI hosts a seeded board (`connect --accept NDIR`); a browser joins its
-// ticket. The CLI is killed, the browser edits during the gap (a new card + an
+// The CLI hosts a seeded board without board.md (`connect --accept NDIR`);
+// a browser joins, catches up, and can add to the default columns. The CLI
+// is then killed, the browser edits during the gap (a new card + an
 // edit of the seed card), and the CLI restarts on the same dir. It must come
 // back as the SAME board (same EndpointId, same secret), pull the browser's gap
 // edits onto disk, and live sync must resume (a CLI-side edit reaches the UI).
 // During the gap the browser and the CLI's disk also edit DIFFERENT fields of
 // the seed card's row.toml; both edits must survive (per-field merge).
-import { chromium } from "playwright";
+import assert from "node:assert/strict";
+import { launchBrowser } from "./boards.mjs";
 import { spawn } from "child_process";
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync, realpathSync, rmSync } from "fs";
 import { join } from "path";
@@ -64,7 +66,7 @@ async function startCli(tag) {
 }
 
 const seedCard = join(NDIR, "tickets", "tk_seed0001", "card.md");
-function gapCardOnDisk(title) {
+function hasCardOnDisk(title) {
   try {
     for (const t of readdirSync(join(NDIR, "tickets"))) {
       const p = join(NDIR, "tickets", t, "card.md");
@@ -74,24 +76,32 @@ function gapCardOnDisk(title) {
   return false;
 }
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 let code = 1;
 try {
   const r = rnd();
   mkdirSync(join(NDIR, "tickets", "tk_seed0001"), { recursive: true });
-  writeFileSync(join(NDIR, "board.md"), "# CLI Board\n\n- Todo\n- Doing\n- Done\n");
   writeFileSync(seedCard, "# seed-card\n");
   writeFileSync(join(NDIR, "tickets", "tk_seed0001", "row.toml"), 'column = "Todo"\ndone = false\nposition = 1\n');
 
   // Run 1: the CLI hosts; the browser joins its ticket.
   const run1 = await startCli("1");
   console.log("CLI run 1 hosts as", run1.id);
-  const page = await browser.newPage();
+  const page = await (await browser.newContext()).newPage();
   page.on("pageerror", (e) => console.log("pageerror:", e.message));
   await page.goto(base + "#" + run1.ticket, { waitUntil: "load" });
   await page.waitForSelector("text=seed-card", { timeout: 60000 });
   await waitStatus(page, "connected", 60e3);
   console.log("browser joined the CLI board and sees the seed card");
+  await page.waitForSelector('section[data-column="Todo"] .add-card input', { timeout: 20000 });
+  assert.ok(await page.evaluate(() => globalThis.riftpipe.meshCaughtUpTopic()), "the joiner caught up with the CLI");
+  assert.equal(await page.evaluate(async () => (await globalThis.riftpipe.readFile("board.md")) ?? null), null);
+  const legacy = `legacy-add-${r}`;
+  await addCard(page, legacy);
+  for (let i = 0; i < 100 && !hasCardOnDisk(legacy); i++) await sleep(200);
+  assert.ok(hasCardOnDisk(legacy), "adding to default columns syncs back to the CLI");
+  assert.ok(!existsSync(join(NDIR, "board.md")), "the legacy board still has no board.md");
+  console.log("✓ legacy CLI board: the joiner caught up and added a card without board.md");
 
   // Kill the host; the browser edits during the gap.
   const exited = new Promise((res) => cli.once("exit", res));
@@ -115,11 +125,11 @@ try {
 
   let landed = false;
   for (let i = 0; i < 450 && !landed; i++) { // 90s
-    landed = gapCardOnDisk(gap) && existsSync(seedCard) && readFileSync(seedCard, "utf8") === "# seed-edited-in-gap\n";
+    landed = hasCardOnDisk(gap) && existsSync(seedCard) && readFileSync(seedCard, "utf8") === "# seed-edited-in-gap\n";
     if (!landed) await sleep(200);
   }
   if (!landed) {
-    throw new Error(`restarted CLI never pulled the browser's gap edits (seed card: ${JSON.stringify(readFileSync(seedCard, "utf8"))}, gap card on disk: ${gapCardOnDisk(gap)})`);
+    throw new Error(`restarted CLI never pulled the browser's gap edits (seed card: ${JSON.stringify(readFileSync(seedCard, "utf8"))}, gap card on disk: ${hasCardOnDisk(gap)})`);
   }
   console.log("browser gap edits landed on the restarted CLI's disk");
 

@@ -9,7 +9,7 @@ use crate::boards::list::{
     boards_root, config_dir, fallback_slug, is_valid_slug, list_path, AddError, BoardEntry,
     BoardList, Role,
 };
-use crate::boards::meta::{clean_name, read_name, write_name_if_absent};
+use crate::boards::meta::{clean_name, read_name, write_board_md_if_absent, write_name_if_absent};
 use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
 use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE};
 use crate::sync::status::{read_sync_status, SyncStatus};
@@ -403,7 +403,9 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }
-    if let Err(e) = write_name_if_absent(&dir, &name) {
+    if let Err(e) = write_name_if_absent(&dir, &name).and_then(|_| {
+        write_board_md_if_absent(&dir, &read_name(&dir).unwrap_or(name))
+    }) {
         eprintln!("[riftpipe] boards: {e}");
         return 1;
     }
