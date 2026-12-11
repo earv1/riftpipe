@@ -59,6 +59,7 @@ pub(super) struct MeshText {
     work: RefCell<Work>,
     rebirths: SessionRebirths,
     host_hello: RefCell<Option<Rc<SyncMsg>>>,
+    host_hello_revision: Cell<u64>,
     catch_up_held: Cell<bool>,
     caught_up: Cell<bool>,
 }
@@ -80,6 +81,7 @@ mod retry_pause {
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     pub(in crate::gossip) enum RetryPause {
         Discovery,
+        BeforePath(String),
     }
 
     type RetryHook = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -112,6 +114,31 @@ mod retry_pause {
 #[cfg(test)]
 pub(super) use retry_pause::{pause_retry_at, RetryPause};
 
+#[derive(Default)]
+struct RetrySlice {
+    deliveries: Vec<Delivery>,
+    changed: bool,
+    // None means the hold status is unknown and the pass must stop.
+    held: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RetrySliceKind { Begin, Candidate }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RetryHoldRead { BeforeRefresh, Final }
+
+#[cfg(test)]
+thread_local! {
+    static RETRY_HOLD_FAULTS: RefCell<BTreeSet<([u8; 32], RetrySliceKind, RetryHoldRead)>> =
+        const { RefCell::new(BTreeSet::new()) };
+}
+
+#[cfg(test)]
+fn fault_retry_hold(topic: [u8; 32], kind: RetrySliceKind, read: RetryHoldRead) {
+    RETRY_HOLD_FAULTS.with(|faults| assert!(faults.borrow_mut().insert((topic, kind, read))));
+}
+
 fn warn(e: &JsValue) {
     web_sys::console::warn_1(
         &format!("riftpipe text recovery: {}", recovery::describe_error(e)).into(),
@@ -140,6 +167,7 @@ impl MeshText {
             work: RefCell::new(Work::default()),
             rebirths,
             host_hello: RefCell::new(None),
+            host_hello_revision: Cell::new(0),
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
         }
@@ -436,6 +464,16 @@ impl MeshText {
         Ok(blocked)
     }
 
+    async fn retry_holds_locked(
+        &self, lock: &RecoveryLock, _kind: RetrySliceKind, _read: RetryHoldRead,
+    ) -> Result<BTreeSet<String>, JsValue> {
+        #[cfg(test)]
+        if RETRY_HOLD_FAULTS.with(|faults| faults.borrow_mut().remove(&(self.topic, _kind, _read))) {
+            return Err(storage_error("injected maintenance hold read failure"));
+        }
+        self.blocked_locked(lock).await
+    }
+
     fn cached_text_paths(&self) -> impl Iterator<Item = String> {
         let sy = self.sy.borrow();
         let SyncMsg::Hello { versions, .. } = sy.hello() else {
@@ -612,6 +650,7 @@ impl MeshText {
         }
         let inventory = Rc::new(inventory);
         self.host_hello.replace(Some(inventory.clone()));
+        self.host_hello_revision.set(self.host_hello_revision.get().wrapping_add(1));
         self.set_catch_up_held(comparison.is_none());
         if self.is_current_host_hello(&inventory) && comparison.is_some_and(|cmp| self.sy.borrow().has_caught_up_to(cmp)) {
             self.confirm_after_pending_writes(inventory);
@@ -757,98 +796,172 @@ impl MeshText {
         Ok((ok, comparisons))
     }
 
-    pub(super) async fn retry(self: Rc<Self>) -> bool {
+    async fn retry_refresh_locked(
+        &self,
+        lock: &RecoveryLock,
+        kind: RetrySliceKind,
+    ) -> Result<(u64, BTreeSet<String>, Accepted), JsValue> {
         let owner = LaneOwner::Dispatcher;
-        if !owner.alive(&self) {
-            return false;
+        let generation = self.sy.borrow().generation();
+        // Trust installation can produce one-shot effects, including epoch
+        // replay. Fail before installing it if recovery holds cannot be read.
+        let blocked = self.retry_holds_locked(lock, kind, RetryHoldRead::BeforeRefresh).await?;
+        owner.check(self)?;
+        let (_, accepted) = update_trust_locked(
+            lock, self.topic, &self.au, &self.sy, TrustAction::Refresh, || owner.alive(self),
+        ).await?;
+        Ok((generation, blocked, accepted))
+    }
+
+    fn finish_retry_slice(
+        &self,
+        deliveries: Vec<Delivery>,
+        generation: u64,
+        blocked: BTreeSet<String>,
+        remaining: Option<&BTreeSet<String>>,
+    ) -> RetrySlice {
+        let released = remaining.is_some_and(|paths| blocked.difference(paths).next().is_some());
+        RetrySlice {
+            deliveries,
+            changed: released || self.sy.borrow().generation() != generation,
+            held: remaining.map(|paths| !paths.is_empty()),
         }
+    }
+
+    async fn retry_begin_locked(
+        &self, lock: &RecoveryLock, discovered: BTreeSet<String>,
+    ) -> Result<(Vec<String>, RetrySlice), JsValue> {
+        let owner = LaneOwner::Dispatcher;
+        owner.check(self)?;
+        let pin = self.pin_late_lease();
+        let kind = RetrySliceKind::Begin;
+        let (generation, blocked, accepted) = self.retry_refresh_locked(lock, kind).await?;
+        let mut deliveries = Vec::new();
+        if let Err(e) = self.apply_locked(lock, accepted, None, &mut deliveries, owner, pin.as_ref()).await {
+            warn(&e);
+            return Ok((Vec::new(), self.finish_retry_slice(deliveries, generation, blocked, None)));
+        }
+        if !owner.alive(self) { return Ok((Vec::new(), RetrySlice::default())); }
+        if let Err(e) = opfs::clear_recovery_record_temps(&self.topic).await { warn(&e); }
+        if !owner.alive(self) { return Ok((Vec::new(), RetrySlice::default())); }
+        let remaining = match self.retry_holds_locked(lock, kind, RetryHoldRead::Final).await {
+            Ok(paths) => paths,
+            Err(e) => {
+                warn(&e);
+                return Ok((Vec::new(), self.finish_retry_slice(deliveries, generation, blocked, None)));
+            }
+        };
+        if !owner.alive(self) { return Ok((Vec::new(), RetrySlice::default())); }
+        let slice = self.finish_retry_slice(deliveries, generation, blocked, Some(&remaining));
+        let mut paths = remaining;
+        paths.extend(discovered);
+        paths.extend(self.cached_text_paths());
+        const BATCH: usize = 8;
+        let cursor = self.work.borrow().cursor.clone();
+        let after = |p: &&String| cursor.as_ref().is_none_or(|c| *p > c);
+        let candidates = paths.iter().filter(after).chain(paths.iter().filter(|p| !after(p)))
+            .take(BATCH).cloned().collect();
+        Ok((candidates, slice))
+    }
+
+    async fn retry_path_locked(&self, lock: &RecoveryLock, path: String) -> Result<RetrySlice, JsValue> {
+        let owner = LaneOwner::Dispatcher;
+        owner.check(self)?;
+        let pin = self.pin_late_lease();
+        self.work.borrow_mut().cursor = Some(path.clone());
+        let kind = RetrySliceKind::Candidate;
+        let (generation, blocked, accepted) = self.retry_refresh_locked(lock, kind).await?;
+        let mut deliveries = Vec::new();
+        if let Err(e) = self.apply_locked(lock, accepted, None, &mut deliveries, owner, pin.as_ref()).await {
+            warn(&e);
+            return Ok(self.finish_retry_slice(deliveries, generation, blocked, None));
+        }
+        if !owner.alive(self) { return Ok(RetrySlice::default()); }
+        if let Err(e) = self.path_locked(lock, &path, TextInput::Retry, &mut deliveries, owner, pin.as_ref()).await {
+            warn(&e);
+        }
+        if !owner.alive(self) { return Ok(RetrySlice::default()); }
+        let remaining = match self.retry_holds_locked(lock, kind, RetryHoldRead::Final).await {
+            Ok(paths) => Some(paths),
+            Err(e) => { warn(&e); None }
+        };
+        Ok(self.finish_retry_slice(deliveries, generation, blocked, remaining.as_ref()))
+    }
+
+    fn deliver_retry_slice(&self, slice: RetrySlice, changed: &mut bool) -> Option<bool> {
+        if !self.dispatcher_alive() { return None; }
+        *changed |= slice.changed;
+        mark_claimed_if_due(&self.au, self.topic);
+        self.notify(LaneOwner::Dispatcher, slice.deliveries);
+        slice.held
+    }
+
+    async fn recheck_released_catch_up(self: &Rc<Self>) {
+        let inventory = self.host_hello.borrow().clone();
+        if let Some(inventory) = inventory {
+            self.confirm_after_pending_writes(inventory);
+            return;
+        }
+        // Clearing the hint is not confirmation. Check the holds again because
+        // another foreground apply can run between the last slice and here.
+        let revision = self.host_hello_revision.get();
+        let lane = self.clone();
+        let clear = with_recovery_lock(self.topic, move |lock| async move {
+            LaneOwner::Dispatcher.check(&lane)?;
+            Ok(lane.blocked_locked(&lock).await?.is_empty())
+        }).await;
+        match clear {
+            Ok(true) if self.dispatcher_alive() && self.host_hello_revision.get() == revision => {
+                self.set_catch_up_held(false);
+            }
+            Err(e) if self.dispatcher_alive() => warn(&e),
+            _ => {}
+        }
+    }
+
+    pub(super) async fn retry(self: Rc<Self>) -> bool {
+        if !self.dispatcher_alive() { return false; }
         // Directory discovery is a hint. Neither a partial listing nor a failed
         // read there decides whether a known record or file is missing.
         #[cfg(test)]
         retry_pause::wait_at(self.topic, RetryPause::Discovery).await;
-        if !owner.alive(&self) { return false; }
-        let discovered = opfs::recovery_text_paths(self.topic)
-            .await
-            .unwrap_or_else(|e| {
-                warn(&e);
-                BTreeSet::new()
-            });
-        if !owner.alive(&self) { return false; }
-        let this = self.clone();
-        let result = with_recovery_lock(self.topic, move |lock| async move {
-            if !owner.alive(&this) {
-                return Ok((Vec::new(), false, true));
-            }
-            let pin = this.pin_late_lease();
-            let (_, acc) = update_trust_locked(
-                &lock,
-                this.topic,
-                &this.au,
-                &this.sy,
-                TrustAction::Refresh,
-                || owner.alive(&this),
-            )
-            .await?;
-            if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
-            if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
-                warn(&e);
-            }
-            let prev = this.sy.borrow().generation();
-            let mut notify = Vec::new();
-            this.apply_locked(&lock, acc, None, &mut notify, owner, pin.as_ref()).await?;
-            if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
-            let mut paths = this.blocked_locked(&lock).await?;
-            let blocked = paths.clone();
-            paths.extend(discovered);
-            paths.extend(this.cached_text_paths());
-            const BATCH: usize = 8;
-            let cursor = this.work.borrow().cursor.clone();
-            let after = |p: &&String| cursor.as_ref().is_none_or(|c| *p > c);
-            for path in paths
-                .iter()
-                .filter(after)
-                .chain(paths.iter().filter(|p| !after(p)))
-                .take(BATCH)
-            {
-                if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
-                if let Err(e) = this
-                    .path_locked(&lock, path, TextInput::Retry, &mut notify, owner, pin.as_ref())
-                    .await
-                {
-                    warn(&e);
-                }
-                if !owner.alive(&this) { return Ok((Vec::new(), false, true)); }
-                this.work.borrow_mut().cursor = Some(path.clone());
-            }
-            let remaining = this.blocked_locked(&lock).await?;
-            let released = blocked.difference(&remaining).next().is_some();
-            Ok((notify, released || this.sy.borrow().generation() != prev, !remaining.is_empty()))
-        })
-        .await;
-        if !owner.alive(&self) { return false; }
-        match result {
-            Ok((notify, changed, held)) => {
-                mark_claimed_if_due(&self.au, self.topic);
-                self.notify(owner, notify);
-                if !owner.alive(&self) { return false; }
-                if !held && !self.caught_up() && (changed || self.catch_up_held()) {
-                    let inventory = self.host_hello.borrow().clone();
-                    if let Some(inventory) = inventory {
-                        self.confirm_after_pending_writes(inventory);
-                    } else {
-                        self.set_catch_up_held(false);
-                    }
-                }
-                if changed && owner.alive(&self) {
-                    recovery::wake_siblings(self.topic);
-                }
-                changed && owner.alive(&self)
-            }
-            Err(e) => {
-                warn(&e);
-                false
-            }
+        if !self.dispatcher_alive() { return false; }
+        let discovered = opfs::recovery_text_paths(self.topic).await.unwrap_or_else(|e| {
+            warn(&e);
+            BTreeSet::new()
+        });
+        if !self.dispatcher_alive() { return false; }
+        let lane = self.clone();
+        let (candidates, begin) = match with_recovery_lock(self.topic, move |lock| async move {
+            lane.retry_begin_locked(&lock, discovered).await
+        }).await {
+            Ok(result) => result,
+            Err(e) => { if self.dispatcher_alive() { warn(&e); } return false; }
+        };
+        let mut changed = false;
+        let mut held = self.deliver_retry_slice(begin, &mut changed);
+        for path in candidates {
+            if held.is_none() || !self.dispatcher_alive() { break; }
+            TimeoutFuture::new(0).await;
+            #[cfg(test)]
+            retry_pause::wait_at(self.topic, RetryPause::BeforePath(path.clone())).await;
+            if !self.dispatcher_alive() { break; }
+            let lane = self.clone();
+            held = match with_recovery_lock(self.topic, move |lock| async move {
+                lane.retry_path_locked(&lock, path).await
+            }).await {
+                Ok(slice) => self.deliver_retry_slice(slice, &mut changed),
+                Err(e) => { if self.dispatcher_alive() { warn(&e); } None }
+            };
         }
+        if !self.dispatcher_alive() { return false; }
+        if held == Some(false) && !self.caught_up() && (changed || self.catch_up_held()) {
+            self.recheck_released_catch_up().await;
+        }
+        if changed && self.dispatcher_alive() {
+            recovery::wake_siblings(self.topic);
+        }
+        changed && self.dispatcher_alive()
     }
 }
 
@@ -958,11 +1071,18 @@ mod tests {
         }
 
         fn drain(&self) -> Vec<SyncMsg> {
+            self.drain_mesh().into_iter().filter_map(|msg| match msg {
+                MeshMsg::Sync(msg) => Some(msg),
+                _ => None,
+            }).collect()
+        }
+
+        fn drain_mesh(&self) -> Vec<MeshMsg> {
             let mut assembler = MeshAssembler::new();
             let mut out = Vec::new();
             while let Some((_, frames)) = self.lane.out.q.borrow_mut().pop() {
                 for frame in frames {
-                    if let Some(MeshMsg::Sync(message)) = assembler.feed(&frame) {
+                    if let Some(message) = assembler.feed(&frame) {
                         out.push(message);
                     }
                 }
@@ -980,6 +1100,104 @@ mod tests {
         note_recovery_progress(&Cell::new(changed), &mut ae, 0);
         assert_eq!(ae.stats().losses, 0, "a completed no-op recovery is not a gossip loss");
         assert_eq!(ae.stats().resets, 0, "a completed no-op recovery must not reset anti-entropy");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_retry_yields_lock_between_paths() {
+        use futures_util::future::{select, Either};
+        let topic = generate_secret();
+        let tab = Tab::new(topic, DeviceKey::generate(), Syncer::new("checkout"));
+        for (path, contents) in [("a.md", "first"), ("z.md", "second")] {
+            opfs::write_text_path_checked(&topic, path, contents).await.unwrap();
+        }
+        let (entered, release) = pause_retry_at(topic, RetryPause::BeforePath("z.md".into()));
+        let (done, result) = oneshot::channel();
+        let retry = tab.lane.clone();
+        wasm_bindgen_futures::spawn_local(async move { let _ = done.send(retry.retry().await); });
+        entered.await.unwrap();
+        let mut peer = Syncer::new("peer");
+        let delta = peer.local_text("board.md", "foreground").unwrap();
+        let start = js_sys::Date::now();
+        let foreground = async {
+            tab.event(Some(delta), Publish::None).await;
+            opfs::read_record_checked(&topic, "board.md").await
+        };
+        let applied = select(Box::pin(foreground), TimeoutFuture::new(500)).await;
+        let elapsed = js_sys::Date::now() - start;
+        drop(release);
+        assert!(matches!(applied, Either::Left((Lookup::Found(r), _)) if Some(r.clone()) == peer.durable("board.md")) && elapsed < 500.0,
+            "foreground apply waited behind the parked second path for {elapsed} ms");
+        assert!(tab.changes.borrow().iter().any(|ch| matches!(ch, Change::Write { path, .. } if path == "board.md")));
+        assert!(result.await.unwrap());
+        for path in ["a.md", "z.md"] {
+            assert!(matches!(opfs::read_record_checked(&topic, path).await, Lookup::Found(_)));
+        }
+        assert_eq!(tab.lane.work.borrow().cursor.as_deref(), Some("z.md"));
+        assert!(!tab.lane.clone().retry().await);
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_retry_hold_read_does_not_lose_auth_effects() {
+        let topic = generate_secret();
+        let admin = DeviceKey::generate();
+        let member = DeviceKey::generate();
+        let member_id = member.id();
+        let genesis = admin.genesis();
+        let restricted = admin.set_access(AccessMode::Restricted, 1, [1; 16]);
+        let grant = admin.grant(member_id, Role::Member, [2; 16]);
+        let tab = Tab::new(topic, member, Syncer::new("restricted member"));
+        {
+            let mut auth = tab.lane.au.borrow_mut();
+            auth.add_trust(genesis.clone());
+            auth.add_trust(restricted.clone());
+            assert!(!auth.authorized());
+            assert!(!auth.epochs.holds_latest());
+        }
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(member_id, move |state| {
+                state.set_accepted_trust(vec![genesis, restricted, grant]).map_err(storage_error)
+            }).await
+        }).await.unwrap();
+        fault_retry_hold(topic, RetrySliceKind::Begin, RetryHoldRead::BeforeRefresh);
+        assert!(!tab.lane.clone().retry().await);
+        let prematurely_authorized = tab.lane.au.borrow().authorized();
+        assert!(tab.drain_mesh().is_empty());
+        tab.lane.clone().retry().await;
+        let out = tab.drain_mesh();
+        assert!(matches!(out.as_slice(), [MeshMsg::Request(request)] if request.device_id == member_id && request.name.is_empty() && request.verify()),
+            "failed hold read swallowed the one-shot grant read request");
+        assert!(!prematurely_authorized, "hold failure must stop retry before trust install");
+        assert!(tab.lane.au.borrow().authorized());
+        assert!(!tab.lane.au.borrow().epochs.holds_latest());
+        assert!(!tab.lane.clone().retry().await);
+        assert!(tab.drain_mesh().is_empty());
+
+        let topic = generate_secret();
+        let mut tab = Tab::new(topic, DeviceKey::generate(), Syncer::new("seed checkout"));
+        let locks_at_delivery = Rc::new(RefCell::new(None));
+        let observed = locks_at_delivery.clone();
+        let lane = Rc::get_mut(&mut tab.lane).unwrap();
+        let notify = lane.on_merged.clone();
+        lane.on_merged = Rc::new(move |change| {
+            let query = js_sys::Function::new_no_args("return navigator.locks.query()");
+            observed.replace(Some(js_sys::Promise::resolve(&query.call0(&JsValue::UNDEFINED).unwrap())));
+            notify(change);
+        });
+        opfs::write_text_path_checked(&topic, "a.md", "first").await.unwrap();
+        opfs::write_text_path_checked(&topic, "z.md", "later").await.unwrap();
+        tab.lane.set_catch_up_held(true);
+        fault_retry_hold(topic, RetrySliceKind::Candidate, RetryHoldRead::Final);
+        assert!(tab.lane.clone().retry().await, "a final hold fault must retain committed progress");
+        assert!(tab.lane.catch_up_held(), "unknown remaining holds must not be reported released");
+        assert_eq!(tab.lane.work.borrow().cursor.as_deref(), Some("a.md"));
+        assert!(matches!(opfs::read_record_checked(&topic, "a.md").await, Lookup::Found(_)));
+        assert_eq!(opfs::read_record_checked(&topic, "z.md").await, Lookup::Missing);
+        assert_eq!(&*tab.changes.borrow(), &[Change::Write { path: "a.md".into(), bytes: b"first".to_vec() }]);
+        let snapshot = wasm_bindgen_futures::JsFuture::from(locks_at_delivery.take().unwrap()).await.unwrap();
+        let held = js_sys::Array::from(&js_sys::Reflect::get(&snapshot, &"held".into()).unwrap());
+        let name = format!("{}-{}", riftpipe_core::recovery::RECOVERY_MAGIC, hex32(&topic));
+        assert!(held.iter().all(|lock| js_sys::Reflect::get(&lock, &"name".into())
+            .unwrap().as_string().as_deref() != Some(name.as_str())), "delivery still owned the board operation lock");
     }
 
     fn delta(s: &Syncer) -> SyncMsg {
