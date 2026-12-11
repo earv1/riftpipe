@@ -15,7 +15,9 @@ import {
   meshStatus,
   onMeshStatus,
   meshCaughtUpTopic,
+  meshCatchUpHeldTopic,
   onMeshCaughtUp,
+  onMeshCatchUpHold,
   historyEvents,
   historyNow,
   startHistory,
@@ -516,6 +518,7 @@ export function App() {
     return topic !== undefined && liveReady() && board.liveColumns?.topic === topic && !columnsSynced() && !noAccess() ? topic : null;
   });
   const [columnSyncWarningTopic, setColumnSyncWarningTopic] = createSignal<string | null>(null);
+  const [recoveryHeldTopic, setRecoveryHeldTopic] = createSignal<string>();
   createEffect(() => {
     const topic = waitingForColumns();
     setColumnSyncWarningTopic(null);
@@ -1073,6 +1076,7 @@ export function App() {
 
     // Live connection status for the header pill.
     onMeshStatus(setMesh);
+    onMeshCatchUpHold((topic, held) => setRecoveryHeldTopic((current) => held ? topic : current === topic ? undefined : current));
     onMeshCaughtUp((topic) => {
       const lv = liveBoard();
       if (liveReady() && lv?.topic === topic && !columnsSynced()) void refresh();
@@ -1080,6 +1084,7 @@ export function App() {
 
     void (async () => {
       await measured("open:ready", ready);
+      setRecoveryHeldTopic(meshCatchUpHeldTopic());
       migrateList(localStorage, secretKV());
       setBoardList(loadList(secretKV()));
       setMyId(auth.deviceId());
@@ -1706,9 +1711,11 @@ export function App() {
         <p class="no-access-note">This board is restricted — its cards are hidden until the owner approves this device.</p>
       </Show>
       <Show when={waitingForColumns()}>
-        <p class="board-columns-syncing" role="status">{columnSyncWarningTopic() === waitingForColumns()
-          ? "Connect to the board’s host to add cards"
-          : "Waiting for this board’s columns to sync…"}</p>
+        <p class="board-columns-syncing" role="status">{recoveryHeldTopic() === waitingForColumns()
+          ? "Waiting for this board’s text recovery to finish…"
+          : columnSyncWarningTopic() === waitingForColumns()
+            ? "Connect to the board’s host to add cards"
+            : "Waiting for this board’s columns to sync…"}</p>
       </Show>
       <Show when={boardLinkNotice()}>
         {(notice) => (

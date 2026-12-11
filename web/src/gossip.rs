@@ -1409,7 +1409,6 @@ pub struct GossipTreeSync {
     out: Out,
     /// Anti-entropy / queue counters for `meshStats()`, written by the receive task.
     stats: std::rc::Rc<std::cell::Cell<MeshStats>>,
-    caught_up: std::rc::Rc<std::cell::Cell<bool>>,
     neighbors: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<[u8; 32]>>>,
     routing: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>>>>,
     versions: std::rc::Rc<std::cell::RefCell<riftpipe_core::sync::VersionMonitor>>,
@@ -1715,8 +1714,6 @@ impl GossipTreeSync {
         spawn_drain(sender.clone(), cipher.clone(), queue.clone(), wake_rx);
         let out = Out { q: queue, wake: wake_tx };
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
-        let caught_up = Rc::new(std::cell::Cell::new(false));
-        let catch_up = Rc::downgrade(&caught_up);
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
         let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
@@ -1765,7 +1762,6 @@ impl GossipTreeSync {
             // `online` (navigator.onLine, kept live by the online/offline
             // listeners) gates the backoff rejoin and distinguishes "offline".
             let mut ever = false;
-            let host_confirmation = Rc::new(std::cell::Cell::new(None));
             let mut online = navigator_online();
             publish_status(&st, link_state(0, false, online), 0);
             // Anti-entropy: when to send our `Hello` digest to direct neighbors
@@ -1933,20 +1929,16 @@ impl GossipTreeSync {
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
                                 let Ok((_, hellos)) = lane.clone().process(action, other, direct.then_some(from), Publish::None).await else {
-                                    if from_host { host_confirmation.set(None); }
+                                    if from_host { lane.forget_host_hello(); }
                                     continue;
                                 };
                                 for hello in hellos {
                                     let cmp = match hello {
-                                        DirectHello::Writer(cmp) => {
-                                            if from_host && catch_up.upgrade().is_some_and(|caught_up| !caught_up.get()) {
-                                                let confirmed = cmp.filter(|&c| sy.borrow().has_caught_up_to(c));
-                                                host_confirmation.set(confirmed);
-                                                if let Some(c) = confirmed {
-                                                    lane.confirm_after_pending_writes(c, host_confirmation.clone(), catch_up.clone());
-                                                }
+                                        DirectHello::Writer { comparison, inventory } => {
+                                            if from_host {
+                                                lane.remember_host_hello(inventory, comparison);
                                             }
-                                            cmp
+                                            comparison
                                         }
                                         DirectHello::Reader(cmp) => Some(cmp),
                                     };
@@ -2034,7 +2026,6 @@ impl GossipTreeSync {
             topic,
             out,
             stats,
-            caught_up,
             neighbors,
             routing,
             versions,
@@ -2515,7 +2506,17 @@ pub fn mesh_caught_up_topic() -> Option<String> {
     GOSSIP.with(|c| {
         let sync = c.borrow();
         let sync = sync.as_ref()?;
-        sync.caught_up.get().then(|| hex32(&sync.topic))
+        sync.text.caught_up().then(|| hex32(&sync.topic))
+    })
+}
+
+/// The active topic when local text recovery is holding host catch-up.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = meshCatchUpHeldTopic)]
+pub fn mesh_catch_up_held_topic() -> Option<String> {
+    GOSSIP.with(|c| {
+        let sync = c.borrow();
+        let sync = sync.as_ref()?;
+        sync.text.catch_up_held().then(|| hex32(&sync.topic))
     })
 }
 

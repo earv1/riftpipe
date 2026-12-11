@@ -9,8 +9,7 @@ use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloC
 use std::{cell::Cell, collections::BTreeSet};
 
 pub(super) enum DirectHello {
-    /// `None` invalidates an earlier confirmation when recovery holds any path.
-    Writer(Option<HelloCmp>),
+    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg },
     Reader(HelloCmp),
 }
 
@@ -59,6 +58,17 @@ pub(super) struct MeshText {
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
     rebirths: SessionRebirths,
+    host_hello: RefCell<Option<Rc<SyncMsg>>>,
+    catch_up_held: Cell<bool>,
+    caught_up: Cell<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUp {
+    Held,
+    Recheck,
+    Pending,
+    Confirmed,
 }
 
 fn warn(e: &JsValue) {
@@ -88,6 +98,9 @@ impl MeshText {
             on_merged,
             work: RefCell::new(Work::default()),
             rebirths,
+            host_hello: RefCell::new(None),
+            catch_up_held: Cell::new(false),
+            caught_up: Cell::new(false),
         }
     }
 
@@ -461,14 +474,15 @@ impl MeshText {
                 }
             } else {
                 let paths = self.checked_reply_locked(lock, &msg).await?;
+                if let (Some(_), SyncMsg::Hello { versions, lww_versions }) = (direct, &msg) {
+                    let comparison = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
+                    let inventory = SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() };
+                    comparisons.push(DirectHello::Writer { comparison, inventory });
+                }
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
                 };
-                if direct.is_some() && matches!(&msg, SyncMsg::Hello { .. }) {
-                    let cmp = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
-                    comparisons.push(DirectHello::Writer(cmp));
-                }
                 self.receive(msg, &blocked, notify);
             }
         }
@@ -501,52 +515,92 @@ impl MeshText {
         Ok(comparisons)
     }
 
-    pub(super) fn confirm_after_pending_writes(
-        self: &Rc<Self>,
-        cmp: HelloCmp,
-        host_confirmation: Rc<Cell<Option<HelloCmp>>>,
-        caught_up: Weak<Cell<bool>>,
-    ) {
+    pub(super) fn caught_up(&self) -> bool {
+        self.caught_up.get()
+    }
+
+    pub(super) fn catch_up_held(&self) -> bool {
+        self.catch_up_held.get()
+    }
+
+    pub(super) fn forget_host_hello(&self) {
+        self.host_hello.take();
+    }
+
+    pub(super) fn remember_host_hello(self: &Rc<Self>, inventory: SyncMsg, comparison: Option<HelloCmp>) {
+        if self.caught_up() || self.session.strong_count() == 0 {
+            return;
+        }
+        let inventory = Rc::new(inventory);
+        self.host_hello.replace(Some(inventory.clone()));
+        self.set_catch_up_held(comparison.is_none());
+        if comparison.is_some_and(|cmp| self.sy.borrow().has_caught_up_to(cmp)) {
+            self.confirm_after_pending_writes(inventory);
+        }
+    }
+
+    fn set_catch_up_held(&self, held: bool) {
+        if self.catch_up_held.replace(held) != held {
+            let event = if held { "riftpipe:mesh-catch-up-held" } else { "riftpipe:mesh-catch-up-released" };
+            dispatch_mesh_event(event, &hex32(&self.topic));
+        }
+    }
+
+    fn is_current_host_hello(&self, inventory: &Rc<SyncMsg>) -> bool {
+        self.session.strong_count() != 0
+            && self.host_hello.borrow().as_ref().is_some_and(|last| Rc::ptr_eq(last, inventory))
+    }
+
+    fn confirm_after_pending_writes(self: &Rc<Self>, inventory: Rc<SyncMsg>) {
         let generation = self.sy.borrow().generation();
         let lane = Rc::downgrade(self);
         opfs::after_pending_writes(self.topic, move || {
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(lane) = lane.upgrade() else { return };
-                if lane.clone().confirm_host_catch_up(cmp, generation, host_confirmation, caught_up).await
-                    && lane.session.strong_count() != 0
-                {
-                    dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
+                let result = lane.clone().confirm_host_catch_up(inventory.clone(), generation).await;
+                if !lane.is_current_host_hello(&inventory) {
+                    return;
+                }
+                match result {
+                    CatchUp::Held => lane.set_catch_up_held(true),
+                    CatchUp::Recheck => lane.confirm_after_pending_writes(inventory),
+                    CatchUp::Pending => lane.set_catch_up_held(false),
+                    CatchUp::Confirmed => {
+                        lane.set_catch_up_held(false);
+                        lane.forget_host_hello();
+                        dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
+                    }
                 }
             });
         });
     }
 
-    async fn confirm_host_catch_up(
-        self: Rc<Self>,
-        cmp: HelloCmp,
-        generation: u64,
-        host_confirmation: Rc<Cell<Option<HelloCmp>>>,
-        caught_up: Weak<Cell<bool>>,
-    ) -> bool {
+    async fn confirm_host_catch_up(self: Rc<Self>, inventory: Rc<SyncMsg>, generation: u64) -> CatchUp {
         with_recovery_lock(self.topic, move |lock| async move {
-            if self.session.strong_count() == 0 || host_confirmation.get() != Some(cmp) {
-                return Ok(false);
+            if !self.is_current_host_hello(&inventory) || self.caught_up() {
+                return Ok(CatchUp::Pending);
             }
-            // Text commits are synchronous with the checked lane, not the ordinary write
-            // queue. A path can become held while we wait for those other writes to settle.
+            // Never confirm from a filtered Hello. Retain the last admitted host inventory
+            // only to compare it again under the publication gate once recovery releases it.
             if !self.checked_publication_locked(&lock).await?.is_empty() {
-                return Ok(false);
+                return Ok(CatchUp::Held);
             }
-            let Some(caught_up) = caught_up.upgrade() else { return Ok(false) };
+            if !self.is_current_host_hello(&inventory) {
+                return Ok(CatchUp::Pending);
+            }
             let sy = self.sy.borrow();
-            Ok(self.session.strong_count() != 0
-                && host_confirmation.get() == Some(cmp)
-                && sy.generation() == generation
-                && sy.has_caught_up_to(cmp)
-                && !caught_up.replace(true))
+            if sy.generation() != generation {
+                return Ok(CatchUp::Recheck);
+            }
+            if sy.compare_hello(&inventory).is_some_and(|cmp| sy.has_caught_up_to(cmp)) {
+                self.caught_up.set(true);
+                Ok(CatchUp::Confirmed)
+            } else {
+                Ok(CatchUp::Pending)
+            }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(CatchUp::Held)
     }
 
     pub(super) async fn process(
@@ -631,7 +685,7 @@ impl MeshText {
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
             if this.session.strong_count() == 0 {
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), false, true));
             }
             let (_, acc) = update_trust_locked(
                 &lock,
@@ -669,17 +723,23 @@ impl MeshText {
                 }
                 this.work.borrow_mut().cursor = Some(path.clone());
             }
-            let released = blocked
-                .difference(&this.blocked_locked(&lock).await?)
-                .next()
-                .is_some();
-            Ok((notify, released || this.sy.borrow().generation() != prev))
+            let remaining = this.blocked_locked(&lock).await?;
+            let released = blocked.difference(&remaining).next().is_some();
+            Ok((notify, released || this.sy.borrow().generation() != prev, !remaining.is_empty()))
         })
         .await;
         match result {
-            Ok((notify, changed)) => {
+            Ok((notify, changed, held)) => {
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
+                if !held && !self.caught_up() && (changed || self.catch_up_held()) {
+                    let inventory = self.host_hello.borrow().clone();
+                    if let Some(inventory) = inventory {
+                        self.confirm_after_pending_writes(inventory);
+                    } else {
+                        self.set_catch_up_held(false);
+                    }
+                }
                 if changed {
                     recovery::wake_siblings(self.topic);
                 }
@@ -710,6 +770,7 @@ mod tests {
         sync::{DurableKind, MeshAssembler, Syncer},
         text::EgWalkerText,
     };
+    use wasm_bindgen::JsCast;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     const CARD: &str = "card.md";
@@ -1706,35 +1767,41 @@ mod tests {
         let (topic, seed, cache, incoming) = fixture(true, false).await;
         let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         tab.hold_lease().await;
-        let hellos = writer_hello(tab.lane.clone()).await;
-        let [DirectHello::Writer(Some(cmp))] = hellos.as_slice() else {
+        let mut hellos = writer_hello(tab.lane.clone()).await;
+        let Some(DirectHello::Writer { comparison: Some(_), inventory }) = hellos.pop() else {
             panic!("a committed checkout can confirm the direct host digest");
         };
-        let cmp = *cmp;
+        let inventory = Rc::new(inventory);
         let generation = tab.lane.sy.borrow().generation();
-        let host_confirmation = Rc::new(Cell::new(Some(cmp)));
-        let caught_up = Rc::new(Cell::new(false));
+        tab.lane.host_hello.replace(Some(inventory.clone()));
 
         inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
         tab.event(Some(incoming), Publish::None).await;
         assert_eq!(tab.lane.sy.borrow().generation(), generation, "the held draft is not published");
-        assert!(matches!(writer_hello(tab.lane.clone()).await.as_slice(), [DirectHello::Writer(None)]));
-        assert!(!tab.lane.clone().confirm_host_catch_up(
-            cmp, generation, host_confirmation.clone(), Rc::downgrade(&caught_up),
-        ).await, "the old comparison cannot confirm while the path is held");
-        assert!(!caught_up.get());
+        assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Held,
+            "the old comparison cannot confirm while the path is held");
 
-        tab.lane.clone().retry().await;
-        let hellos = writer_hello(tab.lane.clone()).await;
-        let [DirectHello::Writer(Some(cmp))] = hellos.as_slice() else {
-            panic!("the host can confirm a newly committed checkout");
+        let mut hellos = writer_hello(tab.lane.clone()).await;
+        let Some(DirectHello::Writer { comparison: None, inventory }) = hellos.pop() else {
+            panic!("a held path must prevent host comparison");
         };
-        host_confirmation.set(Some(*cmp));
-        let generation = tab.lane.sy.borrow().generation();
-        assert!(tab.lane.clone().confirm_host_catch_up(
-            *cmp, generation, host_confirmation, Rc::downgrade(&caught_up),
-        ).await);
-        assert!(caught_up.get());
+        assert!(inventory.path().is_none() && contains_card(&inventory), "retain the unfiltered host inventory");
+        tab.lane.remember_host_hello(inventory, None);
+        assert!(tab.lane.catch_up_held() && !tab.lane.caught_up());
+
+        let (send, caught_up) = futures_channel::oneshot::channel();
+        let mut send = Some(send);
+        let topic_hex = hex32(&topic);
+        let _listener = WindowListener::add("riftpipe:mesh-caught-up", move |e| {
+            let detail = e.dyn_into::<web_sys::CustomEvent>().unwrap().detail();
+            if detail.as_string().as_deref() == Some(topic_hex.as_str()) {
+                if let Some(send) = send.take() { let _ = send.send(()); }
+            }
+        }).unwrap();
+        tab.lane.clone().retry().await;
+        caught_up.await.unwrap();
+        assert!(tab.lane.caught_up() && !tab.lane.catch_up_held(),
+            "a released path must not wait for another host Hello");
     }
     #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
