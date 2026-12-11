@@ -82,6 +82,7 @@ mod retry_pause {
     pub(in crate::gossip) enum RetryPause {
         Discovery,
         BeforePath(String),
+        InsidePath(String),
     }
 
     type RetryHook = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -877,6 +878,9 @@ impl MeshText {
             return Ok(self.finish_retry_slice(deliveries, generation, blocked, None));
         }
         if !owner.alive(self) { return Ok(RetrySlice::default()); }
+        #[cfg(test)]
+        retry_pause::wait_at(self.topic, RetryPause::InsidePath(path.clone())).await;
+        if !owner.alive(self) { return Ok(RetrySlice::default()); }
         if let Err(e) = self.path_locked(lock, &path, TextInput::Retry, &mut deliveries, owner, pin.as_ref()).await {
             warn(&e);
         }
@@ -1100,6 +1104,158 @@ mod tests {
         note_recovery_progress(&Cell::new(changed), &mut ae, 0);
         assert_eq!(ae.stats().losses, 0, "a completed no-op recovery is not a gossip loss");
         assert_eq!(ae.stats().resets, 0, "a completed no-op recovery must not reset anti-entropy");
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_receipt_while_path_lock_held() {
+        use futures_util::future::{select, Either};
+        let secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        opfs::write_text_path_checked(&topic, "repair.md", "offline checkout").await.unwrap();
+        let (entered, release) = pause_retry_at(topic, RetryPause::InsidePath("repair.md".into()));
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let (sync, inbox) = injected_sync(&node, secret, DeviceKey::generate(), Syncer::new("local"), changes.clone()).await;
+        let from = SecretKey::generate().public();
+        let mut peer = Syncer::new("peer");
+        let first = peer.local_text("first.md", "first write").unwrap();
+        let second = peer.local_text("second.md", "second write").unwrap();
+        entered.await.unwrap();
+        let start = js_sys::Date::now();
+        super::super::tests::inject_message(&inbox, &secret, from, MeshMsg::Sync(first));
+        let receipt = super::super::tests::inject_watched_message(&inbox, &secret, from, MeshMsg::Sync(second));
+        let received = select(receipt, TimeoutFuture::new(500)).await;
+        let elapsed = js_sys::Date::now() - start;
+        let unapplied = changes.borrow().is_empty() && sync.text.sy.borrow().durable("first.md").is_none();
+        drop(release);
+        assert!(matches!(received, Either::Left((Ok(()), _))) && elapsed < 500.0,
+            "second frame was not received within 500 ms while the path grant was held; elapsed {elapsed} ms");
+        assert!(unapplied, "transport receipt must not bypass the operation lock");
+        let peer_changes = || changes.borrow().iter().filter_map(|change| match change {
+            Change::Write { path, .. } if path == "first.md" || path == "second.md" => Some(path.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        wait_until(|| peer_changes().len() >= 2).await;
+        assert_eq!(peer_changes(), ["first.md", "second.md"]);
+        for (path, text) in [("first.md", "first write"), ("second.md", "second write")] {
+            assert_eq!(opfs::read_text_path_checked(&topic, path).await, Lookup::Found(text.into()));
+            assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Found(peer.durable(path).unwrap()));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_ingress_revoke_precedes_buffered_write() {
+        use super::super::tests::{inject_mesh_events, inject_message, inject_watched_message};
+        let secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let admin = DeviceKey::generate();
+        let admin_id = admin.id();
+        let member = DeviceKey::generate();
+        let member_id = member.id();
+        let entries = vec![admin.genesis(), admin.set_access(AccessMode::LinkViewer, 1, [3; 16]), admin.grant(member_id, Role::Member, [4; 16])];
+        let mut member_auth = Auth::new(member, topic);
+        for entry in &entries { member_auth.add_trust(entry.clone()); }
+        let mut peer = Syncer::new(device_gossip_agent(&member_auth.identity));
+        let delta = peer.local_text("removed.md", "old member content").unwrap();
+        let signed = member_auth.sign(delta).unwrap();
+        assert!(matches!(signed, MeshMsg::SignedSync(_)));
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(admin_id, move |state| state.set_accepted_trust(entries).map_err(storage_error)).await
+        }).await.unwrap();
+        let auth = Auth::load_authoritative(admin, topic, true).await.unwrap();
+        assert!(auth.trust.is_authorized(&member_id));
+        // Prove the same real message is admitted before the removal.
+        let mut before = ordered_auth(topic, auth.identity.seed(), &auth.entries).unwrap();
+        let copy = postcard::from_bytes(&postcard::to_allocvec(&signed).unwrap()).unwrap();
+        assert!(matches!(before.accept(copy).apply.as_slice(), [SyncMsg::TextDelta { path, .. }] if path == "removed.md"));
+        let revoke = auth.identity.revoke(member_id, [5; 16]);
+        opfs::write_text_path_checked(&topic, "repair.md", "offline checkout").await.unwrap();
+        let (entered, release) = pause_retry_at(topic, RetryPause::InsidePath("repair.md".into()));
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let mesh = node.join(secret, None, &[]).await.unwrap();
+        let inbox = inject_mesh_events(topic);
+        let sync = GossipTreeSync::new(mesh, Syncer::new(device_gossip_agent(&auth.identity)), Rc::new(|_| {}), auth);
+        let from = SecretKey::generate().public();
+        let id = *from.as_bytes();
+        entered.await.unwrap();
+        inject_message(&inbox, &secret, from, MeshMsg::Trust(revoke.clone()));
+        inject_message(&inbox, &secret, from, signed);
+        let receipt = inject_watched_message(&inbox, &secret, from, MeshMsg::Presence { id, neighbors: vec![] });
+        let received = futures_util::future::select(receipt, TimeoutFuture::new(500)).await;
+        let undispatched = !sync.routing.borrow().contains_key(&id);
+        drop(release);
+        assert!(matches!(received, futures_util::future::Either::Left((Ok(()), _))), "trust and data must queue in FIFO before the grant is released");
+        assert!(undispatched);
+        wait_until(|| sync.routing.borrow().contains_key(&id)).await;
+        with_recovery_lock(topic, move |lock| async move {
+            let state = lock.load_or_new(admin_id).await?;
+            assert!(state.accepted_trust().unwrap().iter().any(|entry| trust_entry_id(entry) == trust_entry_id(&revoke)));
+            Ok(())
+        }).await.unwrap();
+        assert!(!sync.auth.borrow().trust.is_authorized(&member_id));
+        assert_eq!(opfs::read_text_path_checked(&topic, "removed.md").await, Lookup::Missing);
+        assert_eq!(opfs::read_record_checked(&topic, "removed.md").await, Lookup::Missing);
+        assert!(sync.text.sy.borrow().durable("removed.md").is_none());
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_ingress_same_path_after_retry_preserves_durable_ops() {
+        use super::super::tests::{inject_message, inject_watched_message};
+        fn history(record: &DurablePath) -> EgWalkerText {
+            let ops = match &record.kind {
+                DurableKind::Text { ops } | DurableKind::TextReborn { ops, .. } => ops,
+                _ => panic!("expected a durable text record"),
+            };
+            let mut text = EgWalkerText::new("history inspector");
+            assert!(text.merge(ops));
+            text
+        }
+
+        let secret = generate_secret();
+        let (topic, seed, cache, intent) = ready_intent(secret).await;
+        let device_key = DeviceKey::from_seed(&seed);
+        let device = device_key.id();
+        let common = cache.durable(CARD).unwrap();
+        let candidate = intent.phase().projection().unwrap().candidate();
+        const TEAMMATE: &str = "another teammate";
+        let mut teammate = Syncer::new(TEAMMATE);
+        teammate.import_committed_text(&common).unwrap();
+        let delta = teammate.local_text(CARD, &format!("{OLD}independent teammate edit\n")).unwrap();
+        let teammate_end = history(&teammate.durable(CARD).unwrap()).next_seq(TEAMMATE);
+        assert!(teammate_end > 0);
+        let mut expected = Syncer::new("expected");
+        expected.import_committed_text(candidate).unwrap();
+        let copy = postcard::from_bytes(&postcard::to_allocvec(&delta).unwrap()).unwrap();
+        expected.receive(copy);
+        let expected = expected.durable(CARD).unwrap();
+        assert_ne!(&expected, candidate);
+
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let (entered, release) = pause_retry_at(topic, RetryPause::InsidePath(CARD.into()));
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let (sync, inbox) = injected_sync(&node, secret, device_key, cache, changes).await;
+        let from = SecretKey::generate().public();
+        let id = *from.as_bytes();
+        entered.await.unwrap();
+        let receipt = inject_watched_message(&inbox, &secret, from, MeshMsg::Sync(delta));
+        let received = futures_util::future::select(receipt, TimeoutFuture::new(500)).await;
+        drop(release);
+        assert!(matches!(received, futures_util::future::Either::Left((Ok(()), _))));
+        inject_message(&inbox, &secret, from, MeshMsg::Presence { id, neighbors: vec![] });
+        wait_until(|| sync.routing.borrow().contains_key(&id)).await;
+        let Lookup::Found(record) = opfs::read_record_checked(&topic, CARD).await else { panic!("missing committed text") };
+        assert_eq!(record, expected);
+        let doc = history(&record);
+        assert_eq!(doc.version_vector(), history(&expected).version_vector());
+        assert!(doc.contains_op_spans(intent.undo()));
+        assert!(intent.cut_updates().values().all(|cut| doc.contains_op_spans(&cut.sources)));
+        assert!(doc.contains_op_spans(&[riftpipe_core::recovery::OpSpan { agent: TEAMMATE.into(), start: 0, end: teammate_end }]));
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Found(doc.content()));
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(!lock.load_or_new(device).await?.text_intents().contains_key(CARD));
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(sync.text.sy.borrow().durable(CARD), Some(record));
     }
 
     #[wasm_bindgen_test]

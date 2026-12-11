@@ -243,7 +243,11 @@ impl Mesh {
 struct MeshEventSource {
     receiver: GossipReceiver,
     #[cfg(test)]
+    topic: [u8; 32],
+    #[cfg(test)]
     injected: Option<futures_channel::mpsc::UnboundedReceiver<Event>>,
+    #[cfg(test)]
+    observation: Option<IngressObservation>,
 }
 
 impl MeshEventSource {
@@ -251,16 +255,43 @@ impl MeshEventSource {
         Self {
             receiver,
             #[cfg(test)]
+            topic: _topic,
+            #[cfg(test)]
             injected: EVENT_INJECTORS.with(|hooks| hooks.borrow_mut().remove(&_topic)),
+            #[cfg(test)]
+            observation: None,
         }
     }
 
     async fn next(&mut self) -> Option<Result<Event, iroh_gossip::Error>> {
+        #[cfg(not(test))]
+        let event = self.receiver.next().await;
         #[cfg(test)]
-        if let Some(injected) = &mut self.injected {
-            return injected.next().await.map(Ok);
-        }
-        self.receiver.next().await
+        let event = {
+            let next = match &mut self.injected {
+                Some(injected) => injected.next().await.map(Ok),
+                None => self.receiver.next().await,
+            };
+            if matches!(next, Some(Ok(_))) {
+                if let Some(observation) = &self.observation {
+                    observation.counts.read.set(observation.counts.read.get() + 1);
+                }
+            }
+            next
+        };
+        event
+    }
+
+    #[cfg(test)]
+    fn take_receipt(&self, event: &Event) -> Option<oneshot::Sender<()>> {
+        let Event::Received(message) = event else { return None; };
+        INGRESS_RECEIPTS.with(|receipts| {
+            let mut receipts = receipts.borrow_mut();
+            if receipts.get(&self.topic).is_some_and(|(frame, _)| frame.as_slice() == message.content.as_ref()) {
+                return receipts.remove(&self.topic).map(|(_, receipt)| receipt);
+            }
+            None
+        })
     }
 
     fn neighbors(&self) -> impl Iterator<Item = EndpointId> + '_ {
@@ -269,7 +300,36 @@ impl MeshEventSource {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct IngressCounts {
+    read: Cell<usize>,
+    forwarded: Cell<usize>,
+}
+
+#[cfg(test)]
+struct IngressObservation {
+    counts: Rc<IngressCounts>,
+    at_capacity: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(test)]
+impl IngressObservation {
+    fn forwarded(&mut self) {
+        let forwarded = self.counts.forwarded.get() + 1;
+        self.counts.forwarded.set(forwarded);
+        if forwarded == 128 {
+            if let Some(signal) = self.at_capacity.take() { let _ = signal.send(()); }
+        }
+    }
+}
+
+#[cfg(test)]
+type IngressReceipt = (Vec<u8>, oneshot::Sender<()>);
+
+#[cfg(test)]
 thread_local! {
+    static INGRESS_RECEIPTS: RefCell<std::collections::BTreeMap<[u8; 32], IngressReceipt>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
     static EVENT_INJECTORS: RefCell<std::collections::BTreeMap<[u8; 32], futures_channel::mpsc::UnboundedReceiver<Event>>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
 }
@@ -1595,6 +1655,47 @@ fn spawn_recovery(stop: SessionStop, lane: Rc<MeshText>, mut wakes: mpsc::Receiv
     });
 }
 
+struct IngressEvent {
+    event: Event,
+    neighbors: Option<Vec<[u8; 32]>>,
+}
+
+fn spawn_ingress(stop: SessionStop, mut source: MeshEventSource) -> mpsc::Receiver<IngressEvent> {
+    // The one sender has a reserved slot in addition to the 127 shared slots.
+    let (mut tx, inbox) = mpsc::channel::<IngressEvent>(127);
+    spawn_session_task(stop, async move {
+        let mut turn = 0;
+        loop {
+            // Backpressure stops subscriber polling, not the iroh actor. If
+            // its subscriber loses events, the dispatcher handles Lagged in FIFO.
+            if futures_util::future::poll_fn(|cx| tx.poll_ready(cx)).await.is_err() { break; }
+            let Some(Ok(event)) = source.next().await else { break; };
+            let neighbors = match &event {
+                Event::NeighborUp(_) | Event::NeighborDown(_) => {
+                    Some(source.neighbors().map(|id| *id.as_bytes()).collect())
+                }
+                _ => None,
+            };
+            #[cfg(test)]
+            let receipt = source.take_receipt(&event);
+            if tx.start_send(IngressEvent { event, neighbors }).is_err() { break; }
+            #[cfg(test)]
+            {
+                if let Some(receipt) = receipt { let _ = receipt.send(()); }
+                if let Some(observation) = &mut source.observation {
+                    observation.forwarded();
+                }
+            }
+            turn += 1;
+            if turn == 32 {
+                turn = 0;
+                TimeoutFuture::new(0).await;
+            }
+        }
+    });
+    inbox
+}
+
 fn note_recovery_progress(changed: &Cell<bool>, ae: &mut AntiEntropy, now: u64) {
     if changed.replace(false) {
         ae.on_loss(now);
@@ -1798,7 +1899,7 @@ impl GossipTreeSync {
         let routing = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
         let topic = auth.topic;
-        let mut receiver = MeshEventSource::new(receiver, topic);
+        let mut inbox = spawn_ingress(stop.clone(), MeshEventSource::new(receiver, topic));
         let auth = Rc::new(RefCell::new(auth));
         let session = Rc::new(());
         mark_claimed_if_due(&auth, topic);
@@ -1861,11 +1962,9 @@ impl GossipTreeSync {
         spawn_session_task(stop, async move {
             let _dispatcher = dispatcher;
             let out = ot;
-            // Mirror the library's authoritative neighbor set into the shared
-            // cell (for the `connectedPeers()` debug accessor + Presence).
-            let snapshot = |receiver: &MeshEventSource| -> Vec<[u8; 32]> {
-                receiver.neighbors().map(|n| *n.as_bytes()).collect()
-            };
+            // Advance membership with the corresponding FIFO envelope, not
+            // with the transport task's possibly newer read position.
+            let mut last_neighbors = Vec::new();
             // Reassembles incoming chunk frames into whole messages.
             let mut assembler = riftpipe_core::sync::MeshAssembler::new();
             // Peers seen on this board (persisted, so a reload re-dials them) and
@@ -1906,16 +2005,16 @@ impl GossipTreeSync {
                 Tick,
                 Ae,
                 Net(Option<bool>),
-                Ev(Option<Result<Event, iroh_gossip::Error>>),
+                Ev(Option<IngressEvent>),
             }
             while lane.dispatcher_alive() {
                 let wake = futures_util::select! {
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
                     n = net_rx.next() => Wake::Net(n),
-                    ev = receiver.next().fuse() => Wake::Ev(ev),
+                    ev = inbox.next().fuse() => Wake::Ev(ev),
                 };
-                let ev = match wake {
+                let IngressEvent { event, neighbors } = match wake {
                     Wake::Tick => {
                         let now = js_sys::Date::now() as u64;
                         if online && rejoin.due(now) {
@@ -1965,15 +2064,13 @@ impl GossipTreeSync {
                             seen_shed = shed;
                             ae.on_loss(now);
                         }
-                        let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
                         note_recovery_progress(&recovery_changed, &mut ae, now);
-                        if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            if lane.clone().process(LaneOwner::Dispatcher, TrustAction::Refresh, None, None, Publish::Hello(scope)).await.is_err() {
-                                ae.on_loss(now);
-                            }
+                        if let Some(scope) = ae.poll(now, gen, &last_neighbors) {
+                            let result = lane.clone().process(LaneOwner::Dispatcher, TrustAction::Refresh, None, None, Publish::Hello(scope)).await;
+                            if !lane.dispatcher_alive() { break; }
+                            if result.is_err() { ae.on_loss(now); }
                         }
-                        if !lane.dispatcher_alive() { break; }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
                     }
@@ -1982,15 +2079,16 @@ impl GossipTreeSync {
                         if on {
                             rejoin.on_online(js_sys::Date::now() as u64);
                         }
-                        let n = snapshot(&receiver).len();
+                        let n = last_neighbors.len();
                         emit_status(&st, link_state(n, ever, online), n);
                         continue;
                     }
                     Wake::Net(None) => continue,
-                    Wake::Ev(Some(Ok(ev))) => ev,
-                    Wake::Ev(_) => break,
+                    Wake::Ev(Some(item)) => item,
+                    Wake::Ev(None) => break,
                 };
-                match ev {
+                if let Some(snapshot) = neighbors { last_neighbors = snapshot; }
+                match event {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
                         let direct = m.scope.is_direct();
@@ -2063,7 +2161,7 @@ impl GossipTreeSync {
                         let _ = lane.clone().process(LaneOwner::Dispatcher, TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
                         if !lane.dispatcher_alive() { break; }
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
-                        let list = snapshot(&receiver);
+                        let list = last_neighbors.clone();
                         *nb.borrow_mut() = list.iter().copied().collect();
                         rt.borrow_mut().insert(my_id, list.clone());
                         let n = list.len();
@@ -2078,7 +2176,7 @@ impl GossipTreeSync {
                     Event::NeighborDown(_) => {
                         let ours = riftpipe_core::sync::PROTOCOL_VERSION;
                         out.swarm(&MeshMsg::Version { id: my_id, proto: ours });
-                        let list = snapshot(&receiver);
+                        let list = last_neighbors.clone();
                         *nb.borrow_mut() = list.iter().copied().collect();
                         // Total neighbor loss: hyparview refills only from its
                         // passive view — it never re-dials the bootstrap or the
@@ -2741,6 +2839,56 @@ mod tests {
         for frame in riftpipe_core::sync::encode_mesh_frames(&message) {
             injector.unbounded_send(sealed_event(cipher.seal(&frame), from)).unwrap();
         }
+    }
+
+    pub(super) fn inject_watched_message(
+        inbox: &mpsc::UnboundedSender<Event>, secret: &[u8; 32], from: EndpointId, message: MeshMsg,
+    ) -> oneshot::Receiver<()> {
+        let topic = riftpipe_core::crypto::topic_from_secret(secret);
+        let frames = riftpipe_core::sync::encode_mesh_frames(&message);
+        assert_eq!(frames.len(), 1, "receipt fixture must fit one sealed frame");
+        let sealed = riftpipe_core::crypto::MeshCipher::from_secret(secret).seal(&frames[0]);
+        let (received, receipt) = oneshot::channel();
+        INGRESS_RECEIPTS.with(|hooks| assert!(hooks.borrow_mut().insert(topic, (sealed.clone(), received)).is_none()));
+        inbox.unbounded_send(sealed_event(sealed, from)).unwrap();
+        receipt
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_ingress_saturation_caps_at_128() {
+        let secret = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let mesh = node.join(secret, None, &[]).await.unwrap();
+        let from = SecretKey::generate().public();
+        let injected = inject_mesh_events(topic);
+        for id in 0..130u8 {
+            injected.unbounded_send(sealed_event(vec![id], from)).unwrap();
+        }
+        let (sender, receiver, ..) = mesh.into_parts();
+        let mut source = MeshEventSource::new(receiver, topic);
+        let counts = Rc::new(IngressCounts::default());
+        let (at_capacity, full) = oneshot::channel();
+        source.observation = Some(IngressObservation { counts: counts.clone(), at_capacity: Some(at_capacity) });
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let mut inbox = spawn_ingress(stop_rx.map(|_| ()).boxed_local().shared(), source);
+        let ready = futures_util::future::select(full, TimeoutFuture::new(5_000)).await;
+        assert!(matches!(ready, futures_util::future::Either::Left((Ok(()), _))), "ingress did not fill its 128 slots");
+        TimeoutFuture::new(0).await;
+        assert_eq!(counts.read.get(), 128, "ingress polled the source before reserving a slot");
+        assert_eq!(counts.forwarded.get(), 128);
+        stop_tx.send(()).unwrap();
+        // Let the biased stop race finish before freeing any queued capacity.
+        TimeoutFuture::new(0).await;
+        let mut ids = Vec::new();
+        while let Some(IngressEvent { event, neighbors }) = inbox.next().await {
+            assert!(neighbors.is_none());
+            let Event::Received(message) = event else { panic!("expected test frame"); };
+            ids.push(message.content[0]);
+        }
+        assert_eq!(ids, (0..128).collect::<Vec<_>>());
+        assert_eq!(counts.read.get(), 128);
+        drop(sender);
     }
 
     #[wasm_bindgen_test]
