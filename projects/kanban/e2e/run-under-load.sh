@@ -18,12 +18,40 @@ trap '[ ${#BURNERS[@]} -eq 0 ] || kill "${BURNERS[@]}" 2>/dev/null' EXIT
 for _ in $(seq 1 "$BURN"); do sh -c 'while :; do :; done' & BURNERS+=($!); done
 echo "== $SCRIPT × $RUNS, $BURN burners, load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null) =="
 
+sample_mesh_cpu() {
+  [[ ${TRACE_MESH_CPU:-} == 1 ]] || return 0
+  local run=$1 phase=$2 scope dir stats quota pressure weight
+  printf 'MESH CPU run=%s phase=%s loadavg=%s\n' "$run" "$phase" "$(cat /proc/loadavg)"
+  for scope in inner dind pod; do
+    dir="/run/mesh-cpu/$scope"
+    [[ $scope != inner ]] || dir=/sys/fs/cgroup
+    [[ -r $dir/cpu.stat ]] || continue
+    stats=$(awk '$1 ~ /^(usage_usec|nr_periods|nr_throttled|throttled_usec)$/ { printf "%s=%s ", $1, $2 }' "$dir/cpu.stat")
+    quota=$(tr ' ' / < "$dir/cpu.max")
+    printf 'MESH CPU run=%s phase=%s scope=%s cpu.max=%s %s\n' "$run" "$phase" "$scope" "$quota" "$stats"
+    if [[ $scope != inner && -r $dir/cpu.pressure && -r $dir/cpu.weight ]]; then
+      weight=$(cat "$dir/cpu.weight")
+      while IFS= read -r pressure; do
+        printf 'MESH CPU PSI run=%s phase=%s scope=%s weight=%s %s\n' "$run" "$phase" "$scope" "$weight" "$pressure"
+      done < "$dir/cpu.pressure"
+    fi
+  done
+  if [[ -r /proc/pressure/cpu ]]; then
+    while IFS= read -r pressure; do
+      printf 'MESH CPU PSI run=%s phase=%s scope=host %s\n' "$run" "$phase" "$pressure"
+    done < /proc/pressure/cpu
+  fi
+}
+
 P=0
 for i in $(seq 1 "$RUNS"); do
   LOG="$OUT/$(basename "$SCRIPT" .sh)-$i.log"
+  sample_mesh_cpu "$i" start
   t0=$SECONDS
   if E2E_PREBUILT=1 bash "$E2E/$SCRIPT" >"$LOG" 2>&1; then r=PASS; P=$((P + 1)); else r=FAIL; fi
-  echo "run $i: $r in $((SECONDS - t0)) s (load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null))"
-  grep -E '^(ADD|DIAG|FAIL|own-add)' "$LOG" | sed 's/^/  /'
+  t1=$SECONDS
+  sample_mesh_cpu "$i" end
+  echo "run $i: $r in $((t1 - t0)) s (load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null))"
+  grep -E '^(ADD|DIAG|FAIL|own-add|MESH CPU node)' "$LOG" | sed 's/^/  /'
 done
 echo "passed $P/$RUNS"
