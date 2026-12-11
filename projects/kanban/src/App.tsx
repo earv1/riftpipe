@@ -658,6 +658,11 @@ export function App() {
   const [liveLink, setLiveLink] = createSignal<string | null>(null);
   /** Connected, with the auth state read since: whether this device may write is known. */
   const [liveReady, setLiveReady] = createSignal(false);
+  createEffect(() => {
+    const live = liveBoard();
+    const connected = liveReady();
+    setRecoveryHeldTopic(live && connected ? meshCatchUpHeldTopic() : undefined);
+  });
   /** Connect to the board `link` names ("": this browser hosts — its own board, or a fresh one
    *  after `startNewBoard`). Nothing reads the tree before the first connect: until it enters a
    *  board, the wasm would look for a link in the URL, which no longer has one. */
@@ -1084,7 +1089,6 @@ export function App() {
 
     void (async () => {
       await measured("open:ready", ready);
-      setRecoveryHeldTopic(meshCatchUpHeldTopic());
       migrateList(localStorage, secretKV());
       setBoardList(loadList(secretKV()));
       setMyId(auth.deviceId());

@@ -2307,7 +2307,8 @@ pub(crate) fn set_active(bs: GossipTreeSync) {
 /// page's `Node` (endpoint) stays bound for the next board.
 pub(crate) fn clear_active() {
     let old = GOSSIP.with(|c| c.borrow_mut().take());
-    if old.is_some() {
+    if let Some(old) = old {
+        old.text.set_catch_up_held(false);
         drop(old);
         dispatch_mesh_event("riftpipe:mesh-status", IDLE_STATUS);
     }
