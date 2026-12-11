@@ -256,6 +256,48 @@ fn boards_flag_validation_trailing_slashes_and_concurrent_hosts() {
 }
 
 #[test]
+fn boards_run_seeds_missing_host_board_md_without_overwriting_custom_columns() {
+    let base = temp_dir("run-board-md");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    let legacy = root.join("legacy/board.md");
+    let existing = root.join("custom/board.md");
+    let custom = "# Custom\n\n- Backlog\n- Done\n\nrepo: owner/repo\n";
+    for (slug, name) in [("legacy", "Kept Name"), ("custom", "Custom")] {
+        let (_, err, code) = boards(&cfg, &root, &["host", slug, "--name", name]);
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+    std::fs::remove_file(&legacy).unwrap();
+    std::fs::write(&existing, custom).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["boards", "run"])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_BOARDS_DIR", &root)
+        .spawn()
+        .unwrap();
+    let ready = || root.join("legacy.ticket").is_file() && root.join("custom.ticket").is_file();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready() && child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+
+    assert!(ready(), "both boards must be hosted before checking their files");
+    let restored = std::fs::read_to_string(&legacy);
+    let preserved = std::fs::read_to_string(&existing);
+    std::fs::remove_dir_all(base).unwrap();
+    assert_eq!(
+        restored.as_ref().map(String::as_str).ok(),
+        Some("# Kept Name\n\n- Todo\n- Doing\n- Done\n"),
+        "boards run must restore a missing host board.md: {restored:?}",
+    );
+    assert_eq!(preserved.unwrap(), custom);
+}
+
+#[test]
 #[ignore = "binds iroh endpoints; run by hand"]
 fn run_syncs_every_board() {
     let base = temp_dir("run");
