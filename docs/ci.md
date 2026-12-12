@@ -145,7 +145,7 @@ until the NAS can run the headless WASM checks reliably without killing dind.
 real-network and DNS-dependent tests, `#[ignore]`d tests (except `nvim_bridge_e2e`, which needs two
 nvims and is excluded everywhere), and the quarantined tests — with no retries, so a flake shows.
 
-It runs as the CronJob `riftpipe-ci` in namespace `riftpipe-ci` on hal (homeserver chart
+It runs as the CronJob `riftpipe-ci` in namespace `riftpipe-ci` on nas-worker (homeserver chart
 `src/misc/riftpipe-ci.ts`), schedule `15 */6 * * *` (every 6 h), against the GitHub trunk, in the
 `riftpipe-dev` image pushed by `deploy/ci/push-dev-image.sh`. It writes `junit.xml` (nextest),
 `results.tsv` (everything else: `e2e <name>`, `web headless`, `rust build`/`e2e build` for a build
@@ -158,8 +158,9 @@ deploy/hal-check.sh -- deploy/ci/periodic.sh --rust-only    # or --e2e-only; def
 ```
 
 The periodic tier **only records results**; it writes to no board. The CronJob keeps the last 20 runs on
-its PVC (`riftpipe-ci-cache`, `work/runs/<UTC stamp>/`), and `deploy/ci/periodic-status.sh` reads them over
-kubectl (a short-lived busybox pod that mounts the PVC read-only and is deleted on exit):
+its PVC (`riftpipe-ci-cache-nas`, `work/runs/<UTC stamp>/`), and `deploy/ci/periodic-status.sh` reads them
+over kubectl (a short-lived busybox pod that tolerates the NAS CI taint and mounts the PVC read-only;
+the PV pins it to the right node). Set `PERIODIC_PVC` to read a different claim.
 
 ```
 deploy/ci/periodic-status.sh             # latest run + quarantine streaks
