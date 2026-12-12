@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# Verify the target hal-check requests from buildq without taking a lease or talking to Docker.
+# Verify routing and NAS parallelism arguments without taking a lease or talking to Docker.
 set -euo pipefail
 HAL_CHECK="$(cd "$(dirname "$0")/.." && pwd)/hal-check.sh"
 MOCK_BIN=$(mktemp -d)
 trap 'rm -rf "$MOCK_BIN"' EXIT
 cat >"$MOCK_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
-[[ "$*" == 'context inspect nas' && "${NO_NAS_CONTEXT:-0}" == 0 ]]
+case "$*" in
+  'context inspect nas') [[ "${NO_NAS_CONTEXT:-0}" == 0 ]] ;;
+  '--context '*\ image\ inspect\ *| '--context '*\ rm\ -f\ *) ;;
+  '--context '*\ run\ *)
+    cat >/dev/null
+    for arg; do
+      case "$arg" in CARGO_BUILD_JOBS=*|NEXTEST_TEST_THREADS=*|SMOKE_JOBS=*) printf '%s\n' "$arg" ;; esac
+    done ;;
+  *) exit 1 ;;
+esac
 EOF
 cat >"$MOCK_BIN/buildq" <<'EOF'
 #!/usr/bin/env bash
@@ -49,3 +58,12 @@ expect high '' hal deploy/ci/gate.sh
 expect low '' nas cargo test --lib
 expect idle '' nas cargo test --lib
 NO_NAS_CONTEXT=1 expect normal auto hal cargo test --lib
+
+unset CARGO_BUILD_JOBS NEXTEST_TEST_THREADS SMOKE_JOBS
+actual=$(BUILDQ=0 HAL_TARGET=nas "$HAL_CHECK" -- true)
+[ -z "$actual" ]
+actual=$(BUILDQ=0 HAL_TARGET=nas CARGO_BUILD_JOBS=2 NEXTEST_TEST_THREADS=7 SMOKE_JOBS='' "$HAL_CHECK" -- true)
+[ "$actual" = "$(printf '%s\n' CARGO_BUILD_JOBS=2 NEXTEST_TEST_THREADS=7 SMOKE_JOBS=)" ]
+actual=$(BUILDQ=0 HAL_TARGET=hal CARGO_BUILD_JOBS=2 "$HAL_CHECK" -- true)
+[ -z "$actual" ]
+echo 'PASS: NAS uses normal parallelism unless the caller sets overrides; hal unchanged'
