@@ -38,9 +38,8 @@ hc_tier="${BUILDQ_TIER:-normal}"
 if [ -z "${HAL_TARGET:-}" ]; then
   case "$hc_tier" in high) HAL_TARGET=hal ;; low|idle) HAL_TARGET=nas ;; *) HAL_TARGET=auto ;; esac
 fi
-# Route before requesting a lease. The headless wasm runner can OOM the 4 GiB NAS dind and kill dockerd
-# itself (tk_4e7b17b4). Match the browser entrypoints even when nested in a shell command; explicit pins
-# and already-admitted leases are left alone.
+# Route before requesting a lease. The headless wasm runner has OOM-killed the NAS dind
+# (tk_4e7b17b4). Match browser entrypoints even if nested; leave explicit pins and admitted leases alone.
 if [[ "$HAL_TARGET" == auto && -z "${BUILDQ_LEASE:-}" ]]; then
   case "$hc_cmd" in
     *test-headless.sh*|*"wasm-pack test "*--headless*|*e2e/run-*.sh*|*e2e/*.mjs*|*"playwright test"*|*deploy/ci/gate.sh*)
@@ -72,7 +71,9 @@ esac
 [ "$CTX" = hal ] || echo "[hal-check] on nas-worker (docker context $CTX)" >&2
 HC_ENV=()
 if [ "$CTX" = nas ]; then
-  HC_ENV=(-e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" -e "NEXTEST_TEST_THREADS=${NEXTEST_TEST_THREADS:-4}" -e "SMOKE_JOBS=${SMOKE_JOBS:-3}")
+  for var in CARGO_BUILD_JOBS NEXTEST_TEST_THREADS SMOKE_JOBS; do
+    if [ "${!var+x}" ]; then HC_ENV+=(-e "$var=${!var}"); fi
+  done
 fi
 DIR=$(cd "$DIR" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE="riftpipe-dev:$(shasum -a 256 "$HERE/dev.Dockerfile" | cut -c1-12)"

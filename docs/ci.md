@@ -123,9 +123,9 @@ context). Default by tier: **high** (the gate) always stays on `hal`, so the fas
 `build-nas` has a free slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal);
 **low**/**idle** default to `nas`. `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with
 no `nas` context on the machine running hal-check.sh). Slots (the `HAL_SLOT` volumes below) are per daemon,
-so a slot's first run on nas-worker builds from cold. On nas-worker, hal-check passes reduced parallelism —
-`CARGO_BUILD_JOBS=4`, `NEXTEST_TEST_THREADS=4`, `SMOKE_JOBS=3` — each overridable from the caller's
-environment; Phase 2 of tk_77e94d11 removes these defaults.
+so a slot's first run on nas-worker builds from cold. On the 16 GiB VM, hal-check uses the usual
+parallelism inside the 8 GiB NAS dind. It passes `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
+`SMOKE_JOBS` to that daemon's container only if set by the caller.
 
 **Browser checks under `auto` go to hal.** This covers the known browser entrypoints in the command line:
 `web/test-headless.sh`, `wasm-pack test --headless`, kanban `e2e/run-*.sh` and `e2e/*.mjs`, `playwright test`,
