@@ -71,6 +71,7 @@ Deno.test("lastChangeByOthers — newest card event per card, skipping this devi
   const evs = [
     { ts: "2026-12-01T10:00:00.000Z", device: "me", kind: "card.edit", id: "a" },
     { ts: "2026-12-01T09:00:00.000Z", device: "peer", kind: "card.create", id: "a" },
+    { ts: "2026-12-01T09:00:00Z", device: "peer", kind: "card.edit", id: "a" },
     { ts: "2026-12-01T11:00:00.000Z", device: "peer", kind: "comment.add", id: "b" },
     { ts: "2026-12-01T12:00:00.000Z", device: "peer", kind: "board.rename" },
     { ts: "junk", device: "peer", kind: "card.edit", id: "c" },

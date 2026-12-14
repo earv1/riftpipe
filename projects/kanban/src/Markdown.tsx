@@ -8,7 +8,7 @@ import { sanitizeMarkdownHtml } from "./sanitize.ts";
 import { subtaskProgress } from "./subtasks.ts";
 import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
 
-export const CARD_PLUGINS: MarkdownPlugin[] = [attachmentImagePlugin, codePlugin];
+const CARD_PLUGINS: MarkdownPlugin[] = [attachmentImagePlugin, codePlugin];
 const render = createRenderer(CARD_PLUGINS);
 const renderWithLines = createRenderer(CARD_PLUGINS, { sourceLines: true });
 

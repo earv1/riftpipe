@@ -3,18 +3,6 @@
 import { isValidId } from "../../../npm/src/rows.ts";
 import { isBoardFingerprint, isValidBoardSlug } from "./boardList.ts";
 
-export const MAX_PROJECT_SLUG = 40;
-
-export function isValidProjectSlug(s: string): boolean {
-  return s.length <= MAX_PROJECT_SLUG && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(s);
-}
-
-/** A display name → its dir slug (may be "" — check with isValidProjectSlug). */
-export function slugifyProjectName(name: string): string {
-  return name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, MAX_PROJECT_SLUG).replace(/-+$/, "");
-}
-
 type Ev = { kind: string; [field: string]: unknown };
 
 /** The log an event was read from (`readEvents` stamps `scope`): a project slug, or "" for the

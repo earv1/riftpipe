@@ -57,6 +57,9 @@ Deno.test("isValidBoardSlug", () => {
   assert.equal(isValidBoardSlug("a"), true);
   assert.equal(isValidBoardSlug("0"), true);
   assert.equal(isValidBoardSlug("client-x"), true);
+  assert.equal(isValidBoardSlug("my-app2"), true);
+  assert.equal(isValidBoardSlug("main"), true);
+  assert.equal(isValidBoardSlug("all"), true);
   assert.equal(isValidBoardSlug("a".repeat(MAX_BOARD_SLUG)), true);
 
   assert.equal(isValidBoardSlug(""), false);
@@ -64,12 +67,15 @@ Deno.test("isValidBoardSlug", () => {
   assert.equal(isValidBoardSlug("a-"), false);
   assert.equal(isValidBoardSlug("Bad_"), false);
   assert.equal(isValidBoardSlug("A"), false);
+  assert.equal(isValidBoardSlug("a/b"), false);
+  assert.equal(isValidBoardSlug(".x"), false);
   assert.equal(isValidBoardSlug("a".repeat(MAX_BOARD_SLUG + 1)), false);
 });
 
 Deno.test("slugifyBoardName", () => {
   assert.equal(slugifyBoardName("Café & Tea!"), "cafe-tea");
   assert.equal(slugifyBoardName("  ---Hello World---  "), "hello-world");
+  assert.equal(slugifyBoardName("riftpipe/kanban"), "riftpipe-kanban");
   assert.equal(slugifyBoardName("!!!"), "");
   assert.equal(slugifyBoardName("a".repeat(39) + "-b"), "a".repeat(39));
   assert.equal(slugifyBoardName("a".repeat(50)), "a".repeat(MAX_BOARD_SLUG));

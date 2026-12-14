@@ -12,7 +12,7 @@ import { readOnlyFs, ReadOnlyBoardError, type ReadSide } from "./readOnlyFs.ts";
 export * from "./boardFormat.ts";
 export { TICKETS } from "./ticketRow.ts";
 export { EDIT_SETTLE_MS } from "./editSettle.ts";
-export type { BoardApi, BoardDeps, BoardFs } from "./boardCore.ts";
+export type { BoardDeps, BoardFs } from "./boardCore.ts";
 export { ReadOnlyBoardError } from "./readOnlyFs.ts";
 
 const treeFs: BoardFs = { read, write, remove, list, isDeleted, isFile, readBytes, writeBytes };

@@ -3,11 +3,11 @@ import { ARCHIVED_AT } from "./archive.ts";
 import { cardsToReread, changedCardIds, columnForDone, createBoard, type LoadedBoard } from "./boardCore.ts";
 import { doneColumn, isDoneColumn } from "./boardFormat.ts";
 import { subdirFs } from "./boardFs.ts";
-import { isValidProjectSlug } from "./projects.ts";
+import { isValidBoardSlug } from "./boardList.ts";
 import { memFs } from "./memFs.ts";
 
 const fsOf = (fs: ReturnType<typeof memFs>) => (p: string) => {
-  if (!isValidProjectSlug(p)) throw new Error(`invalid project “${p}”`);
+  if (!isValidBoardSlug(p)) throw new Error(`invalid project “${p}”`);
   return subdirFs(fs, p);
 };
 
