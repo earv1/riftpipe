@@ -56,6 +56,10 @@
   `docker --context hal` — wrap them in `buildq run -- …`, and take the context from `BUILDQ_NODE`
   (`nas-worker` → `nas`, `hal` → `hal`) so the lease and the daemon agree. The image scripts
   (`deploy/riftboard-image.sh`, `deploy/ci/push-dev-image.sh`) do this through `deploy/image-node.sh`.
+- **No private hostnames or home paths in the tree.** The deploy scripts get the tailnet from `RIFTPIPE_TAILNET` in
+  `~/.config/riftpipe/maintainer.env` (deploy/README.md); docs write it as `<tailnet>`. Plans, investigation notes
+  and runbooks go under `maintainer/` (plans as `maintainer/plans/plan-<topic>.md`), not at the repo root.
+  `projects/kanban` keeps its hostnames until the riftboard split (tk_83728326).
 - Status/tracking docs to keep current when work lands:
   `docs/planned/roadmap.md` (core roadmap), `PROJECT.md` (resume notes + TODO),
   `projects/kanban/docs/planned.md` (kanban app plans),

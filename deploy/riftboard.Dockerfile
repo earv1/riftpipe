@@ -28,7 +28,7 @@ RUN riftpipe device-id /tmp/smoke >/dev/null && rm -r /tmp/smoke
 RUN RIFTPIPE_CONFIG_DIR=/tmp/c RIFTPIPE_BOARDS_DIR=/tmp/b RIFTPIPE_KEYSTORE=file riftpipe boards host smoke && RIFTPIPE_CONFIG_DIR=/tmp/c riftpipe boards list | grep -q smoke && rm -r /tmp/c /tmp/b
 ARG RIFTPIPE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=$RIFTPIPE_COMMIT
-# Served as /version.txt, so `curl https://riftboard.rat-catfish.ts.net/version.txt` shows what is deployed.
+# Served as /version.txt, so `curl https://riftboard.<tailnet>/version.txt` shows what is deployed.
 RUN echo "$RIFTPIPE_COMMIT" > /srv/riftboard/web/version.txt
 USER 1000:1000
 CMD ["riftpipe"]

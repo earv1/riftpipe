@@ -1,5 +1,10 @@
 # CI: the fast loop, the gate, and the periodic tier
 
+> **Maintainer CI.** This page describes the maintainer's own CI on a private home server (hal, nas-worker).
+> Contributors don't need any of it: see [CONTRIBUTING.md](../CONTRIBUTING.md); GitHub Actions
+> (`.github/workflows/ci.yml`) runs the same hermetic test set on every pull request. Private hostnames come from
+> `~/.config/riftpipe/maintainer.env` (`deploy/README.md`) and are written `<tailnet>` here.
+
 Everything here builds and tests on **hal** (`deploy/hal-check.sh`), never on the laptop — the
 laptop only sends a tar of the checkout over Docker's remote context and waits.
 
@@ -125,7 +130,7 @@ run `buildq run --target auto` through `deploy/image-node.sh`. They build on nas
 are free and on hal otherwise. The docker context comes from the lease's `BUILDQ_NODE`, so the lease and the
 daemon always agree. On nas-worker they push to the registry's in-cluster name
 `docker-registry.docker-registry.svc.cluster.local:5000`, because the VM has no tailnet. That is the same
-registry storage, so the tag can be pulled as `docker-registry.rat-catfish.ts.net/...` (homeserver
+registry storage, so the tag can be pulled as `docker-registry.<tailnet>/...` (homeserver
 `docs/build-queue.md` → Pushing from nas-worker, which also has the one-time Mac credential step).
 `HAL_TARGET=hal|nas` pins them, and without a `nas` docker context they stay on hal. `deploy/ci/test-image-routing.sh`
 checks the routing without a lease.

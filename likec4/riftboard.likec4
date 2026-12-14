@@ -86,7 +86,7 @@ model {
   }
 
   rbHalWeb = system 'hal: static web server' {
-    description 'Serves the web app bundle at riftboard.rat-catfish.ts.net (tailnet only). Holds no board data; hal\'s boards live in its own sync engine, like any device.'
+    description 'Serves the web app bundle on the tailnet only. Holds no board data; hal\'s boards live in its own sync engine, like any device.'
   }
 
   // ---- Relations ----

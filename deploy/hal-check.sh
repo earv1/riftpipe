@@ -6,7 +6,7 @@
 #   deploy/hal-check.sh ../riftpipe-agy-step-3 -- 'cargo test --lib boards::'
 #   HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh      # own source + target volumes
 #
-# hal's Docker is the in-cluster daemon (docker.rat-catfish.ts.net), so host paths aren't mountable:
+# hal's Docker is the in-cluster daemon (docker.<tailnet>), so host paths aren't mountable:
 # the checkout is streamed in as a tar (no target/, node_modules/, pkg/, dist/, .git) and rsynced into one
 # source volume, mounted at /src, so node_modules/ etc. persist between runs. stdin carries that tar, so the
 # command's stdout reaches the caller untouched (deploy/ci/gate.sh --artifacts streams a tar through it).

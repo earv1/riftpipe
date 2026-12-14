@@ -5,8 +5,9 @@
 #   branch riftboard-image-<tag> (--staging: riftboard-staging-<tag>) from origin's default branch; bump the tag
 #   (live: IMAGE_TAG in src/misc/riftboard.ts + the test's expectation; staging: the staging instance's imageTag in the
 #   apps entry file); jest; commit (the pre-commit hook re-synths dist/); push; PR; merge; flux reconcile; rollout
-#   status; then wait until https://<instance>.rat-catfish.ts.net/version.txt says <riftpipe commit>.
+#   status; then wait until https://<instance>.<tailnet>/version.txt says <riftpipe commit>.
 set -euo pipefail
+. "$(dirname "$0")/maintainer-env.sh"   # RIFTPIPE_TAILNET (deploy/README.md)
 STAGING=0; [ "${1:-}" = "--staging" ] && { STAGING=1; shift; }
 TAG="${1:?usage: $0 [--staging] <tag> <commit>}"; COMMIT="${2:?usage: $0 [--staging] <tag> <commit>}"
 HS="${HOMESERVER_RELEASE_DIR:-$HOME/Documents/git/personal/homeserver/riftboard-release}"
@@ -54,7 +55,7 @@ echo "[deploy] merged $MSG" >&2
 "$FLUX" reconcile kustomization apps --with-source --timeout=3m >/dev/null
 kubectl -n "$NAME" rollout status "deploy/$NAME" --timeout=180s >/dev/null
 for _ in $(seq 1 45); do
-  [ "$(curl -fsS --max-time 5 "https://$NAME.rat-catfish.ts.net/version.txt" 2>/dev/null)" = "$COMMIT" ] && { echo "[deploy] $NAME serves $COMMIT" >&2; exit 0; }
+  [ "$(curl -fsS --max-time 5 "https://$NAME.$RIFTPIPE_TAILNET/version.txt" 2>/dev/null)" = "$COMMIT" ] && { echo "[deploy] $NAME serves $COMMIT" >&2; exit 0; }
   sleep 2
 done
 echo "[deploy] $NAME rolled out but /version.txt doesn't say $COMMIT" >&2; exit 1
