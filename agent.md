@@ -49,7 +49,9 @@
   worktrees go with `deploy/worktrees.sh remove <dir>` (it deletes target/ and node_modules first);
   `deploy/worktrees.sh du` shows what each holds.
 - hal-check queues for a build slot (it prints its position); don't run builds with a bare
-  `docker --context hal` — wrap them in `buildq run -- …`.
+  `docker --context hal` — wrap them in `buildq run -- …`, and take the context from `BUILDQ_NODE`
+  (`nas-worker` → `nas`, `hal` → `hal`) so the lease and the daemon agree. The image scripts
+  (`deploy/riftboard-image.sh`, `deploy/ci/push-dev-image.sh`) do this through `deploy/image-node.sh`.
 - Status/tracking docs to keep current when work lands:
   `docs/planned/roadmap.md` (core roadmap), `PROJECT.md` (resume notes + TODO),
   `projects/kanban/docs/planned.md` (kanban app plans),

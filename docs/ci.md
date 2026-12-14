@@ -116,6 +116,17 @@ lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the qu
 bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the command is killed if it runs over.
 `buildq status` shows the queue and flags anything stuck.
 
+**Image builds** take their own lease: `deploy/riftboard-image.sh` (fastloop's image stage, kind
+`riftboard-image`, high tier from fastloop) and `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
+run `buildq run --target auto` through `deploy/image-node.sh`. They build on nas-worker when its slot and daemon
+are free and on hal otherwise. The docker context comes from the lease's `BUILDQ_NODE`, so the lease and the
+daemon always agree. On nas-worker they push to the registry's in-cluster name
+`docker-registry.docker-registry.svc.cluster.local:5000`, because the VM has no tailnet. That is the same
+registry storage, so the tag can be pulled as `docker-registry.rat-catfish.ts.net/...` (homeserver
+`docs/build-queue.md` → Pushing from nas-worker, which also has the one-time Mac credential step).
+`HAL_TARGET=hal|nas` pins them, and without a `nas` docker context they stay on hal. `deploy/ci/test-image-routing.sh`
+checks the routing without a lease.
+
 `HAL_TARGET=hal|nas|auto` (homeserver `docs/build-queue.md` → nas-worker's hal-check slot) picks which
 daemon runs the command: `hal`, or `nas` (nas-worker's own dind, reached through the Mac's `nas` docker
 context). Default by tier: **high** (the gate) always stays on `hal`, so the fastloop gate keeps its warm
@@ -255,7 +266,7 @@ daemons share no volumes, so a slot's first run on nas-worker always builds from
 Every run gets `--shm-size=2g` (Chromium crashes in Docker's default 64 MB).
 
 The CronJob doesn't build the dev image itself — `deploy/ci/push-dev-image.sh` pushes this checkout's
-`riftpipe-dev:<Dockerfile hash>` to hal's registry; pin that tag as `DEV_IMAGE_TAG` in homeserver
+`riftpipe-dev:<Dockerfile hash>` to hal's registry, building on hal or nas-worker (see The build queue); pin that tag as `DEV_IMAGE_TAG` in homeserver
 `src/misc/riftpipe-ci.ts` after bumping `deploy/dev.Dockerfile`.
 
 ## Laptop disk
@@ -298,6 +309,12 @@ acceptance numbers (plan-fast-loop.md step 15) are appended below once that run 
   heavier rust/release recompile the comment triggered left less CPU for the browser lane, the same
   hal-saturation effect the cold-gate run below hits harder; an unmodified retry passed clean at the
   numbers above.)
+
+### Image stage on nas-worker, 2026-12-14 (homeserver tk_5bdbd382)
+
+- `HAL_TARGET=nas deploy/riftboard-image.sh` with riftboard:30's artifacts held the nas slot for 20 s (build +
+  push over the LAN to the in-cluster registry name), against 11–12 s on hal above. Peak dind working set was
+  2.8 GiB of 8 GiB, with no OOM. The tag pulled under the tailnet name.
 - **Broken gate test** (`tests/query_cli.rs::fastloop_accept_deliberate_gate_failure`, a bare
   `panic!`): `fastloop.sh fastloop-accept-broken --staging` printed `[gate] rust FAILED` and
   `[fastloop] gate FAILED after 73s: nothing built or deployed`; the tag was never pushed
