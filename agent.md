@@ -37,7 +37,7 @@
   `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`. Don't bump homeserver's image tag by hand.
 - **Test tiers** (docs/ci.md): the gate (`deploy/ci/gate.sh`) holds hermetic tests that take ≤ ~40 s on hal;
   slow and real-network tests are periodic-only (`.config/nextest.toml` default-filter), and the periodic tier
-  (`deploy/ci/periodic.sh`, every 6 h on hal against the trunk) only records results; it writes to no board.
+  (`deploy/ci/periodic.sh`, every 6 h on nas-worker against the trunk) only records results; it writes to no board.
   A gate test that passes only on retry (the gate prints "passed only on retry"), or fails on the trunk with no
   code cause, goes into `deploy/ci/quarantine.txt` at once with a #flaky card.
 - **Check the periodic tier first**: run `deploy/ci/periodic-status.sh` before starting riftpipe work and before

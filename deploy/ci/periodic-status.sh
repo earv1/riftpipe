@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # deploy/ci/periodic-status.sh [--runs N] [--json] [--from <runs dir>] — what the periodic tier (docs/ci.md) found.
-# Reads the runs the riftpipe-ci CronJob keeps on hal (PVC riftpipe-ci-cache, work/runs/<UTC stamp>/: results.tsv,
-# junit.xml, meta.json, logs; the last 20) through a short-lived busybox pod that mounts the PVC read-only and is
-# deleted on exit. Prints:
+# Reads the runs the riftpipe-ci CronJob keeps on nas-worker (work/runs/<UTC stamp>/: results.tsv, junit.xml,
+# meta.json, logs; the last 20) through a short-lived busybox pod that mounts the PVC read-only and is
+# deleted on exit. PERIODIC_PVC overrides the default claim, riftpipe-ci-cache-nas. Prints:
 #   - the latest finished run: date, commit, PASSED/FAILED, stage seconds, and every failing test (nextest binary +
 #     test name, or the results.tsv id: "e2e <script>", "web headless", "rust build", "e2e build") with the tail of
 #     its output; a newer run without meta.json is listed as running or unfinished (killed), with its failures so far;
@@ -10,7 +10,7 @@
 #     for it, e.g. one killed before reaching it, is skipped), READY at >= 14.
 #   --runs N        also a one-line-each table of the last N runs
 #   --json          the same as JSON (runs = the last N, default all kept)
-#   --from <dir>    read run dirs from a local directory instead of hal
+#   --from <dir>    read run dirs from a local directory instead of the PVC
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
@@ -28,10 +28,12 @@ NS=riftpipe-ci RUNNING=0
 if [ -z "$FROM" ]; then
   FROM="$(mktemp -d)" POD="periodic-status-$$"
   trap 'kubectl -n "$NS" delete pod "$POD" --wait=false >/dev/null 2>&1; rm -rf "$FROM"' EXIT
-  kubectl -n "$NS" run "$POD" --image=busybox:1.36 --restart=Never --overrides='{"spec":{"terminationGracePeriodSeconds":0,
-    "volumes":[{"name":"ci","persistentVolumeClaim":{"claimName":"riftpipe-ci-cache","readOnly":true}}],
-    "containers":[{"name":"status","image":"busybox:1.36","command":["sleep","300"],
-      "volumeMounts":[{"name":"ci","mountPath":"/ci","subPath":"work","readOnly":true}]}]}}' >/dev/null
+  overrides=$(jq -cn --arg claim "${PERIODIC_PVC:-riftpipe-ci-cache-nas}" '{spec:{terminationGracePeriodSeconds:0,
+    tolerations:[{key:"homeserver/pool",operator:"Equal",value:"ci",effect:"NoSchedule"}],
+    volumes:[{name:"ci",persistentVolumeClaim:{claimName:$claim,readOnly:true}}],
+    containers:[{name:"status",image:"busybox:1.36",command:["sleep","300"],
+      volumeMounts:[{name:"ci",mountPath:"/ci",subPath:"work",readOnly:true}]}]}}')
+  kubectl -n "$NS" run "$POD" --image=busybox:1.36 --restart=Never --overrides="$overrides" >/dev/null
   kubectl -n "$NS" wait --for=condition=Ready "pod/$POD" --timeout=120s >/dev/null
   # Every run's meta.json/results.tsv/junit.xml/e2e/results.tsv; logs only from the newest finished run on.
   kubectl -n "$NS" exec "$POD" -- sh -c '
