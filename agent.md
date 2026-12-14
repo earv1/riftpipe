@@ -50,7 +50,8 @@
   (`fastloop.sh`) and a live-regression fix someone is waiting on (`BUILDQ_TIER=normal`); never high.
 - **Build on hal, not the laptop**: `deploy/hal-check.sh -- '<cmd>'` for ad-hoc builds and tests. Finished
   worktrees go with `deploy/worktrees.sh remove <dir>` (it deletes target/ and node_modules first);
-  `deploy/worktrees.sh du` shows what each holds.
+  `deploy/worktrees.sh du` shows what each holds. After merging (one PR or a batch), run
+  `deploy/hal-volumes.sh cleanup-merged --all`: it deletes merged branches' `HAL_SLOT` volumes on hal and nas (docs/ci.md).
 - hal-check queues for a build slot (it prints its position); don't run builds with a bare
   `docker --context hal` — wrap them in `buildq run -- …`, and take the context from `BUILDQ_NODE`
   (`nas-worker` → `nas`, `hal` → `hal`) so the lease and the daemon agree. The image scripts

@@ -265,6 +265,29 @@ daemons share no volumes, so a slot's first run on nas-worker always builds from
 
 Every run gets `--shm-size=2g` (Chromium crashes in Docker's default 64 MB).
 
+### Merged branches' slot volumes
+
+A slot's volumes can take tens of GB each, and stale ones once filled hal's `/home` (unseen tk_59b21b36). So
+`hal-check.sh` creates a `HAL_SLOT` run's five volumes with two labels: `riftpipe.hal-check.slot=<slot>` and
+`riftpipe.hal-check.branch=<the checkout's branch>`. Docker fixes labels when it creates a volume, so every run on
+the slot then records use inside the volumes, under the `/src` flock (`deploy/hal-check-mark.sh`). It writes
+`.hal-check-used` (epoch seconds) into each of the five volumes and adds its branch to the source volume's
+`.hal-check-branches`. The default slot gets neither labels nor marks.
+
+`deploy/hal-volumes.sh cleanup-merged <branch>` removes that branch's labelled volumes, on hal and on nas-worker
+(if this machine has the `nas` context), only when all of these hold:
+
+- gh shows a merged PR from the branch;
+- every one of the slot's five volumes is dangling (no container, running or stopped, references it);
+- `.hal-check-branches` lists no other branch, so a slot every branch uses, like `fastloop`, stays;
+- the slot's last use came before the merge.
+
+Removal is `docker volume rm` without `-f`: targets first, the source last. Unlabelled volumes are never
+touched: the default slot, the shared caches, and slots from before the labels. Homeserver's age-based prune
+handles those. `deploy/worktrees.sh remove` runs it for the worktree's branch. **After a merge, or a batch of
+them**, run `deploy/hal-volumes.sh cleanup-merged --all`: it checks every branch named by a label on either daemon.
+`deploy/ci/test-hal-volumes.sh` tests the labels, marks and cleanup against a mock Docker.
+
 The CronJob doesn't build the dev image itself — `deploy/ci/push-dev-image.sh` pushes this checkout's
 `riftpipe-dev:<Dockerfile hash>` to hal's registry, building on hal or nas-worker (see The build queue); pin that tag as `DEV_IMAGE_TAG` in homeserver
 `src/misc/riftpipe-ci.ts` after bumping `deploy/dev.Dockerfile`.
@@ -276,7 +299,8 @@ Nothing compiles on the laptop: everything above runs through `deploy/hal-check.
 `deploy/worktrees.sh du` lists every worktree of this repo with the size of its `target/`,
 `web/target`, `projects/kanban/wasm/target` and `node_modules`; `deploy/worktrees.sh clean <dir>`
 deletes just that; `deploy/worktrees.sh remove <dir>` cleans then `git worktree remove`s it
-(`--force` also drops uncommitted changes; it refuses the worktree you're standing in).
+(`--force` also drops uncommitted changes; it refuses the worktree you're standing in). If the worktree's branch
+has merged, `remove` also deletes that branch's slot volumes (`deploy/hal-volumes.sh`, above).
 
 ## Measured
 
