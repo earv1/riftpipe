@@ -65,7 +65,8 @@ expect normal nas nas projects/kanban/e2e/run-suite.sh smoke /tmp/smoke
 expect normal hal hal cargo test --lib
 expect normal hal hal deploy/ci/gate.sh
 expect normal hal hal web/test-headless.sh
-expect high '' hal deploy/ci/gate.sh
+expect high '' auto deploy/ci/gate.sh
+expect high hal hal deploy/ci/gate.sh
 expect low '' nas cargo test --lib
 expect idle '' nas cargo test --lib
 NO_NAS_CONTEXT=1 expect normal auto hal cargo test --lib
