@@ -7,6 +7,7 @@ import {
   flushPendingEdits,
   connectPeer,
   startNewBoard,
+  loadSiteConfig,
   hostsOwnBoard,
   transport,
   watch,
@@ -480,8 +481,11 @@ export function App() {
   const [liveBoard, setLiveBoard] = createSignal<{ slug: string; topic: string } | null>(null);
   let historyStarted = false;
   setBoards(liveBoard, (slug) => bySlug(boardList(), slug)?.topic ?? null);
-  /** No board on this browser yet: the first-board form replaces the columns. */
+  /** No board on this browser yet: the first-board page replaces the columns. */
   const [needFirstBoard, setNeedFirstBoard] = createSignal(false);
+  /** Whether this site starts new boards (config.json, siteConfig.ts). Off until it's read, so a join-only
+   *  site never flashes New board. */
+  const [newBoards, setNewBoards] = createSignal(false);
   /** Startup couldn't open this browser's own (pre-upgrade) board. */
   const [startError, setStartError] = createSignal("");
   const [boardLinkNotice, setBoardLinkNotice] = createSignal<BoardLinkNotice | null>(null);
@@ -806,7 +810,7 @@ export function App() {
     try { name = cleanBoardName(raw); } catch (e) { return e instanceof Error ? e.message : String(e); }
     const slug = freeSlug(loadList(secretKV()), slugifyBoardName(name) || "board");
     await flushPendingEdits();
-    startNewBoard();
+    try { startNewBoard(); } catch (e) { return e instanceof Error ? e.message : String(e); }
     setLiveBoard(null);
     const ticket = (await connect(""))?.hostTicket ?? ""; // this browser hosts a fresh board
     const topic = ticket ? await linkTopic(ticket) : null;
@@ -1088,7 +1092,9 @@ export function App() {
     });
 
     void (async () => {
+      const siteConfig = loadSiteConfig();
       await measured("open:ready", ready);
+      setNewBoards((await siteConfig).newBoards);
       migrateList(localStorage, secretKV());
       setBoardList(loadList(secretKV()));
       setMyId(auth.deviceId());
@@ -1477,9 +1483,11 @@ export function App() {
             </button>
           </Show>
           <Show when={!wsMode}>
-            <button class="new-board" title="Start a fresh, empty board with its own share link" onClick={() => setShowNewBoard(true)}>
-              New board
-            </button>
+            <Show when={newBoards()}>
+              <button class="new-board" title="Start a fresh, empty board with its own share link" onClick={() => setShowNewBoard(true)}>
+                New board
+              </button>
+            </Show>
             <button class="add-board" title="Add a board someone shared with you (paste its link)" onClick={() => setAddBoardReq({ link: "", slug: "" })}>
               Add board
             </button>
@@ -1731,9 +1739,17 @@ export function App() {
       </Show>
       <Show when={needFirstBoard()}>
         <div class="first-board">
-          <h2>Name your first board</h2>
-          <p>A board this browser hosts, with its own share link. Boards shared with you open from their link.</p>
-          <NewBoardForm submit={createNewBoard} />
+          <Show
+            when={newBoards()}
+            fallback={<>
+              <h2>Open a board link</h2>
+              <p>This site opens boards shared with you. Paste the link someone sent you.</p>
+            </>}
+          >
+            <h2>Name your first board</h2>
+            <p>A board this browser hosts, with its own share link. Boards shared with you open from their link.</p>
+            <NewBoardForm submit={createNewBoard} />
+          </Show>
           <OpenBoardLink add={addBoardFromLink} propose={proposedLabel} onAdded={(slug) => void switchBoard(slug)} />
         </div>
       </Show>

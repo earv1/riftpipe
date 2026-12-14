@@ -198,6 +198,18 @@ points it) — query it directly (`riftpipe query ~/boards/X tickets --where col
 or use [`riftboard`](docs/riftboard-cli.md), the agent CLI (`riftboard boards`,
 `riftboard list X`, `riftboard rename X --name "…"`).
 
+### Join-only sites
+
+A host can serve a `config.json` next to `index.html`; the app reads it once at startup. `{"newBoards": false}`
+makes the site join-only: no **New board** button, and a browser with no boards and no link sees "Open a board
+link" (paste an invite) instead of the first-board form. Board links (`?b=…#<link>`), card links and the boards
+already on the device open as before. A missing or invalid `config.json` (local dev, the e2e preview, GitHub Pages)
+changes nothing. hal's image ships one (`deploy/riftboard.Dockerfile`), so riftboard.manoapp.net is join-only.
+
+This is UX, not a security boundary: anyone can serve the same open bundle without the file, or start a board
+elsewhere. What protects a board is its access (restricted: only approved devices read or write it) and hal
+hosting only the boards an admin listed in its `boards.toml`.
+
 ## Run it
 
 One script drives everything (rebuilds the wasm payload only when Rust

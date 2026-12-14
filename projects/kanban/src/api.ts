@@ -36,6 +36,7 @@ import {
 } from "../wasm/pkg/kanban_wasm.js";
 import { isDeleted, list, listQuarantine, read, ready, remove, restoreQuarantine, walAppend, walEntries, watch, write } from "./fs.ts";
 import { logEvent, readEvents } from "./events.ts";
+import { parseSiteConfig, type SiteConfig } from "./siteConfig.ts";
 
 // Domain model + types (Board, Card, Comment, CardDetail, getBoard, addCard,
 // patchCard, getCardDetail, addComment, …) — over the file API.
@@ -281,6 +282,24 @@ export function transport(): string {
   return env.VITE_TRANSPORT ?? new URLSearchParams(location.search).get("transport") ?? "iroh";
 }
 
+/** Whether this site starts new boards: config.json's `newBoards` (siteConfig.ts), on until it's read. */
+let siteNewBoards = true;
+
+/** Read the site's config.json beside index.html, once at startup. No file, or a fetch that fails, is the
+ *  default config (new boards on). */
+export async function loadSiteConfig(): Promise<SiteConfig> {
+  let text: string | null = null;
+  try {
+    const res = await fetch(new URL("config.json", document.baseURI), { cache: "no-cache" });
+    if (res.ok) text = await res.text();
+  } catch {
+    // no config.json reachable: the default
+  }
+  const config = parseSiteConfig(text);
+  siteNewBoards = config.newBoards;
+  return config;
+}
+
 /** Does this browser host a board of its own (a persisted board secret)? Call after `ready()`. */
 export function hostsOwnBoard(): boolean {
   return secretGet("riftpipe:board_secret") !== undefined;
@@ -296,6 +315,7 @@ export function hostsOwnBoard(): boolean {
  * board starts empty and the other boards' files stay where they are.
  */
 export function startNewBoard(): void {
+  if (!siteNewBoards) throw new Error("this site only opens board links; it doesn't start new boards");
   // Nothing in OPFS is wiped: boards live under `.boards/<topic>/`, and a
   // pre-scoping tree was already adopted or quarantined (`.legacy-root/`, never
   // synced) on the first connect — decided once, so a new board can't adopt it.
