@@ -1,6 +1,6 @@
 # UX: the card pop-up
 
-The UX loops of `plan-card-view.md` Phase D. Scope: the card pop-up (`dialog.card-modal`,
+The UX loops of `maintainer/plans/plan-card-view.md` Phase D. Scope: the card pop-up (`dialog.card-modal`,
 `src/CardDetail.tsx`, `src/Markdown.tsx`, the card rules in `src/styles.css`) and what it renders,
 nothing else on the board. One section per loop. Screenshots live outside the repo under
 `/tmp/riftpipe-ux/card-modal/<loop>/`; re-create them with `e2e/run-shot-card-modal.sh`

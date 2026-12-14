@@ -11,7 +11,7 @@
     "type": "git",
     "url": "git+https://github.com/earv1/riftpipe.git"
   },
-  "license": "Elastic-2.0",
+  "license": "MIT OR Apache-2.0",
   "type": "commonjs",
   "bugs": {
     "url": "https://github.com/earv1/riftpipe/issues"

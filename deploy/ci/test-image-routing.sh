@@ -25,11 +25,11 @@ set -eu
 printf '%s %s %s\n' "$3" "$5" "$7"
 EOF
 chmod +x "$MOCK_BIN/docker" "$MOCK_BIN/buildq"
-export PATH="$MOCK_BIN:$PATH" BUILDQ=1
-unset BUILDQ_LEASE BUILDQ_NODE BUILDQ_DEADLINE BUILDQ_TIER HAL_TARGET NO_NAS_CONTEXT
+export PATH="$MOCK_BIN:$PATH" BUILDQ=1 RIFTPIPE_TAILNET=example.ts.net
+unset BUILDQ_LEASE BUILDQ_NODE BUILDQ_DEADLINE BUILDQ_TIER HAL_TARGET NO_NAS_CONTEXT RIFTPIPE_REGISTRY RIFTPIPE_MAINTAINER_ENV
 ART=$(mktemp -d "$MOCK_BIN/art.XXXXXX")
 IN_CLUSTER=docker-registry.docker-registry.svc.cluster.local:5000
-TAILNET=docker-registry.rat-catfish.ts.net
+TAILNET=docker-registry.example.ts.net
 DEV_TAG="$(shasum -a 256 "$ROOT/deploy/dev.Dockerfile" | cut -c1-12)"
 
 # The build's own output goes to the log, printed after the script's.

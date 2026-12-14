@@ -115,7 +115,7 @@ sense to do it, not strict priority.
     any neighbor or a peer-book change, `online` ⇒ retry now) re-dials the bootstrap plus a persisted
     **PeerBook** (≤16 recently seen ids per board: `<dir>/.riftpipe-peers`,
     localStorage `riftpipe:peers:<topic>`). A native host nobody is connected to
-    backs off to 5 min (its joiners dial it; `ticket-peer-idle.md` step 3); the
+    backs off to 5 min (its joiners dial it; `maintainer/notes/ticket-peer-idle.md` step 3); the
     native book records last-seen times and drops ids unseen for
     `RIFTPIPE_PEER_MAX_AGE_DAYS` (default 7); a native joiner keeps its endpoint
     key in `<dir>/.riftpipe-endpoint`, so its id survives restarts.
@@ -716,7 +716,7 @@ over riftpipe's wasm file API). What remains:
   CLI joiner and CLI owner ← browser joiner). The npm wrapper exposes
   `requests`/`approve`/`members` and `TreeSession.onAccessRequest`.
 - **Revoked-device provenance, phase 1 — done (text).** Device-bound text agents; the revoker
-  snapshots and compensates a revoked device's late text edits (plan-provenance.md). Phase 2
+  snapshots and compensates a revoked device's late text edits (maintainer/plans/plan-provenance.md). Phase 2
   (per-op device signatures, all content kinds, wire v8) is a follow-up card.
 - **Passkey device-linking — done (`PROTOCOL_VERSION` 5).** The owner claims
   with a passkey ("🔑 Claim with passkey", or "🔑 Add passkey" after a plain

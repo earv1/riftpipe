@@ -82,7 +82,7 @@ Inputs: `/tmp/fastloop-findings.md` (measurements and design). The numbers below
     `src/misc/riftpipe-ci.ts`). Schedule `15 */6 * * *`, priority class `ci-low`, activeDeadline 2 h,
     concurrency Forbid, uid 1000, memory-backed /dev/shm 2 Gi, one PVC `riftpipe-ci-cache` (60 Gi,
     local-path-home) holding the clone, caches, run outputs, board state and history. The image is
-    `docker-registry.rat-catfish.ts.net/riftpipe-dev:<hash>`, pushed by `deploy/ci/push-dev-image.sh`.
+    `docker-registry.<tailnet>/riftpipe-dev:<hash>`, pushed by `deploy/ci/push-dev-image.sh`.
     The owner merges that homeserver PR.
 11. **Reporter:** `projects/kanban/ci/report.ts` (Deno; it's kanban-specific, so it lives with the app).
     It imports riftboard's `run()` and writes as author `riftpipe-ci`. Test id = `<nextest binary_id> <test name>`
@@ -179,7 +179,7 @@ WORKDIR /src
 #   deploy/hal-check.sh ../riftpipe-agy-step-3 -- 'cargo test --lib boards::'
 #   HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh      # own source + target volumes
 #
-# hal's Docker is the in-cluster daemon (docker.rat-catfish.ts.net), so host paths aren't mountable:
+# hal's Docker is the in-cluster daemon (docker.<tailnet>), so host paths aren't mountable:
 # the checkout is streamed in as a tar (no target/, node_modules/, pkg/, dist/, .git) and rsynced into one
 # source volume, mounted at /src, so node_modules/ etc. persist between runs. stdin carries that tar, so the
 # command's stdout reaches the caller untouched (deploy/ci/gate.sh --artifacts streams a tar through it).
@@ -554,7 +554,7 @@ RUN riftpipe device-id /tmp/smoke >/dev/null && rm -r /tmp/smoke
 RUN RIFTPIPE_CONFIG_DIR=/tmp/c RIFTPIPE_BOARDS_DIR=/tmp/b RIFTPIPE_KEYSTORE=file riftpipe boards host smoke && RIFTPIPE_CONFIG_DIR=/tmp/c riftpipe boards list | grep -q smoke && rm -r /tmp/c /tmp/b
 ARG RIFTPIPE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=$RIFTPIPE_COMMIT
-# Served as /version.txt, so `curl https://riftboard.rat-catfish.ts.net/version.txt` shows what is deployed.
+# Served as /version.txt, so `curl https://riftboard.<tailnet>/version.txt` shows what is deployed.
 RUN echo "$RIFTPIPE_COMMIT" > /srv/riftboard/web/version.txt
 USER 1000:1000
 CMD ["riftpipe"]
@@ -580,7 +580,7 @@ CMD ["riftpipe"]
 # Prints each stage's time. Budget: ≤ 5 min warm (docs/ci.md → Measured).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-REGISTRY=docker-registry.rat-catfish.ts.net
+REGISTRY=docker-registry.<tailnet>
 TAG="" IMAGE_STAGE=1 DEPLOY_STAGE=1 STAGING="" NEXT_ONLY=0
 for a in "$@"; do
   case "$a" in
@@ -663,8 +663,8 @@ Check (commit first: fastloop refuses a dirty tree):
 - `deploy/fastloop.sh --no-image` ends with `[fastloop] done (--no-image)`. The first run on the
   fastloop slot is cold (about 10+ min); run it twice and note both totals.
 - `deploy/riftboard-build.sh fastloop-probe-1` ends with `pushed …/riftboard:fastloop-probe-1`. Then
-  `docker --context hal run --rm docker-registry.rat-catfish.ts.net/riftboard:fastloop-probe-1 cat /srv/riftboard/web/version.txt`
-  prints the commit, and `docker --context hal run --rm docker-registry.rat-catfish.ts.net/riftboard:fastloop-probe-1 ls /srv/riftboard/web`
+  `docker --context hal run --rm docker-registry.<tailnet>/riftboard:fastloop-probe-1 cat /srv/riftboard/web/version.txt`
+  prints the commit, and `docker --context hal run --rm docker-registry.<tailnet>/riftboard:fastloop-probe-1 ls /srv/riftboard/web`
   lists `index.html` and `assets`.
 
 Commit: `deploy: fastloop.sh (gate → image from the gate's artifacts → push, stage times, next registry tag by default); riftboard.Dockerfile is runtime-only; riftboard-build.sh wraps fastloop --no-deploy`
@@ -693,7 +693,7 @@ cd ~/Documents/git/personal/homeserver/riftboard-release/kubernetes/yaml/apps &&
 #   branch riftboard-image-<tag> (--staging: riftboard-staging-<tag>) from origin's default branch; bump the tag
 #   (live: IMAGE_TAG in src/misc/riftboard.ts + the test's expectation; staging: the staging instance's imageTag in the
 #   apps entry file); jest; commit (the pre-commit hook re-synths dist/); push; PR; merge; flux reconcile; rollout
-#   status; then wait until https://<instance>.rat-catfish.ts.net/version.txt says <riftpipe commit>.
+#   status; then wait until https://<instance>.<tailnet>/version.txt says <riftpipe commit>.
 set -euo pipefail
 STAGING=0; [ "${1:-}" = "--staging" ] && { STAGING=1; shift; }
 TAG="${1:?usage: $0 [--staging] <tag> <commit>}"; COMMIT="${2:?usage: $0 [--staging] <tag> <commit>}"
@@ -739,7 +739,7 @@ echo "[deploy] merged $MSG" >&2
 "$FLUX" reconcile kustomization apps --with-source --timeout=3m >/dev/null
 kubectl -n "$NAME" rollout status "deploy/$NAME" --timeout=180s >/dev/null
 for _ in $(seq 1 45); do
-  [ "$(curl -fsS --max-time 5 "https://$NAME.rat-catfish.ts.net/version.txt" 2>/dev/null)" = "$COMMIT" ] && { echo "[deploy] $NAME serves $COMMIT" >&2; exit 0; }
+  [ "$(curl -fsS --max-time 5 "https://$NAME.<tailnet>/version.txt" 2>/dev/null)" = "$COMMIT" ] && { echo "[deploy] $NAME serves $COMMIT" >&2; exit 0; }
   sleep 2
 done
 echo "[deploy] $NAME rolled out but /version.txt doesn't say $COMMIT" >&2; exit 1
@@ -1093,7 +1093,7 @@ File (new): `deploy/ci/push-dev-image.sh`. Needs step 1's final Dockerfile. No l
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 TAG="$(shasum -a 256 deploy/dev.Dockerfile | cut -c1-12)"
-REMOTE="docker-registry.rat-catfish.ts.net/riftpipe-dev:$TAG"
+REMOTE="docker-registry.<tailnet>/riftpipe-dev:$TAG"
 if ! docker --context hal manifest inspect "$REMOTE" >/dev/null 2>&1; then
   docker --context hal image inspect "riftpipe-dev:$TAG" >/dev/null 2>&1 \
     || docker --context hal build -q -f deploy/dev.Dockerfile -t "riftpipe-dev:$TAG" deploy >/dev/null
@@ -1104,7 +1104,7 @@ echo "$TAG"
 ```
 
 Check: `deploy/ci/push-dev-image.sh` prints a 12-hex tag equal to `shasum -a 256 deploy/dev.Dockerfile | cut -c1-12`,
-and `docker --context hal manifest inspect docker-registry.rat-catfish.ts.net/riftpipe-dev:<tag> >/dev/null && echo ok`
+and `docker --context hal manifest inspect docker-registry.<tailnet>/riftpipe-dev:<tag> >/dev/null && echo ok`
 prints ok. A second run prints the tag without pushing.
 
 Commit: `ci: push-dev-image.sh pushes riftpipe-dev:<Dockerfile hash> for the riftpipe-ci CronJob`
@@ -1126,7 +1126,7 @@ kubectl -n riftboard get secret regcred -o jsonpath='{.data.\.dockerconfigjson}'
 kubectl create secret generic regcred -n riftpipe-ci --type=kubernetes.io/dockerconfigjson \
   --from-file=.dockerconfigjson=/tmp/rci-dcj.json --dry-run=client -o yaml >kubernetes/yaml/apps/secrets/riftpipe-ci-regcred.sops.yaml
 rm /tmp/rci-dcj.json
-kubectl -n riftboard exec deploy/riftboard -c peer -- riftpipe boards link riftpipe --web https://riftboard.rat-catfish.ts.net >/tmp/rci-link
+kubectl -n riftboard exec deploy/riftboard -c peer -- riftpipe boards link riftpipe --web https://riftboard.<tailnet> >/tmp/rci-link
 kubectl create secret generic riftpipe-ci-board-link -n riftpipe-ci --from-file=link=/tmp/rci-link --dry-run=client -o yaml \
   >kubernetes/yaml/apps/secrets/riftpipe-ci-board-link.sops.yaml
 rm /tmp/rci-link
@@ -1148,7 +1148,7 @@ grep -c 'ENC\[' kubernetes/yaml/apps/secrets/riftpipe-ci-*.sops.yaml     # each 
 2. **Chart** `kubernetes/yaml/apps/src/misc/riftpipe-ci.ts`. Copy the imports and the backup-CronJob
    shape from `src/misc/riftboard.ts` (`backup()`, the CronJob at the end of that file):
    - `export const DEV_IMAGE_TAG = '<tag printed by step 11>';`,
-     `const IMAGE = \`docker-registry.rat-catfish.ts.net/riftpipe-dev:${DEV_IMAGE_TAG}\`;`
+     `const IMAGE = \`docker-registry.<tailnet>/riftpipe-dev:${DEV_IMAGE_TAG}\`;`
    - A top doc comment: what it is (riftpipe's periodic test tier, riftpipe docs/ci.md; reports to the
      riftpipe board as restricted member riftpipe-ci; see docs/riftpipe-ci.md), and how to bump the image
      (riftpipe `deploy/ci/push-dev-image.sh`).
@@ -1300,7 +1300,7 @@ Needs steps 1–9 and 13. Work on a scratch branch that is never pushed:
 2. **Web change**: in `projects/kanban/index.html` add `<meta name="fastloop-accept" content="1">` inside
    `<head>`; commit `accept: web change`. Then `time deploy/fastloop.sh fastloop-accept-1 --staging`.
    Pass = it ends `[fastloop] done: … total Ns` with **N ≤ 300**, and
-   `curl -fsS https://riftboard-staging.rat-catfish.ts.net/ | grep -c fastloop-accept` prints 1.
+   `curl -fsS https://riftboard-staging.<tailnet>/ | grep -c fastloop-accept` prints 1.
 3. **Rust change**: in `src/boards/cmd.rs`, add the line `// fastloop-accept: a small root-crate change`
    just above `fn cmd_alive` (use the Edit tool); commit `accept: rust change`. Then
    `time deploy/fastloop.sh fastloop-accept-2 --staging`. Pass = total ≤ 300 s, and staging's
@@ -1309,7 +1309,7 @@ Needs steps 1–9 and 13. Work on a scratch branch that is never pushed:
    `#[test] fn fastloop_accept_deliberate_gate_failure() { panic!("fastloop-accept: deliberate gate failure"); }`;
    commit. `deploy/fastloop.sh fastloop-accept-broken --staging` must exit non-zero with
    `[gate] rust FAILED` and `[fastloop] gate FAILED … nothing built or deployed`, and
-   `docker --context hal manifest inspect docker-registry.rat-catfish.ts.net/riftboard:fastloop-accept-broken`
+   `docker --context hal manifest inspect docker-registry.<tailnet>/riftboard:fastloop-accept-broken`
    must fail. Then `git revert --no-edit HEAD`.
 5. **A broken periodic-only test passes the gate and is caught by the periodic tier**: in
    `core/tests/anti_entropy_sim.rs`, make the first statement of `fn lazy_edges_still_converge`

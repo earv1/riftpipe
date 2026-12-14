@@ -1,4 +1,4 @@
-//! Original-author provenance for text writes (plan-provenance.md, card tk_1050ce7c phase 1).
+//! Original-author provenance for text writes (maintainer/plans/plan-provenance.md, card tk_1050ce7c phase 1).
 //!
 //! A text op's diamond-types agent name is device-bound — `d<16 hex>.<16 hex>` (the first 8 bytes
 //! of the author's device id, then a random per-session u64) — so who wrote an op survives any

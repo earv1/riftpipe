@@ -1656,7 +1656,7 @@ pub(crate) fn gossip_agent() -> String {
     format!("g{:016x}", crate::tree_sync::random_u64())
 }
 
-/// A device-bound per-session agent (plan-provenance.md): `d<tag>.<random 64-bit session>`.
+/// A device-bound per-session agent (maintainer/plans/plan-provenance.md): `d<tag>.<random 64-bit session>`.
 pub(crate) fn device_gossip_agent(device: &riftpipe_core::identity::DeviceKey) -> String {
     riftpipe_core::provenance::device_agent(&device.id(), crate::tree_sync::random_u64())
 }

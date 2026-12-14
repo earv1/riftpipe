@@ -960,9 +960,9 @@ Not for plan-workers.
    full gate (rust, web, release, all smoke specs including `card-seen`, `card-worker` and `shortcuts`), the image
    and the deploy, and it waits until `/version.txt` matches. Any spec that `passed only on retry` goes into
    `deploy/ci/quarantine.txt` with a `#flaky` card, per agent.md. This deploy also takes tk_92fdb5c5 (search) live.
-4. Live check on https://riftboard.rat-catfish.ts.net, in a browser that has the riftpipe board, desktop and phone
+4. Live check on https://riftboard.<tailnet>, in a browser that has the riftpipe board, desktop and phone
    widths. Save screenshots to `/tmp/qol-ui/live/`:
-   - `curl -s https://riftboard.rat-catfish.ts.net/version.txt` matches the deployed commit.
+   - `curl -s https://riftboard.<tailnet>/version.txt` matches the deployed commit.
    - **Tab title:** it reads `(N) riftpipe`, with N = `riftboard list riftpipe --column Review | wc -l`
      (screenshot of the tab strip).
    - **Dot:** `RIFTBOARD_AUTHOR=supervisor-check riftboard comment riftpipe <a Todo card> "dot check"`. The dot

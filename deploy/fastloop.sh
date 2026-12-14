@@ -20,7 +20,7 @@ set -euo pipefail
 # low-priority project and waits behind the owner's others (docs/ci.md → The build queue).
 export BUILDQ_TIER=normal
 cd "$(dirname "$0")/.."
-REGISTRY=docker-registry.rat-catfish.ts.net
+. deploy/maintainer-env.sh   # REGISTRY, from RIFTPIPE_TAILNET (deploy/README.md)
 TAG="" IMAGE_STAGE=1 DEPLOY_STAGE=1 STAGING="" NEXT_ONLY=0
 for a in "$@"; do
   case "$a" in

@@ -712,7 +712,10 @@ lean on.
 
 ## Reporting
 
-This is a personal research project, not a production service. If you find a
-security issue, open an issue describing it. Nothing here has undergone a formal
-security audit; the threat model above is the honest current state, not a
-guarantee.
+Please report security issues privately, through GitHub's private vulnerability reporting: the repository's
+**Security** tab → **Report a vulnerability**
+(<https://github.com/earv1/riftpipe/security/advisories/new>). Don't open a public issue for a vulnerability.
+
+This is a personal research project, not a production service: there is no bounty and no response-time promise,
+but every report is read. Nothing here has undergone a formal security audit; the threat model above is the honest
+current state, not a guarantee.

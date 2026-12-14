@@ -66,7 +66,7 @@ For browser-to-browser sharing you don't need any of this — iroh is the defaul
 
 ## Self-hosted: riftboard on the homeserver
 
-The owner's homeserver runs the same bundle at `https://riftboard.rat-catfish.ts.net` (tailnet only), next to
+The owner's homeserver runs the same bundle on its tailnet only, next to
 an always-on `riftpipe connect --accept /data/boards --access restricted` host, so the board outlives every
 browser. The image is `deploy/riftboard.Dockerfile`, built from the gate's artifacts and deployed by `deploy/fastloop.sh` (docs/ci.md);
 operations (link, approving devices, backups) are in the homeserver repo's `docs/riftboard.md`.

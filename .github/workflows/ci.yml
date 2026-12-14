@@ -1,0 +1,94 @@
+name: CI
+
+# The hermetic test set (the same one as the maintainer's gate, deploy/ci/gate.sh): Rust tests under a local iroh
+# relay and pkarr relay (deploy/ci/hermetic-net.sh), never n0's public ones; slow and real-network tests are
+# periodic-only (.config/nextest.toml). Plus the kanban app's Deno tests and a wasm check of web/.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Cargo.lock's iroh version; deploy/dev.Dockerfile installs the same. Bump them together.
+  IROH_RELAY_VERSION: 1.5.0
+
+jobs:
+  rust:
+    name: cargo nextest (hermetic relay)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Cache iroh-relay
+        id: iroh-relay
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/iroh-relay
+          key: iroh-relay-${{ env.IROH_RELAY_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install iroh-relay
+        if: steps.iroh-relay.outputs.cache-hit != 'true'
+        run: cargo install iroh-relay --version "$IROH_RELAY_VERSION" --features server --locked --root "$HOME/.local/iroh-relay"
+      - run: echo "$HOME/.local/iroh-relay/bin" >> "$GITHUB_PATH"
+      - name: Build the tests
+        run: cargo nextest run --workspace --profile gate --no-run
+      - name: Test under the local relays
+        run: |
+          args=(--workspace --profile gate)
+          filter="$(deploy/ci/quarantine.sh rust-filter)"
+          if [ -n "$filter" ]; then args+=(-E "$filter"); fi
+          deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run "${args[@]}"
+
+  web:
+    name: deno tests + wasm check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # iroh/ring compile C to wasm
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            projects/kanban/wasm -> target
+            web -> target
+      - name: clang and llvm-ar
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.0
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.7
+      - name: Build kanban-wasm
+        working-directory: projects/kanban/wasm
+        run: wasm-pack build --no-opt --target web --out-dir pkg
+      - name: Deno tests and type check (projects/kanban)
+        working-directory: projects/kanban
+        run: |
+          deno install -q
+          deno task build
+          deno test -q src/
+          deno test -q --allow-read --allow-write --allow-env cli/
+          deno check src/index.tsx cli/riftboard.ts
+      - name: cargo check web/ for wasm32
+        working-directory: web
+        run: cargo check --target wasm32-unknown-unknown --tests

@@ -2,7 +2,7 @@
 
 Board `riftpipe`, card `tk_3d6aad83` ("Card links find the board by its fingerprint, not its local name", #security #ui).
 Branch `pi/link-fingerprint` in the worktree
-`/Users/earv1/Documents/git/personal/riftpipe/riftpipe-pi-link-fingerprint`, from origin's trunk at aedc9ee. Every
+`~/Documents/git/personal/riftpipe/riftpipe-pi-link-fingerprint`, from origin's trunk at aedc9ee. Every
 path below is relative to that worktree root unless it says otherwise. Line numbers are hints (aedc9ee); the quoted
 code is what counts.
 
@@ -288,8 +288,8 @@ the end of the file:
 ```ts
 Deno.test("cardShareLink — fp=<fingerprint> between b= and card= when given and well-formed", () => {
   assert.equal(
-    cardShareLink("https://riftboard.rat-catfish.ts.net", "riftpipe", "tk_1b2c3d4e", "e7c05b0d"),
-    "https://riftboard.rat-catfish.ts.net/?b=riftpipe&fp=e7c05b0d&card=tk_1b2c3d4e",
+    cardShareLink("https://riftboard.<tailnet>", "riftpipe", "tk_1b2c3d4e", "e7c05b0d"),
+    "https://riftboard.<tailnet>/?b=riftpipe&fp=e7c05b0d&card=tk_1b2c3d4e",
   );
   assert.equal(cardShareLink("https://x.example/", "a", "tk_00000001", null), "https://x.example/?b=a&card=tk_00000001");
   assert.equal(cardShareLink("https://x.example/", "a", "tk_00000001", "NOTHEX12"), "https://x.example/?b=a&card=tk_00000001");
@@ -414,18 +414,18 @@ Deno.test("riftboard link — fp=<the first 8 hex of the topic> when riftpipe ke
     await Deno.mkdir(`${dir}/alpha/.riftpipe-sync/${topic}`, { recursive: true });
     const one = await runCli(dir, ["link", "alpha", ids.a1]);
     assert.equal(one.code, 0, one.err.join("\n"));
-    assert.deepEqual(one.out, [`https://riftboard.rat-catfish.ts.net/?b=alpha&fp=01234567&card=${ids.a1}`]);
+    assert.deepEqual(one.out, [`https://riftboard.<tailnet>/?b=alpha&fp=01234567&card=${ids.a1}`]);
     const json = await runCli(dir, ["--json", "link", "alpha", ids.a1]);
     assert.deepEqual(JSON.parse(json.out[0]), {
       board: "alpha",
       id: ids.a1,
-      url: `https://riftboard.rat-catfish.ts.net/?b=alpha&fp=01234567&card=${ids.a1}`,
+      url: `https://riftboard.<tailnet>/?b=alpha&fp=01234567&card=${ids.a1}`,
     });
     // beta has no records dir: no fp.
-    assert.deepEqual((await runCli(dir, ["link", "beta", ids.b1])).out, [`https://riftboard.rat-catfish.ts.net/?b=beta&card=${ids.b1}`]);
+    assert.deepEqual((await runCli(dir, ["link", "beta", ids.b1])).out, [`https://riftboard.<tailnet>/?b=beta&card=${ids.b1}`]);
     // Two topics (the dir held another board once): which is current is unknown, so no fp.
     await Deno.mkdir(`${dir}/alpha/.riftpipe-sync/${"f".repeat(64)}`);
-    assert.deepEqual((await runCli(dir, ["link", "alpha", ids.a1])).out, [`https://riftboard.rat-catfish.ts.net/?b=alpha&card=${ids.a1}`]);
+    assert.deepEqual((await runCli(dir, ["link", "alpha", ids.a1])).out, [`https://riftboard.<tailnet>/?b=alpha&card=${ids.a1}`]);
   });
 });
 ```
@@ -837,14 +837,14 @@ Files: `projects/kanban/README.md`, `projects/kanban/docs/riftboard-cli.md`, `pr
 2. **`projects/kanban/docs/riftboard-cli.md`** (~lines 233–236). Replace the bullet
    ```
    - a card's link for the web app: `riftboard link <board> <id>` →
-     `https://riftboard.rat-catfish.ts.net/?b=<board>&card=<id>` (`--json`:
+     `https://riftboard.<tailnet>/?b=<board>&card=<id>` (`--json`:
      `{"board", "id", "url"}`). It holds no secret: it opens the card on a device
      that has the board under that slug, and says so on one that doesn't
    ```
    with
    ```
    - a card's link for the web app: `riftboard link <board> <id>` →
-     `https://riftboard.rat-catfish.ts.net/?b=<board>&fp=<fingerprint>&card=<id>`
+     `https://riftboard.<tailnet>/?b=<board>&fp=<fingerprint>&card=<id>`
      (`--json`: `{"board", "id", "url"}`). It holds no secret. `fp` is the board's
      fingerprint, the first 8 hex of its topic (what riftpipe's logs name it by),
      read from the board dir's `.riftpipe-sync/<topic>/`; it's left out until
@@ -902,11 +902,11 @@ Not for plan-workers.
 4. The laptop's CLI, from the merged trunk (the one allowed laptop build; it compiles a Deno binary, no tests):
    ```sh
    cd projects/kanban && deno install && deno task riftboard:compile && install -m 755 dist-cli/riftboard ~/.local/bin/riftboard
-   riftboard link riftpipe tk_3d6aad83     # https://riftboard.rat-catfish.ts.net/?b=riftpipe&fp=e7c05b0d&card=tk_3d6aad83
+   riftboard link riftpipe tk_3d6aad83     # https://riftboard.<tailnet>/?b=riftpipe&fp=e7c05b0d&card=tk_3d6aad83
    ```
    (`e7c05b0d` = the first 8 hex of `~/boards/riftpipe/.riftpipe-sync/e7c05b0d7a90…`.)
-5. Live check on https://riftboard.rat-catfish.ts.net (screenshots to `/tmp/link-fingerprint/live/`):
-   - `curl -s https://riftboard.rat-catfish.ts.net/version.txt` matches the deployed commit.
+5. Live check on https://riftboard.<tailnet> (screenshots to `/tmp/link-fingerprint/live/`):
+   - `curl -s https://riftboard.<tailnet>/version.txt` matches the deployed commit.
    - Open the link from 4: the card opens on the riftpipe board; the address bar reads `?b=<your slug>&card=…`, no `fp=`.
    - Card pop-up → Copy link: the copied link has `fp=e7c05b0d`.
    - Edit the link's `b=` to `?b=renamed&fp=e7c05b0d&card=tk_3d6aad83`: it still opens the card (by fingerprint).

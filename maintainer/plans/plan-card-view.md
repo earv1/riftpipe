@@ -685,7 +685,7 @@ Commit: `docs: the kanban card view — modal, markdown rendering and its plugin
 
 ## Phase D — UX loops on the card pop-up (worker, `ux` skill)
 
-Read `/Users/earv1/Documents/git/personal/pi-kit/main/skills/ux/SKILL.md` and its `references/`
+Read `~/Documents/git/personal/pi-kit/main/skills/ux/SKILL.md` and its `references/`
 (heuristics.md, checklist.md, review-report.md) first. Scope: **the card pop-up and what it renders,
 nothing else on the board.** Users and task (inferred): a board member opens a card to read it, then
 edits the description, comments or attaches. The one action that counts is reading and acting on a
@@ -756,7 +756,7 @@ Commit: `kanban web: card pop-up UX loop <n> — <the main fixes, short>`
 
 ## Phase E — themes for the whole app
 
-Palette source: unseen's bundled library `/Users/earv1/Documents/git/personal/unseen/main/runner/palettes/seeds.json`
+Palette source: unseen's bundled library `~/Documents/git/personal/unseen/main/runner/palettes/seeds.json`
 (at `dec96df4d`). It holds 10 palettes `{id, name, kind: light|dark, feel, suits, tokens}` with 13
 kebab-case roles (`ground, surface, surface-2, ink, muted, rule, accent, accent-hover, accent-ink,
 on-accent, band, band-ink, focus`; labels in `runner/lib/palette/roles.ts`). Its admission pairs are

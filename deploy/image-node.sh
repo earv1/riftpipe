@@ -3,7 +3,8 @@
 # An image build runs on the node its build-queue slot is on (homeserver docs/build-queue.md): nas-worker when that
 # slot and daemon are free, hal otherwise. The lease and the Docker daemon must always agree, so the context comes
 # from buildq's BUILDQ_NODE, never from a fixed `--context hal`.
-REGISTRY=docker-registry.rat-catfish.ts.net
+# shellcheck source=deploy/maintainer-env.sh
+. "$(dirname "${BASH_SOURCE[0]}")/maintainer-env.sh"   # REGISTRY, from RIFTPIPE_TAILNET (deploy/README.md)
 
 # image_lease KIND CMD [ARGS…]: re-run CMD under a buildq slot of kind KIND, at the tier BUILDQ_TIER (else low)
 # and the target HAL_TARGET (hal|nas|auto, else auto). Returns without a lease when one is already held, with

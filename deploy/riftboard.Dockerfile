@@ -4,7 +4,7 @@
 #   riftpipe boards run                          the always-on board host (container `peer`, env
 #                                                RIFTPIPE_CONFIG_DIR=/data/config RIFTPIPE_BOARDS_DIR=/data/boards RIFTPIPE_KEYSTORE=file
 #                                                RIFTPIPE_PORTMAPPER=off — a pod has no UPnP/PCP gateway to probe; the
-#                                                chart sets the env, see ticket-peer-idle.md step 3)
+#                                                chart sets the env, see maintainer/notes/ticket-peer-idle.md step 3)
 #   riftboard-layout /data riftpipe              init container: moves a one-tree volume to a folder per board
 #   /srv/riftboard/web                           the built kanban bundle (plus a join-only config.json), copied out by an
 #                                                init container
@@ -28,7 +28,7 @@ RUN riftpipe device-id /tmp/smoke >/dev/null && rm -r /tmp/smoke
 RUN RIFTPIPE_CONFIG_DIR=/tmp/c RIFTPIPE_BOARDS_DIR=/tmp/b RIFTPIPE_KEYSTORE=file riftpipe boards host smoke && RIFTPIPE_CONFIG_DIR=/tmp/c riftpipe boards list | grep -q smoke && rm -r /tmp/c /tmp/b
 ARG RIFTPIPE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=$RIFTPIPE_COMMIT
-# Served as /version.txt, so `curl https://riftboard.rat-catfish.ts.net/version.txt` shows what is deployed.
+# Served as /version.txt, so `curl https://riftboard.<tailnet>/version.txt` shows what is deployed.
 RUN echo "$RIFTPIPE_COMMIT" > /srv/riftboard/web/version.txt
 USER 1000:1000
 CMD ["riftpipe"]

@@ -1,8 +1,95 @@
 # riftpipe
 
-**Open a rift, pipe through it.** Live, peer-to-peer sync for text and files —
-no server, no account, end-to-end encrypted. Two machines converge on the same
-content; edit either side and both stay in sync.
+**Live peer-to-peer file sync that picks the fastest, safest way to sync each kind of file.**
+
+> [!WARNING]
+> **Experimental and unaudited.** riftpipe 0.1 is a one-person research project. Links are end-to-end encrypted,
+> but nothing here has had a security audit. A ticket is a password: anyone who holds it can join. Peers that hold a
+> ticket can still forge each other's edits, because insider signing isn't built yet ([SECURITY.md](SECURITY.md)).
+> The wire protocol and the on-disk formats may change in any release before 1.0.
+
+## How each kind of file syncs
+
+Each file in a shared folder gets the sync method that suits its type, chosen by glob in `riftpipe.toml`. Changes go out as they happen, not when a file is saved and closed.
+
+| Files | Method (`algo`) | What you get |
+|---|---|---|
+| Text and code (`*.md`, `*.txt`, …) | **Eg-walker** (`text-crdt`), through [diamond-types](https://github.com/josephg/diamond-types) | Two people typing in the same file both keep their edits, merged character by character. Eg-walker stores the edit history and replays only edits that happened at the same time; it doesn't keep a permanent merge structure in memory the way Yjs or Automerge do. |
+| PNG images | **Tiles** (`image`) | The image is cut into 64×64 tiles and only changed tiles are sent, so others see a drawing appear as it's drawn. Two people drawing in different parts of the image both keep their strokes; within one tile the last write wins. |
+| `key = value` files (`meta.toml`, `row.toml`) | **Per-key records** (`lww-record`) | Edits to different keys both survive; for the same key the last write wins. Enough to use a folder as a small database: one folder per table, one file per row. |
+| Databases and other append-only logs | **Log replication** (`wal-db`) | Whole log entries are copied and put in the same order on every machine. |
+| Everything else (binaries, JPEG, archives, …) | **rsync block diff** (`rsync-file`, the default) | Only the changed blocks of a file are sent. If two machines change the same file, the last write wins. |
+
+**In-memory mode (experimental):** `--memory`, or `backing = "memory"` on a rule, keeps files in RAM instead of on disk, for example as a cache shared between machines. It may change or go away before 1.0.
+
+## Why treat live sharing as data sync
+
+Most live tools work around a server: every edit goes up to it, the server decides the order and pushes the result to everyone else. riftpipe treats live sharing as a data sync problem instead. Every machine holds a full copy of the data and exchanges only what changed, directly with the others, and every copy ends up the same.
+
+What that gets you:
+
+- **Offline is the same code path as live.** A machine that drops off just syncs the difference when it's back. There's no separate offline mode to get wrong.
+- **No one holds your data for you.** No account and no vendor. If a service goes away, your files are still on your disks.
+- **End-to-end encryption comes naturally.** Relays only pass encrypted bytes along. A server that merges edits has to be able to read them.
+- **Any program can take part.** The shared thing is a folder, so an editor, a script, a CLI or an AI agent all work on the same files without a plugin or an API.
+- **A better flow for AI agents.** An agent works on plain local files, so you can build and run it on your own machine first. When more people join, share the folder and they see the agent's work live. You don't need to rewrite it for a server or move it to a hosted platform. riftboard is built this way: agents and people edit the same board files.
+- **Lower latency.** Peers connect directly when they can. Two machines on the same network never send an edit across the internet.
+- **Little to run.** No server does work per edit; peers connect directly when they can, and fall back to a relay only when they can't — you can run your own instead of the public one.
+- **One model for every kind of data.** Text, images, records and logs all sync the same way, each with a merge that suits it (see the table above).
+- **Every copy is a full copy.** Reads are local and instant, and every machine is a backup.
+
+What it costs:
+
+- **No central referee.** Rules like "only one person can claim this seat" need extra design, because there's no server to decide. riftpipe adds invite-only boards, where removing a device cryptographically drops its access; a plain shared folder's link is full access until you replace it, and neither fits something like payments or stock counts.
+- **Every member stores everything.** That's fine for documents and boards, but not for huge datasets.
+- **Anyone with a ticket is fully trusted** today ([SECURITY.md](SECURITY.md)).
+
+## Quick start
+
+```sh
+# 1. Install (macOS on Apple silicon shown; other builds are on the Releases page, see Install below)
+curl -fsSL https://github.com/earv1/riftpipe/releases/latest/download/riftpipe-aarch64-apple-darwin.tar.gz | tar -xz && sudo install riftpipe-aarch64-apple-darwin/riftpipe /usr/local/bin/
+
+# 2. Machine A: host a folder. It writes a ticket to ./project.ticket (--print-ticket also prints it)
+riftpipe connect --accept ./project --print-ticket
+
+# 3. Machine B: join with that ticket. *.md files merge as you both type; other files, last writer wins
+mkdir -p project && riftpipe connect <ticket> ./project
+```
+
+## How it compares
+
+For mature sync between your own devices, use Syncthing. To pair-edit from your editor, Teamtype is further along. To
+send a file once, use croc. riftpipe's angle is one tool where text merges and binaries diff, with browser peers, an
+in-memory mode and per-folder access control.
+
+| | riftpipe | Syncthing | Teamtype | croc |
+|---|---|---|---|---|
+| What it's for | Live sync of a folder or a file between peers | Continuous folder sync between your own devices | Live co-editing of a folder from your editor | Sending files once, with a code |
+| Two people edit the same text file | Merged character by character (eg-walker) | One side gets a `.sync-conflict` copy | Merged (Automerge CRDT) | — (one-way transfer) |
+| Binary files | Block diff, last writer wins | Block-level sync | Not its focus | Whole-file transfer |
+| Images | Tiles merge; live as someone draws | Conflict copy | — | Whole-file transfer |
+| Editor integration | Neovim bridge; any program through a JSON-lines pipe | — (works on files) | Neovim, Emacs, VS Code, JetBrains | — |
+| Browser peers | Yes (wasm) | — | — | — |
+| Transport | iroh QUIC: direct when it can hole-punch, relayed otherwise | Own protocol, with discovery and relay servers | iroh | A relay server |
+| Maturity | Experimental, unaudited | Mature, widely used | Active, funded | Mature |
+| License | MIT OR Apache-2.0 | MPL-2.0 | AGPL-3.0 | MIT |
+
+## Install
+
+Prebuilt binaries for every release are on the [Releases page](https://github.com/earv1/riftpipe/releases), as
+`riftpipe-<target>.tar.gz` with a `.sha256` next to each: `aarch64-apple-darwin` (macOS, Apple silicon),
+`x86_64-apple-darwin` (macOS, Intel), `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (Linux, glibc 2.35
+or newer). The binaries aren't signed.
+
+From source (a recent stable Rust):
+
+```sh
+cargo install --locked --git https://github.com/earv1/riftpipe --tag v0.1.0 riftpipe
+```
+---
+
+## What it can do
 
 riftpipe is a Unix-like terminal construct: it speaks tickets and pipes, not
 logins and clouds. Under the hood it's an [eg-walker text
@@ -10,32 +97,15 @@ CRDT](https://github.com/josephg/diamond-types) and an rsync block-diff carried
 over [iroh](https://www.iroh.computer/) QUIC (direct when it can hole-punch,
 relayed only to bootstrap), each link authenticated and encrypted.
 
-```sh
-# machine A — share a folder; --print-ticket prints its ticket (also in ./project.ticket)
-riftpipe share ./project --print-ticket
-
-# machine B — join with the ticket; the folder converges, live
-riftpipe join <ticket> ./project
-```
-
----
-
-## What it can do
-
 ### 1. Collaborative editing in *your* editor (not a browser)
-Edit the same document from two machines, char-by-char, with a real CRDT doing
-the merge — concurrent edits never clobber each other. A Neovim bridge ships in
+Edit the same document from two machines, char-by-char — concurrent edits never clobber each other (eg-walker does the merge; see [How each kind of file syncs](#how-each-kind-of-file-syncs)). A Neovim bridge ships in
 `nvim/riftpipe.lua`; any editor can drive it because the boundary is a tiny
 line-delimited JSON protocol on stdin/stdout (`--pipe`). Think serverless,
 self-hosted, end-to-end-encrypted collaborative editing for code and prose.
 
 ### 2. Keep a project folder in sync across your own machines
 `share`/`join` a **directory** and riftpipe syncs the whole tree, picking the
-right algorithm per file from `riftpipe.toml`:
-- text & code (`*.md`, `*.txt`, …) merge with the **text CRDT** — edit both
-  sides at once, nothing is lost;
-- binaries/assets sync with **rsync** block-diff — only changed blocks go over
-  the wire (last-writer-wins per file).
+right algorithm per file from `riftpipe.toml` (see [How each kind of file syncs](#how-each-kind-of-file-syncs)).
 
 A laptop↔desktop live mirror with no Dropbox, no cloud, no daemon account.
 
@@ -45,7 +115,7 @@ direct link. Nothing touches a third party; when you both quit, it's gone. Great
 for a quick shared workspace, a pairing session, or moving a tree between boxes
 behind different NATs.
 
-### 4. Sync that never touches disk (`--memory`)
+### 4. Sync that never touches disk (`--memory`, experimental)
 Hold resources in RAM instead of mirroring to files. The bytes live only in
 process memory; a single `--process` file reports each resource's **size + hash**
 (no contents) so you can watch what's flowing without persisting it. Useful for
@@ -62,53 +132,24 @@ queue up and apply on reconnect.
 The `--pipe` protocol is just JSON lines — `{"op":"insert","pos":N,"text":"…"}`
 in, remote edits out. Any program (a test, a bot, a build tool) can be a peer.
 
-### 7. Run a P2P kanban — files *are* the database (no DB, no cloud)
-A serverless, end-to-end-encrypted kanban board. The board **is a directory tree**
-— `board.md` plus a folder per ticket (`card.md` prose, `meta.toml` structure,
-`comments/*.md`) — synced by folder mode: prose merges with the text CRDT,
-structure is last-writer-wins per file, so concurrent edits and card moves don't
-clobber. The app lives in `projects/kanban/` and consumes riftpipe as a library;
-the library itself stays app-blind. Host the built bundle with the generic static
-host, and join the same tree as files from the CLI:
-```sh
-projects/kanban/run.sh serve             # build + host the UI (→ riftpipe serve dist/)
-riftpipe connect <share-link> ./board    # join the board as a live file tree
-```
-No database, no account — the board stays human-editable and git-friendly.
-
-### 8. …or run the whole app **in a browser**, no local server
-The same core compiles to WebAssembly (`riftpipe-core` + the `web/` crate): the
-eg-walker CRDT runs in the page, the board persists to the browser's private
-filesystem (**OPFS**), and the JSON API the UI calls is handled by wasm — so
-there's no localhost process, just a static bundle. Two browsers connect
-**peer-to-peer over WebRTC by sharing a link**: the connection id lives in the URL
-hash, a tiny content-blind signaling server (`riftpipe signal`) pairs the room,
-and data then flows direct. *Verified headlessly in real Chrome* — CRDT
-convergence, OPFS persistence, and link-based connection all pass; wiring the
-board's per-file sync over that link is the active next step.
-
-### 9. Embed the CRDT in your own web app
+### 7. Embed the sync engine in your own web app
 `riftpipe-core` ships as a wasm package (`wasm-pack build`): `import { RiftDoc }`
 and you have an eg-walker document — `editTo` / `delta` / `merge` / `content`,
 plus `persist` / `load` to OPFS — the *same* CRDT the native CLI runs. Snapshot
 in, deltas out; converge with any peer over the link of your choice.
 
 ### Planned
-- **`wal-db`** — append-only write-ahead-log replication for databases (sync
-  *state* separately from a *view*, e.g. a database's authoritative rows vs. a
-  materialized read-model).
-- **`image`** — codec-aware tile/region merge for editing pictures live.
 - Granular editor edits, per-resource memory/file choice, folder deletes.
 
 ---
 
-## Install & run
+## Build and run from source
 
 Requires a recent Rust toolchain.
 
 ```sh
 cargo build --release          # binary at target/release/riftpipe
-cargo test                     # full suite
+# tests run under a local relay: see CONTRIBUTING.md
 
 # offline demo (no networking)
 cargo run -- text              # eg-walker text convergence
@@ -146,34 +187,14 @@ glob = "**/*.md"
 algo = "text-crdt"
 ```
 
-### Kanban + browser
+### Browser (wasm)
 ```sh
-# host the built app bundle (generic static host — riftpipe stays app-blind)
-projects/kanban/run.sh serve             # → riftpipe serve dist/ on :8080
-
 # the connection broker for browser peers (self-hosted, content-blind)
 riftpipe signal --port 9000
 
 # build the browser (wasm) package and verify it headlessly in real Chrome
 cd web && wasm-pack build --target web && ./test-headless.sh
-
-# mint a shareable connection link (the id is the room two peers join)
-./web/share-link.sh https://your-host    # -> https://your-host/#<id>
 ```
-The kanban layout lives in the app (`projects/kanban/`), not in the library —
-riftpipe syncs the directory tree byte-for-byte and never parses a card, so the
-board is portable between the browser build and any CLI peer that joins the tree.
-
-#### Publish it & share with a friend — nothing to host
-The browser build deploys to **GitHub Pages** (`.github/workflows/pages.yml`): push
-to `main` and the wasm core + SolidJS bundle ship to `https://<user>.github.io/<repo>/`.
-By default it syncs **peer-to-peer over iroh**, so there's **no signaling server,
-no STUN/TURN, no backend to run** — the bootstrap and transport ride n0's free,
-end-to-end-encrypted relays. Open the page (the tab becomes the host and writes its
-ticket into the URL), send the `…/#<ticket>` link to a friend, and you're
-collaborating live. A `?transport=ws` path (a hosted `wss://` signaling server +
-WebRTC) also exists, but only for bridging a browser to a **native** peer. Full
-walkthrough: **[docs/deploy-pages.md](docs/deploy-pages.md)**.
 
 ### Useful flags
 | flag | meaning |
@@ -199,9 +220,11 @@ walkthrough: **[docs/deploy-pages.md](docs/deploy-pages.md)**.
     flows direct after the handshake.
 - **The seam** — each resource is synced by a pluggable `Syncer` (a *Strategy*):
   advertise what you have, answer "what are you missing", merge an opaque delta.
-  Today's strategies are `text-crdt` (diamond-types eg-walker) and `rsync-file`
-  (rolling weak checksum + blake3 strong hash + token-stream diff, last-writer-
-  wins so bidirectional reconcile converges).
+  Today's strategies are `text-crdt` (diamond-types eg-walker), `image` (tile
+  last-writer-wins), `lww-record` (per-key last-writer-wins) and `wal-db` (log
+  replication); `rsync-file` (rolling weak checksum + blake3 strong hash +
+  token-stream diff, last-writer-wins so bidirectional reconcile converges) is
+  the default for everything else.
 - **Folders** — one link multiplexes many resources, each frame tagged with its
   path; unknown paths are discovered from the peer.
 
@@ -214,35 +237,30 @@ End-to-end encrypted; the secret rides in the ticket, so **anyone with the
 ticket can join** — treat it like a password and share it over a trusted
 channel. iroh's default relays are convenient for bootstrapping but see your
 metadata; a direct connection removes them from the data path, and you can
-self-host a relay for production.
+self-host a relay for production. Details, and the honest list of what isn't protected yet: [SECURITY.md](SECURITY.md).
 
 ## Status
 
-Early/experimental (`v0.0.0`), developed against loopback and local networks.
-Working: text CRDT, rsync, folder sync, in-memory mode, reconnection, the nvim
-bridge, and the browser stack — the wasm CRDT, OPFS
-persistence, WebRTC + link-based signaling, the generic in-browser file API, **and
-per-file tree sync over the link** (two browsers converge card prose as a CRDT
-and structural moves as LWW). All verified headlessly in real Chrome, and the full
-**two-real-browser loop is verified end-to-end with Playwright** (a card created
-in one browser's UI appears in the other, no server in the data path). The SolidJS
-app builds as a self-contained static bundle. The **browser↔native bridge** works
-too — and **board sync between a native peer and a browser is bidirectional**: a
-card made in the browser UI lands on the native peer's disk, and editing the
-native `card.md` in any editor updates the browser (`riftpipe connect`,
-shared `riftpipe_core::sync`; verified end-to-end with Playwright). The **cross-NAT
-relay fallback** is verified too — forcing relay-only ICE through a local TURN
-server, two native peers *and* a browser↔native pair connect entirely through the
-relay (the worst-case hostile-NAT path). `wal-db` and `image` (PNG tile merge) are
-implemented too. The one thing
-**not** yet proven is direct NAT *traversal* between two distinct public IPs, which
-needs two machines on different networks (the relay fallback there is already
-proven) — a hardware requirement, not a code gap.
+Experimental, `v0.1.0`, with no compatibility promise before 1.0: the wire protocol and the on-disk formats may change
+in any release (see [CHANGELOG.md](CHANGELOG.md)). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Working and tested: the text CRDT, rsync block-diff, folder sync, in-memory mode, reconnection with catch-up, the
+Neovim bridge, the browser stack (the wasm CRDT, OPFS persistence, WebRTC and iroh transports), browser↔native sync,
+and the relay fallback for hostile NATs (relay-only, through a local TURN server). Not yet proven: direct NAT traversal
+between two different public networks. Not yet built: insider signing ([SECURITY.md](SECURITY.md)).
+
+`projects/kanban/` is an app built on riftpipe that lives in this repo for now. It isn't part of this release, and it
+will move to its own repository.
 
 ## License
 
-[Elastic License 2.0](LICENSE) (`Elastic-2.0`) — **source-available, not OSI
-open source.** Free to use, modify, and distribute, including inside your own
-products and for internal commercial use. The one limitation: you may **not**
-offer riftpipe to third parties as a hosted or managed service. See
-[`LICENSE`](LICENSE) for the exact terms.
+riftpipe is dual-licensed under either of
+
+- [MIT license](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option. The exception is `projects/kanban/` (riftboard), which is licensed under the
+[GNU Affero General Public License v3.0 only](projects/kanban/LICENSE) (`AGPL-3.0-only`).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in riftpipe by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

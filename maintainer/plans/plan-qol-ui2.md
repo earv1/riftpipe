@@ -1484,9 +1484,9 @@ Not for plan-workers.
    full gate (rust, web, release, all smoke specs including `view-filters` and `column-edit`), the image and the
    deploy, and it waits until `/version.txt` matches. Any spec that `passed only on retry` goes into
    `deploy/ci/quarantine.txt` with a `#flaky` card, per agent.md.
-4. Live check on https://riftboard.rat-catfish.ts.net, desktop and phone widths. Save screenshots to
+4. Live check on https://riftboard.<tailnet>, desktop and phone widths. Save screenshots to
    `/tmp/qol-ui2/live/`:
-   - `curl -s https://riftboard.rat-catfish.ts.net/version.txt` matches the deployed commit.
+   - `curl -s https://riftboard.<tailnet>/version.txt` matches the deployed commit.
    - **Filters** (riftpipe board): Tag `#qol`, then `not #ungroomed`, hide Done, search `column`. The address bar
      holds `tag=qol&notag=ungroomed&hide=Done&q=column` (screenshot). Reload: same view. Paste the URL into a new
      tab: same view. Open a card, Back: the drawer closes, the filters stay. Clear filters (screenshot).
