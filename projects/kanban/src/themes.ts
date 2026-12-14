@@ -61,8 +61,11 @@ export interface Theme {
 }
 
 export const THEME_KEY = "riftpipe-kanban-theme";
-export const DEFAULT_LIGHT: ThemeId = "classic";
-export const DEFAULT_DARK: ThemeId = "graphite-ice";
+/** The theme of a device with no stored choice, whatever its OS colour scheme. */
+export const DEFAULT_THEME: ThemeId = "night-brass";
+/** What "System" shows under a light / dark OS colour scheme. */
+export const SYSTEM_LIGHT: ThemeId = "classic";
+export const SYSTEM_DARK: ThemeId = "graphite-ice";
 
 /** Base roles shared by light themes (unseen seeds, status/syntax/shadow/project). */
 const SHARED_LIGHT = {
@@ -261,11 +264,11 @@ export const THEMES: Theme[] = [
   }),
 ];
 
-/** Unknown or missing values are "system": the default, never an error. */
+/** Unknown or missing values are DEFAULT_THEME, never an error; "system" is a choice like any theme. */
 export function parseThemeChoice(v: string | null): ThemeChoice {
   if (v === "system") return "system";
   if (v !== null && THEMES.some((t) => t.id === v)) return v as ThemeId;
-  return "system";
+  return DEFAULT_THEME;
 }
 
 function declBlock(t: Theme, indent: string): string {
@@ -273,18 +276,17 @@ function declBlock(t: Theme, indent: string): string {
 }
 
 export function themeCss(): string {
-  const light = THEMES.find((t) => t.id === DEFAULT_LIGHT)!;
-  const dark = THEMES.find((t) => t.id === DEFAULT_DARK)!;
+  const dark = THEMES.find((t) => t.id === SYSTEM_DARK)!;
   const blocks: string[] = [];
-  blocks.push(
-    `:root, [data-theme="${light.id}"], [data-theme="system"] {\n  color-scheme: light;\n${declBlock(light, "  ")}\n}`,
-  );
   for (const t of THEMES) {
-    if (t.id === light.id) continue;
-    blocks.push(`[data-theme="${t.id}"] {\n  color-scheme: ${t.scheme};\n${declBlock(t, "  ")}\n}`);
+    const selectors = [`[data-theme="${t.id}"]`];
+    // A root with no data-theme yet (first paint) shows the default theme.
+    if (t.id === DEFAULT_THEME) selectors.unshift(":root:not([data-theme])");
+    if (t.id === SYSTEM_LIGHT) selectors.push(`[data-theme="system"]`);
+    blocks.push(`${selectors.join(", ")} {\n  color-scheme: ${t.scheme};\n${declBlock(t, "  ")}\n}`);
   }
   blocks.push(
-    `@media (prefers-color-scheme: dark) {\n  :root:not([data-theme]), [data-theme="system"] {\n    color-scheme: dark;\n${declBlock(dark, "    ")}\n  }\n}`,
+    `@media (prefers-color-scheme: dark) {\n  [data-theme="system"] {\n    color-scheme: dark;\n${declBlock(dark, "    ")}\n  }\n}`,
   );
   return blocks.join("\n\n");
 }
