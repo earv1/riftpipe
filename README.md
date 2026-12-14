@@ -241,8 +241,13 @@ proven) — a hardware requirement, not a code gap.
 
 ## License
 
-[Elastic License 2.0](LICENSE) (`Elastic-2.0`) — **source-available, not OSI
-open source.** Free to use, modify, and distribute, including inside your own
-products and for internal commercial use. The one limitation: you may **not**
-offer riftpipe to third parties as a hosted or managed service. See
-[`LICENSE`](LICENSE) for the exact terms.
+riftpipe is dual-licensed under either of
+
+- [MIT license](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option. The exception is `projects/kanban/` (riftboard), which is licensed under the
+[GNU Affero General Public License v3.0 only](projects/kanban/LICENSE) (`AGPL-3.0-only`).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in riftpipe by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

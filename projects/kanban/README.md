@@ -274,3 +274,8 @@ shows the card's own images; Edit is the plain textarea; `riftboard attach`.
 
 **Themes**: a topbar switcher (System, Classic + 6 palettes from unseen), saved per device,
 all passing WCAG 2.2 AA contrast (`themes.test.ts`).
+
+## License
+
+`AGPL-3.0-only` ([LICENSE](LICENSE)). The riftpipe crates it builds on (`riftpipe-core`, `riftpipe-web`) are
+`MIT OR Apache-2.0`.
