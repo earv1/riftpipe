@@ -16,9 +16,10 @@ Stages, in order, each printed with its own elapsed time:
 
 1. **Clean-tree check.** A dirty working tree is refused (`ALLOW_DIRTY=1` builds anyway, tagged
    `<commit>-dirty`); a dirty build can never go live — only `--staging` or `--no-deploy` accept it.
-2. **Gate** — `deploy/ci/gate.sh` on hal, under `HAL_SLOT=fastloop` so it gets its own source and
-   target volumes and never queues behind another worktree's `hal-check` runs. A passing gate hands
-   back the exact binary and bundle it just tested (`--artifacts`).
+2. **Gate** — `deploy/ci/gate.sh` through hal-check (high tier: on nas-worker when its slot is free,
+   else hal), under `HAL_SLOT=fastloop` so it gets its own source and target volumes on each daemon and
+   never queues behind another worktree's `hal-check` runs. A passing gate hands back the exact binary and
+   bundle it just tested (`--artifacts`).
 3. **Image** — `deploy/riftboard.Dockerfile` built `FROM` those artifacts (no second compile, no
    cache-mount staleness) and pushed as `riftboard:<tag>`. The default tag is the highest all-digit
    tag already in the registry, plus one; pushing over an existing tag needs `FORCE=1`.
@@ -129,26 +130,23 @@ checks the routing without a lease.
 
 `HAL_TARGET=hal|nas|auto` (homeserver `docs/build-queue.md` → nas-worker's hal-check slot) picks which
 daemon runs the command: `hal`, or `nas` (nas-worker's own dind, reached through the Mac's `nas` docker
-context). Default by tier: **high** (the gate) always stays on `hal`, so the fastloop gate keeps its warm
-`fastloop` slot and its measured budget; **normal** defaults to `auto` (for non-browser checks, nas when
-`build-nas` has a free slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal);
-**low**/**idle** default to `nas`. `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with
+context). Default by tier: **high** (the gate) and **normal** use `auto` (nas when `build-nas` has a free
+slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal, without waiting for nas);
+**low**/**idle** default to `nas`. High was pinned to hal until 2026-12-14; a warm gate now takes about half
+as long on nas as on the loaded hal (below). `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with
 no `nas` context on the machine running hal-check.sh). Slots (the `HAL_SLOT` volumes below) are per daemon,
 so a slot's first run on nas-worker builds from cold. On the 14 GiB VM, hal-check uses the usual
 parallelism inside the 8 GiB NAS dind. It passes `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
 `SMOKE_JOBS` to that daemon's container only if set by the caller.
 
-**Browser checks under `auto` go to hal.** This covers the known browser entrypoints in the command line:
-`web/test-headless.sh`, `wasm-pack test --headless`, kanban `e2e/run-*.sh` and `e2e/*.mjs`, `playwright test`,
-the gate, and the periodic script when it includes browser checks. Pin opaque wrappers to hal with
-`HAL_TARGET=hal`. Explicit `HAL_TARGET=nas` still allows deliberate NAS testing.
-
-On 2026-12-10 (tk_4e7b17b4), the kernel on nas-worker OOM-killed `wasm-bindgen-test-runner` and `dockerd`
-together at 18:01:26, 18:11:23, and 18:23:12 UTC when the shared 4 GiB dind cgroup filled. Kubernetes
-reported `OOMKilled` (137); the waiting Docker client lost the daemon and returned 125 (`unexpected EOF`).
-It happened before Chromium started, while the headless WASM test runner was preparing its test module,
-not because of the browser's `/dev/shm` (hal-check already provides 2 GiB). Keep the routing exception
-until the NAS can run the headless WASM checks reliably without killing dind.
+**Browser, gate and periodic runs go to nas under `auto` too** (tk_4c4c9788). From 2026-12-10 to 2026-12-14
+`auto` kept them on hal (tk_4e7b17b4): the kernel on nas-worker OOM-killed `wasm-bindgen-test-runner` and
+`dockerd` together when the shared dind cgroup was 4 GiB. Since homeserver #376 the NAS dind is 8 GiB, and the
+headless WASM tests, the gate and the periodic script run there; the numbers are under *NAS browser and gate
+runs, 2026-12-14* below. `auto` doesn't wait for nas: buildq moves an `auto` lease that nas doesn't admit
+within 15 s to hal, and if nas-worker admits it but doesn't start it within 120 s (buildq exit 69),
+hal-check reruns the command on hal; with an explicit `HAL_TARGET=nas` both waits stand. `deploy/ci/test-hal-check-routing.sh` covers
+the routing.
 
 ## The periodic tier
 
@@ -387,3 +385,31 @@ non-loopback network device: `net::webrtc::tests::channel_not_open_by_the_deadli
 web ok (17s), release ok (2s). No code change made for this (plan step 11): the WebRTC path is out of this plan's
 scope (native_peers_bridge_via_signaling_server is already quarantined, tk_16d1e086; the other 7 are periodic-only
 or exercise the same signaling-server bridge).
+
+### NAS browser and gate runs, 2026-12-14 (branch `pi/nas-first`, tk_4c4c9788)
+
+`HAL_TARGET=nas HAL_SLOT=nasprobe`, one run at a time, on the 8 GiB `docker-nas` dind. Memory from the kubelet's
+stats summary for the dind pod every 10 s (so short peaks are missed) and the pod cgroup's `memory.events`:
+
+| run | result | wall | dind RSS peak | working set peak |
+|---|---|---|---|---|
+| tk_4e7b17b4 repro: `web/test-headless.sh recovery_web`, first build on the slot | ok | 306 s | 4.66 GiB | 7.40 GiB |
+| `deploy/ci/gate.sh` | ok (`assignee` passed only on retry, tk_17aad7f5) | 177 s | 2.16 GiB | 5.23 GiB |
+| `web/test-headless.sh recovery_web` | ok | 53 s | 3.71 GiB | 4.25 GiB |
+| `deploy/ci/gate.sh` | ok | 169 s | 2.09 GiB | 2.77 GiB |
+| `web/test-headless.sh recovery_web` | ok | 55 s | 4.83 GiB | 5.61 GiB |
+| `deploy/ci/gate.sh` | ok | 157 s | 1.99 GiB | 3.04 GiB |
+| `deploy/ci/periodic.sh` (full) | 882/882 nextest, web headless ok, e2e all but `history` (fails every run, tk_e4498de4) | 1170 s | 4.76 GiB | 6.66 GiB |
+
+The cgroup reached its 8 GiB limit (page cache included) and reclaimed: `memory.events` `max` rose by 6315 over
+the first six runs. `oom`, `oom_kill` and `oom_group_kill` stayed 0, the kernel logged no OOM, and the dind never
+restarted (a homeserver deploy replaced the pod between the gates and the periodic run; its counters stayed 0 too).
+
+High tier back to back (warm `nasprobe` slot on each daemon; hal at load ~32, CPU PSI `some avg300` ~65 %):
+
+| | waited for the lease | gate (`PASSED in`) | rust / web / release / smoke |
+|---|---|---|---|
+| hal | 57 s | 262 s | 103 / 23 / 2 / 159 s |
+| nas | 32 s | 140 s | 84 / 12 / 5 / 56 s |
+
+nas took 0.53× hal's time, so high defaults to `auto` too.

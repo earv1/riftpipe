@@ -5,8 +5,9 @@
 #   deploy/fastloop.sh --next-tag            print the default tag and exit
 #
 #   1. refuses uncommitted changes (ALLOW_DIRTY=1 builds anyway, marked <commit>-dirty; a dirty build never goes live)
-#   2. gate: deploy/ci/gate.sh on hal (HAL_SLOT=fastloop: its own source/target volumes, so it never queues
-#      behind other worktrees' hal-check runs); a passing gate hands back the binary + bundle it tested
+#   2. gate: deploy/ci/gate.sh through hal-check, on nas-worker when its slot is free, else hal (HAL_SLOT=fastloop:
+#      its own source/target volumes on each daemon, so it never queues behind other worktrees' hal-check runs);
+#      a passing gate hands back the binary + bundle it tested
 #   3. image: deploy/riftboard.Dockerfile FROM those artifacts, pushed as riftboard:<tag> — default: the highest
 #      all-digit tag in the registry + 1; an existing tag is refused unless FORCE=1. deploy/riftboard-image.sh takes
 #      its own build-queue slot and builds on hal or nas-worker, whichever is free (HAL_TARGET=hal|nas pins it)
