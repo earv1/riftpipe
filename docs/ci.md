@@ -45,9 +45,9 @@ deploy/hal-check.sh -- 'deploy/ci/gate.sh --artifacts' | tar -tvf -   # also lis
 Four lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with start/end times in
 `$GATE_LOGS/timeline`. rust, web and release run in parallel; smoke starts once web has passed and release and
 rust are done, so the browsers share the container's CPUs with neither the release compile nor the rust lane's
-6-thread test run (both timed specs out on their first try; see "Smoke first tries" under **Measured**):
+test run (both timed specs out on their first try; see "Smoke first tries" under **Measured**):
 
-- **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 6 threads), minus
+- **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 4 threads), minus
   `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
   marked `rust-built` in the timeline).
 - **web** — the kanban wasm crate (`wasm-pack build --no-opt`, then `deploy/ci/wasm-opt-cached.sh`,
