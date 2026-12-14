@@ -18,8 +18,8 @@ Stages, in order, each printed with its own elapsed time:
    `<commit>-dirty`); a dirty build can never go live — only `--staging` or `--no-deploy` accept it.
 2. **Gate** — `deploy/ci/gate.sh` through hal-check (high tier: on nas-worker when its slot is free,
    else hal), under `HAL_SLOT=fastloop` so it gets its own source and target volumes on each daemon and
-   never queues behind another worktree's `hal-check` runs. A passing gate hands
-   back the exact binary and bundle it just tested (`--artifacts`).
+   never queues behind another worktree's `hal-check` runs. A passing gate hands back the exact binary and
+   bundle it just tested (`--artifacts`).
 3. **Image** — `deploy/riftboard.Dockerfile` built `FROM` those artifacts (no second compile, no
    cache-mount staleness) and pushed as `riftboard:<tag>`. The default tag is the highest all-digit
    tag already in the registry, plus one; pushing over an existing tag needs `FORCE=1`.
