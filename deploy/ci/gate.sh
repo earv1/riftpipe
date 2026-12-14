@@ -2,12 +2,12 @@
 # deploy/ci/gate.sh [--artifacts] — the gate (docs/ci.md). Runs in the riftpipe-dev container from the checkout
 # root, normally through hal-check (deploy/fastloop.sh does: HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh --artifacts).
 # Four lanes, each logging to $GATE_LOGS/<lane>.log (default /tmp/gate), timings in $GATE_LOGS/timeline:
-#   rust     cargo nextest, profile gate (1 retry, 6 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run); runs under deploy/ci/hermetic-net.sh
+#   rust     cargo nextest, profile gate (1 retry, 4 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run); runs under deploy/ci/hermetic-net.sh
 #   web      kanban wasm (--no-opt + cached wasm-opt) → vite bundle → deno tests + check
 #   release  the native release binary (own target dir, /cache/target-release) and `cargo check` of web/ for wasm32
 #   smoke    the smoke e2e specs (run-suite.sh smoke) against the web lane's bundle, under deploy/ci/hermetic-net.sh
 # rust, web and release run in parallel; smoke starts once web has passed and release and rust are done, so the browsers
-# don't share the container's CPUs with the release compile or the rust lane's 6-thread test run (both timed specs out
+# don't share the container's CPUs with the release compile or the rust lane's test run (both timed specs out
 # on their first try: docs/ci.md). Measurement knobs: GATE_SMOKE_AFTER=release|rust-built|rust (default) picks what
 # smoke also waits for (always release at least: its local pkarr relay is the release binary); GATE_NICE=1 runs the
 # cargo compiles under `nice -n 10`; SMOKE_JOBS (run-suite.sh, default 6) sets spec parallelism. A smoke spec that
@@ -49,6 +49,9 @@ lane_smoke() {
   deploy/ci/hermetic-net.sh "$RELEASE_TARGET/release/riftpipe" projects/kanban/e2e/run-suite.sh smoke "$LOGS/smoke"
 }
 NICE="${GATE_NICE:+nice -n 10}"
+# Each cargo lane (rust, web's wasm-pack, release) compiles with 2 jobs unless the caller sets CARGO_BUILD_JOBS: three
+# lanes at once already fill the container's 4–5 CPUs, so more jobs would mostly add rustc and linker RAM (docs/ci.md → Lean builds).
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 mark() { echo "$1 $((SECONDS - T0))" >>"$LOGS/timeline"; }
 # first_try_report <smoke out dir> <spec>: why a flaky spec's first try failed: its exit code and seconds, and the
 # first lines of its first-try log that aren't a passed step (✓).

@@ -16,7 +16,7 @@ Stages, in order, each printed with its own elapsed time:
 
 1. **Clean-tree check.** A dirty working tree is refused (`ALLOW_DIRTY=1` builds anyway, tagged
    `<commit>-dirty`); a dirty build can never go live — only `--staging` or `--no-deploy` accept it.
-2. **Gate** — `deploy/ci/gate.sh` through hal-check (high tier: on nas-worker when its slot is free,
+2. **Gate** — `deploy/ci/gate.sh` through hal-check (normal tier: on nas-worker when its slot is free,
    else hal), under `HAL_SLOT=fastloop` so it gets its own source and target volumes on each daemon and
    never queues behind another worktree's `hal-check` runs. A passing gate hands back the exact binary and
    bundle it just tested (`--artifacts`).
@@ -45,9 +45,9 @@ deploy/hal-check.sh -- 'deploy/ci/gate.sh --artifacts' | tar -tvf -   # also lis
 Four lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with start/end times in
 `$GATE_LOGS/timeline`. rust, web and release run in parallel; smoke starts once web has passed and release and
 rust are done, so the browsers share the container's CPUs with neither the release compile nor the rust lane's
-6-thread test run (both timed specs out on their first try; see "Smoke first tries" under **Measured**):
+test run (both timed specs out on their first try; see "Smoke first tries" under **Measured**):
 
-- **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 6 threads), minus
+- **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 4 threads), minus
   `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
   marked `rust-built` in the timeline).
 - **web** — the kanban wasm crate (`wasm-pack build --no-opt`, then `deploy/ci/wasm-opt-cached.sh`,
@@ -111,14 +111,16 @@ To check it, use the network knobs above. `GATE_NETLOG=1` lists the off-machine 
 
 Every heavy `docker --context hal` run queues instead of competing unbounded for hal's CPU: hal-check.sh
 takes a `buildq` lease (homeserver `docs/build-queue.md`) before its first `docker --context hal` command,
-and the gate (via `fastloop.sh`) is high tier so a deploy or a merge isn't stuck behind PR CI. hal-check is
-normal tier by default; an A/B rerun that wants a quiet hal uses `BUILDQ_TIER=idle` (spare slots only, 15 min
-lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the queue entirely, and `BUILDQ=0`
+**riftpipe is a low-priority project** (owner, 2026-12-14), so its runs wait behind the owner's other projects:
+hal-check is **low** tier by default (and the periodic CronJob is low); the deploy gate (`fastloop.sh`) and a
+live-regression fix someone is waiting on (`BUILDQ_TIER=normal deploy/hal-check.sh …`) are **normal**; riftpipe
+never uses **high**. Lean builds (*Lean builds* under **Measured**) keep the low tier's waits short. An A/B rerun
+that wants a quiet hal uses `BUILDQ_TIER=idle` (spare slots only, 15 min lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the queue entirely, and `BUILDQ=0`
 bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the command is killed if it runs over.
 `buildq status` shows the queue and flags anything stuck.
 
 **Image builds** take their own lease: `deploy/riftboard-image.sh` (fastloop's image stage, kind
-`riftboard-image`, high tier from fastloop) and `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
+`riftboard-image`, normal tier from fastloop) and `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
 run `buildq run --target auto` through `deploy/image-node.sh`. They build on nas-worker when its slot and daemon
 are free and on hal otherwise. The docker context comes from the lease's `BUILDQ_NODE`, so the lease and the
 daemon always agree. On nas-worker they push to the registry's in-cluster name
@@ -130,7 +132,7 @@ checks the routing without a lease.
 
 `HAL_TARGET=hal|nas|auto` (homeserver `docs/build-queue.md` → nas-worker's hal-check slot) picks which
 daemon runs the command: `hal`, or `nas` (nas-worker's own dind, reached through the Mac's `nas` docker
-context). Default by tier: **high** (the gate) and **normal** use `auto` (nas when `build-nas` has a free
+context). Default by tier: **normal** (the deploy gate) and **high** use `auto` (nas when `build-nas` has a free
 slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal, without waiting for nas);
 **low**/**idle** default to `nas`. High was pinned to hal until 2026-12-14; a warm gate now takes about half
 as long on nas as on the loaded hal (below). `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with
@@ -155,7 +157,7 @@ real-network and DNS-dependent tests, `#[ignore]`d tests (except `nvim_bridge_e2
 nvims and is excluded everywhere), and the quarantined tests — with no retries, so a flake shows.
 
 It runs as the CronJob `riftpipe-ci` in namespace `riftpipe-ci` on nas-worker (homeserver chart
-`src/misc/riftpipe-ci.ts`), schedule `15 */6 * * *` (every 6 h), against the GitHub trunk, in the
+`src/misc/riftpipe-ci.ts`), schedule `15 3 * * *` (daily), against the GitHub trunk, in the
 `riftpipe-dev` image pushed by `deploy/ci/push-dev-image.sh`. It writes `junit.xml` (nextest),
 `results.tsv` (everything else: `e2e <name>`, `web headless`, `rust build`/`e2e build` for a build
 that failed), per-test logs, and `meta.json` to its out dir (default `/tmp/periodic`).
@@ -413,3 +415,42 @@ High tier back to back (warm `nasprobe` slot on each daemon; hal at load ~32, CP
 | nas | 32 s | 140 s | 84 / 12 / 5 / 56 s |
 
 nas took 0.53× hal's time, so high defaults to `auto` too.
+
+### Lean builds, 2026-12-14 (tk_f3c5ff0f)
+
+The repo's `[profile.dev]`/`[profile.test]` keep line tables only (`debug = "line-tables-only"`), and dependencies
+get no debug info. The gate compiles each cargo lane with `CARGO_BUILD_JOBS=2` (gate.sh's default) and runs nextest
+with 4 threads (`[profile.gate]`). All runs: `deploy/ci/gate.sh` on nas-worker (cgroup 5 CPUs), low tier, one at a
+time, `CARGO_BUILD_JOBS=2` in **every** run, the "before" runs included. The trunk's gate set no job cap (cargo then
+runs one job per CPU of the cgroup quota: 5 per lane on nas, 4 on hal), so the real before was heavier than shown. Peak RSS is the sum over each lane's processes, sampled
+every 0.5 s (shared pages count once per process, which inflates the smoke lane's Chromium most). Every run passed
+the same 867 nextest tests (16 skipped) and 24/24 smoke specs on the first try.
+
+| run | gate | rust / web / release / smoke | peak RSS: rust build / rust tests / release / before smoke / whole gate | `target/` |
+|---|---|---|---|---|
+| cold, before (trunk f2e4b28) | 690 s | 503 / 314 / 615 / 75 s | 3521 (build and tests together) / — / 1191 / — / 5722 MiB | 8269 MiB |
+| cold, debug-info profile | 658 s | 425 / 313 / 589 / 69 s | 1914 / 474 / 1268 / — / 5777 MiB | 2649 MiB |
+| Rust change, before (trunk, 6 threads) | 278 s | 211 / 21 / 151 / 67 s | 4039 / 455 / 962 / 4440 / 5752 MiB | 8257 MiB |
+| Rust change, after (profile, 4 threads) | 254 s | 197 / 31 / 122 / 57 s | 2052 / 334 / 953 / 3017 / 5724 MiB | 2637 MiB |
+
+The other target dirs didn't change size: `projects/kanban/wasm/target` 641 MiB (wasm-pack builds release),
+`/cache/target-release` 968 MiB, `web/target` 1026 MiB. The Rust change was one scratch `const` in `src/boards/cmd.rs`,
+on a warm slot.
+
+nextest threads, on a warm slot with nothing to compile (debug-info profile):
+
+| `test-threads` | nextest run | rust-test peak RSS | gate |
+|---|---|---|---|
+| 6 (before) | 83 s | 470 MiB | 150 s |
+| 4 (chosen) | 115 s | 335 MiB | 179 s |
+| 3 | 149 s | 283 MiB | 215 s |
+
+4 threads match the gate container's 4 CPUs on hal. 3 threads would save 50 MiB more and cost another 34 s.
+
+The release lane stays parallel. The gate's peak is the smoke lane's Chromium (about 5.7 GiB RSS-summed), which runs
+after every compile. The compile phase now peaks at 3.0 GiB, so moving release after rust and web would lower nothing
+and would add release's 122 s to the critical path.
+
+The toolchain was already current: the gate's `riftpipe-dev:f1afc347d9dc` (hal and nas) and the CronJob's
+`dc657e435473` run rustc 1.100.1 (2026-11-25, LLVM 23.1.5), current stable on 2026-12-14. There was nothing to pin or
+measure.

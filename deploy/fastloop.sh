@@ -16,8 +16,9 @@
 #   --no-image stops after the gate (implies --no-deploy); --no-deploy stops after the push.
 # Prints each stage's time. Budget: ≤ 5 min warm (docs/ci.md → Measured).
 set -euo pipefail
-# The gate is high tier in the build queue (homeserver docs/build-queue.md).
-export BUILDQ_TIER=high
+# The deploy gate is normal tier in the build queue (homeserver docs/build-queue.md), never high: riftpipe is a
+# low-priority project and waits behind the owner's others (docs/ci.md → The build queue).
+export BUILDQ_TIER=normal
 cd "$(dirname "$0")/.."
 REGISTRY=docker-registry.rat-catfish.ts.net
 TAG="" IMAGE_STAGE=1 DEPLOY_STAGE=1 STAGING="" NEXT_ONLY=0

@@ -58,6 +58,17 @@ tokio = { version = "1.52.3", features = ["test-util"] }
 name = "riftpipe"
 path = "src/main.rs"
 
+# Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
+# smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
 # The browser/wasm crates (riftpipe-web + the kanban app's kanban-wasm) build on a
 # different target and are verified separately via `web/test-headless.sh` (headless
 # Chrome, both crates). Excluded so they never enter the native build/test.
