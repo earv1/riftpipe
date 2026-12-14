@@ -1,12 +1,48 @@
 # riftpipe
 
-**Live peer-to-peer folder sync where text merges instead of conflicting.**
+**Live peer-to-peer file sync that picks the fastest, safest way to sync each kind of file.**
 
 > [!WARNING]
 > **Experimental and unaudited.** riftpipe 0.1 is a one-person research project. Links are end-to-end encrypted,
 > but nothing here has had a security audit. A ticket is a password: anyone who holds it can join. Peers that hold a
 > ticket can still forge each other's edits, because insider signing isn't built yet ([SECURITY.md](SECURITY.md)).
 > The wire protocol and the on-disk formats may change in any release before 1.0.
+
+## How each kind of file syncs
+
+Each file in a shared folder gets the sync method that suits its type, chosen by glob in `riftpipe.toml`. Changes go out as they happen, not when a file is saved and closed.
+
+| Files | Method (`algo`) | What you get |
+|---|---|---|
+| Text and code (`*.md`, `*.txt`, …) | **Eg-walker** (`text-crdt`), through [diamond-types](https://github.com/josephg/diamond-types) | Two people typing in the same file both keep their edits, merged character by character. Eg-walker stores the edit history and replays only edits that happened at the same time; it doesn't keep a permanent merge structure in memory the way Yjs or Automerge do. |
+| PNG images | **Tiles** (`image`) | The image is cut into 64×64 tiles and only changed tiles are sent, so others see a drawing appear as it's drawn. Two people drawing in different parts of the image both keep their strokes; within one tile the last write wins. |
+| `key = value` files (`meta.toml`, `row.toml`) | **Per-key records** (`lww-record`) | Edits to different keys both survive; for the same key the last write wins. Enough to use a folder as a small database: one folder per table, one file per row. |
+| Databases and other append-only logs | **Log replication** (`wal-db`) | Whole log entries are copied and put in the same order on every machine. |
+| Everything else (binaries, JPEG, archives, …) | **rsync block diff** (`rsync-file`, the default) | Only the changed blocks of a file are sent. If two machines change the same file, the last write wins. |
+
+**In-memory mode (experimental):** `--memory`, or `backing = "memory"` on a rule, keeps files in RAM instead of on disk, for example as a cache shared between machines. It may change or go away before 1.0.
+
+## Why treat live sharing as data sync
+
+Most live tools work around a server: every edit goes up to it, the server decides the order and pushes the result to everyone else. riftpipe treats live sharing as a data sync problem instead. Every machine holds a full copy of the data and exchanges only what changed, directly with the others, and every copy ends up the same.
+
+What that gets you:
+
+- **Offline is the same code path as live.** A machine that drops off just syncs the difference when it's back. There's no separate offline mode to get wrong.
+- **No one holds your data for you.** No account and no vendor. If a service goes away, your files are still on your disks.
+- **End-to-end encryption comes naturally.** Relays only pass encrypted bytes along. A server that merges edits has to be able to read them.
+- **Any program can take part.** The shared thing is a folder, so an editor, a script, a CLI or an AI agent all work on the same files without a plugin or an API.
+- **A better flow for AI agents.** An agent works on plain local files, so you can build and run it on your own machine first. When more people join, share the folder and they see the agent's work live. You don't need to rewrite it for a server or move it to a hosted platform. riftboard is built this way: agents and people edit the same board files.
+- **Lower latency.** Peers connect directly when they can. Two machines on the same network never send an edit across the internet.
+- **Little to run.** No server does work per edit; peers connect directly when they can, and fall back to a relay only when they can't — you can run your own instead of the public one.
+- **One model for every kind of data.** Text, images, records and logs all sync the same way, each with a merge that suits it (see the table above).
+- **Every copy is a full copy.** Reads are local and instant, and every machine is a backup.
+
+What it costs:
+
+- **No central referee.** Rules like "only one person can claim this seat" need extra design, because there's no server to decide. riftpipe adds invite-only boards, where removing a device cryptographically drops its access; a plain shared folder's link is full access until you replace it, and neither fits something like payments or stock counts.
+- **Every member stores everything.** That's fine for documents and boards, but not for huge datasets.
+- **Anyone with a ticket is fully trusted** today ([SECURITY.md](SECURITY.md)).
 
 ## Quick start
 
@@ -30,8 +66,9 @@ in-memory mode and per-folder access control.
 | | riftpipe | Syncthing | Teamtype | croc |
 |---|---|---|---|---|
 | What it's for | Live sync of a folder or a file between peers | Continuous folder sync between your own devices | Live co-editing of a folder from your editor | Sending files once, with a code |
-| Two people edit the same text file | Merged character by character (text CRDT) | One side gets a `.sync-conflict` copy | Merged (Automerge CRDT) | — (one-way transfer) |
+| Two people edit the same text file | Merged character by character (eg-walker) | One side gets a `.sync-conflict` copy | Merged (Automerge CRDT) | — (one-way transfer) |
 | Binary files | Block diff, last writer wins | Block-level sync | Not its focus | Whole-file transfer |
+| Images | Tiles merge; live as someone draws | Conflict copy | — | Whole-file transfer |
 | Editor integration | Neovim bridge; any program through a JSON-lines pipe | — (works on files) | Neovim, Emacs, VS Code, JetBrains | — |
 | Browser peers | Yes (wasm) | — | — | — |
 | Transport | iroh QUIC: direct when it can hole-punch, relayed otherwise | Own protocol, with discovery and relay servers | iroh | A relay server |
@@ -61,19 +98,14 @@ over [iroh](https://www.iroh.computer/) QUIC (direct when it can hole-punch,
 relayed only to bootstrap), each link authenticated and encrypted.
 
 ### 1. Collaborative editing in *your* editor (not a browser)
-Edit the same document from two machines, char-by-char, with a real CRDT doing
-the merge — concurrent edits never clobber each other. A Neovim bridge ships in
+Edit the same document from two machines, char-by-char — concurrent edits never clobber each other (eg-walker does the merge; see [How each kind of file syncs](#how-each-kind-of-file-syncs)). A Neovim bridge ships in
 `nvim/riftpipe.lua`; any editor can drive it because the boundary is a tiny
 line-delimited JSON protocol on stdin/stdout (`--pipe`). Think serverless,
 self-hosted, end-to-end-encrypted collaborative editing for code and prose.
 
 ### 2. Keep a project folder in sync across your own machines
 `share`/`join` a **directory** and riftpipe syncs the whole tree, picking the
-right algorithm per file from `riftpipe.toml`:
-- text & code (`*.md`, `*.txt`, …) merge with the **text CRDT** — edit both
-  sides at once, nothing is lost;
-- binaries/assets sync with **rsync** block-diff — only changed blocks go over
-  the wire (last-writer-wins per file).
+right algorithm per file from `riftpipe.toml` (see [How each kind of file syncs](#how-each-kind-of-file-syncs)).
 
 A laptop↔desktop live mirror with no Dropbox, no cloud, no daemon account.
 
@@ -83,7 +115,7 @@ direct link. Nothing touches a third party; when you both quit, it's gone. Great
 for a quick shared workspace, a pairing session, or moving a tree between boxes
 behind different NATs.
 
-### 4. Sync that never touches disk (`--memory`)
+### 4. Sync that never touches disk (`--memory`, experimental)
 Hold resources in RAM instead of mirroring to files. The bytes live only in
 process memory; a single `--process` file reports each resource's **size + hash**
 (no contents) so you can watch what's flowing without persisting it. Useful for
@@ -100,17 +132,13 @@ queue up and apply on reconnect.
 The `--pipe` protocol is just JSON lines — `{"op":"insert","pos":N,"text":"…"}`
 in, remote edits out. Any program (a test, a bot, a build tool) can be a peer.
 
-### 7. Embed the CRDT in your own web app
+### 7. Embed the sync engine in your own web app
 `riftpipe-core` ships as a wasm package (`wasm-pack build`): `import { RiftDoc }`
 and you have an eg-walker document — `editTo` / `delta` / `merge` / `content`,
 plus `persist` / `load` to OPFS — the *same* CRDT the native CLI runs. Snapshot
 in, deltas out; converge with any peer over the link of your choice.
 
 ### Planned
-- **`wal-db`** — append-only write-ahead-log replication for databases (sync
-  *state* separately from a *view*, e.g. a database's authoritative rows vs. a
-  materialized read-model).
-- **`image`** — codec-aware tile/region merge for editing pictures live.
 - Granular editor edits, per-resource memory/file choice, folder deletes.
 
 ---
@@ -192,9 +220,11 @@ cd web && wasm-pack build --target web && ./test-headless.sh
     flows direct after the handshake.
 - **The seam** — each resource is synced by a pluggable `Syncer` (a *Strategy*):
   advertise what you have, answer "what are you missing", merge an opaque delta.
-  Today's strategies are `text-crdt` (diamond-types eg-walker) and `rsync-file`
-  (rolling weak checksum + blake3 strong hash + token-stream diff, last-writer-
-  wins so bidirectional reconcile converges).
+  Today's strategies are `text-crdt` (diamond-types eg-walker), `image` (tile
+  last-writer-wins), `lww-record` (per-key last-writer-wins) and `wal-db` (log
+  replication); `rsync-file` (rolling weak checksum + blake3 strong hash +
+  token-stream diff, last-writer-wins so bidirectional reconcile converges) is
+  the default for everything else.
 - **Folders** — one link multiplexes many resources, each frame tagged with its
   path; unknown paths are discovered from the peer.
 
