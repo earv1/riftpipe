@@ -415,3 +415,42 @@ High tier back to back (warm `nasprobe` slot on each daemon; hal at load ~32, CP
 | nas | 32 s | 140 s | 84 / 12 / 5 / 56 s |
 
 nas took 0.53× hal's time, so high defaults to `auto` too.
+
+### Lean builds, 2026-12-14 (tk_f3c5ff0f)
+
+The repo's `[profile.dev]`/`[profile.test]` keep line tables only (`debug = "line-tables-only"`), and dependencies
+get no debug info. The gate compiles each cargo lane with `CARGO_BUILD_JOBS=2` (gate.sh's default) and runs nextest
+with 4 threads (`[profile.gate]`). All runs: `deploy/ci/gate.sh` on nas-worker (cgroup 5 CPUs), low tier, one at a
+time, `CARGO_BUILD_JOBS=2` in **every** run, the "before" runs included. The trunk's gate set no job cap (cargo then
+runs one job per CPU of the cgroup quota: 5 per lane on nas, 4 on hal), so the real before was heavier than shown. Peak RSS is the sum over each lane's processes, sampled
+every 0.5 s (shared pages count once per process, which inflates the smoke lane's Chromium most). Every run passed
+the same 867 nextest tests (16 skipped) and 24/24 smoke specs on the first try.
+
+| run | gate | rust / web / release / smoke | peak RSS: rust build / rust tests / release / before smoke / whole gate | `target/` |
+|---|---|---|---|---|
+| cold, before (trunk f2e4b28) | 690 s | 503 / 314 / 615 / 75 s | 3521 (build and tests together) / — / 1191 / — / 5722 MiB | 8269 MiB |
+| cold, debug-info profile | 658 s | 425 / 313 / 589 / 69 s | 1914 / 474 / 1268 / — / 5777 MiB | 2649 MiB |
+| Rust change, before (trunk, 6 threads) | 278 s | 211 / 21 / 151 / 67 s | 4039 / 455 / 962 / 4440 / 5752 MiB | 8257 MiB |
+| Rust change, after (profile, 4 threads) | 254 s | 197 / 31 / 122 / 57 s | 2052 / 334 / 953 / 3017 / 5724 MiB | 2637 MiB |
+
+The other target dirs didn't change size: `projects/kanban/wasm/target` 641 MiB (wasm-pack builds release),
+`/cache/target-release` 968 MiB, `web/target` 1026 MiB. The Rust change was one scratch `const` in `src/boards/cmd.rs`,
+on a warm slot.
+
+nextest threads, on a warm slot with nothing to compile (debug-info profile):
+
+| `test-threads` | nextest run | rust-test peak RSS | gate |
+|---|---|---|---|
+| 6 (before) | 83 s | 470 MiB | 150 s |
+| 4 (chosen) | 115 s | 335 MiB | 179 s |
+| 3 | 149 s | 283 MiB | 215 s |
+
+4 threads match the gate container's 4 CPUs on hal. 3 threads would save 50 MiB more and cost another 34 s.
+
+The release lane stays parallel. The gate's peak is the smoke lane's Chromium (about 5.7 GiB RSS-summed), which runs
+after every compile. The compile phase now peaks at 3.0 GiB, so moving release after rust and web would lower nothing
+and would add release's 122 s to the critical path.
+
+The toolchain was already current: the gate's `riftpipe-dev:f1afc347d9dc` (hal and nas) and the CronJob's
+`dc657e435473` run rustc 1.100.1 (2026-11-25, LLVM 23.1.5), current stable on 2026-12-14. There was nothing to pin or
+measure.

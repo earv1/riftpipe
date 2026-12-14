@@ -59,7 +59,7 @@ name = "riftpipe"
 path = "src/main.rs"
 
 # Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
-# smaller objects, faster links, a smaller target/ (docs/ci.md → Lean builds).
+# smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).
 [profile.dev]
 debug = "line-tables-only"
 

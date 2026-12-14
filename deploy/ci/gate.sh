@@ -50,7 +50,7 @@ lane_smoke() {
 }
 NICE="${GATE_NICE:+nice -n 10}"
 # Each cargo lane (rust, web's wasm-pack, release) compiles with 2 jobs unless the caller sets CARGO_BUILD_JOBS: three
-# lanes at once already fill the container's 4–5 CPUs, and more jobs only add rustc and linker RAM (docs/ci.md → Lean builds).
+# lanes at once already fill the container's 4–5 CPUs, so more jobs would mostly add rustc and linker RAM (docs/ci.md → Lean builds).
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 mark() { echo "$1 $((SECONDS - T0))" >>"$LOGS/timeline"; }
 # first_try_report <smoke out dir> <spec>: why a flaky spec's first try failed: its exit code and seconds, and the
