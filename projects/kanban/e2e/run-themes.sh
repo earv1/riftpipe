@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Theme switcher e2e: System default, per-device choice saved and reaching the card modal (themes.mjs)
+# Theme switcher e2e: Night & Brass default, System follows the OS, per-device choice saved and reaching the card modal (themes.mjs)
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"; cd "$ROOT"
 PORT=8171
