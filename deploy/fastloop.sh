@@ -8,7 +8,8 @@
 #   2. gate: deploy/ci/gate.sh on hal (HAL_SLOT=fastloop: its own source/target volumes, so it never queues
 #      behind other worktrees' hal-check runs); a passing gate hands back the binary + bundle it tested
 #   3. image: deploy/riftboard.Dockerfile FROM those artifacts, pushed as riftboard:<tag> — default: the highest
-#      all-digit tag in the registry + 1; an existing tag is refused unless FORCE=1
+#      all-digit tag in the registry + 1; an existing tag is refused unless FORCE=1. deploy/riftboard-image.sh takes
+#      its own build-queue slot and builds on hal or nas-worker, whichever is free (HAL_TARGET=hal|nas pins it)
 #   4. deploy: deploy/riftboard-deploy.sh — homeserver bump PR, merged, Flux reconcile, rollout, /version.txt check
 #      (--staging: the riftboard-staging instance instead of the live board)
 #   --no-image stops after the gate (implies --no-deploy); --no-deploy stops after the push.
@@ -50,7 +51,7 @@ fi
 if [ "$IMAGE_STAGE" = 1 ]; then
   [ -n "$TAG" ] || TAG="$(next_tag)"
   IMAGE="$REGISTRY/riftboard:$TAG"
-  if [ "${FORCE:-0}" != 1 ] && docker --context hal manifest inspect "$IMAGE" >/dev/null 2>&1; then
+  if [ "${FORCE:-0}" != 1 ] && docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
     echo "refusing to overwrite existing tag $IMAGE (set FORCE=1 to push over it)" >&2; exit 1
   fi
 fi
@@ -66,11 +67,8 @@ if [ "$IMAGE_STAGE" = 0 ]; then echo "[fastloop] done (--no-image): total ${G}s"
 
 mkdir "$WORK/ctx"; tar -xf "$WORK/artifacts.tar" -C "$WORK/ctx"
 [ -x "$WORK/ctx/riftpipe" ] && [ -f "$WORK/ctx/web/index.html" ] || { echo "[fastloop] the gate passed but its artifacts are incomplete" >&2; exit 1; }
-if ! docker --context hal build -f deploy/riftboard.Dockerfile -t "$IMAGE" --platform linux/amd64 --progress=plain \
-     --build-arg RIFTPIPE_COMMIT="$COMMIT" "$WORK/ctx" >"$WORK/image.log" 2>&1; then
-  tail -30 "$WORK/image.log" >&2; echo "[fastloop] image build FAILED" >&2; exit 1
-fi
-docker --context hal push -q "$IMAGE" >/dev/null
+# Its own build-queue slot, on hal or nas-worker, whichever is free (deploy/riftboard-image.sh).
+deploy/riftboard-image.sh "$WORK/ctx" "$TAG" "$COMMIT" "$WORK/image.log"
 I=$((SECONDS - T0)); echo "[fastloop] pushed $IMAGE (commit $COMMIT): image $((I - G))s" >&2
 if [ "$DEPLOY_STAGE" = 0 ]; then echo "[fastloop] done (--no-deploy): gate ${G}s, image $((I - G))s, total ${I}s" >&2; exit 0; fi
 
