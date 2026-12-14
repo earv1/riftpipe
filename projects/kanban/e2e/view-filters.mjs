@@ -77,6 +77,7 @@ try {
 
   await p.selectOption(".tag-filter", "security");
   await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#security");
+  const securityChip = await chip("tag:security").elementHandle();
   await p.selectOption(".tag-filter", "bug");
   await shows(["Patch the auth bug"], "#security and #bug");
   if (!same(params("tag"), ["bug", "security"])) fail(`several tags: params("tag") = ${JSON.stringify(params("tag"))}`);
@@ -84,12 +85,23 @@ try {
 
   await chip("tag:bug").click();
   await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#bug dropped");
+  if (!(await securityChip.evaluate((el) => el.isConnected))) fail("the #security chip should keep its DOM identity across the chip re-render");
   await p.selectOption(".tag-filter", "!ungroomed");
   await shows(["Patch the auth bug", "Rotate keys", "Harden login"], "#security without #ungroomed");
   if (!same(params("tag"), ["security"]) || !same(params("notag"), ["ungroomed"])) {
     fail(`tag exclusion: tag=${JSON.stringify(params("tag"))} notag=${JSON.stringify(params("notag"))}`);
   }
   console.log("✓ tag exclusion: without #ungroomed");
+
+  await chip("tag:security").focus();
+  await chip("notag:ungroomed").evaluate((el) => el.click());
+  if (params("notag").length !== 0) fail(`dropping #ungroomed by its chip should clear notag: params("notag") = ${JSON.stringify(params("notag"))}`);
+  if (!(await securityChip.evaluate((el) => el === document.activeElement))) fail("focus should stay on the #security chip after the #ungroomed chip is removed");
+  await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#ungroomed exclusion dropped");
+  console.log("✓ dropping #ungroomed by its chip keeps the surviving chip's focus");
+
+  await p.selectOption(".tag-filter", "!ungroomed");
+  await shows(["Patch the auth bug", "Rotate keys", "Harden login"], "#security without #ungroomed");
 
   await p.locator(".column-filter summary").click();
   await p.locator('.column-filter input[data-column="Todo"]').uncheck();
@@ -132,12 +144,22 @@ try {
   if ((await search.inputValue()) !== "") fail(`a link with tag=docs: the search holds ${JSON.stringify(await search.inputValue())}`);
   console.log("✓ a link opens the view it names");
 
-  await p.locator(".card .title", { hasText: "Write docs" }).click();
+  const searchAtClick = await p.evaluate(() => {
+    const input = document.querySelector(".board-search");
+    input.value = "write";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const search = location.search;
+    document.querySelector(".card .title-link").click();
+    return search;
+  });
+  if (new URLSearchParams(searchAtClick).has("q")) fail(`typing should stay debounced before the click: ${searchAtClick}`);
   await p.waitForSelector(".drawer", { timeout: TIMEOUT });
   await p.goBack({ waitUntil: "commit" });
   await p.waitForSelector(".drawer", { state: "detached", timeout: TIMEOUT });
   await shows(["Write docs"], "Back from the card");
   if (!same(params("tag"), ["docs"])) fail(`Back from the card: params("tag") = ${JSON.stringify(params("tag"))}`);
+  if (!same(params("q"), ["write"])) fail(`Back from the card should flush the pending search into the URL: params("q") = ${JSON.stringify(params("q"))}`);
+  if ((await search.inputValue()) !== "write") fail(`Back from the card: the search holds ${JSON.stringify(await search.inputValue())}`);
   await p.goBack({ waitUntil: "commit" });
   await openBoard(p);
   if (!(params("q")[0] === "login" && same(params("tag"), ["security"]) && same(params("notag"), ["ungroomed"]) && same(params("hide"), ["Todo"]))) {

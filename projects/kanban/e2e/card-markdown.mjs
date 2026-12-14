@@ -95,6 +95,24 @@ try {
     const strong = await view.locator("strong").textContent();
     if (strong?.trim() !== "bold") throw new Error(`strong is ${JSON.stringify(strong)}`);
     await view.locator("pre.md-code code.hljs .hljs-keyword").first().waitFor({ timeout: 10000 });
+    await p.locator(".detail-description-box").focus();
+    await p.keyboard.press("Tab");
+    const codeFocus = await view.locator("pre.md-code").evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        active: el === document.activeElement,
+        focusVisible: el.matches(":focus-visible"),
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: cs.outlineWidth,
+        outlineOffset: cs.outlineOffset,
+      };
+    });
+    if (
+      !codeFocus.active || !codeFocus.focusVisible ||
+      codeFocus.outlineStyle !== "solid" || codeFocus.outlineWidth !== "2px" || codeFocus.outlineOffset !== "2px"
+    ) {
+      throw new Error(`Tab from the description should focus the code block with a visible ring: ${JSON.stringify(codeFocus)}`);
+    }
     if (!requests.some((u) => /\/assets\/highlight-[^/]*\.js/.test(u))) throw new Error("no request to /assets/highlight-*.js");
     const n = (sel) => view.locator(sel).count();
     if ((await n('a[href^="javascript"]')) !== 0) throw new Error("a javascript: link rendered");
