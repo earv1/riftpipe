@@ -138,6 +138,7 @@ const meshCpu = process.env.TRACE_MESH_CPU === "1" ? (await import("./trace-mesh
 const protocol = process.env.TRACE_A2_PROTOCOL === "1";
 const traceDelivery = protocol || process.env.TRACE_A2_OPEN === "1"
   ? (await import("./trace-mesh-delivery.mjs")).traceMeshDelivery : null;
+const phases12Started = performance.now();
 const browser = await launchBrowser();
 // A browser context (profile) whose pages record long tasks for the ADD lines.
 const newContext = async () => {
@@ -210,6 +211,7 @@ try {
     await addCard(name, pg, t);
   }
   failures += await expectAll(pages, round2);
+  console.log(`PHASES 1-2 ELAPSED: ${Math.round(performance.now() - phases12Started)} ms`);
   if (failures === 0) console.log("PASS PHASES 1-2: all established peers converged");
 
   console.log("== phase 3: solo tab pastes the share link (hashchange join, no reload) ==");

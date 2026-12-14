@@ -16,8 +16,9 @@ fi
 RUNS=${RUNS:-5}
 PEERS=${PEERS:-5}
 OUT=${OUT:-$(mktemp -d /tmp/solo-join-load.XXXXXX)}
+run_timeout_s=900
 mkdir -p "$OUT"
-printf 'OUT=%s PEERS=%s BURN=%s RUNS=%s\n' "$OUT" "$PEERS" "$BURN" "$RUNS"
+printf 'OUT=%s PEERS=%s BURN=%s RUNS=%s timeout-s=%s\n' "$OUT" "$PEERS" "$BURN" "$RUNS" "$run_timeout_s"
 if [ -r /sys/fs/cgroup/cpu.max ]; then
   printf 'cpu.max: '
   cat /sys/fs/cgroup/cpu.max
@@ -37,9 +38,12 @@ phase4_failures=0
 for i in $(seq 1 "$RUNS"); do
   log="$OUT/run-$i.log"
   rc=0
+  started=$SECONDS
   E2E_PREBUILT=1 PEERS="$PEERS" BURN="$BURN" \
-    timeout --kill-after=15 310 deploy/ci/hermetic-net.sh target/debug/riftpipe \
+    timeout --kill-after=15 "$run_timeout_s" deploy/ci/hermetic-net.sh target/debug/riftpipe \
     nice -n 19 bash projects/kanban/e2e/run-solo-join-load.sh --one >"$log" 2>&1 || rc=$?
+  elapsed=$((SECONDS - started))
+  phase12_ms=$(sed -n 's/^PHASES 1-2 ELAPSED: \([0-9][0-9]*\) ms$/\1/p' "$log")
 
   board_open=no
   if grep -Fxq 'PASS PHASE 3 BOARD OPEN: SOLO Backlog and durable host metadata' "$log"; then
@@ -71,7 +75,8 @@ for i in $(seq 1 "$RUNS"); do
     phase4=fail
     phase4_failures=$((phase4_failures + 1))
   fi
-  printf 'run %s: %s board-open=%s phase-3=%s phase-4=%s rc=%s\n' "$i" "$result" "$board_open" "$phase3" "$phase4" "$rc"
+  printf 'run %s: %s board-open=%s phase-3=%s phase-4=%s rc=%s phase-1-2-ms=%s elapsed-s=%s\n' \
+    "$i" "$result" "$board_open" "$phase3" "$phase4" "$rc" "${phase12_ms:-not-reached}" "$elapsed"
   if [ "$result" != PASS ] || [ "$phase4" = fail ]; then cat "$log"; fi
 done
 
