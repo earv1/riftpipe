@@ -1,9 +1,9 @@
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import { render as mount } from "solid-js/web";
-import { CARD_ID_RE, createRenderer, type HydrateContext, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
+import { CARD_ID_RE, createRenderer, type MarkdownPlugin, sourceCaret } from "./markdown.ts";
 import { readAttachment, watch } from "./api.ts";
 import { createAttachmentImages } from "./attachmentImages.ts";
-import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
+import { attachmentImagePlugin, codePlugin, hydrateCodeBlock } from "./markdownPlugins.ts";
 import { sanitizeMarkdownHtml } from "./sanitize.ts";
 import { subtaskProgress } from "./subtasks.ts";
 import { SubtaskProgressBar } from "./SubtaskProgress.tsx";
@@ -99,18 +99,8 @@ export function Markdown(props: {
       else a.classList.replace("md-card-link", "md-link-inert");
     }
     const ac = new AbortController();
-    const cleanups: (() => void)[] = [];
-    const ctx: HydrateContext = {
-      project,
-      cardId,
-      signal: ac.signal,
-      onCleanup: (f) => (ac.signal.aborted ? f() : void cleanups.push(f)),
-    };
-    for (const p of CARD_PLUGINS) {
-      if (!p.hydrate) continue;
-      for (const node of el.querySelectorAll<HTMLElement>(`[data-md="${p.name}"]`)) {
-        void Promise.resolve(p.hydrate(node, ctx)).catch((e) => console.warn(`markdown plugin ${p.name}:`, e));
-      }
+    for (const node of el.querySelectorAll<HTMLElement>('[data-md="code"]')) {
+      void hydrateCodeBlock(node, ac.signal).catch((e) => console.warn("markdown plugin code:", e));
     }
     // Set here because the sanitiser keeps no aria attributes.
     for (const box of el.querySelectorAll<HTMLInputElement>("input.md-task-box")) {
@@ -120,15 +110,16 @@ export function Markdown(props: {
     }
     const heading = props.description ? el.querySelector<HTMLElement>(".md-subtasks-heading") : null;
     const progress = subtaskProgress(src);
+    let disposeProgress: (() => void) | undefined;
     if (heading && progress.total > 0) {
       const slot = document.createElement("span");
       slot.className = "md-subtasks-progress";
       heading.append(" ", slot);
-      cleanups.push(mount(() => <SubtaskProgressBar progress={progress} />, slot));
+      disposeProgress = mount(() => <SubtaskProgressBar progress={progress} />, slot);
     }
     onCleanup(() => {
       ac.abort();
-      for (const f of cleanups.splice(0)) f();
+      disposeProgress?.();
     });
   });
   /** A plain click on a card link opens the card in place; a modified one (new tab) is the

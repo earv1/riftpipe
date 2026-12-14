@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createRenderer } from "./markdown.ts";
-import { attachmentImagePlugin, codePlugin } from "./markdownPlugins.ts";
+import { attachmentImagePlugin, codePlugin, hydrateCodeBlock } from "./markdownPlugins.ts";
 
 Deno.test("codePlugin.renderFence escapes code and includes data-lang only when non-empty", () => {
   assert.equal(
@@ -25,7 +25,7 @@ Deno.test("createRenderer([codePlugin]) routes fenced code blocks to codePlugin"
   );
 });
 
-Deno.test("codePlugin.hydrate makes the block a named keyboard-focusable region", async () => {
+Deno.test("hydrateCodeBlock makes the block a named keyboard-focusable region", async () => {
   const block = (lang?: string) => {
     const attrs = new Map<string, string>();
     return {
@@ -36,14 +36,35 @@ Deno.test("codePlugin.hydrate makes the block a named keyboard-focusable region"
       attrs,
     };
   };
-  const ctx = { project: "p", cardId: "tk_1", signal: new AbortController().signal, onCleanup: () => {} };
+  const signal = new AbortController().signal;
   for (const [lang, label] of [["rust", "Code, rust"], [undefined, "Code"]] as const) {
     const el = block(lang);
-    await codePlugin.hydrate!(el as unknown as HTMLElement, ctx);
+    await hydrateCodeBlock(el as unknown as HTMLElement, signal);
     assert.equal(el.tabIndex, 0);
     assert.equal(el.attrs.get("role"), "region");
     assert.equal(el.attrs.get("aria-label"), label);
   }
+});
+
+Deno.test("hydrateCodeBlock skips highlighting when its render is replaced", async () => {
+  const added: string[] = [];
+  const code = {
+    textContent: "fn main() {}",
+    innerHTML: "unchanged",
+    classList: { add: (name: string) => added.push(name) },
+  };
+  const block = {
+    dataset: { lang: "rust" },
+    tabIndex: -1,
+    setAttribute: () => {},
+    querySelector: () => code,
+  };
+  const ac = new AbortController();
+  const pending = hydrateCodeBlock(block as unknown as HTMLElement, ac.signal);
+  ac.abort(); // simulates the replaced render's cleanup during the import
+  await pending;
+  assert.equal(code.innerHTML, "unchanged");
+  assert.deepEqual(added, []);
 });
 
 Deno.test("attachmentImagePlugin.resolveImage accepts only this card's inline images", () => {

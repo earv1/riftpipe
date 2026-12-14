@@ -7,15 +7,6 @@ export type ImageTarget =
   | { kind: "link"; href: string } // a remote image: a plain link, never fetched
   | { kind: "text" }; // anything else: its alt text
 
-export interface HydrateContext {
-  project: string;
-  cardId: string;
-  /** Aborted when this rendering is replaced or unmounted. */
-  signal: AbortSignal;
-  /** Run `fn` then (immediately if already aborted). */
-  onCleanup(fn: () => void): void;
-}
-
 export interface MarkdownPlugin {
   /** Unique, [a-z][a-z0-9-]*; its placeholders carry data-md="<name>". */
   name: string;
@@ -25,8 +16,6 @@ export interface MarkdownPlugin {
   renderFence?(code: string, lang: string): string;
   /** Sync, pure: where an image src points, or null to ask the next plugin. */
   resolveImage?(src: string): ImageTarget | null;
-  /** Browser only: bring one data-md="<name>" element to life. Check ctx.signal after every await. */
-  hydrate?(el: HTMLElement, ctx: HydrateContext): void | Promise<void>;
 }
 
 const HTML_ESCAPES: Record<string, string> = {
