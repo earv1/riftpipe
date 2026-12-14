@@ -6,7 +6,7 @@ owner runs it, with pi. Steps 1–5 are the upgrade; step 6 is the one-way flatt
 
 - hal side: homeserver PR [earv1/homeserver#197](https://github.com/earv1/homeserver/pull/197) (branch
   `riftboard-named-boards`). It moves the live chart to image **7**, built from riftpipe `f7bfb9f`
-  (`docker-registry.rat-catfish.ts.net/riftboard@sha256:647b526f4db9bdebde623e991b57dec1db13c9e252eb20cc0a3a71551a1629bf`),
+  (`docker-registry.<tailnet>/riftboard@sha256:647b526f4db9bdebde623e991b57dec1db13c9e252eb20cc0a3a71551a1629bf`),
   runs `riftpipe boards run` and adds the `layout` init container. The staging instance isn't touched.
 - Laptop side: `riftpipe` and `riftboard` from the same commit, `boards run` under launchd, then `riftboard flatten`.
 
@@ -40,7 +40,7 @@ K="kubectl -n riftboard exec deploy/riftboard -c peer --"
    kubectl -n riftboard logs deploy/riftboard -c peer | grep -m1 'host id'          # [mesh] host id <endpoint id>
    $K riftpipe members /data/boards | grep 'this device'                            # hal's device id (founder)
    $K cat /data/boards.ticket | cut -c1-128 | shasum -a 256                         # board secret + host id, hashed
-   curl -s https://riftboard.rat-catfish.ts.net/version.txt                         # 7c55900 (image 4)
+   curl -s https://riftboard.<tailnet>/version.txt                         # 7c55900 (image 4)
    ```
 
    The first 128 hex characters of a ticket are the board secret and the host's endpoint id. The rest is address
@@ -99,7 +99,7 @@ kubectl -n riftboard logs deploy/riftboard -c peer | grep -m1 'host id'         
 $K riftpipe members riftpipe                    # same members; hal's line still "admin  founder  (this device)"
 $K riftpipe boards link riftpipe | cut -c1-128 | shasum -a 256                   # the SAME hash as in pre-check 2
 $K sh -c 'ls -la /data /data/boards /data/boards/riftpipe /data/config/keys; head -c 10 /data/boards/riftpipe/.riftpipe-host; echo'
-curl -s https://riftboard.rat-catfish.ts.net/version.txt                         # f7bfb9f
+curl -s https://riftboard.<tailnet>/version.txt                         # f7bfb9f
 ```
 
 - `/data` holds `boards/` and `config/`, and no `boards.ticket` any more. `/data/boards` holds `riftpipe/` and
@@ -122,7 +122,7 @@ The new link, to bookmark everywhere. It adds `?b=riftpipe`, so a device lists t
 `board-<8 hex>`:
 
 ```sh
-$K riftpipe boards link riftpipe --web https://riftboard.rat-catfish.ts.net
+$K riftpipe boards link riftpipe --web https://riftboard.<tailnet>
 ```
 
 Image 7's peer still prints the bare ticket to its log on start (riftpipe/tk_45a1c825, fixed in later builds: the
@@ -153,7 +153,7 @@ git -C ~/Documents/git/personal/riftpipe/named-boards worktree add --detach /tmp
 
 # put the board on riftpipe's list: same link, same restricted join, same request name as the plist
 riftpipe boards join "$LINK" --as riftpipe --dir ~/boards/riftpipe --restricted --request-name earv1-mac
-riftpipe boards list                         # riftpipe  …  join  /Users/earv1/boards/riftpipe
+riftpipe boards list                         # riftpipe  …  join  ~/boards/riftpipe
 ```
 
 The link holds the board secret, and as an argument `ps` shows it to every user on the machine while `boards join`
@@ -170,7 +170,7 @@ Then point launchd at `boards run`. In `~/Library/LaunchAgents/dev.riftpipe.boar
 ```xml
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/earv1/.cargo/bin/riftpipe</string>
+    <string>~/.cargo/bin/riftpipe</string>
     <string>boards</string>
     <string>run</string>
   </array>
@@ -180,7 +180,7 @@ Then point launchd at `boards run`. In `~/Library/LaunchAgents/dev.riftpipe.boar
 plutil -lint ~/Library/LaunchAgents/dev.riftpipe.boards.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.riftpipe.boards.plist
 riftpipe boards status                       # riftpipe   running since …s
-tail -f /tmp/riftpipe-boards.log             # "[boards] riftpipe: starting join in /Users/earv1/boards/riftpipe", then connected
+tail -f /tmp/riftpipe-boards.log             # "[boards] riftpipe: starting join in ~/boards/riftpipe", then connected
 ```
 
 No new access request should appear: `$K riftpipe requests riftpipe` stays empty. If the laptop asks for access

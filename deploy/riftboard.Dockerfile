@@ -4,7 +4,7 @@
 #   riftpipe boards run                          the always-on board host (container `peer`, env
 #                                                RIFTPIPE_CONFIG_DIR=/data/config RIFTPIPE_BOARDS_DIR=/data/boards RIFTPIPE_KEYSTORE=file
 #                                                RIFTPIPE_PORTMAPPER=off — a pod has no UPnP/PCP gateway to probe; the
-#                                                chart sets the env, see ticket-peer-idle.md step 3)
+#                                                chart sets the env, see maintainer/notes/ticket-peer-idle.md step 3)
 #   riftboard-layout /data riftpipe              init container: moves a one-tree volume to a folder per board
 #   /srv/riftboard/web                           the built kanban bundle (plus a join-only config.json), copied out by an
 #                                                init container

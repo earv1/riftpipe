@@ -368,7 +368,7 @@ export function createBoard(deps: BoardDeps) {
     for (const s of settlers.values()) await s.flush();
   };
 
-  // On an archived card (an open drawer, a peer's late edit) this writes tickets/<id>/: a late edit the archived card reads through (decision: plan-archive.md rule 5).
+  // On an archived card (an open drawer, a peer's late edit) this writes tickets/<id>/: a late edit the archived card reads through (decision: maintainer/plans/plan-archive.md rule 5).
   // A title or description edit needs tickets/<id>/card.md: without it (the card was archived or
   // deleted under an open pop-up) it would write a card.md holding only that field, so it throws.
   async function patchCard(

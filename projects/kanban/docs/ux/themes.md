@@ -1,6 +1,6 @@
 # UX: every theme on the card pop-up and the board
 
-The theme check of `plan-card-view.md` step 16. Scope: the 7 themes of `src/themes.ts` plus System
+The theme check of `maintainer/plans/plan-card-view.md` step 16. Scope: the 7 themes of `src/themes.ts` plus System
 under a dark OS (= Graphite & Ice), on the card pop-up and the board. One section per loop.
 Screenshots live outside the repo under `/tmp/riftpipe-ux/themes/<theme>/<before|after-N>/`; make
 them again with

@@ -1,7 +1,7 @@
 # Plan: the CLI says when an edit hasn't synced yet (tk_7e33c614)
 
 Board `riftpipe`, card `tk_7e33c614`. Branch `pi/sync-state` (from origin/main bc66420) in the worktree
-`/Users/earv1/Documents/git/personal/riftpipe/riftpipe-pi-sync-state`. Every path below is relative to that
+`~/Documents/git/personal/riftpipe/riftpipe-pi-sync-state`. Every path below is relative to that
 worktree root unless it says otherwise.
 
 ## Notes: how things work today (facts from the code, 2026-12-09)
@@ -1435,8 +1435,8 @@ Commit: `docs: riftboard says whether an edit synced (.riftpipe-sync.json, riftb
 ## Step 8: the riftboard skill (pi-kit repo; parallel with anything; no hal run)
 
 Repo: pi-kit. Make a worktree so its checked-out branch isn't touched:
-`git -C /Users/earv1/Documents/git/personal/pi-kit/main worktree add ../pi-kit-sync-state -b riftboard-sync-state origin/HEAD`,
-then edit `/Users/earv1/Documents/git/personal/pi-kit/pi-kit-sync-state/skills/riftboard/SKILL.md`.
+`git -C ~/Documents/git/personal/pi-kit/main worktree add ../pi-kit-sync-state -b riftboard-sync-state origin/HEAD`,
+then edit `~/Documents/git/personal/pi-kit/pi-kit-sync-state/skills/riftboard/SKILL.md`.
 
 1. §1 item 2: replace `(every board \`running\`)` with
    `(every board \`running\`, and \`riftboard boards\` ends each line with \`sync: synced (N peers)\` once riftpipe is new enough)`.
@@ -1458,7 +1458,7 @@ After steps 1–8 are reviewed and the supervisor has merged `pi/sync-state` int
 laptop build: hal can't make a Mac binary, and only the install runs here, no test suites.
 
 ```sh
-cd /Users/earv1/Documents/git/personal/riftpipe/riftpipe-pi-sync-state && git fetch origin && git checkout --detach origin/HEAD
+cd ~/Documents/git/personal/riftpipe/riftpipe-pi-sync-state && git fetch origin && git checkout --detach origin/HEAD
 nice -n 19 env CARGO_BUILD_JOBS=2 cargo install --path . --locked
 (cd projects/kanban && nice -n 19 deno task riftboard:compile && install -m 755 dist-cli/riftboard ~/.local/bin/riftboard)
 launchctl kickstart -k gui/$(id -u)/dev.riftpipe.boards

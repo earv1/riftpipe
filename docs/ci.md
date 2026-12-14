@@ -309,7 +309,7 @@ has merged, `remove` also deletes that branch's slot volumes (`deploy/hal-volume
 ## Measured
 
 Numbers from building out the gate and periodic tier (steps 1–12). The `fastloop.sh`-to-staging
-acceptance numbers (plan-fast-loop.md step 15) are appended below once that run has happened.
+acceptance numbers (maintainer/plans/plan-fast-loop.md step 15) are appended below once that run has happened.
 
 - **Warm gate** (`deploy/hal-check.sh -- deploy/ci/gate.sh`, second run on a warm `fastloop` slot):
   70–72 s total — `rust` ~70 s, `web` (wasm/bundle/deno/smoke e2e) ~62 s, `release` ~1 s (nothing
@@ -324,7 +324,7 @@ acceptance numbers (plan-fast-loop.md step 15) are appended below once that run 
   failure that didn't reproduce, not chased further (the periodic tier exists to catch and report
   exactly this kind of thing; quarantine it if it recurs).
 
-### Acceptance run, 2026-12-06 (plan-fast-loop.md step 15, scratch branch `pi/fast-loop-accept`, staging)
+### Acceptance run, 2026-12-06 (maintainer/plans/plan-fast-loop.md step 15, scratch branch `pi/fast-loop-accept`, staging)
 
 - **Warm-up** (`deploy/fastloop.sh --no-image`): gate-only, 94 s total.
 - **Web change** (`<meta name="fastloop-accept">` in `projects/kanban/index.html`,

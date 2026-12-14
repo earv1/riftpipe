@@ -1272,7 +1272,7 @@ Commit: `kanban docs: the archive (layout, late edits, riftboard archive)`
 
 ## Step 9 — the riftboard skill (pi-kit repo; no hal run, parallel with anything)
 
-Repo: `/Users/earv1/Documents/git/personal/pi-kit/main` (its own branch: create `riftboard-archive` from its
+Repo: `~/Documents/git/personal/pi-kit/main` (its own branch: create `riftboard-archive` from its
 current HEAD; don't commit on its default branch). File: `skills/riftboard/SKILL.md`, the `## Commands` table.
 
 - After the `| Finish | … |` row add
