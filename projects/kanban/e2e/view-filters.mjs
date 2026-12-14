@@ -77,6 +77,7 @@ try {
 
   await p.selectOption(".tag-filter", "security");
   await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#security");
+  const securityChip = await chip("tag:security").elementHandle();
   await p.selectOption(".tag-filter", "bug");
   await shows(["Patch the auth bug"], "#security and #bug");
   if (!same(params("tag"), ["bug", "security"])) fail(`several tags: params("tag") = ${JSON.stringify(params("tag"))}`);
@@ -84,12 +85,23 @@ try {
 
   await chip("tag:bug").click();
   await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#bug dropped");
+  if (!(await securityChip.evaluate((el) => el.isConnected))) fail("the #security chip should keep its DOM identity across the chip re-render");
   await p.selectOption(".tag-filter", "!ungroomed");
   await shows(["Patch the auth bug", "Rotate keys", "Harden login"], "#security without #ungroomed");
   if (!same(params("tag"), ["security"]) || !same(params("notag"), ["ungroomed"])) {
     fail(`tag exclusion: tag=${JSON.stringify(params("tag"))} notag=${JSON.stringify(params("notag"))}`);
   }
   console.log("✓ tag exclusion: without #ungroomed");
+
+  await chip("tag:security").focus();
+  await chip("notag:ungroomed").evaluate((el) => el.click());
+  if (params("notag").length !== 0) fail(`dropping #ungroomed by its chip should clear notag: params("notag") = ${JSON.stringify(params("notag"))}`);
+  if (!(await securityChip.evaluate((el) => el === document.activeElement))) fail("focus should stay on the #security chip after the #ungroomed chip is removed");
+  await shows(["Patch the auth bug", "Rotate keys", "Audit deps", "Harden login"], "#ungroomed exclusion dropped");
+  console.log("✓ dropping #ungroomed by its chip keeps the surviving chip's focus");
+
+  await p.selectOption(".tag-filter", "!ungroomed");
+  await shows(["Patch the auth bug", "Rotate keys", "Harden login"], "#security without #ungroomed");
 
   await p.locator(".column-filter summary").click();
   await p.locator('.column-filter input[data-column="Todo"]').uncheck();

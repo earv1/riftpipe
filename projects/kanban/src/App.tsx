@@ -1254,9 +1254,11 @@ export function App() {
   const shownCount = createMemo(() => visibleColumns().reduce((n, col) => n + cardsIn(col).length, 0));
   /** Whether the view filter wants or excludes any tag. */
   const tagFiltered = () => viewFilter().tags.length > 0 || viewFilter().noTags.length > 0;
+  /** Every tag on the board's cards, memoized for the filter chrome below. */
+  const boardTags = createMemo(() => allTags(board.cards));
   /** The tags the Tag select offers: every tag on the shown cards that isn't in the filter yet. */
   const tagChoices = createMemo(() =>
-    allTags(board.cards).filter((t) => !viewFilter().tags.includes(t) && !viewFilter().noTags.includes(t))
+    boardTags().filter((t) => !viewFilter().tags.includes(t) && !viewFilter().noTags.includes(t))
   );
   /** Its "Cards without" choices: `ungroomed` first and always (groomed only), then the rest. */
   const withoutChoices = createMemo(() =>
@@ -1770,7 +1772,7 @@ export function App() {
           </For>
         </div>
       </Show>
-      <Show when={boardSearchShown() || (liveBoard() !== null && (allTags(board.cards).length > 0 || tagFiltered()))}>
+      <Show when={boardSearchShown() || (liveBoard() !== null && (boardTags().length > 0 || tagFiltered()))}>
         <div class="filter-bar">
           <Show when={boardSearchShown()}>
             <div class="board-search-box" role="search">
@@ -1795,7 +1797,7 @@ export function App() {
               <kbd class="board-search-key" aria-hidden="true">/</kbd>
             </div>
           </Show>
-          <Show when={allTags(board.cards).length > 0 || tagFiltered()}>
+          <Show when={boardTags().length > 0 || tagFiltered()}>
             <label>Tag{" "}
               <select
                 class="tag-filter"
@@ -1818,33 +1820,26 @@ export function App() {
                 </optgroup>
               </select>
             </label>
-            <For each={viewFilter().tags}>
-              {(t) => (
-                <button
-                  type="button"
-                  class="filter-chip"
-                  data-filter={`tag:${t}`}
-                  aria-label={`Drop the filter: with #${t}`}
-                  title={`Showing cards with #${t}: click to drop this filter`}
-                  onClick={() => updateFilter(withTag(viewFilter(), t, null))}
-                >
-                  #{t} <span aria-hidden="true">×</span>
-                </button>
-              )}
-            </For>
-            <For each={viewFilter().noTags}>
-              {(t) => (
-                <button
-                  type="button"
-                  class="filter-chip without"
-                  data-filter={`notag:${t}`}
-                  aria-label={`Drop the filter: without #${t}`}
-                  title={`Showing cards without #${t}: click to drop this filter`}
-                  onClick={() => updateFilter(withTag(viewFilter(), t, null))}
-                >
-                  not #{t} <span aria-hidden="true">×</span>
-                </button>
-              )}
+            <For each={["with", "without"] as const}>
+              {(mode) => {
+                const without = mode === "without";
+                return (
+                  <For each={without ? viewFilter().noTags : viewFilter().tags}>
+                    {(t) => (
+                      <button
+                        type="button"
+                        class={without ? "filter-chip without" : "filter-chip"}
+                        data-filter={`${without ? "notag" : "tag"}:${t}`}
+                        aria-label={`Drop the filter: ${mode} #${t}`}
+                        title={`Showing cards ${mode} #${t}: click to drop this filter`}
+                        onClick={() => updateFilter(withTag(viewFilter(), t, null))}
+                      >
+                        {without ? "not " : ""}#{t} <span aria-hidden="true">×</span>
+                      </button>
+                    )}
+                  </For>
+                );
+              }}
             </For>
           </Show>
           <Show when={boardSearchShown() && board.columns.length > 0}>
