@@ -7,7 +7,8 @@
 #     test name, or the results.tsv id: "e2e <script>", "web headless", "rust build", "e2e build") with the tail of
 #     its output; a newer run without meta.json is listed as running or unfinished (killed), with its failures so far;
 #   - each deploy/ci/quarantine.txt entry's streak of straight periodic passes (newest first; a run with no result
-#     for it, e.g. one killed before reaching it, is skipped), READY at >= 14.
+#     for it, e.g. one killed before reaching it, is skipped), READY at >= 14. Only runs that started after the
+#     commit that added the entry (git log -S on quarantine.txt) count; an uncommitted entry has none.
 #   --runs N        also a one-line-each table of the last N runs
 #   --json          the same as JSON (runs = the last N, default all kept)
 #   --from <dir>    read run dirs from a local directory instead of the PVC
@@ -50,7 +51,8 @@ if [ -z "$FROM" ]; then
 fi
 
 python3 - "$FROM" "${RUNS:-0}" "$JSON" deploy/ci/quarantine.txt "$RUNNING" <<'PY'
-import json, os, re, sys
+import json, os, re, subprocess, sys
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 
 root, want_runs, as_json, qfile, running = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4], sys.argv[5] == "1"
@@ -114,17 +116,30 @@ finished = [r for r in runs if r["state"] in ("PASSED", "FAILED")]
 latest = finished[0] if finished else (runs[0] if runs else None)
 newer = [r for r in runs if latest and r["run"] > latest["run"]]
 
+def quarantined_at(entry):
+    # The commit that added the entry: the newest one that changed how often its line appears in qfile. None if the
+    # line isn't committed yet.
+    out = subprocess.run(["git", "log", "-1", "--format=%ct", "-S", entry, "--", qfile],
+                         capture_output=True, text=True).stdout.strip()
+    return int(out) if out else None
+
+def started_at(r):
+    return datetime.strptime(r["started"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
 quarantine = []
 for line in open(qfile):
     f = line.split()
     if not f or f[0].startswith("#"): continue
     kind, binary, test, card = (f + ["", "", "", ""])[:4]
     tid = f"{binary} {test}" if kind == "rust" else f"e2e {test}"
-    results = [r["results"][tid] for r in runs if tid in r["results"]]  # newest first
+    since = quarantined_at(line.strip())
+    after = [r for r in runs if since is not None and started_at(r) > since]  # only evidence from after the quarantine
+    results = [r["results"][tid] for r in after if tid in r["results"]]  # newest first
     streak = next((i for i, res in enumerate(results) if res != "pass"), len(results))
     seen = len(results)
+    quarantined = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if since is not None else None
     quarantine.append({"kind": kind, "binary": binary if kind == "rust" else None, "test": test, "card": card,
-                       "streak": streak, "runsWithResult": seen, "ready": streak >= READY})
+                       "quarantined": quarantined, "streak": streak, "runsWithResult": seen, "ready": streak >= READY})
 
 table = runs[:want_runs] if want_runs else runs
 strip = lambda r: {k: v for k, v in r.items() if k != "results"}
@@ -165,5 +180,7 @@ print(f"\nquarantine ({qfile}; back out after {READY} straight periodic passes):
 for q in quarantine:
     name = f"{q['kind']} {q['binary'] + ' ' if q['binary'] else ''}{q['test']}"
     mark = "READY to un-quarantine" if q["ready"] else f"{q['streak']}/{READY}"
-    print(f"  {name}  ({q['card']}): {q['streak']} straight passes (a result in {q['runsWithResult']} kept run(s)) — {mark}")
+    when = f"quarantined {q['quarantined']}" if q["quarantined"] else "quarantine not committed yet"
+    print(f"  {name}  ({q['card']}, {when}): {q['streak']} straight passes "
+          f"(a result in {q['runsWithResult']} kept run(s) since) — {mark}")
 PY
