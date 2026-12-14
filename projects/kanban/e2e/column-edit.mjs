@@ -40,6 +40,13 @@ try {
   const slug = new URL(p.url()).searchParams.get("b");
   await waitColumns(["Todo", "Doing", "Done"], "a new board");
 
+  await p.locator(".column-filter summary").click();
+  const filterAlign = await p.locator(".column-filter-list").evaluate((el) =>
+    Math.abs(el.getBoundingClientRect().left - el.closest("details").getBoundingClientRect().left)
+  );
+  if (filterAlign >= 1) fail(`the Columns checklist should hug its summary's left edge: ${filterAlign}px off`);
+  await p.keyboard.press("Escape");
+
   answers.push("Review");
   await p.locator(".add-column-btn").click();
   await waitColumns(["Todo", "Doing", "Review", "Done"], "after + Add column");
@@ -98,6 +105,10 @@ try {
   console.log("✓ dragging a column's title, Move right and Move left reorder the columns");
 
   await column("In progress").locator(".column-menu summary").click();
+  const menuAlign = await column("In progress").locator(".column-menu-list").evaluate((el) =>
+    Math.abs(el.getBoundingClientRect().right - el.closest("details").getBoundingClientRect().right)
+  );
+  if (menuAlign >= 1) fail(`the column action menu should hug its summary's right edge: ${menuAlign}px off`);
   if (!(await column("In progress").locator(".column-remove").isDisabled())) fail("a column with a card can't be removed");
   await p.keyboard.press("Escape");
   const escaped = await column("In progress").locator(".column-menu").evaluate((d) => ({ open: d.open, focus: document.activeElement === d.querySelector("summary") }));

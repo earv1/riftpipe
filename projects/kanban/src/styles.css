@@ -56,7 +56,8 @@ a {
 }
 
 .topbar .new-board,
-.topbar .add-board {
+.topbar .add-board,
+.topbar .rename-board {
   padding: 0.3rem 0.7rem;
   font-size: 0.85rem;
   background: transparent;
@@ -67,7 +68,8 @@ a {
 }
 
 .topbar .new-board:hover,
-.topbar .add-board:hover {
+.topbar .add-board:hover,
+.topbar .rename-board:hover {
   color: var(--link);
   border-color: var(--link);
 }
@@ -1053,10 +1055,7 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
 .auth-bar .auth-status.view-only,
 .auth-bar .auth-status.link-editor { color: var(--info); }
 .no-access-note { margin: 0.75rem 1.25rem 0; color: var(--warning); }
-.topbar .board-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
-.topbar .theme-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
-.topbar .rename-board { padding: 0.3rem 0.7rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
-.topbar .rename-board:hover { color: var(--link); border-color: var(--link); }
+.topbar .board-select, .topbar .theme-select { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.4rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); max-width: 16rem; }
 .start-error { padding: 1rem 1.25rem; color: var(--danger); }
 .missing-board { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1.25rem; background: var(--warning-bg); color: var(--warning); border-bottom: 1px solid var(--warning-border); font-size: 0.9rem; }
 .missing-board span { flex: 1; }
@@ -1075,13 +1074,11 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
 .event-project { font-size: 0.75rem; font-weight: 600; margin-right: 0.35rem; color: hsl(var(--project-hue) 60% var(--project-text-l)); }
 .tag-chip { display: inline-flex; align-items: center; gap: 0.15rem; font-size: 0.7rem; padding: 0.05rem 0.35rem; border-radius: 10px; background: var(--info-bg); color: var(--tag-text); white-space: nowrap; }
 .tag-chip.ungroomed { background: var(--warning-bg); color: var(--warning); }
-.tag-chip .tag-remove { border: none; background: transparent; cursor: pointer; padding: 0; font-size: 0.8rem; color: inherit; }
-.detail-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-bottom: 0.75rem; }
+.tag-chip .tag-remove, .assignee-chip .assignee-remove { border: none; background: transparent; cursor: pointer; padding: 0; font-size: 0.8rem; color: inherit; }
+.detail-tags, .detail-assignee { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-bottom: 0.75rem; }
 .tag-input { font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.15rem 0.35rem; width: 8rem; }
 /* Who a card is assigned to (a board, everyone, a session): an outlined chip, set apart from the tags. */
 .assignee-chip { display: inline-flex; align-items: center; gap: 0.15rem; font-size: 0.7rem; font-weight: 600; padding: 0 0.35rem; border-radius: 10px; border: 1px solid var(--border-strong); color: var(--text); white-space: nowrap; max-width: 12rem; overflow: hidden; text-overflow: ellipsis; }
-.assignee-chip .assignee-remove { border: none; background: transparent; cursor: pointer; padding: 0; font-size: 0.8rem; color: inherit; }
-.detail-assignee { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-bottom: 0.75rem; }
 .assignee-input { font: inherit; font-size: 0.8rem; border: 1px solid var(--border); border-radius: 4px; padding: 0.15rem 0.35rem; width: 10rem; }
 .assignee-none { font-size: 0.8rem; color: var(--muted); }
 .groom-btn { font-size: 0.75rem; border: 1px solid var(--warning-border); background: var(--warning-bg); color: var(--warning); border-radius: 4px; cursor: pointer; }
@@ -1093,8 +1090,8 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
 .board-search-key { position: absolute; right: 0.5rem; padding: 0 0.3rem; border: 1px solid var(--border-strong); border-radius: 3px; font: 0.75rem/1.3 ui-monospace, monospace; color: var(--muted); pointer-events: none; }
 .board-search:not(:placeholder-shown) + .board-search-key { display: none; }
 .board-search-status.nomatch { color: var(--text); font-weight: 600; }
-.board-search-clear { font: inherit; padding: 0.2rem 0.6rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); cursor: pointer; }
-.board-search-clear:hover { border-color: var(--link); color: var(--link); }
+.board-search-clear, .clear-filters { font: inherit; padding: 0.2rem 0.6rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); cursor: pointer; }
+.board-search-clear:hover, .clear-filters:hover { border-color: var(--link); color: var(--link); }
 /* The view filter (viewFilter.ts): a chip per wanted or excluded tag (a click drops it), the Columns checklist, Clear filters. */
 .filter-chip { font: inherit; display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.1rem 0.5rem; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--card); color: var(--text); cursor: pointer; }
 .filter-chip.without { border-style: dashed; }
@@ -1103,8 +1100,6 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
 .column-filter > summary { cursor: pointer; color: var(--text); }
 .column-filter-list { position: absolute; z-index: 20; top: calc(100% + 0.25rem); left: 0; display: flex; flex-direction: column; gap: 0.25rem; min-width: 10rem; padding: 0.5rem 0.75rem; background: var(--card); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 4px 12px rgb(0 0 0 / 0.15); }
 .column-filter-item { display: flex; align-items: center; gap: 0.4rem; color: var(--text); cursor: pointer; white-space: nowrap; }
-.clear-filters { font: inherit; padding: 0.2rem 0.6rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--card); color: var(--text); cursor: pointer; }
-.clear-filters:hover { border-color: var(--link); color: var(--link); }
 .card { flex-wrap: wrap; }
 /* All view: another board's card (read from its local copy) — click to open that board. */
 .card.readonly { cursor: pointer; opacity: .85; }
@@ -1315,11 +1310,6 @@ dialog.shortcuts-dialog::backdrop { background: var(--backdrop); }
   padding: 0.6rem 0.75rem;
   border-radius: 6px;
   overflow-x: auto;
-}
-
-.markdown pre.md-code:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
 }
 
 .markdown pre code {
