@@ -22,7 +22,7 @@ export interface ViewFilter {
 export const NO_FILTER: ViewFilter = { query: "", tags: [], noTags: [], hiddenColumns: [], hiddenBoards: [] };
 
 /** The URL query param each part lives in; `filterSearch` writes them in this order. */
-export const FILTER_PARAMS = { query: "q", tags: "tag", noTags: "notag", hiddenColumns: "hide", hiddenBoards: "hideboard" } as const;
+const FILTER_PARAMS = { query: "q", tags: "tag", noTags: "notag", hiddenColumns: "hide", hiddenBoards: "hideboard" } as const;
 
 /** How long the URL waits for a pause in typing in the search box before it follows (ms). */
 export const FILTER_URL_MS = 300;

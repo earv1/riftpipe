@@ -929,4 +929,3 @@ export function createBoard(deps: BoardDeps) {
     removeColumn,
   };
 }
-export type BoardApi = ReturnType<typeof createBoard>;

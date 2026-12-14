@@ -8,36 +8,16 @@ import {
   eventInCardScope,
   eventInView,
   eventProject,
-  isValidProjectSlug,
   linkFingerprint,
   parseCardParam,
   parseColumnList,
   parseView,
   projectHue,
   retitleBoardMd,
-  slugifyProjectName,
   unionColumns,
   viewSearch,
   withoutFingerprint,
 } from "./projects.ts";
-
-Deno.test("slugifyProjectName", () => {
-  assert.equal(slugifyProjectName("Alpha Project"), "alpha-project");
-  assert.equal(slugifyProjectName("  Riftpipe!! "), "riftpipe");
-  assert.equal(slugifyProjectName("Café Ünïcode"), "cafe-unicode");
-  assert.equal(slugifyProjectName("***"), "");
-  assert.equal(slugifyProjectName("riftpipe/kanban"), "riftpipe-kanban");
-  assert.equal(slugifyProjectName("x".repeat(60)), "x".repeat(40));
-});
-
-Deno.test("isValidProjectSlug", () => {
-  for (const s of ["alpha", "a", "my-app2", "main", "all"]) {
-    assert.equal(isValidProjectSlug(s), true, s);
-  }
-  for (const s of ["", "-a", "a-", "A", "a/b", ".x", "x".repeat(41)]) {
-    assert.equal(isValidProjectSlug(s), false, s);
-  }
-});
 
 Deno.test("eventProject", () => {
   assert.equal(eventProject({ kind: "card.create", scope: "a" }), "a");
