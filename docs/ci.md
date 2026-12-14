@@ -182,7 +182,10 @@ deploy/ci/periodic-status.sh --json      # the same as JSON
 It prints the latest finished run (date, commit, PASSED/FAILED, stage seconds, and each failing test —
 nextest binary + test name, or the `results.tsv` id such as `e2e <script>` — with the tail of its
 output), any newer run that is still running or was killed before writing `meta.json` (with its failures
-so far), and each `quarantine.txt` entry's streak of straight periodic passes, `READY` at 14. A run with
+so far), and each `quarantine.txt` entry's streak of straight periodic passes, `READY` at 14. The streak
+counts only runs that started after the commit that added the entry (`git log -S` on `quarantine.txt`, printed
+as `quarantined <time>`; an uncommitted entry counts none): a periodic pass from before the quarantine was
+already there when the test was quarantined, so it isn't evidence (tk_ff5f47ea). A run with
 no result for a test (killed before reaching it) neither extends nor breaks its streak. `--from <dir>`
 reads `<UTC stamp>/` run dirs from a local directory instead; for a run by hand:
 
@@ -231,8 +234,9 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
 (`projects/kanban/e2e/run-suite.sh smoke` skips them).
 
 **To quarantine a test:** add a line to `quarantine.txt` and file (or point at) a `#flaky` card. **To
-bring one back:** once `deploy/ci/periodic-status.sh` shows it `READY` (14 straight periodic passes),
-delete its line and move the card to Done.
+bring one back:** once `deploy/ci/periodic-status.sh` shows it `READY` (14 straight periodic passes from
+runs that started after its quarantine commit), delete its line and move the card to Done.
+`deploy/ci/test-periodic-status.sh` covers the streak.
 
 ## hal volumes and caches
 
