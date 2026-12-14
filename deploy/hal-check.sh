@@ -24,6 +24,7 @@
 # HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
 # HAL_TARGET=hal|nas|auto picks the daemon (homeserver docs/build-queue.md → nas-worker's hal-check slot);
 # default by tier: high/normal → auto, low/idle → nas.
+# Tier (BUILDQ_TIER): low by default; normal for a live-regression fix someone is waiting on; never high (docs/ci.md).
 # Slots (HAL_SLOT volumes) are per daemon: a slot's first run on nas builds from cold.
 set -euo pipefail
 hc_orig=("$@")
@@ -33,10 +34,10 @@ DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
 
 hc_cmd="$*"
 # Where it runs (homeserver docs/build-queue.md → nas-worker's hal-check slot): HAL_TARGET=hal|nas|auto.
-# Default by tier: high (the gate) and normal → auto, low/idle → nas. Auto takes nas when its slot is free and
+# Default by tier: high and normal (the deploy gate) → auto, low/idle → nas. Auto takes nas when its slot is free and
 # falls back to hal otherwise, browser and gate runs included: the 8 GiB NAS dind runs them, and a warm gate took
 # 140 s there against 262 s on the loaded hal (tk_4c4c9788).
-hc_tier="${BUILDQ_TIER:-normal}"
+hc_tier="${BUILDQ_TIER:-low}"
 if [ -z "${HAL_TARGET:-}" ]; then
   case "$hc_tier" in low|idle) HAL_TARGET=nas ;; *) HAL_TARGET=auto ;; esac
 fi

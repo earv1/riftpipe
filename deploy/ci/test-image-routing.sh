@@ -50,7 +50,7 @@ expect() {
 
 # Taking the slot.
 expect 'riftboard image: target auto, tier low by default' 'low riftboard-image auto' "$(riftboard)"
-expect 'riftboard image: fastloop tier passes through' 'high riftboard-image auto' "$(BUILDQ_TIER=high riftboard)"
+expect 'riftboard image: fastloop tier passes through' 'normal riftboard-image auto' "$(BUILDQ_TIER=normal riftboard)"
 expect 'riftboard image: HAL_TARGET=hal pins hal' 'low riftboard-image hal' "$(HAL_TARGET=hal riftboard)"
 expect 'riftboard image: no nas context, so hal' 'low riftboard-image hal' "$(NO_NAS_CONTEXT=1 riftboard)"
 expect 'dev image: target auto' 'low push-dev-image auto' "$(dev)"

@@ -69,6 +69,10 @@ expect high '' auto deploy/ci/gate.sh
 expect high hal hal deploy/ci/gate.sh
 expect low '' nas cargo test --lib
 expect idle '' nas cargo test --lib
+# No BUILDQ_TIER: riftpipe's builds are low tier (docs/ci.md → The build queue).
+actual=$(unset BUILDQ_TIER HAL_TARGET; "$HAL_CHECK" -- cargo test --lib)
+[[ "$actual" == 'low nas' ]] || { printf 'no tier: expected low nas, got %s\n' "$actual" >&2; exit 1; }
+echo 'PASS: tier=default target=default -> low nas: cargo test --lib'
 NO_NAS_CONTEXT=1 expect normal auto hal cargo test --lib
 
 # expect_exit <tier> <target> <status> <lines>: the run exits <status> and prints the "<tier> <target>" lease lines.

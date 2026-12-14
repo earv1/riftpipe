@@ -16,7 +16,7 @@ Stages, in order, each printed with its own elapsed time:
 
 1. **Clean-tree check.** A dirty working tree is refused (`ALLOW_DIRTY=1` builds anyway, tagged
    `<commit>-dirty`); a dirty build can never go live — only `--staging` or `--no-deploy` accept it.
-2. **Gate** — `deploy/ci/gate.sh` through hal-check (high tier: on nas-worker when its slot is free,
+2. **Gate** — `deploy/ci/gate.sh` through hal-check (normal tier: on nas-worker when its slot is free,
    else hal), under `HAL_SLOT=fastloop` so it gets its own source and target volumes on each daemon and
    never queues behind another worktree's `hal-check` runs. A passing gate hands back the exact binary and
    bundle it just tested (`--artifacts`).
@@ -111,14 +111,16 @@ To check it, use the network knobs above. `GATE_NETLOG=1` lists the off-machine 
 
 Every heavy `docker --context hal` run queues instead of competing unbounded for hal's CPU: hal-check.sh
 takes a `buildq` lease (homeserver `docs/build-queue.md`) before its first `docker --context hal` command,
-and the gate (via `fastloop.sh`) is high tier so a deploy or a merge isn't stuck behind PR CI. hal-check is
-normal tier by default; an A/B rerun that wants a quiet hal uses `BUILDQ_TIER=idle` (spare slots only, 15 min
-lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the queue entirely, and `BUILDQ=0`
+**riftpipe is a low-priority project** (owner, 2026-12-14), so its runs wait behind the owner's other projects:
+hal-check is **low** tier by default (and the periodic CronJob is low); the deploy gate (`fastloop.sh`) and a
+live-regression fix someone is waiting on (`BUILDQ_TIER=normal deploy/hal-check.sh …`) are **normal**; riftpipe
+never uses **high**. Lean builds (*Lean builds* under **Measured**) keep the low tier's waits short. An A/B rerun
+that wants a quiet hal uses `BUILDQ_TIER=idle` (spare slots only, 15 min lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the queue entirely, and `BUILDQ=0`
 bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the command is killed if it runs over.
 `buildq status` shows the queue and flags anything stuck.
 
 **Image builds** take their own lease: `deploy/riftboard-image.sh` (fastloop's image stage, kind
-`riftboard-image`, high tier from fastloop) and `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
+`riftboard-image`, normal tier from fastloop) and `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
 run `buildq run --target auto` through `deploy/image-node.sh`. They build on nas-worker when its slot and daemon
 are free and on hal otherwise. The docker context comes from the lease's `BUILDQ_NODE`, so the lease and the
 daemon always agree. On nas-worker they push to the registry's in-cluster name
@@ -130,7 +132,7 @@ checks the routing without a lease.
 
 `HAL_TARGET=hal|nas|auto` (homeserver `docs/build-queue.md` → nas-worker's hal-check slot) picks which
 daemon runs the command: `hal`, or `nas` (nas-worker's own dind, reached through the Mac's `nas` docker
-context). Default by tier: **high** (the gate) and **normal** use `auto` (nas when `build-nas` has a free
+context). Default by tier: **normal** (the deploy gate) and **high** use `auto` (nas when `build-nas` has a free
 slot, nobody's waiting, nas-worker is Ready and `docker-nas` is up; otherwise hal, without waiting for nas);
 **low**/**idle** default to `nas`. High was pinned to hal until 2026-12-14; a warm gate now takes about half
 as long on nas as on the loaded hal (below). `HAL_TARGET=hal` forces hal regardless of tier (also the fallback with
@@ -155,7 +157,7 @@ real-network and DNS-dependent tests, `#[ignore]`d tests (except `nvim_bridge_e2
 nvims and is excluded everywhere), and the quarantined tests — with no retries, so a flake shows.
 
 It runs as the CronJob `riftpipe-ci` in namespace `riftpipe-ci` on nas-worker (homeserver chart
-`src/misc/riftpipe-ci.ts`), schedule `15 */6 * * *` (every 6 h), against the GitHub trunk, in the
+`src/misc/riftpipe-ci.ts`), schedule `15 3 * * *` (daily), against the GitHub trunk, in the
 `riftpipe-dev` image pushed by `deploy/ci/push-dev-image.sh`. It writes `junit.xml` (nextest),
 `results.tsv` (everything else: `e2e <name>`, `web headless`, `rust build`/`e2e build` for a build
 that failed), per-test logs, and `meta.json` to its out dir (default `/tmp/periodic`).
