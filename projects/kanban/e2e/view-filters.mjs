@@ -144,12 +144,22 @@ try {
   if ((await search.inputValue()) !== "") fail(`a link with tag=docs: the search holds ${JSON.stringify(await search.inputValue())}`);
   console.log("✓ a link opens the view it names");
 
-  await p.locator(".card .title", { hasText: "Write docs" }).click();
+  const searchAtClick = await p.evaluate(() => {
+    const input = document.querySelector(".board-search");
+    input.value = "write";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const search = location.search;
+    document.querySelector(".card .title-link").click();
+    return search;
+  });
+  if (new URLSearchParams(searchAtClick).has("q")) fail(`typing should stay debounced before the click: ${searchAtClick}`);
   await p.waitForSelector(".drawer", { timeout: TIMEOUT });
   await p.goBack({ waitUntil: "commit" });
   await p.waitForSelector(".drawer", { state: "detached", timeout: TIMEOUT });
   await shows(["Write docs"], "Back from the card");
   if (!same(params("tag"), ["docs"])) fail(`Back from the card: params("tag") = ${JSON.stringify(params("tag"))}`);
+  if (!same(params("q"), ["write"])) fail(`Back from the card should flush the pending search into the URL: params("q") = ${JSON.stringify(params("q"))}`);
+  if ((await search.inputValue()) !== "write") fail(`Back from the card: the search holds ${JSON.stringify(await search.inputValue())}`);
   await p.goBack({ waitUntil: "commit" });
   await openBoard(p);
   if (!(params("q")[0] === "login" && same(params("tag"), ["security"]) && same(params("notag"), ["ungroomed"]) && same(params("hide"), ["Todo"]))) {

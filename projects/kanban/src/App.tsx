@@ -216,10 +216,13 @@ export function App() {
   // for a pause first.
   const [viewFilter, setViewFilter] = createSignal<ViewFilter>(parseFilterParams(location.search));
   let filterUrlTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Write the filter into the URL now, rewriting the current history entry. */
-  const writeFilterUrl = () => {
+  const cancelFilterUrl = () => {
     clearTimeout(filterUrlTimer);
     filterUrlTimer = undefined;
+  };
+  /** Write the filter into the URL now, rewriting the current history entry. */
+  const writeFilterUrl = () => {
+    cancelFilterUrl();
     if (hasIncomingInvite()) return; // The route will include the filter when it strips the invite.
     const search = filterSearch(location.search, viewFilter());
     if (search !== location.search) history.replaceState(null, "", location.pathname + search + keptHash());
@@ -231,15 +234,13 @@ export function App() {
   /** Show filter `next` and put it in the URL; `typing` (the search box) waits FILTER_URL_MS for a pause. */
   const updateFilter = (next: ViewFilter, typing = false) => {
     setViewFilter(next);
-    clearTimeout(filterUrlTimer);
-    filterUrlTimer = undefined;
-    if (typing) filterUrlTimer = setTimeout(writeFilterUrl, FILTER_URL_MS);
-    else writeFilterUrl();
+    if (!typing) return writeFilterUrl();
+    cancelFilterUrl();
+    filterUrlTimer = setTimeout(writeFilterUrl, FILTER_URL_MS);
   };
   /** Show the filter the URL holds (startup, Back/Forward, a switch); a write still waiting is dropped. */
   const filterFromUrl = () => {
-    clearTimeout(filterUrlTimer);
-    filterUrlTimer = undefined;
+    cancelFilterUrl();
     setViewFilter(parseFilterParams(location.search));
   };
   /** The board search's text (`matchesBoardSearch`). */
@@ -1146,23 +1147,23 @@ export function App() {
       if (showActivity() && !open()) closeActivity();
     });
 
-    // `/` focuses the board search — not while typing in a field, or with a dialog or a card open.
+    // `/` focuses the board search (not while typing, or with a dialog or a card open); other keys are the
+    // board's shortcuts (`shortcuts.ts`; `?` lists them, even with help open) — never while typing, nor with a
+    // card or a dialog open (the help itself still toggles with `?`).
     window.addEventListener("keydown", (e) => {
-      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      if (e.defaultPrevented || open() || showShare() || showNewBoard() || addBoardReq()) return;
       const t = e.target;
-      if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select"))) return;
-      if (open() || showShare() || showNewBoard() || addBoardReq() || showHelp() || !boardSearchInput?.isConnected) return;
-      e.preventDefault();
-      boardSearchInput.focus();
-      boardSearchInput.select();
-    });
-
-    // The board's shortcuts (`shortcuts.ts`; `?` lists them): never while typing in a field, nor with a card or a
-    // dialog open (the help itself still toggles with `?`).
-    window.addEventListener("keydown", (e) => {
-      if (e.defaultPrevented || isTypingTarget(e.target)) return;
+      if (e.key === "/") {
+        if (e.ctrlKey || e.metaKey || e.altKey || showHelp() || !boardSearchInput?.isConnected) return;
+        if (t instanceof HTMLElement && isTypingTarget(t)) return;
+        e.preventDefault();
+        boardSearchInput.focus();
+        boardSearchInput.select();
+        return;
+      }
+      if (isTypingTarget(t)) return;
       const action = shortcutFor(e);
-      if (action === null || open() || showShare() || showNewBoard() || addBoardReq()) return;
+      if (action === null) return;
       if (action === "help") {
         e.preventDefault();
         setShowHelp((v) => !v);
@@ -1170,7 +1171,6 @@ export function App() {
       }
       if (showHelp() || liveBoard() === null || noAccess() || archiveShown()) return;
       // Arrows only from a card, or with nothing focused: elsewhere (the Activity panel, a list) they scroll.
-      const t = e.target;
       if (isDir(action) && t !== document.body && !(t instanceof Element && t.closest("article.card"))) return;
       // A held [ or ] would queue the same move again before the board repaints.
       if (e.repeat && (action === "move-left" || action === "move-right")) return;
