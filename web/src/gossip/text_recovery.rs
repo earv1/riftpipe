@@ -58,6 +58,7 @@ pub(super) struct MeshText {
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
     rebirths: SessionRebirths,
+    turns: Rc<MeshLockTurns>,
     host_hello: RefCell<Option<Rc<SyncMsg>>>,
     host_hello_revision: Cell<u64>,
     catch_up_held: Cell<bool>,
@@ -156,6 +157,7 @@ impl MeshText {
         out: Out,
         on_merged: crate::tree_sync::OnChange,
         rebirths: SessionRebirths,
+        turns: Rc<MeshLockTurns>,
     ) -> Self {
         Self {
             topic,
@@ -167,6 +169,7 @@ impl MeshText {
             on_merged,
             work: RefCell::new(Work::default()),
             rebirths,
+            turns,
             host_hello: RefCell::new(None),
             host_hello_revision: Cell::new(0),
             catch_up_held: Cell::new(false),
@@ -909,6 +912,8 @@ impl MeshText {
         // Clearing the hint is not confirmation. Check the holds again because
         // another foreground apply can run between the last slice and here.
         let revision = self.host_hello_revision.get();
+        let _turn = self.turns.maintenance_turn().await;
+        if !self.dispatcher_alive() { return; }
         let lane = self.clone();
         let clear = with_recovery_lock(self.topic, move |lock| async move {
             LaneOwner::Dispatcher.check(&lane)?;
@@ -935,6 +940,8 @@ impl MeshText {
             BTreeSet::new()
         });
         if !self.dispatcher_alive() { return false; }
+        let begin_turn = self.turns.maintenance_turn().await;
+        if !self.dispatcher_alive() { return false; }
         let lane = self.clone();
         let (candidates, begin) = match with_recovery_lock(self.topic, move |lock| async move {
             lane.retry_begin_locked(&lock, discovered).await
@@ -942,6 +949,7 @@ impl MeshText {
             Ok(result) => result,
             Err(e) => { if self.dispatcher_alive() { warn(&e); } return false; }
         };
+        drop(begin_turn);
         let mut changed = false;
         let mut held = self.deliver_retry_slice(begin, &mut changed);
         for path in candidates {
@@ -949,6 +957,8 @@ impl MeshText {
             TimeoutFuture::new(0).await;
             #[cfg(test)]
             retry_pause::wait_at(self.topic, RetryPause::BeforePath(path.clone())).await;
+            if !self.dispatcher_alive() { break; }
+            let _turn = self.turns.maintenance_turn().await;
             if !self.dispatcher_alive() { break; }
             let lane = self.clone();
             held = match with_recovery_lock(self.topic, move |lock| async move {
@@ -1038,6 +1048,7 @@ mod tests {
                 },
                 Rc::new(move |change| captured.borrow_mut().push(change)),
                 SessionRebirths::default(),
+                Rc::new(MeshLockTurns::default()),
             ));
             Self {
                 lane,
@@ -1290,6 +1301,71 @@ mod tests {
         }
         assert_eq!(tab.lane.work.borrow().cursor.as_deref(), Some("z.md"));
         assert!(!tab.lane.clone().retry().await);
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_pending_fifo_gets_one_lock_turn_between_retry_slices() {
+        use super::super::tests::{inject_message, inject_watched_message};
+
+        let secret = generate_secret();
+        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        for path in ["a.md", "z.md"] {
+            opfs::write_text_path_checked(&topic, path, "repair me").await.unwrap();
+        }
+        let node = Node::bind(SecretKey::generate()).await.unwrap();
+        let (before_slice, queue_slice) = pause_retry_at(topic, RetryPause::BeforePath("z.md".into()));
+        let (in_slice, finish_slice) = pause_retry_at(topic, RetryPause::InsidePath("z.md".into()));
+        let (in_foreground, finish_foreground) = recovery::pause_text_at(topic, "first.md", TextBarrier::Visible);
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let (_sync, inbox) = injected_sync(&node, secret, DeviceKey::generate(), Syncer::new("checkout"), changes.clone()).await;
+        let from = SecretKey::generate().public();
+        let mut peer = Syncer::new("peer");
+        before_slice.await.unwrap();
+        inject_message(&inbox, &secret, from, MeshMsg::Sync(peer.local_text("first.md", "first").unwrap()));
+        in_foreground.await.unwrap();
+        for path in ["board.md", "last.md"] {
+            let delta = peer.local_text(path, path).unwrap();
+            inject_watched_message(&inbox, &secret, from, MeshMsg::Sync(delta)).await.unwrap();
+        }
+        drop(queue_slice);
+        // Let maintenance try to queue its next lock while first.md still owns it.
+        TimeoutFuture::new(0).await;
+        drop(finish_foreground);
+        in_slice.await.unwrap();
+        let merged = |path: &str| changes.borrow().iter().any(|ch| matches!(ch, Change::Write { path: p, .. } if p == path));
+        assert!(merged("first.md"));
+        assert!(merged("board.md"), "the queued FIFO write must take the next lock turn");
+        assert!(!merged("last.md"), "maintenance must get a turn before a continuously busy FIFO drains");
+        drop(finish_slice);
+        wait_until(|| merged("last.md")).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_idle_periodic_retry_backs_off_but_explicit_wake_does_not() {
+        use futures_util::future::{select, Either};
+
+        let topic = generate_secret();
+        let tab = Tab::new(topic, DeviceKey::generate(), Syncer::new("idle"));
+        let (wake, wakes) = recovery_wake_signal();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let changed = Rc::new(Cell::new(false));
+        let (first, finish_first) = pause_retry_at(topic, RetryPause::Discovery);
+        spawn_recovery(stop_rx.map(|_| ()).boxed_local().shared(), tab.lane.clone(), wakes, changed.clone());
+        wake();
+        first.await.unwrap();
+        let (periodic, finish_periodic) = pause_retry_at(topic, RetryPause::Discovery);
+        drop(finish_first);
+        let Either::Right(((), periodic)) = select(periodic, TimeoutFuture::new(1_600)).await else {
+            panic!("the unchanged pass should back off beyond the original 1 s interval");
+        };
+        assert!(matches!(select(periodic, TimeoutFuture::new(2_000)).await, Either::Left((Ok(()), _))), "the idle timer must still retry");
+        let (explicit, finish_explicit) = pause_retry_at(topic, RetryPause::Discovery);
+        drop(finish_periodic);
+        wake();
+        assert!(matches!(select(explicit, TimeoutFuture::new(1_000)).await, Either::Left((Ok(()), _))), "an explicit wake must interrupt idle backoff");
+        assert!(!changed.get());
+        drop(finish_explicit);
+        stop_tx.send(()).unwrap();
     }
 
     #[wasm_bindgen_test]

@@ -1663,18 +1663,74 @@ impl Drop for DispatcherLifetime {
 }
 
 fn spawn_recovery(stop: SessionStop, lane: Rc<MeshText>, mut wakes: mpsc::Receiver<()>, changed: Rc<Cell<bool>>) {
+    const RECOVERY_POLL_MS: u32 = 1_000;
+    const RECOVERY_IDLE_MAX_MS: u32 = 8_000;
     spawn_session_task(stop, async move {
+        let mut poll_ms = RECOVERY_POLL_MS;
         while lane.dispatcher_alive() {
-            let wake = futures_util::select! {
+            let wake = futures_util::select_biased! {
                 wake = wakes.next().fuse() => wake,
-                _ = TimeoutFuture::new(1_000).fuse() => Some(()),
+                _ = TimeoutFuture::new(poll_ms).fuse() => Some(()),
             };
             if wake.is_none() || !lane.dispatcher_alive() { break; }
-            if lane.clone().retry().await && lane.dispatcher_alive() {
+            let progress = lane.clone().retry().await;
+            if !lane.dispatcher_alive() { break; }
+            if progress {
                 changed.set(true);
+                poll_ms = RECOVERY_POLL_MS;
+            } else {
+                poll_ms = (poll_ms * 2).min(RECOVERY_IDLE_MAX_MS);
             }
         }
     });
+}
+
+#[derive(Default)]
+struct MeshLockTurns {
+    queued: Cell<usize>,
+    waiting: RefCell<Option<MaintenanceHandoff>>,
+}
+
+struct MaintenanceHandoff {
+    remaining: usize,
+    grant: oneshot::Sender<oneshot::Sender<()>>,
+}
+
+impl MeshLockTurns {
+    async fn maintenance_turn(&self) -> Option<oneshot::Sender<()>> {
+        let remaining = self.queued.get();
+        if remaining == 0 { return None; }
+        // Give the pending FIFO one board-lock turn. If its frames only
+        // update membership or assemble chunks, wait at most this snapshot.
+        let (grant, turn) = oneshot::channel();
+        assert!(self.waiting.replace(Some(MaintenanceHandoff { remaining, grant })).is_none());
+        turn.await.ok()
+    }
+
+    fn enqueue(&self) {
+        self.queued.set(self.queued.get() + 1);
+    }
+
+    fn dequeue(&self) -> bool {
+        self.queued.set(self.queued.get() - 1);
+        self.waiting.borrow().is_some()
+    }
+
+    async fn finish_fifo_turn(&self, used_lock: bool) {
+        let handoff = {
+            let mut waiting = self.waiting.borrow_mut();
+            let Some(next) = waiting.as_mut() else { return; };
+            next.remaining -= 1;
+            if !used_lock && next.remaining != 0 { return; }
+            waiting.take().unwrap()
+        };
+        // Give maintenance one slice before accepting another FIFO turn.
+        // Dropping the permit, including on cancellation, releases the dispatcher.
+        let (finished, next) = oneshot::channel();
+        if handoff.grant.send(finished).is_ok() {
+            let _ = next.await;
+        }
+    }
 }
 
 struct IngressEvent {
@@ -1682,7 +1738,7 @@ struct IngressEvent {
     neighbors: Option<Vec<[u8; 32]>>,
 }
 
-fn spawn_ingress(stop: SessionStop, mut source: MeshEventSource) -> mpsc::Receiver<IngressEvent> {
+fn spawn_ingress(stop: SessionStop, mut source: MeshEventSource, turns: Rc<MeshLockTurns>) -> mpsc::Receiver<IngressEvent> {
     // The one sender has a reserved slot in addition to the 127 shared slots.
     let (mut tx, inbox) = mpsc::channel::<IngressEvent>(127);
     spawn_session_task(stop, async move {
@@ -1701,6 +1757,7 @@ fn spawn_ingress(stop: SessionStop, mut source: MeshEventSource) -> mpsc::Receiv
             #[cfg(test)]
             let receipt = source.take_receipt(&event);
             if tx.start_send(IngressEvent { event, neighbors }).is_err() { break; }
+            turns.enqueue();
             #[cfg(test)]
             {
                 if let Some(receipt) = receipt { let _ = receipt.send(()); }
@@ -1921,7 +1978,8 @@ impl GossipTreeSync {
         let routing = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
         let topic = auth.topic;
-        let mut inbox = spawn_ingress(stop.clone(), MeshEventSource::new(receiver, topic));
+        let turns = Rc::new(MeshLockTurns::default());
+        let mut inbox = spawn_ingress(stop.clone(), MeshEventSource::new(receiver, topic), turns.clone());
         let auth = Rc::new(RefCell::new(auth));
         let session = Rc::new(());
         mark_claimed_if_due(&auth, topic);
@@ -1954,7 +2012,7 @@ impl GossipTreeSync {
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
         let lease_slot = Rc::new(RefCell::new(None));
         let (late_lease, acquire) = LateLease::start(topic, lease_slot.clone());
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), lease_slot, out.clone(), on_merged, rebirths));
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), lease_slot, out.clone(), on_merged, rebirths, turns.clone()));
         let (wake_recovery, recovery_rx) = recovery_wake_signal();
         let recovery_changed = Rc::new(Cell::new(false));
         spawn_recovery(worker_stop.clone(), text.clone(), recovery_rx, recovery_changed.clone());
@@ -2029,7 +2087,12 @@ impl GossipTreeSync {
                 Net(Option<bool>),
                 Ev(Option<IngressEvent>),
             }
+            let mut fifo_turn = None;
             while lane.dispatcher_alive() {
+                if let Some(used_lock) = fifo_turn.take() {
+                    turns.finish_fifo_turn(used_lock).await;
+                    if !lane.dispatcher_alive() { break; }
+                }
                 let wake = futures_util::select! {
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
@@ -2106,7 +2169,10 @@ impl GossipTreeSync {
                         continue;
                     }
                     Wake::Net(None) => continue,
-                    Wake::Ev(Some(item)) => item,
+                    Wake::Ev(Some(item)) => {
+                        fifo_turn = turns.dequeue().then_some(false);
+                        item
+                    }
                     Wake::Ev(None) => break,
                 };
                 if let Some(snapshot) = neighbors { last_neighbors = snapshot; }
@@ -2156,6 +2222,7 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
+                                if let Some(used_lock) = &mut fifo_turn { *used_lock = true; }
                                 let Ok((_, hellos)) = lane.clone().process(LaneOwner::Dispatcher, action, other, direct.then_some(from), Publish::None).await else {
                                     if lane.dispatcher_alive() && from_host { lane.forget_host_hello(); }
                                     continue;
@@ -2180,6 +2247,7 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
+                        if let Some(used_lock) = &mut fifo_turn { *used_lock = true; }
                         let _ = lane.clone().process(LaneOwner::Dispatcher, TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
                         if !lane.dispatcher_alive() { break; }
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
@@ -2893,7 +2961,7 @@ mod tests {
         let (at_capacity, full) = oneshot::channel();
         source.observation = Some(IngressObservation { counts: counts.clone(), at_capacity: Some(at_capacity) });
         let (stop_tx, stop_rx) = oneshot::channel();
-        let mut inbox = spawn_ingress(stop_rx.map(|_| ()).boxed_local().shared(), source);
+        let mut inbox = spawn_ingress(stop_rx.map(|_| ()).boxed_local().shared(), source, Rc::new(MeshLockTurns::default()));
         let ready = futures_util::future::select(full, TimeoutFuture::new(5_000)).await;
         assert!(matches!(ready, futures_util::future::Either::Left((Ok(()), _))), "ingress did not fill its 128 slots");
         TimeoutFuture::new(0).await;
