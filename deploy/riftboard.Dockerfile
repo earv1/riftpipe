@@ -6,7 +6,8 @@
 #                                                RIFTPIPE_PORTMAPPER=off — a pod has no UPnP/PCP gateway to probe; the
 #                                                chart sets the env, see ticket-peer-idle.md step 3)
 #   riftboard-layout /data riftpipe              init container: moves a one-tree volume to a folder per board
-#   /srv/riftboard/web                           the built kanban bundle, copied out by an init container
+#   /srv/riftboard/web                           the built kanban bundle (plus a join-only config.json), copied out by an
+#                                                init container
 #   riftpipe requests|approve|members|access <board>   admin commands, via kubectl exec into `peer`
 # Build + push + deploy: deploy/fastloop.sh (docs/ci.md). The build context is the tar deploy/ci/gate.sh --artifacts
 # streams out of a passing gate — riftpipe (release), riftboard-layout.sh, web/ (the kanban bundle) — so the image holds
@@ -19,6 +20,9 @@ COPY riftpipe /usr/local/bin/riftpipe
 COPY riftboard-layout.sh /usr/local/bin/riftboard-layout
 RUN chmod 0755 /usr/local/bin/riftpipe /usr/local/bin/riftboard-layout
 COPY web /srv/riftboard/web
+# hal's site is join-only (tk_f088ac4d; projects/kanban/README.md → Join-only sites): no New board, no first-board
+# form; board links and the boards already on a device still open. The gate's bundle and local builds have no config.json.
+RUN echo '{"newBoards": false}' > /srv/riftboard/web/config.json
 # Smoke test: the binary runs on this libc.
 RUN riftpipe device-id /tmp/smoke >/dev/null && rm -r /tmp/smoke
 RUN RIFTPIPE_CONFIG_DIR=/tmp/c RIFTPIPE_BOARDS_DIR=/tmp/b RIFTPIPE_KEYSTORE=file riftpipe boards host smoke && RIFTPIPE_CONFIG_DIR=/tmp/c riftpipe boards list | grep -q smoke && rm -r /tmp/c /tmp/b
