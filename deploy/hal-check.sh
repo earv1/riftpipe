@@ -23,7 +23,7 @@
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
 # HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
 # HAL_TARGET=hal|nas|auto picks the daemon (homeserver docs/build-queue.md → nas-worker's hal-check slot);
-# default by tier: high → hal, normal → auto, low/idle → nas. Auto keeps known browser entrypoints on hal.
+# default by tier: high → hal, normal → auto, low/idle → nas.
 # Slots (HAL_SLOT volumes) are per daemon: a slot's first run on nas builds from cold.
 set -euo pipefail
 hc_orig=("$@")
@@ -33,21 +33,11 @@ DIR=.; if [ "${1:-}" != "--" ]; then DIR=$1; shift; fi
 
 hc_cmd="$*"
 # Where it runs (homeserver docs/build-queue.md → nas-worker's hal-check slot): HAL_TARGET=hal|nas|auto.
-# Default by tier: high (the gate) → hal, normal → auto (nas when its slot is free), low/idle → nas.
+# Default by tier: high (the gate) → hal, normal → auto, low/idle → nas. Auto takes nas when its slot is free
+# and falls back to hal otherwise, browser and gate runs included (the 8 GiB NAS dind runs them: tk_4c4c9788).
 hc_tier="${BUILDQ_TIER:-normal}"
 if [ -z "${HAL_TARGET:-}" ]; then
   case "$hc_tier" in high) HAL_TARGET=hal ;; low|idle) HAL_TARGET=nas ;; *) HAL_TARGET=auto ;; esac
-fi
-# Route before requesting a lease. The headless wasm runner has OOM-killed the NAS dind
-# (tk_4e7b17b4). Match browser entrypoints even if nested; leave explicit pins and admitted leases alone.
-if [[ "$HAL_TARGET" == auto && -z "${BUILDQ_LEASE:-}" ]]; then
-  case "$hc_cmd" in
-    *test-headless.sh*|*"wasm-pack test "*--headless*|*e2e/run-*.sh*|*e2e/*.mjs*|*"playwright test"*|*deploy/ci/gate.sh*)
-      HAL_TARGET=hal ;;
-    deploy/ci/periodic.sh\ --rust-only|deploy/ci/periodic.sh\ --rust-only\ *) ;;
-    *deploy/ci/periodic.sh*) HAL_TARGET=hal ;;
-  esac
-  [ "$HAL_TARGET" != hal ] || echo '[hal-check] auto: keeping browser checks on hal (tk_4e7b17b4)' >&2
 fi
 # No docker context `nas` on this machine (homeserver AGENT.md → Use nas-worker's Docker): hal.
 [ "$HAL_TARGET" = hal ] || docker context inspect nas >/dev/null 2>&1 || HAL_TARGET=hal
@@ -58,11 +48,23 @@ case "$hc_cmd" in
   *)
     if [[ -z "${BUILDQ_LEASE:-}" && "${BUILDQ:-1}" != 0 ]]; then
       if command -v buildq >/dev/null; then
-        BUILDQ_TARGET="$HAL_TARGET" exec buildq run --tier "$hc_tier" --kind hal-check -- "$0" "${hc_orig[@]}"
+        [ "$HAL_TARGET" = auto ] || BUILDQ_TARGET="$HAL_TARGET" exec buildq run --tier "$hc_tier" --kind hal-check -- "$0" "${hc_orig[@]}"
+        # auto: buildq exits 69 when nas-worker got the lease but didn't start its pod in 120 s. The command never
+        # ran then (it didn't write HC_STARTED), so run it on hal instead. An explicit HAL_TARGET=nas keeps the 69.
+        hc_started=$(mktemp); trap 'rm -f "$hc_started"' EXIT
+        hc_rc=0
+        HC_STARTED="$hc_started" BUILDQ_TARGET=auto buildq run --tier "$hc_tier" --kind hal-check -- "$0" "${hc_orig[@]}" || hc_rc=$?
+        if [ "$hc_rc" = 69 ] && [ ! -s "$hc_started" ]; then
+          echo '[hal-check] auto: nas-worker did not start the lease; running on hal' >&2
+          hc_rc=0
+          HC_STARTED="$hc_started" BUILDQ_TARGET=hal buildq run --tier "$hc_tier" --kind hal-check -- "$0" "${hc_orig[@]}" || hc_rc=$?
+        fi
+        exit "$hc_rc"
       fi
       echo "hal-check: buildq not on PATH (homeserver: just install-buildq); running unqueued" >&2
     fi ;;
 esac
+[ -z "${HC_STARTED:-}" ] || echo started >"$HC_STARTED"
 case "${BUILDQ_NODE:-}" in
   nas-worker) CTX=nas ;;
   hal) CTX=hal ;;
