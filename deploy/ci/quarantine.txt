@@ -4,3 +4,4 @@
 # Whitespace-separated: kind (rust|e2e), nextest binary id (rust) or - (e2e), test name or e2e spec, card.
 rust  riftpipe::dht_real  direct_dht_round_trips_a_board_record               tk_e60a9fab
 e2e   -                   assignee                                             tk_17aad7f5
+e2e   -                   tags                                                 tk_e4288d5a
