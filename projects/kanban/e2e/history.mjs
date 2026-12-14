@@ -43,6 +43,17 @@ async function join(browser, ticket) {
   await openBoard(p, { timeout: 20000 });
   return p;
 }
+// A late joiner of a claimed board can't write, so it never shows an add-card input (App.tsx
+// hides AddCard when readOnly) and `openBoard` would time out. Wait until its board session is
+// up instead (authState's `device` is "" before that); the caller checks the auth state itself.
+async function joinClaimed(browser, ticket) {
+  const p = await (await browser.newContext()).newPage();
+  await p.goto(base + "#" + ticket, { waitUntil: "load" });
+  await p.waitForFunction(() => {
+    try { return !!globalThis.riftpipe.authState().device; } catch { return false; }
+  }, null, { timeout: 20000 });
+  return p;
+}
 const authState = (page) => page.evaluate(() => window.riftpipe.authState());
 async function waitState(page, pred, ms = 10000) {
   const end = Date.now() + ms;
@@ -271,7 +282,7 @@ try {
   if (!(claimed.locked && claimed.isAuthor && claimed.canRead)) fail(`A should own the claimed board, got ${JSON.stringify(claimed)}`);
   await addCard(a, "after-claim");
   await a.evaluate(() => window.riftpipe.logEvent("test.secret", {}));
-  const c = await join(browser, ticket);
+  const c = await joinClaimed(browser, ticket);
   const cId = (await authState(c)).device;
   // Positive connectivity first, so the absence checks below can't pass just
   // because nothing synced: C must have received A's claim over the mesh.
