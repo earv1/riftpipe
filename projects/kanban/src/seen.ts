@@ -1,10 +1,10 @@
 // What this device has seen of a board (tk_893de78b): the tab title's Review count and the
 // "changed since you looked" dot on a card. Pure (no DOM): App.tsx passes in localStorage. Nothing here
 // is synced or written to the board: "seen" is per device, per board, in this browser's storage only.
-import { isCardEvent, type HistoryEvent } from "./history.ts";
+import { lastChangeByCard, type HistoryEvent } from "./history.ts";
 
 /** The localStorage key prefix; a board's key is `riftboard:seen:<board topic>` (`seenKey`). */
-export const SEEN_KEY_PREFIX = "riftboard:seen:";
+const SEEN_KEY_PREFIX = "riftboard:seen:";
 export const seenKey = (topic: string): string => SEEN_KEY_PREFIX + topic;
 
 /** `since`: when this device first opened the board (a change before it never gets a dot);
@@ -79,23 +79,11 @@ export function markSeen(s: SeenState, id: string, nowIso: string, lastChange: s
 /** When each card last changed by a device other than `me`: the `ts` of its newest card event
  *  (`isCardEvent`) whose `device` isn't `me`. This device's own edits never mark a card changed. */
 export function lastChangeByOthers(evs: readonly HistoryEvent[], me: string): Map<string, string> {
-  const out = new Map<string, string>();
-  const newest = new Map<string, number>();
-  for (const e of evs) {
-    if (!isCardEvent(e) || e.device === me) continue;
-    const t = Date.parse(e.ts);
-    if (Number.isNaN(t)) continue;
-    const id = e.id as string;
-    if (t > (newest.get(id) ?? -Infinity)) {
-      newest.set(id, t);
-      out.set(id, e.ts);
-    }
-  }
-  return out;
+  return lastChangeByCard(evs.filter((e) => e.device !== me));
 }
 
 /** Whether `column` is a Review column: named "Review", any case. */
-export const isReviewColumn = (column: string): boolean => column.trim().toLowerCase() === "review";
+const isReviewColumn = (column: string): boolean => column.trim().toLowerCase() === "review";
 
 /** How many of `cards` sit in a Review column. */
 export function reviewCount(cards: readonly { column: string }[]): number {

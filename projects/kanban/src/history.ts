@@ -301,7 +301,7 @@ export function describe(
 }
 
 /** Card id → the `ts` of its newest per-card event (what last changed it, on any peer). */
-export function lastChangeByCard(evs: HistoryEvent[]): Map<string, string> {
+export function lastChangeByCard(evs: readonly HistoryEvent[]): Map<string, string> {
   const out = new Map<string, string>();
   const newest = new Map<string, number>();
   for (const e of evs) {
