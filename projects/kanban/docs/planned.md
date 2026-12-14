@@ -105,6 +105,11 @@ A working vertical slice over a board *directory* (no SQLite, no new sync engine
   `riftpipe boards host|join|list|link|remove|run|status` (one OS thread per
   board in `boards run`, secrets sealed under a device master key). See the
   [README](../README.md#boards-one-tree-per-board).
+- **Join-only sites:** a `config.json` beside `index.html` with
+  `{"newBoards": false}` hides New board and the first-board form; links and
+  the device's boards still open. hal's image ships it (UX, not a security
+  boundary; `e2e/run-join-only.sh`). See the
+  [README](../README.md#join-only-sites).
 - **Per-board history:** `events/<device-id>.jsonl` at the board root.
   Generic log-dir support lives in riftpipe-web (`web/src/events.rs`), not in
   kanban code.
