@@ -279,7 +279,7 @@ the slot then records use inside the volumes, under the `/src` flock (`deploy/ha
 
 - gh shows a merged PR from the branch;
 - every one of the slot's five volumes is dangling (no container, running or stopped, references it);
-- `.hal-check-branches` lists no other branch, so a slot every branch uses, like `fastloop`, stays;
+- `.hal-check-branches` lists no other branch, and the slot isn't `fastloop` (every branch uses it);
 - the slot's last use came before the merge.
 
 Removal is `docker volume rm` without `-f`: targets first, the source last. Unlabelled volumes are never

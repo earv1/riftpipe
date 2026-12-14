@@ -164,7 +164,9 @@ echo 'PASS: a slot with any volume in use (a container references it) is kept wh
 reset; make_slot hal a feat/a 2000 feat/a feat/b; echo 'feat/a 3000' >"$T/merged"
 out=$("$DEPLOY/hal-volumes.sh" cleanup-merged feat/a)
 slot_kept hal a; [[ "$out" == *'also used by feat/b'* ]] || fail "shared: $out"
-echo 'PASS: a slot another branch used too is kept'
+reset; make_slot hal fastloop feat/a 2000 feat/a; echo 'feat/a 3000' >"$T/merged"
+"$DEPLOY/hal-volumes.sh" cleanup-merged feat/a >/dev/null; slot_kept hal fastloop
+echo 'PASS: a slot another branch used too is kept, and so is fastloop even before a second branch uses it'
 
 reset; make_slot hal a feat/a 4000 feat/a; echo 'feat/a 3000' >"$T/merged"
 out=$("$DEPLOY/hal-volumes.sh" cleanup-merged feat/a)

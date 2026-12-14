@@ -7,7 +7,7 @@
 # them (deploy/hal-check-mark.sh): .hal-check-used (epoch) in each, the branch in the source's .hal-check-branches.
 # A slot's volumes labelled with the branch go only when all of these hold:
 #   - every one of the slot's five volumes that exists is dangling (no container, running or stopped, references it);
-#   - its .hal-check-branches lists no other branch (so a slot every branch uses, like fastloop, stays);
+#   - its .hal-check-branches lists no other branch, and it isn't fastloop (deploy/fastloop.sh's, every branch's slot);
 #   - its last use is before the PR merged (a branch name reused after the merge keeps its slot).
 # Unlabelled volumes are never touched: the default slot, the shared cargo/deno/wasm caches, and slots from before the
 # labels (homeserver's age prune handles those). `docker volume rm` runs without -f: a volume mounted since is refused.
@@ -29,7 +29,10 @@ cleanup() {
   all=$("${d[@]}" volume ls -q) || { echo "[hal-volumes] $ctx: can't list volumes" >&2; return 1; }
   dangling=$("${d[@]}" volume ls -q --filter dangling=true)
   for slot in $("${d[@]}" volume ls --filter "label=$BRANCH_LABEL=$branch" --format "{{.Label \"$SLOT_LABEL\"}}" | sort -u); do
-    case "$slot" in *[!A-Za-z0-9_.-]*) keep 'not a slot name'; continue ;; esac
+    case "$slot" in
+      *[!A-Za-z0-9_.-]*) keep 'not a slot name'; continue ;;
+      fastloop) keep "deploy/fastloop.sh's slot, shared by every branch"; continue ;;
+    esac
     busy=
     for v in "riftpipe-src-$slot" riftpipe-target-{root,web,kwasm,release}-"$slot"; do
       if grep -qxF "$v" <<<"$all" && ! grep -qxF "$v" <<<"$dangling"; then busy=$v; fi
