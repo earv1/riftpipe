@@ -18,7 +18,9 @@
 # held gets written with the current time, so cargo rebuilds it; identical files keep their old time.
 # That's only sound with one /src per set of target dirs, so runs on one slot take a flock on /src and wait
 # for each other (the wait is printed). HAL_SLOT=<name> (default: none) picks another set of volumes:
-# riftpipe-src-<name>, riftpipe-target-root-<name>, … — its first run builds from cold.
+# riftpipe-src-<name>, riftpipe-target-root-<name>, … — its first run builds from cold. Those five are created with
+# the labels riftpipe.hal-check.slot=<name> and riftpipe.hal-check.branch=<the checkout's branch>, and every run marks
+# them used (deploy/hal-check-mark.sh) so deploy/hal-volumes.sh can remove them once the branch has merged.
 # The image is riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>, built here when hal lacks it.
 # /dev/shm is 2 GB: Chromium crashes in Docker's default 64 MB.
 # HAL_NETWORK=<docker network> runs the container on that network; HAL_NETWORK=none = loopback only (docs/ci.md → Hermetic network).
@@ -88,7 +90,21 @@ fi
 S="${HAL_SLOT:+-$HAL_SLOT}"
 EXCL=(--exclude target --exclude node_modules --exclude pkg --exclude dist --exclude dist-cli
       --exclude .chromedriver --exclude .git)
-COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal-check.lock && W0=$(date +%s) && flock 9 && W=$(( $(date +%s) - W0 )) && { [ "$W" -lt 2 ] || echo "[hal-check] waited ${W}s for /src (another run on this slot held it)" >&2; } && rsync -rlp --checksum --delete --exclude .hal-check.lock --exclude target/ --exclude node_modules/ --exclude pkg/ --exclude dist/ --exclude dist-cli/ /tmp/in/ /src/'
+COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal-check.lock && W0=$(date +%s) && flock 9 && W=$(( $(date +%s) - W0 )) && { [ "$W" -lt 2 ] || echo "[hal-check] waited ${W}s for /src (another run on this slot held it)" >&2; } && rsync -rlp --checksum --delete --exclude .hal-check.lock --exclude .hal-check-used --exclude .hal-check-branches --exclude target/ --exclude node_modules/ --exclude pkg/ --exclude dist/ --exclude dist-cli/ /tmp/in/ /src/'
+if [ -n "$S" ]; then
+  # A slot's volumes carry its branch (labels are fixed at creation; create leaves an existing volume as it is), and
+  # each run marks them used: the last-used time and the slot's branches (docs/ci.md → hal volumes and caches).
+  hc_branch=$(git -C "$DIR" symbolic-ref -q --short HEAD 2>/dev/null) || hc_branch=HEAD
+  hc_slot_volumes=("riftpipe-src$S" "riftpipe-target-root$S" "riftpipe-target-web$S" "riftpipe-target-kwasm$S" "riftpipe-target-release$S")
+  if ! docker --context "$CTX" volume inspect "${hc_slot_volumes[@]}" >/dev/null 2>&1; then
+    for v in "${hc_slot_volumes[@]}"; do
+      docker --context "$CTX" volume create --label "riftpipe.hal-check.slot=$HAL_SLOT" \
+        --label "riftpipe.hal-check.branch=$hc_branch" "$v" >/dev/null
+    done
+  fi
+  COPYX+=" && bash -c $(printf '%q' "$(cat "$HERE/hal-check-mark.sh")") hal-check-mark $(printf '%q' "$hc_branch")"
+  COPYX+=' /src /src/target /src/web/target /src/projects/kanban/wasm/target /cache/target-release'
+fi
 HC_NAME="hal-check-$$-$RANDOM"
 trap 'docker --context "$CTX" rm -f "$HC_NAME" >/dev/null 2>&1 || true' INT TERM HUP EXIT
 hc_inner="$COPYX && cd /src && "
