@@ -28,13 +28,9 @@
 - `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
 - **No n0 from the gate or from test loops**: the gate's rust and smoke lanes run under `deploy/ci/hermetic-net.sh`
   (a local iroh relay + pkarr relay; `RIFTPIPE_IROH_RELAY`/`RIFTPIPE_IROH_PKARR`). Run networking tests by hand,
-  and above all any loop that repeats them, under it too (docs/ci.md → Hermetic network). New e2e specs launch
-  Chromium with `launchBrowser()` from `projects/kanban/e2e/boards.mjs`.
+  and above all any loop that repeats them, under it too (docs/ci.md → Hermetic network).
 - `web/` is a separate wasm crate excluded from the workspace; verify it with
   `web/test-headless.sh`, not `cargo test`.
-- **Ship with `deploy/fastloop.sh`** (docs/ci.md): gate → image → live in ≤ 5 min warm. `--staging` deploys
-  the throwaway riftboard-staging instead, `--no-deploy` stops after the push, `--no-image` runs the gate only.
-  `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`. Don't bump homeserver's image tag by hand.
 - **Test tiers** (docs/ci.md): the gate (`deploy/ci/gate.sh`) holds hermetic tests that take ≤ ~40 s on hal;
   slow and real-network tests are periodic-only (`.config/nextest.toml` default-filter), and the periodic tier
   (`deploy/ci/periodic.sh`, daily on nas-worker against the trunk) only records results; it writes to no board.
@@ -55,14 +51,13 @@
 - hal-check queues for a build slot (it prints its position); don't run builds with a bare
   `docker --context hal` — wrap them in `buildq run -- …`, and take the context from `BUILDQ_NODE`
   (`nas-worker` → `nas`, `hal` → `hal`) so the lease and the daemon agree. The image scripts
-  (`deploy/riftboard-image.sh`, `deploy/ci/push-dev-image.sh`) do this through `deploy/image-node.sh`.
+  (`deploy/ci/push-dev-image.sh`) do this through `deploy/image-node.sh`.
 - **No private hostnames or home paths in the tree.** The deploy scripts get the tailnet from `RIFTPIPE_TAILNET` in
   `~/.config/riftpipe/maintainer.env` (deploy/README.md); docs write it as `<tailnet>`. Plans, investigation notes
   and runbooks go under `maintainer/` (plans as `maintainer/plans/plan-<topic>.md`), not at the repo root.
-  `projects/kanban` keeps its hostnames until the riftboard split (tk_83728326).
 - Status/tracking docs to keep current when work lands:
   `docs/planned/roadmap.md` (core roadmap), `PROJECT.md` (resume notes + TODO),
-  `projects/kanban/docs/planned.md` (kanban app plans),
+  riftboard's `docs/planned.md` (kanban app plans, in the riftboard repo),
   `docs/architecture.md` (diagrams — validate mermaid with `mmdc`).
 - **Background agents get a 10-minute timer, max.** When spawning a background
   subagent, also start a ~600 s background timer; when it fires and the agent

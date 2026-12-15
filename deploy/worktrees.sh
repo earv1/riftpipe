@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # deploy/worktrees.sh du | clean <worktree> | remove <worktree> [--force] — laptop disk for this repo's worktrees.
-#   du      each worktree with the size of its build output (target/, web/target, projects/kanban/wasm/target, node_modules)
-#   clean   delete a worktree's build output (builds belong on hal: deploy/hal-check.sh, deploy/fastloop.sh)
+#   du      each worktree with the size of its build output (target/, web/target, node_modules)
+#   clean   delete a worktree's build output (builds belong on hal: deploy/hal-check.sh)
 #   remove  clean, then `git worktree remove` (--force also drops uncommitted changes); not the current worktree.
 #           If its branch has merged, its hal-check slot volumes go too (deploy/hal-volumes.sh cleanup-merged).
 set -euo pipefail
-BUILD=(target web/target projects/kanban/wasm/target node_modules projects/kanban/node_modules projects/kanban/e2e/node_modules)
+BUILD=(target web/target node_modules)
 worktrees() { git worktree list --porcelain | sed -n 's/^worktree //p'; }
 resolve() {  # resolve <dir>: its absolute path, if it is one of this repo's worktrees
   local w; w="$(cd "${1:?usage: $0 clean|remove <worktree>}" && pwd -P)"

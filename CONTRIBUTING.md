@@ -26,8 +26,9 @@ don't need them.
 
 ## Licensing
 
-By contributing you agree that your contribution is licensed like the files it changes: `MIT OR Apache-2.0` for
-riftpipe, and `AGPL-3.0-only` for `projects/kanban/`, with no additional terms or conditions.
+By contributing you agree that your contribution is licensed `MIT OR Apache-2.0`, with no additional terms or
+conditions. (riftboard, now at [github.com/earv1/riftboard](https://github.com/earv1/riftboard), is `AGPL-3.0-only` —
+see that repo's own CONTRIBUTING.md.)
 
 ## Security
 

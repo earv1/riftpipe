@@ -10,63 +10,29 @@ laptop only sends a tar of the checkout over Docker's remote context and waits.
 
 ## The fast loop
 
-`deploy/fastloop.sh` is the one command that takes a committed change to the live riftboard:
-
-```
-deploy/fastloop.sh [<tag>] [--staging] [--no-deploy] [--no-image]
-deploy/fastloop.sh --next-tag            # print the default tag and exit
-```
-
-Stages, in order, each printed with its own elapsed time:
-
-1. **Clean-tree check.** A dirty working tree is refused (`ALLOW_DIRTY=1` builds anyway, tagged
-   `<commit>-dirty`); a dirty build can never go live — only `--staging` or `--no-deploy` accept it.
-2. **Gate** — `deploy/ci/gate.sh` through hal-check (normal tier: on nas-worker when its slot is free,
-   else hal), under `HAL_SLOT=fastloop` so it gets its own source and target volumes on each daemon and
-   never queues behind another worktree's `hal-check` runs. A passing gate hands back the exact binary and
-   bundle it just tested (`--artifacts`).
-3. **Image** — `deploy/riftboard.Dockerfile` built `FROM` those artifacts (no second compile, no
-   cache-mount staleness) and pushed as `riftboard:<tag>`. The default tag is the highest all-digit
-   tag already in the registry, plus one; pushing over an existing tag needs `FORCE=1`.
-4. **Deploy** — `deploy/riftboard-deploy.sh`: a homeserver image-bump PR, merged, a Flux reconcile, a
-   rollout, and a wait until `/version.txt` on the running instance matches the commit. `--staging`
-   points this at the throwaway `riftboard-staging` instance instead of the live board.
-
-`--no-image` stops after the gate (and implies `--no-deploy`); `--no-deploy` stops after the image is
-pushed. `deploy/riftboard-build.sh <tag>` is `fastloop.sh <tag> --no-deploy`.
-
-**Budget:** ≤ 5 min warm, end to end, for a one-file change. See **Measured** below for the numbers
-from the acceptance run.
+Fast-loop deploys (gate → image → live) now live in the riftboard repo — see
+[riftboard's deploy/README.md](https://github.com/earv1/riftboard/blob/HEAD/deploy/README.md). riftpipe itself has
+no live deploy of its own.
 
 ## The gate
 
-`deploy/ci/gate.sh` is what `fastloop.sh` runs on every change. By hand:
+`deploy/ci/gate.sh` runs on every change, in GitHub Actions CI and by hand on hal:
 
 ```
 deploy/hal-check.sh -- deploy/ci/gate.sh
-deploy/hal-check.sh -- 'deploy/ci/gate.sh --artifacts' | tar -tvf -   # also lists the artifact tar
 ```
 
-Four lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with start/end times in
-`$GATE_LOGS/timeline`. rust, web and release run in parallel; smoke starts once web has passed and release and
-rust are done, so the browsers share the container's CPUs with neither the release compile nor the rust lane's
-test run (both timed specs out on their first try; see "Smoke first tries" under **Measured**):
+Two lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with start/end times in
+`$GATE_LOGS/timeline`. rust and release run in parallel:
 
 - **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 4 threads), minus
   `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
   marked `rust-built` in the timeline).
-- **web** — the kanban wasm crate (`wasm-pack build --no-opt`, then `deploy/ci/wasm-opt-cached.sh`,
-  cached by the raw wasm's sha256), the vite bundle, `deno test`/`deno check`.
 - **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
   `/cache/target-release` so it never blocks on the debug target dir's cargo lock) and
   `cargo check` of `web/` for `wasm32-unknown-unknown`.
-- **smoke** — the smoke e2e specs in `projects/kanban/e2e/smoke.txt` (`run-suite.sh smoke`) against one
-  `vite preview` of the web lane's bundle, 6 in parallel, each retried once on failure, under
-  `deploy/ci/hermetic-net.sh` with the release binary's pkarr relay.
 
-Measurement knobs: `GATE_SMOKE_AFTER=release|rust-built|rust` (what smoke waits for besides web; default `rust`,
-and always at least `release`: the smoke lane's pkarr relay is the release binary), `GATE_NICE=1` (the cargo
-compiles under `nice -n 10`), `SMOKE_JOBS` (spec parallelism, default 6).
+Measurement knobs: `GATE_NICE=1` (the cargo compiles under `nice -n 10`).
 
 Network knobs: `GATE_NETLOG=1` (`deploy/hal-check.sh -- 'GATE_NETLOG=1 deploy/ci/gate.sh'`) samples the gate
 container's off-machine TCP connections every 0.5 s for the whole run (`deploy/ci/netlog.py`) and prints them at
@@ -81,12 +47,9 @@ by **every** hal-check container running at once, which is the per-build cap for
 dind without cgroups (`docker info`: `Cgroup Driver: none`), so it records the limit and enforces none.
 
 Output: each lane's `ok`/`FAILED` and seconds, the tail of any failed lane's log, a line for every
-e2e spec or rust test that failed then passed on retry (`passed only on retry, quarantine it`) — for an e2e spec
-followed by its first try's exit code and seconds and the first lines of its first-try log that aren't a passed
-step (the logs themselves go with the hal-check container) — and
-`[gate] PASSED|FAILED in <N>s`. `--artifacts` makes a passing gate write a tar to stdout — the release
-binary, `deploy/riftboard-layout.sh`, and the bundle the smoke specs just tested — so the runtime
-image is built from exactly what the gate ran, with no second compile.
+rust test that failed then passed on retry (`passed only on retry, quarantine it`), and
+`[gate] PASSED|FAILED in <N>s`. riftboard's own web/e2e gate (and its `--artifacts` runtime-image step) lives in
+the riftboard repo.
 
 ### Hermetic network
 
@@ -99,14 +62,11 @@ as `RIFTPIPE_IROH_RELAY` and `RIFTPIPE_IROH_PKARR`, runs the command, and stops 
   at that pkarr relay instead of n0's DNS. Every test in the process and every `riftpipe` it spawns inherits
   this. A relay set without a pkarr relay turns EndpointId lookup off, rather than falling back to n0.
 - The rust lane runs nextest under it with `target/debug/riftpipe`.
-- The smoke lane runs `run-suite.sh smoke` under it with the release binary. Each spec launches Chromium with
-  `launchBrowser()` (`projects/kanban/e2e/boards.mjs`). Its contexts get the two URLs through an init script
-  (`globalThis.riftpipeIrohNet`, which the app's `connectPeer` passes to the wasm's `setIrohNet`). Every
-  request or WebSocket to a host other than 127.0.0.1/localhost is aborted and logged as
-  `[hermetic] blocked <url>` in the spec's log.
+- riftboard's own smoke/e2e lanes run under the same hermetic net; see its deploy/ci docs
+  (github.com/earv1/riftboard).
 - By hand, run networking tests, and above all any loop that repeats them, the same way:
   `deploy/hal-check.sh -- 'cargo build --bin riftpipe && deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run --test mesh'`.
-- Still on n0: the periodic tier (the real-network nextest tests, the `run-*.sh` e2e scripts,
+- Still on n0: the periodic tier (the real-network nextest tests, riftboard's `e2e/run-suite.sh` scripts,
   `web/test-headless.sh`).
 
 To check it, use the network knobs above. `GATE_NETLOG=1` lists the off-machine connections of one gate;
@@ -117,16 +77,15 @@ To check it, use the network knobs above. `GATE_NETLOG=1` lists the off-machine 
 Every heavy `docker --context hal` run queues instead of competing unbounded for hal's CPU: hal-check.sh
 takes a `buildq` lease (homeserver `docs/build-queue.md`) before its first `docker --context hal` command,
 **riftpipe is a low-priority project** (owner, 2026-12-14), so its runs wait behind the owner's other projects:
-hal-check is **low** tier by default (and the periodic CronJob is low); the deploy gate (`fastloop.sh`) and a
-live-regression fix someone is waiting on (`BUILDQ_TIER=normal deploy/hal-check.sh …`) are **normal**; riftpipe
-never uses **high**. Lean builds (*Lean builds* under **Measured**) keep the low tier's waits short. An A/B rerun
-that wants a quiet hal uses `BUILDQ_TIER=idle` (spare slots only, 15 min lease). Light commands (`deno`, `cargo fmt`, the kanban `deno` task) skip the queue entirely, and `BUILDQ=0`
+hal-check is **low** tier by default (and the periodic CronJob is low); a live-regression fix someone is waiting
+on (`BUILDQ_TIER=normal deploy/hal-check.sh …`) is **normal**; riftpipe never uses **high**. Lean builds (*Lean
+builds* under **Measured**) keep the low tier's waits short. An A/B rerun that wants a quiet hal uses
+`BUILDQ_TIER=idle` (spare slots only, 15 min lease). Light commands (`deno`, `cargo fmt`) skip the queue entirely, and `BUILDQ=0`
 bypasses it for anything. A lease lasts at most 1 h (900 s for idle); the command is killed if it runs over.
 `buildq status` shows the queue and flags anything stuck.
 
-**Image builds** take their own lease: `deploy/riftboard-image.sh` (fastloop's image stage, kind
-`riftboard-image`, normal tier from fastloop) and `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
-run `buildq run --target auto` through `deploy/image-node.sh`. They build on nas-worker when its slot and daemon
+**Image builds** take their own lease: `deploy/ci/push-dev-image.sh` (kind `push-dev-image`, low tier)
+runs `buildq run --target auto` through `deploy/image-node.sh`. It builds on nas-worker when its slot and daemon
 are free and on hal otherwise. The docker context comes from the lease's `BUILDQ_NODE`, so the lease and the
 daemon always agree. On nas-worker they push to the registry's in-cluster name
 `docker-registry.docker-registry.svc.cluster.local:5000`, because the VM has no tailnet. That is the same
@@ -166,6 +125,11 @@ It runs as the CronJob `riftpipe-ci` in namespace `riftpipe-ci` on nas-worker (h
 `riftpipe-dev` image pushed by `deploy/ci/push-dev-image.sh`. It writes `junit.xml` (nextest),
 `results.tsv` (everything else: `e2e <name>`, `web headless`, `rust build`/`e2e build` for a build
 that failed), per-test logs, and `meta.json` to its out dir (default `/tmp/periodic`).
+
+The e2e tests are riftboard's own suite: `periodic.sh` clones (or fetches and resets) `github.com/earv1/riftboard`
+into `target/riftboard`, then runs its `e2e/run-suite.sh periodic` with `RIFTPIPE_SRC=$PWD`, so riftboard builds
+its wasm from this checkout's `web/` and runs this checkout's `riftpipe` binary — proving the tagged riftboard
+release still works against trunk. `meta.json` records the riftboard commit it ran as `riftboard`.
 
 By hand:
 
@@ -225,18 +189,14 @@ passes, which `deploy/ci/periodic-status.sh` marks `READY`.
 - `#[ignore]`d tests (`dht_real`, `rendezvous_real`, `boards_cli run_syncs_every_board`), run in the
   periodic tier with `--run-ignored all`. The one exception is `riftpipe::nvim_bridge
   nvim_bridge_e2e`, excluded everywhere (it needs two nvims).
-- the periodic tier also runs every e2e `run-*.sh` script, over n0's public relays (board-isolation,
-  board-list, card-links and card-images included), which is the real-network coverage the hermetic smoke
-  lane gives up. A `run-*.sh` that is a harness or tool, not a test (`run-repeat.sh`, `run-under-load.sh`,
-  `run-shot-card-modal.sh`, `run-suite.sh`), says so with a `# e2e-harness: <what it is>` line at the top,
-  and `run-suite.sh periodic` skips it. Give a new harness that line: one without it runs with no
-  arguments, and if it fails on its usage line, the suite's FAIL line (and the end of its log) says so.
+- the periodic tier also runs riftboard's full e2e suite against this trunk (see *The periodic tier*
+  above), over n0's public relays, which is the real-network coverage riftboard's own hermetic smoke lane
+  gives up.
 
-`deploy/ci/quarantine.txt` holds the currently quarantined tests: whitespace-separated kind
-(`rust`|`e2e`), nextest binary id (rust) or `-` (e2e), test name or e2e spec, card id.
-`deploy/ci/quarantine.sh rust-filter` prints a nextest filterset excluding them (the gate adds it with
-`-E`); `deploy/ci/quarantine.sh e2e-list` prints the quarantined spec names, one per line
-(`projects/kanban/e2e/run-suite.sh smoke` skips them).
+`deploy/ci/quarantine.txt` holds the currently quarantined rust tests: whitespace-separated kind (`rust`),
+nextest binary id, test name, card id. `deploy/ci/quarantine.sh rust-filter` prints a nextest filterset
+excluding them (the gate adds it with `-E`). riftboard's e2e quarantine entries live in its own
+`deploy/ci/quarantine.txt` (github.com/earv1/riftboard), which its own gate and `run-suite.sh smoke` read.
 
 **To quarantine a test:** add a line to `quarantine.txt` and file (or point at) a `#flaky` card. **To
 bring one back:** once `deploy/ci/periodic-status.sh` shows it `READY` (14 straight periodic passes from
@@ -251,8 +211,8 @@ runs that started after its quarantine commit), delete its line and move the car
 `riftpipe-dev:<first 12 hex of sha256(deploy/dev.Dockerfile)>`, built here when hal lacks it — so
 editing the Dockerfile makes a new image instead of replacing the one other checkouts are using.
 
-`HAL_SLOT=<name>` gives a run its own source and target volumes, so (for example) `fastloop.sh`
-(`HAL_SLOT=fastloop`) never waits behind other workers on the default slot. Runs on one slot take a
+`HAL_SLOT=<name>` gives a run its own source and target volumes — pick one per long-lived branch or worker so
+it never waits behind other workers on the default slot. Runs on one slot take a
 flock on `/src` (needed because cargo's "fresh" check compares source mtimes) and `hal-check.sh`
 prints how long a run waited for it.
 
@@ -265,7 +225,7 @@ daemons share no volumes, so a slot's first run on nas-worker always builds from
 | `riftpipe-src<slot>` | `/src` | no (per slot) |
 | `riftpipe-target-root<slot>` | `/src/target` | no |
 | `riftpipe-target-web<slot>` | `/src/web/target` | no |
-| `riftpipe-target-kwasm<slot>` | `/src/projects/kanban/wasm/target` | no |
+| `riftpipe-target-kwasm<slot>` | the kanban wasm target dir — dead since the split, `hal-check.sh` still mounts it | no |
 | `riftpipe-target-release<slot>` | `/cache/target-release` | no |
 | `riftpipe-cargo-registry` | `/usr/local/cargo/registry` | yes |
 | `riftpipe-deno` | `/cache/deno` | yes |
@@ -288,7 +248,7 @@ the slot then records use inside the volumes, under the `/src` flock (`deploy/ha
 
 - gh shows a merged PR from the branch;
 - every one of the slot's five volumes is dangling (no container, running or stopped, references it);
-- `.hal-check-branches` lists no other branch, and the slot isn't `fastloop` (every branch uses it);
+- `.hal-check-branches` lists no other branch, and the slot isn't `fastloop` or `riftboard` (every branch of each uses them);
 - the slot's last use came before the merge.
 
 Removal is `docker volume rm` without `-f`: targets first, the source last. Unlabelled volumes are never
@@ -303,10 +263,10 @@ The CronJob doesn't build the dev image itself — `deploy/ci/push-dev-image.sh`
 
 ## Laptop disk
 
-Nothing compiles on the laptop: everything above runs through `deploy/hal-check.sh` or
-`deploy/fastloop.sh` on hal. What still piles up locally is finished worktrees' build output.
+Nothing compiles on the laptop: everything above runs through `deploy/hal-check.sh` on hal. What still piles up
+locally is finished worktrees' build output.
 `deploy/worktrees.sh du` lists every worktree of this repo with the size of its `target/`,
-`web/target`, `projects/kanban/wasm/target` and `node_modules`; `deploy/worktrees.sh clean <dir>`
+`web/target` and `node_modules`; `deploy/worktrees.sh clean <dir>`
 deletes just that; `deploy/worktrees.sh remove <dir>` cleans then `git worktree remove`s it
 (`--force` also drops uncommitted changes; it refuses the worktree you're standing in). If the worktree's branch
 has merged, `remove` also deletes that branch's slot volumes (`deploy/hal-volumes.sh`, above).
@@ -332,7 +292,7 @@ acceptance numbers (maintainer/plans/plan-fast-loop.md step 15) are appended bel
 ### Acceptance run, 2026-12-06 (maintainer/plans/plan-fast-loop.md step 15, scratch branch `pi/fast-loop-accept`, staging)
 
 - **Warm-up** (`deploy/fastloop.sh --no-image`): gate-only, 94 s total.
-- **Web change** (`<meta name="fastloop-accept">` in `projects/kanban/index.html`,
+- **Web change** (`<meta name="fastloop-accept">` in the kanban app's `index.html`, now riftboard's,
   `fastloop.sh fastloop-accept-1 --staging`): gate 74 s, image 11 s, deploy 85 s, **total 170 s**.
   `riftboard-staging`'s page served the new meta tag.
 - **Rust change** (one comment line above `cmd_alive` in `src/boards/cmd.rs`,
@@ -466,7 +426,7 @@ the same 867 nextest tests (16 skipped) and 24/24 smoke specs on the first try.
 | Rust change, before (trunk, 6 threads) | 278 s | 211 / 21 / 151 / 67 s | 4039 / 455 / 962 / 4440 / 5752 MiB | 8257 MiB |
 | Rust change, after (profile, 4 threads) | 254 s | 197 / 31 / 122 / 57 s | 2052 / 334 / 953 / 3017 / 5724 MiB | 2637 MiB |
 
-The other target dirs didn't change size: `projects/kanban/wasm/target` 641 MiB (wasm-pack builds release),
+The other target dirs didn't change size: the kanban wasm target dir 641 MiB (wasm-pack builds release),
 `/cache/target-release` 968 MiB, `web/target` 1026 MiB. The Rust change was one scratch `const` in `src/boards/cmd.rs`,
 on a warm slot.
 

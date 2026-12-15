@@ -29,10 +29,9 @@ riftpipe/
                         own lockfile): links, gossip mesh, OPFS, tree sync,
                         auth, sealed IndexedDB (`secrets.rs`), the file API
                         (`file.rs`) + synced event log (`events.rs`)
-  projects/kanban/      the showcase app: SolidJS UI + board domain in TypeScript
-                        (src/board.ts over the src/fs.ts file wrapper) + kanban-wasm
-                        (wasm/ — a thin passthrough linking riftpipe-web into the
-                        one in-page bundle; no kanban Rust, no server) + e2e + seed board
+  # riftboard, the showcase app (SolidJS UI + board domain in TypeScript + kanban-wasm, a thin
+  # passthrough linking riftpipe-web into one in-page bundle; no kanban Rust, no server), lives
+  # in its own repo: https://github.com/earv1/riftboard
   nvim/                 Neovim bridge (session-local lua)
   tests/                native integration tests (mock, real iroh, full stack)
   deploy/               fly.io signaling server (legacy/fallback transport)
@@ -49,7 +48,7 @@ The two platform crates only add transport + storage; the UIs only render.
 flowchart LR
     ED["editors & scripts<br/>(stdio JSON)"] --> CLI
     UI["SolidJS board UI + board.ts<br/>(static bundle — no server;<br/>board domain in TypeScript)"] --> APP
-    APP["kanban-wasm (wasm)<br/>projects/kanban/wasm/ — thin passthrough,<br/>links riftpipe-web into one bundle"] --> WEB
+    APP["kanban-wasm (wasm)<br/>riftboard's wasm/ (github.com/earv1/riftboard) — thin passthrough,<br/>links riftpipe-web into one bundle"] --> WEB
     CLI["riftpipe (native)<br/>src/ — generic verbs, iroh/WebRTC,<br/>folder & tree sync, host/signal"]
     WEB["riftpipe-web (wasm)<br/>web/ — file API, OPFS, iroh relay,<br/>gossip mesh, per-file tree sync, event log"]
     CLI <-. "iroh QUIC · WebRTC" .-> WEB
@@ -173,7 +172,7 @@ sequenceDiagram
 ```
 
 **2. Browser kanban (serverless)** — browser ↔ browser over the gossip mesh:
-the UI calls the board domain in `projects/kanban/src/board.ts` (TypeScript),
+the UI calls the board domain in riftboard's [`src/board.ts`](https://github.com/earv1/riftboard/blob/HEAD/src/board.ts) (TypeScript),
 which reads/writes plain files through `fs.ts` — a thin wrapper over
 riftpipe-web's generic file API (`readFile`/`writeFile`/`listDir`/`deleteFile`,
 over OPFS). Every `writeFile` is pushed through `core::sync::Syncer`
@@ -232,7 +231,7 @@ Layer-by-layer, the correspondence is exact:
 | concept              | vim path                          | wasm path                          |
 |----------------------|-----------------------------------|------------------------------------|
 | dumb frontend        | nvim buffer                       | SolidJS store/UI                   |
-| thin glue            | `nvim/riftpipe.lua`               | `projects/kanban/src/{board,fs}.ts`|
+| thin glue            | `nvim/riftpipe.lua`               | riftboard's [`src/{board,fs}.ts`](https://github.com/earv1/riftboard) |
 | glue's dialect       | JSON lines on stdio (document ops)| file API (read/write/list + watch) |
 | the engine           | `riftpipe --pipe` process         | `riftpipe-web` wasm in the page    |
 | where files live     | the real filesystem               | OPFS (the browser's private fs)    |
