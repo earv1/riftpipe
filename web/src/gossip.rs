@@ -1727,10 +1727,16 @@ fn spawn_recovery(
                 break;
             }
             let now = js_sys::Date::now();
-            if !woken && !lane.retry_pending() && now - last < RECOVERY_IDLE_SWEEP_MS {
+            let sweep = now - last >= RECOVERY_IDLE_SWEEP_MS;
+            if !woken && !sweep && !lane.retry_pending() {
                 continue;
             }
-            last = now;
+            if woken || sweep {
+                // A sibling tab may have written records without marking them (one from before
+                // the record token), so recheck every cached record against OPFS.
+                crate::opfs::forget_known_records(&lane.topic());
+                last = now;
+            }
             let changed = lane.clone().retry().await;
             if (woken || changed) && released.unbounded_send(()).is_err() {
                 break;

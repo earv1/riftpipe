@@ -358,7 +358,110 @@ pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Look
     }.await)
 }
 
+/// The text records this tab last read or wrote, per board. They stay trustworthy while no other tab
+/// has written a text record since: every text-record write or removal happens under the board's
+/// cross-tab recovery lock and sets the board's [`RECORD_TOKEN_PREFIX`] key to a fresh token, and
+/// `token` is the one this tab last saw or set.
+#[derive(Default)]
+struct KnownRecords {
+    token: Option<String>,
+    records: std::collections::BTreeMap<String, DurablePath>,
+}
+
+thread_local! {
+    static KNOWN_RECORDS: RefCell<std::collections::HashMap<[u8; 32], KnownRecords>> = RefCell::default();
+}
+
+const RECORD_TOKEN_PREFIX: &str = "riftpipe:record-token:";
+
+fn record_token_key(topic: &[u8; 32]) -> String {
+    format!("{RECORD_TOKEN_PREFIX}{}", hex(topic))
+}
+
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+
+fn stored_record_token(topic: &[u8; 32]) -> Option<String> {
+    local_storage()?.get_item(&record_token_key(topic)).ok().flatten()
+}
+
+/// The board's record token, set to a fresh one if there is none yet (a new token only makes other
+/// tabs forget their known records).
+fn current_record_token(topic: &[u8; 32]) -> Option<String> {
+    stored_record_token(topic).or_else(|| {
+        let fresh = hex(&riftpipe_core::crypto::generate_secret());
+        local_storage()?.set_item(&record_token_key(topic), &fresh).ok()?;
+        Some(fresh)
+    })
+}
+
+/// Run `f` on this board's known records, emptied first if another tab wrote a record since.
+fn with_known_records<T>(topic: &[u8; 32], f: impl FnOnce(&mut KnownRecords) -> T) -> T {
+    let token = stored_record_token(topic);
+    KNOWN_RECORDS.with(|known| {
+        let mut known = known.borrow_mut();
+        let board = known.entry(*topic).or_default();
+        if token.is_none() || board.token != token {
+            board.records.clear();
+            board.token = token;
+        }
+        f(board)
+    })
+}
+
+/// A text record write or removal (under the recovery lock): mark it for every tab with a fresh
+/// token, and keep `written` as this tab's known record for `path` (`None`: unknown).
+fn record_written(topic: &[u8; 32], path: &str, written: Option<&DurablePath>) {
+    let fresh = hex(&riftpipe_core::crypto::generate_secret());
+    let stored = local_storage().is_some_and(|store| store.set_item(&record_token_key(topic), &fresh).is_ok());
+    with_known_records(topic, |board| {
+        board.records.remove(path);
+        if !stored {
+            board.records.clear();
+            board.token = None;
+            return;
+        }
+        board.token = Some(fresh);
+        if let Some(record) = written {
+            board.records.insert(path.to_owned(), record.clone());
+        }
+    });
+}
+
+/// Forget this tab's known records for `topic`, so the next [`read_record_known`] reads OPFS.
+pub(crate) fn forget_known_records(topic: &[u8; 32]) {
+    KNOWN_RECORDS.with(|known| known.borrow_mut().remove(topic));
+}
+
+/// [`read_record_checked`], answered from this tab's known records when no other tab has written a
+/// text record since this tab last read or wrote `path`'s record. Only for a check that a cached
+/// record is still canonical: anything that decides what to write reads OPFS.
+pub(crate) async fn read_record_known(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
+    if let Some(record) = with_known_records(topic, |board| board.records.get(path).cloned()) {
+        return Lookup::Found(record);
+    }
+    read_record_checked(topic, path).await
+}
+
 pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
+    let token = current_record_token(topic);
+    let lookup = read_record_unknown(topic, path).await;
+    // Keep what was read only if no record write landed meanwhile.
+    if token.is_some() && stored_record_token(topic) == token {
+        with_known_records(topic, |board| match &lookup {
+            Lookup::Found(record) => {
+                board.records.insert(path.to_owned(), record.clone());
+            }
+            _ => {
+                board.records.remove(path);
+            }
+        });
+    }
+    lookup
+}
+
+async fn read_record_unknown(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
     lookup_result(async {
         text_leaf(path)?;
         if fail_recovery_io(topic, path, RecoveryIo::ReadRecord) {
@@ -379,6 +482,12 @@ pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<
 
 pub(crate) async fn write_record_checked(topic: &[u8; 32], record: &DurablePath) -> Result<(), JsValue> {
     text_leaf(&record.path)?;
+    let result = write_record_unmarked(topic, record).await;
+    record_written(topic, &record.path, result.is_ok().then_some(record));
+    result
+}
+
+async fn write_record_unmarked(topic: &[u8; 32], record: &DurablePath) -> Result<(), JsValue> {
     let dir = subdir(&board_root(topic).await?, SYNC_DIR, true).await?;
     let bytes = postcard::to_allocvec(record).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let name = format!("{}.rec", riftpipe_core::sync::record_name(&record.path));
@@ -903,7 +1012,9 @@ async fn drain_writes() {
                     Some(RecordOp::Remove) => {
                         let root = board_root(&topic).await?;
                         if let Ok(dir) = subdir(&root, SYNC_DIR, false).await {
-                            JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&text_path)))).await?;
+                            let removed = JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&text_path)))).await;
+                            record_written(&topic, &text_path, None);
+                            removed?;
                         }
                     }
                     None => {}
@@ -1790,6 +1901,37 @@ mod tests {
         let bytes = read_bytes(&dir, &name).await.expect("record written");
         let decoded: DurablePath = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, rec_v2);
+    }
+
+    /// A known record answers only until another tab writes a record: its write sets a new token.
+    #[wasm_bindgen_test]
+    async fn known_record_is_reread_after_another_tab_writes() {
+        use riftpipe_core::sync::DurableKind;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let rec_v1 = DurablePath { path: "k.md".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
+        let rec_v2 = DurablePath { path: "k.md".into(), kind: DurableKind::Lww { version: 2 }, disk: [1; 32] };
+        let name = format!("{}.rec", riftpipe_core::sync::record_name("k.md"));
+        write_record_checked(&topic, &rec_v1).await.unwrap();
+        // Another tab's write: the record on disk, then a fresh token.
+        let sibling_write = |record: &DurablePath| {
+            let bytes = postcard::to_allocvec(record).unwrap();
+            let name = name.clone();
+            async move {
+                let dir = subdir(&board_root(&topic).await.unwrap(), SYNC_DIR, true).await.unwrap();
+                write_bytes(&dir, &name, &bytes).await.unwrap();
+            }
+        };
+        sibling_write(&rec_v2).await;
+        assert!(matches!(read_record_known(&topic, "k.md").await, Lookup::Found(r) if r == rec_v1), "no new token yet");
+        local_storage().unwrap().set_item(&record_token_key(&topic), "sibling").unwrap();
+        assert!(matches!(read_record_known(&topic, "k.md").await, Lookup::Found(r) if r == rec_v2));
+        // This tab's own write replaces its known record.
+        write_record_checked(&topic, &rec_v1).await.unwrap();
+        assert!(matches!(read_record_known(&topic, "k.md").await, Lookup::Found(r) if r == rec_v1));
+        // Forgotten: the next read goes to OPFS.
+        sibling_write(&rec_v2).await;
+        forget_known_records(&topic);
+        assert!(matches!(read_record_known(&topic, "k.md").await, Lookup::Found(r) if r == rec_v2));
     }
 
     /// `path`'s text on board `topic`'s tree (`None` if absent).

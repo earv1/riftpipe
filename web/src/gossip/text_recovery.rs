@@ -116,6 +116,10 @@ impl MeshText {
         }
     }
 
+    pub(super) fn topic(&self) -> [u8; 32] {
+        self.topic
+    }
+
     pub(super) fn session_alive(&self) -> bool {
         self.session.strong_count() != 0
     }
@@ -449,7 +453,7 @@ impl MeshText {
             return;
         };
         let t = perf::start();
-        let canonical = opfs::read_record_checked(&self.topic, path).await;
+        let canonical = opfs::read_record_known(&self.topic, path).await;
         perf::measure("mesh:check-path", t);
         if !matches!(canonical, Lookup::Found(record) if record == cached) {
             self.work.borrow_mut().retry.insert(path.to_owned());
