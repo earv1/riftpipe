@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Headless-browser verification of the wasm crates: riftpipe-web (this dir) and
-# kanban-wasm (projects/kanban/wasm) — one chromedriver setup, both suites.
+# Headless-browser verification of the wasm crate riftpipe-web (this dir).
 #
 # Runs the wasm-bindgen tests in a REAL (headless) Chrome — no GUI. The wrinkle:
 # `wasm-pack test` always downloads the *latest* chromedriver, which mismatches a
@@ -92,11 +91,3 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$RUNNER" \
 CHROMEDRIVER="$DRIVER" \
 WASM_BINDGEN_TEST_ONLY_WEB=1 \
   cargo test --target wasm32-unknown-unknown "$@"
-
-# 6. Same setup, the kanban app crate (format + OPFS handler tests).
-echo "running headless wasm tests (kanban-wasm)..."
-( cd ../projects/kanban/wasm && \
-  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$RUNNER" \
-  CHROMEDRIVER="$DRIVER" \
-  WASM_BINDGEN_TEST_ONLY_WEB=1 \
-    cargo test --target wasm32-unknown-unknown "$@" )

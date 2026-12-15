@@ -2,7 +2,7 @@ name: CI
 
 # The hermetic test set (the same one as the maintainer's gate, deploy/ci/gate.sh): Rust tests under a local iroh
 # relay and pkarr relay (deploy/ci/hermetic-net.sh), never n0's public ones; slow and real-network tests are
-# periodic-only (.config/nextest.toml). Plus the kanban app's Deno tests and a wasm check of web/.
+# periodic-only (.config/nextest.toml). Plus a wasm check of web/.
 on:
   pull_request:
   push:
@@ -53,7 +53,7 @@ jobs:
           deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run "${args[@]}"
 
   web:
-    name: deno tests + wasm check
+    name: web/ wasm check
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -68,27 +68,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            projects/kanban/wasm -> target
             web -> target
       - name: clang and llvm-ar
         run: sudo apt-get update && sudo apt-get install -y clang llvm
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-pack@0.15.0
-      - uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.9.7
-      - name: Build kanban-wasm
-        working-directory: projects/kanban/wasm
-        run: wasm-pack build --no-opt --target web --out-dir pkg
-      - name: Deno tests and type check (projects/kanban)
-        working-directory: projects/kanban
-        run: |
-          deno install -q
-          deno task build
-          deno test -q src/
-          deno test -q --allow-read --allow-write --allow-env cli/
-          deno check src/index.tsx cli/riftboard.ts
       - name: cargo check web/ for wasm32
         working-directory: web
         run: cargo check --target wasm32-unknown-unknown --tests

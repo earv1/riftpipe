@@ -5,7 +5,7 @@
 # port, and exports
 #   RIFTPIPE_IROH_RELAY  the relay's URL: every riftpipe endpoint uses it as its only relay (net::transport::IrohNet)
 #   RIFTPIPE_IROH_PKARR  the pkarr relay's URL: endpoints publish and resolve their addresses there, not at n0's DNS
-# (the smoke e2e's pages get both through projects/kanban/e2e/boards.mjs launchBrowser). Then it runs <command>,
+# (riftboard's smoke e2e, in its own repo, gets both the same way through its launchBrowser). Then it runs <command>,
 # stops both servers, and exits with <command>'s status. Their logs stay in /tmp/hermetic-net.*/.
 #   deploy/hal-check.sh -- 'cargo build --bin riftpipe && deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run --test mesh'
 set -uo pipefail

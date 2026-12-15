@@ -69,9 +69,9 @@ debug = false
 [profile.test]
 debug = "line-tables-only"
 
-# The browser/wasm crates (riftpipe-web + the kanban app's kanban-wasm) build on a
-# different target and are verified separately via `web/test-headless.sh` (headless
-# Chrome, both crates). Excluded so they never enter the native build/test.
+# The browser/wasm crate (riftpipe-web) builds on a
+# different target and is verified separately via `web/test-headless.sh` (headless
+# Chrome). Excluded so it never enters the native build/test.
 [workspace]
 members = ["core"]
-exclude = ["web", "projects/kanban/wasm"]
+exclude = ["web"]

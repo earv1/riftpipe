@@ -78,10 +78,9 @@ protocol, `record` (the per-field LWW row model shared by folder-mode
 backoff, crypto/identity/keywrap/onboard/passkey), `src/`
 (native binary), `web/` (riftpipe-web: app-generic wasm/browser — WebRTC/iroh
 links, gossip mesh, `opfs`, `tree_sync`, `secrets` (sealed IndexedDB), the
-`file` API, the `events` log; workspace-excluded), `projects/kanban/wasm/` (kanban-wasm: a thin passthrough
-that links riftpipe-web into the one app bundle — no kanban Rust; the board
-domain is TypeScript in `projects/kanban/src/board.ts`). See
-`docs/architecture.md` for the diagram.
+`file` API, the `events` log; workspace-excluded). riftboard's wasm crate (kanban-wasm: a thin passthrough
+that links riftpipe-web into its app bundle — no kanban Rust; the board domain is TypeScript) now lives in
+the [riftboard repo](https://github.com/earv1/riftboard). See `docs/architecture.md` for the diagram.
 
 src/:
 - `net/`   — link (Link trait + mock + counters), transport (iroh), webrtc
@@ -130,7 +129,7 @@ kanban board uses in the browser.
   `@writer seq deps payload` lines, a raw `>>` line is a local append, views are
   folded locally and never synced; logs are never tombstoned. Native
   (`src/sync/tree.rs`), browser (`walAppend`/`walEntries`), `examples/db.sh`
-  (`append`/`view`) — proved by `projects/kanban/e2e/run-wal.sh` (browser↔CLI)
+  (`append`/`view`) — proved by riftboard's `e2e/run-wal.sh` (browser↔CLI, github.com/earv1/riftboard)
   and `tests/mesh.rs::mesh_wal_appends_*`. No app consumes the WAL at the moment,
   only `examples/db.sh` (kanban's 👍 votes were removed).
   *Resume:* design + known limits in `docs/planned/wal-db.md`.
@@ -220,7 +219,7 @@ kanban board uses in the browser.
   when neighbors agree), Hello replies go swarm-wide (plumtree lazy peers miss
   neighbors-only ones), one ordered outbound queue per driver, `meshStats()`.
   No wire change. Details + follow-ups: `docs/planned/roadmap.md` item 21; e2e
-  gate `projects/kanban/e2e/run-repeat.sh run-iroh-mesh-n.sh 10 9`.
+  gate riftboard's `e2e/run-repeat.sh run-iroh-mesh-n.sh 10 9` (github.com/earv1/riftboard).
 - **Tree/mesh (browser) deletes** (PR #10, `PROTOCOL_VERSION` 6):
   `SyncMsg::Delete`/`Restore` tombstones with stale-safe apply, durable
   `Deleted` records, `deleteFile`/`isDeleted` in the file API, kanban
@@ -269,7 +268,7 @@ kanban board uses in the browser.
   centred modal with sanitised markdown rendering (markdown-it + DOMPurify,
   code highlighted by a lazy-loaded highlight.js) for the description and
   comments, inline images from the card's own `attachments/` (blob URLs), and
-  `riftboard attach`. Details: `projects/kanban/docs/planned.md` Status.
+  `riftboard attach`. Details: riftboard's `docs/planned.md` Status (github.com/earv1/riftboard).
 
 - **Sync state for the CLI** (branch `pi/sync-state`, tk_7e33c614): every mesh session keeps
   `<dir>/.riftpipe-sync.json` (`sync::status`: neighbors, since when, when it last had one, and why local edits
@@ -279,7 +278,7 @@ kanban board uses in the browser.
 
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is
-  [`projects/kanban/docs/planned.md`](projects/kanban/docs/planned.md). Each
+  [riftboard's `docs/planned.md`](https://github.com/earv1/riftboard/blob/HEAD/docs/planned.md). Each
   board is its own directory tree — `riftpipe-board.toml` + `board.md` +
   `tickets/<id>/{card.md, row.toml, comments/*.md, attachments/*}` +
   `events/<device>.jsonl` — synced by the tree/mesh protocol
@@ -324,7 +323,7 @@ Folder sync (DESIGN.md §17) is CLI-wired with text-crdt + rsync. Next:
 8. ~~**History view**~~ — *done:* `readEvents()` is rendered by the kanban
    board-wide Activity panel and per-card History (branch `history-view`),
    verified end-to-end over the real sealed mesh by
-   `projects/kanban/e2e/run-history.sh`.
+   riftboard's `e2e/run-history.sh` (github.com/earv1/riftboard).
 9. **Mesh anti-entropy follow-ups** — roadmap item 21 *Follow-ups* (compact
    digest, trust-log/epoch anti-entropy, dropping the NeighborUp `full_state`
    flood, removing the event log's segment re-push).

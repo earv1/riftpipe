@@ -9,8 +9,10 @@ Useful to anyone:
 - `ci/quarantine.sh`, `ci/quarantine.txt`: the tests skipped as flaky.
 - `signal.Dockerfile`, `fly.toml`: host `riftpipe signal` (docs/deploy-pages.md).
 
-Maintainer-only ([docs/ci.md](../docs/ci.md)): `fastloop.sh`, `hal-*.sh`, `image-node.sh`, `maintainer-env.sh`,
-`riftboard-*`, `riftboard.Dockerfile`, `worktrees.sh`, `dev.Dockerfile`, `ci/gate.sh`, `ci/periodic*.sh`,
+riftboard's fast loop and deploy tooling moved to the riftboard repo (github.com/earv1/riftboard).
+
+Maintainer-only ([docs/ci.md](../docs/ci.md)): `hal-*.sh`, `image-node.sh`, `maintainer-env.sh`,
+`worktrees.sh`, `dev.Dockerfile`, `ci/gate.sh`, `ci/periodic*.sh`,
 `ci/push-dev-image.sh`, `ci/test-*.sh`, `ci/netlog.py`, `ci/wasm-opt-cached.sh`.
 
 ## Private settings

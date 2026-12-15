@@ -249,8 +249,7 @@ Neovim bridge, the browser stack (the wasm CRDT, OPFS persistence, WebRTC and ir
 and the relay fallback for hostile NATs (relay-only, through a local TURN server). Not yet proven: direct NAT traversal
 between two different public networks. Not yet built: insider signing ([SECURITY.md](SECURITY.md)).
 
-`projects/kanban/` is an app built on riftpipe that lives in this repo for now. It isn't part of this release, and it
-will move to its own repository.
+[riftboard](https://github.com/earv1/riftboard), a P2P kanban built on riftpipe, now lives in its own repo.
 
 ## License
 
@@ -259,8 +258,7 @@ riftpipe is dual-licensed under either of
 - [MIT license](LICENSE-MIT)
 - [Apache License, Version 2.0](LICENSE-APACHE)
 
-at your option. The exception is `projects/kanban/` (riftboard), which is licensed under the
-[GNU Affero General Public License v3.0 only](projects/kanban/LICENSE) (`AGPL-3.0-only`).
+at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in riftpipe by you,
 as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
