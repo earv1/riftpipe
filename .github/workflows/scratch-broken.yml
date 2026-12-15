@@ -1,0 +1,13 @@
+name: Scratch broken workflow (actionlint proof, to be deleted)
+
+on:
+  pull_request:
+
+jobs:
+  broken:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "this step references an undefined output on purpose"
+        if: steps.nonexistent.outputs.value == 'x'
+      - uses: actions/checkout@v3.0.0.0.0
