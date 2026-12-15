@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-15
+
 ### Fixed
 - Browser: `readFile` could resolve `null` for a file that exists while a write to that same file was in flight
   (a write closing mid-read makes the read's `File` snapshot unreadable). Reads of a file that is there are now
