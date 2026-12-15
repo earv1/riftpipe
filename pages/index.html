@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>riftpipe has moved</title>
+<meta http-equiv="refresh" content="0; url=https://earv1.github.io/riftboard/">
+<script>
+  // riftboard moved to its own repo/site; keep old share links (path, query
+  // and hash) working by forwarding them to the new origin path.
+  (function () {
+    var rest = location.pathname.replace(/^\/riftpipe\/?/, '');
+    location.replace('/riftboard/' + rest + location.search + location.hash);
+  })();
+</script>
+</head>
+<body>
+<p>riftpipe's kanban board has moved to
+<a href="https://earv1.github.io/riftboard/">earv1.github.io/riftboard/</a>.</p>
+</body>
+</html>
