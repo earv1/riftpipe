@@ -226,7 +226,7 @@ rotates.
   current epoch without a rotation, which is what makes `--grant`/"Approve"
   deliver read access, not just write access.
 - **Joining.** A restricted joiner (CLI `connect … --restricted [--name]`,
-  browser "Ask to join") broadcasts a self-signed request — device id,
+  browser "Ask to edit") broadcasts a self-signed request — device id,
   encryption key, name — under the outer seal. Admins see it with a safety
   code (a hash of those three fields) to compare out-of-band before approving
   (`riftpipe approve <dir> <safety-code>` or the browser's "Approve"). On the
