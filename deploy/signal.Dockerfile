@@ -1,6 +1,6 @@
 # LEGACY FALLBACK — the deployed app rides iroh by default and needs NOTHING
 # hosted; this exists only for the optional `?transport=ws` WebRTC bridge
-# (docs/deploy-pages.md appendix).
+# (https://github.com/earv1/riftboard/blob/HEAD/docs/deploy-pages.md appendix).
 #
 # Signaling server: a content-blind room relay that pairs two peers by
 # connection id so they can exchange WebRTC SDP. It never sees board data.

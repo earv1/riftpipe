@@ -4,7 +4,8 @@
 #   fly launch --copy-config --no-deploy   # pick a unique app name when prompted
 #   fly deploy
 #
-# Then set the repo variable SIGNAL_URL = wss://<app>.fly.dev  (see docs/deploy-pages.md)
+# Then set the repo variable SIGNAL_URL = wss://<app>.fly.dev
+# (see https://github.com/earv1/riftboard/blob/HEAD/docs/deploy-pages.md)
 app = "riftpipe-signal-CHANGEME"
 primary_region = "iad"
 
