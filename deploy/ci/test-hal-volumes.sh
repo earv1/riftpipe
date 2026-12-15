@@ -61,7 +61,7 @@ case "$1 ${2:-}" in
     done
     inner=${!#}
     case "$inner" in *hal-check-mark*) ;; *) exit 0 ;; esac
-    mark=${inner#*/tmp/in/ /src/ && }; mark=${mark%% && cd /src && *}
+    mark=${inner#*/tmp/in/ /src/ >\&2 && }; mark=${mark%% && cd /src && *}
     eval "$(sed -e "s# /src# $root/src#g" -e "s# /cache# $root/cache#g" <<<"$mark")" ;;
   *) echo "mock docker: unexpected: $*" >&2; exit 1 ;;
 esac

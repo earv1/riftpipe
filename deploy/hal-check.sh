@@ -9,7 +9,8 @@
 # hal's Docker is the in-cluster daemon (docker.<tailnet>), so host paths aren't mountable:
 # the checkout is streamed in as a tar (no target/, node_modules/, pkg/, dist/, .git) and rsynced into one
 # source volume, mounted at /src, so node_modules/ etc. persist between runs. stdin carries that tar, so the
-# command's stdout reaches the caller untouched (deploy/ci/gate.sh --artifacts streams a tar through it).
+# command's stdout reaches the caller untouched (deploy/ci/gate.sh --artifacts streams a tar through it):
+# the sync step itself (tar/flock/rsync/hal-check-mark) writes only to stderr, whatever it has to say.
 # Caches shared by every checkout and slot: the cargo registry, deno's cache, wasm-pack's downloads, wasm-opt
 # results. Per slot: the source volume and the target dirs (root, web/, projects/kanban/wasm/, and the release
 # target dir /cache/target-release).
@@ -90,7 +91,14 @@ fi
 S="${HAL_SLOT:+-$HAL_SLOT}"
 EXCL=(--exclude target --exclude node_modules --exclude pkg --exclude dist --exclude dist-cli
       --exclude .chromedriver --exclude .git)
-COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal-check.lock && W0=$(date +%s) && flock 9 && W=$(( $(date +%s) - W0 )) && { [ "$W" -lt 2 ] || echo "[hal-check] waited ${W}s for /src (another run on this slot held it)" >&2; } && rsync -rlp --checksum --delete --exclude .hal-check.lock --exclude .hal-check-used --exclude .hal-check-branches --exclude target/ --exclude node_modules/ --exclude pkg/ --exclude dist/ --exclude dist-cli/ /tmp/in/ /src/'
+# rsync prints its own progress and, with --delete, "cannot delete non-empty directory" for a path it's not
+# excluding, to stdout by default (>&2 below sends that to stderr instead, alongside hal-check's own messages):
+# without it, that leaks ahead of a captured command's output (deploy/ci/gate.sh --artifacts streams a tar
+# through it). rsync --delete already excludes target/ at any depth, including the mounted .../web/target and
+# .../projects/kanban/wasm/target below, but a checkout with no web/ or projects/kanban/ at all (e.g.
+# riftboard's) still can't have those now-childless directories themselves removed, since their mounted
+# target/ is still there: rsync says so, now on stderr like everything else here.
+COPYX='mkdir -p /tmp/in && tar -xzf - -C /tmp/in 2>/dev/null && exec 9>/src/.hal-check.lock && W0=$(date +%s) && flock 9 && W=$(( $(date +%s) - W0 )) && { [ "$W" -lt 2 ] || echo "[hal-check] waited ${W}s for /src (another run on this slot held it)" >&2; } && rsync -rlp --checksum --delete --exclude .hal-check.lock --exclude .hal-check-used --exclude .hal-check-branches --exclude target/ --exclude node_modules/ --exclude pkg/ --exclude dist/ --exclude dist-cli/ /tmp/in/ /src/ >&2'
 if [ -n "$S" ]; then
   # A slot's volumes carry its branch (labels are fixed at creation; create leaves an existing volume as it is), and
   # each run marks them used: the last-used time and the slot's branches (docs/ci.md → hal volumes and caches).
