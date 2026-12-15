@@ -24,6 +24,13 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the same set on every pull requ
 The rest of `deploy/`, and `docs/ci.md`, are the maintainer's own CI and deploy tooling for a private server. You
 don't need them.
 
+## Pull requests
+
+Pull requests are squash-merged: each one lands on `main` as a single commit, titled with the PR title and
+described by the PR body, so write those as the commit message you want in the history. `main` keeps a linear
+history (no merge commits, no force pushes). Your branch can have as many commits as you like; it is deleted after
+the merge.
+
 ## Licensing
 
 By contributing you agree that your contribution is licensed `MIT OR Apache-2.0`, with no additional terms or
