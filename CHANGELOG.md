@@ -10,6 +10,12 @@ release may change the wire protocol or the on-disk formats.
 - riftboard (`projects/kanban`) moved to its own repo, github.com/earv1/riftboard (AGPL-3.0-only). The gate keeps
   the rust and release lanes; the periodic tier runs riftboard's e2e suite against trunk.
 
+### Fixed
+- Browser: an access request ("Ask to join" / "Ask to edit") made while the owner's browser was away or reloading
+  never reached it: the owner's inbox stayed empty and the requester showed "waiting" for good. A pending request
+  is now re-sent until it's granted: at once when an admin's state arrives, else after 5 s, 15 s, then every 60 s.
+  It also survives the requester's reload (still waiting, same safety code).
+
 ## [0.1.0] - 2026-12-14
 
 First tagged release, and the first under an open-source license.
