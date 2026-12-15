@@ -179,6 +179,31 @@ test("patch keeps untouched keys' raw text byte-identical", async () => {
   assert.equal(fs.files.get("t/new/row.toml"), "done = false\n");
 });
 
+test("patch never writes a partial row when the row's read fails", async () => {
+  // A row.toml that is there but reads as null (unreadable, or not text): patch throws, writes nothing.
+  const fs = memFs({ "t/a/row.toml": { binary: true } });
+  const t = new Table(fs, TICKETS);
+  await assert.rejects(t.patch("a", { assignee: "everyone" }), /can't read t\/a\/row\.toml/);
+  assert.deepEqual(fs.writes, [], "nothing written");
+  assert.deepEqual(fs.files.get("t/a/row.toml"), { binary: true });
+
+  // A read that fails once (a write to the file in flight) is read again, and the row keeps its fields.
+  const row = 'column = "Todo"\ndone = false\nposition = 3\n';
+  const flaky = memFs({ "t/b/row.toml": row });
+  let failNext = true;
+  const read = flaky.read;
+  flaky.read = async (p) => (failNext ? ((failNext = false), null) : read(p));
+  const patched = await new Table(flaky, TICKETS).patch("b", { assignee: "everyone" });
+  assert.equal(flaky.files.get("t/b/row.toml"), 'assignee = "everyone"\ncolumn = "Todo"\ndone = false\nposition = 3\n');
+  assert.deepEqual(plain(patched.fields), { assignee: "everyone", column: "Todo", done: false, position: 3 });
+
+  // Without isFile, a null read is a missing row: created from the patch alone.
+  const bare = memFs();
+  delete bare.isFile;
+  await new Table(bare, TICKETS).patch("c", { done: true });
+  assert.equal(bare.files.get("t/c/row.toml"), "done = true\n");
+});
+
 test("delete order: text first, row.toml last", async () => {
   const fs = memFs({
     "t/a/row.toml": 'column = "Todo"\n',

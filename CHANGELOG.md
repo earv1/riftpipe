@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Fixed
+- Browser: `readFile` could resolve `null` for a file that exists while a write to that same file was in flight
+  (a write closing mid-read makes the read's `File` snapshot unreadable). Reads of a file that is there are now
+  retried, so `null` means absent; a file that still can't be read rejects instead (`readFile`, `readFileBytes`,
+  `readFileIn`, `readFileBytesIn`).
+- `rows.ts`: `Table.patch` treated an unreadable `row.toml` as an empty row and wrote back only the fields it
+  changed, dropping every other field. It now throws, writing nothing, when the row file is there but reads as
+  `null`.
+
 ## [0.1.1] - 2026-12-15
 
 ### Changed

@@ -97,20 +97,54 @@ pub async fn subdir(parent: &FileSystemDirectoryHandle, name: &str, create: bool
 
 /// Read a file in `dir` as text, or `None` if it doesn't exist (or isn't UTF-8).
 pub async fn read_text(dir: &FileSystemDirectoryHandle, name: &str) -> Option<String> {
-    let handle: FileSystemFileHandle =
-        JsFuture::from(dir.get_file_handle(name)).await.ok()?.unchecked_into();
-    let file: File = JsFuture::from(handle.get_file()).await.ok()?.unchecked_into();
-    let buf = JsFuture::from(file.array_buffer()).await.ok()?;
-    String::from_utf8(js_sys::Uint8Array::new(&buf).to_vec()).ok()
+    String::from_utf8(read_bytes(dir, name).await?).ok()
 }
 
-/// Read a file in `dir` as raw bytes, or `None` if it doesn't exist.
+/// Read a file in `dir` as raw bytes, or `None` if it doesn't exist (or can't be read: see
+/// [`read_bytes_checked`]).
 pub async fn read_bytes(dir: &FileSystemDirectoryHandle, name: &str) -> Option<Vec<u8>> {
-    let handle: FileSystemFileHandle =
-        JsFuture::from(dir.get_file_handle(name)).await.ok()?.unchecked_into();
-    let file: File = JsFuture::from(handle.get_file()).await.ok()?.unchecked_into();
-    let buf = JsFuture::from(file.array_buffer()).await.ok()?;
-    Some(js_sys::Uint8Array::new(&buf).to_vec())
+    read_bytes_checked(dir, name).await.ok().flatten()
+}
+
+/// How many times [`read_bytes_checked`] reads a file that is there before it gives up.
+const READ_ATTEMPTS: u32 = 20;
+/// The pause between those reads, in ms.
+const READ_RETRY_MS: u32 = 10;
+
+/// Read file `name` in `dir` as raw bytes: `Ok(None)` only when there is no file by that name
+/// ([`no_file_there`]). A file that is there but fails to read is read again, up to
+/// [`READ_ATTEMPTS`] times: a write to it that closes while a read is between `getFile()` and
+/// `arrayBuffer()` makes that `File` snapshot unreadable (`NotReadableError`), and a fresh
+/// snapshot reads the new bytes. `Err` (the last error) once every attempt failed.
+pub(crate) async fn read_bytes_checked(dir: &FileSystemDirectoryHandle, name: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    let mut attempt = 1;
+    loop {
+        let error = match JsFuture::from(dir.get_file_handle(name)).await {
+            Ok(handle) => match read_file_handle(&handle.unchecked_into()).await {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(error) => error,
+            },
+            Err(error) if no_file_there(&error) => return Ok(None),
+            Err(error) => error,
+        };
+        if attempt == READ_ATTEMPTS {
+            return Err(error);
+        }
+        attempt += 1;
+        gloo_timers::future::TimeoutFuture::new(READ_RETRY_MS).await;
+    }
+}
+
+async fn read_file_handle(handle: &FileSystemFileHandle) -> Result<Vec<u8>, JsValue> {
+    let file: File = JsFuture::from(handle.get_file()).await?.unchecked_into();
+    let buf = JsFuture::from(file.array_buffer()).await?;
+    Ok(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
+/// An OPFS lookup error that means there is no file at that name: nothing there
+/// (`NotFoundError`), or a directory, or a file where a directory was asked for (`TypeMismatchError`).
+fn no_file_there(error: &JsValue) -> bool {
+    error.dyn_ref::<web_sys::DomException>().is_some_and(|e| matches!(e.name().as_str(), "NotFoundError" | "TypeMismatchError"))
 }
 
 /// Write text to a file in `dir` (created if absent).
@@ -495,15 +529,25 @@ async fn read_path_under(root: &FileSystemDirectoryHandle, path: &str) -> Option
 }
 
 /// Read an OPFS file at a nested `path` under `root` as raw bytes, or `None` if it
-/// doesn't exist.
+/// doesn't exist (or can't be read: see [`read_path_bytes_under_checked`]).
 pub(crate) async fn read_path_bytes_under(root: &FileSystemDirectoryHandle, path: &str) -> Option<Vec<u8>> {
+    read_path_bytes_under_checked(root, path).await.ok().flatten()
+}
+
+/// Read an OPFS file at a nested `path` under `root` as raw bytes: `Ok(None)` only when there is
+/// no file there, `Err` when there is one that can't be read ([`read_bytes_checked`]).
+async fn read_path_bytes_under_checked(root: &FileSystemDirectoryHandle, path: &str) -> Result<Option<Vec<u8>>, JsValue> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let (file, dirs) = parts.split_last()?;
+    let Some((file, dirs)) = parts.split_last() else { return Ok(None) };
     let mut dir = root.clone();
     for d in dirs {
-        dir = subdir(&dir, d, false).await.ok()?;
+        dir = match subdir(&dir, d, false).await {
+            Ok(sub) => sub,
+            Err(error) if no_file_there(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
     }
-    read_bytes(&dir, file).await
+    read_bytes_checked(&dir, file).await
 }
 
 /// Read an OPFS file at a nested `path` like `tickets/<id>/card.md` as text, or
@@ -523,6 +567,14 @@ pub async fn read_path_bytes(path: &str) -> Option<Vec<u8>> {
 /// if the board or file doesn't exist (never creates the board's directory).
 pub(crate) async fn read_path_bytes_in(topic: &[u8; 32], path: &str) -> Option<Vec<u8>> {
     read_path_bytes_under(&board_root_existing(topic).await?, path).await
+}
+
+/// [`read_path_bytes_in`] that tells absent from unreadable: `Ok(None)` only when the board or
+/// the file doesn't exist, `Err` when the file is there but can't be read ([`read_bytes_checked`]).
+/// The read behind the file API's `readFile`/`readFileBytes` for non-text paths.
+pub(crate) async fn read_path_bytes_in_checked(topic: &[u8; 32], path: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    let Some(root) = board_root_existing(topic).await else { return Ok(None) };
+    read_path_bytes_under_checked(&root, path).await
 }
 
 /// Entry names directly under a nested directory `path` (`""` = root). Empty if
@@ -1413,6 +1465,57 @@ mod tests {
         land_local_image(board, "att/pic.png", true, Some(b"merged".to_vec()));
         writes_settled(board, Some("att/pic.png")).await;
         assert_eq!(read_path_bytes("att/pic.png").await.as_deref(), Some(&b"merged"[..]));
+    }
+
+    /// A checked read is `Ok(None)` only where there is no file: an absent name, a directory, a
+    /// path through a file, an absent board.
+    #[wasm_bindgen_test]
+    async fn checked_reads_tell_absent_from_a_file() {
+        let board = riftpipe_core::crypto::generate_secret();
+        write_path_in(&board, "t/x/row.toml", b"a = 1\n").await.unwrap();
+        assert_eq!(read_path_bytes_in_checked(&board, "t/x/row.toml").await.unwrap().as_deref(), Some(&b"a = 1\n"[..]));
+        for absent in ["t/x/nope.toml", "t/x", "t/x/row.toml/deeper", "nope/row.toml"] {
+            assert_eq!(read_path_bytes_in_checked(&board, absent).await.unwrap(), None, "{absent}");
+        }
+        let other = riftpipe_core::crypto::generate_secret();
+        assert_eq!(read_path_bytes_in_checked(&other, "t/x/row.toml").await.unwrap(), None, "no such board");
+    }
+
+    /// A file being rewritten is never read as absent (tk_f18c1d98): a read while a write of it
+    /// is in flight gets the old or the new bytes, even when the write closes mid-read and so
+    /// makes the read's `File` snapshot unreadable.
+    #[wasm_bindgen_test]
+    async fn reads_while_a_write_is_in_flight_never_take_the_file_for_absent() {
+        let board = riftpipe_core::crypto::generate_secret();
+        let row = |i: u32| format!("assignee = \"n{i}\"\ncolumn = \"Todo\"\n").into_bytes();
+        write_path_in(&board, "t/x/row.toml", &row(0)).await.unwrap();
+        let dir = subdir(&subdir(&board_root(&board).await.unwrap(), "t", false).await.unwrap(), "x", false).await.unwrap();
+
+        let handle: FileSystemFileHandle = JsFuture::from(dir.get_file_handle("row.toml")).await.unwrap().unchecked_into();
+        let stale: File = JsFuture::from(handle.get_file()).await.unwrap().unchecked_into();
+        write_bytes(&dir, "row.toml", &row(1)).await.unwrap();
+        // Chrome: NotReadableError, or NotFoundError while the write's swap file is moved into place.
+        let error = JsFuture::from(stale.array_buffer()).await.expect_err("precondition: a write's close makes an older File snapshot unreadable");
+        let name = error.dyn_ref::<web_sys::DomException>().map(|e| e.name());
+        assert!(matches!(name.as_deref(), Some("NotReadableError" | "NotFoundError")), "{name:?}");
+
+        let mut reads = 0;
+        for i in 2..=40 {
+            let landed = std::rc::Rc::new(Cell::new(false));
+            wasm_bindgen_futures::spawn_local({
+                let (landed, dir, bytes) = (landed.clone(), dir.clone(), row(i));
+                async move {
+                    write_bytes(&dir, "row.toml", &bytes).await.unwrap();
+                    landed.set(true);
+                }
+            });
+            while !landed.get() {
+                let got = read_bytes_checked(&dir, "row.toml").await.expect("a file being written is readable");
+                assert!(got == Some(row(i - 1)) || got == Some(row(i)), "write {i}: got {:?}", got.map(String::from_utf8));
+                reads += 1;
+            }
+        }
+        assert!(reads >= 39);
     }
 
     /// Binary content round-trips byte-exactly through OPFS writes, path reads and the
