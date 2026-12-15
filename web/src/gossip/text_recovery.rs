@@ -656,6 +656,73 @@ impl MeshText {
         .unwrap_or(CatchUp::Held)
     }
 
+    /// One message, trust action or publication under the held lock. `action: None` skips the trust
+    /// update: an earlier request in the same lock hold already refreshed trust, and no other tab
+    /// can change it until the lock is released.
+    async fn process_locked(
+        &self,
+        lock: &RecoveryLock,
+        action: Option<TrustAction>,
+        incoming: Option<MeshMsg>,
+        direct: Option<[u8; 32]>,
+        publish: Publish,
+        notify: &mut Vec<Delivery>,
+    ) -> Result<(bool, Vec<DirectHello>), JsValue> {
+        let (ok, mut acc) = match action {
+            Some(action) => {
+                let t = perf::start();
+                let updated =
+                    update_trust_locked(lock, self.topic, &self.au, &self.sy, action, &self.session)
+                        .await?;
+                perf::measure("mesh:trust", t);
+                updated
+            }
+            None => (false, Accepted::default()),
+        };
+        if self.session.strong_count() == 0 {
+            return Ok((false, Vec::new()));
+        }
+        if let Some(incoming) = incoming {
+            acc.merge(self.au.borrow_mut().accept(incoming));
+        }
+        let t = perf::start();
+        let applied = self.apply_locked(lock, acc, direct, notify).await;
+        perf::measure("mesh:apply", t);
+        let comparisons = match applied {
+            Ok(cmp) => cmp,
+            Err(e) if ok => {
+                warn(&e);
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
+        if matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
+            let paths = self.checked_publication_locked(lock).await?;
+            let blocked = |p: &str| paths.contains(p);
+            match publish {
+                Publish::Neighbor(id) => {
+                    for (scope, key, message) in
+                        neighbor_up_catchup(&self.au.borrow(), &self.sy.borrow(), id, blocked)
+                    {
+                        self.out.push(scope, key, &message);
+                    }
+                }
+                Publish::Hello(scope) => self.sign(scope, self.sy.borrow().hello(), &blocked),
+                _ => unreachable!(),
+            }
+        }
+        Ok((ok, comparisons))
+    }
+
+    /// After a lock hold that processed requests: claim, deliver, and tell sibling tabs.
+    fn after_processed(&self, notify: Vec<Delivery>, changed: bool) {
+        mark_claimed_if_due(&self.au, self.topic);
+        self.notify(notify);
+        if changed {
+            recovery::wake_siblings(self.topic);
+        }
+    }
+
     pub(super) async fn process(
         self: Rc<Self>,
         action: TrustAction,
@@ -664,77 +731,61 @@ impl MeshText {
         publish: Publish,
     ) -> Result<(bool, Vec<DirectHello>), JsValue> {
         let called = perf::start();
-        let span = match (&action, &incoming, publish) {
-            (TrustAction::Receive(_), _, _) => "mesh:process:trust",
-            (_, Some(_), _) => "mesh:process:message",
-            (_, None, Publish::Neighbor(_)) => "mesh:process:neighbor",
-            (_, None, _) => "mesh:process:publish",
-        };
         let this = self.clone();
-        let (ok, comparisons, notify, changed) =
-            with_recovery_lock(self.topic, move |lock| async move {
-                perf::measure("mesh:lock-wait", called);
-                let t = perf::start();
-                let (ok, mut acc) = update_trust_locked(
-                    &lock,
-                    this.topic,
-                    &this.au,
-                    &this.sy,
-                    action,
-                    &this.session,
-                )
+        let (processed, notify, changed) = with_recovery_lock(self.topic, move |lock| async move {
+            perf::measure("mesh:lock-wait", called);
+            let mut notify = Vec::new();
+            let prev = this.sy.borrow().generation();
+            let processed = this
+                .process_locked(&lock, Some(action), incoming, direct, publish, &mut notify)
                 .await?;
-                perf::measure("mesh:trust", t);
-                if this.session.strong_count() == 0 {
-                    return Ok((false, Vec::new(), Vec::new(), false));
-                }
-                if let Some(incoming) = incoming {
-                    acc.merge(this.au.borrow_mut().accept(incoming));
-                }
-                let mut notify = Vec::new();
-                let prev = this.sy.borrow().generation();
-                let t = perf::start();
-                let applied = this.apply_locked(&lock, acc, direct, &mut notify).await;
-                perf::measure("mesh:apply", t);
-                let comparisons = match applied {
-                    Ok(cmp) => cmp,
-                    Err(e) if ok => {
-                        warn(&e);
-                        Vec::new()
-                    }
-                    Err(e) => return Err(e),
+            let changed = this.sy.borrow().generation() != prev;
+            Ok((processed, notify, changed))
+        })
+        .await?;
+        perf::measure("mesh:process", called);
+        self.after_processed(notify, changed);
+        Ok(processed)
+    }
+
+    /// The receive loop's requests in order, in one lock hold with one trust refresh: each result
+    /// is the Hello comparisons its message produced, or `Err` where it was dropped.
+    pub(super) async fn process_batch(self: Rc<Self>, requests: Vec<LaneRequest>) -> Vec<Result<Vec<DirectHello>, ()>> {
+        let called = perf::start();
+        let count = requests.len();
+        let this = self.clone();
+        let result = with_recovery_lock(self.topic, move |lock| async move {
+            perf::measure("mesh:lock-wait", called);
+            let mut notify = Vec::new();
+            let prev = this.sy.borrow().generation();
+            let mut results = Vec::with_capacity(requests.len());
+            let mut refreshed = false;
+            for request in requests {
+                let action = match request.action {
+                    TrustAction::Refresh if refreshed => None,
+                    action => Some(action),
                 };
-                if matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
-                    let paths = this.checked_publication_locked(&lock).await?;
-                    let blocked = |p: &str| paths.contains(p);
-                    match publish {
-                        Publish::Neighbor(id) => {
-                            for (scope, key, message) in neighbor_up_catchup(
-                                &this.au.borrow(),
-                                &this.sy.borrow(),
-                                id,
-                                blocked,
-                            ) {
-                                this.out.push(scope, key, &message);
-                            }
-                        }
-                        Publish::Hello(scope) => {
-                            this.sign(scope, this.sy.borrow().hello(), &blocked)
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                let changed = this.sy.borrow().generation() != prev;
-                Ok((ok, comparisons, notify, changed))
-            })
-            .await?;
-        perf::measure(span, called);
-        mark_claimed_if_due(&self.au, self.topic);
-        self.notify(notify);
-        if changed {
-            recovery::wake_siblings(self.topic);
+                let processed = this
+                    .process_locked(&lock, action, request.incoming, request.direct, request.publish, &mut notify)
+                    .await;
+                refreshed |= processed.is_ok();
+                results.push(processed.map(|(_, comparisons)| comparisons).map_err(|e| warn(&e)));
+            }
+            let changed = this.sy.borrow().generation() != prev;
+            Ok((results, notify, changed))
+        })
+        .await;
+        perf::measure("mesh:process-batch", called);
+        match result {
+            Ok((results, notify, changed)) => {
+                self.after_processed(notify, changed);
+                results
+            }
+            Err(e) => {
+                warn(&e);
+                (0..count).map(|_| Err(())).collect()
+            }
         }
-        Ok((ok, comparisons))
     }
 
     pub(super) async fn retry(self: Rc<Self>) -> bool {
@@ -835,6 +886,14 @@ impl MeshText {
             }
         }
     }
+}
+
+/// A receive-loop request for [`MeshText::process_batch`]: as the arguments of [`MeshText::process`].
+pub(super) struct LaneRequest {
+    pub(super) action: TrustAction,
+    pub(super) incoming: Option<MeshMsg>,
+    pub(super) direct: Option<[u8; 32]>,
+    pub(super) publish: Publish,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1142,6 +1201,42 @@ mod tests {
             .drain()
             .into_iter()
             .all(|m| !matches!(m, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. })));
+    }
+
+    /// A batch lands its messages in order under one lock hold, and a direct Hello in it still
+    /// yields its comparison.
+    #[wasm_bindgen_test]
+    async fn recovery_web_batch_lands_messages_in_order() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let mut teammate = Syncer::new("teammate");
+        teammate.local_text(CARD, "one\n").unwrap();
+        let first = delta(&teammate);
+        teammate.local_text(CARD, "one\ntwo\n").unwrap();
+        let second = delta(&teammate);
+        let request = |message: SyncMsg| LaneRequest {
+            action: TrustAction::Refresh,
+            incoming: Some(MeshMsg::Sync(message)),
+            direct: Some([19; 32]),
+            publish: Publish::None,
+        };
+        let results = tab
+            .lane
+            .clone()
+            .process_batch(vec![request(first), request(second), request(teammate.hello())])
+            .await;
+        assert_eq!(results.len(), 3);
+        assert!(results[..2].iter().all(|r| matches!(r, Ok(hellos) if hellos.is_empty())));
+        assert!(matches!(
+            results[2].as_deref(),
+            Ok([DirectHello::Writer { comparison: Some(_), inventory_blocked: false, .. }])
+        ));
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found("one\ntwo\n".to_owned())
+        );
     }
 
     #[wasm_bindgen_test]

@@ -251,7 +251,7 @@ use riftpipe_core::onboard::{clean_name, is_canonical_name, AskReannounce, JoinR
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
 use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
-use text_recovery::{DirectHello, MeshText, Publish};
+use text_recovery::{DirectHello, LaneRequest, MeshText, Publish};
 use std::{cell::RefCell, rc::{Rc, Weak}};
 use wasm_bindgen::JsValue;
 use riftpipe_core::sync::SyncMsg;
@@ -1745,6 +1745,50 @@ fn spawn_recovery(
     });
 }
 
+/// The most receive-loop requests [`spawn_lane_worker`] processes in one recovery-lock hold, so a
+/// backlog doesn't keep the app's reads waiting on the lock for long.
+const LANE_BATCH_MAX: usize = 16;
+
+/// What the receive loop does with a lane request's result.
+enum LaneTag {
+    /// A received data message: its Hello comparisons feed anti-entropy and host catch-up.
+    Message { from: [u8; 32], from_host: bool },
+    /// An anti-entropy Hello: a failure counts as a loss.
+    Hello,
+    /// The catch-up for a new neighbor.
+    Neighbor,
+}
+
+/// The text lane's message processing, off the receive loop: drains queued requests in order,
+/// up to [`LANE_BATCH_MAX`] per [`MeshText::process_batch`], and sends each result back tagged.
+fn spawn_lane_worker(
+    lane: Rc<MeshText>,
+    mut requests: futures_channel::mpsc::UnboundedReceiver<(LaneTag, LaneRequest)>,
+    results: futures_channel::mpsc::UnboundedSender<(LaneTag, Result<Vec<DirectHello>, ()>)>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        while let Some(first) = requests.next().await {
+            let mut batch = vec![first];
+            while batch.len() < LANE_BATCH_MAX {
+                match requests.try_next() {
+                    Ok(Some(request)) => batch.push(request),
+                    _ => break,
+                }
+            }
+            if !lane.session_alive() {
+                break;
+            }
+            let (tags, batch): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let processed = lane.clone().process_batch(batch).await;
+            for result in tags.into_iter().zip(processed) {
+                if results.unbounded_send(result).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+}
+
 fn dispatch_mesh_event(event: &str, detail: &str) {
     if let Some(w) = web_sys::window() {
         let init = web_sys::CustomEventInit::new();
@@ -1869,6 +1913,12 @@ impl GossipTreeSync {
             lane.clone().retry().await;
             let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded::<()>();
             spawn_recovery(lane.clone(), recovery_rx, released_tx);
+            let (lane_tx, lane_rx) = futures_channel::mpsc::unbounded();
+            let (processed_tx, mut processed_rx) = futures_channel::mpsc::unbounded();
+            spawn_lane_worker(lane.clone(), lane_rx, processed_tx);
+            let request = |tag: LaneTag, action: TrustAction, incoming: Option<MeshMsg>, direct: Option<[u8; 32]>, publish: Publish| {
+                let _ = lane_tx.unbounded_send((tag, LaneRequest { action, incoming, direct, publish }));
+            };
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
@@ -1915,6 +1965,7 @@ impl GossipTreeSync {
                 Tick,
                 Ae,
                 Released,
+                Processed(Option<(LaneTag, Result<Vec<DirectHello>, ()>)>),
                 Net(Option<bool>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
@@ -1925,6 +1976,7 @@ impl GossipTreeSync {
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
                     _ = released_rx.next() => Wake::Released,
+                    p = processed_rx.next() => Wake::Processed(p),
                     n = net_rx.next() => Wake::Net(n),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
@@ -1932,6 +1984,33 @@ impl GossipTreeSync {
                     Wake::Stop => break,
                     Wake::Released => {
                         ae.on_loss(js_sys::Date::now() as u64);
+                        continue;
+                    }
+                    Wake::Processed(None) => break,
+                    Wake::Processed(Some((tag, result))) => {
+                        match (tag, result) {
+                            (LaneTag::Message { from_host, .. }, Err(())) => {
+                                if from_host { lane.forget_host_hello(); }
+                            }
+                            (LaneTag::Message { from, from_host }, Ok(hellos)) => {
+                                for hello in hellos {
+                                    let cmp = match hello {
+                                        DirectHello::Writer { comparison, inventory, inventory_blocked } => {
+                                            if from_host {
+                                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
+                                            }
+                                            comparison
+                                        }
+                                        DirectHello::Reader(cmp) => Some(cmp),
+                                    };
+                                    if let Some(cmp) = cmp {
+                                        ae.on_hello(js_sys::Date::now() as u64, from, cmp);
+                                    }
+                                }
+                            }
+                            (LaneTag::Hello, Err(())) => ae.on_loss(js_sys::Date::now() as u64),
+                            (LaneTag::Hello | LaneTag::Neighbor, _) => {}
+                        }
                         continue;
                     }
                     Wake::Tick => {
@@ -1990,9 +2069,7 @@ impl GossipTreeSync {
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
                         if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            if lane.clone().process(TrustAction::Refresh, None, None, Publish::Hello(scope)).await.is_err() {
-                                ae.on_loss(now);
-                            }
+                            request(LaneTag::Hello, TrustAction::Refresh, None, None, Publish::Hello(scope));
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
@@ -2054,29 +2131,12 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                let Ok((_, hellos)) = lane.clone().process(action, other, direct.then_some(from), Publish::None).await else {
-                                    if from_host { lane.forget_host_hello(); }
-                                    continue;
-                                };
-                                for hello in hellos {
-                                    let cmp = match hello {
-                                        DirectHello::Writer { comparison, inventory, inventory_blocked } => {
-                                            if from_host {
-                                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
-                                            }
-                                            comparison
-                                        }
-                                        DirectHello::Reader(cmp) => Some(cmp),
-                                    };
-                                    if let Some(cmp) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, cmp);
-                                    }
-                                }
+                                request(LaneTag::Message { from, from_host }, action, other, direct.then_some(from), Publish::None);
                             }
                         }
                     }
                     Event::NeighborUp(id) => {
-                        let _ = lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
+                        request(LaneTag::Neighbor, TrustAction::Refresh, None, None, Publish::Neighbor(my_id));
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
