@@ -1803,6 +1803,39 @@ mod tests {
         assert!(tab.lane.caught_up() && !tab.lane.catch_up_held(),
             "a released path must not wait for another host Hello");
     }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_unrelated_blocked_path_keeps_anti_entropy() {
+        const OTHER: &str = "other.md";
+        let (topic, seed, cache, incoming) = fixture(true, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
+        tab.event(Some(incoming), Publish::None).await;
+        let lane = tab.lane.clone();
+        assert!(with_recovery_lock(topic, move |lock| async move {
+            Ok(lane.blocked_locked(&lock).await?.contains(CARD))
+        }).await.unwrap(), "the card must be held for this test");
+
+        let mut neighbour = Syncer::new("neighbour");
+        neighbour.local_text(OTHER, "theirs\n").unwrap();
+        assert!(!contains_card(&neighbour.hello()));
+        let lane = tab.lane.clone();
+        let hellos = with_recovery_lock(topic, move |lock| async move {
+            let acc = Accepted { apply: vec![neighbour.hello()], read_only: vec![neighbour.hello()], ..Default::default() };
+            lane.apply_locked(&lock, acc, Some([22; 32]), &mut Vec::new()).await
+        }).await.unwrap();
+        let [DirectHello::Writer { comparison: Some(writer), .. }, DirectHello::Reader(_)] = hellos.as_slice() else {
+            panic!("a held card must not suppress comparing a Hello that doesn't name it");
+        };
+        assert!(writer.they_ahead, "anti-entropy must learn the neighbour is ahead on {OTHER}");
+
+        let inventory = Rc::new(SyncMsg::Hello { versions: Vec::new(), lww_versions: Vec::new() });
+        let generation = tab.lane.sy.borrow().generation();
+        tab.lane.host_hello.replace(Some(inventory.clone()));
+        assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Confirmed,
+            "a held path the host inventory doesn't name must not hold host catch-up");
+    }
     #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
         let (topic, seed, cache, incoming) = fixture(true, false).await;
