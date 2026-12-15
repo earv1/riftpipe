@@ -70,6 +70,8 @@ pub(super) struct MeshText {
     host_hello: RefCell<Option<Rc<SyncMsg>>>,
     catch_up_held: Cell<bool>,
     caught_up: Cell<bool>,
+    /// The last [`MeshText::retry`] left a path held (a durable intent counts).
+    held_after_retry: Cell<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,7 +112,22 @@ impl MeshText {
             host_hello: RefCell::new(None),
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
+            held_after_retry: Cell::new(false),
         }
+    }
+
+    pub(super) fn session_alive(&self) -> bool {
+        self.session.strong_count() != 0
+    }
+
+    /// Whether [`MeshText::retry`] has work beyond the idle sweep: a path held or awaiting a
+    /// compensator, or a host catch-up held by one.
+    pub(super) fn retry_pending(&self) -> bool {
+        let work = self.work.borrow();
+        !work.retry.is_empty()
+            || !work.awaiting_compensator.is_empty()
+            || self.held_after_retry.get()
+            || self.catch_up_held()
     }
 
     fn lease(&self) -> bool {
@@ -700,7 +717,7 @@ impl MeshText {
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
             if this.session.strong_count() == 0 {
-                return Ok((Vec::new(), false, true));
+                return Ok((Vec::new(), false, true, true));
             }
             let (_, acc) = update_trust_locked(
                 &lock,
@@ -745,11 +762,12 @@ impl MeshText {
                 Some(inventory) => hello_names_any(inventory, &remaining),
                 None => !remaining.is_empty(),
             };
-            Ok((notify, released || this.sy.borrow().generation() != prev, held))
+            Ok((notify, released || this.sy.borrow().generation() != prev, held, !remaining.is_empty()))
         })
         .await;
         match result {
-            Ok((notify, changed, held)) => {
+            Ok((notify, changed, held, any_held)) => {
+                self.held_after_retry.set(any_held);
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
                 if !held && !self.caught_up() && (changed || self.catch_up_held()) {
@@ -767,6 +785,8 @@ impl MeshText {
             }
             Err(e) => {
                 warn(&e);
+                // Unknown: try again on the next tick rather than at the idle sweep.
+                self.held_after_retry.set(true);
                 false
             }
         }

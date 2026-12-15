@@ -1699,6 +1699,46 @@ fn status_json(state: LinkState, peers: usize) -> String {
 /// The status with no active session (`meshStatus()`, and the event on teardown).
 const IDLE_STATUS: &str = r#"{"state":"idle","peers":0}"#;
 
+/// How often the recovery task checks the board's text files while nothing is pending (every second
+/// otherwise). This idle sweep catches a checkout edited outside `produce` and a sibling tab's commit
+/// whose wake was missed.
+const RECOVERY_IDLE_SWEEP_MS: f64 = 30_000.0;
+
+/// The text lane's recovery, off the receive loop: a retry on every recovery wake, every second
+/// while something is pending, else every [`RECOVERY_IDLE_SWEEP_MS`]. Sends on `released` after a
+/// wake or a retry that released a held path, so the loop starts an anti-entropy round.
+fn spawn_recovery(
+    lane: Rc<MeshText>,
+    mut wakes: futures_channel::mpsc::Receiver<()>,
+    released: futures_channel::mpsc::UnboundedSender<()>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut last = js_sys::Date::now();
+        loop {
+            let mut tick = gloo_timers::future::TimeoutFuture::new(1_000).fuse();
+            let woken = futures_util::select! {
+                wake = wakes.next() => match wake {
+                    Some(()) => true,
+                    None => break,
+                },
+                _ = tick => false,
+            };
+            if !lane.session_alive() {
+                break;
+            }
+            let now = js_sys::Date::now();
+            if !woken && !lane.retry_pending() && now - last < RECOVERY_IDLE_SWEEP_MS {
+                continue;
+            }
+            last = now;
+            let changed = lane.clone().retry().await;
+            if (woken || changed) && released.unbounded_send(()).is_err() {
+                break;
+            }
+        }
+    });
+}
+
 fn dispatch_mesh_event(event: &str, detail: &str) {
     if let Some(w) = web_sys::window() {
         let init = web_sys::CustomEventInit::new();
@@ -1793,7 +1833,7 @@ impl GossipTreeSync {
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
         let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
-        let (recovery_tx, mut recovery_rx) = futures_channel::mpsc::channel(1);
+        let (recovery_tx, recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -1821,6 +1861,8 @@ impl GossipTreeSync {
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
             lane.clone().retry().await;
+            let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded::<()>();
+            spawn_recovery(lane.clone(), recovery_rx, released_tx);
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
@@ -1866,7 +1908,7 @@ impl GossipTreeSync {
                 Stop,
                 Tick,
                 Ae,
-                Recovery,
+                Released,
                 Net(Option<bool>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
@@ -1876,21 +1918,18 @@ impl GossipTreeSync {
                     _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
-                    _ = recovery_rx.next() => Wake::Recovery,
+                    _ = released_rx.next() => Wake::Released,
                     n = net_rx.next() => Wake::Net(n),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
                     Wake::Stop => break,
-                    Wake::Recovery => {
-                        lane.clone().retry().await;
+                    Wake::Released => {
                         ae.on_loss(js_sys::Date::now() as u64);
                         continue;
                     }
                     Wake::Tick => {
-                        let released = lane.clone().retry().await;
                         let now = js_sys::Date::now() as u64;
-                        if released { ae.on_loss(now); }
                         let ask = ask_au.borrow_mut().ask_due(now);
                         if let Some(ask) = ask {
                             out.swarm(&ask);
