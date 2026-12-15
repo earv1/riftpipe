@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-15
+
 ### Changed
 - riftboard (`projects/kanban`) moved to its own repo, github.com/earv1/riftboard (AGPL-3.0-only). The gate keeps
   the rust and release lanes; the periodic tier runs riftboard's e2e suite against trunk.
