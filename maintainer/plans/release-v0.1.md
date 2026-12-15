@@ -10,7 +10,7 @@ trunk at f89f6c7c). Every path below is relative to that worktree. Research: car
   `docs/`, `deploy/`, `likec4/` and the rest of the tree. The one exception is **`projects/kanban/`** (riftboard), which
   becomes `AGPL-3.0-only` now (supervisor's decision, option B). It's the only folder under `projects/`, so nothing
   else under `projects/` needs listing. The owner is the sole copyright holder: every commit's author is
-  `emmanuel.arvanitis@gmail.com` or `earv1@users.noreply.github.com`, so no contributor has to consent.
+  the owner (earv1), so no contributor has to consent.
 - **Maintainer material: option (a), a `maintainer/` folder, with `deploy/` left where it is.** This is the
   least-churn option:
   - **What moves into `maintainer/`:** the root `plan.md` and `plan-*.md` files, `ticket-peer-idle.md` and
@@ -94,7 +94,7 @@ Files: `LICENSE` (delete), `LICENSE-MIT` (new), `LICENSE-APACHE` (new), `project
    ```
    MIT License
 
-   Copyright (c) 2026 Emmanuel Arvanitis
+   Copyright (c) 2026 earv1
 
    Permission is hereby granted, free of charge, to any person obtaining a copy
    of this software and associated documentation files (the "Software"), to deal
