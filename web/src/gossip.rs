@@ -1770,9 +1770,9 @@ fn spawn_lane_worker(
         while let Some(first) = requests.next().await {
             let mut batch = vec![first];
             while batch.len() < LANE_BATCH_MAX {
-                match requests.try_next() {
-                    Ok(Some(request)) => batch.push(request),
-                    _ => break,
+                match requests.try_recv() {
+                    Ok(request) => batch.push(request),
+                    Err(_) => break,
                 }
             }
             if !lane.session_alive() {
