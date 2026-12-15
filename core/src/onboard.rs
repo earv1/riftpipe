@@ -164,11 +164,112 @@ pub fn approve(
     Some((grant, wrapped))
 }
 
+/// Gaps between re-announces of a pending ask after it was last sent: 5 s, 15 s,
+/// then every 60 s until it's granted or withdrawn.
+pub const ASK_REANNOUNCE_MS: [u64; 3] = [5_000, 15_000, 60_000];
+/// A nudge (an admin's trust / epoch state just arrived) re-sends at once, but
+/// not within this long of the last send: a catch-up is many messages, one ask covers it.
+pub const ASK_NUDGE_MIN_MS: u64 = 2_000;
+
+/// When a requester re-sends its pending [`JoinRequest`]. Gossip is ephemeral:
+/// an ask sent while no Admin is online (or reachable) is gone, and the requester
+/// can't see who heard it, so it keeps asking on a backed-off clock
+/// ([`ASK_REANNOUNCE_MS`]) and at once when an Admin shows up. The Admin side is
+/// idempotent: one inbox entry per device, and the same signed name gives the
+/// same safety code.
+#[derive(Debug, Clone, Default)]
+pub struct AskReannounce {
+    /// When the ask last went out; `None` while there's no pending ask.
+    last_sent: Option<u64>,
+    /// Index into [`ASK_REANNOUNCE_MS`] for the next gap (saturating).
+    step: usize,
+}
+
+impl AskReannounce {
+    /// The ask was just sent (asked, re-asked with a new name, or restored after a
+    /// reload): restart the backoff.
+    pub fn on_sent(&mut self, now: u64) {
+        self.last_sent = Some(now);
+        self.step = 0;
+    }
+
+    /// No pending ask any more (granted or withdrawn).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// `true` if the backed-off re-announce is due now; schedules the next one.
+    pub fn due(&mut self, now: u64) -> bool {
+        let Some(last) = self.last_sent else { return false };
+        let gap = ASK_REANNOUNCE_MS[self.step.min(ASK_REANNOUNCE_MS.len() - 1)];
+        if now < last.saturating_add(gap) {
+            return false;
+        }
+        self.last_sent = Some(now);
+        self.step = (self.step + 1).min(ASK_REANNOUNCE_MS.len() - 1);
+        true
+    }
+
+    /// An Admin may have just come online (its trust / epoch state arrived):
+    /// `true` to re-send now, unless the ask went out within [`ASK_NUDGE_MIN_MS`].
+    /// Restarts the backoff, so the newcomer gets a few quick repeats.
+    pub fn nudge(&mut self, now: u64) -> bool {
+        let Some(last) = self.last_sent else { return false };
+        if now < last.saturating_add(ASK_NUDGE_MIN_MS) {
+            return false;
+        }
+        self.on_sent(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::TrustLog;
     use crate::keywrap::{generate_epoch, open_epoch};
+
+    #[test]
+    fn ask_reannounce_backs_off_to_every_minute() {
+        let mut s = AskReannounce::default();
+        assert!(!s.due(1_000_000) && !s.nudge(1_000_000), "nothing pending, nothing sent");
+        s.on_sent(0);
+        assert!(!s.due(4_999));
+        assert!(s.due(5_000), "first repeat after 5 s");
+        assert!(!s.due(19_999));
+        assert!(s.due(20_000), "then 15 s later");
+        assert!(!s.due(79_999));
+        assert!(s.due(80_000), "then 60 s later");
+        assert!(!s.due(139_999));
+        assert!(s.due(140_000), "and every 60 s from then on");
+        s.clear();
+        assert!(!s.due(10_000_000), "cleared: never again");
+    }
+
+    #[test]
+    fn ask_reannounce_nudge_sends_at_once_but_coalesces_a_catch_up() {
+        let mut s = AskReannounce::default();
+        s.on_sent(0);
+        assert!(!s.nudge(ASK_NUDGE_MIN_MS - 1), "just sent: the ask is still fresh");
+        assert!(s.nudge(ASK_NUDGE_MIN_MS), "an admin's state arrived: ask now");
+        assert!(!s.nudge(ASK_NUDGE_MIN_MS + 10), "the rest of the same catch-up adds nothing");
+        for t in [20_000, 40_000, 100_000] {
+            assert!(s.due(t));
+        }
+        assert!(s.nudge(103_000), "a later admin arrival");
+        assert!(!s.due(103_000 + 4_999));
+        assert!(s.due(103_000 + 5_000), "the nudge restarted the backoff");
+    }
+
+    #[test]
+    fn the_same_ask_resigned_is_byte_identical() {
+        // Re-announcing (or restoring after a reload) re-creates the request: the
+        // admin must see the same safety code, not a second entry.
+        let key = DeviceKey::from_seed(&[9u8; 32]);
+        let (a, b) = (JoinRequest::create(&key, "Bob"), JoinRequest::create(&key, "Bob"));
+        assert_eq!(a.encode(), b.encode());
+        assert_eq!(a.safety_code(), b.safety_code());
+    }
 
     #[test]
     fn clean_name_strips_controls_and_truncates() {

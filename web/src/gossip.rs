@@ -247,7 +247,7 @@ use riftpipe_core::sync::MeshMsg;
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested, Writer};
 use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
-use riftpipe_core::onboard::{clean_name, is_canonical_name, JoinRequest};
+use riftpipe_core::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
 use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
@@ -268,6 +268,9 @@ pub(crate) const LEGACY_TRUST_STORE_KEY: &str = "riftpipe:trust";
 /// — verified announces only (wraps are ciphertext to their recipients); raw
 /// epoch keys are never stored, they're re-opened with the device seed on load.
 const EPOCH_STORE_PREFIX: &str = "riftpipe:epochs:";
+/// localStorage key prefix: `riftpipe:ask:<hex topic>` = our pending join request on that board
+/// (`JoinRequest::encode`), so a reload keeps waiting on the same ask (same safety code).
+const ASK_STORE_PREFIX: &str = "riftpipe:ask:";
 
 /// What handling a message (or an auth action) produced, for the driver to act
 /// on: content to apply to the syncer, read requests to answer without trusting
@@ -317,9 +320,12 @@ pub struct Auth {
     /// Access requests received from would-be writers (owner side), deduped by
     /// requesting device id — the "someone asked" inbox the UI renders.
     requests: Vec<JoinRequest>,
-    /// Our own outstanding access request (viewer side), re-announced to new
-    /// neighbors so a late-arriving owner still sees it. Cleared once granted.
+    /// Our own outstanding access request (viewer side), re-announced (see
+    /// `ask_schedule`) so a late-arriving owner still sees it. Persisted per board
+    /// (`ASK_STORE_PREFIX`); cleared once granted.
     my_request: Option<JoinRequest>,
+    /// When to re-announce `my_request`.
+    ask_schedule: AskReannounce,
     /// This board is known to be claimed (an OPFS marker next to its files)
     /// even if the trust log hasn't arrived — e.g. localStorage was cleared but
     /// OPFS kept. Treated as claimed: nothing goes out in plaintext and the
@@ -352,6 +358,7 @@ impl Auth {
             epochs,
             requests: Vec::new(),
             my_request: None,
+            ask_schedule: AskReannounce::default(),
             claimed_hint: false,
             claim_marked: false,
             auth_resend: AuthResend::new(),
@@ -376,6 +383,7 @@ impl Auth {
         a.last_mode = a.mode();
         // Anything this produces is in the book and goes out with the catch-up.
         let _ = a.maintain();
+        a.restore_ask();
         a
     }
 
@@ -403,8 +411,10 @@ impl Auth {
         // is now authorized, and clear our own once we're in.
         let trust = &self.trust;
         self.requests.retain(|r| !trust.is_authorized(&r.device_id));
-        if self.trust.is_authorized(&self.my_id()) {
+        if self.my_request.is_some() && self.trust.is_authorized(&self.my_id()) {
             self.my_request = None;
+            self.ask_schedule.clear();
+            forget_ask(&self.topic);
         }
     }
 
@@ -690,8 +700,46 @@ impl Auth {
             return None;
         }
         let req = JoinRequest::create(&self.identity, clean_name(name));
+        persist_ask(&self.topic, &req);
         self.my_request = Some(req.clone());
+        self.ask_schedule.on_sent(js_sys::Date::now() as u64);
         Some(MeshMsg::Request(req))
+    }
+
+    /// Our ask while it still stands: on a claimed board we're not authorized on.
+    fn pending_ask(&self) -> Option<MeshMsg> {
+        if !self.locked() || self.authorized() {
+            return None;
+        }
+        self.my_request.clone().map(MeshMsg::Request)
+    }
+
+    /// The backed-off re-announce of our pending ask, if it's due at `now` (the driver's tick):
+    /// gossip is ephemeral, so an ask made while no Admin was listening is otherwise lost.
+    fn ask_due(&mut self, now: u64) -> Option<MeshMsg> {
+        let ask = self.pending_ask()?;
+        self.ask_schedule.due(now).then_some(ask)
+    }
+
+    /// An Admin's trust / epoch state just reached us (it came online, e.g. reloaded, and
+    /// flooded its catch-up): re-send our pending ask now. iroh-gossip raises NeighborUp only
+    /// on the side that sees the new peer, so this is how a requester learns of an owner who
+    /// came back.
+    fn ask_nudge(&mut self) -> Option<MeshMsg> {
+        let ask = self.pending_ask()?;
+        self.ask_schedule.nudge(js_sys::Date::now() as u64).then_some(ask)
+    }
+
+    /// Reload: pick our persisted ask on this board back up — still waiting, same safety
+    /// code — unless we've been granted since (then it's dropped).
+    fn restore_ask(&mut self) {
+        let Some(req) = load_ask(&self.topic) else { return };
+        if req.device_id != self.my_id() || !req.verify() || self.authorized() {
+            forget_ask(&self.topic);
+            return;
+        }
+        self.my_request = Some(req);
+        self.ask_schedule.on_sent(js_sys::Date::now() as u64);
     }
 
     /// Our signed join request while we're approved but can't read or write yet (a
@@ -852,6 +900,7 @@ impl Auth {
                 self.add_trust(e);
                 let ing = self.epochs.retry_pending(&self.trust);
                 let mut acc = self.followups(ing);
+                acc.send.extend(self.ask_nudge());
                 self.release_if_unheld(was_held, &mut acc);
                 // Just approved but keyless: announce ourselves so an Admin wraps us in.
                 if !was_authorized {
@@ -871,7 +920,9 @@ impl Auth {
             }
             MeshMsg::Epoch(a) => {
                 let ing = self.epochs.ingest(a, &self.trust);
-                self.followups(ing)
+                let mut acc = self.followups(ing);
+                acc.send.extend(self.ask_nudge());
+                acc
             }
             // Sealed content opens in any mode once claimed, so writes sealed before
             // a switch away from Restricted still land.
@@ -955,6 +1006,7 @@ impl Auth {
             let state = load_trust_locked(&lock, topic, a.my_id()).await?;
             ordered_auth(topic, a.identity.seed(), state.accepted_trust().expect("initialized trust"))?;
             a.install_trust(&state, Vec::new(), false);
+            a.restore_ask();
             Ok(a)
         }).await.map_err(|e| {
             web_sys::console::warn_1(&e);
@@ -1049,6 +1101,8 @@ async fn update_trust_locked(
         let a = au.borrow();
         (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone())
     };
+    // A trust entry arrived from a peer: an Admin may have just come online (see `Auth::ask_nudge`).
+    let received = matches!(action, TrustAction::Receive(_));
     let mut state = load_trust_locked(lock, topic, device).await?;
     if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
     let entries = state.accepted_trust().expect("initialized trust");
@@ -1134,6 +1188,9 @@ async fn update_trust_locked(
     if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
     let mut a = au.borrow_mut();
     let mut acc = a.install_trust(&state, deferred, rotate);
+    if received {
+        acc.send.extend(a.ask_nudge());
+    }
     sent.append(&mut acc.send);
     acc.send = sent;
     Ok((ok, acc))
@@ -1297,6 +1354,25 @@ fn notify_late_lock(
 
 fn epoch_store_key(topic: &[u8; 32]) -> String {
     format!("{EPOCH_STORE_PREFIX}{}", hex32(topic))
+}
+fn ask_store_key(topic: &[u8; 32]) -> String {
+    format!("{ASK_STORE_PREFIX}{}", hex32(topic))
+}
+
+fn persist_ask(topic: &[u8; 32], req: &JoinRequest) {
+    if let Some(store) = local_storage() {
+        let _ = store.set_item(&ask_store_key(topic), &req.encode());
+    }
+}
+
+fn load_ask(topic: &[u8; 32]) -> Option<JoinRequest> {
+    JoinRequest::decode(&local_storage()?.get_item(&ask_store_key(topic)).ok()??)
+}
+
+fn forget_ask(topic: &[u8; 32]) {
+    if let Some(store) = local_storage() {
+        let _ = store.remove_item(&ask_store_key(topic));
+    }
 }
 
 /// Content address of a trust entry (dedups the persisted union).
@@ -1741,6 +1817,7 @@ impl GossipTreeSync {
             stats.clone(),
             text.clone(),
         );
+        let ask_au = auth.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
             lane.clone().retry().await;
@@ -1814,6 +1891,10 @@ impl GossipTreeSync {
                         let released = lane.clone().retry().await;
                         let now = js_sys::Date::now() as u64;
                         if released { ae.on_loss(now); }
+                        let ask = ask_au.borrow_mut().ask_due(now);
+                        if let Some(ask) = ask {
+                            out.swarm(&ask);
+                        }
                         if online && rejoin.due(now) {
                             if let Some(r) = &rendezvous {
                                 r.want_peers();
@@ -2995,6 +3076,88 @@ mod tests {
         let c = DeviceKey::from_seed(&[108; 32]);
         a.accept(MeshMsg::Request(JoinRequest::create(&c, "Carol ")));
         assert!(!a.pending().iter().any(|r| r.device_id == c.id()), "a non-canonical name is dropped");
+    }
+
+    /// The owner was away when b asked (the ask reached nobody), then came back (a
+    /// reload): the catch-up it floods makes b ask again at once — once per
+    /// catch-up — so the owner's inbox shows b with b's safety code, and the grant
+    /// lets b in. On a Restricted board ("Ask to join") and a Viewer board ("Ask to edit").
+    fn an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(mode: AccessMode, seeds: (u8, u8)) {
+        let (topic_a, topic_b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), topic_a);
+        let mut b = Auth::load(DeviceKey::from_seed(&[seeds.1; 32]), topic_b);
+        deliver(&a.lock_as_author().expect("unclaimed board locks"), &mut b);
+        if mode != AccessMode::Restricted {
+            deliver(&a.set_access(mode).expect("owner moves the dial"), &mut b);
+        }
+        assert_eq!(b.mode(), mode);
+        let _lost = b.request_access("Bob").expect("b asks while the owner is away");
+        let safety = b.my_request.as_ref().unwrap().safety_code();
+
+        let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), topic_a);
+        assert!(a.is_author() && a.pending().is_empty(), "the reloaded owner has heard no ask");
+        b.ask_schedule.on_sent(0); // the ask went out long before the owner came back
+        let mut asks = 0;
+        for m in a.catchup() {
+            for s in b.accept(m).send {
+                asks += usize::from(matches!(s, MeshMsg::Request(_)));
+                a.accept(s);
+            }
+        }
+        assert_eq!(asks, 1, "one ask per owner catch-up, however many messages it is");
+        assert_eq!(a.pending().len(), 1, "the owner's inbox shows b");
+        assert_eq!((a.pending()[0].name.as_str(), a.pending()[0].safety_code()), ("Bob", safety));
+
+        deliver(&a.make_grant(b.my_id()).expect("owner approves b"), &mut b);
+        assert!(b.authorized() && b.can_read() && b.can_write(), "b is in");
+        assert!(b.my_request.is_none() && b.pending_ask().is_none(), "nothing left to ask");
+        assert!(load_ask(&topic_b).is_none(), "the persisted ask is dropped once granted");
+    }
+
+    #[wasm_bindgen_test]
+    fn an_ask_to_join_made_while_the_owner_was_away_reaches_it_when_it_comes_back() {
+        an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(AccessMode::Restricted, (121, 122));
+    }
+
+    #[wasm_bindgen_test]
+    fn an_ask_to_edit_made_while_the_owner_was_away_reaches_it_when_it_comes_back() {
+        an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(AccessMode::LinkViewer, (123, 124));
+    }
+
+    /// A pending ask is re-announced on a backed-off clock (5 s, 15 s, 60 s, …) and
+    /// survives the requester's reload: still waiting, same safety code. The owner
+    /// keeps one inbox entry however often it hears it.
+    #[wasm_bindgen_test]
+    fn a_pending_ask_repeats_and_survives_a_reload() {
+        let (topic_a, topic_b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let mut a = Auth::load(DeviceKey::from_seed(&[125; 32]), topic_a);
+        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), topic_b);
+        deliver(&a.lock_as_author().expect("unclaimed board locks"), &mut b);
+        assert!(b.ask_due(u64::MAX).is_none(), "nothing asked, nothing repeated");
+        a.accept(b.request_access("Bob").expect("b asks"));
+        let safety = b.my_request.as_ref().unwrap().safety_code();
+
+        let now = js_sys::Date::now() as u64;
+        assert!(b.ask_due(now).is_none(), "just asked");
+        let again = b.ask_due(now + 5_000).expect("asks again after 5 s");
+        assert!(matches!(&again, MeshMsg::Request(r) if r.safety_code() == safety), "the same ask");
+        a.accept(again);
+        assert!(b.ask_due(now + 5_000 + 14_999).is_none());
+        a.accept(b.ask_due(now + 20_000).expect("then 15 s later"));
+        assert_eq!(a.pending().len(), 1, "one inbox entry however often b asks");
+
+        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), topic_b);
+        assert!(b.locked() && !b.authorized());
+        let mine = b.my_request.as_ref().expect("the reloaded requester is still waiting");
+        assert_eq!(mine.safety_code(), safety, "same safety code after the reload");
+        assert!(b.ask_due(js_sys::Date::now() as u64 + 5_000).is_some(), "and keeps asking");
+        let elsewhere = Auth::load(DeviceKey::from_seed(&[126; 32]), riftpipe_core::crypto::generate_secret());
+        assert!(elsewhere.my_request.is_none(), "an ask is per board");
+
+        deliver(&a.make_grant(b.my_id()).expect("owner approves b"), &mut b);
+        assert!(b.authorized() && b.my_request.is_none());
+        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), topic_b);
+        assert!(b.my_request.is_none() && b.ask_due(u64::MAX).is_none(), "granted: no ask after a reload");
     }
 
     /// A wrapped member whose auth catch-up got lost keeps asking: the owner
