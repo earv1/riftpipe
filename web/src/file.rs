@@ -24,13 +24,16 @@ use crate::{
 };
 use wasm_bindgen::prelude::*;
 
-async fn read_bytes_in(topic: [u8; 32], path: String) -> Option<Vec<u8>> {
+/// `path`'s bytes on board `topic`: `Ok(None)` only when there is no file there, `Err` when there
+/// is one that can't be read (`opfs::read_bytes_checked`), so a caller never takes an existing file
+/// for an absent one (and, say, writes a row rebuilt from no fields over it).
+async fn read_bytes_in(topic: [u8; 32], path: String) -> Result<Option<Vec<u8>>, JsValue> {
     if addresses_text(&path) {
-        recovery::read_fenced_text(topic, path)
+        Ok(recovery::read_fenced_text(topic, path)
             .await
-            .map(String::into_bytes)
+            .map(String::into_bytes))
     } else {
-        opfs::read_path_bytes_in(&topic, &path).await
+        opfs::read_path_bytes_in_checked(&topic, &path).await
     }
 }
 
@@ -114,10 +117,11 @@ async fn produce_text(
 }
 
 /// Read a file at `path` (e.g. `tickets/abc/card.md`) as text — `null`/undefined
-/// if it doesn't exist.
+/// if it doesn't exist (or isn't UTF-8). Rejects when the file is there but can't be read, even
+/// after retries (a write to it in flight is waited out), never resolving `null` for it.
 #[wasm_bindgen(js_name = readFile)]
-pub async fn read_file(path: String) -> Option<String> {
-    String::from_utf8(read_bytes_in(opfs::active_board(), path).await?).ok()
+pub async fn read_file(path: String) -> Result<Option<String>, JsValue> {
+    Ok(read_bytes_in(opfs::active_board(), path).await?.and_then(|b| String::from_utf8(b).ok()))
 }
 
 /// Write `content` to `path` on the synced tree: persist to OPFS **and** push the
@@ -144,10 +148,11 @@ pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     Ok(())
 }
 
-/// Read a file at `path` as raw bytes (a `Uint8Array`) — `null`/undefined if it doesn't exist.
+/// Read a file at `path` as raw bytes (a `Uint8Array`) — `null`/undefined if it doesn't exist;
+/// rejects when it is there but can't be read, like `readFile`.
 /// Binary-safe, unlike `readFile` (which yields nothing for non-UTF-8 content).
 #[wasm_bindgen(js_name = readFileBytes)]
-pub async fn read_file_bytes(path: String) -> Option<Vec<u8>> {
+pub async fn read_file_bytes(path: String) -> Result<Option<Vec<u8>>, JsValue> {
     read_bytes_in(opfs::active_board(), path).await
 }
 
@@ -295,18 +300,20 @@ fn topic_from_hex(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Read a file at `path` on board `board` (64 hex chars) as text — `null`/undefined if absent
-/// or `board` is invalid. Read-only; never creates the board's directory.
+/// or `board` is invalid; rejects when the file is there but can't be read, like `readFile`.
+/// Read-only; never creates the board's directory.
 #[wasm_bindgen(js_name = readFileIn)]
-pub async fn read_file_in(board: String, path: String) -> Option<String> {
-    let topic = topic_from_hex(&board)?;
-    String::from_utf8(read_bytes_in(topic, path).await?).ok()
+pub async fn read_file_in(board: String, path: String) -> Result<Option<String>, JsValue> {
+    let Some(topic) = topic_from_hex(&board) else { return Ok(None) };
+    Ok(read_bytes_in(topic, path).await?.and_then(|b| String::from_utf8(b).ok()))
 }
 
 /// Read a file at `path` on board `board` (64 hex chars) as raw bytes — `null`/undefined if
-/// absent or `board` is invalid. Read-only; never creates the board's directory.
+/// absent or `board` is invalid; rejects when the file is there but can't be read, like `readFile`.
+/// Read-only; never creates the board's directory.
 #[wasm_bindgen(js_name = readFileBytesIn)]
-pub async fn read_file_bytes_in(board: String, path: String) -> Option<Vec<u8>> {
-    let topic = topic_from_hex(&board)?;
+pub async fn read_file_bytes_in(board: String, path: String) -> Result<Option<Vec<u8>>, JsValue> {
+    let Some(topic) = topic_from_hex(&board) else { return Ok(None) };
     read_bytes_in(topic, path).await
 }
 
@@ -377,6 +384,7 @@ mod tests {
         assert_eq!(
             read_file_in(hex_a.clone(), "a/b.md".into())
                 .await
+                .unwrap()
                 .as_deref(),
             Some("x")
         );
@@ -385,7 +393,7 @@ mod tests {
             vec!["b.md".to_string()]
         );
         assert!(is_file_in(hex_a, "a/b.md".into()).await);
-        assert_eq!(read_file_in(hex_b, "a/b.md".into()).await, None);
+        assert_eq!(read_file_in(hex_b, "a/b.md".into()).await.unwrap(), None);
         assert!(list_dir_in("zz".into(), "".into()).await.is_empty());
 
         let secret = riftpipe_core::crypto::generate_secret();

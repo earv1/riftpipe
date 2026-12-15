@@ -257,14 +257,16 @@ export class Table {
   /** Change some fields (`null` deletes one) — one read, then one write. Only the changed keys are
    *  encoded (and must be valid and fit their hints); every other key keeps its raw value text
    *  byte-for-byte, so riftpipe sees no edit there and never re-stamps it over a concurrent peer's
-   *  edit of that field. Lines are written in key order. */
+   *  edit of that field. Lines are written in key order. A missing row is created; a `row.toml` that
+   *  is there but reads as `null` (twice) is never patched: it throws, writing nothing, since a row
+   *  built from no fields would drop all the others. */
   async patch(id: string, changes: Record<string, Value | null>): Promise<Row> {
     const path = this.rowPath(id);
     const encoded: [string, string | null][] = Object.entries(changes).map(([k, v]) => {
       if (!isValidKey(k)) throw new Error("invalid field name: " + k);
       return [k, v === null ? null : encodeValue(v, this.spec.fields?.[k])];
     });
-    const raw = parseRawRow((await this.fs.read(path)) ?? "");
+    const raw = parseRawRow(await this.rowTextToPatch(path));
     for (const [k, v] of encoded) {
       if (v === null) delete raw[k];
       else raw[k] = v;
@@ -358,6 +360,18 @@ export class Table {
 
   private checkId(id: string): void {
     if (!isValidId(id)) throw new Error("invalid row id: " + id);
+  }
+
+  /** `row.toml` text for {@link patch}: `""` when there is no row file. A `null` read of a file
+   *  `isFile` says is there is read once more (a row created meanwhile); still `null`, it throws.
+   *  Without `isFile`, a `null` read counts as no row. */
+  private async rowTextToPatch(path: string): Promise<string> {
+    const text = await this.fs.read(path);
+    if (text !== null) return text;
+    if (!this.fs.isFile || !(await this.fs.isFile(path))) return "";
+    const again = await this.fs.read(path);
+    if (again !== null) return again;
+    throw new Error(`can't read ${path}, which is there: not patching a row whose fields couldn't be read`);
   }
 
   private async isFile(p: string): Promise<boolean> {
