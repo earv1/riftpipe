@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    opfs,
+    opfs, perf,
     recovery::{self, SessionRebirths, TextOutcome},
 };
 use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloCmp};
@@ -145,6 +145,19 @@ impl MeshText {
     }
 
     async fn path_locked(
+        &self,
+        lock: &RecoveryLock,
+        path: &str,
+        input: TextInput,
+        notify: &mut Vec<Delivery>,
+    ) -> Result<PathOutcome, JsValue> {
+        let t = perf::start();
+        let outcome = self.path_locked_untimed(lock, path, input, notify).await;
+        perf::measure("mesh:path", t);
+        outcome
+    }
+
+    async fn path_locked_untimed(
         &self,
         lock: &RecoveryLock,
         path: &str,
@@ -419,10 +432,12 @@ impl MeshText {
         &self,
         lock: &RecoveryLock,
     ) -> Result<BTreeSet<String>, JsValue> {
+        let t = perf::start();
         let mut blocked = self.blocked_locked(lock).await?;
         for path in self.cached_text_paths() {
             self.check_cached_path(&path, &mut blocked).await;
         }
+        perf::measure("mesh:publication", t);
         Ok(blocked)
     }
 
@@ -433,7 +448,9 @@ impl MeshText {
         let Some(cached) = self.sy.borrow().durable(path) else {
             return;
         };
+        let t = perf::start();
         let canonical = opfs::read_record_checked(&self.topic, path).await;
+        perf::measure("mesh:check-path", t);
         if !matches!(canonical, Lookup::Found(record) if record == cached) {
             self.work.borrow_mut().retry.insert(path.to_owned());
             blocked.insert(path.to_owned());
@@ -642,9 +659,18 @@ impl MeshText {
         direct: Option<[u8; 32]>,
         publish: Publish,
     ) -> Result<(bool, Vec<DirectHello>), JsValue> {
+        let called = perf::start();
+        let span = match (&action, &incoming, publish) {
+            (TrustAction::Receive(_), _, _) => "mesh:process:trust",
+            (_, Some(_), _) => "mesh:process:message",
+            (_, None, Publish::Neighbor(_)) => "mesh:process:neighbor",
+            (_, None, _) => "mesh:process:publish",
+        };
         let this = self.clone();
         let (ok, comparisons, notify, changed) =
             with_recovery_lock(self.topic, move |lock| async move {
+                perf::measure("mesh:lock-wait", called);
+                let t = perf::start();
                 let (ok, mut acc) = update_trust_locked(
                     &lock,
                     this.topic,
@@ -654,6 +680,7 @@ impl MeshText {
                     &this.session,
                 )
                 .await?;
+                perf::measure("mesh:trust", t);
                 if this.session.strong_count() == 0 {
                     return Ok((false, Vec::new(), Vec::new(), false));
                 }
@@ -662,7 +689,10 @@ impl MeshText {
                 }
                 let mut notify = Vec::new();
                 let prev = this.sy.borrow().generation();
-                let comparisons = match this.apply_locked(&lock, acc, direct, &mut notify).await {
+                let t = perf::start();
+                let applied = this.apply_locked(&lock, acc, direct, &mut notify).await;
+                perf::measure("mesh:apply", t);
+                let comparisons = match applied {
                     Ok(cmp) => cmp,
                     Err(e) if ok => {
                         warn(&e);
@@ -694,6 +724,7 @@ impl MeshText {
                 Ok((ok, comparisons, notify, changed))
             })
             .await?;
+        perf::measure(span, called);
         mark_claimed_if_due(&self.au, self.topic);
         self.notify(notify);
         if changed {
@@ -703,6 +734,13 @@ impl MeshText {
     }
 
     pub(super) async fn retry(self: Rc<Self>) -> bool {
+        let t = perf::start();
+        let changed = self.clone().retry_untimed().await;
+        perf::measure("mesh:retry", t);
+        changed
+    }
+
+    async fn retry_untimed(self: Rc<Self>) -> bool {
         if self.session.strong_count() == 0 {
             return false;
         }
@@ -715,7 +753,9 @@ impl MeshText {
                 BTreeSet::new()
             });
         let this = self.clone();
+        let called = perf::start();
         let result = with_recovery_lock(self.topic, move |lock| async move {
+            perf::measure("mesh:retry-lock-wait", called);
             if this.session.strong_count() == 0 {
                 return Ok((Vec::new(), false, true, true));
             }
