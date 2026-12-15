@@ -2015,9 +2015,9 @@ impl GossipTreeSync {
                                 };
                                 for hello in hellos {
                                     let cmp = match hello {
-                                        DirectHello::Writer { comparison, inventory } => {
+                                        DirectHello::Writer { comparison, inventory, inventory_blocked } => {
                                             if from_host {
-                                                lane.remember_host_hello(inventory, comparison);
+                                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
                                             }
                                             comparison
                                         }

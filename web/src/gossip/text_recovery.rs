@@ -9,8 +9,17 @@ use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloC
 use std::{cell::Cell, collections::BTreeSet};
 
 pub(super) enum DirectHello {
-    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg },
+    /// `comparison` is against `inventory` less the paths we hold blocked, for anti-entropy:
+    /// one held path must not hide that a neighbour is ahead on the rest. `inventory_blocked`:
+    /// the inventory names a path we hold blocked, so it can't confirm host catch-up.
+    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg, inventory_blocked: bool },
     Reader(HelloCmp),
+}
+
+/// Whether a Hello's inventory names any of `paths`.
+fn hello_names_any(hello: &SyncMsg, paths: &BTreeSet<String>) -> bool {
+    let SyncMsg::Hello { versions, lww_versions } = hello else { return false };
+    versions.iter().map(|(path, _)| path).chain(lww_versions.iter().map(|(path, _)| path)).any(|path| paths.contains(path))
 }
 
 pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
@@ -474,15 +483,21 @@ impl MeshText {
                 }
             } else {
                 let paths = self.checked_reply_locked(lock, &msg).await?;
-                if let (Some(_), SyncMsg::Hello { versions, lww_versions }) = (direct, &msg) {
-                    let comparison = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
-                    let inventory = SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() };
-                    comparisons.push(DirectHello::Writer { comparison, inventory });
-                }
+                let inventory = match (direct, &msg) {
+                    (Some(_), SyncMsg::Hello { versions, lww_versions }) => {
+                        Some(SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() })
+                    }
+                    _ => None,
+                };
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
                 };
+                if let Some(inventory) = inventory {
+                    let comparison = self.sy.borrow().compare_hello(&msg);
+                    let inventory_blocked = hello_names_any(&inventory, &paths);
+                    comparisons.push(DirectHello::Writer { comparison, inventory, inventory_blocked });
+                }
                 self.receive(msg, &blocked, notify);
             }
         }
@@ -496,7 +511,7 @@ impl MeshText {
                 self.sy
                     .borrow()
                     .compare_hello(&msg)
-                    .filter(|_| direct.is_some() && paths.is_empty())
+                    .filter(|_| direct.is_some())
                     .and_then(|c| c.from_reader(defer))
                     .map(DirectHello::Reader),
             );
@@ -580,9 +595,9 @@ impl MeshText {
             if !self.is_current_host_hello(&inventory) || self.caught_up() {
                 return Ok(CatchUp::Pending);
             }
-            // Never confirm from a filtered Hello. Retain the last admitted host inventory
-            // only to compare it again under the publication gate once recovery releases it.
-            if !self.checked_publication_locked(&lock).await?.is_empty() {
+            // Never confirm from a filtered Hello: while the inventory names a held path, retain it
+            // only to compare it again under the publication gate once recovery releases that path.
+            if hello_names_any(&inventory, &self.checked_publication_locked(&lock).await?) {
                 return Ok(CatchUp::Held);
             }
             if !self.is_current_host_hello(&inventory) {
@@ -725,7 +740,12 @@ impl MeshText {
             }
             let remaining = this.blocked_locked(&lock).await?;
             let released = blocked.difference(&remaining).next().is_some();
-            Ok((notify, released || this.sy.borrow().generation() != prev, !remaining.is_empty()))
+            // Host catch-up waits only for held paths the host's inventory names.
+            let held = match this.host_hello.borrow().as_deref() {
+                Some(inventory) => hello_names_any(inventory, &remaining),
+                None => !remaining.is_empty(),
+            };
+            Ok((notify, released || this.sy.borrow().generation() != prev, held))
         })
         .await;
         match result {
@@ -1768,7 +1788,7 @@ mod tests {
         let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         tab.hold_lease().await;
         let mut hellos = writer_hello(tab.lane.clone()).await;
-        let Some(DirectHello::Writer { comparison: Some(_), inventory }) = hellos.pop() else {
+        let Some(DirectHello::Writer { comparison: Some(_), inventory, inventory_blocked: false }) = hellos.pop() else {
             panic!("a committed checkout can confirm the direct host digest");
         };
         let inventory = Rc::new(inventory);
@@ -1782,8 +1802,8 @@ mod tests {
             "the old comparison cannot confirm while the path is held");
 
         let mut hellos = writer_hello(tab.lane.clone()).await;
-        let Some(DirectHello::Writer { comparison: None, inventory }) = hellos.pop() else {
-            panic!("a held path must prevent host comparison");
+        let Some(DirectHello::Writer { inventory, inventory_blocked: true, .. }) = hellos.pop() else {
+            panic!("a held path the host inventory names must hold host catch-up");
         };
         assert!(inventory.path().is_none() && contains_card(&inventory), "retain the unfiltered host inventory");
         tab.lane.remember_host_hello(inventory, None);
@@ -1825,7 +1845,9 @@ mod tests {
             let acc = Accepted { apply: vec![neighbour.hello()], read_only: vec![neighbour.hello()], ..Default::default() };
             lane.apply_locked(&lock, acc, Some([22; 32]), &mut Vec::new()).await
         }).await.unwrap();
-        let [DirectHello::Writer { comparison: Some(writer), .. }, DirectHello::Reader(_)] = hellos.as_slice() else {
+        let [DirectHello::Writer { comparison: Some(writer), inventory_blocked: false, .. }, DirectHello::Reader(_)] =
+            hellos.as_slice()
+        else {
             panic!("a held card must not suppress comparing a Hello that doesn't name it");
         };
         assert!(writer.they_ahead, "anti-entropy must learn the neighbour is ahead on {OTHER}");
