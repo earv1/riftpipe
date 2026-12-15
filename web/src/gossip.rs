@@ -3081,7 +3081,7 @@ mod tests {
     /// The owner was away when b asked (the ask reached nobody), then came back (a
     /// reload): the catch-up it floods makes b ask again at once — once per
     /// catch-up — so the owner's inbox shows b with b's safety code, and the grant
-    /// lets b in. On a Restricted board ("Ask to join") and a Viewer board ("Ask to edit").
+    /// lets b in. On a Restricted board and a Viewer board (riftboard's "Ask to edit" on both).
     fn an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(mode: AccessMode, seeds: (u8, u8)) {
         let (topic_a, topic_b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
         let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), topic_a);

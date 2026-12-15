@@ -66,7 +66,9 @@ grants no access. They broadcast a **signed join request** (with a name/note so
 the admin knows who they are); the request waits on the board until an **Admin**
 comes online — the flow is fully asynchronous, no simultaneity required. The Admin
 approves with one action: sign a **grant** (with a role) and **wrap** the current
-epoch key to the newcomer, who then unwraps it and is in.
+epoch key to the newcomer, who then unwraps it and is in. The same request and the
+same grant serve a Viewer board's link-holder: one approval makes the newcomer a
+Member, who reads and writes on either board (riftboard's one "Ask to edit" button).
 
 ![Request access](../diagrams/flow_request_access.png)
 
