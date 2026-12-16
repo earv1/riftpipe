@@ -24,9 +24,9 @@ use wasm_bindgen::prelude::*;
 
 pub use riftpipe_core::rendezvous::DiscoveryMode;
 use riftpipe_core::rendezvous::{
-    bep44_signable, fingerprint, open_txt, parse_relays, publish_seq_us, relays_or_default, seal_txt, signing_seed,
-    Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS,
-    TXT_NAME, VERIFY_DELAY_MS,
+    bep44_signable, fingerprint, open_txt, parse_relays, publish_seq_us, relays_or_default, resolve_reusable, seal_txt,
+    signing_seed, Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S,
+    TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
 };
 
 /// How this page's endpoint finds its peers (set by [`set_discovery`]).
@@ -203,51 +203,60 @@ pub fn relay_backends(urls: &[String]) -> Vec<RelayBackend> {
 pub struct RelayCall {
     pub host: String,
     pub ms: u64,
-    /// `found` / `none` (a resolve), `ok` (a put), `error`, `timeout`.
+    /// `found` (a resolve), `ok` (a put), `failed` (an error, or a relay's 404: it has no packet
+    /// under the key), `timeout`.
     pub outcome: &'static str,
 }
 
-/// `host ms outcome` per call, comma-separated, after the calls' total.
+/// `host ms outcome` per call, comma-separated, after the slowest call's time: the calls run
+/// at once, so that is how long they took together.
 pub fn calls_summary(calls: &[RelayCall]) -> String {
-    let total: u64 = calls.iter().map(|c| c.ms).sum();
+    let total = calls.iter().map(|c| c.ms).max().unwrap_or(0);
     let each: Vec<String> = calls.iter().map(|c| format!("{} {} ms {}", c.host, c.ms, c.outcome)).collect();
     format!("{total} ms ({})", each.join(", "))
 }
 
-/// The union of the fresh entries in every relay's record, the newest packet
-/// timestamp (µs) stored under the board key (the next publish beats it), and
-/// what each relay call took.
-async fn resolve_with_seq(backends: &[RelayBackend], secret: &[u8; 32]) -> (Record, Option<u64>, Vec<RelayCall>) {
+/// What a resolve found: the union of the fresh entries in every relay's record, and the
+/// newest packet timestamp (µs) stored under the board key (the next publish beats it).
+#[derive(Clone, Debug, Default)]
+pub struct Resolved {
+    pub record: Record,
+    pub newest_us: Option<u64>,
+}
+
+/// Resolve the record at every relay at once (a relay that has no packet under the key can
+/// take seconds to say so), and what each relay call took.
+async fn resolve_record(backends: &[RelayBackend], secret: &[u8; 32]) -> (Resolved, Vec<RelayCall>) {
     let key = board_key(secret).public();
     let now = now_ms();
-    let mut rec = Record::default();
-    let mut newest: Option<u64> = None;
-    let mut calls = Vec::new();
-    for b in backends {
-        let t = now_ms();
+    let answers = futures_util::future::join_all(backends.iter().map(|b| async move {
         let got = timeout(BACKEND_TIMEOUT_MS as u32, b.client.resolve(key)).await;
+        (b, got, now_ms().saturating_sub(now))
+    }))
+    .await;
+    let mut out = Resolved::default();
+    let mut calls = Vec::new();
+    for (b, got, ms) in answers {
         let outcome = match &got {
             Some(Ok(_)) => "found",
-            // The relay answers 404 when it has no packet under the key (the status shows only in Debug).
-            Some(Err(e)) if format!("{e:?}").contains("404") => "none",
-            Some(Err(_)) => "error",
+            Some(Err(_)) => "failed",
             None => "timeout",
         };
-        calls.push(RelayCall { host: b.host.clone(), ms: now_ms().saturating_sub(t), outcome });
+        calls.push(RelayCall { host: b.host.clone(), ms, outcome });
         if let Some(Ok(p)) = got {
-            newest = newest.max(Some(p.timestamp().as_micros()));
+            out.newest_us = out.newest_us.max(Some(p.timestamp().as_micros()));
             if let Some(mut r) = open_packet(secret, &p) {
                 r.retain_fresh(now);
-                rec.union(r);
+                out.record.union(r);
             }
         }
     }
-    (rec, newest, calls)
+    (out, calls)
 }
 
 /// The union of the fresh entries in every relay's record (empty if none has one).
 pub async fn resolve_once(backends: &[RelayBackend], secret: &[u8; 32]) -> Record {
-    resolve_with_seq(backends, secret).await.0
+    resolve_record(backends, secret).await.0.record
 }
 
 /// Sign the sealed `txt` under the board key with sequence number
@@ -278,6 +287,8 @@ pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64
 pub struct PublishReport {
     pub accepted: usize,
     pub listed: usize,
+    /// How old the resolve it merged was, when it reused one instead of resolving first.
+    pub reused_resolve_ms: Option<u64>,
     pub resolve: Vec<RelayCall>,
     pub put: Vec<RelayCall>,
     /// When (`now_ms`) the first relay accepted the packet: a resolver can find it from then.
@@ -289,7 +300,11 @@ pub struct PublishReport {
 impl PublishReport {
     /// `resolve …; put …[; verify … ms]` for the timing log line.
     pub fn timing(&self) -> String {
-        let mut out = format!("resolve {}; put {}", calls_summary(&self.resolve), calls_summary(&self.put));
+        let resolve = match self.reused_resolve_ms {
+            Some(age) => format!("reused one {age} ms old"),
+            None => calls_summary(&self.resolve),
+        };
+        let mut out = format!("resolve {resolve}; put {}", calls_summary(&self.put));
         if let Some(ms) = self.verify_ms {
             out.push_str(&format!("; verify {ms} ms"));
         }
@@ -297,38 +312,59 @@ impl PublishReport {
     }
 }
 
-/// Resolve, put `me` first, seal, sign, and PUT to every relay. `Err` (with the
-/// timing so far) if none accepted.
+/// Resolve (or merge `fresh`, a resolve made at the given time that is still
+/// [`resolve_reusable`]), put `me` first, seal, sign, and PUT to every relay at once.
+/// `Err` (with the timing so far) if none accepted.
 pub async fn publish_once(
     backends: &[RelayBackend],
     secret: &[u8; 32],
     me: &EndpointAddr,
+    fresh: Option<(u64, Resolved)>,
 ) -> Result<PublishReport, String> {
-    let (mut rec, newest, resolve) = resolve_with_seq(backends, secret).await;
-    let mut report = PublishReport { resolve, ..PublishReport::default() };
+    let mut report = PublishReport::default();
+    let resolved = match fresh.filter(|(at, _)| resolve_reusable(*at, now_ms())) {
+        Some((at, resolved)) => {
+            report.reused_resolve_ms = Some(now_ms().saturating_sub(at));
+            resolved
+        }
+        None => {
+            let (resolved, calls) = resolve_record(backends, secret).await;
+            report.resolve = calls;
+            resolved
+        }
+    };
+    let Resolved { record: mut rec, newest_us } = resolved;
     let now = now_ms();
     rec.upsert(entry_of(me, now), now);
     let txt = seal_txt(secret, &rec).map_err(|e| e.to_string())?;
-    let packet = sign_record(secret, &txt, newest)?;
+    let packet = sign_record(secret, &txt, newest_us)?;
+    let t = now_ms();
+    let puts = futures_util::future::join_all(backends.iter().map(|b| {
+        let packet = &packet;
+        async move {
+            let got = timeout(BACKEND_TIMEOUT_MS as u32, b.client.publish(packet)).await;
+            (b, got, now_ms())
+        }
+    }))
+    .await;
     let mut last_err = String::from("no backends");
-    for b in backends {
-        let t = now_ms();
-        let outcome = match timeout(BACKEND_TIMEOUT_MS as u32, b.client.publish(&packet)).await {
+    for (b, got, done_at) in puts {
+        let outcome = match got {
             Some(Ok(())) => {
                 report.accepted += 1;
-                report.first_accepted_at.get_or_insert_with(now_ms);
+                report.first_accepted_at = Some(report.first_accepted_at.map_or(done_at, |f| f.min(done_at)));
                 "ok"
             }
             Some(Err(e)) => {
                 last_err = e.to_string();
-                "error"
+                "failed"
             }
             None => {
                 last_err = "pkarr relay timed out".into();
                 "timeout"
             }
         };
-        report.put.push(RelayCall { host: b.host.clone(), ms: now_ms().saturating_sub(t), outcome });
+        report.put.push(RelayCall { host: b.host.clone(), ms: done_at.saturating_sub(t), outcome });
     }
     if report.accepted == 0 {
         return Err(format!("{last_err} ({})", report.timing()));
@@ -496,6 +532,8 @@ impl Rendezvous {
             let mut addressed_at: Option<u64> = None;
             let mut first_publish = true;
             let mut first_resolve = true;
+            // The last resolve and when it began: a publish soon after merges it instead of resolving first.
+            let mut last_resolve: Option<(u64, Resolved)> = None;
             let mut sched = PublishSchedule::new(now_ms(), (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64);
             let mut gate = kind.gate();
             // An owner lists itself in a new invite's channel record before anything else, so a
@@ -529,7 +567,9 @@ impl Rendezvous {
                         if !gate.allow(now_ms()) {
                             continue;
                         }
-                        let (rec, _, calls) = resolve_with_seq(&clients, &secret).await;
+                        let resolve_at = now_ms();
+                        let (resolved, calls) = resolve_record(&clients, &secret).await;
+                        let rec = &resolved.record;
                         if std::mem::take(&mut first_resolve) {
                             info(&format!("[rendezvous] {record} first resolve ({}): {}", page_time(), calls_summary(&calls)));
                         }
@@ -561,6 +601,7 @@ impl Rendezvous {
                                 warn(&format!("[rendezvous] join_peers failed: {e}"));
                             }
                         }
+                        last_resolve = Some((resolve_at, resolved));
                     }
                     Wake::Tick => {
                         if gate.retry_due(now_ms()) {
@@ -578,7 +619,7 @@ impl Rendezvous {
                             continue;
                         }
                         let publish_at = now_ms();
-                        let published = publish_once(&clients, &secret, &addr).await;
+                        let published = publish_once(&clients, &secret, &addr, last_resolve.take()).await;
                         // Logged before the verify: a requester can find us from the first accept on.
                         if std::mem::take(&mut first_publish) {
                             info(&first_publish_timing(
@@ -688,29 +729,46 @@ mod tests {
         RelayCall { host: host.into(), ms, outcome }
     }
 
-    /// The first publish's timing line splits resolve from put, per relay, with times from the task's start.
+    /// The first publish's timing line splits resolve from put, per relay, with times from the task's start;
+    /// calls run at once, so each phase takes as long as its slowest call.
     #[wasm_bindgen_test]
     fn first_publish_timing_splits_resolve_from_put() {
         let report = PublishReport {
-            accepted: 2,
+            accepted: 1,
             listed: 1,
-            resolve: vec![call("pkarr.pubky.app", 1800, "none"), call("relay.pkarr.org", 600, "timeout")],
-            put: vec![call("pkarr.pubky.app", 7000, "ok"), call("relay.pkarr.org", 400, "error")],
+            resolve: vec![call("pkarr.pubky.app", 1800, "failed"), call("relay.pkarr.org", 600, "timeout")],
+            put: vec![call("pkarr.pubky.app", 7000, "ok"), call("relay.pkarr.org", 400, "failed")],
             first_accepted_at: Some(1_000 + 11_400),
             verify_ms: Some(900),
+            ..PublishReport::default()
         };
         let line = first_publish_timing("invite channel record", 1_000, 1_000 + 2_000, 1_000 + 2_600, Some(&report));
         assert!(line.starts_with("[rendezvous] invite channel record first publish (page +"), "{line}");
         assert!(line.contains("address after 2000 ms, publish began after 2600 ms, first relay accepted after 11400 ms"), "{line}");
         assert!(
             line.ends_with(
-                "resolve 2400 ms (pkarr.pubky.app 1800 ms none, relay.pkarr.org 600 ms timeout); \
-                 put 7400 ms (pkarr.pubky.app 7000 ms ok, relay.pkarr.org 400 ms error); verify 900 ms"
+                "resolve 1800 ms (pkarr.pubky.app 1800 ms failed, relay.pkarr.org 600 ms timeout); \
+                 put 7000 ms (pkarr.pubky.app 7000 ms ok, relay.pkarr.org 400 ms failed); verify 900 ms"
             ),
             "{line}"
         );
         let failed = first_publish_timing("board record", 0, 0, 5, None);
         assert!(failed.ends_with("publish began after 5 ms; it failed (the warning has its timing)"), "{failed}");
+    }
+
+    /// A publish that merged the record task's last resolve says how old it was instead of listing resolve calls.
+    #[wasm_bindgen_test]
+    fn publish_timing_names_a_reused_resolve() {
+        let report = PublishReport {
+            accepted: 2,
+            reused_resolve_ms: Some(3_200),
+            put: vec![call("pkarr.pubky.app", 500, "ok"), call("relay.pkarr.org", 700, "ok")],
+            ..PublishReport::default()
+        };
+        assert_eq!(
+            report.timing(),
+            "resolve reused one 3200 ms old; put 700 ms (pkarr.pubky.app 500 ms ok, relay.pkarr.org 700 ms ok)"
+        );
     }
 
     #[wasm_bindgen_test]
