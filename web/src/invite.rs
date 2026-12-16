@@ -4,12 +4,13 @@
 //! **Owner side.** While a board is open ([`listen`], started by `irohConnect`, stopped
 //! with the session), the page reads the board's invite records (`invites/*.rec`) and
 //! sits on the channel of each one that hasn't expired, listing itself in the channel's
-//! record. `createInvite()` hands out an invite (this device's live one while it has 12 h
-//! left, else a new one it records), `boardInvites()` lists the live ones and
-//! `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
+//! record. `draftInvite()` makes a fresh, unrecorded invite (the Share dialog shows it), `activateInvite()`
+//! records it when it's copied, `createInvite()` does both at once (a card's Copy link), `boardInvites()` lists
+//! the live ones and `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
 //! them (only on a device that may answer: an Admin of a claimed board, anyone on an open
 //! one) and `answerInviteRequest()` approves (grant + board link sealed to the requester)
-//! or denies. A request on a revoked or expired invite is answered so at once.
+//! or denies. A request on a revoked or expired invite is answered so at once. It also deletes invite records a
+//! day past their expiry (hourly, on a device that may answer invites).
 //!
 //! **Requester side.** `requestInvite(link, name)` joins the invite's channel, sends the
 //! request and keeps re-sending it while the page is open; `inviteState()` reports
@@ -25,7 +26,7 @@ use futures_util::{FutureExt, StreamExt};
 use iroh_gossip::{Event, GossipSender};
 use riftpipe_core::crypto::MeshCipher;
 use riftpipe_core::invite::{
-    board_id_of, record_path, reusable_invite, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
+    board_id_of, record_path, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
     InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Offered, Verdict, INVITES_DIR, INVITE_TTL_MS,
 };
 use wasm_bindgen::prelude::*;
@@ -36,6 +37,10 @@ const TICK_MS: u32 = 1_000;
 /// How often the owner side re-reads the board's invite records (a peer may have made or
 /// revoked one).
 const RECORDS_EVERY_MS: u64 = 5_000;
+/// How often an owner device deletes the board's long-expired invite records ([`InviteRecord::prunable`]).
+const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
+/// Most records one prune pass deletes.
+const PRUNE_MAX: usize = 100;
 
 thread_local! {
     static OWNER: RefCell<Option<Owner>> = const { RefCell::new(None) };
@@ -133,6 +138,32 @@ async fn read_records(topic: [u8; 32], board: &BoardId) -> HashMap<InviteId, Inv
     out
 }
 
+/// Delete the board's invite records that are [`prunable`](InviteRecord::prunable) (any decodable one for this
+/// board, honored or not), at most [`PRUNE_MAX`]. Only on a device that may answer invites and write the board.
+/// Returns how many went.
+async fn prune_records(topic: [u8; 32], board: &BoardId) -> usize {
+    if !crate::gossip::active_may_answer_invite(topic, None) || !crate::gossip::active_may_make_invite(topic) {
+        return 0;
+    }
+    let now = now_ms();
+    let mut pruned = 0;
+    for name in crate::opfs::list_path(INVITES_DIR).await {
+        if pruned >= PRUNE_MAX || crate::opfs::active_board() != topic {
+            break;
+        }
+        if !name.ends_with(".rec") {
+            continue;
+        }
+        let path = format!("{INVITES_DIR}/{name}");
+        let Ok(Some(text)) = crate::file::read_file(path.clone()).await else { continue };
+        let Some(rec) = InviteRecord::decode(&text) else { continue };
+        if rec.link.board == *board && rec.prunable(now) && crate::opfs::active_board() == topic && matches!(crate::file::delete_file(path).await, Ok(true)) {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
 /// Start listening on the open board's invites (`secret`, gossip `topic`), replacing any
 /// listener for another board.
 pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [u8; 32]) {
@@ -150,6 +181,7 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
             let mut stop = stop_rx.fuse();
             let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS).fuse();
             let mut last_read: Option<u64> = None;
+            let mut last_prune: Option<u64> = None;
             loop {
                 let reread = futures_util::select! {
                     _ = stop => break,
@@ -176,6 +208,13 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
                             )
                             .into(),
                         );
+                    }
+                    if last_prune.is_none_or(|t| now.saturating_sub(t) >= PRUNE_EVERY_MS) {
+                        last_prune = Some(now);
+                        let pruned = prune_records(topic, &board).await;
+                        if pruned > 0 {
+                            web_sys::console::info_1(&format!("[invite] pruned {pruned} expired invite record(s)").into());
+                        }
                     }
                 }
                 let ended = {
@@ -320,6 +359,9 @@ fn owner_handle() -> Option<OwnerHandle> {
 
 /// Write invite record `rec` to the board and take it in at once.
 async fn save_record(topic: [u8; 32], rec: InviteRecord, records: &Rc<RefCell<HashMap<InviteId, InviteRecord>>>, wake: &futures_channel::mpsc::UnboundedSender<()>) -> Result<(), JsValue> {
+    if crate::opfs::active_board() != topic {
+        return Err(JsValue::from_str("the board changed while this invite was being recorded"));
+    }
     crate::file::write_file(record_path(&rec.link.id()), rec.encode()).await?;
     if crate::opfs::active_board() == topic {
         records.borrow_mut().insert(rec.link.id(), rec);
@@ -336,44 +378,99 @@ pub fn board_id_of_topic(topic_hex: String) -> Option<String> {
 }
 
 /// What invite link `link` (a URL ending in `#inv1.…`, or the fragment alone) names, as
-/// JSON `{"board": <32 hex>, "expiresMs": <ms>}`; `null` if it isn't an invite link (an
+/// JSON `{"id", "board", "expiresMs"}` (`id`: 32 hex); `null` if it isn't an invite link (an
 /// old link carries the board's ticket instead).
 #[wasm_bindgen(js_name = parseInviteLink)]
 pub fn parse_invite_link(link: String) -> Option<String> {
     let l = InviteLink::parse(&link)?;
-    Some(serde_json::json!({ "board": hex(&l.board), "expiresMs": l.expires_ms }).to_string())
+    Some(serde_json::json!({ "id": hex(&l.id()), "board": hex(&l.board), "expiresMs": l.expires_ms }).to_string())
 }
 
-/// An invite to the open board, as the fragment an invite link carries (`inv1.…`): this
-/// device's live invite while it has at least 12 hours left, else a new one, recorded on
-/// the board. `ttl_ms` (tests) makes a new one that lasts that long. Rejects when this
-/// device can't write the board (where invites are recorded).
-#[wasm_bindgen(js_name = createInvite)]
-pub async fn create_invite(ttl_ms: Option<f64>) -> Result<String, JsValue> {
+/// A new invite to the open board, as the fragment an invite link carries (`inv1.…`), recorded nowhere: it works
+/// only once [`activate_invite`] records it, so a link nobody copied never reaches the board. Throws when the
+/// board isn't open or this device can't write it (where invites are recorded).
+#[wasm_bindgen(js_name = draftInvite)]
+pub fn draft_invite() -> Result<String, JsValue> {
+    let (topic, board, _, _) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
+    if !crate::gossip::active_may_make_invite(topic) {
+        return Err(JsValue::from_str("this device can't invite people to the board"));
+    }
+    Ok(InviteLink::generate(board, now_ms(), INVITE_TTL_MS).encode())
+}
+
+/// Activate invite `fragment` (a [`draft_invite`] result, or a URL ending in it): record it on the board, signed by
+/// this device and labelled with what it opens (`target`, app-defined, e.g. a card id; none = the board), a
+/// `title` and this device's name `by_name`. Resolves to its id (32 hex) once the record is stored here, so the
+/// link works before it's handed out. An invite already recorded resolves at once and records nothing. Rejects,
+/// recording nothing, when it isn't an invite link, names another board, has expired or was revoked, this device
+/// can't write the board, or the write fails.
+#[wasm_bindgen(js_name = activateInvite)]
+pub async fn activate_invite(fragment: String, target: Option<String>, title: Option<String>, by_name: Option<String>) -> Result<String, JsValue> {
     let (topic, board, records, wake) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
     if !crate::gossip::active_may_make_invite(topic) {
         return Err(JsValue::from_str("this device can't invite people to the board"));
     }
-    let me = crate::tree_sync::load_or_create_device();
-    let now = now_ms();
-    if ttl_ms.is_none() {
-        let fresh = read_records(topic, &board).await;
-        if let Some(link) = reusable_invite(fresh.values(), &me.id(), &board, now) {
-            return Ok(link.encode());
-        }
+    let link = InviteLink::parse(&fragment).ok_or_else(|| JsValue::from_str("not an invite link"))?;
+    if link.board != board {
+        return Err(JsValue::from_str("that invite is for another board"));
     }
+    let now = now_ms();
+    let id = link.id();
+    let known = records.borrow().get(&id).map(|r| r.status(now));
+    match known {
+        Some(InviteStatus::Live) => return Ok(hex(&id)),
+        Some(InviteStatus::Revoked) => return Err(JsValue::from_str("that invite was revoked")),
+        Some(InviteStatus::Expired) => return Err(JsValue::from_str("that invite has expired")),
+        None if link.expired(now) => return Err(JsValue::from_str("that invite has expired")),
+        None => {}
+    }
+    // Recorded but not re-read yet (another tab, a moment ago): trust it only once it still verifies and is live.
+    let existing = crate::file::read_file(record_path(&id)).await;
+    if crate::opfs::active_board() != topic {
+        return Err(JsValue::from_str("the board changed while this invite was being recorded"));
+    }
+    if let Ok(Some(text)) = existing {
+        if let Some(rec) = InviteRecord::decode(&text) {
+            let revoker = rec.revoked.as_ref().map(|r| r.by);
+            if rec.link.id() == id && rec.verify(&board) && crate::gossip::active_honors_invite(topic, rec.by, revoker) {
+                match rec.status(now) {
+                    InviteStatus::Live => {
+                        let _ = wake.unbounded_send(());
+                        return Ok(hex(&id));
+                    }
+                    InviteStatus::Revoked => return Err(JsValue::from_str("that invite was revoked")),
+                    InviteStatus::Expired => return Err(JsValue::from_str("that invite has expired")),
+                }
+            }
+        }
+        // Undecodable, or not honored for this board: fall through and overwrite it with a fresh record.
+    }
+    let me = crate::tree_sync::load_or_create_device();
+    let rec = InviteRecord::create(&me, link, now).with_label(&me, target.as_deref(), title.as_deref().unwrap_or(""), by_name.as_deref().unwrap_or(""));
+    save_record(topic, rec, &records, &wake).await?;
+    crate::events::log("auth.invite.create", serde_json::json!({ "invite": hex(&id), "expiresMs": link.expires_ms }));
+    notify();
+    Ok(hex(&id))
+}
+
+/// A new invite to the open board, recorded at once, as its fragment (`inv1.…`): a card's Copy link, which
+/// copies straight away. `ttl_ms` (tests) makes it last that long instead of 24 h; `target`, `title`, `by_name`
+/// label it as [`activate_invite`] does. Rejects as [`activate_invite`] does.
+#[wasm_bindgen(js_name = createInvite)]
+pub async fn create_invite(ttl_ms: Option<f64>, target: Option<String>, title: Option<String>, by_name: Option<String>) -> Result<String, JsValue> {
+    let (_, board, _, _) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
     let ttl = ttl_ms.map_or(INVITE_TTL_MS, |t| t.max(0.0) as u64);
-    let link = InviteLink::generate(board, now, ttl);
-    save_record(topic, InviteRecord::create(&me, link, now), &records, &wake).await?;
-    crate::events::log("auth.invite.create", serde_json::json!({ "invite": hex(&link.id()), "expiresMs": link.expires_ms }));
+    let link = InviteLink::generate(board, now_ms(), ttl);
+    activate_invite(link.encode(), target, title, by_name).await?;
     Ok(link.encode())
 }
 
 /// The open board's live invites, newest first, as a JSON array of
-/// `{"id", "by", "mine", "createdMs", "expiresMs"}` (`by`: the maker's device id).
+/// `{"id", "by", "byName", "mine", "mayRevoke", "createdMs", "expiresMs", "target", "title"}`
+/// (`target` null for the board; `title`/`byName` "" when unlabelled).
 #[wasm_bindgen(js_name = boardInvites)]
 pub fn board_invites() -> String {
-    let Some((_, _, records, _)) = owner_handle() else { return "[]".into() };
+    let Some((topic, _, records, _)) = owner_handle() else { return "[]".into() };
     let me = crate::tree_sync::load_or_create_device().id();
     let now = now_ms();
     let records = records.borrow();
@@ -382,12 +479,17 @@ pub fn board_invites() -> String {
     let items: Vec<serde_json::Value> = live
         .into_iter()
         .map(|r| {
+            let label = r.valid_label();
             serde_json::json!({
                 "id": hex(&r.link.id()),
                 "by": hex(&r.by),
+                "byName": label.map_or("", |l| l.by_name.as_str()),
                 "mine": r.by == me,
+                "mayRevoke": crate::gossip::active_honors_invite(topic, r.by, Some(me)),
                 "createdMs": r.created_ms,
                 "expiresMs": r.link.expires_ms,
+                "target": label.and_then(|l| l.target.clone()),
+                "title": label.map_or("", |l| l.title.as_str()),
             })
         })
         .collect();
@@ -659,5 +761,31 @@ pub fn invite_state() -> String {
 pub fn cancel_invite_request() {
     if ASKER.with(|a| a.borrow_mut().take()).is_some() {
         notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    /// save_record declines to write once the active board changed since the caller last checked, so a board
+    /// switch mid-activation never writes another board's invite file.
+    #[wasm_bindgen_test]
+    async fn save_record_declines_once_the_board_changed() {
+        let a: [u8; 32] = riftpipe_core::crypto::generate_secret();
+        let b: [u8; 32] = riftpipe_core::crypto::generate_secret();
+        let board_a = board_id_of(&a);
+        crate::opfs::set_active_board(a);
+        let me = crate::tree_sync::load_or_create_device();
+        let link = InviteLink::generate(board_a, now_ms(), INVITE_TTL_MS);
+        let id = link.id();
+        let rec = InviteRecord::create(&me, link, now_ms());
+        crate::opfs::set_active_board(b); // switched away before save_record runs
+        let records = Rc::new(RefCell::new(HashMap::new()));
+        let (wake, _rx) = futures_channel::mpsc::unbounded();
+        assert!(save_record(a, rec, &records, &wake).await.is_err(), "should reject a board that's no longer active");
+        crate::opfs::set_active_board(a);
+        assert!(crate::file::read_file(record_path(&id)).await.unwrap().is_none(), "no record written for the old board");
     }
 }

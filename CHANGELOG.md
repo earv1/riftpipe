@@ -6,6 +6,21 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-16
+
+### Changed
+- Browser invite links: every link is a new invite (riftpipe/tk_828c437d). `createInvite()` no longer reuses this
+  device's live invite. `draftInvite()` makes an unrecorded invite and `activateInvite(fragment, target, title,
+  byName)` records it when the link is copied, resolving once the record is stored. `createInvite(ttlMs, target,
+  title, byName)` does both. `boardInvites()` adds `target`, `title`, `byName` and `mayRevoke`, and
+  `parseInviteLink()` adds `id`.
+- Invite records carry an optional label signed by their maker (what the link opens, a title, the maker's
+  name), APPENDED to the record: older devices skip it. No protocol bump.
+- Owner devices delete invite records a day past their expiry (`INVITE_PRUNE_GRACE_MS`).
+
+### Removed
+- `INVITE_REUSE_MIN_LEFT_MS` and `reusable_invite`.
+
 ## [0.1.11] - 2026-12-16
 
 ### Fixed
