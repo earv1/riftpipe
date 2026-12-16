@@ -1023,6 +1023,10 @@ impl Auth {
 
 const SAVE_AUTH_ERROR: &str = "Unable to save board access. Check browser storage and retry.";
 const SAVE_REVOKE_ERROR: &str = "Unable to save removal. Check browser storage and retry.";
+/// `lockBoard()` (and a passkey claim) on a board this session joined by a link, before it
+/// has caught up with the link's host (see `MeshText::claim_waits_for_host`).
+const CLAIM_SYNCING_ERROR: &str =
+    "Board still syncing: a device that joined by a link can claim the board once it has caught up with the link's host.";
 
 fn storage_error(message: &str) -> JsValue { JsValue::from_str(message) }
 
@@ -1984,7 +1988,7 @@ impl GossipTreeSync {
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths, bootstrap.is_some()));
         let (recovery_tx, recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();
@@ -2687,6 +2691,15 @@ async fn active_trust(session: Weak<()>, action: TrustAction) -> Result<bool, Js
     let captured = GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| session.ptr_eq(&Rc::downgrade(&bs.session)))
         .map(|bs| bs.text.clone()));
     let Some(text) = captured else { return Ok(false) };
+    lane_trust(text, action).await
+}
+
+/// Take a local trust action on the session's lane. A claim on a board this session joined by a
+/// link is refused with [`CLAIM_SYNCING_ERROR`] until it has caught up with the link's host.
+async fn lane_trust(text: Rc<MeshText>, action: TrustAction) -> Result<bool, JsValue> {
+    if matches!(action, TrustAction::Claim | TrustAction::ClaimPasskey(_)) && text.claim_waits_for_host() {
+        return Err(JsValue::from_str(CLAIM_SYNCING_ERROR));
+    }
     let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
     text.process(action, None, None, Publish::None).await.map(|(ok, _)| ok).map_err(|e| {
         web_sys::console::warn_1(&e);
@@ -2701,6 +2714,13 @@ pub(crate) async fn try_produce_text(topic: [u8; 32], path: String, input: TextI
 
 pub(crate) async fn active_lock() -> Result<bool, JsValue> {
     active_trust(active_session(), TrustAction::Claim).await
+}
+
+/// `Err(`[`CLAIM_SYNCING_ERROR`]`)` while a claim on the active board must wait for the link's
+/// host — checked before a passkey claim prompts for a passkey.
+pub(crate) fn active_claim_ready() -> Result<(), JsValue> {
+    let waits = GOSSIP.with(|c| c.borrow().as_ref().is_some_and(|bs| bs.text.claim_waits_for_host()));
+    if waits { Err(JsValue::from_str(CLAIM_SYNCING_ERROR)) } else { Ok(()) }
 }
 
 pub(crate) async fn active_grant(device: [u8; 32]) -> Result<bool, JsValue> {
@@ -2943,6 +2963,7 @@ mod tests {
             Out { q: Rc::new(RefCell::new(OutQueue::new())), wake },
             Rc::new(|_| {}),
             SessionRebirths::default(),
+            false,
         ))
     }
 
@@ -3210,6 +3231,78 @@ mod tests {
             deliver(&g, o);
         }
         assert!(m.authorized() && m.can_read(), "m is a wrapped member");
+    }
+
+    /// Deliver every message `acc` wants broadcast to `to` as a browser session takes it in:
+    /// trust entries through the IDB-authoritative trust path (`update_trust_locked`), the rest
+    /// through `Auth::accept`.
+    async fn hear(topic: [u8; 32], to: &Rc<RefCell<Auth>>, session: &Rc<()>, acc: &Accepted) {
+        let sy = Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new("hear")));
+        for m in &acc.send {
+            match dup(m) {
+                MeshMsg::Trust(e) => {
+                    trust_action(topic, to.clone(), sy.clone(), Rc::downgrade(session), TrustAction::Receive(e))
+                        .await
+                        .expect("trust saved");
+                }
+                other => {
+                    to.borrow_mut().accept(other);
+                }
+            }
+        }
+    }
+
+    /// A stray claim splits a third device that hears it first (tk_b5b0eccc). Owner A claims
+    /// the board; B, a link-holder that hasn't heard A's claim yet, claims it too (a Claim
+    /// click before catch-up). A board has one genesis and the first one a device applies wins,
+    /// so C, hearing B's claim before A's, follows B for good: A's approval of C, A's epoch and
+    /// A's content never land there, and a reload keeps B. D, hearing A's claim first, is on
+    /// A's board.
+    #[wasm_bindgen_test]
+    async fn a_stray_claim_heard_first_splits_a_third_device() {
+        use riftpipe_core::crypto::generate_secret;
+        let mut a = Auth::load(DeviceKey::from_seed(&[111; 32]), generate_secret());
+        let mut b = Auth::load(DeviceKey::from_seed(&[112; 32]), generate_secret());
+        let a_claim = a.lock_as_author().expect("A claims");
+        let b_claim = b.lock_as_author().expect("B claims before it has heard A's claim");
+        deliver(&b_claim, &mut a);
+        deliver(&a_claim, &mut b);
+        assert_eq!(a.trust.founder(), Some(a.my_id()), "A ignores B's genesis");
+        assert_eq!(b.trust.founder(), Some(b.my_id()), "B ignores A's: it forked itself off");
+
+        let session = Rc::new(());
+        let (c_seed, c_topic) = ([113; 32], generate_secret());
+        let c = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&c_seed), c_topic, false).await.unwrap()));
+        hear(c_topic, &c, &session, &b_claim).await;
+        hear(c_topic, &c, &session, &a_claim).await;
+        assert_eq!(c.borrow().trust.founder(), Some(b.my_id()), "C follows the claim it heard first: B's");
+
+        let ask = c.borrow_mut().request_access("").expect("C asks to edit");
+        a.accept(dup(&ask));
+        let c_id = c.borrow().my_id();
+        let approved = a.make_grant(c_id).expect("the owner approves C");
+        hear(c_topic, &c, &session, &approved).await;
+        assert!(!c.borrow().authorized() && !c.borrow().can_read(), "A isn't an Admin on C: its grant and wrap don't apply");
+        let owners_write = a.sign(lww("owner")).expect("A writes");
+        assert!(c.borrow_mut().accept(owners_write).apply.is_empty(), "A's content never opens on C");
+        let reloaded = Auth::load_authoritative(DeviceKey::from_seed(&c_seed), c_topic, true).await.unwrap();
+        assert_eq!(reloaded.trust.founder(), Some(b.my_id()), "a reload keeps the split");
+
+        b.accept(ask);
+        let strays = b.make_grant(c_id).expect("the stray claimer approves C");
+        hear(c_topic, &c, &session, &strays).await;
+        assert!(c.borrow().authorized() && c.borrow().can_read(), "C is a member of B's fork");
+
+        let (d_seed, d_topic) = ([114; 32], generate_secret());
+        let d = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&d_seed), d_topic, false).await.unwrap()));
+        hear(d_topic, &d, &session, &a_claim).await;
+        hear(d_topic, &d, &session, &b_claim).await;
+        assert_eq!(d.borrow().trust.founder(), Some(a.my_id()), "D heard A's claim first and stays on A's board");
+        a.accept(d.borrow_mut().request_access("").expect("D asks to edit"));
+        let d_id = d.borrow().my_id();
+        hear(d_topic, &d, &session, &a.make_grant(d_id).expect("the owner approves D")).await;
+        let owners_write = a.sign(lww("owner")).expect("A writes");
+        assert_eq!(d.borrow_mut().accept(owners_write).apply.len(), 1, "A's content opens on D");
     }
 
     /// Anyone-with-link Viewer: a link-holder reads the owner's unsealed signed
