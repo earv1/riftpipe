@@ -978,6 +978,7 @@ mod tests {
     use crate::recovery::{stop_after, TextBarrier};
     use riftpipe_core::{
         crypto::generate_secret,
+        epoch::AccessMode,
         sync::{DurableKind, MeshAssembler, Syncer},
         text::EgWalkerText,
     };
@@ -2324,30 +2325,22 @@ mod tests {
     }
 
     /// Deliver `messages`, sent straight to `tab` by peer `from`, as the receive loop does: an
-    /// `AuthComplete` naming its sender is noted in `auth_complete`; the rest go through the lane,
-    /// and their Hellos count for catch-up when `from` is a [`CatchUpSource`] (the link's host
-    /// being `host`). Then give a confirmation the time it needs.
-    async fn hear_from(
-        tab: &Tab,
-        from: [u8; 32],
-        host: [u8; 32],
-        messages: Vec<MeshMsg>,
-        auth_complete: &mut std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
-    ) {
+    /// `AuthComplete` is noted in `auth_completes`; the rest go through the lane, and their Hellos
+    /// count for catch-up when `from` is a [`CatchUpSource`] (the link's host being `host`). Then
+    /// give a confirmation the time it needs.
+    async fn hear_from(tab: &Tab, from: [u8; 32], host: [u8; 32], messages: Vec<MeshMsg>, auth_completes: &mut AuthCompletes) {
         let (mut ae, mut results) = (AntiEntropy::new(0, 1), LaneResults::default());
         for message in messages {
             let (action, incoming) = match message {
                 MeshMsg::AuthComplete { id, founder } => {
-                    if id == from {
-                        auth_complete.insert(id, founder);
-                    }
+                    auth_completes.note(from, true, tab.lane.my_id, id, founder);
                     continue;
                 }
                 MeshMsg::Version { .. } | MeshMsg::Presence { .. } | MeshMsg::Chunk { .. } => continue,
                 MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                 other => (TrustAction::Refresh, Some(other)),
             };
-            let catch_up = CatchUpSource::of(from, true, Some(host), auth_complete);
+            let catch_up = CatchUpSource::of(from, true, Some(host), auth_completes);
             let result = tab.lane.clone().process(action, incoming, Some(from), Publish::None).await;
             results.settle(&tab.lane, &mut ae, 0, LaneTag::Message { from, catch_up }, result.map(|(_, hellos)| hellos).map_err(|_| ()));
         }
@@ -2368,13 +2361,13 @@ mod tests {
     async fn a_joined_session_claims_once_caught_up_with_a_member_holding_the_auth_log() {
         let (host, member, stray) = ([40; 32], [41; 32], [42; 32]);
         let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
-        let mut auth_complete = Default::default();
+        let mut auth_completes = AuthCompletes::default();
 
         let never_caught_up = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("stray"), true);
         assert!(!never_caught_up.lane.holds_full_auth_log());
         let catchup = neighbor_catchup_of(&never_caught_up, stray).await;
         assert!(!catchup.iter().any(|m| matches!(m, MeshMsg::AuthComplete { .. })), "it never says it holds the auth log");
-        hear_from(&joined, stray, host, catchup, &mut auth_complete).await;
+        hear_from(&joined, stray, host, catchup, &mut auth_completes).await;
         assert!(!joined.lane.caught_up(), "only a never-caught-up joiner is online: still waiting");
         let refused = lane_trust(joined.lane.clone(), TrustAction::Claim).await;
         assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
@@ -2386,7 +2379,7 @@ mod tests {
         let complete = catchup.iter().position(|m| matches!(m, MeshMsg::AuthComplete { id, founder: None } if *id == member));
         let hello = catchup.iter().position(|m| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. })));
         assert!(complete.is_some() && complete < hello, "it says so ahead of its Hello: {complete:?} {hello:?}");
-        hear_from(&joined, member, host, catchup, &mut auth_complete).await;
+        hear_from(&joined, member, host, catchup, &mut auth_completes).await;
         assert!(joined.lane.caught_up(), "caught up with a member that holds the auth log");
         assert!(!joined.lane.claim_waits_for_catch_up());
         assert!(lane_trust(joined.lane.clone(), TrustAction::Claim).await.unwrap(), "an open board: it claims");
@@ -2426,15 +2419,70 @@ mod tests {
         assert!(!claimed.counts(stray), "we follow another claim: its Hellos say nothing about ours");
         assert!(CatchUpSource::Host.counts(None), "the link's host counts as before");
 
-        let mut auth_complete = std::collections::BTreeMap::new();
-        let (host, member) = (Some([60; 32]), [61; 32]);
-        assert_eq!(CatchUpSource::of(member, true, host, &auth_complete), None, "no AuthComplete, not the host");
-        assert_eq!(CatchUpSource::of([60; 32], true, host, &auth_complete), Some(CatchUpSource::Host));
-        assert_eq!(CatchUpSource::of([60; 32], false, host, &auth_complete), None, "relayed: not from the host itself");
-        auth_complete.insert(member, owner);
-        assert_eq!(CatchUpSource::of(member, true, host, &auth_complete), Some(claimed));
-        assert_eq!(CatchUpSource::of(member, false, host, &auth_complete), None, "relayed: not from the member itself");
-        assert_eq!(CatchUpSource::of(member, true, None, &auth_complete), None, "a hosting session catches up with no one");
+        let mut auth_completes = AuthCompletes::default();
+        let (host, member, me) = (Some([60; 32]), [61; 32], [62; 32]);
+        assert_eq!(CatchUpSource::of(member, true, host, &auth_completes), None, "no AuthComplete, not the host");
+        assert_eq!(CatchUpSource::of([60; 32], true, host, &auth_completes), Some(CatchUpSource::Host));
+        assert_eq!(CatchUpSource::of([60; 32], false, host, &auth_completes), None, "relayed: not from the host itself");
+        auth_completes.note(member, false, me, member, owner);
+        auth_completes.note([60; 32], true, me, member, owner);
+        auth_completes.note(me, true, me, me, None);
+        assert!(auth_completes.0.is_empty(), "relayed, naming another peer, or our own echo: ignored");
+        auth_completes.note(member, true, me, member, owner);
+        assert_eq!(CatchUpSource::of(member, true, host, &auth_completes), Some(claimed));
+        assert_eq!(CatchUpSource::of(member, false, host, &auth_completes), None, "relayed: not from the member itself");
+        assert_eq!(CatchUpSource::of(member, true, None, &auth_completes), None, "a hosting session catches up with no one");
+        auth_completes.forget(member);
+        assert_eq!(CatchUpSource::of(member, true, host, &auth_completes), None, "gone with its neighbor");
+    }
+
+    /// A member's `AuthComplete` lasts only while it stays our neighbor (review of #110). Member B
+    /// says the board is unclaimed, then leaves; the board gets claimed and B learns it; B comes
+    /// back, but only its Hello reaches us (its fresh `AuthComplete` and trust log are lost). A
+    /// joiner that forgot B on `NeighborDown` still waits; one that kept B's stale entry would
+    /// catch up as unclaimed and could claim, forking itself off the owner's board.
+    #[wasm_bindgen_test]
+    async fn a_members_auth_complete_goes_with_its_neighbor() {
+        let (host, member) = ([40; 32], [44; 32]);
+        let b = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("member"), true);
+        b.lane.caught_up.set(true);
+        let says_unclaimed = MeshMsg::AuthComplete { id: member, founder: None };
+        let first = neighbor_catchup_of(&b, member).await;
+        assert!(first.iter().any(|m| matches!(m, MeshMsg::AuthComplete { id, founder: None } if *id == member)));
+
+        let (forgot, kept) = (
+            Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("forgot"), true),
+            Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("kept"), true),
+        );
+        let (mut forgot_completes, mut kept_completes) = (AuthCompletes::default(), AuthCompletes::default());
+        let copy = |m: &MeshMsg| -> MeshMsg { postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap() };
+        hear_from(&forgot, member, host, vec![copy(&says_unclaimed)], &mut forgot_completes).await;
+        hear_from(&kept, member, host, vec![copy(&says_unclaimed)], &mut kept_completes).await;
+        forgot_completes.forget(member);
+
+        let owner = DeviceKey::generate();
+        for entry in [owner.genesis(), owner.set_access(AccessMode::LinkEditor, 1, [7; 16])] {
+            b.lane.clone().process(TrustAction::Receive(entry), None, None, Publish::None).await.unwrap();
+        }
+        assert_eq!(b.lane.founder(), Some(owner.id()));
+        let only_hello = || async {
+            let again = neighbor_catchup_of(&b, member).await;
+            assert!(again.iter().any(|m| matches!(m, MeshMsg::AuthComplete { founder: Some(_), .. })), "B now names the owner");
+            let hello: Vec<MeshMsg> = again
+                .into_iter()
+                .filter(|m| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }) | MeshMsg::SignedSync(_) | MeshMsg::Sealed(_)))
+                .collect();
+            assert!(!hello.is_empty(), "B sends a Hello");
+            hello
+        };
+
+        hear_from(&kept, member, host, only_hello().await, &mut kept_completes).await;
+        assert!(kept.lane.caught_up(), "a kept stale entry counts B's Hello as unclaimed: the hazard");
+        hear_from(&forgot, member, host, only_hello().await, &mut forgot_completes).await;
+        assert!(!forgot.lane.caught_up(), "B's Hello alone doesn't count once B was forgotten");
+        assert!(forgot.lane.claim_waits_for_catch_up());
+        let refused = lane_trust(forgot.lane.clone(), TrustAction::Claim).await;
+        assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
     }
 
     /// A joined session says it holds the board's auth log only once it has caught up: then it

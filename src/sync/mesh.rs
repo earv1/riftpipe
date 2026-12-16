@@ -1249,8 +1249,9 @@ pub async fn run(
 ///   anti-entropy; nothing repairs lost auth state on its own (an Admin's `AuthResend`
 ///   only answers a member that keeps asking), so on a claimed board it goes
 ///   swarm-wide like the Hello (an open board has no trust entries);
-/// - when this session `hosts` the board (`share`, not `join`): `AuthComplete` (swarm),
-///   telling a link-joined browser it may count our `Hello` before it claims;
+/// - when this session `hosts` the board (`share`, not `join`) and its auth log went out
+///   (not held by an unfinished revoke): `AuthComplete` (swarm), telling a link-joined
+///   browser it may count our `Hello` before it claims;
 /// - our read request while restricted and keyless (swarm): the Admin who can wrap
 ///   us may not be a direct neighbor;
 /// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
@@ -1263,7 +1264,7 @@ fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Sc
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
     let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
     out.extend(peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)));
-    if hosts {
+    if hosts && !peer.auth_recovery_blocked() {
         out.push((Scope::Swarm, None, MeshMsg::AuthComplete { id: my_id, founder: peer.founder() }));
     }
     out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
@@ -1383,7 +1384,8 @@ mod tests {
 
     /// A hosting session (`share`) says it holds the board's full auth log, with its
     /// founder, after its trust log and ahead of its Hello; a joined one (`join`) never
-    /// does, so a browser can't count it before it claims (tk_6c0785de).
+    /// does, so a browser can't count it before it claims (tk_6c0785de). Nor does a host
+    /// whose auth log an unfinished revoke holds back.
     #[test]
     fn neighbor_up_auth_complete_only_from_a_host() {
         use riftpipe_core::identity::DeviceKey;
@@ -1407,6 +1409,10 @@ mod tests {
         assert!(trust < complete && complete < hello, "after the trust log, ahead of the Hello");
         let joined = neighbor_up_catchup(&peer, [7; 32], false);
         assert!(position(&joined, |m| matches!(m, MeshMsg::AuthComplete { .. })).is_none(), "a joiner never sends it");
+        peer.block_auth_for_test();
+        let blocked = neighbor_up_catchup(&peer, [7; 32], true);
+        assert!(position(&blocked, |m| matches!(m, MeshMsg::Trust(_))).is_none(), "an unfinished revoke holds the auth log");
+        assert!(position(&blocked, |m| matches!(m, MeshMsg::AuthComplete { .. })).is_none(), "so the host doesn't say it went out");
     }
 
     fn dir(tag: &str) -> PathBuf {

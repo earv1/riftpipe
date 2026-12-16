@@ -1272,6 +1272,12 @@ impl TreePeer {
         self.recovery_auth_blocked
     }
 
+    /// Hold auth as an unfinished revoke does, without one (tests of what a blocked peer sends).
+    #[cfg(test)]
+    pub(crate) fn block_auth_for_test(&mut self) {
+        self.recovery_auth_blocked = true;
+    }
+
     pub(crate) fn retry_revokes(&mut self, dir: &Path) -> Vec<MeshMsg> {
         if !self.recovery_auth_blocked {
             return Vec::new();

@@ -611,16 +611,27 @@ Known limits:
     anyone.
   - A peer that predates `AuthComplete` skips it and never sends it, so it
     counts only as the link's host, as before.
-  - `AuthComplete` isn't signed, so a link-holder can lie with it. A
-    link-holder can also just claim (a modified client that skips the wait), so
-    the lie adds no power.
+  - A joiner forgets a peer's `AuthComplete` when that peer stops being its
+    neighbor; on reconnect the peer's next catch-up sends a fresh one. A kept
+    entry could still say "unclaimed" after the peer learned a claim while away.
+  - `AuthComplete` isn't signed, so a link-holder can lie with it. A lying
+    link-holder (an "unclaimed" `AuthComplete` and a Hello) can end an honest
+    joiner's wait while the owner's claim hasn't reached it, so the joiner may
+    claim the board itself and fork onto its own claim. That is comparable to
+    what a link-holder can already do: send its own claim first and fork the
+    joiner onto that (next items). Either way the owner's board and the devices
+    holding its claim are unaffected.
 - **An owner's claim can still race a joiner's.** The member a joiner caught up
-  with vouches for what it held when it sent `AuthComplete`. An owner claim made
-  after that, but not yet arrived at the joiner, isn't covered: the joiner sees
-  an unclaimed board and may claim. Catching up with the link's host has the
-  same window. If the owner's claim arrives first, the joiner adopts it (the
-  first claim it hears) and `lockBoard()` returns `false`, so the window closes
-  once the claim has spread. If the joiner claims first, it keeps its own claim
+  with vouches only for the auth log it holds, which has every claim made
+  before the member last synced with a peer that held them. A claim made after
+  that, and not yet arrived at the joiner, isn't covered: the joiner sees an
+  unclaimed board and may claim. That includes a claim made before the member
+  sent `AuthComplete`, while the member was cut off from the owner (it caught
+  up while the board was open, then lost touch and still says "unclaimed").
+  Catching up with the link's host has the same kind of window: a claim the
+  host hadn't heard when it sent its Hello. If the owner's claim arrives first,
+  the joiner adopts it (the first claim it hears) and `lockBoard()` returns
+  `false`, so the window closes once the claim has spread. If the joiner claims first, it keeps its own claim
   and ignores the owner's when it arrives. Every device still settles on exactly
   one genesis, the first it applies, and keeps it across reloads, so the state
   converges and never flips back and forth. It converges as two forks, though,

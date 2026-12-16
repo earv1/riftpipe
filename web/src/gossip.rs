@@ -1804,16 +1804,11 @@ impl CatchUpSource {
     /// The sender of a direct message, if it is one: its latest `AuthComplete`, else the link's host.
     /// Only for a session that joined by a link (`bootstrap`): one that hosts the board has no
     /// claim wait, and catches up with no one, as before.
-    fn of(
-        from: [u8; 32],
-        direct: bool,
-        bootstrap: Option<[u8; 32]>,
-        auth_complete: &std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
-    ) -> Option<Self> {
+    fn of(from: [u8; 32], direct: bool, bootstrap: Option<[u8; 32]>, auth_completes: &AuthCompletes) -> Option<Self> {
         if !direct || bootstrap.is_none() {
             return None;
         }
-        match auth_complete.get(&from) {
+        match auth_completes.0.get(&from) {
             Some(&founder) => Some(Self::AuthComplete { founder }),
             None => (bootstrap == Some(from)).then_some(Self::Host),
         }
@@ -1827,6 +1822,29 @@ impl CatchUpSource {
             Self::Host => true,
             Self::AuthComplete { founder } => founder.is_none() || founder == ours,
         }
+    }
+}
+
+/// The neighbors that told us straight that they hold the board's full auth log
+/// (`MeshMsg::AuthComplete`), with the founder each named last. An entry lasts only while its peer
+/// stays our neighbor: a peer that learned a claim while away would otherwise still count as
+/// naming none, should its fresh `AuthComplete` and trust log be lost on reconnect. Its next
+/// neighbor catch-up sends a fresh one.
+#[derive(Default)]
+struct AuthCompletes(std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>);
+
+impl AuthCompletes {
+    /// An `AuthComplete` from `from`. It counts only from the peer it names, straight: a relayed
+    /// one says nothing about what reached us from that peer, and in what order.
+    fn note(&mut self, from: [u8; 32], direct: bool, my_id: [u8; 32], id: [u8; 32], founder: Option<[u8; 32]>) {
+        if direct && id == from && id != my_id {
+            self.0.insert(id, founder);
+        }
+    }
+
+    /// `peer` is no longer our neighbor (`Event::NeighborDown`).
+    fn forget(&mut self, peer: [u8; 32]) {
+        self.0.remove(&peer);
     }
 }
 
@@ -2085,10 +2103,7 @@ impl GossipTreeSync {
             // Peers seen on this board (persisted, so a reload re-dials them) and
             // the backoff schedule for re-dialing after total neighbor loss.
             let mut book = load_peer_book(&topic);
-            // Peers that told us straight that they hold the board's full auth log
-            // (`MeshMsg::AuthComplete`), with the founder each named last. Kept for the session:
-            // a peer's trust log only grows, so its later Hellos still follow all it knew then.
-            let mut auth_complete: std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>> = Default::default();
+            let mut auth_completes = AuthCompletes::default();
             let bootstrap_id = bootstrap.map(|b| *b.as_bytes());
             let mut rejoin = Rejoin::new();
             rejoin.on_neighbors(0, js_sys::Date::now() as u64);
@@ -2257,13 +2272,7 @@ impl GossipTreeSync {
                             }
                             // feed() never yields a Chunk (it refuses nesting).
                             MeshMsg::Chunk { .. } => {}
-                            // Only from the peer it names, straight: a relayed one says nothing
-                            // about what reached us from that peer, and in what order.
-                            MeshMsg::AuthComplete { id, founder } => {
-                                if direct && id == from && id != my_id {
-                                    auth_complete.insert(id, founder);
-                                }
-                            }
+                            MeshMsg::AuthComplete { id, founder } => auth_completes.note(from, direct, my_id, id, founder),
                             // Data messages (Trust / Request / Epoch / Sealed /
                             // Sync / SignedSync) — auth decides: auth state is
                             // ingested; a write is opened (if sealed), verified
@@ -2276,7 +2285,7 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                let catch_up = CatchUpSource::of(from, direct, bootstrap_id, &auth_complete);
+                                let catch_up = CatchUpSource::of(from, direct, bootstrap_id, &auth_completes);
                                 request(LaneTag::Message { from, catch_up }, action, other, direct.then_some(from), Publish::None);
                             }
                         }
@@ -2296,7 +2305,8 @@ impl GossipTreeSync {
                         ever = true;
                         emit_status(&st, link_state(n, ever, online), n);
                     }
-                    Event::NeighborDown(_) => {
+                    Event::NeighborDown(id) => {
+                        auth_completes.forget(*id.as_bytes());
                         let ours = riftpipe_core::sync::PROTOCOL_VERSION;
                         out.swarm(&MeshMsg::Version { id: my_id, proto: ours });
                         let list = snapshot(&receiver);
