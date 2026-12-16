@@ -1745,8 +1745,7 @@ fn spawn_recovery(
     });
 }
 
-/// The most receive-loop requests [`spawn_lane_worker`] processes in one recovery-lock hold, so a
-/// backlog doesn't keep the app's reads waiting on the lock for long.
+/// The most receive-loop requests [`spawn_lane_worker`] hands to one [`MeshText::process_batch`].
 const LANE_BATCH_MAX: usize = 16;
 
 /// What the receive loop does with a lane request's result.
@@ -1767,24 +1766,32 @@ fn spawn_lane_worker(
     results: futures_channel::mpsc::UnboundedSender<(LaneTag, Result<Vec<DirectHello>, ()>)>,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
-        while let Some(first) = requests.next().await {
-            let mut batch = vec![first];
-            while batch.len() < LANE_BATCH_MAX {
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            if pending.is_empty() {
+                match requests.next().await {
+                    Some(request) => pending.push_back(request),
+                    None => break,
+                }
+            }
+            while pending.len() < LANE_BATCH_MAX {
                 match requests.try_recv() {
-                    Ok(request) => batch.push(request),
+                    Ok(request) => pending.push_back(request),
                     Err(_) => break,
                 }
             }
             if !lane.session_alive() {
                 break;
             }
-            let (tags, batch): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-            let processed = lane.clone().process_batch(batch).await;
-            for result in tags.into_iter().zip(processed) {
-                if results.unbounded_send(result).is_err() {
+            let (mut tags, batch): (std::collections::VecDeque<_>, Vec<_>) = pending.drain(..).unzip();
+            let (processed, rest) = lane.clone().process_batch(batch).await;
+            for result in processed {
+                let tag = tags.pop_front().expect("a tag per processed request");
+                if results.unbounded_send((tag, result)).is_err() {
                     return;
                 }
             }
+            pending.extend(tags.into_iter().zip(rest));
         }
     });
 }

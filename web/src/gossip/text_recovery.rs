@@ -748,19 +748,26 @@ impl MeshText {
         Ok(processed)
     }
 
-    /// The receive loop's requests in order, in one lock hold with one trust refresh: each result
-    /// is the Hello comparisons its message produced, or `Err` where it was dropped.
-    pub(super) async fn process_batch(self: Rc<Self>, requests: Vec<LaneRequest>) -> Vec<Result<Vec<DirectHello>, ()>> {
+    /// The receive loop's requests in order, in one lock hold with one trust refresh, until the
+    /// hold has lasted [`LANE_HOLD_BUDGET_MS`] (at least one request runs). Each result is the Hello
+    /// comparisons its message produced, or `Err` where it was dropped; the requests not reached
+    /// come back unprocessed, in order.
+    pub(super) async fn process_batch(
+        self: Rc<Self>,
+        requests: Vec<LaneRequest>,
+    ) -> (Vec<Result<Vec<DirectHello>, ()>>, Vec<LaneRequest>) {
         let called = perf::start();
         let count = requests.len();
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
             perf::measure("mesh:lock-wait", called);
+            let held = js_sys::Date::now();
             let mut notify = Vec::new();
             let prev = this.sy.borrow().generation();
             let mut results = Vec::with_capacity(requests.len());
             let mut refreshed = false;
-            for request in requests {
+            let mut requests = requests.into_iter();
+            while let Some(request) = requests.next() {
                 let action = match request.action {
                     TrustAction::Refresh if refreshed => None,
                     action => Some(action),
@@ -770,20 +777,23 @@ impl MeshText {
                     .await;
                 refreshed |= processed.is_ok();
                 results.push(processed.map(|(_, comparisons)| comparisons).map_err(|e| warn(&e)));
+                if js_sys::Date::now() - held >= LANE_HOLD_BUDGET_MS {
+                    break;
+                }
             }
             let changed = this.sy.borrow().generation() != prev;
-            Ok((results, notify, changed))
+            Ok((results, requests.collect::<Vec<_>>(), notify, changed))
         })
         .await;
         perf::measure("mesh:process-batch", called);
         match result {
-            Ok((results, notify, changed)) => {
+            Ok((results, rest, notify, changed)) => {
                 self.after_processed(notify, changed);
-                results
+                (results, rest)
             }
             Err(e) => {
                 warn(&e);
-                (0..count).map(|_| Err(())).collect()
+                ((0..count).map(|_| Err(())).collect(), Vec::new())
             }
         }
     }
@@ -887,6 +897,10 @@ impl MeshText {
         }
     }
 }
+
+/// How long [`MeshText::process_batch`] keeps the recovery lock before it hands the rest back, so
+/// the app's reads (which take the same lock) wait for at most about this long behind the lane.
+const LANE_HOLD_BUDGET_MS: f64 = 250.0;
 
 /// A receive-loop request for [`MeshText::process_batch`]: as the arguments of [`MeshText::process`].
 pub(super) struct LaneRequest {
@@ -1222,11 +1236,14 @@ mod tests {
             direct: Some([19; 32]),
             publish: Publish::None,
         };
-        let results = tab
-            .lane
-            .clone()
-            .process_batch(vec![request(first), request(second), request(teammate.hello())])
-            .await;
+        let mut requests = vec![request(first), request(second), request(teammate.hello())];
+        let mut results = Vec::new();
+        while !requests.is_empty() {
+            let (processed, rest) = tab.lane.clone().process_batch(requests).await;
+            assert!(!processed.is_empty(), "a hold processes at least one request");
+            results.extend(processed);
+            requests = rest;
+        }
         assert_eq!(results.len(), 3);
         assert!(results[..2].iter().all(|r| matches!(r, Ok(hellos) if hellos.is_empty())));
         assert!(matches!(
