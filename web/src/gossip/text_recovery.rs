@@ -994,6 +994,7 @@ mod tests {
     use super::*;
     use crate::opfs::{inject_recovery_io, RecoveryIo};
     use crate::recovery::{stop_after, TextBarrier};
+    use futures_util::StreamExt;
     use riftpipe_core::{
         crypto::generate_secret,
         epoch::AccessMode,
@@ -1378,6 +1379,42 @@ mod tests {
         assert!(
             !tab.drain().iter().any(contains_card),
             "after the wake the check reads OPFS and holds the superseded record back"
+        );
+    }
+
+    /// A tab's own text write must not wake its own recovery (tk_397eaa8f): `wake_siblings` is for the
+    /// other tabs, and a self-wake runs a full retry after every commit. `spawn_recovery` sends on
+    /// `released` after every wake, and with nothing pending it runs no retry before the idle sweep.
+    #[wasm_bindgen_test]
+    async fn recovery_web_own_write_does_not_wake_own_recovery() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let (wake_tx, wake_rx) = futures_channel::mpsc::channel(1);
+        let _listener = recovery::WakeListener::new(topic, {
+            let mut wake = wake_tx.clone();
+            move || {
+                let _ = wake.try_send(());
+            }
+        })
+        .unwrap();
+        let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded();
+        crate::gossip::spawn_recovery(tab.lane.clone(), wake_rx, released_tx);
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save("mine\n".into()))
+            .await
+            .unwrap());
+        let woke = futures_util::future::select(
+            released_rx.next(),
+            gloo_timers::future::TimeoutFuture::new(2_000),
+        )
+        .await;
+        assert!(
+            matches!(woke, futures_util::future::Either::Right(_)),
+            "the tab's own write woke its own recovery and ran a retry"
         );
     }
 
