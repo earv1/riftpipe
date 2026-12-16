@@ -157,7 +157,7 @@ async fn prune_records(topic: [u8; 32], board: &BoardId) -> usize {
         let path = format!("{INVITES_DIR}/{name}");
         let Ok(Some(text)) = crate::file::read_file(path.clone()).await else { continue };
         let Some(rec) = InviteRecord::decode(&text) else { continue };
-        if rec.link.board == *board && rec.prunable(now) && matches!(crate::file::delete_file(path).await, Ok(true)) {
+        if rec.link.board == *board && rec.prunable(now) && crate::opfs::active_board() == topic && matches!(crate::file::delete_file(path).await, Ok(true)) {
             pruned += 1;
         }
     }
@@ -359,6 +359,9 @@ fn owner_handle() -> Option<OwnerHandle> {
 
 /// Write invite record `rec` to the board and take it in at once.
 async fn save_record(topic: [u8; 32], rec: InviteRecord, records: &Rc<RefCell<HashMap<InviteId, InviteRecord>>>, wake: &futures_channel::mpsc::UnboundedSender<()>) -> Result<(), JsValue> {
+    if crate::opfs::active_board() != topic {
+        return Err(JsValue::from_str("the board changed while this invite was being recorded"));
+    }
     crate::file::write_file(record_path(&rec.link.id()), rec.encode()).await?;
     if crate::opfs::active_board() == topic {
         records.borrow_mut().insert(rec.link.id(), rec);
@@ -421,10 +424,26 @@ pub async fn activate_invite(fragment: String, target: Option<String>, title: Op
         None if link.expired(now) => return Err(JsValue::from_str("that invite has expired")),
         None => {}
     }
-    // Recorded but not re-read yet (another tab, a moment ago): leave it as it is.
-    if let Ok(Some(_)) = crate::file::read_file(record_path(&id)).await {
-        let _ = wake.unbounded_send(());
-        return Ok(hex(&id));
+    // Recorded but not re-read yet (another tab, a moment ago): trust it only once it still verifies and is live.
+    let existing = crate::file::read_file(record_path(&id)).await;
+    if crate::opfs::active_board() != topic {
+        return Err(JsValue::from_str("the board changed while this invite was being recorded"));
+    }
+    if let Ok(Some(text)) = existing {
+        if let Some(rec) = InviteRecord::decode(&text) {
+            let revoker = rec.revoked.as_ref().map(|r| r.by);
+            if rec.link.id() == id && rec.verify(&board) && crate::gossip::active_honors_invite(topic, rec.by, revoker) {
+                match rec.status(now) {
+                    InviteStatus::Live => {
+                        let _ = wake.unbounded_send(());
+                        return Ok(hex(&id));
+                    }
+                    InviteStatus::Revoked => return Err(JsValue::from_str("that invite was revoked")),
+                    InviteStatus::Expired => return Err(JsValue::from_str("that invite has expired")),
+                }
+            }
+        }
+        // Undecodable, or not honored for this board: fall through and overwrite it with a fresh record.
     }
     let me = crate::tree_sync::load_or_create_device();
     let rec = InviteRecord::create(&me, link, now).with_label(&me, target.as_deref(), title.as_deref().unwrap_or(""), by_name.as_deref().unwrap_or(""));
@@ -742,5 +761,31 @@ pub fn invite_state() -> String {
 pub fn cancel_invite_request() {
     if ASKER.with(|a| a.borrow_mut().take()).is_some() {
         notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    /// save_record declines to write once the active board changed since the caller last checked, so a board
+    /// switch mid-activation never writes another board's invite file.
+    #[wasm_bindgen_test]
+    async fn save_record_declines_once_the_board_changed() {
+        let a: [u8; 32] = riftpipe_core::crypto::generate_secret();
+        let b: [u8; 32] = riftpipe_core::crypto::generate_secret();
+        let board_a = board_id_of(&a);
+        crate::opfs::set_active_board(a);
+        let me = crate::tree_sync::load_or_create_device();
+        let link = InviteLink::generate(board_a, now_ms(), INVITE_TTL_MS);
+        let id = link.id();
+        let rec = InviteRecord::create(&me, link, now_ms());
+        crate::opfs::set_active_board(b); // switched away before save_record runs
+        let records = Rc::new(RefCell::new(HashMap::new()));
+        let (wake, _rx) = futures_channel::mpsc::unbounded();
+        assert!(save_record(a, rec, &records, &wake).await.is_err(), "should reject a board that's no longer active");
+        crate::opfs::set_active_board(a);
+        assert!(crate::file::read_file(record_path(&id)).await.unwrap().is_none(), "no record written for the old board");
     }
 }

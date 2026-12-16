@@ -467,9 +467,12 @@ servers, carries `inv1.<key>.<board id>.<expires_ms>`: a random 128-bit invite k
   Admin. Anyone who can read the board can read its live invite keys. They let you ask, not join.
 - **A link works only once it's activated.** Opening Share makes a fresh invite key in the page's memory and
   shows its link; nothing is recorded. Copying it (the button, Ctrl/Cmd+C or any copy of the link field) records
-  it first and copies only once the record is stored, so a failed write copies nothing. A card's Copy link makes
-  and records one in a single step. Every copy is a new key: revoking one ends only that link. A link that was
-  never activated has no listener, so whoever opens it waits until it expires.
+  it first and copies only once the record is stored, so a failed write copies nothing — except where the page
+  has no async clipboard API: there the browser's own copy fires first, with the record written alongside it, so
+  a write that fails there warns and says not to send the link already copied. Copying the same draft again,
+  once it's active, hands back the same key rather than minting a new one. A card's Copy link makes and records
+  one in a single step. Every new draft is a new key: revoking one ends only that link. A link that was never
+  activated has no listener, so whoever opens it waits until it expires.
 - **Labels.** A record may carry what the link opens (an app-defined target, such as a card id), a title and its
   maker's device name, signed by the maker. Owner devices only show it; it grants nothing. A record without a
   valid label is still honored. Devices from riftpipe 0.1.9 and older skip the label and drop it if they
