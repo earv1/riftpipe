@@ -620,10 +620,10 @@ Known limits:
     among them. A Hello received before the loss no longer counts either, even
     one still being applied or waiting to confirm. Until a peer sends a fresh
     `AuthComplete`, its Hellos don't count. The link's host counts as a peer
-    that predates `AuthComplete` (below) only until the first loss, or until it
+    that predates `AuthComplete` (above) only until the first loss, or until it
     sends one; after that only by its latest one.
   - While its claim waits after such a loss, the joiner asks its neighbors
-    for a fresh one (`AuthCompleteRequest`, every 10 s until one arrives). A
+    for a fresh one (`AuthCompleteRequest`, every 10 s until it catches up). A
     peer that would send `AuthComplete` on a new neighbor answers a request
     straight from a neighbor the same way: auth log, `AuthComplete`, Hello; at
     most once per neighbor per 5 s. A peer that predates the request skips it,

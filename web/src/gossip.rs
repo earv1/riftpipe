@@ -1844,9 +1844,7 @@ struct AuthCompletes {
     /// catch-up no more (`LaneTag::Message`); since the first, the link's host counts only by
     /// `AuthComplete`: its auth log may be among the lost.
     losses: u64,
-    /// Since a loss, while the claim waits, ask the neighbors for a fresh `AuthComplete`
-    /// (`MeshMsg::AuthCompleteRequest`) until one arrives; and when we last did.
-    requesting: bool,
+    /// When we last asked the neighbors for a fresh `AuthComplete` (`MeshMsg::AuthCompleteRequest`).
     last_request_ms: Option<u64>,
 }
 
@@ -1857,7 +1855,6 @@ impl AuthCompletes {
         if direct && id == from && id != my_id {
             self.founders.insert(id, founder);
             self.senders.insert(id);
-            self.requesting = false;
         }
     }
 
@@ -1873,17 +1870,17 @@ impl AuthCompletes {
     }
 
     /// We lost received messages (gossip `Lagged`, a lane batch that failed): any entry may be
-    /// stale, so only an `AuthComplete` that arrives after the gap counts; until one does, ask for it.
+    /// stale, so only an `AuthComplete` that arrives after the gap counts.
     fn lost(&mut self) {
         self.founders.clear();
         self.losses += 1;
-        self.requesting = true;
     }
 
-    /// Whether to send `MeshMsg::AuthCompleteRequest` at `now_ms`: since a loss, while the claim still
-    /// `waits`, every `AUTH_COMPLETE_REQUEST_MS` until a fresh `AuthComplete` arrives.
+    /// Whether to send `MeshMsg::AuthCompleteRequest` at `now_ms`: since a loss, every
+    /// `AUTH_COMPLETE_REQUEST_MS` while the claim still `waits` for catch-up. An `AuthComplete` alone
+    /// doesn't stop it: its sender may leave before its Hello lands, or lie.
     fn request_due(&mut self, now_ms: u64, waits: bool) -> bool {
-        let due = self.requesting
+        let due = self.losses > 0
             && waits
             && self.last_request_ms.is_none_or(|at| now_ms.saturating_sub(at) >= riftpipe_core::sync::AUTH_COMPLETE_REQUEST_MS);
         if due {

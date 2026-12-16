@@ -390,7 +390,7 @@ pub enum MeshMsg {
 pub const AUTH_COMPLETE_ANSWER_MS: u64 = 5_000;
 
 /// How often a link-joined browser that waits to claim asks its neighbors for a fresh
-/// `AuthComplete` after it lost messages, until one arrives.
+/// `AuthComplete` after it lost messages, until it catches up.
 pub const AUTH_COMPLETE_REQUEST_MS: u64 = 10_000;
 const _: () = assert!(AUTH_COMPLETE_ANSWER_MS <= AUTH_COMPLETE_REQUEST_MS);
 

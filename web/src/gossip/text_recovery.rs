@@ -2562,7 +2562,8 @@ mod tests {
         hear_from(&joined, member, host, answer, &mut auth_completes).await;
         assert_eq!(joined.lane.founder(), Some(owner.id()), "B's trust log arrived");
         assert!(joined.lane.caught_up(), "a fresh AuthComplete after the gap counts");
-        assert!(!auth_completes.request_due(u64::MAX, true), "it stops asking once one arrived");
+        assert!(!joined.lane.claim_waits_for_catch_up());
+        assert!(!auth_completes.request_due(u64::MAX, joined.lane.claim_waits_for_catch_up()), "it stops asking once caught up");
         assert!(!lane_trust(joined.lane.clone(), TrustAction::Claim).await.unwrap(), "a claimed board: no claim");
 
         let never_caught_up = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("stray"), true);
@@ -2628,9 +2629,10 @@ mod tests {
     }
 
     /// After a loss, a waiting joiner asks its neighbors for a fresh `AuthComplete` every
-    /// `AUTH_COMPLETE_REQUEST_MS`, until one arrives or it stops waiting.
+    /// `AUTH_COMPLETE_REQUEST_MS` until it stops waiting. One `AuthComplete` doesn't stop it: its
+    /// sender may leave before its Hello lands.
     #[wasm_bindgen_test]
-    fn a_waiting_joiner_asks_for_auth_complete_after_a_loss_until_one_arrives() {
+    fn a_waiting_joiner_asks_for_auth_complete_after_a_loss_until_it_catches_up() {
         let interval = riftpipe_core::sync::AUTH_COMPLETE_REQUEST_MS;
         let mut auth_completes = AuthCompletes::default();
         assert!(!auth_completes.request_due(0, true), "no loss, no ask");
@@ -2640,7 +2642,36 @@ mod tests {
         assert!(!auth_completes.request_due(1_000 + interval - 1, true), "asked too recently");
         assert!(auth_completes.request_due(1_000 + interval, true), "nothing arrived: ask again");
         auth_completes.note([3; 32], true, [9; 32], [3; 32], None);
-        assert!(!auth_completes.request_due(1_000 + 10 * interval, true), "a fresh one arrived");
+        assert!(auth_completes.request_due(1_000 + 2 * interval, true), "an AuthComplete alone doesn't stop the asking");
+        auth_completes.forget([3; 32]);
+        assert!(auth_completes.request_due(1_000 + 3 * interval, true), "its sender left before its Hello: still asking");
+        assert!(!auth_completes.request_due(1_000 + 10 * interval, false), "caught up (or learned a claim): no more asks");
+    }
+
+    /// A link-holder neighbor that answers a waiting joiner's loss with a bogus `AuthComplete` (a
+    /// founder whose genesis never comes, or none and no Hello) doesn't silence it: the joiner keeps
+    /// asking, and an honest member's answer still ends the wait (review of #114).
+    #[wasm_bindgen_test]
+    async fn a_bogus_auth_complete_doesnt_stop_a_waiting_joiner_asking() {
+        let interval = riftpipe_core::sync::AUTH_COMPLETE_REQUEST_MS;
+        let (host, liar, member) = ([40; 32], [48; 32], [49; 32]);
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        let mut auth_completes = AuthCompletes::default();
+        catch_up_on_event(&Event::Lagged, &mut auth_completes, &joined.lane);
+        assert!(auth_completes.request_due(0, joined.lane.claim_waits_for_catch_up()));
+
+        for (at, founder) in [(interval, Some([0xAA; 32])), (2 * interval, None)] {
+            let bogus = MeshMsg::AuthComplete { id: liar, founder };
+            hear_from(&joined, liar, host, vec![bogus], &mut auth_completes).await;
+            assert!(joined.lane.claim_waits_for_catch_up(), "a bogus AuthComplete with no Hello ends no wait");
+            assert!(auth_completes.request_due(at, joined.lane.claim_waits_for_catch_up()), "nor silences the asking");
+        }
+
+        let b = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("member"), true);
+        b.lane.caught_up.set(true);
+        hear_from(&joined, member, host, auth_complete_answer_of(&b, member).await, &mut auth_completes).await;
+        assert!(joined.lane.caught_up(), "an honest member's answer ends the wait");
+        assert!(!auth_completes.request_due(10 * interval, joined.lane.claim_waits_for_catch_up()), "and the asking");
     }
 
     /// A joined session says it holds the board's auth log only once it has caught up: then it

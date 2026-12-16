@@ -19,8 +19,8 @@ release may change the wire protocol or the on-disk formats.
 
 ### Added
 - Wire: `MeshMsg::AuthCompleteRequest`. After such a loss a waiting browser asks its neighbors every 10 s for a fresh
-  `AuthComplete`; a browser or CLI that would send one on a new neighbor answers with its auth log, `AuthComplete`
-  and a Hello, at most once per neighbor per 5 s. Older peers skip the request.
+  `AuthComplete` until it catches up; a browser or CLI that would send one on a new neighbor answers with its auth
+  log, `AuthComplete` and a Hello, at most once per neighbor per 5 s. Older peers skip the request.
 
 ## [0.1.8] - 2026-12-16
 
