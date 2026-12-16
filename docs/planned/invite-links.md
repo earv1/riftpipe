@@ -13,11 +13,13 @@ to the requester's device, sealed to its key, and the requester's page opens the
 named) with "Approved by *device*".
 
 - **Waiting:** "Waiting for the owner… the owner needs to have the board open to approve you." Nothing is stored
-  on a server; the page keeps asking while it's open.
+  on a server; the page keeps asking while it's open. After two minutes with no owner device on the link's
+  channel it adds that the link may not be active (it was never copied), and to ask for a new one.
 - **Expired** (after 24 h): "This invite has expired — ask the owner for a new one". **Revoked:** "This invite
   was revoked — ask the owner for a new one".
-- **Share dialog:** "Invite links work for 24 hours and need your approval when used." It lists the live invites
-  with their time left, each with Revoke.
+- **Share dialog:** "Each time you open Share you get a new link. It starts working when you copy it, works for 24
+  hours, and needs your approval when used." It lists the active invites (board or card title, who made it,
+  time left), each with Revoke.
 - **A member** who opens an invite link (they already have the board) goes straight to the board or card. No
   request is made.
 - **The address bar** stays name-only (`?b=<slug>`). The name-only page still says to ask the owner for an
@@ -38,13 +40,16 @@ the query: `?b=<slug>&card=<id>#inv1.…`.
 The board records each invite in its tree as `invites/<id>.rec`, signed by the device that made it, so every
 owner device knows it. A revocation is signed into the same record. Only a device that can write the board can
 make one, and a claimed board honors a record only if its maker may write there. Only the maker or an Admin can
-revoke. A device reuses its own live invite while it has at least 12 h left, so copying several card links
-shares one invite, and revoking it ends all of them.
+revoke. Every link is a new invite: opening Share makes a fresh key that is recorded only when the link is
+copied (the button, Ctrl/Cmd+C, or any copy of the link field), and a card's Copy link makes and records one
+at once. Revoking one ends only that link. A record may carry a signed label (what it opens, a title, its
+maker's name), which owner devices show in the list. Records are deleted a day after they expire.
 
 ## Protocol (`core::invite`, `web/src/invite.rs`)
 
 1. While the board is open, an owner device reads `invites/` (every 5 s, and right after a local change) and
-   joins the channel of every invite that hasn't expired. It lists itself in the channel's pkarr record.
+   joins the channel of every invite that hasn't expired. It lists itself in the channel's pkarr record. Once an
+   hour it deletes records a day past their expiry.
 2. The requester joins the channel and sends the signed `JoinRequest` that Ask to edit uses, inside an envelope
    signed over `(invite id, nonce, sent_ms)`. It re-sends at 5 s, 15 s, then every 60 s, and right away when a
    peer joins.

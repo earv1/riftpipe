@@ -465,6 +465,16 @@ servers, carries `inv1.<key>.<board id>.<expires_ms>`: a random 128-bit invite k
   over the key, board id, expiry and creation time. A revocation is signed into the same record. A claimed board
   honors a record only if its maker may write there, and a revocation only if it comes from the maker or an
   Admin. Anyone who can read the board can read its live invite keys. They let you ask, not join.
+- **A link works only once it's activated.** Opening Share makes a fresh invite key in the page's memory and
+  shows its link; nothing is recorded. Copying it (the button, Ctrl/Cmd+C or any copy of the link field) records
+  it first and copies only once the record is stored, so a failed write copies nothing. A card's Copy link makes
+  and records one in a single step. Every copy is a new key: revoking one ends only that link. A link that was
+  never activated has no listener, so whoever opens it waits until it expires.
+- **Labels.** A record may carry what the link opens (an app-defined target, such as a card id), a title and its
+  maker's device name, signed by the maker. Owner devices only show it; it grants nothing. A record without a
+  valid label is still honored. Devices from riftpipe 0.1.9 and older skip the label and drop it if they
+  rewrite the record.
+- **Pruning.** An owner device that may answer invites deletes records a day past their expiry, revoked or not.
 - **A private channel per invite.** The channel's gossip topic, frame key and pkarr record derive from the
   invite key, so only link holders find it. Owner devices with the board open listen on every invite that
   hasn't expired. The channel carries requests and answers, never board content.
@@ -489,6 +499,8 @@ servers, carries `inv1.<key>.<board id>.<expires_ms>`: a random 128-bit invite k
   - The requester can't authenticate a deny, revoked or expired answer, because it holds no trust log. A forged
     one only means asking for a new link.
   - A device's clock decides when its own copy of an invite expires.
+  - A device whose clock runs more than a day fast deletes live invite records, for every device.
+  - Each deleted record leaves a tombstone in the tree; tombstones aren't collected yet.
 
 **Old links stay valid.** Links that carry the board's ticket (`#<secret + address>`, made before invites) keep
 working until the board secret changes, so no existing member breaks. **There is no path that rotates a board's
