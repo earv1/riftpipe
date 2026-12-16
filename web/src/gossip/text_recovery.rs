@@ -67,9 +67,14 @@ pub(super) struct MeshText {
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
     rebirths: SessionRebirths,
-    /// This session joined by a link: it bootstrapped off the link's host, whose Hello it catches up to.
+    /// This session joined by a link: it bootstrapped off the link's host. Until it has caught up
+    /// with the host or another peer holding the board's full auth log, it may not claim.
     joined: bool,
-    host_hello: RefCell<Option<Rc<SyncMsg>>>,
+    /// This session's endpoint id, which its `MeshMsg::AuthComplete` names.
+    my_id: [u8; 32],
+    /// The latest Hello from a peer we catch up to: the link's host, or a peer that sent
+    /// `MeshMsg::AuthComplete` (see `CatchUpSource`).
+    catch_up_hello: RefCell<Option<Rc<SyncMsg>>>,
     catch_up_held: Cell<bool>,
     caught_up: Cell<bool>,
     /// The last [`MeshText::retry`] left a path held (a durable intent counts).
@@ -104,6 +109,7 @@ impl MeshText {
         on_merged: crate::tree_sync::OnChange,
         rebirths: SessionRebirths,
         joined: bool,
+        my_id: [u8; 32],
     ) -> Self {
         Self {
             topic,
@@ -116,7 +122,8 @@ impl MeshText {
             work: RefCell::new(Work::default()),
             rebirths,
             joined,
-            host_hello: RefCell::new(None),
+            my_id,
+            catch_up_hello: RefCell::new(None),
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
             held_after_retry: Cell::new(false),
@@ -584,26 +591,47 @@ impl MeshText {
     }
 
     /// A claim must wait: this session joined by a link, the board isn't known to be claimed,
-    /// and we haven't caught up with the host yet (its auth log comes ahead of its Hello). A
-    /// claim made now would fork this device off a board the host's side may have claimed.
-    pub(super) fn claim_waits_for_host(&self) -> bool {
+    /// and we haven't caught up yet with the link's host or another peer that holds the board's
+    /// full auth log (its auth log comes ahead of its Hello; see `CatchUpSource`). A claim made
+    /// now would fork this device off a board another device may have claimed.
+    pub(super) fn claim_waits_for_catch_up(&self) -> bool {
         self.joined && !self.caught_up() && !self.au.borrow().locked()
+    }
+
+    /// This session holds the board's full auth log: it hosts the board, or it caught up with a
+    /// peer that does. Only then does it send `MeshMsg::AuthComplete`, so a joiner catches up
+    /// through a chain of such peers back to a host, never through a peer that never reached one.
+    pub(super) fn holds_full_auth_log(&self) -> bool {
+        !self.joined || self.caught_up()
+    }
+
+    /// Just caught up: tell the neighbors, which got our neighbor catch-up before we held the full
+    /// auth log, that we hold it now — our auth log again, then `MeshMsg::AuthComplete`.
+    fn announce_auth_complete(&self) {
+        for (scope, message) in auth_catchup(&self.au.borrow(), self.my_id, true) {
+            self.out.push(scope, None, &message);
+        }
+    }
+
+    /// The founder our trust log names (`None`: no genesis applied yet).
+    pub(super) fn founder(&self) -> Option<[u8; 32]> {
+        self.au.borrow().trust.founder()
     }
 
     pub(super) fn catch_up_held(&self) -> bool {
         self.catch_up_held.get()
     }
 
-    pub(super) fn forget_host_hello(&self) {
-        self.host_hello.take();
+    pub(super) fn forget_catch_up_hello(&self) {
+        self.catch_up_hello.take();
     }
 
-    pub(super) fn remember_host_hello(self: &Rc<Self>, inventory: SyncMsg, comparison: Option<HelloCmp>) {
+    pub(super) fn remember_catch_up_hello(self: &Rc<Self>, inventory: SyncMsg, comparison: Option<HelloCmp>) {
         if self.caught_up() || self.session.strong_count() == 0 {
             return;
         }
         let inventory = Rc::new(inventory);
-        self.host_hello.replace(Some(inventory.clone()));
+        self.catch_up_hello.replace(Some(inventory.clone()));
         self.set_catch_up_held(comparison.is_none());
         if comparison.is_some_and(|cmp| self.sy.borrow().has_caught_up_to(cmp)) {
             self.confirm_after_pending_writes(inventory);
@@ -617,9 +645,9 @@ impl MeshText {
         }
     }
 
-    fn is_current_host_hello(&self, inventory: &Rc<SyncMsg>) -> bool {
+    fn is_current_catch_up_hello(&self, inventory: &Rc<SyncMsg>) -> bool {
         self.session.strong_count() != 0
-            && self.host_hello.borrow().as_ref().is_some_and(|last| Rc::ptr_eq(last, inventory))
+            && self.catch_up_hello.borrow().as_ref().is_some_and(|last| Rc::ptr_eq(last, inventory))
     }
 
     fn confirm_after_pending_writes(self: &Rc<Self>, inventory: Rc<SyncMsg>) {
@@ -628,8 +656,8 @@ impl MeshText {
         opfs::after_pending_writes(self.topic, move || {
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(lane) = lane.upgrade() else { return };
-                let result = lane.clone().confirm_host_catch_up(inventory.clone(), generation).await;
-                if !lane.is_current_host_hello(&inventory) {
+                let result = lane.clone().confirm_catch_up(inventory.clone(), generation).await;
+                if !lane.is_current_catch_up_hello(&inventory) {
                     return;
                 }
                 match result {
@@ -638,7 +666,8 @@ impl MeshText {
                     CatchUp::Pending => lane.set_catch_up_held(false),
                     CatchUp::Confirmed => {
                         lane.set_catch_up_held(false);
-                        lane.forget_host_hello();
+                        lane.forget_catch_up_hello();
+                        lane.announce_auth_complete();
                         dispatch_mesh_event("riftpipe:mesh-caught-up", &hex32(&lane.topic));
                     }
                 }
@@ -646,9 +675,9 @@ impl MeshText {
         });
     }
 
-    async fn confirm_host_catch_up(self: Rc<Self>, inventory: Rc<SyncMsg>, generation: u64) -> CatchUp {
+    async fn confirm_catch_up(self: Rc<Self>, inventory: Rc<SyncMsg>, generation: u64) -> CatchUp {
         with_recovery_lock(self.topic, move |lock| async move {
-            if !self.is_current_host_hello(&inventory) || self.caught_up() {
+            if !self.is_current_catch_up_hello(&inventory) || self.caught_up() {
                 return Ok(CatchUp::Pending);
             }
             // Never confirm from a filtered Hello: while the inventory names a held path, retain it
@@ -656,7 +685,7 @@ impl MeshText {
             if hello_names_any(&inventory, &self.checked_publication_locked(&lock).await?) {
                 return Ok(CatchUp::Held);
             }
-            if !self.is_current_host_hello(&inventory) {
+            if !self.is_current_catch_up_hello(&inventory) {
                 return Ok(CatchUp::Pending);
             }
             let sy = self.sy.borrow();
@@ -720,7 +749,7 @@ impl MeshText {
             match publish {
                 Publish::Neighbor(id) => {
                     for (scope, key, message) in
-                        neighbor_up_catchup(&self.au.borrow(), &self.sy.borrow(), id, blocked)
+                        neighbor_up_catchup(&self.au.borrow(), &self.sy.borrow(), id, blocked, self.holds_full_auth_log())
                     {
                         self.out.push(scope, key, &message);
                     }
@@ -888,7 +917,7 @@ impl MeshText {
             let remaining = this.blocked_locked(&lock).await?;
             let released = blocked.difference(&remaining).next().is_some();
             // Host catch-up waits only for held paths the host's inventory names.
-            let held = match this.host_hello.borrow().as_deref() {
+            let held = match this.catch_up_hello.borrow().as_deref() {
                 Some(inventory) => hello_names_any(inventory, &remaining),
                 None => !remaining.is_empty(),
             };
@@ -901,7 +930,7 @@ impl MeshText {
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
                 if !held && !self.caught_up() && (changed || self.catch_up_held()) {
-                    let inventory = self.host_hello.borrow().clone();
+                    let inventory = self.catch_up_hello.borrow().clone();
                     if let Some(inventory) = inventory {
                         self.confirm_after_pending_writes(inventory);
                     } else {
@@ -949,6 +978,7 @@ mod tests {
     use crate::recovery::{stop_after, TextBarrier};
     use riftpipe_core::{
         crypto::generate_secret,
+        epoch::AccessMode,
         sync::{DurableKind, MeshAssembler, Syncer},
         text::EgWalkerText,
     };
@@ -989,6 +1019,7 @@ mod tests {
                 Rc::new(move |change| captured.borrow_mut().push(change)),
                 SessionRebirths::default(),
                 joined,
+                [9; 32],
             ));
             Self {
                 lane,
@@ -2075,12 +2106,12 @@ mod tests {
         };
         let inventory = Rc::new(inventory);
         let generation = tab.lane.sy.borrow().generation();
-        tab.lane.host_hello.replace(Some(inventory.clone()));
+        tab.lane.catch_up_hello.replace(Some(inventory.clone()));
 
         inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
         tab.event(Some(incoming), Publish::None).await;
         assert_eq!(tab.lane.sy.borrow().generation(), generation, "the held draft is not published");
-        assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Held,
+        assert_eq!(tab.lane.clone().confirm_catch_up(inventory, generation).await, CatchUp::Held,
             "the old comparison cannot confirm while the path is held");
 
         let mut hellos = writer_hello(tab.lane.clone()).await;
@@ -2088,7 +2119,7 @@ mod tests {
             panic!("a held path the host inventory names must hold host catch-up");
         };
         assert!(inventory.path().is_none() && contains_card(&inventory), "retain the unfiltered host inventory");
-        tab.lane.remember_host_hello(inventory, None);
+        tab.lane.remember_catch_up_hello(inventory, None);
         assert!(tab.lane.catch_up_held() && !tab.lane.caught_up());
 
         let (send, caught_up) = futures_channel::oneshot::channel();
@@ -2136,8 +2167,8 @@ mod tests {
 
         let inventory = Rc::new(SyncMsg::Hello { versions: Vec::new(), lww_versions: Vec::new() });
         let generation = tab.lane.sy.borrow().generation();
-        tab.lane.host_hello.replace(Some(inventory.clone()));
-        assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Confirmed,
+        tab.lane.catch_up_hello.replace(Some(inventory.clone()));
+        assert_eq!(tab.lane.clone().confirm_catch_up(inventory, generation).await, CatchUp::Confirmed,
             "a held path the host inventory doesn't name must not hold host catch-up");
     }
     /// A neighbour in sync on everything, held card included: the held card is left out of the
@@ -2274,5 +2305,202 @@ mod tests {
         heard.lane.clone().process(TrustAction::Receive(owner.genesis()), None, None, Publish::None).await.unwrap();
         assert!(!lane_trust(heard.lane.clone(), TrustAction::Claim).await.unwrap(), "a claimed board: no claim, no error");
         assert_eq!(heard.lane.au.borrow().trust.founder(), Some(owner.id()));
+    }
+
+    /// What `tab` has queued to send, decoded (any kind of message).
+    fn sent_messages(tab: &Tab) -> Vec<MeshMsg> {
+        let mut assembler = MeshAssembler::new();
+        let mut out = Vec::new();
+        while let Some((_, frames)) = tab.lane.out.q.borrow_mut().pop() {
+            out.extend(frames.iter().filter_map(|frame| assembler.feed(frame)));
+        }
+        out
+    }
+
+    /// `peer`'s catch-up for a new neighbor (`Publish::Neighbor`), as it sends it.
+    async fn neighbor_catchup_of(peer: &Tab, id: [u8; 32]) -> Vec<MeshMsg> {
+        sent_messages(peer);
+        peer.lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(id)).await.unwrap();
+        sent_messages(peer)
+    }
+
+    /// Deliver `messages`, sent straight to `tab` by peer `from`, as the receive loop does: an
+    /// `AuthComplete` is noted in `auth_completes`; the rest go through the lane, and their Hellos
+    /// count for catch-up when `from` is a [`CatchUpSource`] (the link's host being `host`). Then
+    /// give a confirmation the time it needs.
+    async fn hear_from(tab: &Tab, from: [u8; 32], host: [u8; 32], messages: Vec<MeshMsg>, auth_completes: &mut AuthCompletes) {
+        let (mut ae, mut results) = (AntiEntropy::new(0, 1), LaneResults::default());
+        for message in messages {
+            let (action, incoming) = match message {
+                MeshMsg::AuthComplete { id, founder } => {
+                    auth_completes.note(from, true, tab.lane.my_id, id, founder);
+                    continue;
+                }
+                MeshMsg::Version { .. } | MeshMsg::Presence { .. } | MeshMsg::Chunk { .. } => continue,
+                MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
+                other => (TrustAction::Refresh, Some(other)),
+            };
+            let catch_up = CatchUpSource::of(from, true, Some(host), auth_completes);
+            let result = tab.lane.clone().process(action, incoming, Some(from), Publish::None).await;
+            results.settle(&tab.lane, &mut ae, 0, LaneTag::Message { from, catch_up }, result.map(|(_, hellos)| hellos).map_err(|_| ()));
+        }
+        for _ in 0..100 {
+            if tab.lane.caught_up() {
+                return;
+            }
+            gloo_timers::future::TimeoutFuture::new(10).await;
+        }
+    }
+
+    /// The link's host is offline for good (tk_6c0785de). A joined session catches up with another
+    /// member that holds the board's full auth log, one that caught up itself, and may claim.
+    /// A joiner that never caught up doesn't count: it may not have heard the owner's claim.
+    /// (Each tab stands for a browser of its own, so each gets its own topic: one browser's
+    /// stores for a board belong to one device.)
+    #[wasm_bindgen_test]
+    async fn a_joined_session_claims_once_caught_up_with_a_member_holding_the_auth_log() {
+        let (host, member, stray) = ([40; 32], [41; 32], [42; 32]);
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        let mut auth_completes = AuthCompletes::default();
+
+        let never_caught_up = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("stray"), true);
+        assert!(!never_caught_up.lane.holds_full_auth_log());
+        let catchup = neighbor_catchup_of(&never_caught_up, stray).await;
+        assert!(!catchup.iter().any(|m| matches!(m, MeshMsg::AuthComplete { .. })), "it never says it holds the auth log");
+        hear_from(&joined, stray, host, catchup, &mut auth_completes).await;
+        assert!(!joined.lane.caught_up(), "only a never-caught-up joiner is online: still waiting");
+        let refused = lane_trust(joined.lane.clone(), TrustAction::Claim).await;
+        assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
+
+        let caught_up = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("member"), true);
+        caught_up.lane.caught_up.set(true);
+        assert!(caught_up.lane.holds_full_auth_log());
+        let catchup = neighbor_catchup_of(&caught_up, member).await;
+        let complete = catchup.iter().position(|m| matches!(m, MeshMsg::AuthComplete { id, founder: None } if *id == member));
+        let hello = catchup.iter().position(|m| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. })));
+        assert!(complete.is_some() && complete < hello, "it says so ahead of its Hello: {complete:?} {hello:?}");
+        hear_from(&joined, member, host, catchup, &mut auth_completes).await;
+        assert!(joined.lane.caught_up(), "caught up with a member that holds the auth log");
+        assert!(!joined.lane.claim_waits_for_catch_up());
+        assert!(lane_trust(joined.lane.clone(), TrustAction::Claim).await.unwrap(), "an open board: it claims");
+        assert!(joined.lane.au.borrow().is_author());
+    }
+
+    /// A peer from before `AuthComplete` never sends it, so it counts only as the link's host,
+    /// as it did before (tk_6c0785de).
+    #[wasm_bindgen_test]
+    async fn an_older_peer_counts_only_as_the_links_host() {
+        let older = Tab::new(generate_secret(), DeviceKey::generate(), Syncer::new("older"));
+        let older_catchup = || async {
+            let catchup = neighbor_catchup_of(&older, [43; 32]).await;
+            catchup.into_iter().filter(|m| !matches!(m, MeshMsg::AuthComplete { .. })).collect::<Vec<_>>()
+        };
+
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        hear_from(&joined, [43; 32], [40; 32], older_catchup().await, &mut Default::default()).await;
+        assert!(!joined.lane.caught_up(), "an older peer that isn't the link's host doesn't count");
+        assert!(joined.lane.claim_waits_for_catch_up());
+
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        hear_from(&joined, [43; 32], [43; 32], older_catchup().await, &mut Default::default()).await;
+        assert!(joined.lane.caught_up(), "an older link host counts, as before");
+    }
+
+    /// A member's `AuthComplete` names its founder. One that knows a claim we haven't applied yet
+    /// doesn't count until we have: a claim in between would fork us off the owner's board.
+    #[wasm_bindgen_test]
+    fn a_member_that_knows_a_claim_counts_once_we_hold_it() {
+        let (owner, stray) = (Some([50; 32]), Some([51; 32]));
+        let unclaimed = CatchUpSource::AuthComplete { founder: None };
+        assert!(unclaimed.counts(None) && unclaimed.counts(owner));
+        let claimed = CatchUpSource::AuthComplete { founder: owner };
+        assert!(!claimed.counts(None), "we haven't applied the owner's claim yet");
+        assert!(claimed.counts(owner));
+        assert!(!claimed.counts(stray), "we follow another claim: its Hellos say nothing about ours");
+        assert!(CatchUpSource::Host.counts(None), "the link's host counts as before");
+
+        let mut auth_completes = AuthCompletes::default();
+        let (host, member, me) = (Some([60; 32]), [61; 32], [62; 32]);
+        assert_eq!(CatchUpSource::of(member, true, host, &auth_completes), None, "no AuthComplete, not the host");
+        assert_eq!(CatchUpSource::of([60; 32], true, host, &auth_completes), Some(CatchUpSource::Host));
+        assert_eq!(CatchUpSource::of([60; 32], false, host, &auth_completes), None, "relayed: not from the host itself");
+        auth_completes.note(member, false, me, member, owner);
+        auth_completes.note([60; 32], true, me, member, owner);
+        auth_completes.note(me, true, me, me, None);
+        assert!(auth_completes.0.is_empty(), "relayed, naming another peer, or our own echo: ignored");
+        auth_completes.note(member, true, me, member, owner);
+        assert_eq!(CatchUpSource::of(member, true, host, &auth_completes), Some(claimed));
+        assert_eq!(CatchUpSource::of(member, false, host, &auth_completes), None, "relayed: not from the member itself");
+        assert_eq!(CatchUpSource::of(member, true, None, &auth_completes), None, "a hosting session catches up with no one");
+        auth_completes.forget(member);
+        assert_eq!(CatchUpSource::of(member, true, host, &auth_completes), None, "gone with its neighbor");
+    }
+
+    /// A member's `AuthComplete` lasts only while it stays our neighbor (review of #110). Member B
+    /// says the board is unclaimed, then leaves; the board gets claimed and B learns it; B comes
+    /// back, but only its Hello reaches us (its fresh `AuthComplete` and trust log are lost). A
+    /// joiner that forgot B on `NeighborDown` still waits; one that kept B's stale entry would
+    /// catch up as unclaimed and could claim, forking itself off the owner's board.
+    #[wasm_bindgen_test]
+    async fn a_members_auth_complete_goes_with_its_neighbor() {
+        let (host, member) = ([40; 32], [44; 32]);
+        let b = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("member"), true);
+        b.lane.caught_up.set(true);
+        let says_unclaimed = MeshMsg::AuthComplete { id: member, founder: None };
+        let first = neighbor_catchup_of(&b, member).await;
+        assert!(first.iter().any(|m| matches!(m, MeshMsg::AuthComplete { id, founder: None } if *id == member)));
+
+        let (forgot, kept) = (
+            Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("forgot"), true),
+            Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("kept"), true),
+        );
+        let (mut forgot_completes, mut kept_completes) = (AuthCompletes::default(), AuthCompletes::default());
+        let copy = |m: &MeshMsg| -> MeshMsg { postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap() };
+        hear_from(&forgot, member, host, vec![copy(&says_unclaimed)], &mut forgot_completes).await;
+        hear_from(&kept, member, host, vec![copy(&says_unclaimed)], &mut kept_completes).await;
+        forgot_completes.forget(member);
+
+        let owner = DeviceKey::generate();
+        for entry in [owner.genesis(), owner.set_access(AccessMode::LinkEditor, 1, [7; 16])] {
+            b.lane.clone().process(TrustAction::Receive(entry), None, None, Publish::None).await.unwrap();
+        }
+        assert_eq!(b.lane.founder(), Some(owner.id()));
+        let only_hello = || async {
+            let again = neighbor_catchup_of(&b, member).await;
+            assert!(again.iter().any(|m| matches!(m, MeshMsg::AuthComplete { founder: Some(_), .. })), "B now names the owner");
+            let hello: Vec<MeshMsg> = again
+                .into_iter()
+                .filter(|m| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }) | MeshMsg::SignedSync(_) | MeshMsg::Sealed(_)))
+                .collect();
+            assert!(!hello.is_empty(), "B sends a Hello");
+            hello
+        };
+
+        hear_from(&kept, member, host, only_hello().await, &mut kept_completes).await;
+        assert!(kept.lane.caught_up(), "a kept stale entry counts B's Hello as unclaimed: the hazard");
+        hear_from(&forgot, member, host, only_hello().await, &mut forgot_completes).await;
+        assert!(!forgot.lane.caught_up(), "B's Hello alone doesn't count once B was forgotten");
+        assert!(forgot.lane.claim_waits_for_catch_up());
+        let refused = lane_trust(forgot.lane.clone(), TrustAction::Claim).await;
+        assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
+    }
+
+    /// A joined session says it holds the board's auth log only once it has caught up: then it
+    /// sends its auth log again and `AuthComplete` to the neighbors it already has. A session that
+    /// knows the board is claimed but lacks the genesis never says so (it would read as unclaimed).
+    #[wasm_bindgen_test]
+    async fn a_joined_session_says_it_holds_the_auth_log_once_caught_up() {
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        assert!(!joined.lane.holds_full_auth_log());
+        joined.lane.caught_up.set(true);
+        joined.lane.announce_auth_complete();
+        let sent = sent_messages(&joined);
+        assert!(matches!(sent.last(), Some(MeshMsg::AuthComplete { id, founder: None }) if *id == [9; 32]), "{}", sent.len());
+
+        let host = Tab::new(generate_secret(), DeviceKey::generate(), Syncer::new("host"));
+        assert!(host.lane.holds_full_auth_log(), "a host session holds it from the start");
+        host.lane.au.borrow_mut().set_claimed_hint();
+        let au = host.lane.au.borrow();
+        assert!(!auth_catchup(&au, [9; 32], true).iter().any(|(_, m)| matches!(m, MeshMsg::AuthComplete { .. })));
     }
 }

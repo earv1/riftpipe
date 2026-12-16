@@ -680,9 +680,11 @@ over riftpipe's wasm file API). What remains:
   "Passkey device-linking" below.)
   **A joined device claims only once caught up — done (2026-12, tk_b5b0eccc).**
   `lockBoard()` / `claimWithPasskey()` reject ("Board still syncing…") on a board
-  this session joined by a link until it has caught up with the link's host. Open:
-  a competing claim still splits the devices that hear it first (one genesis,
-  first applied wins); the tie-break is an owner decision on the card.
+  this session joined by a link until it has caught up with the link's host,
+  or (tk_6c0785de) with any member that holds the board's full auth log and says
+  so with `MeshMsg::AuthComplete`. Open: a competing claim still splits the devices
+  that hear it first (one genesis, first applied wins); the tie-break is an owner
+  decision on tk_b5b0eccc.
 - **Epoch-key mesh seal — done (`PROTOCOL_VERSION` 4, shared with folder deletes).** `core::epoch::EpochBook`
   wires the content key into the mesh for real: on a **Restricted** board,
   `Sync`/`SignedSync` is sealed a second time under the current epoch key

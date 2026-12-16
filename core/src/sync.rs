@@ -366,6 +366,15 @@ pub enum MeshMsg {
     /// Content (`Sync`/`SignedSync`) sealed under an epoch key — only devices
     /// wrapped into that epoch can open it. APPENDED (v4).
     Sealed(crate::epoch::SealedMsg),
+    /// "Peer `id` holds the board's full auth log, and its genesis names `founder`
+    /// (`None`: unclaimed)": it hosts the board, or caught up with a peer that does.
+    /// Sent right after the sender's auth catch-up (trust log + epoch announces) and
+    /// ahead of its `Hello`, so a link-joined browser may catch up with any such peer
+    /// before it claims, not only with the link's host (SECURITY.md → *Known limits*).
+    /// Counts only when it arrives straight from `id`. APPENDED: older peers skip it,
+    /// and never send it, so they count only as the link's host. No protocol bump: an
+    /// older peer loses nothing by skipping it.
+    AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
 }
 
 /// FNV-1a 64-bit — a tiny, dependency-free content hash for chunk ids. Not
@@ -3456,6 +3465,7 @@ mod wire_compat {
             (MeshMsg::Request(crate::onboard::JoinRequest::create(&k, "x")), 6),
             (MeshMsg::Epoch(crate::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
             (MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
+            (MeshMsg::AuthComplete { id: [0; 32], founder: None }, 9),
         ];
         for (msg, index) in cases {
             let bytes = postcard::to_allocvec(&msg).unwrap();
@@ -3635,6 +3645,48 @@ mod wire_compat {
         // Sanity check: the legacy enum matches on an entry it does know.
         let genesis_bytes = postcard::to_allocvec(&k.genesis()).unwrap();
         assert!(postcard::from_bytes::<LegacyV6TrustEntry>(&genesis_bytes).is_ok());
+    }
+
+    /// `MeshMsg::AuthComplete` (index 9, pinned above) is APPENDED: a peer built before it
+    /// fails to decode the frame, and every driver skips a frame that won't decode, so an
+    /// older peer ignores it (and, never sending it, counts for a joiner's claim only as the
+    /// link's host).
+    #[test]
+    fn peers_before_auth_complete_skip_it() {
+        use crate::identity::{DeviceKey, SignedWrite};
+
+        /// The mesh wire enum exactly as peers before `AuthComplete` know it.
+        #[derive(serde::Deserialize)]
+        enum LegacyMeshMsg {
+            #[allow(dead_code)]
+            Sync(SyncMsg),
+            #[allow(dead_code)]
+            Presence { id: [u8; 32], neighbors: Vec<[u8; 32]> },
+            #[allow(dead_code)]
+            Chunk { id: u64, index: u32, total: u32, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            Version { id: [u8; 32], proto: u32 },
+            #[allow(dead_code)]
+            Trust(crate::identity::TrustEntry),
+            #[allow(dead_code)]
+            SignedSync(SignedWrite),
+            #[allow(dead_code)]
+            Request(crate::onboard::JoinRequest),
+            #[allow(dead_code)]
+            Epoch(crate::epoch::EpochAnnounce),
+            #[allow(dead_code)]
+            Sealed(crate::epoch::SealedMsg),
+        }
+
+        let k = DeviceKey::from_seed(&[8u8; 32]);
+        for founder in [None, Some(k.id())] {
+            let bytes = postcard::to_allocvec(&MeshMsg::AuthComplete { id: [1; 32], founder }).unwrap();
+            assert!(postcard::from_bytes::<LegacyMeshMsg>(&bytes).is_err(), "older peers must skip AuthComplete");
+            assert!(MeshAssembler::new().feed(&bytes).is_some(), "a current peer reads it");
+        }
+        // Sanity check: the legacy enum reads a frame it does know.
+        let bytes = postcard::to_allocvec(&MeshMsg::Trust(k.genesis())).unwrap();
+        assert!(postcard::from_bytes::<LegacyMeshMsg>(&bytes).is_ok());
     }
 
     /// The mismatch detector: an announced different version flags once;

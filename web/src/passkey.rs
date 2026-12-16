@@ -121,7 +121,8 @@ async fn passkey_for_claim(rp_id: &str) -> Option<PasskeyCredential> {
 /// prompt, if none yet) on the board's trust log, claiming the board first if it's
 /// unclaimed. `true` once registered; `false` if unsupported, cancelled, or the
 /// board belongs to someone else. Rejects ("Board still syncing…"), before any prompt,
-/// on a board this device joined by a link until it has caught up with the link's host.
+/// on a board this device joined by a link until it has caught up with the link's host
+/// or another member that holds the board's full auth log.
 #[wasm_bindgen(js_name = claimWithPasskey)]
 pub async fn claim_with_passkey() -> Result<bool, JsValue> {
     if !rp_supported() {
