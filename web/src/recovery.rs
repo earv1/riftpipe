@@ -1226,9 +1226,18 @@ async fn read_fenced_text_in(locks: Result<JsValue, JsValue>, topic: [u8; 32], p
     }
 }
 
+thread_local! {
+    /// This tab's id on its recovery wakes, so its own `WakeListener` skips them.
+    static TAB_ID: String = new_id().iter().map(|b| format!("{b:02x}")).collect();
+}
+
+/// Wakes the recovery of every other tab on board `topic`; this tab's own `WakeListener` skips it
+/// (a self-wake re-ran a full retry after every commit).
 pub(crate) fn wake_siblings(topic: [u8; 32]) {
     if let Ok(channel) = web_sys::BroadcastChannel::new(&lock_name(&topic)) {
-        let _ = channel.post_message(&JsValue::NULL);
+        TAB_ID.with(|id| {
+            let _ = channel.post_message(&JsValue::from_str(id));
+        });
         channel.close();
     }
 }
@@ -1239,14 +1248,36 @@ pub(crate) struct WakeListener {
 }
 
 impl WakeListener {
-    /// Calls `wake` on each sibling wake for `topic`, after forgetting this tab's known text records
-    /// at once: the waking tab may be an older build that wrote records without bumping the token.
-    pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
+    /// Calls `wake` on each sibling wake for `topic` (skipping this tab's own wakes), after
+    /// forgetting this tab's known text records at once: the waking tab may be an older build that
+    /// wrote records without bumping the token.
+    pub(crate) fn new(topic: [u8; 32], wake: impl FnMut() + 'static) -> Option<Self> {
+        let tab = TAB_ID.with(Clone::clone);
+        Self::for_tab(topic, tab, wake)
+    }
+
+    /// A listener standing in for another tab in a test page, so it takes this page's own wakes
+    /// as a sibling's.
+    #[cfg(test)]
+    pub(crate) fn in_sibling_tab(topic: [u8; 32], wake: impl FnMut() + 'static) -> Option<Self> {
+        Self::for_tab(topic, "sibling-tab".to_owned(), wake)
+    }
+
+    fn for_tab(
+        topic: [u8; 32],
+        tab: String,
+        mut wake: impl FnMut() + 'static,
+    ) -> Option<Self> {
         let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
-        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| {
-            opfs::forget_known_records(&topic);
-            wake()
-        });
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+            move |event: web_sys::MessageEvent| {
+                if event.data().as_string().as_deref() == Some(tab.as_str()) {
+                    return;
+                }
+                opfs::forget_known_records(&topic);
+                wake()
+            },
+        );
         channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
         Some(Self {
             channel,
@@ -1348,6 +1379,29 @@ mod tests {
         recovery::{LateCut, RevokeIntent},
     };
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// A wake from an older build carries no tab id (`null`): it still wakes this tab, while this tab's own wake
+    /// does not (tk_397eaa8f).
+    #[wasm_bindgen_test]
+    async fn an_older_builds_null_wake_still_wakes() {
+        let topic = generate_secret();
+        let wakes = Rc::new(std::cell::Cell::new(0));
+        let _listener = WakeListener::new(topic, {
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        })
+        .unwrap();
+        // A message on a BroadcastChannel arrives in a later task.
+        let delivered = || gloo_timers::future::TimeoutFuture::new(200);
+        wake_siblings(topic);
+        delivered().await;
+        assert_eq!(wakes.get(), 0, "this tab's own wake");
+        let older = web_sys::BroadcastChannel::new(&lock_name(&topic)).unwrap();
+        older.post_message(&JsValue::NULL).unwrap();
+        older.close();
+        delivered().await;
+        assert_eq!(wakes.get(), 1, "an older build's wake");
+    }
 
     /// A lock request that fails without ever running the read (it throws, or its promise rejects)
     /// must not leave the read counted as waiting: the lane would keep handing the lock back.

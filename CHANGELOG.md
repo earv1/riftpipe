@@ -6,6 +6,23 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-16
+
+### Fixed
+- Browser: a tab's own text commit no longer wakes its own recovery (riftpipe/tk_397eaa8f). The recovery wake
+  reached the tab that posted it too, so every commit re-ran a full retry there, holding the board's recovery lock
+  for about a second over every text path; under load that was most of the mesh's retry time. A wake now carries
+  its tab's id and that tab's listener skips it; a wake from an older build (no id) still wakes.
+- Browser: the once-a-second retry while something is pending checks only the blocked paths, the journal's intents
+  and the rest of an unfinished sweep. Startup, a sibling tab's wake and the 30 s idle sweep still sweep every text
+  path: a retry checks 8 paths, so the following ticks carry a sweep on until it has checked them all, and run a
+  sweep that failed again.
+
+### Added
+- Browser perf spans (`globalThis.__riftpipePerf`): `mesh:retry:<reason>` (startup, sibling-wake, sibling-trust,
+  lease, idle-sweep, pending) beside `mesh:retry`, and `mesh:path:<input>` (admitted, save, remove, scan, retry)
+  beside `mesh:path`.
+
 ## [0.1.10] - 2026-12-16
 
 ### Changed
@@ -16,6 +33,7 @@ release may change the wire protocol or the on-disk formats.
   (`CHANNEL_RESOLVE_GAP_MS`), and backs off further, to 30 s, past a 5-minute wait
   (`CHANNEL_RESOLVE_LONG_GAP_MS`/`CHANNEL_RESOLVE_LONG_WAIT_MS`). The fast phase's floor caps a requester at
   `CHANNEL_RESOLVE_MAX_PER_MIN` (20) resolves/minute.
+
 ## [0.1.9] - 2026-12-16
 
 ### Fixed
