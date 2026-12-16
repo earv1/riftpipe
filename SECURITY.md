@@ -363,6 +363,18 @@ rotates.
 - **Equal characters.** The compensating edit is built from the characters
   themselves (not a text diff), so of two equal adjacent characters it removes
   the late one.
+- **Publication check and tabs on an older build.** Before a browser tab
+  advertises or serves a card, it checks that the card's cached record is
+  still the canonical one. To keep that cheap, a tab trusts the records it last
+  read or wrote while the board's record token, kept in the same IndexedDB
+  store, is unchanged. Every record write or removal sets a fresh token before
+  and after itself, under the recovery lock. A tab on a build from before the
+  token writes records without setting it. While such a tab is open on the
+  same board after a deploy, a newer tab can go on publishing a record that
+  the older tab has just replaced, for example an undo superseding late edits.
+  That lasts until the older tab's sibling wake reaches it, or for at most the
+  30 s recheck interval. Reloading every tab of the board after a deploy
+  closes the window.
 
 ## General access (protocol v7)
 

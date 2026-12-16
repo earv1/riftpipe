@@ -1732,8 +1732,9 @@ fn spawn_recovery(
                 continue;
             }
             if woken || sweep {
-                // A sibling tab may have written records without marking them (one from before
-                // the record token), so recheck every cached record against OPFS.
+                // A sibling tab from before the record token may have written records without
+                // setting it, so recheck every cached record against OPFS. (A sibling wake has
+                // already forgotten them in the recovery WakeListener, before this loop ran.)
                 crate::opfs::forget_known_records(&lane.topic());
                 last = now;
             }

@@ -213,6 +213,56 @@ fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue>
     Ok(tx)
 }
 
+/// The recovery store's key for board `topic`'s text-record token (never a hex board key).
+fn record_token_key(topic: &[u8; 32]) -> String {
+    format!("record-token-{}", board_key(topic))
+}
+
+/// Wait for `tx` to commit; `Err` if it aborted.
+async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
+    let (send, recv) = oneshot::channel();
+    let send = Rc::new(RefCell::new(Some(send)));
+    let complete = Closure::once({
+        let send = send.clone();
+        move || {
+            if let Some(send) = send.borrow_mut().take() {
+                let _ = send.send(true);
+            }
+        }
+    });
+    let abort = Closure::once(move || {
+        if let Some(send) = send.borrow_mut().take() {
+            let _ = send.send(false);
+        }
+    });
+    tx.set_oncomplete(Some(complete.as_ref().unchecked_ref()));
+    tx.set_onabort(Some(abort.as_ref().unchecked_ref()));
+    let committed = recv.await;
+    tx.set_oncomplete(None);
+    tx.set_onabort(None);
+    if committed.ok() == Some(true) {
+        Ok(())
+    } else {
+        Err(tx
+            .error()
+            .map(JsValue::from)
+            .unwrap_or_else(|| error("record token transaction aborted")))
+    }
+}
+
+/// Set board `topic`'s text-record token to a fresh value and return it. Every text-record write
+/// or removal does this before and after, under the recovery lock, so a tab that read the token in
+/// an earlier hold sees a different one and stops trusting the records it already knows.
+pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<String, JsValue> {
+    let db = open_database().await?;
+    let fresh = board_key(&generate_secret());
+    let tx = strict_write_transaction(&db.0)?;
+    tx.object_store(BOARDS)?
+        .put_with_key(&JsValue::from_str(&fresh), &record_token_key(topic).into())?;
+    transaction_done(&tx).await?;
+    Ok(fresh)
+}
+
 /// Records `performance.measure(name)` from `start` when dropped (every exit of a scope).
 struct MeasureOnDrop(&'static str, Option<f64>);
 
@@ -223,6 +273,15 @@ impl Drop for MeasureOnDrop {
 }
 
 impl RecoveryLock {
+    /// Board's text-record token as of this hold (`None` before any record write set one).
+    pub(crate) async fn record_token(&self) -> Result<Option<String>, JsValue> {
+        let db = self.database().await?;
+        let tx = db.0.transaction_with_str(BOARDS)?;
+        let request = tx.object_store(BOARDS)?.get(&record_token_key(&self.topic).into())?;
+        transaction_done(&tx).await?;
+        Ok(request.result()?.as_string())
+    }
+
     pub(crate) async fn load(&self, device: DeviceId) -> Lookup<RecoveryState> {
         if let Some(state) = self.held_state(device) {
             crate::perf::measure("recovery:held-read", crate::perf::start());
@@ -1163,9 +1222,14 @@ pub(crate) struct WakeListener {
 }
 
 impl WakeListener {
+    /// Calls `wake` on each sibling wake for `topic`, after forgetting this tab's known text records
+    /// at once: the waking tab may be an older build that wrote records without bumping the token.
     pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
         let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
-        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| wake());
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| {
+            opfs::forget_known_records(&topic);
+            wake()
+        });
         channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
         Some(Self {
             channel,

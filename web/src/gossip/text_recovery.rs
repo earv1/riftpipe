@@ -438,14 +438,17 @@ impl MeshText {
     ) -> Result<BTreeSet<String>, JsValue> {
         let t = perf::start();
         let mut blocked = self.blocked_locked(lock).await?;
+        let token = lock.record_token().await?;
         for path in self.cached_text_paths() {
-            self.check_cached_path(&path, &mut blocked).await;
+            self.check_cached_path(&path, token.as_deref(), &mut blocked).await;
         }
         perf::measure("mesh:publication", t);
         Ok(blocked)
     }
 
-    async fn check_cached_path(&self, path: &str, blocked: &mut BTreeSet<String>) {
+    /// Hold `path` back from publication unless its cached record is the canonical one. `token` is
+    /// the board's record token read in this hold (see [`opfs::read_record_known`]).
+    async fn check_cached_path(&self, path: &str, token: Option<&str>, blocked: &mut BTreeSet<String>) {
         if blocked.contains(path) {
             return;
         }
@@ -453,7 +456,7 @@ impl MeshText {
             return;
         };
         let t = perf::start();
-        let canonical = opfs::read_record_known(&self.topic, path).await;
+        let canonical = opfs::read_record_known(&self.topic, path, token).await;
         perf::measure("mesh:check-path", t);
         if !matches!(canonical, Lookup::Found(record) if record == cached) {
             self.work.borrow_mut().retry.insert(path.to_owned());
@@ -470,7 +473,8 @@ impl MeshText {
             SyncMsg::Hello { .. } => self.checked_publication_locked(lock).await,
             SyncMsg::Resync { path } if is_text_path(path) => {
                 let mut blocked = self.blocked_locked(lock).await?;
-                self.check_cached_path(path, &mut blocked).await;
+                let token = lock.record_token().await?;
+                self.check_cached_path(path, token.as_deref(), &mut blocked).await;
                 Ok(blocked)
             }
             _ => self.blocked_locked(lock).await,
@@ -1260,6 +1264,51 @@ mod tests {
         assert_eq!(
             opfs::read_text_path_checked(&topic, CARD).await,
             Lookup::Found("one\ntwo\n".to_owned())
+        );
+    }
+
+    /// An older build writes records without setting the record token, then wakes its siblings.
+    /// Until the wake, a known record still answers (the deploy window); after it, OPFS does.
+    #[wasm_bindgen_test]
+    async fn recovery_web_wake_forgets_records_an_older_build_wrote() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let mut cache = Syncer::new(device_gossip_agent(&key));
+        cache.local_text(CARD, "mine\n").unwrap();
+        let mine = cache.durable(CARD).unwrap();
+        let mut sibling = Syncer::new("sibling");
+        sibling.local_text(CARD, "theirs\n").unwrap();
+        let theirs = sibling.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &mine).await?;
+            opfs::write_text_path_checked(&topic, CARD, "mine\n").await
+        })
+        .await
+        .unwrap();
+        let tab = Tab::new(topic, key, cache);
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(tab.drain().iter().any(contains_card), "the canonical record publishes");
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_as_older_build(&topic, &theirs).await
+        })
+        .await
+        .unwrap();
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(tab.drain().iter().any(contains_card), "no token change and no wake yet: the known record answers");
+        let (send, wake) = futures_channel::oneshot::channel();
+        let mut send = Some(send);
+        let _listener = recovery::WakeListener::new(topic, move || {
+            if let Some(send) = send.take() {
+                let _ = send.send(());
+            }
+        })
+        .unwrap();
+        recovery::wake_siblings(topic);
+        wake.await.unwrap();
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(
+            !tab.drain().iter().any(contains_card),
+            "after the wake the check reads OPFS and holds the superseded record back"
         );
     }
 
