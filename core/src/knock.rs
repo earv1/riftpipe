@@ -31,6 +31,7 @@ pub type Fingerprint = [u8; 4];
 const KNOCK_CONTEXT: &str = "riftpipe knock v1";
 const INVITE_SEAL_CONTEXT: &str = "riftpipe invite seal v1";
 const KNOCK_SIG_TAG: &str = "riftpipe-knock-v1";
+const KNOCK_ANSWER_SIG_TAG: &str = "riftpipe-knock-answer-v1";
 
 /// A request whose `sent_ms` is further than this from the receiver's clock is ignored
 /// (a replay, or a badly skewed clock).
@@ -94,7 +95,10 @@ impl Knock {
     }
 }
 
-/// An owner device's answer to one [`Knock`].
+/// An owner device's answer to one [`Knock`], signed by the answering device so the
+/// board's other owner devices can tell a real answer (from an Admin in their trust log)
+/// and clear the request too. The requester doesn't hold the trust log and can't check
+/// `by`: an invite proves itself by opening; a deny is taken on trust.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct KnockAnswer {
     /// The requester's device id.
@@ -102,6 +106,28 @@ pub struct KnockAnswer {
     /// The answered knock's nonce.
     pub nonce: [u8; 16],
     pub verdict: Verdict,
+    /// The answering device.
+    pub by: DeviceId,
+    /// Signature by `by` over [`answer_msg`].
+    pub sig: Vec<u8>,
+}
+
+/// The bytes a [`KnockAnswer`] signs.
+fn answer_msg(fp: &Fingerprint, device: &DeviceId, nonce: &[u8; 16], verdict: &Verdict) -> Vec<u8> {
+    postcard::to_allocvec(&(KNOCK_ANSWER_SIG_TAG, fp, device, nonce, verdict)).expect("encode")
+}
+
+impl KnockAnswer {
+    /// `by`'s answer `verdict` on board `fp` to the knock (`device`, `nonce`).
+    pub fn create(by: &DeviceKey, fp: &Fingerprint, device: DeviceId, nonce: [u8; 16], verdict: Verdict) -> Self {
+        let sig = by.sign(&answer_msg(fp, &device, &nonce, &verdict)).to_vec();
+        KnockAnswer { device, nonce, verdict, by: by.id(), sig }
+    }
+
+    /// Signed by `by` for board `fp`.
+    pub fn verify(&self, fp: &Fingerprint) -> bool {
+        verify(&self.by, &answer_msg(fp, &self.device, &self.nonce, &self.verdict), &self.sig)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -239,14 +265,28 @@ impl KnockInbox {
         self.rows.iter().find(|(k, _)| k.request.device_id == *device).map(|(k, _)| k)
     }
 
-    /// Answer `device`'s pending knock with `verdict` at `now`: the row goes, and the
-    /// answer is kept to re-send. `None` if no knock from `device` is pending.
-    pub fn answer(&mut self, device: &DeviceId, verdict: Verdict, now: u64) -> Option<KnockAnswer> {
+    /// Answer `device`'s pending knock on board `fp` with `verdict`, signed by `by`, at
+    /// `now`: the row goes, and the answer is kept to re-send. `None` if no knock from
+    /// `device` is pending.
+    pub fn answer(&mut self, by: &DeviceKey, fp: &Fingerprint, device: &DeviceId, verdict: Verdict, now: u64) -> Option<KnockAnswer> {
         let at = self.rows.iter().position(|(k, _)| k.request.device_id == *device)?;
         let (knock, _) = self.rows.remove(at);
-        let answer = KnockAnswer { device: *device, nonce: knock.nonce, verdict };
+        let answer = KnockAnswer::create(by, fp, *device, knock.nonce, verdict);
         self.answered.push((answer.clone(), now));
         Some(answer)
+    }
+
+    /// Another owner device answered (the caller checked `answer` is signed by one that
+    /// may answer): clear the matching pending row and keep the answer to re-send.
+    /// `true` if a row went.
+    pub fn settle(&mut self, answer: KnockAnswer, now: u64) -> bool {
+        let before = self.rows.len();
+        self.rows.retain(|(k, _)| !(k.request.device_id == answer.device && k.nonce == answer.nonce));
+        let settled = self.rows.len() != before;
+        if settled {
+            self.answered.push((answer, now));
+        }
+        settled
     }
 }
 
@@ -347,9 +387,11 @@ mod tests {
         let (_, k) = knock(1, "Ann", 1, now);
         let device = k.request.device_id;
         inbox.offer(k.clone(), &FP, now);
-        assert_eq!(inbox.answer(&[0; 32], Verdict::Deny, now), None, "no such request");
-        let answer = inbox.answer(&device, Verdict::Deny, now).expect("answered");
+        let owner = DeviceKey::from_seed(&[50; 32]);
+        assert_eq!(inbox.answer(&owner, &FP, &[0; 32], Verdict::Deny, now), None, "no such request");
+        let answer = inbox.answer(&owner, &FP, &device, Verdict::Deny, now).expect("answered");
         assert_eq!(answer.nonce, k.nonce);
+        assert!(answer.verify(&FP) && !answer.verify(&[0; 4]), "signed by the owner for this board");
         assert_eq!(inbox.pending().count(), 0);
         assert_eq!(inbox.offer(k.clone(), &FP, now + 60_000), Offered::Answered(answer));
         let (key, _) = knock(1, "Ann", 1, now);
@@ -357,5 +399,21 @@ mod tests {
         assert_eq!(inbox.offer(fresh, &FP, now + 61_000), Offered::Shown, "a new request (new nonce) asks again");
         inbox.prune(now + KNOCK_ANSWER_KEEP_MS + 1);
         assert_eq!(inbox.offer(k, &FP, now + KNOCK_ANSWER_KEEP_MS + 1), Offered::Dropped, "the old knock is stale by then");
+    }
+
+    #[test]
+    fn another_owners_answer_settles_the_matching_request_only() {
+        let mut inbox = KnockInbox::default();
+        let now = 3_000_000;
+        let (_, k) = knock(1, "Ann", 1, now);
+        let device = k.request.device_id;
+        inbox.offer(k.clone(), &FP, now);
+        let other_owner = DeviceKey::from_seed(&[51; 32]);
+        let stale = KnockAnswer::create(&other_owner, &FP, device, [9; 16], Verdict::Deny);
+        assert!(!inbox.settle(stale, now), "an answer to an older knock leaves this one");
+        let answer = KnockAnswer::create(&other_owner, &FP, device, k.nonce, Verdict::Deny);
+        assert!(inbox.settle(answer.clone(), now));
+        assert_eq!(inbox.pending().count(), 0);
+        assert_eq!(inbox.offer(k, &FP, now + 1), Offered::Answered(answer), "and re-sends it");
     }
 }
