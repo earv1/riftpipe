@@ -144,7 +144,7 @@ jobs:
       - name: Upload the macOS archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
       - name: Mark Latest once every archive (Linux + macOS, 4 targets) is attached
         env:
           GH_TOKEN: ${{ github.token }}
