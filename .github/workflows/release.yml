@@ -135,6 +135,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # No checkout in this job, so gh can't infer the repo from git: name it.
+    env:
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
         with:
