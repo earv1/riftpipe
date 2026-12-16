@@ -6,6 +6,12 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.0.0-ci-test-1] - 2026-12-16
+
+### Changed
+- Throwaway tag for testing release.yml's Linux-first publish (riftpipe tk_4ce0899a); deleted after the test, not
+  a real release.
+
 ## [0.1.9] - 2026-12-16
 
 ### Fixed
