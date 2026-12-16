@@ -394,28 +394,55 @@ fn with_known_records<T>(topic: &[u8; 32], token: &str, f: impl FnOnce(&mut Know
 }
 
 /// Before a text-record write or removal (under the recovery lock): a fresh token, so no tab keeps
-/// trusting its known records across the write even if this tab dies before it finishes. A failure
-/// here fails the write.
-async fn record_write_starts(topic: &[u8; 32]) -> Result<(), JsValue> {
-    forget_known_records(topic);
-    crate::recovery::bump_record_token(topic).await.map(|_| ())
+/// trusting its known records across the write even if this tab dies before it finishes. This tab
+/// keeps its own except `path`'s. A failure here fails the write.
+async fn record_write_starts(topic: &[u8; 32], path: &str) -> Result<(), JsValue> {
+    match crate::recovery::bump_record_token(topic).await {
+        Ok(change) => {
+            rekey_known_records(topic, &change, path, None);
+            Ok(())
+        }
+        Err(e) => {
+            forget_known_records(topic);
+            Err(e)
+        }
+    }
 }
 
-/// After a text-record write or removal: another fresh token, with `written` as this tab's only
-/// known record (`None`: nothing known).
+/// After a text-record write or removal: another fresh token, with `written` as `path`'s known
+/// record (`None`: not known).
 async fn record_write_ends(topic: &[u8; 32], path: &str, written: Option<&DurablePath>) {
-    forget_known_records(topic);
     match crate::recovery::bump_record_token(topic).await {
-        Ok(token) => {
-            if let Some(record) = written {
-                with_known_records(topic, &token, |board| {
-                    board.records.insert(path.to_owned(), record.clone());
-                });
-            }
-        }
+        Ok(change) => rekey_known_records(topic, &change, path, written),
         // The token already changed before the write, so other tabs forgot theirs.
-        Err(e) => web_sys::console::warn_1(&e),
+        Err(e) => {
+            forget_known_records(topic);
+            web_sys::console::warn_1(&e);
+        }
     }
+}
+
+/// Move this board's known records to `change`'s fresh token, with `path`'s set to `written`. The
+/// others carry over only if they were known as of the token the change replaced: then no record
+/// was written since they were read, and this write touched only `path`.
+fn rekey_known_records(
+    topic: &[u8; 32],
+    change: &crate::recovery::RecordTokenChange,
+    path: &str,
+    written: Option<&DurablePath>,
+) {
+    KNOWN_RECORDS.with(|known| {
+        let mut known = known.borrow_mut();
+        let board = known.entry(*topic).or_default();
+        if board.token != change.previous {
+            board.records.clear();
+        }
+        board.token = Some(change.fresh.clone());
+        match written {
+            Some(record) => board.records.insert(path.to_owned(), record.clone()),
+            None => board.records.remove(path),
+        };
+    });
 }
 
 /// Forget this tab's known records for `topic`, so the next [`read_record_known`] reads OPFS.
@@ -485,7 +512,7 @@ async fn read_record_unknown(topic: &[u8; 32], path: &str) -> Lookup<DurablePath
 
 pub(crate) async fn write_record_checked(topic: &[u8; 32], record: &DurablePath) -> Result<(), JsValue> {
     text_leaf(&record.path)?;
-    record_write_starts(topic).await?;
+    record_write_starts(topic, &record.path).await?;
     let t = crate::perf::start();
     let result = write_record_unmarked(topic, record).await;
     crate::perf::measure("opfs:write-record", t);
@@ -1031,7 +1058,7 @@ async fn drain_writes() {
                     Some(RecordOp::Remove) => {
                         let root = board_root(&topic).await?;
                         if let Ok(dir) = subdir(&root, SYNC_DIR, false).await {
-                            record_write_starts(&topic).await?;
+                            record_write_starts(&topic, &text_path).await?;
                             let removed = JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&text_path)))).await;
                             record_write_ends(&topic, &text_path, None).await;
                             removed?;
@@ -1961,6 +1988,38 @@ mod tests {
         // Forgotten: the next read goes to OPFS.
         forget_known_records(&topic);
         assert!(matches!(read_record_known(&topic, "k.md", third.as_deref()).await, Lookup::Found(r) if r == rec_v2));
+    }
+
+    /// A record write by this tab keeps its other known records under the new token (tk_1325ef64),
+    /// unless another tab wrote a record since they were read: then none carry over.
+    #[wasm_bindgen_test]
+    async fn known_records_survive_a_write_to_another_path() {
+        use riftpipe_core::sync::DurableKind;
+        let topic = riftpipe_core::crypto::generate_secret();
+        let rec = |path: &str, version| DurablePath { path: path.into(), kind: DurableKind::Lww { version }, disk: [version as u8; 32] };
+        let known = |path: &'static str, token: Option<String>| async move {
+            match read_record_known(&topic, path, token.as_deref()).await {
+                Lookup::Found(r) => r,
+                other => panic!("{path}: {other:?}"),
+            }
+        };
+        write_record_checked(&topic, &rec("a.md", 1)).await.unwrap();
+        write_record_checked(&topic, &rec("b.md", 1)).await.unwrap();
+        // Changed on disk behind this tab's back: what this tab still answers shows what it kept.
+        write_record_as_older_build(&topic, &rec("a.md", 2)).await.unwrap();
+        write_record_as_older_build(&topic, &rec("b.md", 2)).await.unwrap();
+        write_record_checked(&topic, &rec("c.md", 1)).await.unwrap();
+        let token = record_token(topic).await;
+        assert_eq!(known("a.md", token.clone()).await, rec("a.md", 1), "kept across two later writes");
+        assert_eq!(known("b.md", token.clone()).await, rec("b.md", 1), "kept across a later write");
+        assert_eq!(known("c.md", token).await, rec("c.md", 1), "the written record");
+
+        // Another tab's write (its token bumps) and then this tab's: nothing carries over.
+        crate::recovery::bump_record_token(&topic).await.unwrap();
+        write_record_checked(&topic, &rec("c.md", 2)).await.unwrap();
+        let token = record_token(topic).await;
+        assert_eq!(known("a.md", token.clone()).await, rec("a.md", 2), "reread from OPFS");
+        assert_eq!(known("c.md", token).await, rec("c.md", 2));
     }
 
     /// `path`'s text on board `topic`'s tree (`None` if absent).

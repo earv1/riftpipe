@@ -328,28 +328,37 @@ async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
     }
 }
 
-/// Set board `topic`'s text-record token to a fresh value and return it. Every text-record write
-/// or removal does this before and after, under the recovery lock, so a tab that read the token in
-/// an earlier hold sees a different one and stops trusting the records it already knows.
-pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<String, JsValue> {
+/// A text-record token change: the token the store held just before (`None`: never set) and the
+/// fresh one, read and written in one transaction.
+pub(crate) struct RecordTokenChange {
+    pub(crate) previous: Option<String>,
+    pub(crate) fresh: String,
+}
+
+/// Set board `topic`'s text-record token to a fresh value. Every text-record write or removal does
+/// this before and after, under the recovery lock, so a tab that read the token in an earlier hold
+/// sees a different one and stops trusting the records it already knows.
+pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<RecordTokenChange, JsValue> {
     let t = crate::perf::start();
     let bumped = bump_record_token_unmeasured(topic).await;
     crate::perf::measure("recovery:record-token-bump", t);
     HELD_RECORD_TOKENS.with(|held| match &bumped {
-        Ok(fresh) => held.borrow_mut().insert(*topic, Some(fresh.clone())),
+        Ok(change) => held.borrow_mut().insert(*topic, Some(change.fresh.clone())),
         // The put may or may not have committed: read the token again.
         Err(_) => held.borrow_mut().remove(topic),
     });
     bumped
 }
 
-async fn bump_record_token_unmeasured(topic: &[u8; 32]) -> Result<String, JsValue> {
+async fn bump_record_token_unmeasured(topic: &[u8; 32]) -> Result<RecordTokenChange, JsValue> {
     let fresh = board_key(&generate_secret());
     let tx = transaction(strict_write_transaction).await?;
-    tx.object_store(BOARDS)?
-        .put_with_key(&JsValue::from_str(&fresh), &record_token_key(topic).into())?;
+    let store = tx.object_store(BOARDS)?;
+    let key: JsValue = record_token_key(topic).into();
+    let previous = store.get(&key)?;
+    store.put_with_key(&JsValue::from_str(&fresh), &key)?;
     transaction_done(&tx).await?;
-    Ok(fresh)
+    Ok(RecordTokenChange { previous: previous.result()?.as_string(), fresh })
 }
 
 /// Records `performance.measure(name)` from `start` when dropped (every exit of a scope).
@@ -1690,10 +1699,11 @@ mod tests {
             assert_eq!(lock.record_token().await?, None);
             let reads = record_token_reads(&topic);
             assert_eq!(lock.record_token().await?, None);
-            let fresh = bump_record_token(&topic).await?;
-            assert_eq!(lock.record_token().await?.as_deref(), Some(fresh.as_str()));
+            let change = bump_record_token(&topic).await?;
+            assert_eq!(change.previous, None);
+            assert_eq!(lock.record_token().await?.as_deref(), Some(change.fresh.as_str()));
             assert_eq!(record_token_reads(&topic), reads, "a hold reads its token once");
-            Ok(fresh)
+            Ok(change.fresh)
         })
         .await
         .unwrap();
