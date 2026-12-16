@@ -1042,13 +1042,19 @@ impl Syncer {
     /// (we answer with its `Delete`), plus `they_ahead` if their copy may hold ops or a version
     /// past the delete.
     pub fn compare_hello(&self, msg: &SyncMsg) -> Option<HelloCmp> {
+        self.compare_hello_excluding(msg, |_| false)
+    }
+
+    /// [`Self::compare_hello`] with every path `excluded` names left out on both sides, as if
+    /// neither peer held it (a path held back from sync is neither ahead nor behind).
+    pub fn compare_hello_excluding(&self, msg: &SyncMsg, excluded: impl Fn(&str) -> bool) -> Option<HelloCmp> {
         let SyncMsg::Hello { versions, lww_versions } = msg else { return None };
         let mut cmp = HelloCmp::default();
         let their: HashMap<String, Vv> = versions.iter().cloned().collect();
 
         // Text, their side.
         for (path, vv) in &their {
-            if is_wal_path(path) {
+            if is_wal_path(path) || excluded(path) {
                 continue;
             }
             if self.parked.contains(path) {
@@ -1078,7 +1084,7 @@ impl Syncer {
             }
         }
         // Text, our side.
-        for (path, doc) in &self.docs {
+        for (path, doc) in self.docs.iter().filter(|(p, _)| !excluded(p)) {
             let their_vv = their.get(path).cloned().unwrap_or_default();
             if doc.has_ops_since(&their_vv) {
                 cmp.we_ahead = true;
@@ -1086,7 +1092,7 @@ impl Syncer {
         }
         // LWW, their side.
         let their_lww: HashMap<String, u64> = lww_versions.iter().cloned().collect();
-        for (path, v) in &their_lww {
+        for (path, v) in their_lww.iter().filter(|(p, _)| !excluded(p)) {
             // A `.wal` path's watermarks ride `versions`, never `lww_versions`; a v6 peer's
             // `.png` rides `Lww`, which v7 ignores: neither is "they_ahead".
             if is_wal_path(path) || is_image_path(path) {
@@ -1120,20 +1126,20 @@ impl Syncer {
             }
         }
         // LWW, our side.
-        for (path, (mine, _)) in &self.lww {
+        for (path, (mine, _)) in self.lww.iter().filter(|(p, _)| !excluded(p)) {
             if their_lww.get(path).is_none_or(|t| mine > t) {
                 cmp.we_ahead = true;
             }
         }
         // Records, our side.
-        for (path, r) in &self.records {
+        for (path, r) in self.records.iter().filter(|(p, _)| !excluded(p)) {
             if their_lww.get(path) != Some(&record::digest(r)) {
                 cmp.we_ahead = true;
             }
         }
         // WAL, both sides: per-writer contiguous watermarks, plus a prefix hash per writer so
         // an equivocation (same ids, different frames) is not mistaken for agreement.
-        for (path, vv) in their.iter().filter(|(p, _)| is_wal_path(p)) {
+        for (path, vv) in their.iter().filter(|(p, _)| is_wal_path(p) && !excluded(p)) {
             let theirs = wal_wm(vv);
             let ours = self.wals.get(path).map(|r| r.watermarks()).unwrap_or_default();
             if theirs.iter().any(|(w, s)| ours.get(w).is_none_or(|o| s > o)) {
@@ -1144,7 +1150,7 @@ impl Syncer {
                 cmp.we_ahead = true;
             }
         }
-        for (path, r) in &self.wals {
+        for (path, r) in self.wals.iter().filter(|(p, _)| !excluded(p)) {
             let theirs = their.get(path).map(|vv| wal_wm(vv)).unwrap_or_default();
             if r.watermarks().iter().any(|(w, s)| theirs.get(w).is_none_or(|t| s > t)) {
                 cmp.we_ahead = true;
@@ -4756,6 +4762,28 @@ mod tests {
         assert!(b.compare_hello(&a.hello()).unwrap().consistent());
 
         assert!(a.compare_hello(&SyncMsg::Resync { path: "x".into() }).is_none());
+    }
+
+    #[test]
+    fn compare_hello_excluding_leaves_a_path_out_on_both_sides() {
+        let mut a = Syncer::new("a");
+        let mut b = Syncer::new("b");
+        a.local_text("held.md", "x\n");
+        sync(&mut a, &mut b);
+        // Both hold held.md in sync; a's Hello leaves it out, as a held path is.
+        let held = |p: &str| p == "held.md";
+        let theirs = b.hello().without_blocked_paths(held).unwrap();
+        assert!(!a.compare_hello(&theirs).unwrap().consistent(), "plain: only we hold it");
+        assert!(a.compare_hello_excluding(&theirs, held).unwrap().consistent());
+        // Their full Hello names it: still consistent, and a real difference elsewhere shows.
+        assert!(a.compare_hello_excluding(&b.hello(), held).unwrap().consistent());
+        b.local_text("held.md", "x\ny\n");
+        assert!(a.compare_hello_excluding(&b.hello(), held).unwrap().consistent());
+        b.local_text("other.md", "z\n");
+        assert_eq!(
+            a.compare_hello_excluding(&b.hello(), held),
+            Some(HelloCmp { we_ahead: false, they_ahead: true })
+        );
     }
 
     #[test]

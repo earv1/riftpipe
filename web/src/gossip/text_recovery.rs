@@ -536,7 +536,7 @@ impl MeshText {
                     continue;
                 };
                 if let Some(inventory) = inventory {
-                    let comparison = self.sy.borrow().compare_hello(&msg);
+                    let comparison = self.sy.borrow().compare_hello_excluding(&msg, blocked);
                     let inventory_blocked = hello_names_any(&inventory, &paths);
                     comparisons.push(DirectHello::Writer { comparison, inventory, inventory_blocked });
                 }
@@ -552,7 +552,7 @@ impl MeshText {
             comparisons.extend(
                 self.sy
                     .borrow()
-                    .compare_hello(&msg)
+                    .compare_hello_excluding(&msg, blocked)
                     .filter(|_| direct.is_some())
                     .and_then(|c| c.from_reader(defer))
                     .map(DirectHello::Reader),
@@ -2120,6 +2120,33 @@ mod tests {
         assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Confirmed,
             "a held path the host inventory doesn't name must not hold host catch-up");
     }
+    /// A neighbour in sync on everything, held card included: the held card is left out of the
+    /// comparison on both sides, so it is consistent rather than "we're ahead".
+    #[wasm_bindgen_test]
+    async fn recovery_web_held_path_named_by_a_neighbour_is_not_ahead() {
+        let (topic, seed, cache, incoming) = fixture(true, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
+        tab.event(Some(incoming), Publish::None).await;
+        let lane = tab.lane.clone();
+        assert!(with_recovery_lock(topic, move |lock| async move {
+            Ok(lane.blocked_locked(&lock).await?.contains(CARD))
+        }).await.unwrap(), "the card must be held for this test");
+
+        let neighbour = tab.lane.sy.borrow().hello();
+        assert!(contains_card(&neighbour), "the neighbour's Hello names the held card");
+        let lane = tab.lane.clone();
+        let hellos = with_recovery_lock(topic, move |lock| async move {
+            let acc = Accepted { apply: vec![neighbour], ..Default::default() };
+            lane.apply_locked(&lock, acc, Some([22; 32]), &mut Vec::new()).await
+        }).await.unwrap();
+        let [DirectHello::Writer { comparison: Some(writer), .. }] = hellos.as_slice() else {
+            panic!("a direct writer Hello is compared");
+        };
+        assert!(writer.consistent(), "a held path must not read as us being ahead: {writer:?}");
+    }
+
     #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
         let (topic, seed, cache, incoming) = fixture(true, false).await;
