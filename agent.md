@@ -27,6 +27,10 @@
 - Work lands on feature branches and PRs. Agents push, squash-merge on a green gate and CI, tag releases and
   deploy without waiting for the owner (standing rule, 2026-12-04/06). Protocol, crypto or security changes get an
   independent review before merge; production data, secrets, spending and outreach still need the owner's OK.
+- **Pushing a `v*` tag publishes the release**: `.github/workflows/release.yml` builds the four archives and publishes
+  the GitHub release as Latest once they're all attached; nobody publishes a draft by hand. riftboard's pin bump
+  (its `deploy/riftpipe.sh bin`) needs it published, so wait for that run to go green
+  (`gh run list --workflow release.yml --limit 1`) before bumping riftboard.
 - `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
 - **No n0 from the gate or from test loops**: the gate's rust and smoke lanes run under `deploy/ci/hermetic-net.sh`
   (a local iroh relay + pkarr relay; `RIFTPIPE_IROH_RELAY`/`RIFTPIPE_IROH_PKARR`). Run networking tests by hand,

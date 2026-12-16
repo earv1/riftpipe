@@ -883,6 +883,10 @@ are untouched.
 
 No files change.
 
+> **Historical (v0.1.0 only).** The draft hold and the by-hand laptop smoke test below (steps 4–6) were a one-off for
+> the first release and haven't been done since. Since tk_3b6274e9, `release.yml` publishes the release as Latest
+> itself once every archive is attached, so a tag needs no publish step (agent.md).
+
 1. Make sure the merged trunk is the release:
    ```sh
    git fetch -q origin

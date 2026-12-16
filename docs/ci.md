@@ -134,6 +134,10 @@ The e2e tests are riftboard's own suite: `periodic.sh` clones (or fetches and re
 into `target/riftboard`, then runs its `e2e/run-suite.sh periodic` with `RIFTPIPE_SRC=$PWD`, so riftboard builds
 its wasm from this checkout's `web/` and runs this checkout's `riftpipe` binary — proving the tagged riftboard
 release still works against trunk. `meta.json` records the riftboard commit it ran as `riftboard`.
+That holds when trunk's version is ahead of riftboard's pin too: riftboard's `deploy/riftpipe.sh link-src` re-locks
+`riftpipe-web` to this checkout (cargo would otherwise ignore the patch and build the pinned tag), then fails the e2e
+build unless cargo resolves `riftpipe-web` from here. `e2e/build.log` names what it built:
+`riftpipe.sh: kanban-wasm builds riftpipe-web path+file://…/web#riftpipe-web@<trunk's version>`.
 
 By hand:
 
