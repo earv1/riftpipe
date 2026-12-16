@@ -6,6 +6,22 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-16
+
+### Fixed
+- Browser: a link-joined device's claim wait forgets every member's `AuthComplete` when gossip reports dropped
+  messages (`Lagged`), not only when that member stops being a neighbor (riftpipe/tk_3956b458). A dropped newer
+  `AuthComplete` naming a claim left the older "unclaimed" one in place, so the member's next Hello could end the
+  wait as unclaimed and the device could claim and fork itself off the owner's board. Only an `AuthComplete` that
+  arrives after the gap counts now. The same goes for a batch of received messages that can't take the storage
+  lock, for a Hello received before the loss (still being applied, or waiting to confirm), and for the link's host,
+  which after a loss, or once it has sent an `AuthComplete`, counts only by its latest one.
+
+### Added
+- Wire: `MeshMsg::AuthCompleteRequest`. After such a loss a waiting browser asks its neighbors every 10 s for a fresh
+  `AuthComplete` until it catches up; a browser or CLI that would send one on a new neighbor answers with its auth
+  log, `AuthComplete` and a Hello, at most once per neighbor per 5 s. Older peers skip the request.
+
 ## [0.1.8] - 2026-12-16
 
 ### Changed

@@ -11,6 +11,10 @@
 //! - `NeighborUp` → trust log + epoch announces, our whole tree (`full_state`), a
 //!   swarm-wide `Hello` (so a one-sided reconnect also pulls what WE lack), and a
 //!   `Presence` — see `neighbor_up_catchup`
+//! - `AuthCompleteRequest` straight from a neighbor (a waiting browser that lost
+//!   messages) → a hosting session sends its auth catch-up, `AuthComplete` and a `Hello`
+//!   again, at most once per neighbor per `AUTH_COMPLETE_ANSWER_MS` — see
+//!   `auth_complete_answer`
 //! - a `Hello`'s replies go to the whole swarm: iroh-gossip's neighbors scope
 //!   misses a peer plumtree holds as lazy — see `tree::Outbound`
 //! - `NeighborDown` → drop the neighbor + re-broadcast `Presence`; total neighbor
@@ -906,6 +910,7 @@ pub async fn run(
     ae_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let (mut seen_evictions, mut seen_shed) = (0u64, 0u64);
     let mut last_lag_log: Option<std::time::Instant> = None;
+    let mut auth_complete_answers = riftpipe_core::sync::AuthCompleteAnswers::default();
     // Flags peers whose announced protocol version differs (or who never
     // announce — pre-versioning peers). One stable stderr line per peer, so
     // scripts (and the npm wrapper) can parse it.
@@ -1152,6 +1157,14 @@ pub async fn run(
                             MeshMsg::Chunk { .. } => {}
                             // Only a link-joined browser acts on it (its claim wait).
                             MeshMsg::AuthComplete { .. } => {}
+                            // A waiting browser lost our AuthComplete: say it again, as to a new neighbor.
+                            MeshMsg::AuthCompleteRequest => {
+                                if m.scope.is_direct() && auth_complete_answers.due(from, now_ms()) {
+                                    for (scope, key, msg) in auth_complete_answer(peer, my_id_bytes, bootstrap.is_none()) {
+                                        out.push(scope, key, &msg);
+                                    }
+                                }
+                            }
                             // Sync / SignedSync / Trust / Request / Epoch / Sealed —
                             // auth-aware apply (`authorize_and_apply` opens sealed
                             // content, enforces signing, verifies, persists, prints
@@ -1262,17 +1275,36 @@ pub async fn run(
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
 fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
-    let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
-    out.extend(peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)));
-    if hosts && !peer.auth_recovery_blocked() {
-        out.push((Scope::Swarm, None, MeshMsg::AuthComplete { id: my_id, founder: peer.founder() }));
-    }
+    out.extend(auth_catchup(peer, my_id, hosts));
     out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
     for msg in peer.full_state() {
         let key = coalesce_key(&msg);
         out.extend(peer.sign_mesh(msg).map(|m| (Scope::Neighbors, key, m)));
     }
+    out
+}
+
+/// The trust log and epoch announces (swarm on a claimed board), then, when this session
+/// `hosts` the board and its auth log went out, `AuthComplete` (swarm).
+fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
+    let mut out: Vec<_> = peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)).collect();
+    if hosts && !peer.auth_recovery_blocked() {
+        out.push((Scope::Swarm, None, MeshMsg::AuthComplete { id: my_id, founder: peer.founder() }));
+    }
+    out
+}
+
+/// Our answer to a neighbor's `MeshMsg::AuthCompleteRequest`: the auth catch-up with
+/// `AuthComplete`, then a `Hello` (swarm), in `neighbor_up_catchup`'s order. Nothing when
+/// we wouldn't send `AuthComplete` (a `join` session, or an unfinished revoke).
+fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    if !hosts || peer.auth_recovery_blocked() {
+        return Vec::new();
+    }
+    let mut out = auth_catchup(peer, my_id, hosts);
+    out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
     out
 }
 
@@ -1413,6 +1445,35 @@ mod tests {
         let blocked = neighbor_up_catchup(&peer, [7; 32], true);
         assert!(position(&blocked, |m| matches!(m, MeshMsg::Trust(_))).is_none(), "an unfinished revoke holds the auth log");
         assert!(position(&blocked, |m| matches!(m, MeshMsg::AuthComplete { .. })).is_none(), "so the host doesn't say it went out");
+    }
+
+    /// A host answers a waiting browser's `AuthCompleteRequest` with its trust log,
+    /// `AuthComplete`, then its Hello, as for a new neighbor; a `join` session and a host
+    /// whose auth log an unfinished revoke holds back answer nothing (tk_3956b458).
+    #[test]
+    fn auth_complete_request_answered_only_by_a_host() {
+        use riftpipe_core::identity::DeviceKey;
+        let key = DeviceKey::from_seed(&[4; 32]);
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[4; 32]), true);
+        peer.add_trust(key.genesis());
+        peer.startup();
+        let answer = auth_complete_answer(&peer, [7; 32], true);
+        let kinds: Vec<&str> = answer
+            .iter()
+            .map(|(_, _, m)| match m {
+                MeshMsg::Trust(_) | MeshMsg::Epoch(_) => "auth",
+                MeshMsg::AuthComplete { id, founder } if *id == [7; 32] && *founder == Some(key.id()) => "complete",
+                MeshMsg::SignedSync(_) | MeshMsg::Sealed(_) | MeshMsg::Sync(SyncMsg::Hello { .. }) => "hello",
+                _ => "other",
+            })
+            .collect();
+        let (complete, hello) = (kinds.iter().position(|k| *k == "complete"), kinds.iter().position(|k| *k == "hello"));
+        assert!(kinds.first() == Some(&"auth") && complete.is_some() && complete < hello, "{kinds:?}");
+        assert!(!kinds.contains(&"other"), "{kinds:?}");
+        assert!(auth_complete_answer(&peer, [7; 32], false).is_empty(), "a joiner never answers");
+        peer.block_auth_for_test();
+        assert!(auth_complete_answer(&peer, [7; 32], true).is_empty(), "nor a host whose auth log is held back");
     }
 
     fn dir(tag: &str) -> PathBuf {
