@@ -375,6 +375,40 @@ pub enum MeshMsg {
     /// and never send it, so they count only as the link's host. No protocol bump: an
     /// older peer loses nothing by skipping it.
     AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
+    /// "Send me your `AuthComplete` again": a link-joined browser that lost messages
+    /// (gossip `Lagged`, a failed batch) while it waits to claim forgets every
+    /// `AuthComplete` it held, and asks its neighbors. A neighbor that holds the board's
+    /// full auth log answers one straight from its sender as it does a new neighbor: auth
+    /// catch-up, `AuthComplete`, then its `Hello`. APPENDED: older peers skip it. No
+    /// protocol bump.
+    AuthCompleteRequest,
+}
+
+/// The least time between two answers to one neighbor's `MeshMsg::AuthCompleteRequest`.
+/// A waiting browser asks at most every `AUTH_COMPLETE_REQUEST_MS`, so an honest one is
+/// always answered; a link-holder that asks faster gets no more re-sent auth logs.
+pub const AUTH_COMPLETE_ANSWER_MS: u64 = 5_000;
+
+/// How often a link-joined browser that waits to claim asks its neighbors for a fresh
+/// `AuthComplete` after it lost messages, until one arrives.
+pub const AUTH_COMPLETE_REQUEST_MS: u64 = 10_000;
+const _: () = assert!(AUTH_COMPLETE_ANSWER_MS <= AUTH_COMPLETE_REQUEST_MS);
+
+/// The neighbors whose `MeshMsg::AuthCompleteRequest` this peer answered in the last
+/// `AUTH_COMPLETE_ANSWER_MS`, with when.
+#[derive(Default)]
+pub struct AuthCompleteAnswers(BTreeMap<[u8; 32], u64>);
+
+impl AuthCompleteAnswers {
+    /// Whether to answer `from`'s request at `now_ms`; if so, it is noted.
+    pub fn due(&mut self, from: [u8; 32], now_ms: u64) -> bool {
+        self.0.retain(|_, at| now_ms.saturating_sub(*at) < AUTH_COMPLETE_ANSWER_MS);
+        if self.0.contains_key(&from) {
+            return false;
+        }
+        self.0.insert(from, now_ms);
+        true
+    }
 }
 
 /// FNV-1a 64-bit — a tiny, dependency-free content hash for chunk ids. Not
@@ -3466,6 +3500,7 @@ mod wire_compat {
             (MeshMsg::Epoch(crate::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
             (MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
             (MeshMsg::AuthComplete { id: [0; 32], founder: None }, 9),
+            (MeshMsg::AuthCompleteRequest, 10),
         ];
         for (msg, index) in cases {
             let bytes = postcard::to_allocvec(&msg).unwrap();
@@ -3650,7 +3685,8 @@ mod wire_compat {
     /// `MeshMsg::AuthComplete` (index 9, pinned above) is APPENDED: a peer built before it
     /// fails to decode the frame, and every driver skips a frame that won't decode, so an
     /// older peer ignores it (and, never sending it, counts for a joiner's claim only as the
-    /// link's host).
+    /// link's host). The same goes for `MeshMsg::AuthCompleteRequest` (index 10), which
+    /// such a peer never answers.
     #[test]
     fn peers_before_auth_complete_skip_it() {
         use crate::identity::{DeviceKey, SignedWrite};
@@ -3684,9 +3720,26 @@ mod wire_compat {
             assert!(postcard::from_bytes::<LegacyMeshMsg>(&bytes).is_err(), "older peers must skip AuthComplete");
             assert!(MeshAssembler::new().feed(&bytes).is_some(), "a current peer reads it");
         }
+        let bytes = postcard::to_allocvec(&MeshMsg::AuthCompleteRequest).unwrap();
+        assert!(postcard::from_bytes::<LegacyMeshMsg>(&bytes).is_err(), "older peers must skip AuthCompleteRequest");
+        assert!(MeshAssembler::new().feed(&bytes).is_some(), "a current peer reads it");
         // Sanity check: the legacy enum reads a frame it does know.
         let bytes = postcard::to_allocvec(&MeshMsg::Trust(k.genesis())).unwrap();
         assert!(postcard::from_bytes::<LegacyMeshMsg>(&bytes).is_ok());
+    }
+
+    /// A peer answers each neighbor's `AuthCompleteRequest` at most once per
+    /// `AUTH_COMPLETE_ANSWER_MS`, so a waiting browser that asks every
+    /// `AUTH_COMPLETE_REQUEST_MS` always gets an answer.
+    #[test]
+    fn auth_complete_answers_once_per_window_per_neighbor() {
+        let mut answers = AuthCompleteAnswers::default();
+        let (a, b) = ([1; 32], [2; 32]);
+        assert!(answers.due(a, 1_000));
+        assert!(!answers.due(a, 1_000 + AUTH_COMPLETE_ANSWER_MS - 1), "asked again too soon");
+        assert!(answers.due(b, 1_500), "another neighbor has its own window");
+        assert!(answers.due(a, 1_000 + AUTH_COMPLETE_ANSWER_MS));
+        assert!(answers.due(b, 1_500 + AUTH_COMPLETE_REQUEST_MS), "an honest asker's next request");
     }
 
     /// The mismatch detector: an announced different version flags once;

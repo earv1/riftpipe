@@ -1801,16 +1801,17 @@ enum CatchUpSource {
 }
 
 impl CatchUpSource {
-    /// The sender of a direct message, if it is one: its latest `AuthComplete`, else the link's host.
+    /// The sender of a direct message, if it is one: its latest `AuthComplete`, else the link's host,
+    /// while that may still count as a host from before `AuthComplete` (`AuthCompletes::of_host`).
     /// Only for a session that joined by a link (`bootstrap`): one that hosts the board has no
     /// claim wait, and catches up with no one, as before.
     fn of(from: [u8; 32], direct: bool, bootstrap: Option<[u8; 32]>, auth_completes: &AuthCompletes) -> Option<Self> {
         if !direct || bootstrap.is_none() {
             return None;
         }
-        match auth_completes.0.get(&from) {
+        match auth_completes.founders.get(&from) {
             Some(&founder) => Some(Self::AuthComplete { founder }),
-            None => (bootstrap == Some(from)).then_some(Self::Host),
+            None => (bootstrap == Some(from) && auth_completes.of_host(from)).then_some(Self::Host),
         }
     }
 
@@ -1826,40 +1827,95 @@ impl CatchUpSource {
 }
 
 /// The neighbors that told us straight that they hold the board's full auth log
-/// (`MeshMsg::AuthComplete`), with the founder each named last. An entry lasts only while its peer
-/// stays our neighbor: a peer that learned a claim while away would otherwise still count as
-/// naming none, should its fresh `AuthComplete` and trust log be lost on reconnect. Its next
-/// neighbor catch-up sends a fresh one. A gossip `Lagged` drops every entry: the lost messages
-/// may hold a newer `AuthComplete` (or a `NeighborDown`) from a peer that is still our neighbor.
+/// (`MeshMsg::AuthComplete`), with the founder each named last, and what makes those entries stale.
+/// An entry lasts only while its peer stays our neighbor: a peer that learned a claim while away
+/// would otherwise still count as naming none, should its fresh `AuthComplete` and trust log be lost
+/// on reconnect. Its next neighbor catch-up sends a fresh one. Every entry goes when we lose
+/// messages (`AuthCompletes::lost`): the lost ones may hold a newer `AuthComplete`, the claim it
+/// names, or a `NeighborDown`, from a peer that is still our neighbor.
 #[derive(Default)]
-struct AuthCompletes(std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>);
+struct AuthCompletes {
+    founders: std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
+    /// Every peer that ever sent us one straight. Such a peer never counts as a host from before
+    /// `AuthComplete` (`CatchUpSource::Host`, whose Hellos count whatever claim it knows), only by
+    /// its current entry.
+    senders: std::collections::BTreeSet<[u8; 32]>,
+    /// How many times we lost messages. A lane message tagged before the latest loss counts for
+    /// catch-up no more (`LaneTag::Message`); since the first, the link's host counts only by
+    /// `AuthComplete`: its auth log may be among the lost.
+    losses: u64,
+    /// Since a loss, while the claim waits, ask the neighbors for a fresh `AuthComplete`
+    /// (`MeshMsg::AuthCompleteRequest`) until one arrives; and when we last did.
+    requesting: bool,
+    last_request_ms: Option<u64>,
+}
 
 impl AuthCompletes {
     /// An `AuthComplete` from `from`. It counts only from the peer it names, straight: a relayed
     /// one says nothing about what reached us from that peer, and in what order.
     fn note(&mut self, from: [u8; 32], direct: bool, my_id: [u8; 32], id: [u8; 32], founder: Option<[u8; 32]>) {
         if direct && id == from && id != my_id {
-            self.0.insert(id, founder);
+            self.founders.insert(id, founder);
+            self.senders.insert(id);
+            self.requesting = false;
         }
+    }
+
+    /// Whether the link's host `host` may still count as a host from before `AuthComplete`: it never
+    /// sent one, and we have lost no message this session.
+    fn of_host(&self, host: [u8; 32]) -> bool {
+        self.losses == 0 && !self.senders.contains(&host)
     }
 
     /// `peer` is no longer our neighbor (`Event::NeighborDown`).
     fn forget(&mut self, peer: [u8; 32]) {
-        self.0.remove(&peer);
+        self.founders.remove(&peer);
     }
 
-    /// Gossip dropped messages for us (`Event::Lagged`), so any entry may be stale: count only
-    /// an `AuthComplete` that arrives after the gap.
-    fn forget_all(&mut self) {
-        self.0.clear();
+    /// We lost received messages (gossip `Lagged`, a lane batch that failed): any entry may be
+    /// stale, so only an `AuthComplete` that arrives after the gap counts; until one does, ask for it.
+    fn lost(&mut self) {
+        self.founders.clear();
+        self.losses += 1;
+        self.requesting = true;
     }
+
+    /// Whether to send `MeshMsg::AuthCompleteRequest` at `now_ms`: since a loss, while the claim still
+    /// `waits`, every `AUTH_COMPLETE_REQUEST_MS` until a fresh `AuthComplete` arrives.
+    fn request_due(&mut self, now_ms: u64, waits: bool) -> bool {
+        let due = self.requesting
+            && waits
+            && self.last_request_ms.is_none_or(|at| now_ms.saturating_sub(at) >= riftpipe_core::sync::AUTH_COMPLETE_REQUEST_MS);
+        if due {
+            self.last_request_ms = Some(now_ms);
+        }
+        due
+    }
+}
+
+/// The claim wait's side of a gossip event, for a link-joined session: `NeighborDown` forgets that
+/// neighbor's `AuthComplete`; `Lagged` lost messages ([`lost_messages`]).
+fn catch_up_on_event(event: &Event, auth_completes: &mut AuthCompletes, lane: &MeshText) {
+    match event {
+        Event::NeighborDown(id) => auth_completes.forget(*id.as_bytes()),
+        Event::Lagged => lost_messages(auth_completes, lane),
+        _ => {}
+    }
+}
+
+/// We lost received messages: forget every `AuthComplete` ([`AuthCompletes::lost`]) and the Hello a
+/// catch-up waits to confirm, which may predate a lost claim.
+fn lost_messages(auth_completes: &mut AuthCompletes, lane: &MeshText) {
+    auth_completes.lost();
+    lane.forget_catch_up_hello();
 }
 
 /// What the receive loop does with a lane request's result.
 enum LaneTag {
     /// A received data message: its Hello comparisons feed anti-entropy and catch-up (when its
-    /// sender is a `CatchUpSource`).
-    Message { from: [u8; 32], catch_up: Option<CatchUpSource> },
+    /// sender is a `CatchUpSource` and we lost no message since: `losses` is `AuthCompletes::losses`
+    /// when it was received).
+    Message { from: [u8; 32], catch_up: Option<CatchUpSource>, losses: u64 },
     /// An anti-entropy Hello (`Publish::Hello`; a failure counts as a loss) or the catch-up for a
     /// new neighbor (`Publish::Neighbor`).
     Publication(Publish),
@@ -1888,19 +1944,19 @@ impl LaneResults {
         &mut self,
         lane: &Rc<MeshText>,
         ae: &mut AntiEntropy,
+        auth_completes: &mut AuthCompletes,
         now: u64,
         tag: LaneTag,
         result: Result<Vec<DirectHello>, ()>,
     ) {
         match (tag, result) {
-            (LaneTag::Message { catch_up, .. }, Err(())) => {
-                if catch_up.is_some() {
-                    lane.forget_catch_up_hello();
-                }
-                // A batch that can't take the lock drops every message in it.
+            (LaneTag::Message { .. }, Err(())) => {
+                // A batch that can't take the lock drops every message in it, a trust entry too.
+                lost_messages(auth_completes, lane);
                 ae.on_loss(now);
             }
-            (LaneTag::Message { from, catch_up }, Ok(hellos)) => {
+            (LaneTag::Message { from, catch_up, losses }, Ok(hellos)) => {
+                let catch_up = catch_up.filter(|_| losses == auth_completes.losses);
                 for hello in hellos {
                     let cmp = match hello {
                         DirectHello::Writer { comparison, inventory, inventory_blocked } => {
@@ -2111,6 +2167,7 @@ impl GossipTreeSync {
             // the backoff schedule for re-dialing after total neighbor loss.
             let mut book = load_peer_book(&topic);
             let mut auth_completes = AuthCompletes::default();
+            let mut auth_complete_answers = riftpipe_core::sync::AuthCompleteAnswers::default();
             let bootstrap_id = bootstrap.map(|b| *b.as_bytes());
             let mut rejoin = Rejoin::new();
             rejoin.on_neighbors(0, js_sys::Date::now() as u64);
@@ -2171,7 +2228,7 @@ impl GossipTreeSync {
                     }
                     Wake::Processed(None) => break,
                     Wake::Processed(Some((tag, result))) => {
-                        lane_results.settle(&lane, &mut ae, js_sys::Date::now() as u64, tag, result);
+                        lane_results.settle(&lane, &mut ae, &mut auth_completes, js_sys::Date::now() as u64, tag, result);
                         continue;
                     }
                     Wake::Tick => {
@@ -2179,6 +2236,10 @@ impl GossipTreeSync {
                         let ask = ask_au.borrow_mut().ask_due(now);
                         if let Some(ask) = ask {
                             out.swarm(&ask);
+                        }
+                        // Swarm-wide like a Hello; only a neighbor answers (it must come straight).
+                        if auth_completes.request_due(now, lane.claim_waits_for_catch_up()) {
+                            out.swarm(&MeshMsg::AuthCompleteRequest);
                         }
                         if online && rejoin.due(now) {
                             if let Some(r) = &rendezvous {
@@ -2248,6 +2309,7 @@ impl GossipTreeSync {
                     Wake::Ev(Some(Ok(ev))) => ev,
                     Wake::Ev(_) => break,
                 };
+                catch_up_on_event(&ev, &mut auth_completes, &lane);
                 match ev {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
@@ -2280,6 +2342,13 @@ impl GossipTreeSync {
                             // feed() never yields a Chunk (it refuses nesting).
                             MeshMsg::Chunk { .. } => {}
                             MeshMsg::AuthComplete { id, founder } => auth_completes.note(from, direct, my_id, id, founder),
+                            // A waiting joiner lost our AuthComplete: say it again, with the auth log
+                            // ahead of it and a Hello after, if we hold the board's full auth log.
+                            MeshMsg::AuthCompleteRequest => {
+                                if direct && lane.holds_full_auth_log() && auth_complete_answers.due(from, js_sys::Date::now() as u64) {
+                                    publish(&mut lane_results, Publish::AuthComplete);
+                                }
+                            }
                             // Data messages (Trust / Request / Epoch / Sealed /
                             // Sync / SignedSync) — auth decides: auth state is
                             // ingested; a write is opened (if sealed), verified
@@ -2293,7 +2362,8 @@ impl GossipTreeSync {
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
                                 let catch_up = CatchUpSource::of(from, direct, bootstrap_id, &auth_completes);
-                                request(LaneTag::Message { from, catch_up }, action, other, direct.then_some(from), Publish::None);
+                                let losses = auth_completes.losses;
+                                request(LaneTag::Message { from, catch_up, losses }, action, other, direct.then_some(from), Publish::None);
                             }
                         }
                     }
@@ -2312,8 +2382,7 @@ impl GossipTreeSync {
                         ever = true;
                         emit_status(&st, link_state(n, ever, online), n);
                     }
-                    Event::NeighborDown(id) => {
-                        auth_completes.forget(*id.as_bytes());
+                    Event::NeighborDown(_) => {
                         let ours = riftpipe_core::sync::PROTOCOL_VERSION;
                         out.swarm(&MeshMsg::Version { id: my_id, proto: ours });
                         let list = snapshot(&receiver);
@@ -2327,7 +2396,6 @@ impl GossipTreeSync {
                         out.swarm(&MeshMsg::Presence { id: my_id, neighbors: list });
                     }
                     Event::Lagged => {
-                        auth_completes.forget_all();
                         lagged += 1;
                         let now_ms = js_sys::Date::now();
                         if now_ms - last_lag_ms >= 10_000.0 {
@@ -3067,14 +3135,17 @@ mod tests {
         let lane = idle_lane();
         let mut ae = AntiEntropy::new(0, 1);
         let mut results = LaneResults::default();
+        let mut auth_completes = AuthCompletes::default();
         for catch_up in [None, Some(CatchUpSource::Host)] {
-            results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], catch_up }, Err(()));
+            let losses = auth_completes.losses;
+            results.settle(&lane, &mut ae, &mut auth_completes, 0, LaneTag::Message { from: [3; 32], catch_up, losses }, Err(()));
         }
         assert_eq!(ae.stats().losses, 2, "a message batch that can't take the lock drops its messages");
-        results.settle(&lane, &mut ae, 0, LaneTag::Publication(Publish::Hello(Scope::Neighbors)), Err(()));
+        assert_eq!(auth_completes.losses, 2, "a trust entry among them too: the claim wait counts it");
+        results.settle(&lane, &mut ae, &mut auth_completes, 0, LaneTag::Publication(Publish::Hello(Scope::Neighbors)), Err(()));
         assert_eq!(ae.stats().losses, 3, "a Hello that can't take the lock is lost");
-        results.settle(&lane, &mut ae, 0, LaneTag::Publication(Publish::Neighbor([3; 32])), Err(()));
-        results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], catch_up: None }, Ok(Vec::new()));
+        results.settle(&lane, &mut ae, &mut auth_completes, 0, LaneTag::Publication(Publish::Neighbor([3; 32])), Err(()));
+        results.settle(&lane, &mut ae, &mut auth_completes, 0, LaneTag::Message { from: [3; 32], catch_up: None, losses: 2 }, Ok(Vec::new()));
         assert_eq!(ae.stats().losses, 3, "a neighbor catch-up failure or a landed message is not a loss");
     }
 
@@ -3083,15 +3154,16 @@ mod tests {
         let lane = idle_lane();
         let mut ae = AntiEntropy::new(0, 1);
         let mut results = LaneResults::default();
+        let mut auth_completes = AuthCompletes::default();
         let hello = Publish::Hello(Scope::Neighbors);
         let neighbor = Publish::Neighbor([3; 32]);
         assert!(results.queue(hello) && results.queue(neighbor));
         assert!(results.queue(Publish::Hello(Scope::Swarm)), "a Hello of another scope is another publication");
         assert!(!results.queue(hello) && !results.queue(neighbor), "a queued copy coalesces the next");
-        results.settle(&lane, &mut ae, 0, LaneTag::Publication(hello), Ok(Vec::new()));
+        results.settle(&lane, &mut ae, &mut auth_completes, 0, LaneTag::Publication(hello), Ok(Vec::new()));
         assert!(results.queue(hello), "a returned publication can queue again");
         assert!(!results.queue(neighbor), "returning one publication leaves the others queued");
-        results.settle(&lane, &mut ae, 0, LaneTag::Publication(neighbor), Err(()));
+        results.settle(&lane, &mut ae, &mut auth_completes, 0, LaneTag::Publication(neighbor), Err(()));
         assert!(results.queue(neighbor), "a failed publication can queue again");
     }
 
