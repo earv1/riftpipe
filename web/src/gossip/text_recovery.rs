@@ -2485,6 +2485,51 @@ mod tests {
         assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
     }
 
+    /// Gossip `Lagged` drops every stored `AuthComplete` (tk_3956b458). Member B stays our
+    /// neighbor and says the board is unclaimed; then B learns the owner's claim, but a lag drops
+    /// its fresh `AuthComplete` and trust log, and only its Hello reaches us. Kept, B's old entry
+    /// would count that Hello as unclaimed, as in `a_members_auth_complete_goes_with_its_neighbor`.
+    /// Forgotten on `Lagged`, the joiner still waits; B's next catch-up counts again.
+    #[wasm_bindgen_test]
+    async fn a_lag_forgets_every_members_auth_complete() {
+        let (host, member, other) = ([40; 32], [45; 32], [46; 32]);
+        let b = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("member"), true);
+        b.lane.caught_up.set(true);
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        let mut auth_completes = AuthCompletes::default();
+        for id in [member, other] {
+            auth_completes.note(id, true, joined.lane.my_id, id, None);
+            assert_eq!(CatchUpSource::of(id, true, Some(host), &auth_completes), Some(CatchUpSource::AuthComplete { founder: None }));
+        }
+        auth_completes.forget_all();
+        for id in [member, other] {
+            assert_eq!(CatchUpSource::of(id, true, Some(host), &auth_completes), None, "gone on Lagged");
+        }
+
+        let owner = DeviceKey::generate();
+        for entry in [owner.genesis(), owner.set_access(AccessMode::LinkEditor, 1, [7; 16])] {
+            b.lane.clone().process(TrustAction::Receive(entry), None, None, Publish::None).await.unwrap();
+        }
+        let catchup = neighbor_catchup_of(&b, member).await;
+        assert!(catchup.iter().any(|m| matches!(m, MeshMsg::AuthComplete { founder: Some(_), .. })), "B now names the owner");
+        let copy = |m: &MeshMsg| -> MeshMsg { postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap() };
+        let only_hello: Vec<MeshMsg> = catchup
+            .iter()
+            .filter(|m| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }) | MeshMsg::SignedSync(_) | MeshMsg::Sealed(_)))
+            .map(copy)
+            .collect();
+        assert!(!only_hello.is_empty(), "B sends a Hello");
+        hear_from(&joined, member, host, only_hello, &mut auth_completes).await;
+        assert!(!joined.lane.caught_up(), "B's Hello alone doesn't count after the lag");
+        let refused = lane_trust(joined.lane.clone(), TrustAction::Claim).await;
+        assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
+
+        hear_from(&joined, member, host, catchup, &mut auth_completes).await;
+        assert_eq!(joined.lane.founder(), Some(owner.id()), "B's trust log arrived");
+        assert!(joined.lane.caught_up(), "a fresh AuthComplete after the gap counts");
+        assert!(!lane_trust(joined.lane.clone(), TrustAction::Claim).await.unwrap(), "a claimed board: no claim");
+    }
+
     /// A joined session says it holds the board's auth log only once it has caught up: then it
     /// sends its auth log again and `AuthComplete` to the neighbors it already has. A session that
     /// knows the board is claimed but lacks the genesis never says so (it would read as unclaimed).

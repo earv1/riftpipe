@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-16
+
+### Fixed
+- Browser: a link-joined device's claim wait forgets every member's `AuthComplete` when gossip reports dropped
+  messages (`Lagged`), not only when that member stops being a neighbor (riftpipe/tk_3956b458). A dropped newer
+  `AuthComplete` naming a claim left the older "unclaimed" one in place, so the member's next Hello could end the
+  wait as unclaimed and the device could claim and fork itself off the owner's board. Only an `AuthComplete` that
+  arrives after the gap counts now.
+
 ## [0.1.8] - 2026-12-16
 
 ### Changed

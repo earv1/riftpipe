@@ -1829,7 +1829,8 @@ impl CatchUpSource {
 /// (`MeshMsg::AuthComplete`), with the founder each named last. An entry lasts only while its peer
 /// stays our neighbor: a peer that learned a claim while away would otherwise still count as
 /// naming none, should its fresh `AuthComplete` and trust log be lost on reconnect. Its next
-/// neighbor catch-up sends a fresh one.
+/// neighbor catch-up sends a fresh one. A gossip `Lagged` drops every entry: the lost messages
+/// may hold a newer `AuthComplete` (or a `NeighborDown`) from a peer that is still our neighbor.
 #[derive(Default)]
 struct AuthCompletes(std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>);
 
@@ -1845,6 +1846,12 @@ impl AuthCompletes {
     /// `peer` is no longer our neighbor (`Event::NeighborDown`).
     fn forget(&mut self, peer: [u8; 32]) {
         self.0.remove(&peer);
+    }
+
+    /// Gossip dropped messages for us (`Event::Lagged`), so any entry may be stale: count only
+    /// an `AuthComplete` that arrives after the gap.
+    fn forget_all(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -2320,6 +2327,7 @@ impl GossipTreeSync {
                         out.swarm(&MeshMsg::Presence { id: my_id, neighbors: list });
                     }
                     Event::Lagged => {
+                        auth_completes.forget_all();
                         lagged += 1;
                         let now_ms = js_sys::Date::now();
                         if now_ms - last_lag_ms >= 10_000.0 {
