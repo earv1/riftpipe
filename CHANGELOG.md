@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-16
+
 ### Changed
 - Browser invite links: every link is a new invite (riftpipe/tk_828c437d). `createInvite()` no longer reuses this
   device's live invite. `draftInvite()` makes an unrecorded invite and `activateInvite(fragment, target, title,

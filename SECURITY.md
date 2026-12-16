@@ -475,7 +475,7 @@ servers, carries `inv1.<key>.<board id>.<expires_ms>`: a random 128-bit invite k
   activated has no listener, so whoever opens it waits until it expires.
 - **Labels.** A record may carry what the link opens (an app-defined target, such as a card id), a title and its
   maker's device name, signed by the maker. Owner devices only show it; it grants nothing. A record without a
-  valid label is still honored. Devices from riftpipe 0.1.9 and older skip the label and drop it if they
+  valid label is still honored. Devices from riftpipe 0.1.11 and older skip the label and drop it if they
   rewrite the record.
 - **Pruning.** An owner device that may answer invites deletes records a day past their expiry, revoked or not.
 - **A private channel per invite.** The channel's gossip topic, frame key and pkarr record derive from the

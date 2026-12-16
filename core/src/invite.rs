@@ -182,7 +182,7 @@ pub struct Revocation {
 }
 
 /// What an invite opens and who made it, for the owners' list, signed by the record's maker. APPENDED to
-/// [`InviteRecord`] in 0.1.10: older devices skip it (and drop it if they rewrite the record).
+/// [`InviteRecord`] in 0.1.12: older devices skip it (and drop it if they rewrite the record).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InviteLabel {
     /// What the link opens, app-defined (riftboard: a card id); `None` = the board.
@@ -212,12 +212,12 @@ pub struct InviteRecord {
     pub created_ms: u64,
     pub sig: Vec<u8>,
     pub revoked: Option<Revocation>,
-    /// APPENDED (0.1.10): what the invite opens and who made it. `None` on a record an older device made or
+    /// APPENDED (0.1.12): what the invite opens and who made it. `None` on a record an older device made or
     /// rewrote. Not covered by [`Self::verify`]: read it through [`Self::valid_label`].
     pub label: Option<InviteLabel>,
 }
 
-/// An invite record as riftpipe ≤ 0.1.9 writes it (no label): decoded when the current form doesn't fit, and
+/// An invite record as riftpipe ≤ 0.1.11 writes it (no label): decoded when the current form doesn't fit, and
 /// what an older device reads out of a current record.
 #[derive(Serialize, Deserialize)]
 struct InviteRecordV1 {
