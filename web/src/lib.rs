@@ -27,6 +27,7 @@ pub mod events;
 pub mod file;
 pub mod gossip;
 pub mod iroh_link;
+pub mod knock;
 /// OPFS file-tree helpers — local, serverless persistence.
 pub mod opfs;
 mod recovery;
