@@ -6,7 +6,7 @@ use futures_channel::oneshot;
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use riftpipe_core::{
     identity::DeviceId,
-    recovery::{Lookup, RecoveryState, RECOVERY_MAGIC},
+    recovery::{Lookup, RecoveryState, RevokeId, RECOVERY_MAGIC},
 };
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
@@ -328,6 +328,33 @@ async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
     }
 }
 
+thread_local! {
+    /// Per board, a count this tab raises whenever the board's trust (the ledger's accepted trust
+    /// and prepared revoke, or the epochs in localStorage) may have changed since: a ledger write in
+    /// this tab that changed it, a sibling tab's `storage` event for it, or a recovery sweep. A
+    /// trust refresh that finds the count where it was at its last full refresh has nothing to
+    /// read (`update_trust_locked`).
+    static TRUST_GENERATIONS: RefCell<std::collections::HashMap<[u8; 32], u64>> = RefCell::default();
+}
+
+/// Board `topic`'s trust generation in this tab (see [`TRUST_GENERATIONS`]).
+pub(crate) fn trust_generation(topic: &[u8; 32]) -> u64 {
+    TRUST_GENERATIONS.with(|g| g.borrow().get(topic).copied().unwrap_or(0))
+}
+
+/// The next trust refresh for board `topic` in this tab reads the ledger again.
+pub(crate) fn trust_may_have_changed(topic: &[u8; 32]) {
+    TRUST_GENERATIONS.with(|g| *g.borrow_mut().entry(*topic).or_default() += 1);
+}
+
+/// What a trust refresh reads from the ledger, to tell whether a write changed it.
+fn trust_fingerprint(state: &RecoveryState) -> (Vec<u8>, Option<RevokeId>) {
+    (
+        postcard::to_allocvec(&state.accepted_trust()).unwrap_or_default(),
+        state.prepared_revoke().map(|r| r.id),
+    )
+}
+
 /// A text-record token change: the token the store held just before (`None`: never set) and the
 /// fresh one, read and written in one transaction.
 pub(crate) struct RecordTokenChange {
@@ -414,13 +441,24 @@ impl RecoveryLock {
         change: impl FnOnce(&mut RecoveryState) -> Result<T, JsValue> + 'static,
     ) -> Result<T, JsValue> {
         let topic = self.topic;
-        self.access(device, true, move |old| {
-            let mut state = old.unwrap_or_else(|| RecoveryState::new(topic, device));
-            let output = change(&mut state)?;
-            Ok((Some(state), output))
-        })
-        .await
-        .map(|(_, output)| output)
+        let trust_changed = Rc::new(std::cell::Cell::new(false));
+        let updated = self
+            .access(device, true, {
+                let trust_changed = trust_changed.clone();
+                move |old| {
+                    let before = old.as_ref().map(trust_fingerprint);
+                    let mut state = old.unwrap_or_else(|| RecoveryState::new(topic, device));
+                    let output = change(&mut state)?;
+                    trust_changed.set(before != Some(trust_fingerprint(&state)));
+                    Ok((Some(state), output))
+                }
+            })
+            .await;
+        // Also when the write failed: it may have committed all the same.
+        if trust_changed.get() {
+            trust_may_have_changed(&topic);
+        }
+        updated.map(|(_, output)| output)
     }
 
     async fn access<T: 'static>(
@@ -1461,6 +1499,12 @@ thread_local! {
     static FAIL_NEXT_WRITE: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
     static IDB_ACCESSES: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
     static RECORD_TOKEN_READS: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+/// How many times this tab has read or written board `topic`'s ledger in IndexedDB.
+#[cfg(test)]
+pub(crate) fn idb_accesses(topic: &[u8; 32]) -> usize {
+    IDB_ACCESSES.with(|n| n.borrow().get(topic).copied().unwrap_or(0))
 }
 
 /// How many times this tab has read board `topic`'s record token from IndexedDB.
