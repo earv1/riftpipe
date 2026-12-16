@@ -8,6 +8,7 @@
 //!     snapshot diff-to-ops; no guard (rule-set "always accept").
 //!   - **ruled** (`engine.rs` + `log.rs`): the generic guard engine over coarse
 //!     ops, for turn-based games / permissions where a guard must intercept.
+//!
 //! Both are "deterministic event-graph replay" — one specialized, one generic.
 
 use std::ops::Range;
@@ -344,9 +345,7 @@ impl EgWalkerText {
         let frontier = self.frontier_of(theirs);
         // An encode always carries header bytes even with zero ops, so check for
         // actual ops rather than byte-emptiness.
-        if self.oplog.iter_range_since(&frontier).next().is_none() {
-            return None;
-        }
+        self.oplog.iter_range_since(&frontier).next()?;
         // A PATCH assumes the receiver holds the ancestors of `frontier`. A peer
         // with an *empty* frontier (brand new, or none of their tips are in our
         // history) holds nothing, so send a self-contained FULL encode — otherwise
@@ -769,10 +768,10 @@ mod tests {
         let mut docs: Vec<EgWalkerText> = (0..4).map(|i| EgWalkerText::new(&format!("g{i}"))).collect();
         let mut seen: Vec<(String, usize)> = Vec::new();
         for round in 0..12usize {
-            for i in 0..docs.len() {
-                let text = format!("{}{round}-{i}\n", docs[i].content());
-                docs[i].edit_to(&text);
-                seen.extend(docs[i].version_vector());
+            for (i, doc) in docs.iter_mut().enumerate() {
+                let text = format!("{}{round}-{i}\n", doc.content());
+                doc.edit_to(&text);
+                seen.extend(doc.version_vector());
             }
             // Partial, uneven merging keeps the history branchy.
             let (src, dst) = (round % 4, (round * 3 + 1) % 4);
@@ -836,9 +835,9 @@ mod tests {
         let held = std::collections::BTreeMap::from([(ca.clone(), 2u64)]);
         let mut late = vec![false; a.op_count()];
         assert!(a.flag_late(&crate::provenance::device_tag(&c), Some(&held), &mut late));
-        for lv in 0..a.op_count() {
+        for (lv, &is_late) in late.iter().enumerate() {
             let r = a.oplog.local_to_remote_time(lv);
-            assert_eq!(late[lv], r.agent.as_str() == ca && r.seq >= 2, "lv {lv}");
+            assert_eq!(is_late, r.agent.as_str() == ca && r.seq >= 2, "lv {lv}");
         }
     }
 

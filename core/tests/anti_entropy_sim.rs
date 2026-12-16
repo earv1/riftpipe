@@ -144,13 +144,15 @@ struct Queues {
     seen_shed: Vec<u64>,
 }
 
+type StateSnapshot = BTreeMap<String, [u8; 32]>;
+
 struct Peer {
     syncer: Syncer,
     ae: AntiEntropy,
     /// Virtual ms of every anti-entropy `Hello` this peer sent.
     hellos: Vec<u64>,
     /// `state(&syncer)` memoized by `syncer.generation()` (it only moves on change).
-    state_cache: std::cell::RefCell<Option<(u64, BTreeMap<String, [u8; 32]>)>>,
+    state_cache: std::cell::RefCell<Option<(u64, StateSnapshot)>>,
 }
 
 impl Peer {

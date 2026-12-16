@@ -506,6 +506,7 @@ pub const VERSION_GRACE_MS: u64 = 10_000;
 ///     reordering), or when [`VERSION_GRACE_MS`] passes without an
 ///     announcement (a quiet two-peer mesh may only ever see one presence) —
 ///     the driver calls [`tick`](Self::tick) periodically for that.
+///
 /// Each peer is flagged at most once.
 #[derive(Default)]
 pub struct VersionMonitor {
@@ -705,7 +706,7 @@ fn wal_reply<'a>(r: &'a crate::wal::Replica, vv: &Vv) -> Vec<&'a crate::wal::Fra
     for (w, upto) in wal_equivocated(r, vv) {
         out.extend((0..=upto).filter_map(|s| r.get(&(w.clone(), s))));
     }
-    out.sort_by(|a, b| a.id().cmp(&b.id()));
+    out.sort_by_key(|a| a.id());
     out.dedup_by(|a, b| a.id() == b.id());
     out
 }
@@ -1151,7 +1152,7 @@ impl Syncer {
             }
         }
         for (path, r) in self.wals.iter().filter(|(p, _)| !excluded(p)) {
-            let theirs = their.get(path).map(|vv| wal_wm(vv)).unwrap_or_default();
+            let theirs = their.get(path).map(wal_wm).unwrap_or_default();
             if r.watermarks().iter().any(|(w, s)| theirs.get(w).is_none_or(|t| s > t)) {
                 cmp.we_ahead = true;
             }
@@ -2021,6 +2022,8 @@ impl Syncer {
     /// Plan from only this committed path and the exact checked visible base. Neither
     /// the publishing Syncer (including peer vectors) nor any committed cut is mutated.
     /// A local rebirth reserves a generation from the long-lived board writer's counter.
+    // reason: public recovery API; bundling arguments would break external callers
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_text(
         &self,
         path: &str,
@@ -2036,6 +2039,8 @@ impl Syncer {
 
     /// As [`Self::draft_text`], but preserve the admitted path's ephemeral full-resync
     /// budget across detached decode attempts. No ops, peer vectors or cuts are installed.
+    // reason: public recovery API; bundling arguments would break external callers
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_text_with_resync(
         &mut self,
         path: &str,
@@ -2076,6 +2081,8 @@ impl Syncer {
         }
     }
 
+    // reason: mirrors draft_text_with_resync parameters plus optional resync state
+    #[allow(clippy::too_many_arguments)]
     fn draft_text_inner(
         &self,
         path: &str,
@@ -2638,6 +2645,8 @@ impl Syncer {
     }
 
     /// Forget `path`'s live state; returns the dropped text doc, LWW entry and tile image.
+    // reason: internal tuple of dropped text, LWW, and tile-image state
+    #[allow(clippy::type_complexity)]
     fn drop_live(&mut self, path: &str) -> (Option<EgWalkerText>, Option<(u64, Vec<u8>)>, Option<TileImage>) {
         self.peer_vv.remove(path);
         self.resync.remove(path);

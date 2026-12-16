@@ -1666,8 +1666,8 @@ mod planning_tests {
     fn board() -> (Syncer, Syncer, Syncer, RecoveryState, DeviceId) {
         let admin = DeviceKey::from_seed(&[1; 32]);
         let removed = DeviceKey::from_seed(&[3; 32]).id();
-        let mut r = Syncer::new(&device_agent(&admin.id(), 1));
-        let mut c = Syncer::new(&device_agent(&removed, 3));
+        let mut r = Syncer::new(device_agent(&admin.id(), 1));
+        let mut c = Syncer::new(device_agent(&removed, 3));
         let mut b = Syncer::new("teammate");
         r.local_text(PATH, OLD).unwrap();
         c.receive(delta(&r));
