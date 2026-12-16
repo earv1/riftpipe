@@ -47,10 +47,10 @@ impl WebDiscovery {
         relays_or_default(&self.pkarr_relays)
     }
 
-    /// Where the knock record lives (`crate::knock`), whatever the discovery mode: the
+    /// Where invite channel records live (`crate::invite`), whatever the discovery mode: the
     /// `setDiscovery` pkarr relays when given, else the `setIrohNet` pkarr relay (a hermetic
     /// page has no other), else the defaults.
-    pub fn knock_relay_urls(&self) -> Vec<String> {
+    pub fn channel_relay_urls(&self) -> Vec<String> {
         match (&self.pkarr_relays, &self.iroh_pkarr) {
             (None, Some(pkarr)) => vec![pkarr.as_str().trim_end_matches('/').to_string()],
             _ => self.relay_urls(),
@@ -318,10 +318,10 @@ impl Rendezvous {
         Some(Self::start(endpoint, lookup, sender, secret, clients, true, "board record"))
     }
 
-    /// Start the knock-record task for knock channel `secret` (`crate::knock`), in any
+    /// Start the channel-record task for invite channel `secret` (`crate::invite`), in any
     /// discovery mode: a requester has nothing else to find the board's owner devices by.
     /// An owner device `publish`es itself; a requester only resolves. `None` if no relay is usable.
-    pub fn spawn_knock(
+    pub fn spawn_channel(
         endpoint: Endpoint,
         lookup: MemoryLookup,
         sender: GossipSender,
@@ -329,12 +329,12 @@ impl Rendezvous {
         cfg: &WebDiscovery,
         publish: bool,
     ) -> Option<Rendezvous> {
-        let clients = relay_clients(&cfg.knock_relay_urls());
+        let clients = relay_clients(&cfg.channel_relay_urls());
         if clients.is_empty() {
-            warn("[rendezvous] no usable pkarr relays — knock record disabled");
+            warn("[rendezvous] no usable pkarr relays — invite channel record disabled");
             return None;
         }
-        Some(Self::start(endpoint, lookup, sender, secret, clients, publish, "knock record"))
+        Some(Self::start(endpoint, lookup, sender, secret, clients, publish, "invite channel record"))
     }
 
     fn start(

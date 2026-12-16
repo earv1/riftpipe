@@ -58,7 +58,7 @@ impl ClientEncKey {
     }
 
     /// X25519 shared secret with `their` public key — what a sealed box addressed
-    /// to this client opens with (`core::knock`'s sealed invites).
+    /// to this client opens with (`core::invite`'s sealed board links).
     pub fn diffie_hellman(&self, their: &EncPublic) -> [u8; 32] {
         self.secret.diffie_hellman(&PublicKey::from(*their)).to_bytes()
     }

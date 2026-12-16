@@ -154,22 +154,23 @@ impl Node {
     }
 }
 
-/// A joined knock channel (`crate::knock`): its sender and receiver, and the
-/// knock-record task that finds (and, for an owner device, lists) its peers.
-pub(crate) struct KnockMesh {
+/// A joined invite channel (`crate::invite`): its sender and receiver, and the
+/// channel-record task that finds (and, for an owner device, lists) its peers.
+pub(crate) struct ChannelMesh {
     pub sender: GossipSender,
     pub receiver: GossipReceiver,
     pub rendezvous: Option<crate::rendezvous::Rendezvous>,
 }
 
 impl Node {
-    /// Subscribe to the knock channel whose stand-in board secret is `secret`
-    /// (`core::knock::knock_secret`) on this endpoint. Its peers come from the knock
-    /// record only; an owner device `publish`es itself there, a requester only resolves.
-    pub(crate) async fn join_knock(&self, secret: [u8; 32], publish: bool) -> Result<KnockMesh, String> {
+    /// Subscribe to the invite channel whose stand-in board secret is `secret`
+    /// (`core::invite::InviteLink::channel_secret`) on this endpoint. Its peers come from
+    /// the channel record only; an owner device `publish`es itself there, a requester
+    /// only resolves.
+    pub(crate) async fn join_channel(&self, secret: [u8; 32], publish: bool) -> Result<ChannelMesh, String> {
         let topic = self.gossip.subscribe(topic_of(&secret), Vec::new()).await.map_err(|e| e.to_string())?;
         let (sender, receiver) = topic.split();
-        let rendezvous = crate::rendezvous::Rendezvous::spawn_knock(
+        let rendezvous = crate::rendezvous::Rendezvous::spawn_channel(
             self.endpoint.clone(),
             self.lookup.clone(),
             sender.clone(),
@@ -177,7 +178,7 @@ impl Node {
             &self.discovery,
             publish,
         );
-        Ok(KnockMesh { sender, receiver, rendezvous })
+        Ok(ChannelMesh { sender, receiver, rendezvous })
     }
 }
 
@@ -2571,7 +2572,7 @@ pub(crate) fn set_active(bs: GossipTreeSync) {
 /// Tear down the active sync: its receive task stops and the topic is left. The
 /// page's `Node` (endpoint) stays bound for the next board.
 pub(crate) fn clear_active() {
-    crate::knock::stop_listening();
+    crate::invite::stop_listening();
     let old = GOSSIP.with(|c| c.borrow_mut().take());
     if let Some(old) = old {
         old.text.set_catch_up_held(false);
@@ -2718,9 +2719,10 @@ pub(crate) fn active_request_access(name: &str) -> bool {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.request_access(name)).unwrap_or(false))
 }
 
-/// May `device` (`None` = this device) answer knocks on board `topic`? An Admin of a
-/// claimed board, or anyone on an open one. `false` unless `topic` is the active board.
-pub(crate) fn active_may_answer_knock(topic: [u8; 32], device: Option<[u8; 32]>) -> bool {
+/// May `device` (`None` = this device) answer invite requests on board `topic`
+/// (`crate::invite`)? An Admin of a claimed board, or anyone on an open one. `false`
+/// unless `topic` is the active board.
+pub(crate) fn active_may_answer_invite(topic: [u8; 32], device: Option<[u8; 32]>) -> bool {
     GOSSIP.with(|c| {
         c.borrow().as_ref().filter(|bs| bs.topic == topic).is_some_and(|bs| {
             let a = bs.auth.borrow();
@@ -2730,16 +2732,38 @@ pub(crate) fn active_may_answer_knock(topic: [u8; 32], device: Option<[u8; 32]>)
     })
 }
 
+/// Does board `topic` (the active one) honor an invite made by `maker`, revoked by
+/// `revoker` if any? An invite counts if its maker could write the board (anyone on an
+/// open or Anyone-with-link Editor board, else a member); a revocation counts if it is
+/// the maker's own or an Admin's (anyone's on an open board).
+pub(crate) fn active_honors_invite(topic: [u8; 32], maker: [u8; 32], revoker: Option<[u8; 32]>) -> bool {
+    GOSSIP.with(|c| {
+        c.borrow().as_ref().filter(|bs| bs.topic == topic).is_some_and(|bs| {
+            let a = bs.auth.borrow();
+            let open = !a.locked();
+            let made = open || a.mode() == AccessMode::LinkEditor || a.trust.is_authorized(&maker);
+            let revoked_ok = revoker.is_none_or(|r| open || r == maker || a.trust.role(&r) == Some(Role::Admin));
+            made && revoked_ok
+        })
+    })
+}
+
+/// May this device make an invite to board `topic` (the active one)? It must be able to
+/// write the board, where the invite is recorded.
+pub(crate) fn active_may_make_invite(topic: [u8; 32]) -> bool {
+    GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| bs.topic == topic).is_some_and(|bs| bs.auth.borrow().can_write()))
+}
+
 /// Whether board `topic` (the active one) is claimed.
 pub(crate) fn active_locked(topic: [u8; 32]) -> bool {
     GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| bs.topic == topic).is_some_and(|bs| bs.auth.borrow().locked()))
 }
 
-/// Approve a knock on the active claimed board `topic`: grant the requester Member
-/// access and take in its signed join request, so the epoch book learns its encryption
-/// key and wraps it in (what approving an Ask to edit does). `false` if `topic` isn't
-/// the active board or we can't grant.
-pub(crate) async fn active_approve_knock(topic: [u8; 32], req: JoinRequest) -> Result<bool, JsValue> {
+/// Approve an invite request on the active claimed board `topic`: grant the requester
+/// Member access and take in its signed join request, so the epoch book learns its
+/// encryption key and wraps it in (what approving an Ask to edit does). `false` if
+/// `topic` isn't the active board or we can't grant.
+pub(crate) async fn active_approve_invite(topic: [u8; 32], req: JoinRequest) -> Result<bool, JsValue> {
     let captured = GOSSIP.with(|c| c.borrow().as_ref().filter(|bs| bs.topic == topic).map(|bs| bs.text.clone()));
     let Some(text) = captured else { return Ok(false) };
     let device = req.device_id;

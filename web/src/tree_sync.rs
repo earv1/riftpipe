@@ -266,8 +266,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // Syncer before any merge can land; no await between this and going live.
     apply_unsent(topic, &mut syncer, &rebirths).await;
     crate::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
-    // Listen for access requests from name-only links (knock) while the board is open.
-    wasm_bindgen_futures::spawn_local(crate::knock::listen(node.clone(), secret, topic));
+    // Listen for requests on the board's invite links while the board is open.
+    wasm_bindgen_futures::spawn_local(crate::invite::listen(node.clone(), secret, topic));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;

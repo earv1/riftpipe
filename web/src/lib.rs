@@ -26,8 +26,8 @@ pub mod events;
 /// The generic file API exposed to JS (readFile/writeFile/listDir).
 pub mod file;
 pub mod gossip;
+pub mod invite;
 pub mod iroh_link;
-pub mod knock;
 /// OPFS file-tree helpers — local, serverless persistence.
 pub mod opfs;
 mod recovery;
