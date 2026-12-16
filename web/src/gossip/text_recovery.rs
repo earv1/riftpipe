@@ -1538,7 +1538,8 @@ mod tests {
             .unwrap()
         };
         assert!(intent().await, "the crash leaves the intent in the journal");
-        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("restarted"));
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("restarted"));
+        tab.hold_lease().await;
         tab.lane.clone().retry(RetryReason::Pending).await;
         assert!(!intent().await, "the pending tick resumed and finished the intent");
         with_recovery_lock(topic, move |lock| async move {
