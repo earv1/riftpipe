@@ -6,6 +6,19 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-16
+
+### Changed
+- Browser invite links: an owner device that reopens the board lists itself in each live invite's channel record
+  within about 2–8 s on the live pkarr relays, down from 10–17 s, so a waiting requester's request shows within
+  about 7–13 s (riftpipe/tk_a5966f64). A record publish merges its task's last resolve when that is at most
+  `PUBLISH_REUSES_RESOLVE_MS` (10 s) old instead of resolving first, and every resolve and publish goes to all
+  pkarr relays at once rather than one after the other. A relay without the key took about 2.5 s to answer each
+  resolve.
+- Browser logs: each record task logs its first publish's timing (when it had an address, the resolve and each
+  relay's PUT, the first accept) and a channel record's first resolve; the invite listener logs when it starts and
+  joins its channels.
+
 ## [0.1.6] - 2026-12-16
 
 ### Changed
