@@ -4,9 +4,8 @@
 //! **Owner side.** While a board is open ([`listen`], started by `irohConnect`, stopped
 //! with the session), the page reads the board's invite records (`invites/*.rec`) and
 //! sits on the channel of each one that hasn't expired, listing itself in the channel's
-//! record. `createInvite()` hands out an invite (this device's live one while it has 12 h
-//! left, else a new one it records), `boardInvites()` lists the live ones and
-//! `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
+//! record. `createInvite()` makes and records a new invite, `boardInvites()` lists the live
+//! ones and `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
 //! them (only on a device that may answer: an Admin of a claimed board, anyone on an open
 //! one) and `answerInviteRequest()` approves (grant + board link sealed to the requester)
 //! or denies. A request on a revoked or expired invite is answered so at once.
@@ -25,7 +24,7 @@ use futures_util::{FutureExt, StreamExt};
 use iroh_gossip::{Event, GossipSender};
 use riftpipe_core::crypto::MeshCipher;
 use riftpipe_core::invite::{
-    board_id_of, record_path, reusable_invite, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
+    board_id_of, record_path, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
     InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Offered, Verdict, INVITES_DIR, INVITE_TTL_MS,
 };
 use wasm_bindgen::prelude::*;
@@ -344,10 +343,10 @@ pub fn parse_invite_link(link: String) -> Option<String> {
     Some(serde_json::json!({ "board": hex(&l.board), "expiresMs": l.expires_ms }).to_string())
 }
 
-/// An invite to the open board, as the fragment an invite link carries (`inv1.…`): this
-/// device's live invite while it has at least 12 hours left, else a new one, recorded on
-/// the board. `ttl_ms` (tests) makes a new one that lasts that long. Rejects when this
-/// device can't write the board (where invites are recorded).
+/// A new invite to the open board, recorded on the board, as the fragment an invite link
+/// carries (`inv1.…`): every call makes a new key. `ttl_ms` (tests) makes a new one that
+/// lasts that long. Rejects when this device can't write the board (where invites are
+/// recorded).
 #[wasm_bindgen(js_name = createInvite)]
 pub async fn create_invite(ttl_ms: Option<f64>) -> Result<String, JsValue> {
     let (topic, board, records, wake) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
@@ -356,12 +355,6 @@ pub async fn create_invite(ttl_ms: Option<f64>) -> Result<String, JsValue> {
     }
     let me = crate::tree_sync::load_or_create_device();
     let now = now_ms();
-    if ttl_ms.is_none() {
-        let fresh = read_records(topic, &board).await;
-        if let Some(link) = reusable_invite(fresh.values(), &me.id(), &board, now) {
-            return Ok(link.encode());
-        }
-    }
     let ttl = ttl_ms.map_or(INVITE_TTL_MS, |t| t.max(0.0) as u64);
     let link = InviteLink::generate(board, now, ttl);
     save_record(topic, InviteRecord::create(&me, link, now), &records, &wake).await?;

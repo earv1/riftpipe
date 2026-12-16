@@ -63,9 +63,6 @@ const RECORD_HEADER: &str = "riftpipe invite v1";
 
 /// How long a new invite works.
 pub const INVITE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-/// A device reuses its own live invite while it has at least this long left, so copying
-/// several links shares one invite.
-pub const INVITE_REUSE_MIN_LEFT_MS: u64 = 12 * 60 * 60 * 1000;
 /// A request whose `sent_ms` is further than this from the receiver's clock is ignored
 /// (a replay, or a badly skewed clock).
 pub const REQUEST_MAX_SKEW_MS: u64 = 600_000;
@@ -315,18 +312,6 @@ impl InviteRecord {
                 && verify(&self.by, &label_msg(&self.link.id(), &self.by, &l.target, &l.title, &l.by_name), &l.sig)
         })
     }
-}
-
-/// The invite `me` should hand out for board `board` at `now`: its own live invite there
-/// with at least [`INVITE_REUSE_MIN_LEFT_MS`] left (the latest such), or `None` to make a
-/// new one.
-pub fn reusable_invite<'a>(records: impl IntoIterator<Item = &'a InviteRecord>, me: &DeviceId, board: &BoardId, now: u64) -> Option<InviteLink> {
-    records
-        .into_iter()
-        .filter(|r| r.by == *me && r.verify(board) && r.status(now) == InviteStatus::Live)
-        .filter(|r| r.link.expires_ms.saturating_sub(now) >= INVITE_REUSE_MIN_LEFT_MS)
-        .max_by_key(|r| r.link.expires_ms)
-        .map(|r| r.link)
 }
 
 /// A request to join, sent on an invite's channel.
@@ -790,24 +775,6 @@ mod tests {
         assert!(verify(&as_old.by, &record_msg(&as_old.link, &as_old.by, as_old.created_ms), &as_old.sig), "the v1 signature still verifies");
         let revocation = as_old.revoked.expect("still revoked");
         assert!(verify(&revocation.by, &revoke_msg(&as_old.link.id(), &revocation.by, revocation.at_ms), &revocation.sig), "and the revocation");
-    }
-
-    #[test]
-    fn a_device_reuses_its_own_live_invite_while_it_has_twelve_hours_left() {
-        let board = board_id_of(&topic());
-        let me = DeviceKey::from_seed(&[1; 32]);
-        let other = DeviceKey::from_seed(&[2; 32]);
-        let mine = InviteRecord::create(&me, InviteLink::generate(board, 0, INVITE_TTL_MS), 0);
-        let theirs = InviteRecord::create(&other, InviteLink::generate(board, 0, INVITE_TTL_MS), 0);
-        let all = [mine.clone(), theirs];
-        assert_eq!(reusable_invite(&all, &me.id(), &board, 1_000), Some(mine.link));
-        assert_eq!(reusable_invite(&all, &me.id(), &board, INVITE_TTL_MS - INVITE_REUSE_MIN_LEFT_MS), Some(mine.link));
-        assert_eq!(reusable_invite(&all, &me.id(), &board, INVITE_TTL_MS - INVITE_REUSE_MIN_LEFT_MS + 1), None, "under 12 h left");
-        assert_eq!(reusable_invite(&all, &me.id(), &[0; 16], 1_000), None, "another board");
-        let mut revoked = mine.clone();
-        revoked.revoke(&me, 10);
-        assert_eq!(reusable_invite(&[revoked], &me.id(), &board, 1_000), None, "revoked");
-        assert_eq!(reusable_invite(&all[1..], &me.id(), &board, 1_000), None, "another device's invite");
     }
 
     #[test]
