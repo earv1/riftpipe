@@ -368,12 +368,14 @@ pub struct Auth {
     /// The mode last acted on (see note_mode_change).
     last_mode: AccessMode,
     deferred_trust: Vec<TrustEntry>,
-    /// The board's trust generation in this tab (`recovery::trust_generation`) as of this Auth's
-    /// last trust update from the ledger (`None`: none yet): a refresh at the same generation is
-    /// skipped.
-    refreshed_at: Option<u64>,
+    /// What this Auth's trust was last installed from (`install_trust`): a trust refresh that
+    /// finds the same in the ledger and localStorage has nothing to install.
+    installed: Option<InstalledTrust>,
     #[cfg(test)]
     legacy_test_storage: bool,
+    /// How many times `install_trust` ran on this Auth.
+    #[cfg(test)]
+    installs: usize,
 }
 
 impl Auth {
@@ -397,9 +399,11 @@ impl Auth {
             access_resend: AccessResend::new(),
             last_mode: AccessMode::LinkEditor,
             deferred_trust: Vec::new(),
-            refreshed_at: None,
+            installed: None,
             #[cfg(test)]
             legacy_test_storage: false,
+            #[cfg(test)]
+            installs: 0,
         }
     }
 
@@ -1053,6 +1057,11 @@ impl Auth {
     }
 
     fn install_trust(&mut self, state: &RecoveryState, deferred: Vec<TrustEntry>, rotate: bool) -> Accepted {
+        #[cfg(test)]
+        {
+            self.installs += 1;
+        }
+        self.installed = Some(InstalledTrust::read(&self.topic, state));
         let (was_authorized, was_held) = (self.authorized(), self.writes_held());
         // The ledger is append-only: iterating in accepted order preserves access and re-grants.
         for e in state.accepted_trust().expect("initialized trust") {
@@ -1073,6 +1082,27 @@ impl Auth {
         if !was_authorized && self.authorized() { acc.send.extend(self.read_request()); }
         self.note_mode_change(&mut acc);
         acc
+    }
+}
+
+/// What `Auth::install_trust` installs from: the ledger's accepted trust and the board's stored
+/// epoch announces (the raw localStorage value). Its other inputs are derived from the trust (mode,
+/// roles, passkeys, grants from any session in this tab: all trust entries) or change only inside
+/// it (`Auth::deferred_trust`), so installing from the same again changes nothing.
+#[derive(PartialEq)]
+struct InstalledTrust {
+    trust: Vec<u8>,
+    epochs: Option<String>,
+}
+
+impl InstalledTrust {
+    /// `state` must have accepted trust.
+    fn read(topic: &[u8; 32], state: &RecoveryState) -> Self {
+        let trust = state.accepted_trust().expect("initialized trust");
+        InstalledTrust {
+            trust: postcard::to_allocvec(trust).unwrap_or_default(),
+            epochs: local_storage().and_then(|s| s.get_item(&epoch_store_key(topic)).ok().flatten()),
+        }
     }
 }
 
@@ -1135,17 +1165,27 @@ async fn update_trust_locked(
     lock: &RecoveryLock, topic: [u8; 32], au: &RefCell<Auth>, sy: &SyncerCell,
     action: TrustAction, session: &Weak<()>,
 ) -> Result<(bool, Accepted), JsValue> {
-    // Read before the ledger, so a change signalled during this update makes the next refresh read.
-    let generation = crate::recovery::trust_generation(&topic);
     let (seed, device, claimed, pending) = {
         let a = au.borrow();
-        // Nothing this tab, a sibling tab or a sweep could have changed since the last update: the
-        // refresh would rebuild the same trust and install nothing.
-        if matches!(action, TrustAction::Refresh) && a.refreshed_at == Some(generation) {
-            return Ok((false, Accepted::default()));
-        }
         (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone())
     };
+    if matches!(action, TrustAction::Refresh) {
+        // Read in the lock, so every write committed before it (a sibling tab's, a bare prepared
+        // revoke included) is seen; the hold keeps the state for its later reads. With no revoke
+        // to finish and nothing changed since this Auth's last install, the refresh would rebuild
+        // the same trust and install nothing (tk_1325ef64).
+        match lock.load(device).await {
+            Lookup::Found(state)
+                if state.accepted_trust().is_some()
+                    && state.prepared_revoke().is_none()
+                    && au.borrow().installed.as_ref() == Some(&InstalledTrust::read(&topic, &state)) =>
+            {
+                return Ok((false, Accepted::default()));
+            }
+            Lookup::Unreadable(e) => return Err(storage_error(&e)),
+            _ => {}
+        }
+    }
     // A trust entry arrived from a peer: an Admin may have just come online (see `Auth::ask_nudge`).
     let received = matches!(action, TrustAction::Receive(_));
     let mut state = load_trust_locked(lock, topic, device).await?;
@@ -1233,7 +1273,6 @@ async fn update_trust_locked(
     if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
     let mut a = au.borrow_mut();
     let mut acc = a.install_trust(&state, deferred, rotate);
-    a.refreshed_at = Some(generation);
     if received {
         acc.send.extend(a.ask_nudge());
     }
@@ -1497,13 +1536,7 @@ pub(crate) fn legacy_trust_founder() -> Option<Option<[u8; 32]>> {
 fn persist_epochs(topic: &[u8; 32], announces: &[EpochAnnounce]) {
     let key = epoch_store_key(topic);
     let stored = load_hex_postcard::<Vec<EpochAnnounce>>(&key).unwrap_or_default();
-    let before = stored.len();
-    let union = union_by(stored, announces, |a| *blake3::hash(&a.sig).as_bytes());
-    if union.len() != before {
-        // Another board session in this tab gets no `storage` event for it.
-        crate::recovery::trust_may_have_changed(topic);
-    }
-    store_hex_postcard(&key, &union);
+    store_hex_postcard(&key, &union_by(stored, announces, |a| *blake3::hash(&a.sig).as_bytes()));
 }
 
 /// The epoch announces persisted for `topic`.
@@ -1581,21 +1614,6 @@ impl StorageListener {
             .ok()?;
         Some(StorageListener { closure })
     }
-}
-
-/// Sibling tabs on this board persist claims/grants/revokes/epochs to localStorage; their `storage`
-/// events mark this tab's trust changed and wake its recovery, whose trust refresh reads them in.
-fn sibling_trust_listener(
-    topic: [u8; 32],
-    mut wake: futures_channel::mpsc::Sender<RetryReason>,
-) -> Option<StorageListener> {
-    StorageListener::add(move |ev: web_sys::StorageEvent| {
-        let Some(key) = ev.key() else { return };
-        if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
-        // Marked here, not by the wake: a full wake channel drops it.
-        crate::recovery::trust_may_have_changed(&topic);
-        let _ = wake.try_send(RetryReason::SiblingTrust);
-    })
 }
 
 impl Drop for StorageListener {
@@ -1816,9 +1834,6 @@ fn spawn_recovery(
                 // setting it, so recheck every cached record against OPFS. (A sibling wake has
                 // already forgotten them in the recovery WakeListener, before this loop ran.)
                 crate::opfs::forget_known_records(&lane.topic());
-                // And reread trust: a tab that died mid-revoke left its prepared revoke in the
-                // ledger without the `storage` event that marks a sibling's trust change.
-                crate::recovery::trust_may_have_changed(&lane.topic());
                 last = now;
             }
             let changed = lane.clone().retry(reason).await;
@@ -2468,7 +2483,17 @@ impl GossipTreeSync {
             }
         });
 
-        let storage = sibling_trust_listener(topic, recovery_tx);
+        // Sibling tabs on this board persist claims/grants/revokes/epochs to
+        // localStorage; their `storage` events feed them in here. Weak refs:
+        // the listener must not keep a torn-down sync alive.
+        let storage = {
+            let mut wake = recovery_tx;
+            StorageListener::add(move |ev: web_sys::StorageEvent| {
+                let Some(key) = ev.key() else { return };
+                if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
+                let _ = wake.try_send(RetryReason::SiblingTrust);
+            })
+        };
 
         GossipTreeSync {
             syncer,
@@ -4365,69 +4390,105 @@ mod tests {
         assert!(waiting.held.get());
     }
 
-    /// A trust refresh reads the ledger only when trust may have changed since this Auth's last
-    /// update (tk_1325ef64): a sibling tab's `storage` event, a ledger trust write in this tab (here
-    /// a second session's grant) or a sweep (`trust_may_have_changed`).
+    /// A trust refresh reads the ledger in the recovery lock (tk_1325ef64): a sibling tab's committed
+    /// write (here with no `storage` event and no wake, a bare prepared revoke included) is installed
+    /// by the very next refresh, an unreadable ledger fails it, and a refresh that finds the ledger's
+    /// trust and the stored epochs as last installed installs and sends nothing.
     #[wasm_bindgen_test]
-    async fn recovery_web_refresh_reads_trust_only_after_a_change() {
+    async fn recovery_web_refresh_installs_only_a_changed_ledger() {
         use riftpipe_core::{crypto::generate_secret, provenance::device_agent, sync::Syncer};
         let topic = generate_secret();
         let seed = [93; 32];
         let device = DeviceKey::from_seed(&seed).id();
         let target = DeviceKey::from_seed(&[94; 32]).id();
+        let other_target = DeviceKey::from_seed(&[95; 32]).id();
         let sy = Rc::new(RefCell::new(Syncer::new(device_agent(&device, 1))));
         let session = Rc::new(());
         let load = || Auth::load_authoritative(DeviceKey::from_seed(&seed), topic, false);
         let tab = Rc::new(RefCell::new(load().await.unwrap()));
-        let (wake, mut wakes) = futures_channel::mpsc::channel(1);
-        let _listener = sibling_trust_listener(topic, wake).unwrap();
+        // (installed, messages to send)
         let refresh = |au: &Rc<RefCell<Auth>>| {
             let (au, sy, session) = (au.clone(), sy.clone(), Rc::downgrade(&session));
             async move {
-                let reads = crate::recovery::idb_accesses(&topic);
-                let (ok, acc) = trust_action(topic, au, sy, session, TrustAction::Refresh).await.unwrap();
+                let installs = au.borrow().installs;
+                let (ok, acc) = trust_action(topic, au.clone(), sy, session, TrustAction::Refresh).await.unwrap();
                 assert!(!ok);
-                (crate::recovery::idb_accesses(&topic) > reads, acc.send.len())
+                let installed = au.borrow().installs > installs;
+                (installed, acc.send.len())
             }
         };
-        assert!(refresh(&tab).await.0, "the first refresh reads");
-        assert_eq!(refresh(&tab).await, (false, 0), "nothing changed: no read, nothing to send");
-
-        // A sibling tab claims: its ledger write alone tells this tab nothing, its `storage` event does.
-        let mut state = with_recovery_lock(topic, move |lock| async move {
-            let Lookup::Found(s) = lock.load(device).await else { panic!("no ledger") };
-            Ok(s)
-        })
-        .await
-        .unwrap();
-        let mut sibling = ordered_auth(topic, seed, state.accepted_trust().unwrap()).unwrap();
-        sibling.add_trust(sibling.identity.genesis());
-        state.set_accepted_trust(sibling.entries).unwrap();
-        crate::recovery::put_ledger_as_sibling(&topic, &state).await.unwrap();
-        assert_eq!(refresh(&tab).await, (false, 0), "no signal yet");
-        assert!(tab.borrow().trust.founder().is_none());
-        js_sys::Function::new_with_args("key", "window.dispatchEvent(new StorageEvent('storage', { key }))")
-            .call1(&JsValue::NULL, &trust_store_key(&topic).into())
+        // A sibling tab of this browser (the same device) changes the ledger on its own connection.
+        async fn sibling_writes(topic: [u8; 32], seed: [u8; 32], change: impl FnOnce(&mut RecoveryState, &mut Auth)) {
+            let device = DeviceKey::from_seed(&seed).id();
+            let mut state = with_recovery_lock(topic, move |lock| async move {
+                let Lookup::Found(s) = lock.load(device).await else { panic!("no ledger") };
+                Ok(s)
+            })
+            .await
             .unwrap();
-        assert_eq!(wakes.try_recv().ok(), Some(RetryReason::SiblingTrust));
-        assert!(refresh(&tab).await.0, "the sibling's storage event makes the next refresh read");
+            let mut sibling = ordered_auth(topic, seed, state.accepted_trust().unwrap()).unwrap();
+            change(&mut state, &mut sibling);
+            crate::recovery::put_ledger_as_sibling(&topic, &state).await.unwrap();
+        }
+        assert_eq!(refresh(&tab).await, (false, 0), "nothing changed since the load");
+
+        sibling_writes(topic, seed, |state, sibling| {
+            sibling.add_trust(sibling.identity.genesis());
+            state.set_accepted_trust(sibling.entries.clone()).unwrap();
+        })
+        .await;
+        assert!(refresh(&tab).await.0, "the sibling's claim");
         assert!(tab.borrow().trust.founder().is_some());
-        // Now an admin of a claimed board, that refresh started its first epoch and persisted it:
-        // an epoch change, so the next refresh reads once more.
+        // Now an admin of a claimed board, that refresh started this tab's first epoch and stored
+        // it: the stored epochs changed, so the next refresh installs once more.
         assert!(refresh(&tab).await.0, "this tab's own new epoch");
         assert_eq!(refresh(&tab).await, (false, 0));
 
-        // Another session in this tab grants: its ledger write marks the change itself.
-        let other = Rc::new(RefCell::new(load().await.unwrap()));
-        assert!(trust_action(topic, other.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Grant(target)).await.unwrap().0);
-        assert!(!tab.borrow().trust.is_authorized(&target));
-        assert!(refresh(&tab).await.0, "the grant changed the ledger's trust");
+        sibling_writes(topic, seed, move |state, sibling| {
+            sibling.add_trust(sibling.identity.grant(target, Role::Member, Auth::fresh_nonce()));
+            state.set_accepted_trust(sibling.entries.clone()).unwrap();
+        })
+        .await;
+        assert!(refresh(&tab).await.0, "the sibling's grant");
         assert!(tab.borrow().trust.is_authorized(&target));
         assert_eq!(refresh(&tab).await, (false, 0));
 
-        crate::recovery::trust_may_have_changed(&topic);
-        assert!(refresh(&tab).await.0, "a signalled change reads");
+        // The sibling prepares a revoke and dies before finishing it.
+        let cut = sy.borrow().snapshot_revoked(target);
+        sibling_writes(topic, seed, move |state, sibling| {
+            let intent = RevokeIntent::new(sibling.prepare_revoke(target).unwrap(), cut);
+            state.prepare_revoke(intent, &sibling.trust).unwrap();
+        })
+        .await;
+        assert!(refresh(&tab).await.0, "the sibling's prepared revoke");
+        assert!(tab.borrow().trust.is_revoked(&target));
+        with_recovery_lock(topic, move |lock| async move {
+            let Lookup::Found(s) = lock.load(device).await else { panic!("no ledger") };
+            assert!(s.prepared_revoke().is_none(), "the refresh finished it");
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert_eq!(refresh(&tab).await, (false, 0));
+
+        // Another session in this tab grants: the ledger alone carries it.
+        let other = Rc::new(RefCell::new(load().await.unwrap()));
+        assert!(trust_action(topic, other, sy.clone(), Rc::downgrade(&session), TrustAction::Grant(other_target)).await.unwrap().0);
+        assert!(!tab.borrow().trust.is_authorized(&other_target));
+        assert!(refresh(&tab).await.0, "the other session's grant");
+        assert!(tab.borrow().trust.is_authorized(&other_target));
+        assert_eq!(refresh(&tab).await, (false, 0));
+
+        // The same ledger with changed stored epochs installs again.
+        let key = epoch_store_key(&topic);
+        local_storage().unwrap().remove_item(&key).unwrap();
+        assert!(refresh(&tab).await.0, "the stored epochs changed");
+        assert_eq!(refresh(&tab).await, (false, 0));
+
+        // An unreadable ledger fails the refresh: it never stands in for what was installed.
+        crate::recovery::put_unreadable_ledger_as_sibling(&topic).await.unwrap();
+        let failed = trust_action(topic, tab.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Refresh).await;
+        assert!(matches!(failed, Err(e) if e.as_string().as_deref() == Some(SAVE_AUTH_ERROR)));
     }
 
     #[wasm_bindgen_test]
