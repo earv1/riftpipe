@@ -1,6 +1,6 @@
 {
   "name": "riftpipe",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Typed TypeScript API over the riftpipe CLI: P2P CRDT sync for files, folders, and meshes — spawn the binary, speak its protocols",
   "license": "MIT OR Apache-2.0",
   "type": "module",
