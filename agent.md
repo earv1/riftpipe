@@ -24,7 +24,9 @@
   command containing the word for that branch — reference files like
   `src/<entrypoint>.rs` via Read/Edit tools, never in Bash command strings,
   and use `HEAD~N` style git refs.
-- Work lands on feature branches; the user pushes and merges PRs.
+- Work lands on feature branches and PRs. Agents push, squash-merge on a green gate and CI, tag releases and
+  deploy without waiting for the owner (standing rule, 2026-12-04/06). Protocol, crypto or security changes get an
+  independent review before merge; production data, secrets, spending and outreach still need the owner's OK.
 - `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
 - **No n0 from the gate or from test loops**: the gate's rust and smoke lanes run under `deploy/ci/hermetic-net.sh`
   (a local iroh relay + pkarr relay; `RIFTPIPE_IROH_RELAY`/`RIFTPIPE_IROH_PKARR`). Run networking tests by hand,
