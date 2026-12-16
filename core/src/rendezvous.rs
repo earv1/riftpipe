@@ -86,6 +86,10 @@ pub const RESOLVE_UNDIALABLE_GAPS_MS: [u64; 3] = [2_000, 5_000, 10_000];
 pub const CHANNEL_RESOLVE_GAP_MS: u64 = 10_000;
 /// Per-backend timeout for a resolve or publish.
 pub const BACKEND_TIMEOUT_MS: u64 = 10_000;
+/// How old a resolve may be for the next publish to merge it instead of resolving first
+/// ([`resolve_reusable`]). A browser record task resolves at start while its endpoint still
+/// waits for a relay address, and a resolve of a key the relays don't have takes seconds.
+pub const PUBLISH_REUSES_RESOLVE_MS: u64 = 10_000;
 
 /// Default pkarr relays (DHT-backed, not n0-run) used when no `--pkarr-relay` /
 /// `pkarr=` is given.
@@ -529,6 +533,13 @@ impl ResolveGate {
     }
 }
 
+/// Whether a resolve made at `resolved_at` is fresh enough for a publish at `now` to merge
+/// instead of resolving first ([`PUBLISH_REUSES_RESOLVE_MS`]). A clock that stepped back counts
+/// as fresh.
+pub fn resolve_reusable(resolved_at: u64, now: u64) -> bool {
+    now.saturating_sub(resolved_at) <= PUBLISH_REUSES_RESOLVE_MS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +555,15 @@ mod tests {
 
     fn entry(id: u8, seen_ms: u64) -> Entry {
         Entry { id: [id; 32], addr: vec![1, 2, 3], seen_ms }
+    }
+
+    /// A publish merges a resolve up to `PUBLISH_REUSES_RESOLVE_MS` old instead of resolving first.
+    #[test]
+    fn resolve_reusable_up_to_ten_seconds() {
+        assert!(resolve_reusable(1_000, 1_000));
+        assert!(resolve_reusable(1_000, 1_000 + PUBLISH_REUSES_RESOLVE_MS));
+        assert!(!resolve_reusable(1_000, 1_000 + PUBLISH_REUSES_RESOLVE_MS + 1));
+        assert!(resolve_reusable(5_000, 1_000), "a clock that stepped back");
     }
 
     #[test]
