@@ -83,9 +83,12 @@ where
     F: FnOnce(RecoveryLock) -> Fut + 'static,
     Fut: Future<Output = Result<T, JsValue>> + 'static,
 {
+    with_recovery_lock_in(navigator_locks()?, topic, f).await
+}
+
+fn navigator_locks() -> Result<JsValue, JsValue> {
     let window = web_sys::window().ok_or_else(|| error("no window"))?;
-    let locks = Reflect::get(&window.navigator(), &"locks".into())?;
-    with_recovery_lock_in(locks, topic, f).await
+    Reflect::get(&window.navigator(), &"locks".into())
 }
 
 async fn with_recovery_lock_in<T, F, Fut>(
@@ -1167,13 +1170,18 @@ impl Drop for WaitingAppRead {
 }
 
 pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<String> {
+    read_fenced_text_in(navigator_locks(), topic, path).await
+}
+
+/// [`read_fenced_text`] through the `navigator.locks` object `locks`.
+async fn read_fenced_text_in(locks: Result<JsValue, JsValue>, topic: [u8; 32], path: String) -> Option<String> {
     let device = crate::tree_sync::load_or_create_device().id();
     // Dropped once the read holds the lock, or when the lock request fails without running it.
     let waiting = Rc::new(RefCell::new(Some(WaitingAppRead::new(topic))));
-    let fenced = with_recovery_lock(topic, {
+    let read = {
         let path = path.clone();
         let waiting = waiting.clone();
-        move |lock| async move {
+        move |lock: RecoveryLock| async move {
             waiting.borrow_mut().take();
             match lock.load_or_new(device).await {
                 Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
@@ -1189,8 +1197,11 @@ pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<St
                 }
             }
         }
-    })
-    .await;
+    };
+    let fenced = match locks {
+        Ok(locks) => with_recovery_lock_in(locks, topic, read).await,
+        Err(e) => Err(e),
+    };
     waiting.borrow_mut().take();
     match fenced {
         Ok(Some(Ok(text))) => text,
@@ -1334,6 +1345,23 @@ mod tests {
         recovery::{LateCut, RevokeIntent},
     };
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// A lock request that fails without ever running the read (it throws, or its promise rejects)
+    /// must not leave the read counted as waiting: the lane would keep handing the lock back.
+    #[wasm_bindgen_test]
+    async fn fenced_read_stops_waiting_when_the_lock_request_fails() {
+        for request in [
+            "throw new Error('no lock')",
+            "return Promise.reject(new Error('no lock'))",
+        ] {
+            let locks = Function::new_no_args(&format!("return {{ request() {{ {request} }} }};"))
+                .call0(&JsValue::NULL)
+                .unwrap();
+            let topic = generate_secret();
+            assert_eq!(read_fenced_text_in(Ok(locks), topic, "card.md".into()).await, None);
+            assert!(!app_read_waiting(&topic), "still waiting after `{request}`");
+        }
+    }
 
     fn cut_intent(key: &DeviceKey, target: DeviceId, nonce: u8) -> RevokeIntent {
         RevokeIntent::new(

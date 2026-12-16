@@ -1758,6 +1758,67 @@ enum LaneTag {
     Publication(Publish),
 }
 
+/// The receive loop's side of the lane worker's results: which publications wait in the lane, and
+/// what each result tells anti-entropy and host catch-up.
+#[derive(Default)]
+struct LaneResults {
+    /// Each publication waits in the lane at most once: a second copy queued behind it would
+    /// publish the same state again. Cleared when its result comes back.
+    queued_publications: Vec<Publish>,
+}
+
+impl LaneResults {
+    /// Whether to send `publication` to the lane: false while a copy of it is still queued.
+    fn queue(&mut self, publication: Publish) -> bool {
+        if self.queued_publications.contains(&publication) {
+            return false;
+        }
+        self.queued_publications.push(publication);
+        true
+    }
+
+    fn settle(
+        &mut self,
+        lane: &Rc<MeshText>,
+        ae: &mut AntiEntropy,
+        now: u64,
+        tag: LaneTag,
+        result: Result<Vec<DirectHello>, ()>,
+    ) {
+        match (tag, result) {
+            (LaneTag::Message { from_host, .. }, Err(())) => {
+                if from_host {
+                    lane.forget_host_hello();
+                }
+                // A batch that can't take the lock drops every message in it.
+                ae.on_loss(now);
+            }
+            (LaneTag::Message { from, from_host }, Ok(hellos)) => {
+                for hello in hellos {
+                    let cmp = match hello {
+                        DirectHello::Writer { comparison, inventory, inventory_blocked } => {
+                            if from_host {
+                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
+                            }
+                            comparison
+                        }
+                        DirectHello::Reader(cmp) => Some(cmp),
+                    };
+                    if let Some(cmp) = cmp {
+                        ae.on_hello(now, from, cmp);
+                    }
+                }
+            }
+            (LaneTag::Publication(publication), result) => {
+                self.queued_publications.retain(|queued| *queued != publication);
+                if matches!((publication, result), (Publish::Hello(_), Err(()))) {
+                    ae.on_loss(now);
+                }
+            }
+        }
+    }
+}
+
 /// The text lane's message processing, off the receive loop: drains queued requests in order,
 /// up to [`LANE_BATCH_MAX`] per [`MeshText::process_batch`], and sends each result back tagged.
 fn spawn_lane_worker(
@@ -1926,12 +1987,9 @@ impl GossipTreeSync {
             let request = |tag: LaneTag, action: TrustAction, incoming: Option<MeshMsg>, direct: Option<[u8; 32]>, publish: Publish| {
                 let _ = lane_tx.unbounded_send((tag, LaneRequest { action, incoming, direct, publish }));
             };
-            // Each publication waits in the lane at most once: a second copy queued behind it would
-            // publish the same state again. Cleared when its result comes back.
-            let mut queued_publications: Vec<Publish> = Vec::new();
-            let publish = |queued: &mut Vec<Publish>, publication: Publish| {
-                if !queued.contains(&publication) {
-                    queued.push(publication);
+            let mut lane_results = LaneResults::default();
+            let publish = |lane_results: &mut LaneResults, publication: Publish| {
+                if lane_results.queue(publication) {
                     request(LaneTag::Publication(publication), TrustAction::Refresh, None, None, publication);
                 }
             };
@@ -2004,35 +2062,7 @@ impl GossipTreeSync {
                     }
                     Wake::Processed(None) => break,
                     Wake::Processed(Some((tag, result))) => {
-                        match (tag, result) {
-                            (LaneTag::Message { from_host, .. }, Err(())) => {
-                                if from_host { lane.forget_host_hello(); }
-                                // A batch that can't take the lock drops every message in it.
-                                ae.on_loss(js_sys::Date::now() as u64);
-                            }
-                            (LaneTag::Message { from, from_host }, Ok(hellos)) => {
-                                for hello in hellos {
-                                    let cmp = match hello {
-                                        DirectHello::Writer { comparison, inventory, inventory_blocked } => {
-                                            if from_host {
-                                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
-                                            }
-                                            comparison
-                                        }
-                                        DirectHello::Reader(cmp) => Some(cmp),
-                                    };
-                                    if let Some(cmp) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, cmp);
-                                    }
-                                }
-                            }
-                            (LaneTag::Publication(publication), result) => {
-                                queued_publications.retain(|queued| *queued != publication);
-                                if matches!((publication, result), (Publish::Hello(_), Err(()))) {
-                                    ae.on_loss(js_sys::Date::now() as u64);
-                                }
-                            }
-                        }
+                        lane_results.settle(&lane, &mut ae, js_sys::Date::now() as u64, tag, result);
                         continue;
                     }
                     Wake::Tick => {
@@ -2091,7 +2121,7 @@ impl GossipTreeSync {
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
                         if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            publish(&mut queued_publications, Publish::Hello(scope));
+                            publish(&mut lane_results, Publish::Hello(scope));
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
@@ -2158,7 +2188,7 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
-                        publish(&mut queued_publications, Publish::Neighbor(my_id));
+                        publish(&mut lane_results, Publish::Neighbor(my_id));
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();
@@ -2804,6 +2834,55 @@ mod tests {
     use super::*;
     use riftpipe_core::sync::Change;
     use wasm_bindgen_test::*;
+
+    /// A lane with no session behind it: enough for [`LaneResults::settle`]'s loss and queue paths.
+    fn idle_lane() -> Rc<MeshText> {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let (wake, _) = futures_channel::mpsc::unbounded();
+        Rc::new(MeshText::new(
+            topic,
+            Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new("idle"))),
+            Rc::new(RefCell::new(Auth::new(DeviceKey::from_seed(&[72; 32]), topic))),
+            std::rc::Weak::new(),
+            Rc::new(std::cell::Cell::new(false)),
+            Out { q: Rc::new(RefCell::new(OutQueue::new())), wake },
+            Rc::new(|_| {}),
+            SessionRebirths::default(),
+        ))
+    }
+
+    #[wasm_bindgen_test]
+    fn lane_results_count_a_lock_failure_as_a_loss() {
+        let lane = idle_lane();
+        let mut ae = AntiEntropy::new(0, 1);
+        let mut results = LaneResults::default();
+        for from_host in [false, true] {
+            results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], from_host }, Err(()));
+        }
+        assert_eq!(ae.stats().losses, 2, "a message batch that can't take the lock drops its messages");
+        results.settle(&lane, &mut ae, 0, LaneTag::Publication(Publish::Hello(Scope::Neighbors)), Err(()));
+        assert_eq!(ae.stats().losses, 3, "a Hello that can't take the lock is lost");
+        results.settle(&lane, &mut ae, 0, LaneTag::Publication(Publish::Neighbor([3; 32])), Err(()));
+        results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], from_host: false }, Ok(Vec::new()));
+        assert_eq!(ae.stats().losses, 3, "a neighbor catch-up failure or a landed message is not a loss");
+    }
+
+    #[wasm_bindgen_test]
+    fn lane_results_queue_each_publication_once() {
+        let lane = idle_lane();
+        let mut ae = AntiEntropy::new(0, 1);
+        let mut results = LaneResults::default();
+        let hello = Publish::Hello(Scope::Neighbors);
+        let neighbor = Publish::Neighbor([3; 32]);
+        assert!(results.queue(hello) && results.queue(neighbor));
+        assert!(results.queue(Publish::Hello(Scope::Swarm)), "a Hello of another scope is another publication");
+        assert!(!results.queue(hello) && !results.queue(neighbor), "a queued copy coalesces the next");
+        results.settle(&lane, &mut ae, 0, LaneTag::Publication(hello), Ok(Vec::new()));
+        assert!(results.queue(hello), "a returned publication can queue again");
+        assert!(!results.queue(neighbor), "returning one publication leaves the others queued");
+        results.settle(&lane, &mut ae, 0, LaneTag::Publication(neighbor), Err(()));
+        assert!(results.queue(neighbor), "a failed publication can queue again");
+    }
 
     /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
     /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.
