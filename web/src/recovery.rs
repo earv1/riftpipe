@@ -1380,6 +1380,29 @@ mod tests {
     };
     use wasm_bindgen_test::wasm_bindgen_test;
 
+    /// A wake from an older build carries no tab id (`null`): it still wakes this tab, while this tab's own wake
+    /// does not (tk_397eaa8f).
+    #[wasm_bindgen_test]
+    async fn an_older_builds_null_wake_still_wakes() {
+        let topic = generate_secret();
+        let wakes = Rc::new(std::cell::Cell::new(0));
+        let _listener = WakeListener::new(topic, {
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        })
+        .unwrap();
+        // A message on a BroadcastChannel arrives in a later task.
+        let delivered = || gloo_timers::future::TimeoutFuture::new(200);
+        wake_siblings(topic);
+        delivered().await;
+        assert_eq!(wakes.get(), 0, "this tab's own wake");
+        let older = web_sys::BroadcastChannel::new(&lock_name(&topic)).unwrap();
+        older.post_message(&JsValue::NULL).unwrap();
+        older.close();
+        delivered().await;
+        assert_eq!(wakes.get(), 1, "an older build's wake");
+    }
+
     /// A lock request that fails without ever running the read (it throws, or its promise rejects)
     /// must not leave the read counted as waiting: the lane would keep handing the lock back.
     #[wasm_bindgen_test]

@@ -13,8 +13,10 @@ release may change the wire protocol or the on-disk formats.
   reached the tab that posted it too, so every commit re-ran a full retry there, holding the board's recovery lock
   for about a second over every text path; under load that was most of the mesh's retry time. A wake now carries
   its tab's id and that tab's listener skips it; a wake from an older build (no id) still wakes.
-- Browser: the once-a-second retry while something is pending checks only the blocked paths and the journal's
-  intents. Startup, a sibling tab's wake and the 30 s idle sweep still check every text path.
+- Browser: the once-a-second retry while something is pending checks only the blocked paths, the journal's intents
+  and the rest of an unfinished sweep. Startup, a sibling tab's wake and the 30 s idle sweep still sweep every text
+  path: a retry checks 8 paths, so the following ticks carry a sweep on until it has checked them all, and run a
+  sweep that failed again.
 
 ### Added
 - Browser perf spans (`globalThis.__riftpipePerf`): `mesh:retry:<reason>` (startup, sibling-wake, sibling-trust,

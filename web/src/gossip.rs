@@ -1744,9 +1744,10 @@ const IDLE_STATUS: &str = r#"{"state":"idle","peers":0}"#;
 const RECOVERY_IDLE_SWEEP_MS: f64 = 30_000.0;
 
 /// The text lane's recovery, off the receive loop: a wake or the idle sweep
-/// ([`RECOVERY_IDLE_SWEEP_MS`]) retries every text path; the pending tick (every second while
-/// something is pending) retries only the blocked ones. Sends on `released` after a wake or a
-/// retry that released a held path, so the loop starts an anti-entropy round.
+/// ([`RECOVERY_IDLE_SWEEP_MS`]) starts a sweep of every text path; the pending tick (every second
+/// while something is pending) retries the blocked ones and carries an unfinished sweep on. Sends on
+/// `released` after a wake or a retry that released a held path, so the loop starts an anti-entropy
+/// round.
 fn spawn_recovery(
     lane: Rc<MeshText>,
     mut wakes: futures_channel::mpsc::Receiver<RetryReason>,

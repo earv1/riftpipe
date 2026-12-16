@@ -40,6 +40,15 @@ struct Work {
     retry: BTreeSet<String>,
     awaiting_compensator: BTreeSet<String>,
     cursor: Option<String>,
+    /// The sweep still under way, `None` between sweeps.
+    sweep: Option<Sweep>,
+}
+
+/// What a sweep ([`RetryReason::sweeps`]) has left. A retry checks a batch of paths, so the pending ticks carry a
+/// sweep on until it has checked every text path, and run it again if it failed before listing them.
+enum Sweep {
+    Unlisted,
+    Left(BTreeSet<String>),
 }
 
 enum Delivery {
@@ -71,7 +80,7 @@ pub(super) enum RetryReason {
     /// The idle sweep (`RECOVERY_IDLE_SWEEP_MS` in gossip.rs).
     IdleSweep,
     /// The once-a-second tick while something is pending ([`MeshText::retry_pending`]): it retries only the blocked
-    /// paths and the journal's intents.
+    /// paths, the journal's intents and the rest of an unfinished sweep.
     Pending,
 }
 
@@ -186,11 +195,12 @@ impl MeshText {
     }
 
     /// Whether [`MeshText::retry`] has work beyond the idle sweep: a path held or awaiting a
-    /// compensator, or a host catch-up held by one.
+    /// compensator, an unfinished sweep, or a host catch-up held by one.
     pub(super) fn retry_pending(&self) -> bool {
         let work = self.work.borrow();
         !work.retry.is_empty()
             || !work.awaiting_compensator.is_empty()
+            || work.sweep.is_some()
             || self.held_after_retry.get()
             || self.catch_up_held()
     }
@@ -924,9 +934,13 @@ impl MeshText {
         if self.session.strong_count() == 0 {
             return false;
         }
+        if reason.sweeps() {
+            self.work.borrow_mut().sweep = Some(Sweep::Unlisted);
+        }
+        let list = matches!(self.work.borrow().sweep, Some(Sweep::Unlisted));
         // Directory discovery is a hint. Neither a partial listing nor a failed
-        // read there decides whether a known record or file is missing. A pending tick skips it.
-        let discovered = if reason.sweeps() {
+        // read there decides whether a known record or file is missing. Only a sweep's first retry lists.
+        let discovered = if list {
             opfs::recovery_text_paths(self.topic)
                 .await
                 .unwrap_or_else(|e| {
@@ -942,6 +956,9 @@ impl MeshText {
             perf::measure("mesh:retry-lock-wait", called);
             if this.session.strong_count() == 0 {
                 return Ok((Vec::new(), false, true, true));
+            }
+            if retry_fails(&this.topic) {
+                return Err(JsValue::from_str("retry failed (test)"));
             }
             let (_, acc) = update_trust_locked(
                 &lock,
@@ -961,11 +978,15 @@ impl MeshText {
             let mut paths = this.blocked_locked(&lock).await?;
             let blocked = paths.clone();
             // A pending tick retries only the blocked paths and the journal's intents (`blocked_locked`),
-            // so a commit in this tab no longer rescans every clean path; the sweeps (startup, wakes,
-            // the idle sweep) still check them all.
-            if reason.sweeps() {
-                paths.extend(discovered);
-                paths.extend(this.cached_text_paths());
+            // so a commit in this tab no longer rescans every clean path; a sweep (startup, wakes, the
+            // idle sweep) checks them all, over as many retries as its batches take.
+            if list {
+                let mut left = discovered;
+                left.extend(this.cached_text_paths());
+                this.work.borrow_mut().sweep = Some(Sweep::Left(left));
+            }
+            if let Some(Sweep::Left(left)) = &this.work.borrow().sweep {
+                paths.extend(left.iter().cloned());
             }
             const BATCH: usize = 8;
             let cursor = this.work.borrow().cursor.clone();
@@ -982,10 +1003,21 @@ impl MeshText {
                 {
                     warn(&e);
                 }
-                this.work.borrow_mut().cursor = Some(path.clone());
+                let mut work = this.work.borrow_mut();
+                work.cursor = Some(path.clone());
+                if let Some(Sweep::Left(left)) = &mut work.sweep {
+                    left.remove(path);
+                }
+                drop(work);
                 // The cursor resumes from here next round; a waiting app read goes first.
                 if recovery::app_read_waiting(&this.topic) {
                     break;
+                }
+            }
+            {
+                let mut work = this.work.borrow_mut();
+                if matches!(&work.sweep, Some(Sweep::Left(left)) if left.is_empty()) {
+                    work.sweep = None;
                 }
             }
             let remaining = this.blocked_locked(&lock).await?;
@@ -1024,6 +1056,24 @@ impl MeshText {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_RETRY: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+}
+
+/// Makes the next [`MeshText::retry`] on `topic` fail once it holds the recovery lock.
+#[cfg(test)]
+fn fail_next_retry(topic: [u8; 32]) {
+    FAIL_NEXT_RETRY.with(|fail| assert!(fail.replace(Some(topic)).is_none()));
+}
+
+fn retry_fails(_topic: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    return FAIL_NEXT_RETRY.with(|fail| fail.get() == Some(*_topic) && fail.take().is_some());
+    #[cfg(not(test))]
+    false
 }
 
 /// How long [`MeshText::process_batch`] keeps the recovery lock before it hands the rest back, so
@@ -1583,6 +1633,65 @@ mod tests {
             tab.drain().iter().any(contains_card),
             "the idle sweep checks the checkout and publishes the edit"
         );
+    }
+
+    /// A sweep that fails is not lost to the pending ticks, which skip clean paths: it stays pending, and the next
+    /// tick runs it again (tk_397eaa8f review).
+    #[wasm_bindgen_test]
+    async fn recovery_web_failed_sweep_runs_again_on_the_next_tick() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save("mine\n".into()))
+            .await
+            .unwrap());
+        tab.drain();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_text_path_checked(&topic, CARD, "mine\nedited outside\n").await
+        })
+        .await
+        .unwrap();
+        fail_next_retry(topic);
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
+        assert!(!tab.drain().iter().any(contains_card), "the failed sweep published nothing");
+        assert!(tab.lane.retry_pending(), "the failed sweep keeps the ticks running");
+        tab.lane.clone().retry(RetryReason::Pending).await;
+        assert!(
+            tab.drain().iter().any(contains_card),
+            "the next tick runs the sweep again and publishes the edit"
+        );
+        assert!(!tab.lane.retry_pending(), "the sweep finished");
+    }
+
+    /// A sweep retries a batch of paths per retry; the pending ticks carry it on until it has retried every path, so a
+    /// file a sibling tab added past the first batch waits seconds, not an idle sweep per batch (tk_397eaa8f review).
+    #[wasm_bindgen_test]
+    async fn recovery_web_sweep_carries_on_past_one_batch() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let paths: Vec<String> = (0..12).map(|n| format!("sweep-{n:02}.md")).collect();
+        let written = paths.clone();
+        with_recovery_lock(topic, move |_| async move {
+            for path in &written {
+                opfs::write_text_path_checked(&topic, path, "from a sibling\n").await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let taken = |tab: &Tab| paths.iter().filter(|p| tab.lane.sy.borrow().durable(p).is_some()).count();
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
+        assert!(taken(&tab) < paths.len(), "one retry sweeps a batch, not all {} paths", paths.len());
+        assert!(tab.lane.retry_pending(), "an unfinished sweep keeps the ticks running");
+        tab.lane.clone().retry(RetryReason::Pending).await;
+        assert_eq!(taken(&tab), paths.len(), "the next tick carries the sweep on to the rest");
+        assert!(!tab.lane.retry_pending(), "the sweep finished");
     }
 
     #[wasm_bindgen_test]
