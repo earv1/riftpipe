@@ -6,6 +6,19 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Added
+- Expiring invite links (`core::invite`, browser `web/src/invite.rs`; riftpipe/tk_8ee4d876). An invite link's
+  fragment is `#inv1.<key>.<board id>.<expires_ms>`: a random invite key, never the board secret. Each invite
+  lasts 24 h and is recorded on the board as a signed `invites/<id>.rec`. While the board is open, owner devices
+  listen on a private channel derived from each live invite. A requester sends the signed join request that Ask to
+  edit uses, and both screens show its `safety_code()`. An Admin (anyone, on an unclaimed board) approves or
+  denies. On approval the requester is granted Member, and the board link is sealed to its device key, bound to
+  the invite. The requester accepts only a link to the board the invite names. Invites can be revoked, and
+  requests are rate-limited. Browser exports: `createInvite`, `boardInvites`, `revokeInvite`, `inviteRequests`,
+  `answerInviteRequest`, `requestInvite`, `inviteState`, `cancelInviteRequest`, `parseInviteLink`,
+  `boardIdOf`, and the `riftpipe:invite` window event. Native peers don't listen on invites yet. Links that
+  carry the board's ticket keep working (SECURITY.md → *Expiring invite links*).
+
 ## [0.1.3] - 2026-12-16
 
 ### Changed
