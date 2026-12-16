@@ -138,6 +138,7 @@ async fn read_records(topic: [u8; 32], board: &BoardId) -> HashMap<InviteId, Inv
 pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [u8; 32]) {
     stop_listening();
     let board = board_id_of(&topic);
+    web_sys::console::info_1(&format!("[invite] listening on the board's invites ({})", crate::rendezvous::page_time()).into());
     let inbox = Rc::new(RefCell::new(InviteInbox::default()));
     let records = Rc::new(RefCell::new(HashMap::new()));
     let channels = Rc::new(RefCell::new(HashMap::new()));
@@ -162,8 +163,20 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
                     if crate::opfs::active_board() != topic {
                         break;
                     }
+                    let read_ms = now_ms().saturating_sub(now);
                     *records.borrow_mut() = fresh;
-                    sync_channels(&node, topic, &records, &channels, &inbox).await;
+                    let joined_at = now_ms();
+                    let joined = sync_channels(&node, topic, &records, &channels, &inbox).await;
+                    if joined > 0 {
+                        web_sys::console::info_1(
+                            &format!(
+                                "[invite] joined {joined} invite channel(s) ({}): records read in {read_ms} ms, joined in {} ms",
+                                crate::rendezvous::page_time(),
+                                now_ms().saturating_sub(joined_at),
+                            )
+                            .into(),
+                        );
+                    }
                 }
                 let ended = {
                     let records = records.borrow();
@@ -184,14 +197,15 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
 }
 
 /// Join the channel of every recorded invite that hasn't expired (a revoked one too, to
-/// answer "revoked"), and leave the others.
+/// answer "revoked"), and leave the others. Returns how many channels it joined.
 async fn sync_channels(
     node: &crate::gossip::Node,
     topic: [u8; 32],
     records: &Rc<RefCell<HashMap<InviteId, InviteRecord>>>,
     channels: &Rc<RefCell<HashMap<InviteId, Channel>>>,
     inbox: &Rc<RefCell<InviteInbox>>,
-) {
+) -> usize {
+    let mut joined = 0;
     let now = now_ms();
     let wanted: Vec<InviteLink> = records.borrow().values().filter(|r| !r.link.expired(now)).map(|r| r.link).collect();
     channels.borrow_mut().retain(|id, _| wanted.iter().any(|l| l.id() == *id));
@@ -209,13 +223,15 @@ async fn sync_channels(
             }
         };
         if crate::opfs::active_board() != topic {
-            return;
+            return joined;
         }
+        joined += 1;
         let cipher = Rc::new(MeshCipher::from_secret(&secret));
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         spawn_channel(topic, id, mesh.receiver, mesh.sender.clone(), cipher.clone(), records.clone(), inbox.clone(), stop_rx);
         channels.borrow_mut().insert(id, Channel { sender: mesh.sender, cipher, _rendezvous: mesh.rendezvous, _stop: stop_tx });
     }
+    joined
 }
 
 /// The owner side's receive loop on invite `id`'s channel.
