@@ -399,7 +399,9 @@ pub fn device_id() -> String {
 
 /// **Lock this board**: become its author (the first opener locks it). Broadcasts
 /// the genesis live so every peer starts enforcing. Returns `true` if it locked,
-/// `false` if the board already has an author.
+/// `false` if the board already has an author. On a board this device joined by a
+/// link it rejects ("Board still syncing…") until it has caught up with the link's
+/// host, so a claim can't race an owner's claim that hasn't arrived yet.
 #[wasm_bindgen(js_name = lockBoard)]
 pub async fn lock_board() -> Result<bool, JsValue> {
     let ok = crate::gossip::active_lock().await?;

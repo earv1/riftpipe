@@ -67,6 +67,8 @@ pub(super) struct MeshText {
     on_merged: crate::tree_sync::OnChange,
     work: RefCell<Work>,
     rebirths: SessionRebirths,
+    /// This session joined by a link: it bootstrapped off the link's host, whose Hello it catches up to.
+    joined: bool,
     host_hello: RefCell<Option<Rc<SyncMsg>>>,
     catch_up_held: Cell<bool>,
     caught_up: Cell<bool>,
@@ -101,6 +103,7 @@ impl MeshText {
         out: Out,
         on_merged: crate::tree_sync::OnChange,
         rebirths: SessionRebirths,
+        joined: bool,
     ) -> Self {
         Self {
             topic,
@@ -112,6 +115,7 @@ impl MeshText {
             on_merged,
             work: RefCell::new(Work::default()),
             rebirths,
+            joined,
             host_hello: RefCell::new(None),
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
@@ -579,6 +583,13 @@ impl MeshText {
         self.caught_up.get()
     }
 
+    /// A claim must wait: this session joined by a link, the board isn't known to be claimed,
+    /// and we haven't caught up with the host yet (its auth log comes ahead of its Hello). A
+    /// claim made now would fork this device off a board the host's side may have claimed.
+    pub(super) fn claim_waits_for_host(&self) -> bool {
+        self.joined && !self.caught_up() && !self.au.borrow().locked()
+    }
+
     pub(super) fn catch_up_held(&self) -> bool {
         self.catch_up_held.get()
     }
@@ -956,6 +967,11 @@ mod tests {
 
     impl Tab {
         fn new(topic: [u8; 32], key: DeviceKey, cache: Syncer) -> Self {
+            Self::with_link(topic, key, cache, false)
+        }
+
+        /// A tab whose session `joined` the board by a link (see `MeshText::joined`).
+        fn with_link(topic: [u8; 32], key: DeviceKey, cache: Syncer, joined: bool) -> Self {
             let session = Rc::new(());
             let changes = Rc::new(RefCell::new(Vec::new()));
             let captured = changes.clone();
@@ -972,6 +988,7 @@ mod tests {
                 },
                 Rc::new(move |change| captured.borrow_mut().push(change)),
                 SessionRebirths::default(),
+                joined,
             ));
             Self {
                 lane,
@@ -2223,5 +2240,39 @@ mod tests {
         );
         assert_eq!(record, tab.lane.sy.borrow().durable(CARD).unwrap());
         assert!(tab.drain().iter().any(contains_card));
+    }
+
+    /// `lockBoard()` on a board this session joined by a link refuses until the session has
+    /// caught up with the link's host (tk_b5b0eccc): a claim before the host's auth log arrives
+    /// forks the device off a board the host's side may have claimed. A passkey claim waits
+    /// too. The host's own session, and a joined one that has caught up, claim at once; a
+    /// joined one that has heard the board is claimed gets the usual `false`.
+    #[wasm_bindgen_test]
+    async fn a_joined_session_claims_only_once_caught_up_with_the_host() {
+        let joined = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("joined"), true);
+        let refused = lane_trust(joined.lane.clone(), TrustAction::Claim).await;
+        assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
+        let cred = PasskeyCredential {
+            id: vec![1; 16],
+            alg: riftpipe_core::passkey::ALG_EDDSA,
+            public_key: vec![2; 32],
+            rp_id: "localhost".into(),
+        };
+        let refused = lane_trust(joined.lane.clone(), TrustAction::ClaimPasskey(cred)).await;
+        assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
+        assert!(!joined.lane.au.borrow().locked(), "nothing was claimed");
+
+        joined.lane.caught_up.set(true);
+        assert!(lane_trust(joined.lane.clone(), TrustAction::Claim).await.unwrap(), "caught up with an open board: it claims");
+        assert!(joined.lane.au.borrow().is_author());
+
+        let host = Tab::new(generate_secret(), DeviceKey::generate(), Syncer::new("host"));
+        assert!(lane_trust(host.lane.clone(), TrustAction::Claim).await.unwrap(), "the host's session never waits");
+
+        let heard = Tab::with_link(generate_secret(), DeviceKey::generate(), Syncer::new("heard"), true);
+        let owner = DeviceKey::generate();
+        heard.lane.clone().process(TrustAction::Receive(owner.genesis()), None, None, Publish::None).await.unwrap();
+        assert!(!lane_trust(heard.lane.clone(), TrustAction::Claim).await.unwrap(), "a claimed board: no claim, no error");
+        assert_eq!(heard.lane.au.borrow().trust.founder(), Some(owner.id()));
     }
 }

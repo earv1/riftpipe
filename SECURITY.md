@@ -583,6 +583,23 @@ Known limits:
   forged LWW file with a huge version stays there. If that device is approved
   later, its held state republishes the forgery under its own signature.
   Members never accept it (they gate on the trust log they already hold).
+- **A device that joined by a link claims only once it has caught up.** In the
+  browser, `lockBoard()` and Claim with passkey reject ("Board still syncing…")
+  on a board this device joined by a link until the session has caught up with
+  the link's host, whose auth log arrives ahead of its Hello. A board already
+  known to be claimed just returns `false`. While the host is offline a joined
+  device can't claim, and each new session (a reload) waits again. The host's
+  own session never waits.
+- **A competing claim splits the devices that hear it first.** A board has one
+  genesis, and each device keeps the first one it applies (`TrustLog`); a later
+  genesis from another founder is ignored. A link-holder that claims a board
+  before hearing the owner's claim (a device that never reached the host, or a
+  modified client that skips the wait above) forks itself off. A device that
+  hears its claim before the owner's follows that fork for good: the owner's
+  grants, epochs and content never land there, and a reload keeps it (web test
+  `a_stray_claim_heard_first_splits_a_third_device`). The owner's board and the
+  devices that hold its claim are unaffected, so it is a fork, not a takeover.
+  There is no tie-break rule yet.
 - **The npm wrapper has no `--access`.** Use the `riftpipe` binary directly.
 - **A self-removal with no admin online holds every member's writes.** A
   device may revoke itself, but only an Admin rotates the epoch. Until an

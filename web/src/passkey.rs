@@ -120,12 +120,14 @@ async fn passkey_for_claim(rp_id: &str) -> Option<PasskeyCredential> {
 /// Claim with passkey: registers this browser's passkey (creating one, one platform
 /// prompt, if none yet) on the board's trust log, claiming the board first if it's
 /// unclaimed. `true` once registered; `false` if unsupported, cancelled, or the
-/// board belongs to someone else.
+/// board belongs to someone else. Rejects ("Board still syncing…"), before any prompt,
+/// on a board this device joined by a link until it has caught up with the link's host.
 #[wasm_bindgen(js_name = claimWithPasskey)]
 pub async fn claim_with_passkey() -> Result<bool, JsValue> {
     if !rp_supported() {
         return Ok(false);
     }
+    crate::gossip::active_claim_ready()?;
     let rp_id = hostname();
     let session = crate::gossip::active_session();
     let Some(cred) = passkey_for_claim(&rp_id).await else {

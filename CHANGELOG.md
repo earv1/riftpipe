@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-16
+
+### Changed
+- Browser: `lockBoard()` and `claimWithPasskey()` reject with "Board still syncing: …" on a board this device
+  joined by a link until the session has caught up with the link's host (`meshCaughtUpTopic()`). A board already
+  known to be claimed still returns `false`, and the host's own session never waits. A claim made before the
+  owner's claim arrived forked the claiming device off the board (riftpipe/tk_b5b0eccc). Such a claim also splits
+  off a third device that hears it before the owner's claim; that is unchanged, see SECURITY.md → *Known limits*.
+
 ## [0.1.5] - 2026-12-16
 
 ### Fixed
