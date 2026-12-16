@@ -290,6 +290,31 @@ fn warn(s: &str) {
     web_sys::console::warn_1(&s.into());
 }
 
+/// Which record a [`Rendezvous`] task drives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordKind {
+    Board,
+    InviteChannel,
+}
+
+impl RecordKind {
+    /// How the log lines name the record.
+    fn label(self) -> &'static str {
+        match self {
+            RecordKind::Board => "board record",
+            RecordKind::InviteChannel => "invite channel record",
+        }
+    }
+
+    /// What paces the record's resolves.
+    fn gate(self) -> ResolveGate {
+        match self {
+            RecordKind::Board => ResolveGate::new(),
+            RecordKind::InviteChannel => ResolveGate::channel(),
+        }
+    }
+}
+
 /// The running publish/resolve task for one joined board; dropping it stops the task.
 pub struct Rendezvous {
     want: futures_channel::mpsc::UnboundedSender<()>,
@@ -315,12 +340,15 @@ impl Rendezvous {
             return None;
         }
         info(&format!("[discovery] mode={} — board record via {} pkarr relay(s)", cfg.mode.as_str(), clients.len()));
-        Some(Self::start(endpoint, lookup, sender, secret, clients, true, "board record"))
+        Some(Self::start(endpoint, lookup, sender, secret, clients, true, RecordKind::Board))
     }
 
     /// Start the channel-record task for invite channel `secret` (`crate::invite`), in any
     /// discovery mode: a requester has nothing else to find the board's owner devices by.
-    /// An owner device `publish`es itself; a requester only resolves. `None` if no relay is usable.
+    /// An owner device `publish`es itself at once, then resolves; a requester only resolves.
+    /// Resolves are paced by [`ResolveGate::channel`]: 2, 5, 10 s apart while the record is
+    /// empty or undialable, and never more than `CHANNEL_RESOLVE_GAP_MS` apart when asked
+    /// ([`Rendezvous::want_peers`]). `None` if no relay is usable.
     pub fn spawn_channel(
         endpoint: Endpoint,
         lookup: MemoryLookup,
@@ -334,7 +362,7 @@ impl Rendezvous {
             warn("[rendezvous] no usable pkarr relays — invite channel record disabled");
             return None;
         }
-        Some(Self::start(endpoint, lookup, sender, secret, clients, publish, "invite channel record"))
+        Some(Self::start(endpoint, lookup, sender, secret, clients, publish, RecordKind::InviteChannel))
     }
 
     fn start(
@@ -344,16 +372,22 @@ impl Rendezvous {
         secret: [u8; 32],
         clients: Vec<PkarrRelayClient>,
         publish: bool,
-        record: &'static str,
+        kind: RecordKind,
     ) -> Rendezvous {
+        let record = kind.label();
+        let channel = kind == RecordKind::InviteChannel;
         let (want, mut want_rx) = futures_channel::mpsc::unbounded::<()>();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         let _ = want.unbounded_send(());
+        let rewant = want.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let me = endpoint.id();
             let total = clients.len();
             let mut sched = PublishSchedule::new(now_ms(), (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64);
-            let mut gate = ResolveGate::new();
+            let mut gate = kind.gate();
+            // An owner lists itself in a new invite's channel record before anything else, so a
+            // requester who opens the link right away finds it.
+            let mut publish_first = channel && publish;
             let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
             let mut last: Option<(bool, usize)> = None;
             let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS as u32).fuse();
@@ -364,11 +398,16 @@ impl Rendezvous {
                 Tick,
             }
             loop {
-                // Biased, want before tick: the first resolve never waits behind a publish.
-                let wake = futures_util::select_biased! {
-                    _ = stop => Wake::Stop,
-                    w = want_rx.next() => if w.is_some() { Wake::Want } else { Wake::Stop },
-                    _ = ticks.next() => Wake::Tick,
+                // Biased, want before tick: the first resolve never waits behind a publish
+                // (except an owner's first channel publish, above).
+                let wake = if std::mem::take(&mut publish_first) {
+                    Wake::Tick
+                } else {
+                    futures_util::select_biased! {
+                        _ = stop => Wake::Stop,
+                        w = want_rx.next() => if w.is_some() { Wake::Want } else { Wake::Stop },
+                        _ = ticks.next() => Wake::Tick,
+                    }
                 };
                 match wake {
                     Wake::Stop => break,
@@ -380,8 +419,10 @@ impl Rendezvous {
                         let rec = resolve_once(&clients, &secret).await;
                         let mut ids = Vec::new();
                         let mut new = 0;
+                        let mut dialable = false;
                         for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
                             if let Some(addr) = addr_of(e) {
+                                dialable |= addr.relay_urls().next().is_some();
                                 ids.push(addr.id);
                                 lookup.add_endpoint_info(addr);
                                 if known.insert(e.id) {
@@ -390,6 +431,9 @@ impl Rendezvous {
                             }
                         }
                         gate.on_found(new);
+                        if channel {
+                            gate.on_record_dialable(dialable);
+                        }
                         if !ids.is_empty() {
                             info(&format!("[rendezvous] found {} peer(s) in the {record}", ids.len()));
                             if let Err(e) = sender.join_peers(ids).await {
@@ -397,8 +441,13 @@ impl Rendezvous {
                             }
                         }
                     }
-                    Wake::Tick if !publish => continue,
                     Wake::Tick => {
+                        if gate.retry_due(now_ms()) {
+                            let _ = rewant.unbounded_send(());
+                        }
+                        if !publish {
+                            continue;
+                        }
                         let addr = endpoint.addr();
                         let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
                         if !sched.due(now_ms(), fp) {
@@ -433,7 +482,8 @@ impl Rendezvous {
         Rendezvous { want, _stop: stop_tx }
     }
 
-    /// Ask for a resolve (paced by `ResolveGate`): the mesh lost every neighbour.
+    /// Ask for a resolve (paced by `ResolveGate`): the mesh lost every neighbour, or an
+    /// invite requester has reached no owner device yet.
     pub fn want_peers(&self) {
         let _ = self.want.unbounded_send(());
     }
@@ -469,6 +519,30 @@ mod tests {
         assert_eq!(p.timestamp().as_micros(), ahead_us + 1);
         assert!(SignedPacket::from_bytes(p.as_bytes()).is_ok());
         assert_eq!(open_packet(&secret, &p), Some(Record::default()));
+    }
+
+    /// A requester with no peers resolves the invite channel record at least every
+    /// `CHANNEL_RESOLVE_GAP_MS`, after the quick 2, 5, 10 s retries on an empty record; the
+    /// board record still backs off past it.
+    #[wasm_bindgen_test]
+    fn invite_channel_record_never_backs_off_past_ten_seconds() {
+        use riftpipe_core::rendezvous::{CHANNEL_RESOLVE_GAP_MS, RESOLVE_UNDIALABLE_GAPS_MS};
+        let mut channel = RecordKind::InviteChannel.gate();
+        let mut t = 0;
+        assert!(channel.allow(t));
+        channel.on_found(0);
+        channel.on_record_dialable(false);
+        for gap in RESOLVE_UNDIALABLE_GAPS_MS.into_iter().chain([CHANNEL_RESOLVE_GAP_MS; 20]) {
+            assert!(!channel.allow(t + gap - 1), "not before {gap} ms");
+            t += gap;
+            assert!(channel.allow(t), "resolves after {gap} ms");
+            channel.on_found(0);
+            channel.on_record_dialable(false);
+        }
+        let mut board = RecordKind::Board.gate();
+        assert!(board.allow(0));
+        board.on_found(0);
+        assert!(!board.allow(CHANNEL_RESOLVE_GAP_MS), "the board record keeps its backoff");
     }
 
     #[wasm_bindgen_test]
