@@ -303,7 +303,7 @@ pub enum Offered {
     /// Already pending and unchanged (a re-send): nothing to show.
     Pending,
     /// Already answered: send this answer again (the first may have been lost).
-    Answered(KnockAnswer),
+    Answered(Box<KnockAnswer>),
     /// Dropped: inauthentic, stale, over the rate limit, or the inbox is full.
     Dropped,
 }
@@ -329,7 +329,7 @@ impl KnockInbox {
         }
         let device = knock.request.device_id;
         if let Some((answer, _)) = self.answered.iter().find(|(a, _)| a.device == device && a.nonce == knock.nonce) {
-            return Offered::Answered(answer.clone());
+            return Offered::Answered(Box::new(answer.clone()));
         }
         if let Some(row) = self.rows.iter_mut().find(|(k, _)| k.request.device_id == device) {
             let changed = row.0.nonce != knock.nonce || row.0.request.name != knock.request.name;
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(answer.nonce, k.nonce);
         assert!(answer.verify(&ID) && !answer.verify(&[0; 16]), "signed by the owner for this board");
         assert_eq!(inbox.pending().count(), 0);
-        assert_eq!(inbox.offer(k.clone(), &ID, now + 60_000), Offered::Answered(answer));
+        assert_eq!(inbox.offer(k.clone(), &ID, now + 60_000), Offered::Answered(Box::new(answer)));
         let fresh = Knock::create(&key, "Ann", &ID, [2; 16], now + 61_000);
         assert_eq!(inbox.offer(fresh, &ID, now + 61_000), Offered::Shown, "a new request (new nonce) asks again");
         inbox.prune(now + KNOCK_ANSWER_KEEP_MS + 1);
@@ -585,6 +585,6 @@ mod tests {
         let answer = KnockAnswer::create(&other_owner, "P", &ID, device, k.nonce, Verdict::Deny);
         assert!(inbox.settle(answer.clone(), now));
         assert_eq!(inbox.pending().count(), 0);
-        assert_eq!(inbox.offer(k, &ID, now + 1), Offered::Answered(answer), "and re-sends it");
+        assert_eq!(inbox.offer(k, &ID, now + 1), Offered::Answered(Box::new(answer)), "and re-sends it");
     }
 }
