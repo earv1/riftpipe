@@ -1,33 +1,40 @@
-//! Knock — request access to a board from a link that only names it
+//! Knock — request access to a board from a link that holds no secret
 //! (`docs/planned/knock.md`).
 //!
-//! A board link (`?b=<slug>&fp=<fp>`) carries no secret, only the board's public
-//! 32-bit fingerprint: the first 4 bytes of its gossip topic. Everything here is
-//! derived from that fingerprint, so the **knock channel is public**: it carries
-//! requests and answers, never board content, and nothing on it grants access.
+//! A board's name-only links carry its public **knock id** ([`knock_id_of`]): 128 bits
+//! derived from the gossip topic. It isn't secret and can't be turned back into the
+//! topic, so it finds, joins and reads nothing. Everything here is derived from it, so the
+//! **knock channel is public**: it carries requests and answers, never board content,
+//! and nothing on it grants access.
 //!
 //!   * [`knock_secret`] stands in for a board secret: the channel's gossip topic,
 //!     frame cipher and pkarr rendezvous record are derived from it with the same
-//!     functions a board uses (`crypto::topic_from_secret`, `MeshCipher::from_secret`,
-//!     `rendezvous`), so anyone holding the fingerprint finds the channel.
+//!     functions a board uses, so anyone holding the knock id finds the channel.
 //!   * A requester sends a [`Knock`]: the signed [`JoinRequest`] "Ask to edit" already
-//!     sends, in an envelope its device key signs over `(fp, nonce, sent_ms)`.
+//!     sends, in an envelope its device key signs over `(knock id, nonce, sent_ms)`.
+//!     Both sides show the request's [`JoinRequest::safety_code`], which covers the
+//!     requester's signing and encryption keys and name: a swapped request shows a
+//!     different code.
 //!   * An owner device that approves answers with the board's invite link
-//!     [sealed](seal_invite) to the requester's X25519 key and bound to `(fp, device,
-//!     nonce)`; a deny is an unsealed [`Verdict::Deny`]. Owner devices keep requests in
-//!     a [`KnockInbox`], which rate-limits and expires them.
+//!     [sealed](seal_invite) to the encryption key the safety code covers, bound to
+//!     `(knock id, device, nonce)`. The requester ([`KnockAsk`]) opens it only for its
+//!     own pending knock, and only if the link's board has the knock id it asked: a
+//!     link to another board is refused. Answers are signed by the answering device and
+//!     name it ("Approved by …"). Owner devices keep requests in a [`KnockInbox`], which
+//!     rate-limits and expires them.
 
 use crate::identity::{verify, DeviceId, DeviceKey};
 use crate::keywrap::ClientEncKey;
-use crate::onboard::{clean_name, is_canonical_name, JoinRequest};
+use crate::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-/// A board's public fingerprint: the first 4 bytes of its gossip topic.
-pub type Fingerprint = [u8; 4];
+/// A board's public knock id: 128 bits derived from its gossip topic ([`knock_id_of`]).
+pub type KnockId = [u8; 16];
 
+const KNOCK_ID_CONTEXT: &str = "riftpipe knock id v1";
 const KNOCK_CONTEXT: &str = "riftpipe knock v1";
 const INVITE_SEAL_CONTEXT: &str = "riftpipe invite seal v1";
 const KNOCK_SIG_TAG: &str = "riftpipe-knock-v1";
@@ -49,15 +56,18 @@ pub const KNOCK_RATE_WINDOW_MS: u64 = 60_000;
 /// first answer may have been lost: gossip is ephemeral).
 pub const KNOCK_ANSWER_KEEP_MS: u64 = 600_000;
 
-/// The board fingerprint of gossip `topic`.
-pub fn fingerprint_of(topic: &[u8; 32]) -> Fingerprint {
-    [topic[0], topic[1], topic[2], topic[3]]
+/// The public knock id of the board with gossip `topic`.
+pub fn knock_id_of(topic: &[u8; 32]) -> KnockId {
+    let k = blake3::derive_key(KNOCK_ID_CONTEXT, topic);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&k[..16]);
+    id
 }
 
-/// The knock channel's stand-in board secret for fingerprint `fp`. Public: anyone with
-/// the fingerprint derives it.
-pub fn knock_secret(fp: &Fingerprint) -> [u8; 32] {
-    blake3::derive_key(KNOCK_CONTEXT, fp)
+/// The knock channel's stand-in board secret for knock id `id`. Public: anyone with the
+/// knock id derives it.
+pub fn knock_secret(id: &KnockId) -> [u8; 32] {
+    blake3::derive_key(KNOCK_CONTEXT, id)
 }
 
 /// A request for a board's invite, sent on the knock channel.
@@ -74,31 +84,31 @@ pub struct Knock {
 }
 
 /// The bytes a [`Knock`]'s envelope signs.
-fn knock_msg(fp: &Fingerprint, device: &DeviceId, nonce: &[u8; 16], sent_ms: u64) -> Vec<u8> {
-    postcard::to_allocvec(&(KNOCK_SIG_TAG, fp, device, nonce, sent_ms)).expect("encode")
+fn knock_msg(id: &KnockId, device: &DeviceId, nonce: &[u8; 16], sent_ms: u64) -> Vec<u8> {
+    postcard::to_allocvec(&(KNOCK_SIG_TAG, id, device, nonce, sent_ms)).expect("encode")
 }
 
 impl Knock {
-    /// A request for board `fp` from `key`, shown to the owner as `name` (cleaned to the
+    /// A request for board `id` from `key`, shown to the owner as `name` (cleaned to the
     /// canonical form, as Ask to edit's is).
-    pub fn create(key: &DeviceKey, name: &str, fp: &Fingerprint, nonce: [u8; 16], sent_ms: u64) -> Self {
+    pub fn create(key: &DeviceKey, name: &str, id: &KnockId, nonce: [u8; 16], sent_ms: u64) -> Self {
         let request = JoinRequest::create(key, clean_name(name));
-        let sig = key.sign(&knock_msg(fp, &request.device_id, &nonce, sent_ms)).to_vec();
+        let sig = key.sign(&knock_msg(id, &request.device_id, &nonce, sent_ms)).to_vec();
         Knock { request, nonce, sent_ms, sig }
     }
 
-    /// Authentic for board `fp`: both signatures verify and the name is canonical.
-    pub fn verify(&self, fp: &Fingerprint) -> bool {
+    /// Authentic for board `id`: both signatures verify and the name is canonical.
+    pub fn verify(&self, id: &KnockId) -> bool {
         self.request.verify()
             && is_canonical_name(&self.request.name)
-            && verify(&self.request.device_id, &knock_msg(fp, &self.request.device_id, &self.nonce, self.sent_ms), &self.sig)
+            && verify(&self.request.device_id, &knock_msg(id, &self.request.device_id, &self.nonce, self.sent_ms), &self.sig)
     }
 }
 
-/// An owner device's answer to one [`Knock`], signed by the answering device so the
-/// board's other owner devices can tell a real answer (from an Admin in their trust log)
-/// and clear the request too. The requester doesn't hold the trust log and can't check
-/// `by`: an invite proves itself by opening; a deny is taken on trust.
+/// An owner device's answer to one [`Knock`], signed by the answering device. The
+/// board's other owner devices check `by` against their trust log and clear the request
+/// too. The requester doesn't hold the trust log: an invite proves itself by opening to
+/// the board it asked for; a deny is taken on trust.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct KnockAnswer {
     /// The requester's device id.
@@ -108,25 +118,30 @@ pub struct KnockAnswer {
     pub verdict: Verdict,
     /// The answering device.
     pub by: DeviceId,
+    /// The answering device's name, shown to the requester ("Approved by …").
+    pub by_name: String,
     /// Signature by `by` over [`answer_msg`].
     pub sig: Vec<u8>,
 }
 
 /// The bytes a [`KnockAnswer`] signs.
-fn answer_msg(fp: &Fingerprint, device: &DeviceId, nonce: &[u8; 16], verdict: &Verdict) -> Vec<u8> {
-    postcard::to_allocvec(&(KNOCK_ANSWER_SIG_TAG, fp, device, nonce, verdict)).expect("encode")
+fn answer_msg(id: &KnockId, device: &DeviceId, nonce: &[u8; 16], verdict: &Verdict, by_name: &str) -> Vec<u8> {
+    postcard::to_allocvec(&(KNOCK_ANSWER_SIG_TAG, id, device, nonce, verdict, by_name)).expect("encode")
 }
 
 impl KnockAnswer {
-    /// `by`'s answer `verdict` on board `fp` to the knock (`device`, `nonce`).
-    pub fn create(by: &DeviceKey, fp: &Fingerprint, device: DeviceId, nonce: [u8; 16], verdict: Verdict) -> Self {
-        let sig = by.sign(&answer_msg(fp, &device, &nonce, &verdict)).to_vec();
-        KnockAnswer { device, nonce, verdict, by: by.id(), sig }
+    /// `by`'s answer `verdict` on board `id` to the knock (`device`, `nonce`), naming
+    /// itself `by_name` (cleaned).
+    pub fn create(by: &DeviceKey, by_name: &str, id: &KnockId, device: DeviceId, nonce: [u8; 16], verdict: Verdict) -> Self {
+        let by_name = clean_name(by_name);
+        let sig = by.sign(&answer_msg(id, &device, &nonce, &verdict, &by_name)).to_vec();
+        KnockAnswer { device, nonce, verdict, by: by.id(), by_name, sig }
     }
 
-    /// Signed by `by` for board `fp`.
-    pub fn verify(&self, fp: &Fingerprint) -> bool {
-        verify(&self.by, &answer_msg(fp, &self.device, &self.nonce, &self.verdict), &self.sig)
+    /// Signed by `by` for board `id`, with a canonical name.
+    pub fn verify(&self, id: &KnockId) -> bool {
+        is_canonical_name(&self.by_name)
+            && verify(&self.by, &answer_msg(id, &self.device, &self.nonce, &self.verdict, &self.by_name), &self.sig)
     }
 }
 
@@ -134,7 +149,7 @@ impl KnockAnswer {
 pub enum Verdict {
     /// Approved: the board's invite link, sealed to the requester.
     Invite(SealedInvite),
-    /// Declined. Not authenticated: a forged deny only makes the requester ask again.
+    /// Declined.
     Deny,
 }
 
@@ -157,7 +172,7 @@ impl KnockMsg {
 
 /// An invite link sealed to one requester's X25519 key: an ephemeral X25519 key does
 /// ECDH with it, and the link is sealed with XChaCha20-Poly1305 under a key derived
-/// from the shared secret, with `(fp, device, nonce)` as associated data.
+/// from the shared secret, with `(knock id, device, nonce)` as associated data.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SealedInvite {
     pub eph_pub: [u8; 32],
@@ -169,19 +184,20 @@ fn invite_cipher(shared: &[u8; 32]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new(&Key::from(blake3::derive_key(INVITE_SEAL_CONTEXT, shared)))
 }
 
-fn invite_aad(fp: &Fingerprint, device: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
-    postcard::to_allocvec(&(INVITE_SEAL_CONTEXT, fp, device, nonce)).expect("encode")
+fn invite_aad(id: &KnockId, device: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
+    postcard::to_allocvec(&(INVITE_SEAL_CONTEXT, id, device, nonce)).expect("encode")
 }
 
-/// Seal invite `link` for board `fp` to the requester of `knock`.
-pub fn seal_invite(link: &str, fp: &Fingerprint, knock: &Knock) -> SealedInvite {
+/// Seal invite `link` for board `id` to the requester of `knock` (to the encryption key
+/// its safety code covers).
+pub fn seal_invite(link: &str, id: &KnockId, knock: &Knock) -> SealedInvite {
     let mut eph = [0u8; 32];
     getrandom::getrandom(&mut eph).expect("OS RNG unavailable");
     let eph = StaticSecret::from(eph);
     let shared = eph.diffie_hellman(&PublicKey::from(knock.request.enc_pub)).to_bytes();
     let mut nonce = [0u8; 24];
     getrandom::getrandom(&mut nonce).expect("OS RNG unavailable");
-    let aad = invite_aad(fp, &knock.request.device_id, &knock.nonce);
+    let aad = invite_aad(id, &knock.request.device_id, &knock.nonce);
     let ct = invite_cipher(&shared)
         .encrypt(&XNonce::from(nonce), Payload { msg: link.as_bytes(), aad: &aad })
         .expect("seal");
@@ -189,12 +205,94 @@ pub fn seal_invite(link: &str, fp: &Fingerprint, knock: &Knock) -> SealedInvite 
 }
 
 /// Open an invite sealed by [`seal_invite`] for our knock (`device`, `nonce`) on board
-/// `fp`. `None` unless it was sealed to `me` for exactly that knock.
-pub fn open_invite(sealed: &SealedInvite, me: &ClientEncKey, fp: &Fingerprint, device: &DeviceId, nonce: &[u8; 16]) -> Option<String> {
+/// `id`. `None` unless it was sealed to `me` for exactly that knock.
+pub fn open_invite(sealed: &SealedInvite, me: &ClientEncKey, id: &KnockId, device: &DeviceId, nonce: &[u8; 16]) -> Option<String> {
     let shared = me.diffie_hellman(&sealed.eph_pub);
-    let aad = invite_aad(fp, device, nonce);
+    let aad = invite_aad(id, device, nonce);
     let pt = invite_cipher(&shared).decrypt(&XNonce::from(sealed.nonce), Payload { msg: &sealed.ct, aad: &aad }).ok()?;
     String::from_utf8(pt).ok()
+}
+
+/// How a requester's knock ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KnockOutcome {
+    /// Approved: open the board at `link`.
+    Invited { link: String, by_name: String },
+    /// Declined.
+    Denied { by_name: String },
+}
+
+/// A requester's pending knock: what to send, when to re-send it, and which answer to
+/// accept.
+pub struct KnockAsk {
+    id: KnockId,
+    key: DeviceKey,
+    knock: Knock,
+    schedule: AskReannounce,
+}
+
+impl KnockAsk {
+    /// Knock on board `id` as `key`, named `name`, at `now`. Send [`Self::message`] now.
+    pub fn new(key: DeviceKey, name: &str, id: KnockId, nonce: [u8; 16], now: u64) -> Self {
+        let knock = Knock::create(&key, name, &id, nonce, now);
+        let mut schedule = AskReannounce::default();
+        schedule.on_sent(now);
+        KnockAsk { id, key, knock, schedule }
+    }
+
+    /// The knock to (re-)send.
+    pub fn message(&self) -> KnockMsg {
+        KnockMsg::Ask(self.knock.clone())
+    }
+
+    /// The code both screens show: the request's [`JoinRequest::safety_code`].
+    pub fn safety_code(&self) -> String {
+        self.knock.request.safety_code()
+    }
+
+    /// The board asked for.
+    pub fn knock_id(&self) -> &KnockId {
+        &self.id
+    }
+
+    /// Re-send now, on the backed-off clock? A re-send is re-signed with the same
+    /// nonce at `now`, so it stays inside the owners' clock-skew window however long
+    /// the page waits.
+    pub fn due(&mut self, now: u64) -> Option<KnockMsg> {
+        self.schedule.due(now).then(|| self.resign(now))
+    }
+
+    /// A peer joined the channel (maybe an owner device that just opened the board):
+    /// re-send now unless we just did.
+    pub fn nudge(&mut self, now: u64) -> Option<KnockMsg> {
+        self.schedule.nudge(now).then(|| self.resign(now))
+    }
+
+    fn resign(&mut self, now: u64) -> KnockMsg {
+        let sig = self.key.sign(&knock_msg(&self.id, &self.knock.request.device_id, &self.knock.nonce, now)).to_vec();
+        self.knock.sent_ms = now;
+        self.knock.sig = sig;
+        self.message()
+    }
+
+    /// An answer arrived. `Some` once it settles our knock: a deny for it, or an invite
+    /// sealed to our key for it whose link's board has the knock id we asked for
+    /// (`topic_of_link` reads a link's board topic). Anything else — another knock's
+    /// answer, a forgery, an invite to another board — is `None`, and we keep waiting.
+    pub fn receive(&self, answer: &KnockAnswer, topic_of_link: impl Fn(&str) -> Option<[u8; 32]>) -> Option<KnockOutcome> {
+        if answer.device != self.knock.request.device_id || answer.nonce != self.knock.nonce || !answer.verify(&self.id) {
+            return None;
+        }
+        match &answer.verdict {
+            Verdict::Deny => Some(KnockOutcome::Denied { by_name: answer.by_name.clone() }),
+            Verdict::Invite(sealed) => {
+                let me = ClientEncKey::from_seed(&self.key.seed());
+                let link = open_invite(sealed, &me, &self.id, &self.knock.request.device_id, &self.knock.nonce)?;
+                let topic = topic_of_link(&link)?;
+                (knock_id_of(&topic) == self.id).then(|| KnockOutcome::Invited { link, by_name: answer.by_name.clone() })
+            }
+        }
+    }
 }
 
 /// What [`KnockInbox::offer`] did with a knock.
@@ -223,10 +321,10 @@ pub struct KnockInbox {
 }
 
 impl KnockInbox {
-    /// Take in `knock`, received at `now` on board `fp`'s channel.
-    pub fn offer(&mut self, knock: Knock, fp: &Fingerprint, now: u64) -> Offered {
+    /// Take in `knock`, received at `now` on board `id`'s channel.
+    pub fn offer(&mut self, knock: Knock, id: &KnockId, now: u64) -> Offered {
         self.prune(now);
-        if now.abs_diff(knock.sent_ms) > KNOCK_MAX_SKEW_MS || !knock.verify(fp) {
+        if now.abs_diff(knock.sent_ms) > KNOCK_MAX_SKEW_MS || !knock.verify(id) {
             return Offered::Dropped;
         }
         let device = knock.request.device_id;
@@ -265,13 +363,21 @@ impl KnockInbox {
         self.rows.iter().find(|(k, _)| k.request.device_id == *device).map(|(k, _)| k)
     }
 
-    /// Answer `device`'s pending knock on board `fp` with `verdict`, signed by `by`, at
-    /// `now`: the row goes, and the answer is kept to re-send. `None` if no knock from
-    /// `device` is pending.
-    pub fn answer(&mut self, by: &DeviceKey, fp: &Fingerprint, device: &DeviceId, verdict: Verdict, now: u64) -> Option<KnockAnswer> {
+    /// Answer `device`'s pending knock on board `id` with `verdict` (built from the knock,
+    /// e.g. an invite sealed to it), signed by `by` as `by_name`, at `now`: the row goes,
+    /// and the answer is kept to re-send. `None` if no knock from `device` is pending.
+    pub fn answer(
+        &mut self,
+        by: &DeviceKey,
+        by_name: &str,
+        id: &KnockId,
+        device: &DeviceId,
+        verdict: impl FnOnce(&Knock) -> Verdict,
+        now: u64,
+    ) -> Option<KnockAnswer> {
         let at = self.rows.iter().position(|(k, _)| k.request.device_id == *device)?;
         let (knock, _) = self.rows.remove(at);
-        let answer = KnockAnswer::create(by, fp, *device, knock.nonce, verdict);
+        let answer = KnockAnswer::create(by, by_name, id, *device, knock.nonce, verdict(&knock));
         self.answered.push((answer.clone(), now));
         Some(answer)
     }
@@ -294,53 +400,119 @@ impl KnockInbox {
 mod tests {
     use super::*;
 
-    const FP: Fingerprint = [1, 2, 3, 4];
+    const ID: KnockId = [7; 16];
 
     fn knock(seed: u8, name: &str, nonce: u8, sent_ms: u64) -> (DeviceKey, Knock) {
         let key = DeviceKey::from_seed(&[seed; 32]);
-        let k = Knock::create(&key, name, &FP, [nonce; 16], sent_ms);
+        let k = Knock::create(&key, name, &ID, [nonce; 16], sent_ms);
         (key, k)
     }
 
     #[test]
-    fn fingerprint_and_knock_secret_follow_the_topic() {
-        let secret = crate::crypto::generate_secret();
-        let topic = crate::crypto::topic_from_secret(&secret);
-        let fp = fingerprint_of(&topic);
-        assert_eq!(fp, topic[..4]);
-        assert_eq!(knock_secret(&fp), knock_secret(&fingerprint_of(&topic)));
-        assert_ne!(knock_secret(&fp), knock_secret(&[0; 4]));
-        assert_ne!(crate::crypto::topic_from_secret(&knock_secret(&fp)), topic, "the knock channel isn't the board");
+    fn the_knock_id_follows_the_topic_and_hides_it() {
+        let topic = crate::crypto::topic_from_secret(&crate::crypto::generate_secret());
+        let id = knock_id_of(&topic);
+        assert_eq!(id, knock_id_of(&topic));
+        assert_ne!(id[..], topic[..16], "not a prefix of the topic");
+        assert_ne!(knock_secret(&id), knock_secret(&[0; 16]));
+        assert_ne!(crate::crypto::topic_from_secret(&knock_secret(&id)), topic, "the knock channel isn't the board");
     }
 
     #[test]
     fn a_knock_verifies_only_for_its_board_and_round_trips() {
         let (_, k) = knock(1, "  Ann ", 9, 1_000);
         assert_eq!(k.request.name, "Ann", "the name is cleaned before signing");
-        assert!(k.verify(&FP));
-        assert!(!k.verify(&[4, 3, 2, 1]), "bound to the board's fingerprint");
+        assert!(k.verify(&ID));
+        assert!(!k.verify(&[8; 16]), "bound to the board's knock id");
         let mut forged = k.clone();
         forged.sent_ms += 1;
-        assert!(!forged.verify(&FP), "the envelope covers the send time");
+        assert!(!forged.verify(&ID), "the envelope covers the send time");
         let mut swapped = k.clone();
         swapped.nonce = [7; 16];
-        assert!(!swapped.verify(&FP), "and the nonce");
+        assert!(!swapped.verify(&ID), "and the nonce");
         let msg = KnockMsg::Ask(k.clone());
         assert_eq!(KnockMsg::decode(&msg.encode()), Some(msg));
         assert_eq!(KnockMsg::decode(b"junk"), None);
     }
 
     #[test]
+    fn the_safety_code_is_the_join_requests_and_differs_for_a_substituted_request() {
+        let key = DeviceKey::from_seed(&[1; 32]);
+        let ask = KnockAsk::new(DeviceKey::from_seed(&[1; 32]), "Ann", ID, [1; 16], 0);
+        assert_eq!(ask.safety_code(), JoinRequest::create(&key, "Ann").safety_code(), "#62's code, unchanged");
+        let KnockMsg::Ask(sent) = ask.message() else { panic!() };
+        assert_eq!(sent.request.safety_code(), ask.safety_code(), "the owner shows the same code");
+        let (_, impostor) = knock(2, "Ann", 1, 0);
+        assert_ne!(impostor.request.safety_code(), ask.safety_code(), "another device under the same name");
+        let mut swapped = sent.clone();
+        swapped.request = impostor.request.clone();
+        assert!(!swapped.verify(&ID), "a request swapped into another device's envelope doesn't verify");
+    }
+
+    #[test]
     fn an_invite_opens_only_for_the_knock_it_answers() {
         let (key, k) = knock(2, "Bo", 5, 0);
         let me = ClientEncKey::from_seed(&key.seed());
-        let sealed = seal_invite("ticket-hex", &FP, &k);
+        let sealed = seal_invite("ticket-hex", &ID, &k);
         let device = k.request.device_id;
-        assert_eq!(open_invite(&sealed, &me, &FP, &device, &k.nonce).as_deref(), Some("ticket-hex"));
-        assert_eq!(open_invite(&sealed, &me, &FP, &device, &[0; 16]), None, "another knock's nonce");
-        assert_eq!(open_invite(&sealed, &me, &[9; 4], &device, &k.nonce), None, "another board");
+        assert_eq!(open_invite(&sealed, &me, &ID, &device, &k.nonce).as_deref(), Some("ticket-hex"));
+        assert_eq!(open_invite(&sealed, &me, &ID, &device, &[0; 16]), None, "another knock's nonce");
+        assert_eq!(open_invite(&sealed, &me, &[9; 16], &device, &k.nonce), None, "another board");
         let other = DeviceKey::from_seed(&[3; 32]);
-        assert_eq!(open_invite(&sealed, &ClientEncKey::from_seed(&other.seed()), &FP, &device, &k.nonce), None, "another device");
+        assert_eq!(open_invite(&sealed, &ClientEncKey::from_seed(&other.seed()), &ID, &device, &k.nonce), None, "another device");
+    }
+
+    #[test]
+    fn the_requester_accepts_an_invite_only_to_the_board_it_asked_for() {
+        let topic = crate::crypto::topic_from_secret(&crate::crypto::generate_secret());
+        let id = knock_id_of(&topic);
+        let other_topic = crate::crypto::topic_from_secret(&crate::crypto::generate_secret());
+        let ask = KnockAsk::new(DeviceKey::from_seed(&[4; 32]), "Cy", id, [3; 16], 0);
+        let KnockMsg::Ask(k) = ask.message() else { panic!() };
+        let owner = DeviceKey::from_seed(&[60; 32]);
+        let topic_of = |link: &str| match link {
+            "right" => Some(topic),
+            "wrong" => Some(other_topic),
+            _ => None,
+        };
+        let invite = |link: &str| KnockAnswer::create(&owner, "Owner laptop", &id, k.request.device_id, k.nonce, Verdict::Invite(seal_invite(link, &id, &k)));
+        assert_eq!(
+            ask.receive(&invite("right"), topic_of),
+            Some(KnockOutcome::Invited { link: "right".into(), by_name: "Owner laptop".into() })
+        );
+        assert_eq!(ask.receive(&invite("wrong"), topic_of), None, "a link to another board");
+        assert_eq!(ask.receive(&invite("garbage"), topic_of), None, "not a link");
+        let mut renamed = invite("right");
+        renamed.by_name = "Someone else".into();
+        assert_eq!(ask.receive(&renamed, topic_of), None, "the approver's name is signed");
+        let (_, impostor) = knock(5, "Cy", 3, 0);
+        let for_impostor = KnockAnswer::create(&owner, "Owner", &id, k.request.device_id, k.nonce, Verdict::Invite(seal_invite("right", &id, &impostor)));
+        assert_eq!(ask.receive(&for_impostor, topic_of), None, "sealed to a substituted request's key");
+        let older = KnockAnswer::create(&owner, "Owner", &id, k.request.device_id, [0; 16], Verdict::Deny);
+        assert_eq!(ask.receive(&older, topic_of), None, "an answer to another knock");
+        let deny = KnockAnswer::create(&owner, "Owner", &id, k.request.device_id, k.nonce, Verdict::Deny);
+        assert_eq!(ask.receive(&deny, topic_of), Some(KnockOutcome::Denied { by_name: "Owner".into() }));
+    }
+
+    #[test]
+    fn a_waiting_requester_re_signs_its_knock_so_owners_keep_taking_it() {
+        let mut ask = KnockAsk::new(DeviceKey::from_seed(&[4; 32]), "Cy", ID, [3; 16], 0);
+        assert!(ask.due(4_999).is_none());
+        let later = KNOCK_MAX_SKEW_MS * 3;
+        let mut last = None;
+        let mut t = 5_000;
+        while t <= later {
+            if let Some(m) = ask.due(t) {
+                last = Some((m, t));
+            }
+            t += 1_000;
+        }
+        let Some((KnockMsg::Ask(k), sent_at)) = last else { panic!("re-sent") };
+        assert!(k.verify(&ID) && k.nonce == [3; 16]);
+        let mut inbox = KnockInbox::default();
+        assert_eq!(inbox.offer(k, &ID, later), Offered::Shown, "still inside the skew window");
+        assert!(ask.nudge(sent_at + 1).is_none(), "just sent");
+        assert!(ask.nudge(sent_at + 5_000).is_some(), "an owner showed up");
     }
 
     #[test]
@@ -348,15 +520,15 @@ mod tests {
         let mut inbox = KnockInbox::default();
         let now = 1_000_000;
         let (key, k) = knock(1, "Ann", 1, now);
-        assert_eq!(inbox.offer(k.clone(), &FP, now), Offered::Shown);
-        assert_eq!(inbox.offer(k.clone(), &FP, now + 5_000), Offered::Pending, "a re-send");
-        let renamed = Knock::create(&key, "Ann B", &FP, [1; 16], now);
-        assert_eq!(inbox.offer(renamed, &FP, now + 6_000), Offered::Shown, "a new name replaces the row");
+        assert_eq!(inbox.offer(k.clone(), &ID, now), Offered::Shown);
+        assert_eq!(inbox.offer(k.clone(), &ID, now + 5_000), Offered::Pending, "a re-send");
+        let renamed = Knock::create(&key, "Ann B", &ID, [1; 16], now);
+        assert_eq!(inbox.offer(renamed, &ID, now + 6_000), Offered::Shown, "a new name replaces the row");
         assert_eq!(inbox.pending().count(), 1);
         let (_, stale) = knock(2, "Old", 2, now - KNOCK_MAX_SKEW_MS - 1);
-        assert_eq!(inbox.offer(stale, &FP, now), Offered::Dropped, "too old: a replay");
+        assert_eq!(inbox.offer(stale, &ID, now), Offered::Dropped, "too old: a replay");
         let (_, wrong_board) = knock(3, "X", 3, now);
-        assert_eq!(inbox.offer(wrong_board, &[0; 4], now), Offered::Dropped, "signed for another board");
+        assert_eq!(inbox.offer(wrong_board, &[0; 16], now), Offered::Dropped, "signed for another board");
         assert!(!inbox.prune(now + KNOCK_EXPIRE_MS - 1));
         assert!(inbox.prune(now + 6_000 + KNOCK_EXPIRE_MS), "the requester stopped re-sending");
         assert_eq!(inbox.pending().count(), 0);
@@ -367,38 +539,37 @@ mod tests {
         let mut inbox = KnockInbox::default();
         let now = 5_000_000;
         for i in 0..KNOCK_RATE_MAX as u8 {
-            assert_eq!(inbox.offer(knock(10 + i, "n", i, now).1, &FP, now), Offered::Shown);
+            assert_eq!(inbox.offer(knock(10 + i, "n", i, now).1, &ID, now), Offered::Shown);
         }
-        assert_eq!(inbox.offer(knock(99, "n", 0, now).1, &FP, now), Offered::Dropped, "over the rate");
+        assert_eq!(inbox.offer(knock(99, "n", 0, now).1, &ID, now), Offered::Dropped, "over the rate");
         let later = now + KNOCK_RATE_WINDOW_MS;
         for i in 0..KNOCK_RATE_MAX as u8 {
-            assert_eq!(inbox.offer(knock(40 + i, "n", i, later).1, &FP, later), Offered::Shown);
+            assert_eq!(inbox.offer(knock(40 + i, "n", i, later).1, &ID, later), Offered::Shown);
         }
         let later2 = later + KNOCK_RATE_WINDOW_MS;
         assert_eq!(inbox.pending().count(), KNOCK_INBOX_MAX);
-        assert_eq!(inbox.offer(knock(98, "n", 0, later2).1, &FP, later2), Offered::Dropped, "inbox full");
-        assert_eq!(inbox.offer(knock(10, "n", 0, later2).1, &FP, later2), Offered::Pending, "a pending row still refreshes");
+        assert_eq!(inbox.offer(knock(98, "n", 0, later2).1, &ID, later2), Offered::Dropped, "inbox full");
+        assert_eq!(inbox.offer(knock(10, "n", 0, later2).1, &ID, later2), Offered::Pending, "a pending row still refreshes");
     }
 
     #[test]
     fn an_answered_knock_asked_again_gets_the_same_answer() {
         let mut inbox = KnockInbox::default();
         let now = 2_000_000;
-        let (_, k) = knock(1, "Ann", 1, now);
+        let (key, k) = knock(1, "Ann", 1, now);
         let device = k.request.device_id;
-        inbox.offer(k.clone(), &FP, now);
+        inbox.offer(k.clone(), &ID, now);
         let owner = DeviceKey::from_seed(&[50; 32]);
-        assert_eq!(inbox.answer(&owner, &FP, &[0; 32], Verdict::Deny, now), None, "no such request");
-        let answer = inbox.answer(&owner, &FP, &device, Verdict::Deny, now).expect("answered");
+        assert_eq!(inbox.answer(&owner, "O", &ID, &[0; 32], |_| Verdict::Deny, now), None, "no such request");
+        let answer = inbox.answer(&owner, "O", &ID, &device, |_| Verdict::Deny, now).expect("answered");
         assert_eq!(answer.nonce, k.nonce);
-        assert!(answer.verify(&FP) && !answer.verify(&[0; 4]), "signed by the owner for this board");
+        assert!(answer.verify(&ID) && !answer.verify(&[0; 16]), "signed by the owner for this board");
         assert_eq!(inbox.pending().count(), 0);
-        assert_eq!(inbox.offer(k.clone(), &FP, now + 60_000), Offered::Answered(answer));
-        let (key, _) = knock(1, "Ann", 1, now);
-        let fresh = Knock::create(&key, "Ann", &FP, [2; 16], now + 61_000);
-        assert_eq!(inbox.offer(fresh, &FP, now + 61_000), Offered::Shown, "a new request (new nonce) asks again");
+        assert_eq!(inbox.offer(k.clone(), &ID, now + 60_000), Offered::Answered(answer));
+        let fresh = Knock::create(&key, "Ann", &ID, [2; 16], now + 61_000);
+        assert_eq!(inbox.offer(fresh, &ID, now + 61_000), Offered::Shown, "a new request (new nonce) asks again");
         inbox.prune(now + KNOCK_ANSWER_KEEP_MS + 1);
-        assert_eq!(inbox.offer(k, &FP, now + KNOCK_ANSWER_KEEP_MS + 1), Offered::Dropped, "the old knock is stale by then");
+        assert_eq!(inbox.offer(k, &ID, now + KNOCK_ANSWER_KEEP_MS + 1), Offered::Dropped, "the old knock is stale by then");
     }
 
     #[test]
@@ -407,13 +578,13 @@ mod tests {
         let now = 3_000_000;
         let (_, k) = knock(1, "Ann", 1, now);
         let device = k.request.device_id;
-        inbox.offer(k.clone(), &FP, now);
+        inbox.offer(k.clone(), &ID, now);
         let other_owner = DeviceKey::from_seed(&[51; 32]);
-        let stale = KnockAnswer::create(&other_owner, &FP, device, [9; 16], Verdict::Deny);
+        let stale = KnockAnswer::create(&other_owner, "P", &ID, device, [9; 16], Verdict::Deny);
         assert!(!inbox.settle(stale, now), "an answer to an older knock leaves this one");
-        let answer = KnockAnswer::create(&other_owner, &FP, device, k.nonce, Verdict::Deny);
+        let answer = KnockAnswer::create(&other_owner, "P", &ID, device, k.nonce, Verdict::Deny);
         assert!(inbox.settle(answer.clone(), now));
         assert_eq!(inbox.pending().count(), 0);
-        assert_eq!(inbox.offer(k, &FP, now + 1), Offered::Answered(answer), "and re-sends it");
+        assert_eq!(inbox.offer(k, &ID, now + 1), Offered::Answered(answer), "and re-sends it");
     }
 }
