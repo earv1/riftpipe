@@ -614,6 +614,21 @@ Known limits:
   - A joiner forgets a peer's `AuthComplete` when that peer stops being its
     neighbor; on reconnect the peer's next catch-up sends a fresh one. A kept
     entry could still say "unclaimed" after the peer learned a claim while away.
+  - It forgets every peer's `AuthComplete` when it loses received messages
+    (gossip reports `Lagged`, or a batch can't take the storage lock): a newer
+    one naming a claim, the claim itself, or the peer's disconnect, may be
+    among them. A Hello received before the loss no longer counts either, even
+    one still being applied or waiting to confirm. Until a peer sends a fresh
+    `AuthComplete`, its Hellos don't count. The link's host counts as a peer
+    that predates `AuthComplete` (above) only until the first loss, or until it
+    sends one; after that only by its latest one.
+  - While its claim waits after such a loss, the joiner asks its neighbors
+    for a fresh one (`AuthCompleteRequest`, every 10 s until it catches up). A
+    peer that would send `AuthComplete` on a new neighbor answers a request
+    straight from a neighbor the same way: auth log, `AuthComplete`, Hello; at
+    most once per neighbor per 5 s. A peer that predates the request skips it,
+    so a joiner whose only neighbor is such a peer waits until its neighbors
+    change or it reloads.
   - `AuthComplete` isn't signed, so a link-holder can lie with it. A lying
     link-holder (an "unclaimed" `AuthComplete` and a Hello) can end an honest
     joiner's wait while the owner's claim hasn't reached it, so the joiner may
