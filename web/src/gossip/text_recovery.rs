@@ -89,6 +89,9 @@ fn warn(e: &JsValue) {
 }
 
 impl MeshText {
+    // One arg per `MeshText` field being initialized; a params struct would just
+    // duplicate the struct it builds.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         topic: [u8; 32],
         sy: Rc<SyncerCell>,
@@ -772,7 +775,7 @@ impl MeshText {
             let mut results = Vec::with_capacity(requests.len());
             let mut refreshed = false;
             let mut requests = requests.into_iter();
-            while let Some(request) = requests.next() {
+            for request in requests.by_ref() {
                 let action = match request.action {
                     TrustAction::Refresh if refreshed => None,
                     action => Some(action),

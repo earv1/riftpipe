@@ -103,12 +103,10 @@ async fn produce_text(
             // A connecting mesh may have read the tree before this save. If it
             // just went live, scan the saved checkout; never replay our bytes.
             crate::tree_sync::note_unsent(&path);
-            if let Some(result) =
+            if let Some(Err(e)) =
                 crate::gossip::try_produce_text(topic, path, TextInput::Scan).await
             {
-                if let Err(e) = result {
-                    web_sys::console::warn_1(&e);
-                }
+                web_sys::console::warn_1(&e);
             }
         }
     }

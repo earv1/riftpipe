@@ -1242,9 +1242,12 @@ fn trust_store_key(topic: &[u8; 32]) -> String {
 type SyncerCell = RefCell<riftpipe_core::sync::Syncer>;
 
 #[cfg(test)]
+type LateLockSlot = RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>>;
+
+#[cfg(test)]
 thread_local! {
-    static LATE_LOCK_REQUESTED: RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>> = const { RefCell::new(None) };
-    static LATE_LOCK_GRANTED: RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>> = const { RefCell::new(None) };
+    static LATE_LOCK_REQUESTED: LateLockSlot = const { RefCell::new(None) };
+    static LATE_LOCK_GRANTED: LateLockSlot = const { RefCell::new(None) };
 }
 
 /// The owner is the board session, not the tab or the spawned request task.
@@ -1340,7 +1343,7 @@ async fn request_late_lock(
 
 #[cfg(test)]
 fn notify_late_lock(
-    hook: &'static std::thread::LocalKey<RefCell<Option<(String, futures_channel::oneshot::Sender<()>)>>>,
+    hook: &'static std::thread::LocalKey<LateLockSlot>,
     name: &str,
 ) {
     hook.with(|listener| {
@@ -1474,6 +1477,9 @@ fn persist_peer_book(book: &PeerBook) {
     store_hex_postcard(&peers_store_key(&book.topic()), book);
 }
 
+/// Gossiped neighbor routing: each known peer's next hops toward it.
+type RoutingTable = std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>>>>;
+
 /// File-tree sync over the gossip mesh. Local pushes broadcast to everyone; received
 /// messages merge via the N-peer-safe `Syncer`. A new neighbor is caught up by
 /// re-broadcasting our full tree. Tracks direct neighbors + a gossiped routing map.
@@ -1486,7 +1492,7 @@ pub struct GossipTreeSync {
     /// Anti-entropy / queue counters for `meshStats()`, written by the receive task.
     stats: std::rc::Rc<std::cell::Cell<MeshStats>>,
     neighbors: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<[u8; 32]>>>,
-    routing: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>>>>,
+    routing: RoutingTable,
     versions: std::rc::Rc<std::cell::RefCell<riftpipe_core::sync::VersionMonitor>>,
     /// Device-linking auth (shared with the recv task): signs pushes and gates
     /// incoming writes.
@@ -2835,6 +2841,9 @@ mod tests {
     use riftpipe_core::sync::Change;
     use wasm_bindgen_test::*;
 
+    /// Writes collected from a [`GossipTreeSync`]'s `on_change` callback, for assertions.
+    type Collected = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
     /// A lane with no session behind it: enough for [`LaneResults::settle`]'s loss and queue paths.
     fn idle_lane() -> Rc<MeshText> {
         let topic = riftpipe_core::crypto::generate_secret();
@@ -3571,7 +3580,7 @@ mod tests {
 
         let join_sk = SecretKey::generate();
         let joiner_mesh = Mesh::join(join_sk, secret, Some(host_addr)).await.expect("joiner");
-        let got: Rc<RefCell<Vec<(String, Vec<u8>)>>> = Rc::new(RefCell::new(Vec::new()));
+        let got: Collected = Rc::new(RefCell::new(Vec::new()));
         let g = got.clone();
         let _joiner_bs =
             GossipTreeSync::new(joiner_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }), crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), riftpipe_core::crypto::topic_from_secret(&secret)));
@@ -3831,7 +3840,7 @@ mod tests {
 
         let b = Node::bind(SecretKey::generate()).await.expect("bind b");
         let mb = b.join(s2, Some(addr), &[]).await.expect("b joins board 2");
-        let got: Rc<RefCell<Vec<(String, Vec<u8>)>>> = Rc::new(RefCell::new(Vec::new()));
+        let got: Collected = Rc::new(RefCell::new(Vec::new()));
         let g = got.clone();
         let _joiner = GossipTreeSync::new(
             mb,

@@ -669,6 +669,9 @@ impl RecoveryLock {
             .unwrap_or_else(|| no_change(record, saved)))
     }
 
+    // Recovery decision inputs, each used on its own below; a params struct would
+    // not make the recovery logic clearer and risks drifting from its callers.
+    #[allow(clippy::too_many_arguments)]
     async fn plan_text(
         &self,
         device: DeviceId,

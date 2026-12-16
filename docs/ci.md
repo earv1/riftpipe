@@ -29,8 +29,9 @@ Two lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with s
   `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
   marked `rust-built` in the timeline).
 - **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
-  `/cache/target-release` so it never blocks on the debug target dir's cargo lock) and
-  `cargo check` of `web/` for `wasm32-unknown-unknown`.
+  `/cache/target-release` so it never blocks on the debug target dir's cargo lock), `cargo check`
+  of `web/` for `wasm32-unknown-unknown`, and `cargo clippy --target wasm32-unknown-unknown
+  --all-targets -- -D warnings` on `web/` (tk_59fc7525).
 
 Measurement knobs: `GATE_NICE=1` (the cargo compiles under `nice -n 10`).
 
