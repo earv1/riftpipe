@@ -14,6 +14,31 @@ Fast-loop deploys (gate → image → live) now live in the riftboard repo — s
 [riftboard's deploy/README.md](https://github.com/earv1/riftboard/blob/HEAD/deploy/README.md). riftpipe itself has
 no live deploy of its own.
 
+## The release workflow
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: `build-linux`/`build-macos` build
+`riftpipe-<target>.tar.gz` (+ `.sha256`) for `x86_64-`/`aarch64-unknown-linux-gnu` and
+`x86_64-`/`aarch64-apple-darwin`, then two release jobs attach them:
+
+- `release-linux` (needs only `build-linux`) creates the release as a draft, attaches both Linux archives, and
+  publishes it (draft=false) as soon as they're both there — explicitly **not** Latest, since the macOS archives
+  are still pending. riftboard's and hal's `deploy/riftpipe.sh bin` only ever download a Linux archive, so the
+  pin bump unblocks here; it doesn't wait on macOS.
+- `release-macos` (needs `build-macos` and `release-linux`) uploads the two macOS archives to the same release
+  and marks it Latest once all four targets (8 files: an archive and a `.sha256` each) are attached.
+
+This exists because GitHub's hosted macOS runners occasionally fail to provision ("not acquired … even after
+multiple attempts"), which used to stall every asset — Linux included — behind a cancelled macOS job for 30–60
+min (riftpipe tk_4ce0899a). `.github/workflows/release-retry.yml` (`workflow_run`, triggered when a `Release` run
+completes) reruns that run's failed/cancelled jobs — in practice `build-macos` and whatever it skipped — up to
+twice more (`gh run rerun <id> --failed`); it never touches the Linux jobs, which run on ubuntu runners and don't
+hit this failure mode.
+
+A failed build or upload in either release job publishes nothing beyond what was already published: before
+re-running a failed upload, delete its half-made draft (`gh release delete <tag>`, Linux side only — once
+`release-linux` has published, the release is no longer a draft and `release-macos` just retries the upload). A
+PR that edits `release.yml` builds the archives too (no release), so the matrix is proven before tagging.
+
 ## The gate
 
 `deploy/ci/gate.sh` runs on every change, in GitHub Actions CI and by hand on hal:

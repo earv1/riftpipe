@@ -1,11 +1,16 @@
 name: Release
 
-# On a v* tag: build riftpipe for four targets, attach riftpipe-<target>.tar.gz (+ .sha256) to a GitHub release whose
-# notes are that version's CHANGELOG.md section, and publish it as Latest. The release is created as a draft and
-# published only once every build passed and every archive is attached, so a failed build or upload publishes
-# nothing (before re-running a failed upload, delete its half-made draft: gh release delete <tag>). riftboard's
-# deploy/riftpipe.sh bin downloads the binary from the published release; a draft serves no downloads. A PR that edits
-# this file builds the archives too (no release), so the matrix is proven before tagging.
+# On a v* tag: build riftpipe for four targets and attach riftpipe-<target>.tar.gz (+ .sha256) to a GitHub
+# release. Linux publishes the release — as published but not Latest — the moment both Linux targets are built
+# and attached, so riftboard's and hal's `deploy/riftpipe.sh bin` (which only ever download a Linux archive)
+# never wait on macOS; release-macos then attaches the macOS archives once their build finishes and marks the
+# release Latest only once all four targets are attached. GitHub's hosted macOS runners occasionally fail to
+# provision ("not acquired … even after multiple attempts", the job cancelled); release-retry.yml reruns just
+# this run's failed jobs (expected: build-macos, and release-macos which it skipped) up to twice more.
+# release-linux is created as a draft and published only once both Linux archives are attached, so a failed
+# build or upload publishes nothing (before re-running a failed upload, delete its half-made draft: gh release
+# delete <tag>). A PR that edits this file builds the archives too (no release), so the matrix is proven before
+# tagging.
 on:
   push:
     tags: ['v*']
@@ -20,7 +25,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-linux:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -30,6 +35,39 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --bin riftpipe --target "${{ matrix.target }}"
+      - name: Smoke test
+        run: |
+          target/${{ matrix.target }}/release/riftpipe text | grep 'converged: YES'
+      - name: Package
+        run: |
+          name="riftpipe-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/riftpipe" "dist/$name/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riftpipe-${{ matrix.target }}
+          path: |
+            dist/riftpipe-${{ matrix.target }}.tar.gz
+            dist/riftpipe-${{ matrix.target }}.tar.gz.sha256
+
+  build-macos:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: x86_64-apple-darwin, os: macos-15 }
     steps:
@@ -58,10 +96,10 @@ jobs:
             dist/riftpipe-${{ matrix.target }}.tar.gz
             dist/riftpipe-${{ matrix.target }}.tar.gz.sha256
 
-  release:
-    name: GitHub release
+  release-linux:
+    name: GitHub release (Linux)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: build-linux
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,6 +107,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: riftpipe-*-linux-gnu
           path: dist
           merge-multiple: true
       - name: Release notes from CHANGELOG.md
@@ -76,15 +115,40 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           awk -v v="$v" '/^## \[/ { p = index($0, "## [" v "]") == 1; next } p' CHANGELOG.md > notes.md
           test -s notes.md
-      - name: Create the release as a draft, with every archive attached
+      - name: Create the release as a draft, with both Linux archives attached
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "riftpipe $GITHUB_REF_NAME" --notes-file notes.md dist/*
-      - name: Publish it once all the archives are there
+      - name: Publish once both Linux archives are there, but not as Latest (macOS assets are still pending)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           want="$(find dist -maxdepth 1 -type f | wc -l)"
           got="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')"
           test "$got" = "$want"
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest=false
+
+  release-macos:
+    name: Attach macOS assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, release-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: riftpipe-*-apple-darwin
+          path: dist
+          merge-multiple: true
+      - name: Upload the macOS archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*
+      - name: Mark Latest once every archive (Linux + macOS, 4 targets) is attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          got="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')"
+          test "$got" = 8  # 4 targets, each an archive plus its .sha256
+          gh release edit "$GITHUB_REF_NAME" --latest
