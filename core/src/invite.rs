@@ -4,7 +4,8 @@
 //! key**, the board's one-way [`BoardId`], and the expiry. Never the board secret.
 //!
 //!   * The board records each invite as a signed [`InviteRecord`] in its tree
-//!     (`invites/<id>.rec`, [`record_path`]), so every owner device knows it. While the
+//!     (`invites/<id>.rec`, [`record_path`]), so every owner device knows it. A record may carry a signed
+//!     [`InviteLabel`]: what it opens and who made it, for the owners' list only. While the
 //!     board is open, owner devices listen on each recorded invite's **channel**: a
 //!     gossip topic, frame cipher and pkarr record derived from [`InviteLink::channel_secret`]
 //!     exactly as a board's come from its secret. Only holders of the link find it.
@@ -50,6 +51,9 @@ const RECORD_SIG_TAG: &str = "riftpipe-invite-record-v1";
 const REVOKE_SIG_TAG: &str = "riftpipe-invite-revoke-v1";
 const REQUEST_SIG_TAG: &str = "riftpipe-invite-request-v1";
 const ANSWER_SIG_TAG: &str = "riftpipe-invite-answer-v1";
+const LABEL_SIG_TAG: &str = "riftpipe-invite-label-v1";
+/// Longest [`InviteLabel::target`], in bytes.
+pub const TARGET_MAX_BYTES: usize = 64;
 /// The fragment prefix of an invite link (`#inv1.<key>.<board>.<expires_ms>`).
 const LINK_PREFIX: &str = "inv1.";
 /// The tree directory that holds the board's invite records.
@@ -177,6 +181,29 @@ pub struct Revocation {
     pub sig: Vec<u8>,
 }
 
+/// What an invite opens and who made it, for the owners' list, signed by the record's maker. APPENDED to
+/// [`InviteRecord`] in 0.1.10: older devices skip it (and drop it if they rewrite the record).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InviteLabel {
+    /// What the link opens, app-defined (riftboard: a card id); `None` = the board.
+    pub target: Option<String>,
+    /// A title for it (riftboard: the card's title), canonical as names are.
+    pub title: String,
+    /// The maker's device name, canonical.
+    pub by_name: String,
+    /// Signature by the record's maker over [`label_msg`].
+    pub sig: Vec<u8>,
+}
+
+fn label_msg(id: &InviteId, by: &DeviceId, target: &Option<String>, title: &str, by_name: &str) -> Vec<u8> {
+    postcard::to_allocvec(&(LABEL_SIG_TAG, id, by, target, title, by_name)).expect("encode")
+}
+
+/// A usable [`InviteLabel::target`]: 1–[`TARGET_MAX_BYTES`] bytes of `[A-Za-z0-9_.:-]`.
+pub fn is_target(s: &str) -> bool {
+    !s.is_empty() && s.len() <= TARGET_MAX_BYTES && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
 /// An invite as the board records it, signed by the device that made it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InviteRecord {
@@ -185,6 +212,26 @@ pub struct InviteRecord {
     pub created_ms: u64,
     pub sig: Vec<u8>,
     pub revoked: Option<Revocation>,
+    /// APPENDED (0.1.10): what the invite opens and who made it. `None` on a record an older device made or
+    /// rewrote. Not covered by [`Self::verify`]: read it through [`Self::valid_label`].
+    pub label: Option<InviteLabel>,
+}
+
+/// An invite record as riftpipe ≤ 0.1.9 writes it (no label): decoded when the current form doesn't fit, and
+/// what an older device reads out of a current record.
+#[derive(Serialize, Deserialize)]
+struct InviteRecordV1 {
+    link: InviteLink,
+    by: DeviceId,
+    created_ms: u64,
+    sig: Vec<u8>,
+    revoked: Option<Revocation>,
+}
+
+impl From<InviteRecordV1> for InviteRecord {
+    fn from(r: InviteRecordV1) -> Self {
+        InviteRecord { link: r.link, by: r.by, created_ms: r.created_ms, sig: r.sig, revoked: r.revoked, label: None }
+    }
 }
 
 fn record_msg(link: &InviteLink, by: &DeviceId, created_ms: u64) -> Vec<u8> {
@@ -207,7 +254,7 @@ impl InviteRecord {
     /// `by`'s record of `link`, made at `created_ms`.
     pub fn create(by: &DeviceKey, link: InviteLink, created_ms: u64) -> Self {
         let sig = by.sign(&record_msg(&link, &by.id(), created_ms)).to_vec();
-        InviteRecord { link, by: by.id(), created_ms, sig, revoked: None }
+        InviteRecord { link, by: by.id(), created_ms, sig, revoked: None, label: None }
     }
 
     /// Signed by its maker (and its revocation by the revoker), for board `board`.
@@ -245,7 +292,28 @@ impl InviteRecord {
         if lines.next()? != RECORD_HEADER {
             return None;
         }
-        postcard::from_bytes(&parse_hex_vec(lines.next()?.trim())?).ok()
+        let bytes = parse_hex_vec(lines.next()?.trim())?;
+        postcard::from_bytes::<InviteRecord>(&bytes).ok().or_else(|| postcard::from_bytes::<InviteRecordV1>(&bytes).ok().map(Into::into))
+    }
+
+    /// Label it, signed by its maker `by` (who must be [`Self::by`]): `target` is dropped unless [`is_target`],
+    /// `title` and `by_name` are cleaned as names are.
+    pub fn with_label(mut self, by: &DeviceKey, target: Option<&str>, title: &str, by_name: &str) -> Self {
+        let target = target.filter(|t| is_target(t)).map(str::to_string);
+        let (title, by_name) = (clean_name(title), clean_name(by_name));
+        let sig = by.sign(&label_msg(&self.link.id(), &self.by, &target, &title, &by_name)).to_vec();
+        self.label = Some(InviteLabel { target, title, by_name, sig });
+        self
+    }
+
+    /// The label, if its maker signed it and it is canonical; `None` otherwise (an invalid label is ignored).
+    pub fn valid_label(&self) -> Option<&InviteLabel> {
+        self.label.as_ref().filter(|l| {
+            l.target.as_deref().is_none_or(is_target)
+                && is_canonical_name(&l.title)
+                && is_canonical_name(&l.by_name)
+                && verify(&self.by, &label_msg(&self.link.id(), &self.by, &l.target, &l.title, &l.by_name), &l.sig)
+        })
     }
 }
 
@@ -670,6 +738,58 @@ mod tests {
         forged.revoked.as_mut().unwrap().at_ms = 6;
         assert!(!forged.verify(&board), "a tampered revocation");
         assert!(record_path(&link.id()).starts_with("invites/") && record_path(&link.id()).ends_with(".rec"));
+    }
+
+    #[test]
+    fn a_labelled_record_round_trips_and_its_label_is_signed_by_the_maker() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[1; 32]);
+        let other = DeviceKey::from_seed(&[2; 32]);
+        let link = InviteLink::generate(board, 0, INVITE_TTL_MS);
+        let rec = InviteRecord::create(&owner, link, 0).with_label(&owner, Some("tk_1"), " Fix  it ", "Ann's laptop");
+        let label = rec.valid_label().expect("valid label");
+        assert_eq!(label.target.as_deref(), Some("tk_1"));
+        assert_eq!(label.title, "Fix  it", "trimmed");
+        assert_eq!(InviteRecord::decode(&rec.encode()), Some(rec.clone()));
+        assert!(rec.verify(&board));
+
+        let mut retitled = rec.clone();
+        retitled.label.as_mut().unwrap().title = "Other".into();
+        assert_eq!(retitled.valid_label(), None, "title doesn't match what was signed");
+        assert!(retitled.verify(&board), "verify doesn't look at the label");
+
+        let forged = InviteRecord::create(&owner, link, 0).with_label(&other, Some("tk_1"), "x", "y");
+        assert_eq!(forged.valid_label(), None, "a label signed by another key");
+
+        let bad_target = InviteRecord::create(&owner, link, 0).with_label(&owner, Some("bad target!"), "x", "y");
+        assert_eq!(bad_target.valid_label().expect("still valid").target, None);
+
+        let mut revoked = rec.clone();
+        revoked.revoke(&owner, 5);
+        assert!(revoked.valid_label().is_some(), "revoke leaves the label intact");
+    }
+
+    #[test]
+    fn an_old_record_decodes_and_an_old_device_reads_a_new_one() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[1; 32]);
+        let link = InviteLink::generate(board, 0, INVITE_TTL_MS);
+        let rec = InviteRecord::create(&owner, link, 0);
+        let old = InviteRecordV1 { link: rec.link, by: rec.by, created_ms: rec.created_ms, sig: rec.sig.clone(), revoked: rec.revoked.clone() };
+        let text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&old).expect("encode")));
+        let decoded = InviteRecord::decode(&text).expect("an old record decodes");
+        assert_eq!(decoded, rec);
+        assert!(decoded.verify(&board));
+
+        let admin = DeviceKey::from_seed(&[2; 32]);
+        let mut labelled = InviteRecord::create(&owner, link, 0).with_label(&owner, Some("tk_1"), "Title", "Dev");
+        labelled.revoke(&admin, 5);
+        let bytes = postcard::to_allocvec(&labelled).expect("encode");
+        let as_old: InviteRecordV1 = postcard::from_bytes(&bytes).expect("postcard ignores the trailing label bytes");
+        assert_eq!((as_old.link, as_old.by, as_old.created_ms), (labelled.link, labelled.by, labelled.created_ms));
+        assert!(verify(&as_old.by, &record_msg(&as_old.link, &as_old.by, as_old.created_ms), &as_old.sig), "the v1 signature still verifies");
+        let revocation = as_old.revoked.expect("still revoked");
+        assert!(verify(&revocation.by, &revoke_msg(&as_old.link.id(), &revocation.by, revocation.at_ms), &revocation.sig), "and the revocation");
     }
 
     #[test]
