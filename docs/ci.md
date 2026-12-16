@@ -31,7 +31,8 @@ Two lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with s
 - **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
   `/cache/target-release` so it never blocks on the debug target dir's cargo lock), `cargo check`
   of `web/` for `wasm32-unknown-unknown`, and `cargo clippy --target wasm32-unknown-unknown
-  --all-targets -- -D warnings` on `web/` (tk_59fc7525).
+  --all-targets -- -D warnings` on `web/` (tk_59fc7525: warm release lane on nas-worker went from
+  1 s to 6 s after adding the clippy step; cold, ~105 s with it, dominated by the wasm32 build).
 
 Measurement knobs: `GATE_NICE=1` (the cargo compiles under `nice -n 10`).
 
