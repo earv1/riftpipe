@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Changed
+- Browser: a link-joined device's claim wait (0.1.6) also ends once the session has caught up with any member that
+  holds the board's full auth log, not only the link's host, so a board whose host is gone for good can still be
+  claimed (riftpipe/tk_6c0785de). A peer says so with a new APPENDED `MeshMsg::AuthComplete { id, founder }`, sent
+  after its trust log and ahead of its Hello, only when its session hosts the board (a browser that made it, the
+  CLI on `share`) or has itself caught up this way. A joiner counts it only straight from that peer, and only when
+  it names no founder or the one the joiner holds. Older peers skip it and count only as the link's host; no
+  protocol bump. SECURITY.md → *Known limits* has the reasoning and the window that remains.
+
 ## [0.1.6] - 2026-12-16
 
 ### Changed

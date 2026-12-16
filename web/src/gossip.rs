@@ -1024,9 +1024,10 @@ impl Auth {
 const SAVE_AUTH_ERROR: &str = "Unable to save board access. Check browser storage and retry.";
 const SAVE_REVOKE_ERROR: &str = "Unable to save removal. Check browser storage and retry.";
 /// `lockBoard()` (and a passkey claim) on a board this session joined by a link, before it
-/// has caught up with the link's host (see `MeshText::claim_waits_for_host`).
+/// has caught up with the link's host or another peer holding the board's full auth log (see
+/// `MeshText::claim_waits_for_catch_up`).
 const CLAIM_SYNCING_ERROR: &str =
-    "Board still syncing: a device that joined by a link can claim the board once it has caught up with the link's host.";
+    "Board still syncing: a device that joined by a link can claim the board once it has caught up with the link's host or another member that has the board's full auth log.";
 
 fn storage_error(message: &str) -> JsValue { JsValue::from_str(message) }
 
@@ -1787,17 +1788,60 @@ fn spawn_recovery(
 /// The most receive-loop requests [`spawn_lane_worker`] hands to one [`MeshText::process_batch`].
 const LANE_BATCH_MAX: usize = 16;
 
+/// A direct sender whose Hellos this session may catch up to: one that holds the board's full
+/// auth log and sent it to us ahead of its Hello, so once we have caught up with it, we know
+/// every claim it knows (SECURITY.md → *Known limits*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatchUpSource {
+    /// The link's host (`bootstrap`), as before `MeshMsg::AuthComplete`: an older host never sends
+    /// one, and the host's auth log arrives ahead of its Hello.
+    Host,
+    /// A peer that sent us `MeshMsg::AuthComplete` itself, naming the `founder` of its trust log.
+    AuthComplete { founder: Option<[u8; 32]> },
+}
+
+impl CatchUpSource {
+    /// The sender of a direct message, if it is one: its latest `AuthComplete`, else the link's host.
+    /// Only for a session that joined by a link (`bootstrap`): one that hosts the board has no
+    /// claim wait, and catches up with no one, as before.
+    fn of(
+        from: [u8; 32],
+        direct: bool,
+        bootstrap: Option<[u8; 32]>,
+        auth_complete: &std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
+    ) -> Option<Self> {
+        if !direct || bootstrap.is_none() {
+            return None;
+        }
+        match auth_complete.get(&from) {
+            Some(&founder) => Some(Self::AuthComplete { founder }),
+            None => (bootstrap == Some(from)).then_some(Self::Host),
+        }
+    }
+
+    /// Whether a Hello from this sender counts for catch-up when our trust log names `ours` as its
+    /// founder. A sender that knows a claim we haven't applied yet doesn't count until we have:
+    /// a claim made in between would fork us off that board.
+    fn counts(self, ours: Option<[u8; 32]>) -> bool {
+        match self {
+            Self::Host => true,
+            Self::AuthComplete { founder } => founder.is_none() || founder == ours,
+        }
+    }
+}
+
 /// What the receive loop does with a lane request's result.
 enum LaneTag {
-    /// A received data message: its Hello comparisons feed anti-entropy and host catch-up.
-    Message { from: [u8; 32], from_host: bool },
+    /// A received data message: its Hello comparisons feed anti-entropy and catch-up (when its
+    /// sender is a `CatchUpSource`).
+    Message { from: [u8; 32], catch_up: Option<CatchUpSource> },
     /// An anti-entropy Hello (`Publish::Hello`; a failure counts as a loss) or the catch-up for a
     /// new neighbor (`Publish::Neighbor`).
     Publication(Publish),
 }
 
 /// The receive loop's side of the lane worker's results: which publications wait in the lane, and
-/// what each result tells anti-entropy and host catch-up.
+/// what each result tells anti-entropy and catch-up.
 #[derive(Default)]
 struct LaneResults {
     /// Each publication waits in the lane at most once: a second copy queued behind it would
@@ -1824,19 +1868,19 @@ impl LaneResults {
         result: Result<Vec<DirectHello>, ()>,
     ) {
         match (tag, result) {
-            (LaneTag::Message { from_host, .. }, Err(())) => {
-                if from_host {
-                    lane.forget_host_hello();
+            (LaneTag::Message { catch_up, .. }, Err(())) => {
+                if catch_up.is_some() {
+                    lane.forget_catch_up_hello();
                 }
                 // A batch that can't take the lock drops every message in it.
                 ae.on_loss(now);
             }
-            (LaneTag::Message { from, from_host }, Ok(hellos)) => {
+            (LaneTag::Message { from, catch_up }, Ok(hellos)) => {
                 for hello in hellos {
                     let cmp = match hello {
                         DirectHello::Writer { comparison, inventory, inventory_blocked } => {
-                            if from_host {
-                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
+                            if catch_up.is_some_and(|source| source.counts(lane.founder())) {
+                                lane.remember_catch_up_hello(inventory, comparison.filter(|_| !inventory_blocked));
                             }
                             comparison
                         }
@@ -1988,7 +2032,7 @@ impl GossipTreeSync {
         let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths, bootstrap.is_some()));
+        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths, bootstrap.is_some(), my_id));
         let (recovery_tx, recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();
@@ -2041,6 +2085,11 @@ impl GossipTreeSync {
             // Peers seen on this board (persisted, so a reload re-dials them) and
             // the backoff schedule for re-dialing after total neighbor loss.
             let mut book = load_peer_book(&topic);
+            // Peers that told us straight that they hold the board's full auth log
+            // (`MeshMsg::AuthComplete`), with the founder each named last. Kept for the session:
+            // a peer's trust log only grows, so its later Hellos still follow all it knew then.
+            let mut auth_complete: std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>> = Default::default();
+            let bootstrap_id = bootstrap.map(|b| *b.as_bytes());
             let mut rejoin = Rejoin::new();
             rejoin.on_neighbors(0, js_sys::Date::now() as u64);
             let mut ticks = gloo_timers::future::IntervalStream::new(1_000).fuse();
@@ -2181,7 +2230,6 @@ impl GossipTreeSync {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
                         let direct = m.scope.is_direct();
-                        let from_host = direct && bootstrap == Some(m.delivered_from);
                         // Open the sealed frame (an outsider's or a corrupt frame
                         // won't decrypt — drop it). Then plain frames pass through
                         // and chunk frames buffer until whole.
@@ -2209,6 +2257,13 @@ impl GossipTreeSync {
                             }
                             // feed() never yields a Chunk (it refuses nesting).
                             MeshMsg::Chunk { .. } => {}
+                            // Only from the peer it names, straight: a relayed one says nothing
+                            // about what reached us from that peer, and in what order.
+                            MeshMsg::AuthComplete { id, founder } => {
+                                if direct && id == from && id != my_id {
+                                    auth_complete.insert(id, founder);
+                                }
+                            }
                             // Data messages (Trust / Request / Epoch / Sealed /
                             // Sync / SignedSync) — auth decides: auth state is
                             // ingested; a write is opened (if sealed), verified
@@ -2221,7 +2276,8 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                request(LaneTag::Message { from, from_host }, action, other, direct.then_some(from), Publish::None);
+                                let catch_up = CatchUpSource::of(from, direct, bootstrap_id, &auth_complete);
+                                request(LaneTag::Message { from, catch_up }, action, other, direct.then_some(from), Publish::None);
                             }
                         }
                     }
@@ -2695,9 +2751,9 @@ async fn active_trust(session: Weak<()>, action: TrustAction) -> Result<bool, Js
 }
 
 /// Take a local trust action on the session's lane. A claim on a board this session joined by a
-/// link is refused with [`CLAIM_SYNCING_ERROR`] until it has caught up with the link's host.
+/// link is refused with [`CLAIM_SYNCING_ERROR`] until it has caught up (see `CatchUpSource`).
 async fn lane_trust(text: Rc<MeshText>, action: TrustAction) -> Result<bool, JsValue> {
-    if matches!(action, TrustAction::Claim | TrustAction::ClaimPasskey(_)) && text.claim_waits_for_host() {
+    if matches!(action, TrustAction::Claim | TrustAction::ClaimPasskey(_)) && text.claim_waits_for_catch_up() {
         return Err(JsValue::from_str(CLAIM_SYNCING_ERROR));
     }
     let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
@@ -2719,7 +2775,7 @@ pub(crate) async fn active_lock() -> Result<bool, JsValue> {
 /// `Err(`[`CLAIM_SYNCING_ERROR`]`)` while a claim on the active board must wait for the link's
 /// host — checked before a passkey claim prompts for a passkey.
 pub(crate) fn active_claim_ready() -> Result<(), JsValue> {
-    let waits = GOSSIP.with(|c| c.borrow().as_ref().is_some_and(|bs| bs.text.claim_waits_for_host()));
+    let waits = GOSSIP.with(|c| c.borrow().as_ref().is_some_and(|bs| bs.text.claim_waits_for_catch_up()));
     if waits { Err(JsValue::from_str(CLAIM_SYNCING_ERROR)) } else { Ok(()) }
 }
 
@@ -2850,7 +2906,8 @@ pub fn mesh_status() -> String {
     GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.status()).unwrap_or_else(|| IDLE_STATUS.into()))
 }
 
-/// The active topic once we have caught up to the ticket host's advertised state, or `undefined`.
+/// The active topic once we have caught up to the advertised state of the ticket's host or of
+/// another peer holding the board's full auth log (`CatchUpSource`), or `undefined`.
 /// Also announced once per session as `riftpipe:mesh-caught-up` with the topic as its detail.
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = meshCaughtUpTopic)]
 pub fn mesh_caught_up_topic() -> Option<String> {
@@ -2861,7 +2918,7 @@ pub fn mesh_caught_up_topic() -> Option<String> {
     })
 }
 
-/// The active topic when local text recovery is holding host catch-up.
+/// The active topic when local text recovery is holding catch-up.
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = meshCatchUpHeldTopic)]
 pub fn mesh_catch_up_held_topic() -> Option<String> {
     GOSSIP.with(|c| {
@@ -2927,16 +2984,35 @@ pub fn routing_map() -> String {
 ///   plumtree-eager peers: after a restart both ends of an edge can hold each
 ///   other lazy, and the Hello would never arrive (see
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
-fn neighbor_up_catchup(au: &Auth, sy: &riftpipe_core::sync::Syncer, my_id: [u8; 32], blocked: impl Fn(&str) -> bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+fn neighbor_up_catchup(
+    au: &Auth,
+    sy: &riftpipe_core::sync::Syncer,
+    my_id: [u8; 32],
+    blocked: impl Fn(&str) -> bool,
+    auth_complete: bool,
+) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let ours = riftpipe_core::sync::PROTOCOL_VERSION;
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
-    let auth_scope = if au.locked() { Scope::Swarm } else { Scope::Neighbors };
-    out.extend(au.catchup().into_iter().map(|m| (auth_scope, None, m)));
+    out.extend(auth_catchup(au, my_id, auth_complete).into_iter().map(|(scope, m)| (scope, None, m)));
     out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(sy.hello().without_blocked_paths(&blocked).and_then(|hello| au.sign(hello)).map(|h| (Scope::Swarm, None, h)));
     for msg in sy.full_state().into_iter().filter_map(|m| m.without_blocked_paths(&blocked)) {
         let key = coalesce_key(&msg);
         out.extend(au.sign(msg).map(|m| (Scope::Neighbors, key, m)));
+    }
+    out
+}
+
+/// Our auth state for a neighbor: every trust entry, epoch announce and our outstanding ask
+/// (swarm-wide on a claimed board, else to neighbors); then, when this session holds the board's
+/// full auth log (`auth_complete`, see `MeshText::holds_full_auth_log`), `MeshMsg::AuthComplete`
+/// naming us and our founder, swarm-wide like the Hello that follows it.
+fn auth_catchup(au: &Auth, my_id: [u8; 32], auth_complete: bool) -> Vec<(Scope, MeshMsg)> {
+    let auth_scope = if au.locked() { Scope::Swarm } else { Scope::Neighbors };
+    let mut out: Vec<(Scope, MeshMsg)> = au.catchup().into_iter().map(|m| (auth_scope, m)).collect();
+    // A board known to be claimed whose genesis we lack (`claimed_hint`) would read as unclaimed.
+    if auth_complete && (au.trust.founder().is_some() || !au.locked()) {
+        out.push((Scope::Swarm, MeshMsg::AuthComplete { id: my_id, founder: au.trust.founder() }));
     }
     out
 }
@@ -2964,6 +3040,7 @@ mod tests {
             Rc::new(|_| {}),
             SessionRebirths::default(),
             false,
+            [73; 32],
         ))
     }
 
@@ -2972,14 +3049,14 @@ mod tests {
         let lane = idle_lane();
         let mut ae = AntiEntropy::new(0, 1);
         let mut results = LaneResults::default();
-        for from_host in [false, true] {
-            results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], from_host }, Err(()));
+        for catch_up in [None, Some(CatchUpSource::Host)] {
+            results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], catch_up }, Err(()));
         }
         assert_eq!(ae.stats().losses, 2, "a message batch that can't take the lock drops its messages");
         results.settle(&lane, &mut ae, 0, LaneTag::Publication(Publish::Hello(Scope::Neighbors)), Err(()));
         assert_eq!(ae.stats().losses, 3, "a Hello that can't take the lock is lost");
         results.settle(&lane, &mut ae, 0, LaneTag::Publication(Publish::Neighbor([3; 32])), Err(()));
-        results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], from_host: false }, Ok(Vec::new()));
+        results.settle(&lane, &mut ae, 0, LaneTag::Message { from: [3; 32], catch_up: None }, Ok(Vec::new()));
         assert_eq!(ae.stats().losses, 3, "a neighbor catch-up failure or a landed message is not a loss");
     }
 
@@ -3007,7 +3084,7 @@ mod tests {
         let au = Auth::load(DeviceKey::from_seed(&[71; 32]), riftpipe_core::crypto::generate_secret());
         let mut sy = riftpipe_core::sync::Syncer::new("nu");
         sy.local_text("a.md", "alpha\n").expect("a local edit");
-        let batch = neighbor_up_catchup(&au, &sy, [7; 32], |_| false);
+        let batch = neighbor_up_catchup(&au, &sy, [7; 32], |_| false, false);
         let is_hello = |m: &MeshMsg| match m {
             MeshMsg::Sync(s) => matches!(s, SyncMsg::Hello { .. }),
             MeshMsg::SignedSync(w) => matches!(postcard::from_bytes(&w.payload), Ok(SyncMsg::Hello { .. })),
@@ -3191,7 +3268,7 @@ mod tests {
         let mut a = Auth::load(DeviceKey::from_seed(&[72; 32]), riftpipe_core::crypto::generate_secret());
         a.lock_as_author().expect("unclaimed board locks");
         let sy = riftpipe_core::sync::Syncer::new("nu");
-        let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false);
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false, false);
         let auth: Vec<Scope> = batch
             .iter()
             .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
@@ -3202,7 +3279,7 @@ mod tests {
 
         // A Viewer board too: a link-holder that missed it would never learn it's view-only.
         a.set_access(AccessMode::LinkViewer).expect("the owner opens it up");
-        let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false);
+        let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false, false);
         let auth: Vec<Scope> = batch
             .iter()
             .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))

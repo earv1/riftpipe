@@ -1150,6 +1150,8 @@ pub async fn run(
                             }
                             // feed() never yields a Chunk (it refuses nesting).
                             MeshMsg::Chunk { .. } => {}
+                            // Only a link-joined browser acts on it (its claim wait).
+                            MeshMsg::AuthComplete { .. } => {}
                             // Sync / SignedSync / Trust / Request / Epoch / Sealed —
                             // auth-aware apply (`authorize_and_apply` opens sealed
                             // content, enforces signing, verifies, persists, prints
@@ -1181,7 +1183,7 @@ pub async fn run(
                     }
                     Event::NeighborUp(id) => {
                         eprintln!("[mesh] neighbor up: {id}");
-                        for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes) {
+                        for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, bootstrap.is_none()) {
                             out.push(scope, key, &m);
                         }
                         ae.on_neighbor_up(ae_now(), *id.as_bytes());
@@ -1247,6 +1249,8 @@ pub async fn run(
 ///   anti-entropy; nothing repairs lost auth state on its own (an Admin's `AuthResend`
 ///   only answers a member that keeps asking), so on a claimed board it goes
 ///   swarm-wide like the Hello (an open board has no trust entries);
+/// - when this session `hosts` the board (`share`, not `join`): `AuthComplete` (swarm),
+///   telling a link-joined browser it may count our `Hello` before it claims;
 /// - our read request while restricted and keyless (swarm): the Admin who can wrap
 ///   us may not be a direct neighbor;
 /// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
@@ -1255,10 +1259,13 @@ pub async fn run(
 ///   plumtree-eager peers: after a restart both ends of an edge can hold each
 ///   other lazy, and the Hello would never arrive (see
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
-fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32]) -> Vec<(Scope, Option<String>, MeshMsg)> {
+fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
     let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
     out.extend(peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)));
+    if hosts {
+        out.push((Scope::Swarm, None, MeshMsg::AuthComplete { id: my_id, founder: peer.founder() }));
+    }
     out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
     out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
     for msg in peer.full_state() {
@@ -1320,7 +1327,7 @@ mod tests {
         std::fs::write(d.join("a.txt"), "alpha\n").unwrap();
         let mut peer = TreePeer::new();
         peer.seed(&d);
-        let batch = neighbor_up_catchup(&peer, [7; 32]);
+        let batch = neighbor_up_catchup(&peer, [7; 32], false);
         let hellos: Vec<Scope> = batch
             .iter()
             .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. })))
@@ -1357,7 +1364,7 @@ mod tests {
                 peer.add_trust(key().set_access(AccessMode::LinkViewer, 1, [9; 16]));
             }
             peer.startup();
-            let batch = neighbor_up_catchup(&peer, [7; 32]);
+            let batch = neighbor_up_catchup(&peer, [7; 32], false);
             batch
                 .iter()
                 .filter(|(_, _, m)| matches!(m, MeshMsg::Trust(_) | MeshMsg::Epoch(_)))
@@ -1372,6 +1379,34 @@ mod tests {
         assert!(viewer.len() >= 3, "genesis + access + epoch 1 announce: {viewer:?}");
         let open = auth_scopes(false, false);
         assert!(open.is_empty(), "an open board sends no auth state: {open:?}");
+    }
+
+    /// A hosting session (`share`) says it holds the board's full auth log, with its
+    /// founder, after its trust log and ahead of its Hello; a joined one (`join`) never
+    /// does, so a browser can't count it before it claims (tk_6c0785de).
+    #[test]
+    fn neighbor_up_auth_complete_only_from_a_host() {
+        use riftpipe_core::identity::DeviceKey;
+        let key = DeviceKey::from_seed(&[4; 32]);
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[4; 32]), true);
+        peer.add_trust(key.genesis());
+        peer.startup();
+        let position = |batch: &[(Scope, Option<String>, MeshMsg)], want: fn(&MeshMsg) -> bool| {
+            batch.iter().position(|(_, _, m)| want(m))
+        };
+        let hosted = neighbor_up_catchup(&peer, [7; 32], true);
+        let complete = position(&hosted, |m| matches!(m, MeshMsg::AuthComplete { .. })).expect("a host sends it");
+        assert!(matches!(
+            &hosted[complete],
+            (Scope::Swarm, None, MeshMsg::AuthComplete { id, founder }) if *id == [7; 32] && *founder == Some(key.id())
+        ));
+        let trust = position(&hosted, |m| matches!(m, MeshMsg::Trust(_))).expect("the trust log goes out");
+        let hello = position(&hosted, |m| matches!(m, MeshMsg::SignedSync(_) | MeshMsg::Sealed(_) | MeshMsg::Sync(SyncMsg::Hello { .. })))
+            .expect("the Hello goes out");
+        assert!(trust < complete && complete < hello, "after the trust log, ahead of the Hello");
+        let joined = neighbor_up_catchup(&peer, [7; 32], false);
+        assert!(position(&joined, |m| matches!(m, MeshMsg::AuthComplete { .. })).is_none(), "a joiner never sends it");
     }
 
     fn dir(tag: &str) -> PathBuf {

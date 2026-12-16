@@ -586,15 +586,51 @@ Known limits:
 - **A device that joined by a link claims only once it has caught up.** In the
   browser, `lockBoard()` and Claim with passkey reject ("Board still syncing…")
   on a board this device joined by a link until the session has caught up with
-  the link's host, whose auth log arrives ahead of its Hello. A board already
-  known to be claimed just returns `false`. While the host is offline a joined
-  device can't claim, and each new session (a reload) waits again. The host's
-  own session never waits.
+  a peer that holds the board's full auth log: the link's host, or any other
+  member that says so with `AuthComplete` (below). Such a peer's auth log
+  arrives ahead of its Hello. A board already known to be claimed just returns
+  `false`. While no such peer is online a joined device can't claim, and each
+  new session (a reload) waits again. The host's own session never waits.
+- **Why catching up with another member is safe.** Each device keeps the first
+  claim it hears (next item), so a joiner may claim only once it holds every
+  claim the peer it caught up with holds, and that peer must hold every claim
+  that reached the board's host. A member that reports "unclaimed" therefore
+  counts only after a full auth-log exchange with a peer that holds it all:
+  - A peer sends `AuthComplete` (its id, and the founder its trust log names,
+    if any) only when its session hosts the board (a browser that made the
+    board or opened its own link; the CLI on `share`, never on `join`), or has
+    itself caught up this way. It sends it after its whole trust log and epoch
+    announces and ahead of its Hello: on each new neighbor, and once more, log
+    first, when it catches up.
+  - A joiner counts a peer's Hellos only after an `AuthComplete` straight from
+    that peer, and only if it names no founder or the founder the joiner
+    already holds. A peer that knows a claim the joiner hasn't applied yet
+    counts once the joiner has applied it.
+  - So "caught up" passes only along a chain of such peers back to a session
+    that hosts the board. A joiner that never reached one never vouches for
+    anyone.
+  - A peer that predates `AuthComplete` skips it and never sends it, so it
+    counts only as the link's host, as before.
+  - `AuthComplete` isn't signed, so a link-holder can lie with it. A
+    link-holder can also just claim (a modified client that skips the wait), so
+    the lie adds no power.
+- **An owner's claim can still race a joiner's.** The member a joiner caught up
+  with vouches for what it held when it sent `AuthComplete`. An owner claim made
+  after that, but not yet arrived at the joiner, isn't covered: the joiner sees
+  an unclaimed board and may claim. Catching up with the link's host has the
+  same window. If the owner's claim arrives first, the joiner adopts it (the
+  first claim it hears) and `lockBoard()` returns `false`, so the window closes
+  once the claim has spread. If the joiner claims first, it keeps its own claim
+  and ignores the owner's when it arrives. Every device still settles on exactly
+  one genesis, the first it applies, and keeps it across reloads, so the state
+  converges and never flips back and forth. It converges as two forks, though,
+  as the next item describes. Which claim should win such a race is the open
+  owner decision on tk_b5b0eccc.
 - **A competing claim splits the devices that hear it first.** A board has one
   genesis, and each device keeps the first one it applies (`TrustLog`); a later
   genesis from another founder is ignored. A link-holder that claims a board
-  before hearing the owner's claim (a device that never reached the host, or a
-  modified client that skips the wait above) forks itself off. A device that
+  before hearing the owner's claim (in the window above, or a modified client
+  that skips the wait) forks itself off. A device that
   hears its claim before the owner's follows that fork for good: the owner's
   grants, epochs and content never land there, and a reload keeps it (web test
   `a_stray_claim_heard_first_splits_a_third_device`). The owner's board and the
