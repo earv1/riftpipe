@@ -55,6 +55,10 @@ The core roadmap and its status — the authoritative "what's next".
 Device keys, trust log, passkey device-linking (built); Biscuit capabilities
 and Google OIDC (not built).
 
+### [`invite-links.md`](invite-links.md) — expiring invite links
+Share links carry a random invite key that works for 24 hours, not the board secret. Opening one asks the owner,
+who approves after comparing safety codes, and the board arrives sealed to the requester's device (built).
+
 ### [`wal-db.md`](wal-db.md) — append-only WAL replication
 `core::wal` plus the folder-mode `Kind::WalDb` adapter are built; a `core::sync`
 resource kind for browser peers is not.

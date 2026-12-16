@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod epoch;
 pub mod identity;
 pub mod image;
+pub mod invite;
 pub mod keywrap;
 pub mod onboard;
 pub mod outqueue;

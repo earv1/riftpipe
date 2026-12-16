@@ -56,6 +56,12 @@ impl ClientEncKey {
     pub fn public(&self) -> EncPublic {
         PublicKey::from(&self.secret).to_bytes()
     }
+
+    /// X25519 shared secret with `their` public key — what a sealed box addressed
+    /// to this client opens with (`core::invite`'s sealed board links).
+    pub fn diffie_hellman(&self, their: &EncPublic) -> [u8; 32] {
+        self.secret.diffie_hellman(&PublicKey::from(*their)).to_bytes()
+    }
 }
 
 /// One wrapped copy of an epoch key, addressed to a single recipient. A board

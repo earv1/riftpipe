@@ -85,7 +85,7 @@ pub fn is_canonical_name(name: &str) -> bool {
 /// A signed request to be added to a board — used for both request-to-join and
 /// device-linking. Encodes to a compact string ([`encode`](Self::encode)) for a
 /// QR code or a share channel.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct JoinRequest {
     /// Ed25519 signing pubkey — the requester's write identity.
     pub device_id: DeviceId,

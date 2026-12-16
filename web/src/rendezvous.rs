@@ -46,6 +46,16 @@ impl WebDiscovery {
     pub fn relay_urls(&self) -> Vec<String> {
         relays_or_default(&self.pkarr_relays)
     }
+
+    /// Where invite channel records live (`crate::invite`), whatever the discovery mode: the
+    /// `setDiscovery` pkarr relays when given, else the `setIrohNet` pkarr relay (a hermetic
+    /// page has no other), else the defaults.
+    pub fn channel_relay_urls(&self) -> Vec<String> {
+        match (&self.pkarr_relays, &self.iroh_pkarr) {
+            (None, Some(pkarr)) => vec![pkarr.as_str().trim_end_matches('/').to_string()],
+            _ => self.relay_urls(),
+        }
+    }
 }
 
 thread_local! {
@@ -305,6 +315,37 @@ impl Rendezvous {
             return None;
         }
         info(&format!("[discovery] mode={} — board record via {} pkarr relay(s)", cfg.mode.as_str(), clients.len()));
+        Some(Self::start(endpoint, lookup, sender, secret, clients, true, "board record"))
+    }
+
+    /// Start the channel-record task for invite channel `secret` (`crate::invite`), in any
+    /// discovery mode: a requester has nothing else to find the board's owner devices by.
+    /// An owner device `publish`es itself; a requester only resolves. `None` if no relay is usable.
+    pub fn spawn_channel(
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
+        sender: GossipSender,
+        secret: [u8; 32],
+        cfg: &WebDiscovery,
+        publish: bool,
+    ) -> Option<Rendezvous> {
+        let clients = relay_clients(&cfg.channel_relay_urls());
+        if clients.is_empty() {
+            warn("[rendezvous] no usable pkarr relays — invite channel record disabled");
+            return None;
+        }
+        Some(Self::start(endpoint, lookup, sender, secret, clients, publish, "invite channel record"))
+    }
+
+    fn start(
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
+        sender: GossipSender,
+        secret: [u8; 32],
+        clients: Vec<PkarrRelayClient>,
+        publish: bool,
+        record: &'static str,
+    ) -> Rendezvous {
         let (want, mut want_rx) = futures_channel::mpsc::unbounded::<()>();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         let _ = want.unbounded_send(());
@@ -350,12 +391,13 @@ impl Rendezvous {
                         }
                         gate.on_found(new);
                         if !ids.is_empty() {
-                            info(&format!("[rendezvous] found {} peer(s) in the board record", ids.len()));
+                            info(&format!("[rendezvous] found {} peer(s) in the {record}", ids.len()));
                             if let Err(e) = sender.join_peers(ids).await {
                                 warn(&format!("[rendezvous] join_peers failed: {e}"));
                             }
                         }
                     }
+                    Wake::Tick if !publish => continue,
                     Wake::Tick => {
                         let addr = endpoint.addr();
                         let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
@@ -369,7 +411,7 @@ impl Rendezvous {
                             Ok((accepted, listed)) => {
                                 if last != Some((true, listed)) {
                                     info(&format!(
-                                        "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{total} backend(s)"
+                                        "[rendezvous] published {record} ({listed} peer(s) listed) to {accepted}/{total} backend(s)"
                                     ));
                                 }
                                 last = Some((true, listed));
@@ -388,7 +430,7 @@ impl Rendezvous {
                 }
             }
         });
-        Some(Rendezvous { want, _stop: stop_tx })
+        Rendezvous { want, _stop: stop_tx }
     }
 
     /// Ask for a resolve (paced by `ResolveGate`): the mesh lost every neighbour.
