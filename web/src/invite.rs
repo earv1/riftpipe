@@ -538,10 +538,13 @@ pub async fn request_invite(link: String, name: String) -> Result<String, JsValu
                         let due = ASKER.with(|a| a.borrow_mut().as_mut().and_then(|a| a.ask.as_mut()?.due(now)));
                         if let Some(msg) = due {
                             send(&sender, &cipher, &msg);
-                            if peers.get() == 0 {
-                                if let Some(r) = &rendezvous {
-                                    r.want_peers();
-                                }
+                        }
+                        // No owner device reached yet: look for one in the channel record (paced
+                        // by its gate, `ResolveGate::channel`), so one that comes online is found
+                        // within seconds.
+                        if peers.get() == 0 {
+                            if let Some(r) = &rendezvous {
+                                r.want_peers();
                             }
                         }
                         continue;

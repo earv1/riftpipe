@@ -14,7 +14,9 @@
 //!     our address first gets a relay URL) and backs off on failure.
 //!   * **Resolving** is paced by [`ResolveGate`]: once at session start, then
 //!     whenever the caller has lost its neighbours, backing off while nothing
-//!     new turns up; sooner while the record lists no peer with a relay URL.
+//!     new turns up; sooner while the record lists no peer with a relay URL. An
+//!     invite channel's gate ([`ResolveGate::channel`]) never waits longer than
+//!     [`CHANNEL_RESOLVE_GAP_MS`].
 //!   * **Modes** ([`DiscoveryMode`]) select whether a peer talks to n0 DNS,
 //!     publishes/resolves the board record, or both — see `net::rendezvous`
 //!     (native) and `web::rendezvous` (browser) for the I/O that drives this
@@ -79,6 +81,9 @@ pub const RESOLVE_MAX_GAP_MS: u64 = 300_000;
 /// The gaps before the next resolves while the record lists no peer with a relay URL
 /// ([`ResolveGate::on_record_dialable`]); after them, [`RESOLVE_MIN_GAP_MS`] as usual.
 pub const RESOLVE_UNDIALABLE_GAPS_MS: [u64; 3] = [2_000, 5_000, 10_000];
+/// The longest gap between an invite requester's channel-record resolves while it has no
+/// peers ([`ResolveGate::channel`]): its owner may open the board, or publish, at any time.
+pub const CHANNEL_RESOLVE_GAP_MS: u64 = 10_000;
 /// Per-backend timeout for a resolve or publish.
 pub const BACKEND_TIMEOUT_MS: u64 = 10_000;
 
@@ -453,6 +458,8 @@ pub struct ResolveGate {
     quick: usize,
     /// The current gap is a quick one: [`ResolveGate::retry_due`] reports when it ends.
     retry: bool,
+    /// The gap never grows past this.
+    max_gap: u64,
 }
 
 impl Default for ResolveGate {
@@ -463,7 +470,14 @@ impl Default for ResolveGate {
 
 impl ResolveGate {
     pub fn new() -> Self {
-        ResolveGate { last_at: None, gap: RESOLVE_MIN_GAP_MS, quick: 0, retry: false }
+        ResolveGate { last_at: None, gap: RESOLVE_MIN_GAP_MS, quick: 0, retry: false, max_gap: RESOLVE_MAX_GAP_MS }
+    }
+
+    /// The gate for an invite channel record: the same quick retries while the record is
+    /// undialable, but every gap at most [`CHANNEL_RESOLVE_GAP_MS`]. A requester asks for a
+    /// resolve only while it has no peers, so it doesn't poll once it reaches an owner.
+    pub fn channel() -> Self {
+        ResolveGate { gap: CHANNEL_RESOLVE_GAP_MS, max_gap: CHANNEL_RESOLVE_GAP_MS, ..Self::new() }
     }
 
     /// `false` if the last resolve was within the current gap; otherwise
@@ -480,13 +494,10 @@ impl ResolveGate {
 
     /// Call after a resolve with how many *new* peers it found: resets the gap
     /// to the minimum if any, otherwise doubles it (at least the minimum) up to
-    /// the maximum.
+    /// the maximum (both at most the gate's cap: [`ResolveGate::channel`]).
     pub fn on_found(&mut self, new_peers: usize) {
-        self.gap = if new_peers > 0 {
-            RESOLVE_MIN_GAP_MS
-        } else {
-            (self.gap * 2).clamp(RESOLVE_MIN_GAP_MS, RESOLVE_MAX_GAP_MS)
-        };
+        let min = RESOLVE_MIN_GAP_MS.min(self.max_gap);
+        self.gap = if new_peers > 0 { min } else { (self.gap * 2).clamp(min, self.max_gap) };
     }
 
     /// Call after [`ResolveGate::on_found`] with whether the record listed another peer
@@ -875,5 +886,37 @@ mod tests {
         gate.on_found(0);
         gate.on_record_dialable(false);
         assert!(gate.retry_due(t + RESOLVE_UNDIALABLE_GAPS_MS[0]), "a new undialable run starts at 2 s");
+    }
+
+    /// An invite channel's gate: the same 2, 5, 10 s quick retries while the record is
+    /// empty, then a resolve every `CHANNEL_RESOLVE_GAP_MS` however long nothing turns up,
+    /// and no longer gap after a record that lists a (perhaps offline) owner either.
+    #[test]
+    fn channel_resolve_gate_retries_quickly_then_every_ten_seconds() {
+        let mut gate = ResolveGate::channel();
+        let mut t = 0;
+        assert!(gate.allow(t));
+        gate.on_found(0);
+        gate.on_record_dialable(false);
+        for gap in RESOLVE_UNDIALABLE_GAPS_MS {
+            assert!(!gate.retry_due(t + gap - 1), "not before {gap} ms");
+            assert!(gate.retry_due(t + gap), "due after {gap} ms");
+            t += gap;
+            assert!(gate.allow(t));
+            gate.on_found(0);
+            gate.on_record_dialable(false);
+        }
+        assert!(!gate.has_quick_retry(), "the quick retries are used up");
+        for _ in 0..50 {
+            assert!(!gate.allow(t + CHANNEL_RESOLVE_GAP_MS - 1), "not sooner than the cap");
+            t += CHANNEL_RESOLVE_GAP_MS;
+            assert!(gate.allow(t), "no backoff past the cap");
+            gate.on_found(0);
+            gate.on_record_dialable(false);
+        }
+        gate.on_found(1);
+        gate.on_record_dialable(true);
+        assert!(!gate.allow(t + CHANNEL_RESOLVE_GAP_MS - 1));
+        assert!(gate.allow(t + CHANNEL_RESOLVE_GAP_MS), "a found owner that can't be reached is resolved again at the cap");
     }
 }
