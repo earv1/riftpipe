@@ -6,6 +6,10 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Added
+- Browser perf span `opfs:known-record-miss`: a text-record check that this tab's known records couldn't answer
+  and read from OPFS (riftpipe/tk_1325ef64).
+
 ## [0.1.12] - 2026-12-16
 
 ### Changed

@@ -434,7 +434,10 @@ pub(crate) async fn read_record_known(topic: &[u8; 32], path: &str, token: Optio
     if let Some(record) = with_known_records(topic, token, |board| board.records.get(path).cloned()) {
         return Lookup::Found(record);
     }
+    // A miss: the record wasn't known as of `token` (`opfs:known-record-miss` counts them).
+    let t = crate::perf::start();
     let lookup = read_record_checked(topic, path).await;
+    crate::perf::measure("opfs:known-record-miss", t);
     with_known_records(topic, token, |board| match &lookup {
         Lookup::Found(record) => {
             board.records.insert(path.to_owned(), record.clone());
