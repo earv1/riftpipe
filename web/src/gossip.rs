@@ -1753,10 +1753,9 @@ const LANE_BATCH_MAX: usize = 16;
 enum LaneTag {
     /// A received data message: its Hello comparisons feed anti-entropy and host catch-up.
     Message { from: [u8; 32], from_host: bool },
-    /// An anti-entropy Hello: a failure counts as a loss.
-    Hello,
-    /// The catch-up for a new neighbor.
-    Neighbor,
+    /// An anti-entropy Hello (`Publish::Hello`; a failure counts as a loss) or the catch-up for a
+    /// new neighbor (`Publish::Neighbor`).
+    Publication(Publish),
 }
 
 /// The text lane's message processing, off the receive loop: drains queued requests in order,
@@ -1927,6 +1926,15 @@ impl GossipTreeSync {
             let request = |tag: LaneTag, action: TrustAction, incoming: Option<MeshMsg>, direct: Option<[u8; 32]>, publish: Publish| {
                 let _ = lane_tx.unbounded_send((tag, LaneRequest { action, incoming, direct, publish }));
             };
+            // Each publication waits in the lane at most once: a second copy queued behind it would
+            // publish the same state again. Cleared when its result comes back.
+            let mut queued_publications: Vec<Publish> = Vec::new();
+            let publish = |queued: &mut Vec<Publish>, publication: Publish| {
+                if !queued.contains(&publication) {
+                    queued.push(publication);
+                    request(LaneTag::Publication(publication), TrustAction::Refresh, None, None, publication);
+                }
+            };
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
@@ -1999,6 +2007,8 @@ impl GossipTreeSync {
                         match (tag, result) {
                             (LaneTag::Message { from_host, .. }, Err(())) => {
                                 if from_host { lane.forget_host_hello(); }
+                                // A batch that can't take the lock drops every message in it.
+                                ae.on_loss(js_sys::Date::now() as u64);
                             }
                             (LaneTag::Message { from, from_host }, Ok(hellos)) => {
                                 for hello in hellos {
@@ -2016,8 +2026,12 @@ impl GossipTreeSync {
                                     }
                                 }
                             }
-                            (LaneTag::Hello, Err(())) => ae.on_loss(js_sys::Date::now() as u64),
-                            (LaneTag::Hello | LaneTag::Neighbor, _) => {}
+                            (LaneTag::Publication(publication), result) => {
+                                queued_publications.retain(|queued| *queued != publication);
+                                if matches!((publication, result), (Publish::Hello(_), Err(()))) {
+                                    ae.on_loss(js_sys::Date::now() as u64);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -2077,7 +2091,7 @@ impl GossipTreeSync {
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
                         if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            request(LaneTag::Hello, TrustAction::Refresh, None, None, Publish::Hello(scope));
+                            publish(&mut queued_publications, Publish::Hello(scope));
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
@@ -2144,7 +2158,7 @@ impl GossipTreeSync {
                         }
                     }
                     Event::NeighborUp(id) => {
-                        request(LaneTag::Neighbor, TrustAction::Refresh, None, None, Publish::Neighbor(my_id));
+                        publish(&mut queued_publications, Publish::Neighbor(my_id));
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();

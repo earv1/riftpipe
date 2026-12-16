@@ -1168,11 +1168,13 @@ impl Drop for WaitingAppRead {
 
 pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<String> {
     let device = crate::tree_sync::load_or_create_device().id();
-    let waiting = WaitingAppRead::new(topic);
+    // Dropped once the read holds the lock, or when the lock request fails without running it.
+    let waiting = Rc::new(RefCell::new(Some(WaitingAppRead::new(topic))));
     let fenced = with_recovery_lock(topic, {
         let path = path.clone();
+        let waiting = waiting.clone();
         move |lock| async move {
-            drop(waiting);
+            waiting.borrow_mut().take();
             match lock.load_or_new(device).await {
                 Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
                 Err(e) => {
@@ -1189,6 +1191,7 @@ pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<St
         }
     })
     .await;
+    waiting.borrow_mut().take();
     match fenced {
         Ok(Some(Ok(text))) => text,
         Ok(Some(Err(e))) => {
