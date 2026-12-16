@@ -9,7 +9,8 @@
 //! the live ones and `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
 //! them (only on a device that may answer: an Admin of a claimed board, anyone on an open
 //! one) and `answerInviteRequest()` approves (grant + board link sealed to the requester)
-//! or denies. A request on a revoked or expired invite is answered so at once.
+//! or denies. A request on a revoked or expired invite is answered so at once. It also deletes invite records a
+//! day past their expiry (hourly, on a device that may answer invites).
 //!
 //! **Requester side.** `requestInvite(link, name)` joins the invite's channel, sends the
 //! request and keeps re-sending it while the page is open; `inviteState()` reports
@@ -36,6 +37,10 @@ const TICK_MS: u32 = 1_000;
 /// How often the owner side re-reads the board's invite records (a peer may have made or
 /// revoked one).
 const RECORDS_EVERY_MS: u64 = 5_000;
+/// How often an owner device deletes the board's long-expired invite records ([`InviteRecord::prunable`]).
+const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
+/// Most records one prune pass deletes.
+const PRUNE_MAX: usize = 100;
 
 thread_local! {
     static OWNER: RefCell<Option<Owner>> = const { RefCell::new(None) };
@@ -133,6 +138,32 @@ async fn read_records(topic: [u8; 32], board: &BoardId) -> HashMap<InviteId, Inv
     out
 }
 
+/// Delete the board's invite records that are [`prunable`](InviteRecord::prunable) (any decodable one for this
+/// board, honored or not), at most [`PRUNE_MAX`]. Only on a device that may answer invites and write the board.
+/// Returns how many went.
+async fn prune_records(topic: [u8; 32], board: &BoardId) -> usize {
+    if !crate::gossip::active_may_answer_invite(topic, None) || !crate::gossip::active_may_make_invite(topic) {
+        return 0;
+    }
+    let now = now_ms();
+    let mut pruned = 0;
+    for name in crate::opfs::list_path(INVITES_DIR).await {
+        if pruned >= PRUNE_MAX || crate::opfs::active_board() != topic {
+            break;
+        }
+        if !name.ends_with(".rec") {
+            continue;
+        }
+        let path = format!("{INVITES_DIR}/{name}");
+        let Ok(Some(text)) = crate::file::read_file(path.clone()).await else { continue };
+        let Some(rec) = InviteRecord::decode(&text) else { continue };
+        if rec.link.board == *board && rec.prunable(now) && matches!(crate::file::delete_file(path).await, Ok(true)) {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
 /// Start listening on the open board's invites (`secret`, gossip `topic`), replacing any
 /// listener for another board.
 pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [u8; 32]) {
@@ -150,6 +181,7 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
             let mut stop = stop_rx.fuse();
             let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS).fuse();
             let mut last_read: Option<u64> = None;
+            let mut last_prune: Option<u64> = None;
             loop {
                 let reread = futures_util::select! {
                     _ = stop => break,
@@ -176,6 +208,13 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
                             )
                             .into(),
                         );
+                    }
+                    if last_prune.is_none_or(|t| now.saturating_sub(t) >= PRUNE_EVERY_MS) {
+                        last_prune = Some(now);
+                        let pruned = prune_records(topic, &board).await;
+                        if pruned > 0 {
+                            web_sys::console::info_1(&format!("[invite] pruned {pruned} expired invite record(s)").into());
+                        }
                     }
                 }
                 let ended = {

@@ -63,6 +63,9 @@ const RECORD_HEADER: &str = "riftpipe invite v1";
 
 /// How long a new invite works.
 pub const INVITE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long after its expiry an invite record stays on the board before an owner device deletes it: covers
+/// devices whose clocks lag, which still listen on it until their clock says it expired.
+pub const INVITE_PRUNE_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 /// A request whose `sent_ms` is further than this from the receiver's clock is ignored
 /// (a replay, or a badly skewed clock).
 pub const REQUEST_MAX_SKEW_MS: u64 = 600_000;
@@ -311,6 +314,12 @@ impl InviteRecord {
                 && is_canonical_name(&l.by_name)
                 && verify(&self.by, &label_msg(&self.link.id(), &self.by, &l.target, &l.title, &l.by_name), &l.sig)
         })
+    }
+
+    /// Old enough to delete at `now`: [`INVITE_PRUNE_GRACE_MS`] past its expiry, whether it expired or was revoked
+    /// (a revoked invite stays until it expires, to answer "revoked").
+    pub fn prunable(&self, now: u64) -> bool {
+        now >= self.link.expires_ms.saturating_add(INVITE_PRUNE_GRACE_MS)
     }
 }
 
@@ -775,6 +784,20 @@ mod tests {
         assert!(verify(&as_old.by, &record_msg(&as_old.link, &as_old.by, as_old.created_ms), &as_old.sig), "the v1 signature still verifies");
         let revocation = as_old.revoked.expect("still revoked");
         assert!(verify(&revocation.by, &revoke_msg(&as_old.link.id(), &revocation.by, revocation.at_ms), &revocation.sig), "and the revocation");
+    }
+
+    #[test]
+    fn a_record_is_prunable_a_day_after_it_expires_revoked_or_not() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[1; 32]);
+        let link = InviteLink::generate(board, 0, INVITE_TTL_MS);
+        let rec = InviteRecord::create(&owner, link, 0);
+        let expires = INVITE_TTL_MS;
+        assert!(!rec.prunable(expires + INVITE_PRUNE_GRACE_MS - 1));
+        assert!(rec.prunable(expires + INVITE_PRUNE_GRACE_MS));
+        let mut revoked = rec.clone();
+        revoked.revoke(&owner, expires - 1);
+        assert!(!revoked.prunable(expires - 1), "revoked, but not yet past its expiry");
     }
 
     #[test]
