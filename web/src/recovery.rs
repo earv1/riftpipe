@@ -49,6 +49,7 @@ struct HeldStore {
 
 impl RecoveryLock {
     fn new(topic: [u8; 32]) -> Self {
+        HELD_RECORD_TOKENS.with(|held| held.borrow_mut().remove(&topic));
         Self {
             topic,
             held: RefCell::default(),
@@ -288,6 +289,13 @@ fn record_token_key(topic: &[u8; 32]) -> String {
     format!("record-token-{}", board_key(topic))
 }
 
+thread_local! {
+    /// Each board's text-record token as of the recovery-lock hold this tab has on it (absent: not
+    /// read yet in this hold). A hold starts with it forgotten ([`RecoveryLock::new`]); in the
+    /// hold, only this tab can change the token ([`bump_record_token`] keeps it current).
+    static HELD_RECORD_TOKENS: RefCell<std::collections::HashMap<[u8; 32], Option<String>>> = RefCell::default();
+}
+
 /// Wait for `tx` to commit; `Err` if it aborted.
 async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
     let (send, recv) = oneshot::channel();
@@ -324,6 +332,18 @@ async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
 /// or removal does this before and after, under the recovery lock, so a tab that read the token in
 /// an earlier hold sees a different one and stops trusting the records it already knows.
 pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<String, JsValue> {
+    let t = crate::perf::start();
+    let bumped = bump_record_token_unmeasured(topic).await;
+    crate::perf::measure("recovery:record-token-bump", t);
+    HELD_RECORD_TOKENS.with(|held| match &bumped {
+        Ok(fresh) => held.borrow_mut().insert(*topic, Some(fresh.clone())),
+        // The put may or may not have committed: read the token again.
+        Err(_) => held.borrow_mut().remove(topic),
+    });
+    bumped
+}
+
+async fn bump_record_token_unmeasured(topic: &[u8; 32]) -> Result<String, JsValue> {
     let fresh = board_key(&generate_secret());
     let tx = transaction(strict_write_transaction).await?;
     tx.object_store(BOARDS)?
@@ -342,8 +362,23 @@ impl Drop for MeasureOnDrop {
 }
 
 impl RecoveryLock {
-    /// Board's text-record token as of this hold (`None` before any record write set one).
+    /// Board's text-record token as of this hold (`None` before any record write set one). Read from
+    /// IndexedDB once per hold: no other tab can change it while this one holds the lock.
     pub(crate) async fn record_token(&self) -> Result<Option<String>, JsValue> {
+        if let Some(token) = HELD_RECORD_TOKENS.with(|held| held.borrow().get(&self.topic).cloned()) {
+            return Ok(token);
+        }
+        #[cfg(test)]
+        RECORD_TOKEN_READS.with(|n| *n.borrow_mut().entry(self.topic).or_default() += 1);
+        let t = crate::perf::start();
+        let token = self.record_token_unmeasured().await;
+        crate::perf::measure("recovery:record-token", t);
+        let token = token?;
+        HELD_RECORD_TOKENS.with(|held| held.borrow_mut().insert(self.topic, token.clone()));
+        Ok(token)
+    }
+
+    async fn record_token_unmeasured(&self) -> Result<Option<String>, JsValue> {
         let tx = transaction(|db| db.transaction_with_str(BOARDS)).await?;
         let request = tx.object_store(BOARDS)?.get(&record_token_key(&self.topic).into())?;
         transaction_done(&tx).await?;
@@ -1416,6 +1451,13 @@ fn checkpoint(_topic: [u8; 32], _path: &str, _barrier: TextBarrier) -> Result<()
 thread_local! {
     static FAIL_NEXT_WRITE: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
     static IDB_ACCESSES: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+    static RECORD_TOKEN_READS: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+/// How many times this tab has read board `topic`'s record token from IndexedDB.
+#[cfg(test)]
+pub(crate) fn record_token_reads(topic: &[u8; 32]) -> usize {
+    RECORD_TOKEN_READS.with(|n| n.borrow().get(topic).copied().unwrap_or(0))
 }
 
 /// How many IndexedDB connections this tab has opened.
@@ -1637,6 +1679,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(database_opens(), opens + 1, "a closed connection is replaced");
+    }
+
+    /// A hold reads the record token from IndexedDB once, and a token write in the hold keeps it
+    /// current (tk_1325ef64). The next hold reads it again: a sibling tab may have changed it.
+    #[wasm_bindgen_test]
+    async fn recovery_web_hold_reads_record_token_once() {
+        let topic = generate_secret();
+        let fresh = with_recovery_lock(topic, move |lock| async move {
+            assert_eq!(lock.record_token().await?, None);
+            let reads = record_token_reads(&topic);
+            assert_eq!(lock.record_token().await?, None);
+            let fresh = bump_record_token(&topic).await?;
+            assert_eq!(lock.record_token().await?.as_deref(), Some(fresh.as_str()));
+            assert_eq!(record_token_reads(&topic), reads, "a hold reads its token once");
+            Ok(fresh)
+        })
+        .await
+        .unwrap();
+        let token = with_recovery_lock(topic, move |lock| async move { lock.record_token().await })
+            .await
+            .unwrap();
+        assert_eq!(token, Some(fresh));
+
+        // Between holds, a sibling tab writes a record (and sets the token).
+        put_as_sibling(&record_token_key(&topic), &"sibling".into()).await.unwrap();
+        let before = record_token_reads(&topic);
+        let token = with_recovery_lock(topic, move |lock| async move { lock.record_token().await })
+            .await
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("sibling"), "a new hold reads the token afresh");
+        assert_eq!(record_token_reads(&topic), before + 1);
     }
 
     #[wasm_bindgen_test]
