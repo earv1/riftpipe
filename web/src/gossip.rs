@@ -251,7 +251,7 @@ use riftpipe_core::onboard::{clean_name, is_canonical_name, AskReannounce, JoinR
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
 use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
-use text_recovery::{DirectHello, MeshText, Publish};
+use text_recovery::{DirectHello, LaneRequest, MeshText, Publish};
 use std::{cell::RefCell, rc::{Rc, Weak}};
 use wasm_bindgen::JsValue;
 use riftpipe_core::sync::SyncMsg;
@@ -1699,6 +1699,103 @@ fn status_json(state: LinkState, peers: usize) -> String {
 /// The status with no active session (`meshStatus()`, and the event on teardown).
 const IDLE_STATUS: &str = r#"{"state":"idle","peers":0}"#;
 
+/// How often the recovery task checks the board's text files while nothing is pending (every second
+/// otherwise). This idle sweep catches a checkout edited outside `produce` and a sibling tab's commit
+/// whose wake was missed.
+const RECOVERY_IDLE_SWEEP_MS: f64 = 30_000.0;
+
+/// The text lane's recovery, off the receive loop: a retry on every recovery wake, every second
+/// while something is pending, else every [`RECOVERY_IDLE_SWEEP_MS`]. Sends on `released` after a
+/// wake or a retry that released a held path, so the loop starts an anti-entropy round.
+fn spawn_recovery(
+    lane: Rc<MeshText>,
+    mut wakes: futures_channel::mpsc::Receiver<()>,
+    released: futures_channel::mpsc::UnboundedSender<()>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut last = js_sys::Date::now();
+        loop {
+            let mut tick = gloo_timers::future::TimeoutFuture::new(1_000).fuse();
+            let woken = futures_util::select! {
+                wake = wakes.next() => match wake {
+                    Some(()) => true,
+                    None => break,
+                },
+                _ = tick => false,
+            };
+            if !lane.session_alive() {
+                break;
+            }
+            let now = js_sys::Date::now();
+            let sweep = now - last >= RECOVERY_IDLE_SWEEP_MS;
+            if !woken && !sweep && !lane.retry_pending() {
+                continue;
+            }
+            if woken || sweep {
+                // A sibling tab from before the record token may have written records without
+                // setting it, so recheck every cached record against OPFS. (A sibling wake has
+                // already forgotten them in the recovery WakeListener, before this loop ran.)
+                crate::opfs::forget_known_records(&lane.topic());
+                last = now;
+            }
+            let changed = lane.clone().retry().await;
+            if (woken || changed) && released.unbounded_send(()).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// The most receive-loop requests [`spawn_lane_worker`] hands to one [`MeshText::process_batch`].
+const LANE_BATCH_MAX: usize = 16;
+
+/// What the receive loop does with a lane request's result.
+enum LaneTag {
+    /// A received data message: its Hello comparisons feed anti-entropy and host catch-up.
+    Message { from: [u8; 32], from_host: bool },
+    /// An anti-entropy Hello (`Publish::Hello`; a failure counts as a loss) or the catch-up for a
+    /// new neighbor (`Publish::Neighbor`).
+    Publication(Publish),
+}
+
+/// The text lane's message processing, off the receive loop: drains queued requests in order,
+/// up to [`LANE_BATCH_MAX`] per [`MeshText::process_batch`], and sends each result back tagged.
+fn spawn_lane_worker(
+    lane: Rc<MeshText>,
+    mut requests: futures_channel::mpsc::UnboundedReceiver<(LaneTag, LaneRequest)>,
+    results: futures_channel::mpsc::UnboundedSender<(LaneTag, Result<Vec<DirectHello>, ()>)>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            if pending.is_empty() {
+                match requests.next().await {
+                    Some(request) => pending.push_back(request),
+                    None => break,
+                }
+            }
+            while pending.len() < LANE_BATCH_MAX {
+                match requests.try_recv() {
+                    Ok(request) => pending.push_back(request),
+                    Err(_) => break,
+                }
+            }
+            if !lane.session_alive() {
+                break;
+            }
+            let (mut tags, batch): (std::collections::VecDeque<_>, Vec<_>) = pending.drain(..).unzip();
+            let (processed, rest) = lane.clone().process_batch(batch).await;
+            for result in processed {
+                let tag = tags.pop_front().expect("a tag per processed request");
+                if results.unbounded_send((tag, result)).is_err() {
+                    return;
+                }
+            }
+            pending.extend(tags.into_iter().zip(rest));
+        }
+    });
+}
+
 fn dispatch_mesh_event(event: &str, detail: &str) {
     if let Some(w) = web_sys::window() {
         let init = web_sys::CustomEventInit::new();
@@ -1793,7 +1890,7 @@ impl GossipTreeSync {
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
         let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths));
-        let (recovery_tx, mut recovery_rx) = futures_channel::mpsc::channel(1);
+        let (recovery_tx, recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -1821,6 +1918,23 @@ impl GossipTreeSync {
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
             lane.clone().retry().await;
+            let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded::<()>();
+            spawn_recovery(lane.clone(), recovery_rx, released_tx);
+            let (lane_tx, lane_rx) = futures_channel::mpsc::unbounded();
+            let (processed_tx, mut processed_rx) = futures_channel::mpsc::unbounded();
+            spawn_lane_worker(lane.clone(), lane_rx, processed_tx);
+            let request = |tag: LaneTag, action: TrustAction, incoming: Option<MeshMsg>, direct: Option<[u8; 32]>, publish: Publish| {
+                let _ = lane_tx.unbounded_send((tag, LaneRequest { action, incoming, direct, publish }));
+            };
+            // Each publication waits in the lane at most once: a second copy queued behind it would
+            // publish the same state again. Cleared when its result comes back.
+            let mut queued_publications: Vec<Publish> = Vec::new();
+            let publish = |queued: &mut Vec<Publish>, publication: Publish| {
+                if !queued.contains(&publication) {
+                    queued.push(publication);
+                    request(LaneTag::Publication(publication), TrustAction::Refresh, None, None, publication);
+                }
+            };
             // Mirror the library's authoritative neighbor set into the shared
             // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
@@ -1866,7 +1980,8 @@ impl GossipTreeSync {
                 Stop,
                 Tick,
                 Ae,
-                Recovery,
+                Released,
+                Processed(Option<(LaneTag, Result<Vec<DirectHello>, ()>)>),
                 Net(Option<bool>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
@@ -1876,21 +1991,52 @@ impl GossipTreeSync {
                     _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
-                    _ = recovery_rx.next() => Wake::Recovery,
+                    _ = released_rx.next() => Wake::Released,
+                    p = processed_rx.next() => Wake::Processed(p),
                     n = net_rx.next() => Wake::Net(n),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
                     Wake::Stop => break,
-                    Wake::Recovery => {
-                        lane.clone().retry().await;
+                    Wake::Released => {
                         ae.on_loss(js_sys::Date::now() as u64);
                         continue;
                     }
+                    Wake::Processed(None) => break,
+                    Wake::Processed(Some((tag, result))) => {
+                        match (tag, result) {
+                            (LaneTag::Message { from_host, .. }, Err(())) => {
+                                if from_host { lane.forget_host_hello(); }
+                                // A batch that can't take the lock drops every message in it.
+                                ae.on_loss(js_sys::Date::now() as u64);
+                            }
+                            (LaneTag::Message { from, from_host }, Ok(hellos)) => {
+                                for hello in hellos {
+                                    let cmp = match hello {
+                                        DirectHello::Writer { comparison, inventory, inventory_blocked } => {
+                                            if from_host {
+                                                lane.remember_host_hello(inventory, comparison.filter(|_| !inventory_blocked));
+                                            }
+                                            comparison
+                                        }
+                                        DirectHello::Reader(cmp) => Some(cmp),
+                                    };
+                                    if let Some(cmp) = cmp {
+                                        ae.on_hello(js_sys::Date::now() as u64, from, cmp);
+                                    }
+                                }
+                            }
+                            (LaneTag::Publication(publication), result) => {
+                                queued_publications.retain(|queued| *queued != publication);
+                                if matches!((publication, result), (Publish::Hello(_), Err(()))) {
+                                    ae.on_loss(js_sys::Date::now() as u64);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     Wake::Tick => {
-                        let released = lane.clone().retry().await;
                         let now = js_sys::Date::now() as u64;
-                        if released { ae.on_loss(now); }
                         let ask = ask_au.borrow_mut().ask_due(now);
                         if let Some(ask) = ask {
                             out.swarm(&ask);
@@ -1945,9 +2091,7 @@ impl GossipTreeSync {
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
                         if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            if lane.clone().process(TrustAction::Refresh, None, None, Publish::Hello(scope)).await.is_err() {
-                                ae.on_loss(now);
-                            }
+                            publish(&mut queued_publications, Publish::Hello(scope));
                         }
                         publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
@@ -2009,29 +2153,12 @@ impl GossipTreeSync {
                                     MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
                                     other => (TrustAction::Refresh, Some(other)),
                                 };
-                                let Ok((_, hellos)) = lane.clone().process(action, other, direct.then_some(from), Publish::None).await else {
-                                    if from_host { lane.forget_host_hello(); }
-                                    continue;
-                                };
-                                for hello in hellos {
-                                    let cmp = match hello {
-                                        DirectHello::Writer { comparison, inventory } => {
-                                            if from_host {
-                                                lane.remember_host_hello(inventory, comparison);
-                                            }
-                                            comparison
-                                        }
-                                        DirectHello::Reader(cmp) => Some(cmp),
-                                    };
-                                    if let Some(cmp) = cmp {
-                                        ae.on_hello(js_sys::Date::now() as u64, from, cmp);
-                                    }
-                                }
+                                request(LaneTag::Message { from, from_host }, action, other, direct.then_some(from), Publish::None);
                             }
                         }
                     }
                     Event::NeighborUp(id) => {
-                        let _ = lane.clone().process(TrustAction::Refresh, None, None, Publish::Neighbor(my_id)).await;
+                        publish(&mut queued_publications, Publish::Neighbor(my_id));
                         ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
                         *nb.borrow_mut() = list.iter().copied().collect();

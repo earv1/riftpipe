@@ -2,15 +2,24 @@
 
 use super::*;
 use crate::{
-    opfs,
+    opfs, perf,
     recovery::{self, SessionRebirths, TextOutcome},
 };
 use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloCmp};
 use std::{cell::Cell, collections::BTreeSet};
 
 pub(super) enum DirectHello {
-    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg },
+    /// `comparison` is against `inventory` less the paths we hold blocked, for anti-entropy:
+    /// one held path must not hide that a neighbour is ahead on the rest. `inventory_blocked`:
+    /// the inventory names a path we hold blocked, so it can't confirm host catch-up.
+    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg, inventory_blocked: bool },
     Reader(HelloCmp),
+}
+
+/// Whether a Hello's inventory names any of `paths`.
+fn hello_names_any(hello: &SyncMsg, paths: &BTreeSet<String>) -> bool {
+    let SyncMsg::Hello { versions, lww_versions } = hello else { return false };
+    versions.iter().map(|(path, _)| path).chain(lww_versions.iter().map(|(path, _)| path)).any(|path| paths.contains(path))
 }
 
 pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
@@ -61,6 +70,8 @@ pub(super) struct MeshText {
     host_hello: RefCell<Option<Rc<SyncMsg>>>,
     catch_up_held: Cell<bool>,
     caught_up: Cell<bool>,
+    /// The last [`MeshText::retry`] left a path held (a durable intent counts).
+    held_after_retry: Cell<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,7 +112,26 @@ impl MeshText {
             host_hello: RefCell::new(None),
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
+            held_after_retry: Cell::new(false),
         }
+    }
+
+    pub(super) fn topic(&self) -> [u8; 32] {
+        self.topic
+    }
+
+    pub(super) fn session_alive(&self) -> bool {
+        self.session.strong_count() != 0
+    }
+
+    /// Whether [`MeshText::retry`] has work beyond the idle sweep: a path held or awaiting a
+    /// compensator, or a host catch-up held by one.
+    pub(super) fn retry_pending(&self) -> bool {
+        let work = self.work.borrow();
+        !work.retry.is_empty()
+            || !work.awaiting_compensator.is_empty()
+            || self.held_after_retry.get()
+            || self.catch_up_held()
     }
 
     fn lease(&self) -> bool {
@@ -119,6 +149,19 @@ impl MeshText {
     }
 
     async fn path_locked(
+        &self,
+        lock: &RecoveryLock,
+        path: &str,
+        input: TextInput,
+        notify: &mut Vec<Delivery>,
+    ) -> Result<PathOutcome, JsValue> {
+        let t = perf::start();
+        let outcome = self.path_locked_untimed(lock, path, input, notify).await;
+        perf::measure("mesh:path", t);
+        outcome
+    }
+
+    async fn path_locked_untimed(
         &self,
         lock: &RecoveryLock,
         path: &str,
@@ -393,21 +436,28 @@ impl MeshText {
         &self,
         lock: &RecoveryLock,
     ) -> Result<BTreeSet<String>, JsValue> {
+        let t = perf::start();
         let mut blocked = self.blocked_locked(lock).await?;
+        let token = lock.record_token().await?;
         for path in self.cached_text_paths() {
-            self.check_cached_path(&path, &mut blocked).await;
+            self.check_cached_path(&path, token.as_deref(), &mut blocked).await;
         }
+        perf::measure("mesh:publication", t);
         Ok(blocked)
     }
 
-    async fn check_cached_path(&self, path: &str, blocked: &mut BTreeSet<String>) {
+    /// Hold `path` back from publication unless its cached record is the canonical one. `token` is
+    /// the board's record token read in this hold (see [`opfs::read_record_known`]).
+    async fn check_cached_path(&self, path: &str, token: Option<&str>, blocked: &mut BTreeSet<String>) {
         if blocked.contains(path) {
             return;
         }
         let Some(cached) = self.sy.borrow().durable(path) else {
             return;
         };
-        let canonical = opfs::read_record_checked(&self.topic, path).await;
+        let t = perf::start();
+        let canonical = opfs::read_record_known(&self.topic, path, token).await;
+        perf::measure("mesh:check-path", t);
         if !matches!(canonical, Lookup::Found(record) if record == cached) {
             self.work.borrow_mut().retry.insert(path.to_owned());
             blocked.insert(path.to_owned());
@@ -423,7 +473,8 @@ impl MeshText {
             SyncMsg::Hello { .. } => self.checked_publication_locked(lock).await,
             SyncMsg::Resync { path } if is_text_path(path) => {
                 let mut blocked = self.blocked_locked(lock).await?;
-                self.check_cached_path(path, &mut blocked).await;
+                let token = lock.record_token().await?;
+                self.check_cached_path(path, token.as_deref(), &mut blocked).await;
                 Ok(blocked)
             }
             _ => self.blocked_locked(lock).await,
@@ -474,15 +525,21 @@ impl MeshText {
                 }
             } else {
                 let paths = self.checked_reply_locked(lock, &msg).await?;
-                if let (Some(_), SyncMsg::Hello { versions, lww_versions }) = (direct, &msg) {
-                    let comparison = paths.is_empty().then(|| self.sy.borrow().compare_hello(&msg)).flatten();
-                    let inventory = SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() };
-                    comparisons.push(DirectHello::Writer { comparison, inventory });
-                }
+                let inventory = match (direct, &msg) {
+                    (Some(_), SyncMsg::Hello { versions, lww_versions }) => {
+                        Some(SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() })
+                    }
+                    _ => None,
+                };
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
                 };
+                if let Some(inventory) = inventory {
+                    let comparison = self.sy.borrow().compare_hello_excluding(&msg, blocked);
+                    let inventory_blocked = hello_names_any(&inventory, &paths);
+                    comparisons.push(DirectHello::Writer { comparison, inventory, inventory_blocked });
+                }
                 self.receive(msg, &blocked, notify);
             }
         }
@@ -495,8 +552,8 @@ impl MeshText {
             comparisons.extend(
                 self.sy
                     .borrow()
-                    .compare_hello(&msg)
-                    .filter(|_| direct.is_some() && paths.is_empty())
+                    .compare_hello_excluding(&msg, blocked)
+                    .filter(|_| direct.is_some())
                     .and_then(|c| c.from_reader(defer))
                     .map(DirectHello::Reader),
             );
@@ -580,9 +637,9 @@ impl MeshText {
             if !self.is_current_host_hello(&inventory) || self.caught_up() {
                 return Ok(CatchUp::Pending);
             }
-            // Never confirm from a filtered Hello. Retain the last admitted host inventory
-            // only to compare it again under the publication gate once recovery releases it.
-            if !self.checked_publication_locked(&lock).await?.is_empty() {
+            // Never confirm from a filtered Hello: while the inventory names a held path, retain it
+            // only to compare it again under the publication gate once recovery releases that path.
+            if hello_names_any(&inventory, &self.checked_publication_locked(&lock).await?) {
                 return Ok(CatchUp::Held);
             }
             if !self.is_current_host_hello(&inventory) {
@@ -603,6 +660,73 @@ impl MeshText {
         .unwrap_or(CatchUp::Held)
     }
 
+    /// One message, trust action or publication under the held lock. `action: None` skips the trust
+    /// update: an earlier request in the same lock hold already refreshed trust, and no other tab
+    /// can change it until the lock is released.
+    async fn process_locked(
+        &self,
+        lock: &RecoveryLock,
+        action: Option<TrustAction>,
+        incoming: Option<MeshMsg>,
+        direct: Option<[u8; 32]>,
+        publish: Publish,
+        notify: &mut Vec<Delivery>,
+    ) -> Result<(bool, Vec<DirectHello>), JsValue> {
+        let (ok, mut acc) = match action {
+            Some(action) => {
+                let t = perf::start();
+                let updated =
+                    update_trust_locked(lock, self.topic, &self.au, &self.sy, action, &self.session)
+                        .await?;
+                perf::measure("mesh:trust", t);
+                updated
+            }
+            None => (false, Accepted::default()),
+        };
+        if self.session.strong_count() == 0 {
+            return Ok((false, Vec::new()));
+        }
+        if let Some(incoming) = incoming {
+            acc.merge(self.au.borrow_mut().accept(incoming));
+        }
+        let t = perf::start();
+        let applied = self.apply_locked(lock, acc, direct, notify).await;
+        perf::measure("mesh:apply", t);
+        let comparisons = match applied {
+            Ok(cmp) => cmp,
+            Err(e) if ok => {
+                warn(&e);
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
+        if matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
+            let paths = self.checked_publication_locked(lock).await?;
+            let blocked = |p: &str| paths.contains(p);
+            match publish {
+                Publish::Neighbor(id) => {
+                    for (scope, key, message) in
+                        neighbor_up_catchup(&self.au.borrow(), &self.sy.borrow(), id, blocked)
+                    {
+                        self.out.push(scope, key, &message);
+                    }
+                }
+                Publish::Hello(scope) => self.sign(scope, self.sy.borrow().hello(), &blocked),
+                _ => unreachable!(),
+            }
+        }
+        Ok((ok, comparisons))
+    }
+
+    /// After a lock hold that processed requests: claim, deliver, and tell sibling tabs.
+    fn after_processed(&self, notify: Vec<Delivery>, changed: bool) {
+        mark_claimed_if_due(&self.au, self.topic);
+        self.notify(notify);
+        if changed {
+            recovery::wake_siblings(self.topic);
+        }
+    }
+
     pub(super) async fn process(
         self: Rc<Self>,
         action: TrustAction,
@@ -610,67 +734,85 @@ impl MeshText {
         direct: Option<[u8; 32]>,
         publish: Publish,
     ) -> Result<(bool, Vec<DirectHello>), JsValue> {
+        let called = perf::start();
         let this = self.clone();
-        let (ok, comparisons, notify, changed) =
-            with_recovery_lock(self.topic, move |lock| async move {
-                let (ok, mut acc) = update_trust_locked(
-                    &lock,
-                    this.topic,
-                    &this.au,
-                    &this.sy,
-                    action,
-                    &this.session,
-                )
+        let (processed, notify, changed) = with_recovery_lock(self.topic, move |lock| async move {
+            perf::measure("mesh:lock-wait", called);
+            let mut notify = Vec::new();
+            let prev = this.sy.borrow().generation();
+            let processed = this
+                .process_locked(&lock, Some(action), incoming, direct, publish, &mut notify)
                 .await?;
-                if this.session.strong_count() == 0 {
-                    return Ok((false, Vec::new(), Vec::new(), false));
-                }
-                if let Some(incoming) = incoming {
-                    acc.merge(this.au.borrow_mut().accept(incoming));
-                }
-                let mut notify = Vec::new();
-                let prev = this.sy.borrow().generation();
-                let comparisons = match this.apply_locked(&lock, acc, direct, &mut notify).await {
-                    Ok(cmp) => cmp,
-                    Err(e) if ok => {
-                        warn(&e);
-                        Vec::new()
-                    }
-                    Err(e) => return Err(e),
+            let changed = this.sy.borrow().generation() != prev;
+            Ok((processed, notify, changed))
+        })
+        .await?;
+        perf::measure("mesh:process", called);
+        self.after_processed(notify, changed);
+        Ok(processed)
+    }
+
+    /// The receive loop's requests in order, in one lock hold with one trust refresh, until the
+    /// hold has lasted [`LANE_HOLD_BUDGET_MS`] or an app read in this tab is waiting for the lock
+    /// (at least one request runs). Each result is the Hello
+    /// comparisons its message produced, or `Err` where it was dropped; the requests not reached
+    /// come back unprocessed, in order.
+    pub(super) async fn process_batch(
+        self: Rc<Self>,
+        requests: Vec<LaneRequest>,
+    ) -> (Vec<Result<Vec<DirectHello>, ()>>, Vec<LaneRequest>) {
+        let called = perf::start();
+        let count = requests.len();
+        let this = self.clone();
+        let result = with_recovery_lock(self.topic, move |lock| async move {
+            perf::measure("mesh:lock-wait", called);
+            let held = js_sys::Date::now();
+            let mut notify = Vec::new();
+            let prev = this.sy.borrow().generation();
+            let mut results = Vec::with_capacity(requests.len());
+            let mut refreshed = false;
+            let mut requests = requests.into_iter();
+            while let Some(request) = requests.next() {
+                let action = match request.action {
+                    TrustAction::Refresh if refreshed => None,
+                    action => Some(action),
                 };
-                if matches!(publish, Publish::Hello(_) | Publish::Neighbor(_)) {
-                    let paths = this.checked_publication_locked(&lock).await?;
-                    let blocked = |p: &str| paths.contains(p);
-                    match publish {
-                        Publish::Neighbor(id) => {
-                            for (scope, key, message) in neighbor_up_catchup(
-                                &this.au.borrow(),
-                                &this.sy.borrow(),
-                                id,
-                                blocked,
-                            ) {
-                                this.out.push(scope, key, &message);
-                            }
-                        }
-                        Publish::Hello(scope) => {
-                            this.sign(scope, this.sy.borrow().hello(), &blocked)
-                        }
-                        _ => unreachable!(),
-                    }
+                let processed = this
+                    .process_locked(&lock, action, request.incoming, request.direct, request.publish, &mut notify)
+                    .await;
+                refreshed |= processed.is_ok();
+                results.push(processed.map(|(_, comparisons)| comparisons).map_err(|e| warn(&e)));
+                if js_sys::Date::now() - held >= LANE_HOLD_BUDGET_MS
+                    || recovery::app_read_waiting(&this.topic)
+                {
+                    break;
                 }
-                let changed = this.sy.borrow().generation() != prev;
-                Ok((ok, comparisons, notify, changed))
-            })
-            .await?;
-        mark_claimed_if_due(&self.au, self.topic);
-        self.notify(notify);
-        if changed {
-            recovery::wake_siblings(self.topic);
+            }
+            let changed = this.sy.borrow().generation() != prev;
+            Ok((results, requests.collect::<Vec<_>>(), notify, changed))
+        })
+        .await;
+        perf::measure("mesh:process-batch", called);
+        match result {
+            Ok((results, rest, notify, changed)) => {
+                self.after_processed(notify, changed);
+                (results, rest)
+            }
+            Err(e) => {
+                warn(&e);
+                ((0..count).map(|_| Err(())).collect(), Vec::new())
+            }
         }
-        Ok((ok, comparisons))
     }
 
     pub(super) async fn retry(self: Rc<Self>) -> bool {
+        let t = perf::start();
+        let changed = self.clone().retry_untimed().await;
+        perf::measure("mesh:retry", t);
+        changed
+    }
+
+    async fn retry_untimed(self: Rc<Self>) -> bool {
         if self.session.strong_count() == 0 {
             return false;
         }
@@ -683,9 +825,11 @@ impl MeshText {
                 BTreeSet::new()
             });
         let this = self.clone();
+        let called = perf::start();
         let result = with_recovery_lock(self.topic, move |lock| async move {
+            perf::measure("mesh:retry-lock-wait", called);
             if this.session.strong_count() == 0 {
-                return Ok((Vec::new(), false, true));
+                return Ok((Vec::new(), false, true, true));
             }
             let (_, acc) = update_trust_locked(
                 &lock,
@@ -722,14 +866,24 @@ impl MeshText {
                     warn(&e);
                 }
                 this.work.borrow_mut().cursor = Some(path.clone());
+                // The cursor resumes from here next round; a waiting app read goes first.
+                if recovery::app_read_waiting(&this.topic) {
+                    break;
+                }
             }
             let remaining = this.blocked_locked(&lock).await?;
             let released = blocked.difference(&remaining).next().is_some();
-            Ok((notify, released || this.sy.borrow().generation() != prev, !remaining.is_empty()))
+            // Host catch-up waits only for held paths the host's inventory names.
+            let held = match this.host_hello.borrow().as_deref() {
+                Some(inventory) => hello_names_any(inventory, &remaining),
+                None => !remaining.is_empty(),
+            };
+            Ok((notify, released || this.sy.borrow().generation() != prev, held, !remaining.is_empty()))
         })
         .await;
         match result {
-            Ok((notify, changed, held)) => {
+            Ok((notify, changed, held, any_held)) => {
+                self.held_after_retry.set(any_held);
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
                 if !held && !self.caught_up() && (changed || self.catch_up_held()) {
@@ -747,10 +901,24 @@ impl MeshText {
             }
             Err(e) => {
                 warn(&e);
+                // Unknown: try again on the next tick rather than at the idle sweep.
+                self.held_after_retry.set(true);
                 false
             }
         }
     }
+}
+
+/// How long [`MeshText::process_batch`] keeps the recovery lock before it hands the rest back, so
+/// the app's reads (which take the same lock) wait for at most about this long behind the lane.
+const LANE_HOLD_BUDGET_MS: f64 = 250.0;
+
+/// A receive-loop request for [`MeshText::process_batch`]: as the arguments of [`MeshText::process`].
+pub(super) struct LaneRequest {
+    pub(super) action: TrustAction,
+    pub(super) incoming: Option<MeshMsg>,
+    pub(super) direct: Option<[u8; 32]>,
+    pub(super) publish: Publish,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1058,6 +1226,120 @@ mod tests {
             .drain()
             .into_iter()
             .all(|m| !matches!(m, SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. })));
+    }
+
+    /// A batch lands its messages in order under one lock hold, and a direct Hello in it still
+    /// yields its comparison.
+    #[wasm_bindgen_test]
+    async fn recovery_web_batch_lands_messages_in_order() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let mut teammate = Syncer::new("teammate");
+        teammate.local_text(CARD, "one\n").unwrap();
+        let first = delta(&teammate);
+        teammate.local_text(CARD, "one\ntwo\n").unwrap();
+        let second = delta(&teammate);
+        let request = |message: SyncMsg| LaneRequest {
+            action: TrustAction::Refresh,
+            incoming: Some(MeshMsg::Sync(message)),
+            direct: Some([19; 32]),
+            publish: Publish::None,
+        };
+        let mut requests = vec![request(first), request(second), request(teammate.hello())];
+        let mut results = Vec::new();
+        while !requests.is_empty() {
+            let (processed, rest) = tab.lane.clone().process_batch(requests).await;
+            assert!(!processed.is_empty(), "a hold processes at least one request");
+            results.extend(processed);
+            requests = rest;
+        }
+        assert_eq!(results.len(), 3);
+        assert!(results[..2].iter().all(|r| matches!(r, Ok(hellos) if hellos.is_empty())));
+        assert!(matches!(
+            results[2].as_deref(),
+            Ok([DirectHello::Writer { comparison: Some(_), inventory_blocked: false, .. }])
+        ));
+        assert_eq!(
+            opfs::read_text_path_checked(&topic, CARD).await,
+            Lookup::Found("one\ntwo\n".to_owned())
+        );
+    }
+
+    /// An older build writes records without setting the record token, then wakes its siblings.
+    /// Until the wake, a known record still answers (the deploy window); after it, OPFS does.
+    #[wasm_bindgen_test]
+    async fn recovery_web_wake_forgets_records_an_older_build_wrote() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let mut cache = Syncer::new(device_gossip_agent(&key));
+        cache.local_text(CARD, "mine\n").unwrap();
+        let mine = cache.durable(CARD).unwrap();
+        let mut sibling = Syncer::new("sibling");
+        sibling.local_text(CARD, "theirs\n").unwrap();
+        let theirs = sibling.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &mine).await?;
+            opfs::write_text_path_checked(&topic, CARD, "mine\n").await
+        })
+        .await
+        .unwrap();
+        let tab = Tab::new(topic, key, cache);
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(tab.drain().iter().any(contains_card), "the canonical record publishes");
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_as_older_build(&topic, &theirs).await
+        })
+        .await
+        .unwrap();
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(tab.drain().iter().any(contains_card), "no token change and no wake yet: the known record answers");
+        let (send, wake) = futures_channel::oneshot::channel();
+        let mut send = Some(send);
+        let _listener = recovery::WakeListener::new(topic, move || {
+            if let Some(send) = send.take() {
+                let _ = send.send(());
+            }
+        })
+        .unwrap();
+        recovery::wake_siblings(topic);
+        wake.await.unwrap();
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert!(
+            !tab.drain().iter().any(contains_card),
+            "after the wake the check reads OPFS and holds the superseded record back"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_batch_yields_to_a_waiting_app_read() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let mut teammate = Syncer::new("teammate");
+        let mut requests = Vec::new();
+        for n in 1..=4 {
+            teammate.local_text(CARD, &"line\n".repeat(n)).unwrap();
+            requests.push(LaneRequest {
+                action: TrustAction::Refresh,
+                incoming: Some(MeshMsg::Sync(delta(&teammate))),
+                direct: Some([19; 32]),
+                publish: Publish::None,
+            });
+        }
+        // `join` polls the lane first, so it requests the lock first; the read queues behind it.
+        let lane = tab.lane.clone();
+        let lane = async move {
+            let (processed, rest) = lane.process_batch(requests).await;
+            (processed.len(), rest.len())
+        };
+        let read = recovery::read_fenced_text(topic, CARD.to_owned());
+        let ((processed, rest), text) = futures_util::future::join(lane, read).await;
+        assert_eq!((processed, rest), (1, 3), "the batch hands the lock over after one request");
+        assert_eq!(text.as_deref(), Some("line\n"), "the read sees only what the lane landed");
+        assert!(!recovery::app_read_waiting(&topic));
     }
 
     #[wasm_bindgen_test]
@@ -1768,7 +2050,7 @@ mod tests {
         let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
         tab.hold_lease().await;
         let mut hellos = writer_hello(tab.lane.clone()).await;
-        let Some(DirectHello::Writer { comparison: Some(_), inventory }) = hellos.pop() else {
+        let Some(DirectHello::Writer { comparison: Some(_), inventory, inventory_blocked: false }) = hellos.pop() else {
             panic!("a committed checkout can confirm the direct host digest");
         };
         let inventory = Rc::new(inventory);
@@ -1782,8 +2064,8 @@ mod tests {
             "the old comparison cannot confirm while the path is held");
 
         let mut hellos = writer_hello(tab.lane.clone()).await;
-        let Some(DirectHello::Writer { comparison: None, inventory }) = hellos.pop() else {
-            panic!("a held path must prevent host comparison");
+        let Some(DirectHello::Writer { inventory, inventory_blocked: true, .. }) = hellos.pop() else {
+            panic!("a held path the host inventory names must hold host catch-up");
         };
         assert!(inventory.path().is_none() && contains_card(&inventory), "retain the unfiltered host inventory");
         tab.lane.remember_host_hello(inventory, None);
@@ -1803,6 +2085,68 @@ mod tests {
         assert!(tab.lane.caught_up() && !tab.lane.catch_up_held(),
             "a released path must not wait for another host Hello");
     }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_unrelated_blocked_path_keeps_anti_entropy() {
+        const OTHER: &str = "other.md";
+        let (topic, seed, cache, incoming) = fixture(true, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
+        tab.event(Some(incoming), Publish::None).await;
+        let lane = tab.lane.clone();
+        assert!(with_recovery_lock(topic, move |lock| async move {
+            Ok(lane.blocked_locked(&lock).await?.contains(CARD))
+        }).await.unwrap(), "the card must be held for this test");
+
+        let mut neighbour = Syncer::new("neighbour");
+        neighbour.local_text(OTHER, "theirs\n").unwrap();
+        assert!(!contains_card(&neighbour.hello()));
+        let lane = tab.lane.clone();
+        let hellos = with_recovery_lock(topic, move |lock| async move {
+            let acc = Accepted { apply: vec![neighbour.hello()], read_only: vec![neighbour.hello()], ..Default::default() };
+            lane.apply_locked(&lock, acc, Some([22; 32]), &mut Vec::new()).await
+        }).await.unwrap();
+        let [DirectHello::Writer { comparison: Some(writer), inventory_blocked: false, .. }, DirectHello::Reader(_)] =
+            hellos.as_slice()
+        else {
+            panic!("a held card must not suppress comparing a Hello that doesn't name it");
+        };
+        assert!(writer.they_ahead, "anti-entropy must learn the neighbour is ahead on {OTHER}");
+
+        let inventory = Rc::new(SyncMsg::Hello { versions: Vec::new(), lww_versions: Vec::new() });
+        let generation = tab.lane.sy.borrow().generation();
+        tab.lane.host_hello.replace(Some(inventory.clone()));
+        assert_eq!(tab.lane.clone().confirm_host_catch_up(inventory, generation).await, CatchUp::Confirmed,
+            "a held path the host inventory doesn't name must not hold host catch-up");
+    }
+    /// A neighbour in sync on everything, held card included: the held card is left out of the
+    /// comparison on both sides, so it is consistent rather than "we're ahead".
+    #[wasm_bindgen_test]
+    async fn recovery_web_held_path_named_by_a_neighbour_is_not_ahead() {
+        let (topic, seed, cache, incoming) = fixture(true, false).await;
+        let mut tab = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        tab.hold_lease().await;
+        inject_recovery_io(topic, CARD, RecoveryIo::WriteRecord);
+        tab.event(Some(incoming), Publish::None).await;
+        let lane = tab.lane.clone();
+        assert!(with_recovery_lock(topic, move |lock| async move {
+            Ok(lane.blocked_locked(&lock).await?.contains(CARD))
+        }).await.unwrap(), "the card must be held for this test");
+
+        let neighbour = tab.lane.sy.borrow().hello();
+        assert!(contains_card(&neighbour), "the neighbour's Hello names the held card");
+        let lane = tab.lane.clone();
+        let hellos = with_recovery_lock(topic, move |lock| async move {
+            let acc = Accepted { apply: vec![neighbour], ..Default::default() };
+            lane.apply_locked(&lock, acc, Some([22; 32]), &mut Vec::new()).await
+        }).await.unwrap();
+        let [DirectHello::Writer { comparison: Some(writer), .. }] = hellos.as_slice() else {
+            panic!("a direct writer Hello is compared");
+        };
+        assert!(writer.consistent(), "a held path must not read as us being ahead: {writer:?}");
+    }
+
     #[wasm_bindgen_test]
     async fn recovery_web_equal_bytes_wait_for_ops() {
         let (topic, seed, cache, incoming) = fixture(true, false).await;

@@ -30,6 +30,8 @@ pub mod iroh_link;
 /// OPFS file-tree helpers — local, serverless persistence.
 pub mod opfs;
 mod recovery;
+/// Opt-in User Timing for the mesh's recovery work.
+mod perf;
 /// The browser WebAuthn ceremony for passkey device-linking (passkeySupported/claimWithPasskey/linkWithPasskey).
 pub mod passkey;
 /// Board rendezvous record for browser peers (`setDiscovery`) — find peers with no n0 DNS.

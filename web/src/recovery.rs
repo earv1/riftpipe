@@ -36,6 +36,43 @@ fn lock_name(topic: &[u8; 32]) -> String {
 
 pub(crate) struct RecoveryLock {
     topic: [u8; 32],
+    /// What this hold has already read from IndexedDB. Every write to the recovery store runs
+    /// under this cross-tab lock, so nothing else can change the store while the lock is held.
+    held: RefCell<HeldStore>,
+}
+
+#[derive(Default)]
+struct HeldStore {
+    db: Option<Rc<Database>>,
+    /// The ledger for one device as of this hold's last read or committed write (`None` when absent).
+    state: Option<(DeviceId, Option<RecoveryState>)>,
+}
+
+impl RecoveryLock {
+    fn new(topic: [u8; 32]) -> Self {
+        Self {
+            topic,
+            held: RefCell::default(),
+        }
+    }
+
+    async fn database(&self) -> Result<Rc<Database>, JsValue> {
+        if let Some(db) = self.held.borrow().db.clone() {
+            return Ok(db);
+        }
+        let t = crate::perf::start();
+        let db = Rc::new(open_database().await?);
+        crate::perf::measure("recovery:idb-open", t);
+        self.held.borrow_mut().db = Some(db.clone());
+        Ok(db)
+    }
+
+    fn held_state(&self, device: DeviceId) -> Option<Option<RecoveryState>> {
+        match &self.held.borrow().state {
+            Some((held, state)) if *held == device => Some(state.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// The callback returns the operation's promise itself, not a signal that the lock was acquired.
@@ -70,7 +107,7 @@ where
                 if lock.is_null() || lock.is_undefined() {
                     return Err(error("recovery lock was not granted"));
                 }
-                result.replace(Some(f(RecoveryLock { topic }).await?));
+                result.replace(Some(f(RecoveryLock::new(topic)).await?));
                 Ok(JsValue::UNDEFINED)
             })
         }
@@ -176,8 +213,80 @@ fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue>
     Ok(tx)
 }
 
+/// The recovery store's key for board `topic`'s text-record token (never a hex board key).
+fn record_token_key(topic: &[u8; 32]) -> String {
+    format!("record-token-{}", board_key(topic))
+}
+
+/// Wait for `tx` to commit; `Err` if it aborted.
+async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
+    let (send, recv) = oneshot::channel();
+    let send = Rc::new(RefCell::new(Some(send)));
+    let complete = Closure::once({
+        let send = send.clone();
+        move || {
+            if let Some(send) = send.borrow_mut().take() {
+                let _ = send.send(true);
+            }
+        }
+    });
+    let abort = Closure::once(move || {
+        if let Some(send) = send.borrow_mut().take() {
+            let _ = send.send(false);
+        }
+    });
+    tx.set_oncomplete(Some(complete.as_ref().unchecked_ref()));
+    tx.set_onabort(Some(abort.as_ref().unchecked_ref()));
+    let committed = recv.await;
+    tx.set_oncomplete(None);
+    tx.set_onabort(None);
+    if committed.ok() == Some(true) {
+        Ok(())
+    } else {
+        Err(tx
+            .error()
+            .map(JsValue::from)
+            .unwrap_or_else(|| error("record token transaction aborted")))
+    }
+}
+
+/// Set board `topic`'s text-record token to a fresh value and return it. Every text-record write
+/// or removal does this before and after, under the recovery lock, so a tab that read the token in
+/// an earlier hold sees a different one and stops trusting the records it already knows.
+pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<String, JsValue> {
+    let db = open_database().await?;
+    let fresh = board_key(&generate_secret());
+    let tx = strict_write_transaction(&db.0)?;
+    tx.object_store(BOARDS)?
+        .put_with_key(&JsValue::from_str(&fresh), &record_token_key(topic).into())?;
+    transaction_done(&tx).await?;
+    Ok(fresh)
+}
+
+/// Records `performance.measure(name)` from `start` when dropped (every exit of a scope).
+struct MeasureOnDrop(&'static str, Option<f64>);
+
+impl Drop for MeasureOnDrop {
+    fn drop(&mut self) {
+        crate::perf::measure(self.0, self.1);
+    }
+}
+
 impl RecoveryLock {
+    /// Board's text-record token as of this hold (`None` before any record write set one).
+    pub(crate) async fn record_token(&self) -> Result<Option<String>, JsValue> {
+        let db = self.database().await?;
+        let tx = db.0.transaction_with_str(BOARDS)?;
+        let request = tx.object_store(BOARDS)?.get(&record_token_key(&self.topic).into())?;
+        transaction_done(&tx).await?;
+        Ok(request.result()?.as_string())
+    }
+
     pub(crate) async fn load(&self, device: DeviceId) -> Lookup<RecoveryState> {
+        if let Some(state) = self.held_state(device) {
+            crate::perf::measure("recovery:held-read", crate::perf::start());
+            return state.map_or(Lookup::Missing, Lookup::Found);
+        }
         match self.access(device, false, |state| Ok((state, ()))).await {
             Ok((Some(state), ())) => Lookup::Found(state),
             Ok((None, ())) => Lookup::Missing,
@@ -209,7 +318,27 @@ impl RecoveryLock {
         change: impl FnOnce(Option<RecoveryState>) -> Result<(Option<RecoveryState>, T), JsValue>
             + 'static,
     ) -> Result<(Option<RecoveryState>, T), JsValue> {
-        let db = open_database().await?;
+        #[cfg(test)]
+        IDB_ACCESSES.with(|n| *n.borrow_mut().entry(self.topic).or_default() += 1);
+        let t = crate::perf::start();
+        let accessed = self.access_unmeasured(device, write, change).await;
+        crate::perf::measure(if write { "recovery:idb-write" } else { "recovery:idb-read" }, t);
+        // A write that returns no state put nothing, and its closure consumed what it read.
+        self.held.borrow_mut().state = match &accessed {
+            Ok((state, _)) if !write || state.is_some() => Some((device, state.clone())),
+            _ => None,
+        };
+        accessed
+    }
+
+    async fn access_unmeasured<T: 'static>(
+        &self,
+        device: DeviceId,
+        write: bool,
+        change: impl FnOnce(Option<RecoveryState>) -> Result<(Option<RecoveryState>, T), JsValue>
+            + 'static,
+    ) -> Result<(Option<RecoveryState>, T), JsValue> {
+        let db = self.database().await?;
         let tx = if write {
             strict_write_transaction(&db.0)?
         } else {
@@ -239,11 +368,13 @@ impl RecoveryLock {
                                 .map_err(|e| error(&e))?,
                         )
                     };
-                    let output = change(old)?;
+                    let mut output = change(old)?;
                     if let (true, Some(state)) = (write, output.0.as_ref()) {
                         let bytes = state.encode();
-                        RecoveryState::decode(&bytes, &topic, &device).map_err(|e| error(&e))?;
+                        let stored =
+                            RecoveryState::decode(&bytes, &topic, &device).map_err(|e| error(&e))?;
                         store.put_with_key(&Uint8Array::from(bytes.as_slice()), &key)?;
+                        output.0 = Some(stored);
                     }
                     Ok(output)
                 })();
@@ -713,6 +844,7 @@ impl RecoveryLock {
         rebirths: &SessionRebirths,
     ) -> Result<Option<TextOutcome>, JsValue> {
         for _ in 0..16 {
+            let step = crate::perf::start();
             let state = self.load_or_new(device).await?;
             let Some(intent) = state.text_intents().get(path) else {
                 return Ok(None);
@@ -756,6 +888,18 @@ impl RecoveryLock {
                 );
             }
             let path_owned = path.to_owned();
+            crate::perf::measure("recovery:effect-inputs", step);
+            let step = crate::perf::start();
+            let span = match &effect {
+                TextEffect::Stage => "recovery:effect:stage",
+                TextEffect::WriteRecord => "recovery:effect:write-record",
+                TextEffect::MarkReady(_) => "recovery:effect:mark-ready",
+                TextEffect::Project => "recovery:effect:project",
+                TextEffect::MarkVisible => "recovery:effect:mark-visible",
+                TextEffect::Finish => "recovery:effect:finish",
+                _ => "recovery:effect:other",
+            };
+            let _measure = MeasureOnDrop(span, step);
             match effect {
                 TextEffect::Stage => {
                     let observed = match checked_before {
@@ -988,11 +1132,49 @@ impl RecoveryLock {
     }
 }
 
+thread_local! {
+    static APP_READS_WAITING: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+/// Whether an app read in this tab is waiting for `topic`'s recovery lock. Lane work checks this
+/// between requests and releases the lock, so the read (queued first) gets it next.
+pub(crate) fn app_read_waiting(topic: &[u8; 32]) -> bool {
+    APP_READS_WAITING.with(|waiting| waiting.borrow().get(topic).is_some_and(|n| *n > 0))
+}
+
+/// Counts one app read as waiting for the recovery lock until it is dropped.
+struct WaitingAppRead([u8; 32]);
+
+impl WaitingAppRead {
+    fn new(topic: [u8; 32]) -> Self {
+        APP_READS_WAITING.with(|waiting| *waiting.borrow_mut().entry(topic).or_default() += 1);
+        Self(topic)
+    }
+}
+
+impl Drop for WaitingAppRead {
+    fn drop(&mut self) {
+        APP_READS_WAITING.with(|waiting| {
+            let mut waiting = waiting.borrow_mut();
+            if let Some(n) = waiting.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    waiting.remove(&self.0);
+                }
+            }
+        });
+    }
+}
+
 pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<String> {
     let device = crate::tree_sync::load_or_create_device().id();
+    // Dropped once the read holds the lock, or when the lock request fails without running it.
+    let waiting = Rc::new(RefCell::new(Some(WaitingAppRead::new(topic))));
     let fenced = with_recovery_lock(topic, {
         let path = path.clone();
+        let waiting = waiting.clone();
         move |lock| async move {
+            waiting.borrow_mut().take();
             match lock.load_or_new(device).await {
                 Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
                 Err(e) => {
@@ -1009,6 +1191,7 @@ pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<St
         }
     })
     .await;
+    waiting.borrow_mut().take();
     match fenced {
         Ok(Some(Ok(text))) => text,
         Ok(Some(Err(e))) => {
@@ -1042,9 +1225,14 @@ pub(crate) struct WakeListener {
 }
 
 impl WakeListener {
+    /// Calls `wake` on each sibling wake for `topic`, after forgetting this tab's known text records
+    /// at once: the waking tab may be an older build that wrote records without bumping the token.
     pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
         let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
-        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| wake());
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| {
+            opfs::forget_known_records(&topic);
+            wake()
+        });
         channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
         Some(Self {
             channel,
@@ -1118,6 +1306,7 @@ fn checkpoint(_topic: [u8; 32], _path: &str, _barrier: TextBarrier) -> Result<()
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_WRITE: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
+    static IDB_ACCESSES: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -1186,6 +1375,45 @@ mod tests {
             }),
             "sibling must be queued while the recovery operation holds the lock"
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_hold_rereads_from_its_own_view() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let seed = key.seed();
+        let device = key.id();
+        let a = DeviceKey::generate().id();
+        let b = DeviceKey::generate().id();
+        let accesses = move || IDB_ACCESSES.with(|n| n.borrow().get(&topic).copied().unwrap_or(0));
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(matches!(lock.load(device).await, Lookup::Missing));
+            let before = accesses();
+            assert!(matches!(lock.load(device).await, Lookup::Missing));
+            lock.update(device, move |s| append_cut(s, &key, a, 1)).await?;
+            let after_write = accesses();
+            let Lookup::Found(s) = lock.load(device).await else { panic!("lost the committed write") };
+            assert!(s.cuts().contains_key(&a));
+            assert_eq!(accesses(), after_write, "a re-read in the same hold must not reopen IndexedDB");
+            assert_eq!(after_write, before + 1, "only the write touched IndexedDB");
+            abort_next_write(topic);
+            let key = DeviceKey::from_seed(&seed);
+            assert!(lock.update(device, move |s| append_cut(s, &key, b, 2)).await.is_err());
+            let Lookup::Found(s) = lock.load(device).await else { panic!("abort lost the earlier write") };
+            assert!(s.cuts().contains_key(&a) && !s.cuts().contains_key(&b), "an aborted write must not be held");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        with_recovery_lock(topic, move |lock| async move {
+            let before = accesses();
+            let Lookup::Found(s) = lock.load(device).await else { panic!("next hold lost the write") };
+            assert!(s.cuts().contains_key(&a));
+            assert_eq!(accesses(), before + 1, "a new hold reads IndexedDB afresh");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[wasm_bindgen_test]
