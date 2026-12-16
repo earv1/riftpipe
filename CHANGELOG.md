@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-16
+
 ### Changed
 - Browser: a link-joined device's claim wait (0.1.6) also ends once the session has caught up with any member that
   holds the board's full auth log, not only the link's host, so a board whose host is gone for good can still be
