@@ -1,74 +1,87 @@
-# Knock: request access from a board link
+# Expiring invite links
 
-**Status:** built behind riftboard's board links (riftpipe card `tk_8ee4d876`). The threat model is in
-[`SECURITY.md`](../../SECURITY.md) → *Knock*.
+**Status:** built (riftpipe card `tk_8ee4d876`). The threat model is in
+[`SECURITY.md`](../../SECURITY.md) → *Expiring invite links*.
 
 ## What it does
 
-It works like Google Docs. Anyone who opens a board link on a device that doesn't have the board can press
-**Request access**. Every owner device that has the board open shows "*name* wants access", with the
-request's safety code and Approve / Deny. The requester's page shows the same code. Approve sends the invite
-back, sealed to the requester's device key, and the requester's page opens the board ("Approved by *device*").
+Every way of sharing a board from riftboard gives an **invite link**: the Share dialog's *Copy invite link* and
+each card's *Copy link*. An invite works for 24 hours, and the owner approves each use. The link holds a random
+invite key, never the board's secret. Someone who opens it sees a safety code and waits. Every owner device that
+has the board open shows "*name* wants access", with the same code and Approve / Deny. Approve sends the board
+to the requester's device, sealed to its key, and the requester's page opens the board (or the card the link
+named) with "Approved by *device*".
 
-Requests reach the owner only while an owner device has the board open. Nothing is stored on a server. If no
-owner answers, the requester sees "Waiting for the owner to open the board…", and the page keeps asking
-while it stays open. Both sides point to the invite link for when the owner isn't around.
+- **Waiting:** "Waiting for the owner… the owner needs to have the board open to approve you." Nothing is stored
+  on a server; the page keeps asking while it's open.
+- **Expired** (after 24 h): "This invite has expired — ask the owner for a new one". **Revoked:** "This invite
+  was revoked — ask the owner for a new one".
+- **Share dialog:** "Invite links work for 24 hours and need your approval when used." It lists the live invites
+  with their time left, each with Revoke.
+- **A member** who opens an invite link (they already have the board) goes straight to the board or card. No
+  request is made.
+- **The address bar** stays name-only (`?b=<slug>`). The name-only page still says to ask the owner for an
+  invite link, and has the paste box.
 
-## What a board link has
+## Link and record
 
-Name-only links (the address bar's `?b=<slug>`, card links) carry no secret. They carry the board's public
-**knock id** `k=<32 hex>`: 128 bits of `derive_key("riftpipe knock id v1", topic)`. It isn't secret and
-can't be turned back into the topic, so it doesn't let anyone find, join or read the board. The slug is a
-per-device label and names nothing. Card links also keep the 32-bit `fp` the logs use. A link with no `k`
-(made before this) can't request access; the page says to ask the owner for a fresh link.
+The fragment (never sent to a server) is `#inv1.<key>.<board id>.<expires_ms>`. A card link adds `card=<id>` to
+the query: `?b=<slug>&card=<id>#inv1.…`.
 
-## How (`core::knock`, `web/src/knock.rs`)
+- **key:** 128 random bits. The invite's id, and the **channel secret** whose gossip topic, frame key and pkarr
+  record are derived as a board's are from its secret, come from the key (`blake3::derive_key`).
+- **board id:** 128 bits of `derive_key("riftpipe board id v1", topic)`, one-way from the topic. A device
+  matches it against the boards it has. The requester accepts only an approval that opens to this board.
+- **expires_ms:** the requester shows "expired" by itself, with no owner online. Owners enforce the signed copy
+  in the record.
 
-- **Knock channel.** `knock_secret = derive_key("riftpipe knock v1", knock id)`. The channel's gossip topic
-  and frame key come from `knock_secret` exactly as a board's come from its secret. Because the knock id is
-  public, so is the channel: it carries requests and answers only. An owner device with the board open joins
-  the channel and publishes itself into a pkarr record keyed by `knock_secret` (`core::rendezvous`, in every
-  discovery mode). A requester resolves that record and joins through the devices it lists.
-- **Request.** The signed `JoinRequest` that "Ask to edit" already sends (device id, encryption key, name),
-  in an envelope signed by the same device key over `(knock id, nonce, sent_ms)`. It's re-sent (re-signed,
-  same nonce) at 5 s, 15 s, then every 60 s, and at once when a peer joins the channel.
-- **Safety code.** Both screens show the request's `JoinRequest::safety_code()`, the #62 code, unchanged. It
-  hashes the requester's signing key, encryption key and name, so a swapped request shows a different code
-  on the owner's screen. The owner approves only if the codes match.
-- **Owner devices.** A device listens while its board is open. It shows requests only if it could let
-  someone in: an Admin on a claimed board, or any device on an unclaimed one.
-- **Approve.**
-  1. On a claimed board, the device grants the requester (Member) and takes in its join request, so the
-     requester is wrapped into the epoch (what approving Ask to edit does).
-  2. It seals the board's invite link to the encryption key the safety code covers (an X25519 sealed box,
-     context `"riftpipe invite seal v1"`, with `(knock id, device, nonce)` as associated data).
-  3. It broadcasts the answer, signed by the approving device and carrying its name.
+The board records each invite in its tree as `invites/<id>.rec`, signed by the device that made it, so every
+owner device knows it. A revocation is signed into the same record. Only a device that can write the board can
+make one, and a claimed board honors a record only if its maker may write there. Only the maker or an Admin can
+revoke. A device reuses its own live invite while it has at least 12 h left, so copying several card links
+shares one invite, and revoking it ends all of them.
 
-  The requester opens the invite only if it is sealed to its own key for its own pending knock, and the
-  invite's board hashes to the knock id it asked for. It then joins the board already granted.
-- **Deny.** A signed deny for `(device, nonce)`; the requester shows "*device* declined".
-- **Other owner devices** clear a request once they see an answer to it signed by an Admin (any device on an
-  unclaimed board), and re-send that answer if the requester asks again.
+## Protocol (`core::invite`, `web/src/invite.rs`)
 
-## Safeguards (kept light)
+1. While the board is open, an owner device reads `invites/` (every 5 s, and right after a local change) and
+   joins the channel of every invite that hasn't expired. It lists itself in the channel's pkarr record.
+2. The requester joins the channel and sends the signed `JoinRequest` that Ask to edit uses, inside an envelope
+   signed over `(invite id, nonce, sent_ms)`. It re-sends at 5 s, 15 s, then every 60 s, and right away when a
+   peer joins.
+3. Both screens show `JoinRequest::safety_code()`, the #62 code, unchanged. It covers the requester's signing
+   key, encryption key and name.
+4. An Admin (any device, on an unclaimed board) approves:
+   1. It grants the requester Member and takes in its join request, as approving Ask to edit does.
+   2. It seals the board link (secret + its address) to the encryption key the code covers, with
+      `(invite id, device, nonce)` as associated data.
+   3. It broadcasts the answer, signed and naming itself.
 
-- **No secret in any URL.** Links carry the knock id only. The invite travels sealed to one device key and
-  is never put in the address bar.
-- **The owner's click is the only way in,** after comparing the safety code. Nothing on the knock channel
-  grants anything.
-- **Impostor owner.** A forged invite must open to a board whose topic hashes to the 128-bit knock id, which
-  can't be ground. A forged deny is unauthenticated for the requester (it has no trust log), and only means
-  asking again.
-- **Rate limit.** An owner device takes at most 10 new requests a minute and holds at most 20, one row per
-  device. A request not re-sent for 10 minutes is dropped. A request whose `sent_ms` is more than 10 minutes
-  off is ignored (replay).
-- **Accepted limits.** Anyone with a link can request access, see that an owner device is online, and
-  write the knock record (a denial of service).
+   Deny, Revoked and Expired answers are signed the same way. Other owner devices clear a request once they see
+   an Admin's answer to it.
+5. Revoked invites stay listened to until they expire, so a request on one gets "revoked". An expired invite is
+   left, and the requester's own clock already says it expired.
+
+## Safeguards
+
+- No secret in any URL. The invite key is in the fragment, and so never goes to a server.
+- The owner's click is the only way in, after comparing codes. Holding the link only lets you ask.
+- An impostor who holds the link can't make the requester open another board, because the board id is
+  checked. It can forge a deny, revoked or expired answer, which only means asking for a new link.
+- Rate limit: at most 10 new requests a minute and 20 held, one row per device. A request is dropped after
+  10 minutes without a re-send, and a request whose `sent_ms` is more than 10 minutes off is ignored.
+
+## Old links
+
+Links that carry the board's ticket (`#<secret+address>`) keep working, so no existing member breaks. New links
+use the invite format. See SECURITY.md for how long the old ones stay valid.
 
 ## Alternatives considered
 
-- A **mailbox on hal** would also hold requests while the owner is offline, but it puts a server and its
-  metadata in the path. The owner chose not to have one.
-- An **out-of-band code or QR** that the owner scans needs a human round trip each way.
+- A public **knock** channel derived from the board's fingerprint would let anyone with a name-only link ask.
+  It was dropped for links private to whoever holds them.
+- A **mailbox on hal** would hold requests while the owner is offline. It would put a server and its metadata
+  in the path.
+- An **out-of-band code or QR** for the owner to scan needs a human round trip each way.
 
-Native peers (`riftpipe boards run`) don't listen yet. Requests show on owner devices running the browser app.
+Native peers (`riftpipe boards run`) don't listen on invites yet. Requests show up on owner devices running the
+browser app.

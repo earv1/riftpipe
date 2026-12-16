@@ -453,33 +453,52 @@ Tests: `core::epoch` (`admit_truth_table`, `board_mode_follows_genesis_and_setti
 `access_dial_transitions_gain_then_lose_link_read`), `e2e/run-access-dial-native.sh`,
 `e2e/access-dial.mjs`.
 
-## Knock: request access from a board link
+## Expiring invite links
 
-A name-only board link (the address bar's `?b=`, a card link) carries the board's public **knock id**
-`k=`: 128 bits of `blake3::derive_key("riftpipe knock id v1", topic)`. It is one-way from the topic, which
-is one-way from the secret, so it doesn't let anyone find, join or read the board. With it, a device that
-doesn't have the board can press **Request access** (`core::knock`, `web/src/knock.rs`; design:
-[`docs/planned/knock.md`](docs/planned/knock.md)):
+riftboard's share actions (Share → Copy invite link, a card's Copy link) hand out **invite links**, not the
+board's ticket (`core::invite`, `web/src/invite.rs`; design:
+[`docs/planned/invite-links.md`](docs/planned/invite-links.md)). The `#…` fragment, which browsers don't send to
+servers, carries `inv1.<key>.<board id>.<expires_ms>`: a random 128-bit invite key, the board's one-way id
+(`blake3::derive_key("riftpipe board id v1", topic)`, 128 bits), and the expiry.
 
-- **A public channel.** The knock channel's gossip topic, frame key and pkarr record all derive from the
-  knock id, so anyone holding a link can join it. It carries requests and answers, never board content.
-  Owner devices list themselves in its record while the board is open; nothing is stored on a server.
-- **Requests** are the signed `JoinRequest` Ask to edit sends, in an envelope the same device key signs
-  over `(knock id, nonce, sent_ms)`. An owner device ignores one that is more than 10 minutes old (replay),
-  takes at most 10 new requests a minute, holds at most 20 (one row per device), and drops one that isn't
-  re-sent for 10 minutes.
-- **Safety code.** Both screens show the request's `JoinRequest::safety_code()` (the Ask to edit code),
-  which hashes the requester's signing key, encryption key and name. A substituted request shows a
-  different code; the owner approves only if the codes match.
-- **Only the owner's click lets anyone in.** Only an Admin (any device, on an unclaimed board) sees and
-  answers requests. Approve grants the requester and sends the invite link sealed to the encryption key the
-  code covers, bound to `(knock id, device, nonce)`. The requester opens it only for its own pending knock,
-  and only if the link's board hashes to the knock id it asked for: an impostor answering in the owner's
-  place can't make it open another board. Answers are signed by the answering device and name it.
-- **Accepted limits.** Anyone with a link can request access, learn that an owner device is online, and
-  write the knock record (a denial of service). The requester can't authenticate a deny (it holds no trust
-  log); a forged one only means asking again. Links made before the knock id carry only the 32-bit `fp` (or
-  nothing) and can't request access: the page says to ask for a fresh link.
+- **Records on the board.** Each invite is a record in the board's tree (`invites/<id>.rec`), signed by its maker
+  over the key, board id, expiry and creation time. A revocation is signed into the same record. A claimed board
+  honors a record only if its maker may write there, and a revocation only if it comes from the maker or an
+  Admin. Anyone who can read the board can read its live invite keys. They let you ask, not join.
+- **A private channel per invite.** The channel's gossip topic, frame key and pkarr record derive from the
+  invite key, so only link holders find it. Owner devices with the board open listen on every invite that
+  hasn't expired. The channel carries requests and answers, never board content.
+- **Requests** are the signed `JoinRequest` Ask to edit sends, in an envelope the same device key signs over
+  `(invite id, nonce, sent_ms)`. An owner device ignores one that is more than 10 minutes old (replay), takes at
+  most 10 new requests a minute, holds at most 20 (one row per device), and drops one that isn't re-sent for
+  10 minutes.
+- **Safety code.** Both screens show `JoinRequest::safety_code()`, which hashes the requester's signing key,
+  encryption key and name. A substituted request shows a different code. The owner approves only if the codes
+  match.
+- **Only the owner's click lets anyone in.** Only an Admin (any device, on an unclaimed board) sees and answers
+  requests. Approve grants the requester and sends the board link, sealed to the encryption key the code covers
+  and bound to `(invite id, device, nonce)`. The requester opens it only for its own pending request, and only
+  if the link's board has the invite's board id. An impostor answering in the owner's place can't make it open
+  another board.
+- **Expiry and revocation.** After 24 hours, or once revoked, owner devices answer requests with "expired" or
+  "revoked" and show nothing. The requester also reads the expiry from its link. Requests waiting on an invite
+  that ends are dropped.
+- **Accepted limits.**
+  - Anyone holding a live link can ask, see that an owner device is online, and write the channel's pkarr
+    record (a denial of service).
+  - The requester can't authenticate a deny, revoked or expired answer, because it holds no trust log. A forged
+    one only means asking for a new link.
+  - A device's clock decides when its own copy of an invite expires.
+
+**Old links stay valid.** Links that carry the board's ticket (`#<secret + address>`, made before invites) keep
+working until the board secret changes, so no existing member breaks. **There is no path that rotates a board's
+secret**:
+
+- On a Restricted board, the epoch rotation on revoke rotates the content key, not the secret (see *Restricted
+  boards* above). An old link there gets you only "Ask to edit".
+- On a Viewer board, an old link reads the board. On an open or Editor board, it reads and writes.
+- Retiring old links on those boards means switching the board to Restricted, or moving to a new board (a new
+  secret).
 
 ## Passkey device linking (protocol v5)
 
