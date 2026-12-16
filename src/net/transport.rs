@@ -330,12 +330,8 @@ impl Link for IrohLink {
         // connection before the peer has consumed what we sent.
         self.send.finish().ok();
         let mut sink = [0u8; 64];
-        loop {
-            match self.recv.read(&mut sink).await {
-                Ok(Some(_)) => continue, // trailing bytes (none expected)
-                Ok(None) | Err(_) => break, // peer finished / stream ended
-            }
-        }
+        // Drain any trailing bytes (none expected) until peer finishes / stream ends.
+        while let Ok(Some(_)) = self.recv.read(&mut sink).await {}
         Ok(())
     }
 }

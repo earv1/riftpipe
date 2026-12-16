@@ -470,6 +470,8 @@ impl TextRecovery {
     }
 
     #[cfg(unix)]
+    // reason: internal recovery resume entry point; bundling paths and state adds churn without clarity
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resume(
         &mut self, records: &Path, record_path: &Path, full: &Path, path: &str, state: &mut RecoveryState,
         writer: &str, fence: &ReadyFence<'_>,

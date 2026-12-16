@@ -63,7 +63,7 @@ fn solid_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
 }
 
 /// A solid-color `w × h` PNG with the rectangle `[x0,x1) × [y0,y1)` filled `c`.
-fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) -> Vec<u8> {
+fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u32, u32, u32), c: [u8; 4]) -> Vec<u8> {
     let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
     for _ in 0..(w as usize * h as usize) {
         px.extend_from_slice(&base);
@@ -122,8 +122,8 @@ fn cli_folder_merges_png_tile_edits_from_both_sides() {
     stop(&share);
     stop(&join);
 
-    std::fs::write(a.join("pic.png"), solid_png_with_tile(128, 128, WHITE, 0, 0, 64, 64, [255, 0, 0, 255])).unwrap();
-    std::fs::write(b.join("pic.png"), solid_png_with_tile(128, 128, WHITE, 64, 64, 128, 128, [0, 0, 255, 255]))
+    std::fs::write(a.join("pic.png"), solid_png_with_tile(128, 128, WHITE, (0, 0, 64, 64), [255, 0, 0, 255])).unwrap();
+    std::fs::write(b.join("pic.png"), solid_png_with_tile(128, 128, WHITE, (64, 64, 128, 128), [0, 0, 255, 255]))
         .unwrap();
 
     cont(&share);

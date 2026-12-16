@@ -683,7 +683,7 @@ mod tests {
     }
 
     /// A solid-color `w × h` PNG with the rectangle `[x0,x1) × [y0,y1)` filled `c`.
-    fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) -> Vec<u8> {
+    fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u32, u32, u32), c: [u8; 4]) -> Vec<u8> {
         let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
         for _ in 0..(w as usize * h as usize) {
             px.extend_from_slice(&base);
@@ -1847,9 +1847,9 @@ mod tests {
         sync_pair(&mut a, &mut b);
         assert!(rb.join("pic.png").exists());
 
-        std::fs::write(ra.join("pic.png"), solid_png_with_tile(128, 128, white, 0, 0, 64, 64, [255, 0, 0, 255]))
+        std::fs::write(ra.join("pic.png"), solid_png_with_tile(128, 128, white, (0, 0, 64, 64), [255, 0, 0, 255]))
             .unwrap();
-        std::fs::write(rb.join("pic.png"), solid_png_with_tile(128, 128, white, 64, 64, 128, 128, [0, 0, 255, 255]))
+        std::fs::write(rb.join("pic.png"), solid_png_with_tile(128, 128, white, (64, 64, 128, 128), [0, 0, 255, 255]))
             .unwrap();
         sync_pair(&mut a, &mut b);
 
@@ -1916,7 +1916,7 @@ mod tests {
 
         std::fs::remove_file(ra.join("pic.png")).unwrap();
         let fa = collect_local(&mut a);
-        std::fs::write(rb.join("pic.png"), solid_png_with_tile(128, 128, white, 64, 64, 128, 128, [0, 0, 255, 255]))
+        std::fs::write(rb.join("pic.png"), solid_png_with_tile(128, 128, white, (64, 64, 128, 128), [0, 0, 255, 255]))
             .unwrap();
         let fb = collect_local(&mut b);
         let replies = deliver_all(&mut a, &fb);

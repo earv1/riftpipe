@@ -99,7 +99,7 @@ mod tests {
         riftpipe_core::image::encode_rgba(w, h, &px)
     }
 
-    fn solid_with_tile(w: u32, h: u32, base: [u8; 4], x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) -> Vec<u8> {
+    fn solid_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u32, u32, u32), c: [u8; 4]) -> Vec<u8> {
         let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
         for _ in 0..(w as usize * h as usize) {
             px.extend_from_slice(&base);
@@ -124,9 +124,9 @@ mod tests {
         b.observe(&base);
         reconcile(&mut a, &mut b);
 
-        let a_edit = solid_with_tile(128, 128, [255, 255, 255, 255], 0, 0, 64, 64, [255, 0, 0, 255]);
+        let a_edit = solid_with_tile(128, 128, [255, 255, 255, 255], (0, 0, 64, 64), [255, 0, 0, 255]);
         a.observe(&a_edit);
-        let b_edit = solid_with_tile(128, 128, [255, 255, 255, 255], 64, 64, 128, 128, [0, 0, 255, 255]);
+        let b_edit = solid_with_tile(128, 128, [255, 255, 255, 255], (64, 64, 128, 128), [0, 0, 255, 255]);
         b.observe(&b_edit);
         reconcile(&mut a, &mut b);
 

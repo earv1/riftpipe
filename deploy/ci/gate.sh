@@ -3,7 +3,7 @@
 # root, normally through hal-check (deploy/fastloop.sh does: HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh).
 # Two lanes, each logging to $GATE_LOGS/<lane>.log (default /tmp/gate), timings in $GATE_LOGS/timeline:
 #   rust     cargo nextest, profile gate (1 retry, 4 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run); runs under deploy/ci/hermetic-net.sh
-#   release  the native release binary (own target dir, /cache/target-release), `cargo check` of web/ for wasm32, and clippy on web/ (-D warnings)
+#   release  the native release binary (own target dir, /cache/target-release), `cargo check` of web/ for wasm32, and clippy on web/ and the workspace (-D warnings)
 # rust and release run in parallel. GATE_NICE=1 runs the cargo compiles under `nice -n 10`.
 # GATE_NETLOG=1 also lists the container's off-machine TCP connections for the whole run (deploy/ci/netlog.py) at the end.
 # Progress and results go to stderr. Exit 0 = every lane passed. riftboard's web/e2e gate lives in the riftboard repo.
@@ -26,6 +26,7 @@ lane_release() {
   CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo build --release --bin riftpipe
   ( cd web && $NICE cargo check --target wasm32-unknown-unknown --tests )
   ( cd web && $NICE cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings )
+  CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo clippy --workspace --all-targets -- -D warnings
 }
 NICE="${GATE_NICE:+nice -n 10}"
 # Each cargo lane (rust, release) compiles with 2 jobs unless the caller sets CARGO_BUILD_JOBS: two

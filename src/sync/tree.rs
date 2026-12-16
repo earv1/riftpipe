@@ -2130,15 +2130,14 @@ impl TreePeer {
 
     fn retry_tick(&mut self, dir: &Path, except_text: Option<&str>) -> Vec<SyncMsg> {
         let mut out = Vec::new();
-        if self.text.unknown || !self.text.reserved.is_empty() || !self.text.blocked.is_empty()
+        if (self.text.unknown || !self.text.reserved.is_empty() || !self.text.blocked.is_empty()
             || !self.text.drafts.is_empty() || !self.text.follow_up.is_empty() || !self.text.deferred.is_empty()
-            || !self.text.confirmed_deletes.is_empty()
+            || !self.text.confirmed_deletes.is_empty())
+            && self.text_state(dir).is_ok()
         {
-            if self.text_state(dir).is_ok() {
-                for path in self.text_retry_paths() {
-                    if Some(path.as_str()) != except_text {
-                        out.extend(self.retry_or_observe_text(dir, &path, false));
-                    }
+            for path in self.text_retry_paths() {
+                if Some(path.as_str()) != except_text {
+                    out.extend(self.retry_or_observe_text(dir, &path, false));
                 }
             }
         }
