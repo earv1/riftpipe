@@ -453,6 +453,34 @@ Tests: `core::epoch` (`admit_truth_table`, `board_mode_follows_genesis_and_setti
 `access_dial_transitions_gain_then_lose_link_read`), `e2e/run-access-dial-native.sh`,
 `e2e/access-dial.mjs`.
 
+## Knock: request access from a board link
+
+A name-only board link (the address bar's `?b=`, a card link) carries the board's public **knock id**
+`k=`: 128 bits of `blake3::derive_key("riftpipe knock id v1", topic)`. It is one-way from the topic, which
+is one-way from the secret, so it doesn't let anyone find, join or read the board. With it, a device that
+doesn't have the board can press **Request access** (`core::knock`, `web/src/knock.rs`; design:
+[`docs/planned/knock.md`](docs/planned/knock.md)):
+
+- **A public channel.** The knock channel's gossip topic, frame key and pkarr record all derive from the
+  knock id, so anyone holding a link can join it. It carries requests and answers, never board content.
+  Owner devices list themselves in its record while the board is open; nothing is stored on a server.
+- **Requests** are the signed `JoinRequest` Ask to edit sends, in an envelope the same device key signs
+  over `(knock id, nonce, sent_ms)`. An owner device ignores one that is more than 10 minutes old (replay),
+  takes at most 10 new requests a minute, holds at most 20 (one row per device), and drops one that isn't
+  re-sent for 10 minutes.
+- **Safety code.** Both screens show the request's `JoinRequest::safety_code()` (the Ask to edit code),
+  which hashes the requester's signing key, encryption key and name. A substituted request shows a
+  different code; the owner approves only if the codes match.
+- **Only the owner's click lets anyone in.** Only an Admin (any device, on an unclaimed board) sees and
+  answers requests. Approve grants the requester and sends the invite link sealed to the encryption key the
+  code covers, bound to `(knock id, device, nonce)`. The requester opens it only for its own pending knock,
+  and only if the link's board hashes to the knock id it asked for: an impostor answering in the owner's
+  place can't make it open another board. Answers are signed by the answering device and name it.
+- **Accepted limits.** Anyone with a link can request access, learn that an owner device is online, and
+  write the knock record (a denial of service). The requester can't authenticate a deny (it holds no trust
+  log); a forged one only means asking again. Links made before the knock id carry only the 32-bit `fp` (or
+  nothing) and can't request access: the page says to ask for a fresh link.
+
 ## Passkey device linking (protocol v5)
 
 On a claimed browser board the owner can register a **passkey** ("🔑 Claim with
