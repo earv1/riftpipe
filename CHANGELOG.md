@@ -6,6 +6,18 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Changed
+- Browser: text recovery no longer runs on the mesh receive loop. Messages, anti-entropy Hellos and new-neighbour
+  catch-ups queue in order to one worker, which lands them in batches under one recovery-lock hold. A batch hands
+  the lock back after 250 ms, or as soon as an app `readFile` in the tab is waiting for it, and the retry sweep
+  yields the same way between paths. A held path no longer suppresses anti-entropy, and recovery retries every
+  second only while a path is held (else a 30 s sweep). A Hello's publication check reuses the text records this
+  tab read or wrote until another tab writes one, and one recovery-lock hold reads the IndexedDB ledger once.
+  Together these cut how long other peers' edits keep a tab's own reads waiting under load. On a loaded mesh a
+  hashchange join still opens the board less reliably than before the #62 read fence (riftpipe/tk_37b39ae6).
+- Browser: opt-in timing spans for the text lane (`performance.measure`), on only when the page sets
+  `globalThis.__riftpipePerf`.
+
 ## [0.1.2] - 2026-12-15
 
 ### Fixed
