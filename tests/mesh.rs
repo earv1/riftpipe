@@ -1350,7 +1350,7 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
     // No further writes: only anti-entropy (the host's own periodic Hello, answered
     // with the joiner's Delete once it's heard) can deliver the repair now.
     let t0 = std::time::Instant::now();
-    wait_gone(&[dst.clone()], "anti-entropy never repaired the lost delete").await;
+    wait_gone(std::slice::from_ref(&dst), "anti-entropy never repaired the lost delete").await;
     assert!(da.join("keep.md").is_file(), "the unrelated file is untouched");
     println!("anti-entropy repaired the lost delete {:.1} s after the blackout", t0.elapsed().as_secs_f64());
 

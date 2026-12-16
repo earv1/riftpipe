@@ -116,12 +116,14 @@ impl Backing for MemoryBacking {
     }
 }
 
+type ResourceHandle = (String, Arc<Mutex<Vec<u8>>>);
+
 /// Tracks every in-memory resource so the `process` file can report **all** of
 /// them in one place (DESIGN.md §17.6). Cloneable (shared inner) so the sync
 /// side and the observer side hold the same view.
 #[derive(Clone, Default)]
 pub struct MemoryRegistry {
-    inner: Arc<Mutex<Vec<(String, Arc<Mutex<Vec<u8>>>)>>>,
+    inner: Arc<Mutex<Vec<ResourceHandle>>>,
 }
 
 impl MemoryRegistry {
