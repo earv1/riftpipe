@@ -1667,6 +1667,32 @@ mod tests {
         assert!(!tab.lane.retry_pending(), "the sweep finished");
     }
 
+    /// A path that fails leaves the sweep all the same: the sweep finishes, and the path's own retry (if it holds one)
+    /// is what keeps ticking, so a path that always fails can't keep a sweep open (tk_397eaa8f review).
+    #[wasm_bindgen_test]
+    async fn recovery_web_failed_path_leaves_the_sweep() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save("mine\n".into()))
+            .await
+            .unwrap());
+        tab.drain();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_text_path_checked(&topic, CARD, "mine\nedited outside\n").await
+        })
+        .await
+        .unwrap();
+        inject_recovery_io(topic, CARD, RecoveryIo::ReadText);
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
+        assert!(!tab.drain().iter().any(contains_card), "the path's read failed");
+        assert!(tab.lane.work.borrow().sweep.is_none(), "the failed path still leaves the sweep");
+    }
+
     /// A sweep retries a batch of paths per retry; the pending ticks carry it on until it has retried every path, so a
     /// file a sibling tab added past the first batch waits seconds, not an idle sweep per batch (tk_397eaa8f review).
     #[wasm_bindgen_test]
