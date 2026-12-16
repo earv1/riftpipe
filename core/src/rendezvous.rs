@@ -15,8 +15,10 @@
 //!   * **Resolving** is paced by [`ResolveGate`]: once at session start, then
 //!     whenever the caller has lost its neighbours, backing off while nothing
 //!     new turns up; sooner while the record lists no peer with a relay URL. An
-//!     invite channel's gate ([`ResolveGate::channel`]) never waits longer than
-//!     [`CHANNEL_RESOLVE_GAP_MS`].
+//!     invite channel's gate ([`ResolveGate::channel`]) uses
+//!     [`CHANNEL_RESOLVE_FAST_GAP_MS`] for the first [`CHANNEL_RESOLVE_FAST_WINDOW_MS`]
+//!     of a wait, then [`CHANNEL_RESOLVE_GAP_MS`], then [`CHANNEL_RESOLVE_LONG_GAP_MS`]
+//!     past [`CHANNEL_RESOLVE_LONG_WAIT_MS`].
 //!   * **Modes** ([`DiscoveryMode`]) select whether a peer talks to n0 DNS,
 //!     publishes/resolves the board record, or both — see `net::rendezvous`
 //!     (native) and `web::rendezvous` (browser) for the I/O that drives this
@@ -84,6 +86,25 @@ pub const RESOLVE_UNDIALABLE_GAPS_MS: [u64; 3] = [2_000, 5_000, 10_000];
 /// The longest gap between an invite requester's channel-record resolves while it has no
 /// peers ([`ResolveGate::channel`]): its owner may open the board, or publish, at any time.
 pub const CHANNEL_RESOLVE_GAP_MS: u64 = 10_000;
+/// How often an invite requester resolves the channel record once the initial
+/// `RESOLVE_UNDIALABLE_GAPS_MS` quick retries are used up, for the first
+/// `CHANNEL_RESOLVE_FAST_WINDOW_MS` of its wait: most requests reach a reopening owner
+/// within about a minute, so staying close to real time there is what gets a request
+/// under 10 s at the median (tk_1b3ba92e).
+pub const CHANNEL_RESOLVE_FAST_GAP_MS: u64 = 3_000;
+/// How long a requester's wait keeps the fast `CHANNEL_RESOLVE_FAST_GAP_MS` cadence before
+/// backing off to `CHANNEL_RESOLVE_GAP_MS`.
+pub const CHANNEL_RESOLVE_FAST_WINDOW_MS: u64 = 60_000;
+/// Once a requester's wait passes this, the gap backs off further, to
+/// `CHANNEL_RESOLVE_LONG_GAP_MS`: an owner that hasn't reopened its board in 5 minutes
+/// isn't about to, so there is no reason to keep polling near `CHANNEL_RESOLVE_GAP_MS`.
+pub const CHANNEL_RESOLVE_LONG_WAIT_MS: u64 = 300_000;
+/// The channel resolve gap once a requester's wait passes `CHANNEL_RESOLVE_LONG_WAIT_MS`.
+pub const CHANNEL_RESOLVE_LONG_GAP_MS: u64 = 30_000;
+/// The most resolves `ResolveGate::channel`'s schedule allows a requester in any 60 s
+/// window: the fast phase's `CHANNEL_RESOLVE_FAST_GAP_MS` floor, so this is a fixed
+/// function of it, not independent state.
+pub const CHANNEL_RESOLVE_MAX_PER_MIN: u64 = 60_000 / CHANNEL_RESOLVE_FAST_GAP_MS;
 /// Per-backend timeout for a resolve or publish.
 pub const BACKEND_TIMEOUT_MS: u64 = 10_000;
 /// How old a resolve may be for the next publish to merge it instead of resolving first
@@ -464,6 +485,12 @@ pub struct ResolveGate {
     retry: bool,
     /// The gap never grows past this.
     max_gap: u64,
+    /// `now` at the gate's first allowed resolve; the invite channel schedule's phases
+    /// count a requester's wait from here.
+    started: Option<u64>,
+    /// `true` for [`ResolveGate::channel`]: selects the elapsed-wait schedule in
+    /// [`ResolveGate::on_found`], instead of the doubling backoff [`ResolveGate::new`] uses.
+    channel: bool,
 }
 
 impl Default for ResolveGate {
@@ -474,14 +501,25 @@ impl Default for ResolveGate {
 
 impl ResolveGate {
     pub fn new() -> Self {
-        ResolveGate { last_at: None, gap: RESOLVE_MIN_GAP_MS, quick: 0, retry: false, max_gap: RESOLVE_MAX_GAP_MS }
+        ResolveGate {
+            last_at: None,
+            gap: RESOLVE_MIN_GAP_MS,
+            quick: 0,
+            retry: false,
+            max_gap: RESOLVE_MAX_GAP_MS,
+            started: None,
+            channel: false,
+        }
     }
 
     /// The gate for an invite channel record: the same quick retries while the record is
-    /// undialable, but every gap at most [`CHANNEL_RESOLVE_GAP_MS`]. A requester asks for a
-    /// resolve only while it has no peers, so it doesn't poll once it reaches an owner.
+    /// undialable, then [`CHANNEL_RESOLVE_FAST_GAP_MS`] for the first
+    /// [`CHANNEL_RESOLVE_FAST_WINDOW_MS`] of the wait, then [`CHANNEL_RESOLVE_GAP_MS`],
+    /// then [`CHANNEL_RESOLVE_LONG_GAP_MS`] past [`CHANNEL_RESOLVE_LONG_WAIT_MS`]. A
+    /// requester asks for a resolve only while it has no peers, so it doesn't poll once it
+    /// reaches an owner.
     pub fn channel() -> Self {
-        ResolveGate { gap: CHANNEL_RESOLVE_GAP_MS, max_gap: CHANNEL_RESOLVE_GAP_MS, ..Self::new() }
+        ResolveGate { gap: CHANNEL_RESOLVE_FAST_GAP_MS, max_gap: CHANNEL_RESOLVE_LONG_GAP_MS, channel: true, ..Self::new() }
     }
 
     /// `false` if the last resolve was within the current gap; otherwise
@@ -492,14 +530,35 @@ impl ResolveGate {
                 return false;
             }
         }
+        self.started.get_or_insert(now);
         self.last_at = Some(now);
         true
     }
 
-    /// Call after a resolve with how many *new* peers it found: resets the gap
-    /// to the minimum if any, otherwise doubles it (at least the minimum) up to
-    /// the maximum (both at most the gate's cap: [`ResolveGate::channel`]).
-    pub fn on_found(&mut self, new_peers: usize) {
+    /// The invite channel's resolve gap for a wait that has run `elapsed` ms with no dialable
+    /// owner yet: `CHANNEL_RESOLVE_FAST_GAP_MS` for the first `CHANNEL_RESOLVE_FAST_WINDOW_MS`,
+    /// then `CHANNEL_RESOLVE_GAP_MS`, then `CHANNEL_RESOLVE_LONG_GAP_MS` past
+    /// `CHANNEL_RESOLVE_LONG_WAIT_MS`.
+    fn channel_gap(elapsed: u64) -> u64 {
+        if elapsed < CHANNEL_RESOLVE_FAST_WINDOW_MS {
+            CHANNEL_RESOLVE_FAST_GAP_MS
+        } else if elapsed < CHANNEL_RESOLVE_LONG_WAIT_MS {
+            CHANNEL_RESOLVE_GAP_MS
+        } else {
+            CHANNEL_RESOLVE_LONG_GAP_MS
+        }
+    }
+
+    /// Call after a resolve at `now` with how many *new* peers it found: for a board gate,
+    /// resets the gap to the minimum if any, otherwise doubles it (at least the minimum) up
+    /// to `max_gap`; for [`ResolveGate::channel`], resets to [`CHANNEL_RESOLVE_FAST_GAP_MS`]
+    /// if any, otherwise selects the phase from `now` since the gate's first allowed resolve.
+    pub fn on_found(&mut self, now: u64, new_peers: usize) {
+        if self.channel {
+            let elapsed = now.saturating_sub(self.started.unwrap_or(now));
+            self.gap = if new_peers > 0 { CHANNEL_RESOLVE_FAST_GAP_MS } else { Self::channel_gap(elapsed) };
+            return;
+        }
         let min = RESOLVE_MIN_GAP_MS.min(self.max_gap);
         self.gap = if new_peers > 0 { min } else { (self.gap * 2).clamp(min, self.max_gap) };
     }
@@ -837,10 +896,10 @@ mod tests {
         let mut gate = ResolveGate::new();
         assert!(gate.allow(0), "first resolve always allowed");
         assert!(!gate.allow(1), "too soon");
-        gate.on_found(0);
+        gate.on_found(0, 0);
         assert!(!gate.allow(RESOLVE_MIN_GAP_MS), "gap doubled after finding nothing new");
         assert!(gate.allow(RESOLVE_MIN_GAP_MS * 2), "doubled gap has passed");
-        gate.on_found(3);
+        gate.on_found(RESOLVE_MIN_GAP_MS * 2, 3);
         assert!(gate.allow(RESOLVE_MIN_GAP_MS * 2 + RESOLVE_MIN_GAP_MS), "gap reset to the minimum");
     }
 
@@ -882,7 +941,7 @@ mod tests {
         let mut gate = ResolveGate::new();
         let mut t = 0;
         assert!(gate.allow(t));
-        gate.on_found(1);
+        gate.on_found(t, 1);
         gate.on_record_dialable(false);
         for gap in RESOLVE_UNDIALABLE_GAPS_MS {
             assert!(gate.has_quick_retry());
@@ -890,7 +949,7 @@ mod tests {
             assert!(gate.retry_due(t + gap), "due after {gap} ms");
             t += gap;
             assert!(gate.allow(t));
-            gate.on_found(0);
+            gate.on_found(t, 0);
             gate.on_record_dialable(false);
         }
         assert!(!gate.has_quick_retry(), "the quick retries are used up");
@@ -898,45 +957,85 @@ mod tests {
         assert!(!gate.allow(t + RESOLVE_MIN_GAP_MS - 1), "back to the usual gap");
         assert!(gate.allow(t + RESOLVE_MIN_GAP_MS));
         t += RESOLVE_MIN_GAP_MS;
-        gate.on_found(0);
+        gate.on_found(t, 0);
         gate.on_record_dialable(true);
         assert!(!gate.retry_due(t + RESOLVE_MAX_GAP_MS));
         t += RESOLVE_MIN_GAP_MS * 2;
         assert!(gate.allow(t));
-        gate.on_found(0);
+        gate.on_found(t, 0);
         gate.on_record_dialable(false);
         assert!(gate.retry_due(t + RESOLVE_UNDIALABLE_GAPS_MS[0]), "a new undialable run starts at 2 s");
     }
 
     /// An invite channel's gate: the same 2, 5, 10 s quick retries while the record is
-    /// empty, then a resolve every `CHANNEL_RESOLVE_GAP_MS` however long nothing turns up,
-    /// and no longer gap after a record that lists a (perhaps offline) owner either.
+    /// empty, then `CHANNEL_RESOLVE_FAST_GAP_MS` up to `CHANNEL_RESOLVE_FAST_WINDOW_MS`,
+    /// then `CHANNEL_RESOLVE_GAP_MS` up to `CHANNEL_RESOLVE_LONG_WAIT_MS`, then
+    /// `CHANNEL_RESOLVE_LONG_GAP_MS`, and resetting to `CHANNEL_RESOLVE_FAST_GAP_MS` when
+    /// a (perhaps offline) owner is found.
     #[test]
-    fn channel_resolve_gate_retries_quickly_then_every_ten_seconds() {
+    fn channel_resolve_gate_speeds_up_then_backs_off_in_three_phases() {
         let mut gate = ResolveGate::channel();
         let mut t = 0;
         assert!(gate.allow(t));
-        gate.on_found(0);
+        gate.on_found(t, 0);
         gate.on_record_dialable(false);
         for gap in RESOLVE_UNDIALABLE_GAPS_MS {
             assert!(!gate.retry_due(t + gap - 1), "not before {gap} ms");
             assert!(gate.retry_due(t + gap), "due after {gap} ms");
             t += gap;
             assert!(gate.allow(t));
-            gate.on_found(0);
+            gate.on_found(t, 0);
             gate.on_record_dialable(false);
         }
         assert!(!gate.has_quick_retry(), "the quick retries are used up");
-        for _ in 0..50 {
-            assert!(!gate.allow(t + CHANNEL_RESOLVE_GAP_MS - 1), "not sooner than the cap");
-            t += CHANNEL_RESOLVE_GAP_MS;
-            assert!(gate.allow(t), "no backoff past the cap");
-            gate.on_found(0);
+        while t < CHANNEL_RESOLVE_FAST_WINDOW_MS {
+            assert!(!gate.allow(t + CHANNEL_RESOLVE_FAST_GAP_MS - 1), "not before fast gap");
+            t += CHANNEL_RESOLVE_FAST_GAP_MS;
+            assert!(gate.allow(t), "resolves at fast gap");
+            gate.on_found(t, 0);
             gate.on_record_dialable(false);
         }
-        gate.on_found(1);
+        while t < CHANNEL_RESOLVE_LONG_WAIT_MS {
+            assert!(!gate.allow(t + CHANNEL_RESOLVE_GAP_MS - 1), "not before mid gap");
+            t += CHANNEL_RESOLVE_GAP_MS;
+            assert!(gate.allow(t), "resolves at mid gap");
+            gate.on_found(t, 0);
+            gate.on_record_dialable(false);
+        }
+        for _ in 0..5 {
+            assert!(!gate.allow(t + CHANNEL_RESOLVE_LONG_GAP_MS - 1), "not before long gap");
+            t += CHANNEL_RESOLVE_LONG_GAP_MS;
+            assert!(gate.allow(t), "resolves at long gap");
+            gate.on_found(t, 0);
+            gate.on_record_dialable(false);
+        }
+        gate.on_found(t, 1);
         gate.on_record_dialable(true);
-        assert!(!gate.allow(t + CHANNEL_RESOLVE_GAP_MS - 1));
-        assert!(gate.allow(t + CHANNEL_RESOLVE_GAP_MS), "a found owner that can't be reached is resolved again at the cap");
+        assert!(!gate.allow(t + CHANNEL_RESOLVE_FAST_GAP_MS - 1));
+        assert!(
+            gate.allow(t + CHANNEL_RESOLVE_FAST_GAP_MS),
+            "a found owner that can't be reached resets to the fast gap"
+        );
+    }
+
+    #[test]
+    fn channel_resolve_gate_never_exceeds_the_per_minute_cap() {
+        let mut gate = ResolveGate::channel();
+        let mut allowed = Vec::new();
+        for t in (0..=CHANNEL_RESOLVE_LONG_WAIT_MS + 120_000).step_by(1_000) {
+            if gate.allow(t) {
+                allowed.push(t);
+                gate.on_found(t, 0);
+                gate.on_record_dialable(false);
+            }
+        }
+        assert!(!allowed.is_empty());
+        for (i, &start) in allowed.iter().enumerate() {
+            let count = allowed[i..].iter().take_while(|&&ts| ts < start + 60_000).count() as u64;
+            assert!(
+                count <= CHANNEL_RESOLVE_MAX_PER_MIN,
+                "window starting at {start} ms had {count} resolves (cap {CHANNEL_RESOLVE_MAX_PER_MIN})"
+            );
+        }
     }
 }

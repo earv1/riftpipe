@@ -490,8 +490,10 @@ impl Rendezvous {
     /// discovery mode: a requester has nothing else to find the board's owner devices by.
     /// An owner device `publish`es itself at once, then resolves; a requester only resolves.
     /// Resolves are paced by [`ResolveGate::channel`]: 2, 5, 10 s apart while the record is
-    /// empty or undialable, and never more than `CHANNEL_RESOLVE_GAP_MS` apart when asked
-    /// ([`Rendezvous::want_peers`]). `None` if no relay is usable.
+    /// empty or undialable, then [`CHANNEL_RESOLVE_FAST_GAP_MS`] for the first
+    /// [`CHANNEL_RESOLVE_FAST_WINDOW_MS`], [`CHANNEL_RESOLVE_GAP_MS`] up to
+    /// [`CHANNEL_RESOLVE_LONG_WAIT_MS`], and [`CHANNEL_RESOLVE_LONG_GAP_MS`] thereafter when
+    /// asked ([`Rendezvous::want_peers`]). `None` if no relay is usable.
     pub fn spawn_channel(
         endpoint: Endpoint,
         lookup: MemoryLookup,
@@ -586,7 +588,7 @@ impl Rendezvous {
                                 }
                             }
                         }
-                        gate.on_found(new);
+                        gate.on_found(now_ms(), new);
                         if channel {
                             gate.on_record_dialable(dialable);
                         }
@@ -701,27 +703,53 @@ mod tests {
         assert_eq!(open_packet(&secret, &p), Some(Record::default()));
     }
 
-    /// A requester with no peers resolves the invite channel record at least every
-    /// `CHANNEL_RESOLVE_GAP_MS`, after the quick 2, 5, 10 s retries on an empty record; the
-    /// board record still backs off past it.
+    /// A requester with no peers resolves the invite channel record in three phases after
+    /// the quick 2, 5, 10 s retries on an empty record: `CHANNEL_RESOLVE_FAST_GAP_MS` up to
+    /// `CHANNEL_RESOLVE_FAST_WINDOW_MS`, `CHANNEL_RESOLVE_GAP_MS` up to
+    /// `CHANNEL_RESOLVE_LONG_WAIT_MS`, then `CHANNEL_RESOLVE_LONG_GAP_MS`; the board record
+    /// still keeps its doubling backoff.
     #[wasm_bindgen_test]
-    fn invite_channel_record_never_backs_off_past_ten_seconds() {
-        use riftpipe_core::rendezvous::{CHANNEL_RESOLVE_GAP_MS, RESOLVE_UNDIALABLE_GAPS_MS};
+    fn invite_channel_record_speeds_up_then_backs_off_in_three_phases() {
+        use riftpipe_core::rendezvous::{
+            CHANNEL_RESOLVE_FAST_GAP_MS, CHANNEL_RESOLVE_FAST_WINDOW_MS, CHANNEL_RESOLVE_GAP_MS,
+            CHANNEL_RESOLVE_LONG_GAP_MS, CHANNEL_RESOLVE_LONG_WAIT_MS, RESOLVE_UNDIALABLE_GAPS_MS,
+        };
         let mut channel = RecordKind::InviteChannel.gate();
         let mut t = 0;
         assert!(channel.allow(t));
-        channel.on_found(0);
+        channel.on_found(t, 0);
         channel.on_record_dialable(false);
-        for gap in RESOLVE_UNDIALABLE_GAPS_MS.into_iter().chain([CHANNEL_RESOLVE_GAP_MS; 20]) {
+        for gap in RESOLVE_UNDIALABLE_GAPS_MS {
             assert!(!channel.allow(t + gap - 1), "not before {gap} ms");
             t += gap;
             assert!(channel.allow(t), "resolves after {gap} ms");
-            channel.on_found(0);
+            channel.on_found(t, 0);
+            channel.on_record_dialable(false);
+        }
+        while t < CHANNEL_RESOLVE_FAST_WINDOW_MS {
+            assert!(!channel.allow(t + CHANNEL_RESOLVE_FAST_GAP_MS - 1), "not before fast gap");
+            t += CHANNEL_RESOLVE_FAST_GAP_MS;
+            assert!(channel.allow(t), "resolves at fast gap");
+            channel.on_found(t, 0);
+            channel.on_record_dialable(false);
+        }
+        while t < CHANNEL_RESOLVE_LONG_WAIT_MS {
+            assert!(!channel.allow(t + CHANNEL_RESOLVE_GAP_MS - 1), "not before mid gap");
+            t += CHANNEL_RESOLVE_GAP_MS;
+            assert!(channel.allow(t), "resolves at mid gap");
+            channel.on_found(t, 0);
+            channel.on_record_dialable(false);
+        }
+        for _ in 0..5 {
+            assert!(!channel.allow(t + CHANNEL_RESOLVE_LONG_GAP_MS - 1), "not before long gap");
+            t += CHANNEL_RESOLVE_LONG_GAP_MS;
+            assert!(channel.allow(t), "resolves at long gap");
+            channel.on_found(t, 0);
             channel.on_record_dialable(false);
         }
         let mut board = RecordKind::Board.gate();
         assert!(board.allow(0));
-        board.on_found(0);
+        board.on_found(0, 0);
         assert!(!board.allow(CHANNEL_RESOLVE_GAP_MS), "the board record keeps its backoff");
     }
 
