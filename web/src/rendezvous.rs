@@ -282,7 +282,7 @@ pub struct PublishReport {
     pub put: Vec<RelayCall>,
     /// When (`now_ms`) the first relay accepted the packet: a resolver can find it from then.
     pub first_accepted_at: Option<u64>,
-    /// The verifying resolve's time ([`publish_and_verify`]), `VERIFY_DELAY_MS` not counted.
+    /// The verifying resolve's time ([`verify_publish`]), `VERIFY_DELAY_MS` not counted.
     pub verify_ms: Option<u64>,
 }
 
@@ -337,14 +337,14 @@ pub async fn publish_once(
     Ok(report)
 }
 
-/// [`publish_once`], then resolve again after `VERIFY_DELAY_MS`: our entry
+/// After a [`publish_once`], resolve again after `VERIFY_DELAY_MS`: our entry
 /// missing means a concurrent publisher overwrote us (the key is shared).
-async fn publish_and_verify(
+async fn verify_publish(
     backends: &[RelayBackend],
     secret: &[u8; 32],
     me: &EndpointAddr,
+    mut report: PublishReport,
 ) -> Result<PublishReport, String> {
-    let mut report = publish_once(backends, secret, me).await?;
     gloo_timers::future::TimeoutFuture::new(VERIFY_DELAY_MS as u32).await;
     let t = now_ms();
     let rec = resolve_once(backends, secret).await;
@@ -490,10 +490,12 @@ impl Rendezvous {
         wasm_bindgen_futures::spawn_local(async move {
             let me = endpoint.id();
             let total = clients.len();
-            // For the first publish's timing line: when the task started and when the endpoint had an address.
+            // For the first publish's and first resolve's timing lines: when the task started and when the
+            // endpoint had an address.
             let started = now_ms();
             let mut addressed_at: Option<u64> = None;
             let mut first_publish = true;
+            let mut first_resolve = true;
             let mut sched = PublishSchedule::new(now_ms(), (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64);
             let mut gate = kind.gate();
             // An owner lists itself in a new invite's channel record before anything else, so a
@@ -527,7 +529,10 @@ impl Rendezvous {
                         if !gate.allow(now_ms()) {
                             continue;
                         }
-                        let rec = resolve_once(&clients, &secret).await;
+                        let (rec, _, calls) = resolve_with_seq(&clients, &secret).await;
+                        if std::mem::take(&mut first_resolve) {
+                            info(&format!("[rendezvous] {record} first resolve ({}): {}", page_time(), calls_summary(&calls)));
+                        }
                         let mut ids = Vec::new();
                         let mut new = 0;
                         let mut dialable = false;
@@ -546,7 +551,12 @@ impl Rendezvous {
                             gate.on_record_dialable(dialable);
                         }
                         if !ids.is_empty() {
-                            info(&format!("[rendezvous] found {} peer(s) in the {record} ({})", ids.len(), page_time()));
+                            info(&format!(
+                                "[rendezvous] found {} peer(s) in the {record} ({}; resolve {})",
+                                ids.len(),
+                                page_time(),
+                                calls_summary(&calls)
+                            ));
                             if let Err(e) = sender.join_peers(ids).await {
                                 warn(&format!("[rendezvous] join_peers failed: {e}"));
                             }
@@ -568,18 +578,23 @@ impl Rendezvous {
                             continue;
                         }
                         let publish_at = now_ms();
-                        let result = publish_and_verify(&clients, &secret, &addr).await;
-                        let now = now_ms();
-                        sched.on_result(now, fp, result.is_ok());
+                        let published = publish_once(&clients, &secret, &addr).await;
+                        // Logged before the verify: a requester can find us from the first accept on.
                         if std::mem::take(&mut first_publish) {
                             info(&first_publish_timing(
                                 record,
                                 started,
                                 addressed_at.unwrap_or(publish_at),
                                 publish_at,
-                                result.as_ref().ok(),
+                                published.as_ref().ok(),
                             ));
                         }
+                        let result = match published {
+                            Ok(report) => verify_publish(&clients, &secret, &addr, report).await,
+                            Err(e) => Err(e),
+                        };
+                        let now = now_ms();
+                        sched.on_result(now, fp, result.is_ok());
                         match result {
                             Ok(PublishReport { accepted, listed, .. }) => {
                                 if last != Some((true, listed)) {
