@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-16
+
 ### Added
 - Expiring invite links (`core::invite`, browser `web/src/invite.rs`; riftpipe/tk_8ee4d876). An invite link's
   fragment is `#inv1.<key>.<board id>.<expires_ms>`: a random invite key, never the board secret. Each invite
