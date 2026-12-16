@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "futures-channel",

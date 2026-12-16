@@ -6,6 +6,16 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-16
+
+### Fixed
+- Browser invite links: a requester whose owner wasn't reachable yet reached it only after 60–300 s, because its
+  channel rendezvous backed off as if the board were idle (riftpipe/tk_a083285c). Now the invite channel's
+  resolves are paced by `ResolveGate::channel`: 2, 5 and 10 s apart while the channel record is empty or lists no
+  peer with a relay URL, then every `CHANNEL_RESOLVE_GAP_MS` (10 s) while the requester has no peers. A
+  requester's request reaches an owner device within about 10 s of that device opening the board. An owner device
+  publishes a new invite's channel record as soon as it joins the channel, before its first resolve.
+
 ## [0.1.4] - 2026-12-16
 
 ### Added
