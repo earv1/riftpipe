@@ -12,9 +12,15 @@ release may change the wire protocol or the on-disk formats.
   the lock back after 250 ms, or as soon as an app `readFile` in the tab is waiting for it, and the retry sweep
   yields the same way between paths. A held path no longer suppresses anti-entropy, and recovery retries every
   second only while a path is held (else a 30 s sweep). A Hello's publication check reuses the text records this
-  tab read or wrote until another tab writes one, and one recovery-lock hold reads the IndexedDB ledger once.
+  tab read or wrote while the board's record token (in the recovery IndexedDB store, set before and after every
+  record write) is unchanged, and one recovery-lock hold reads the IndexedDB ledger once. Anti-entropy compares a
+  Hello with held paths left out on both sides (`Syncer::compare_hello_excluding`), and each Hello or
+  neighbour publication waits in the lane at most once.
   Together these cut how long other peers' edits keep a tab's own reads waiting under load. On a loaded mesh a
   hashchange join still opens the board less reliably than before the #62 read fence (riftpipe/tk_37b39ae6).
+- Browser, after a deploy: while a tab on an older build stays open on a board, a newer tab may keep publishing a
+  text record the older tab just replaced, until the older tab's wake or for at most 30 s. Reload every tab of the
+  board after a deploy (SECURITY.md, late edits).
 - Browser: opt-in timing spans for the text lane (`performance.measure`), on only when the page sets
   `globalThis.__riftpipePerf`.
 
