@@ -81,7 +81,7 @@ fn decode_with(bytes: &[u8], limit: usize, accept: impl Fn(u32, u32) -> bool) ->
         png::ColorType::Rgba => buf,
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(buf.len() * 2);
-            for chunk in buf.chunks_exact(2) {
+            for chunk in buf.as_chunks::<2>().0 {
                 let (g, a) = (chunk[0], chunk[1]);
                 out.extend_from_slice(&[g, g, g, a]);
             }
@@ -213,6 +213,9 @@ pub enum ImageSv {
     /// swarm-wide advert doesn't draw one multi-megabyte answer per holder.
     GridTo { advert: Advert, to: String, from: String },
 }
+
+type AheadDims = (u32, u32, u64);
+type AheadTile<'a> = (u16, u16, u64, &'a [u8]);
 
 /// A patch on the wire (`take_push` / `full_patch` / `delta_since` /
 /// `merge`): a Lamport clock plus zero or more winning dims/tile updates.
@@ -684,7 +687,7 @@ impl TileImage {
 
     /// What this replica has that `theirs` lacks or is stale on: dims/tiles whose stamp here
     /// beats theirs (or `ABSENT`).
-    fn ahead_of(&self, theirs: Advert) -> (Option<(u32, u32, u64)>, Vec<(u16, u16, u64, &[u8])>) {
+    fn ahead_of(&self, theirs: Advert) -> (Option<AheadDims>, Vec<AheadTile<'_>>) {
         let their_dims = theirs.dims.unwrap_or(ABSENT);
         let dims = match &self.dims {
             Some(d) if d.stamp() > their_dims => Some((d.w, d.h, d.version)),
@@ -962,7 +965,7 @@ mod tests {
     fn canonical_encode_is_deterministic() {
         let w = 4;
         let h = 3;
-        let px: Vec<u8> = (0..(w * h * 4) as u32).map(|i| (i % 256) as u8).collect();
+        let px: Vec<u8> = (0..(w * h * 4)).map(|i| (i % 256) as u8).collect();
         let a = encode_rgba(w, h, &px);
         let b = encode_rgba(w, h, &px);
         assert_eq!(a, b);
@@ -1247,8 +1250,7 @@ mod tests {
         let base = solid(128, 128, WHITE);
         let base_png = encode_rgba(base.w, base.h, &base.px);
 
-        let edits: [([u8; 4], (u32, u32, u32, u32)); 3] =
-            [(RED, (0, 0, 64, 64)), (BLUE, (64, 0, 128, 64)), ([1, 2, 3, 255], (0, 64, 64, 128))];
+        let edits = [(RED, (0, 0, 64, 64)), (BLUE, (64, 0, 128, 64)), ([1, 2, 3, 255], (0, 64, 64, 128))];
 
         let mut push_patches = Vec::new();
         let mut full_patches = Vec::new();

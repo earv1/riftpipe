@@ -135,7 +135,7 @@ impl JoinRequest {
 
     /// Decode a request produced by [`encode`](Self::encode). `None` on garbage.
     pub fn decode(s: &str) -> Option<Self> {
-        if s.len() % 2 != 0 {
+        if !s.len().is_multiple_of(2) {
             return None;
         }
         let bytes: Vec<u8> =

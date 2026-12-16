@@ -125,6 +125,8 @@ impl Replica {
         let mut deps = self.ready_frontier();
         let mut seq = self.next_seq(writer);
         let mut out = Vec::with_capacity(payloads.len());
+        // reason: keep explicit seq increment alongside deps update in WAL batch append
+        #[allow(clippy::explicit_counter_loop)]
         for payload in payloads {
             let frame = Frame { writer: writer.to_string(), seq, deps, payload };
             self.add(frame.clone());
