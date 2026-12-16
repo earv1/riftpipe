@@ -10,6 +10,7 @@ pub mod epoch;
 pub mod identity;
 pub mod image;
 pub mod keywrap;
+pub mod knock;
 pub mod onboard;
 pub mod outqueue;
 pub mod passkey;
