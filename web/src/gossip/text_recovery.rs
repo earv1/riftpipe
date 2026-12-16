@@ -749,7 +749,8 @@ impl MeshText {
     }
 
     /// The receive loop's requests in order, in one lock hold with one trust refresh, until the
-    /// hold has lasted [`LANE_HOLD_BUDGET_MS`] (at least one request runs). Each result is the Hello
+    /// hold has lasted [`LANE_HOLD_BUDGET_MS`] or an app read in this tab is waiting for the lock
+    /// (at least one request runs). Each result is the Hello
     /// comparisons its message produced, or `Err` where it was dropped; the requests not reached
     /// come back unprocessed, in order.
     pub(super) async fn process_batch(
@@ -777,7 +778,9 @@ impl MeshText {
                     .await;
                 refreshed |= processed.is_ok();
                 results.push(processed.map(|(_, comparisons)| comparisons).map_err(|e| warn(&e)));
-                if js_sys::Date::now() - held >= LANE_HOLD_BUDGET_MS {
+                if js_sys::Date::now() - held >= LANE_HOLD_BUDGET_MS
+                    || recovery::app_read_waiting(&this.topic)
+                {
                     break;
                 }
             }
@@ -859,6 +862,10 @@ impl MeshText {
                     warn(&e);
                 }
                 this.work.borrow_mut().cursor = Some(path.clone());
+                // The cursor resumes from here next round; a waiting app read goes first.
+                if recovery::app_read_waiting(&this.topic) {
+                    break;
+                }
             }
             let remaining = this.blocked_locked(&lock).await?;
             let released = blocked.difference(&remaining).next().is_some();
@@ -1254,6 +1261,36 @@ mod tests {
             opfs::read_text_path_checked(&topic, CARD).await,
             Lookup::Found("one\ntwo\n".to_owned())
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn recovery_web_batch_yields_to_a_waiting_app_read() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        let mut teammate = Syncer::new("teammate");
+        let mut requests = Vec::new();
+        for n in 1..=4 {
+            teammate.local_text(CARD, &"line\n".repeat(n)).unwrap();
+            requests.push(LaneRequest {
+                action: TrustAction::Refresh,
+                incoming: Some(MeshMsg::Sync(delta(&teammate))),
+                direct: Some([19; 32]),
+                publish: Publish::None,
+            });
+        }
+        // `join` polls the lane first, so it requests the lock first; the read queues behind it.
+        let lane = tab.lane.clone();
+        let lane = async move {
+            let (processed, rest) = lane.process_batch(requests).await;
+            (processed.len(), rest.len())
+        };
+        let read = recovery::read_fenced_text(topic, CARD.to_owned());
+        let ((processed, rest), text) = futures_util::future::join(lane, read).await;
+        assert_eq!((processed, rest), (1, 3), "the batch hands the lock over after one request");
+        assert_eq!(text.as_deref(), Some("line\n"), "the read sees only what the lane landed");
+        assert!(!recovery::app_read_waiting(&topic));
     }
 
     #[wasm_bindgen_test]

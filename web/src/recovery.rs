@@ -1073,11 +1073,47 @@ impl RecoveryLock {
     }
 }
 
+thread_local! {
+    static APP_READS_WAITING: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+/// Whether an app read in this tab is waiting for `topic`'s recovery lock. Lane work checks this
+/// between requests and releases the lock, so the read (queued first) gets it next.
+pub(crate) fn app_read_waiting(topic: &[u8; 32]) -> bool {
+    APP_READS_WAITING.with(|waiting| waiting.borrow().get(topic).is_some_and(|n| *n > 0))
+}
+
+/// Counts one app read as waiting for the recovery lock until it is dropped.
+struct WaitingAppRead([u8; 32]);
+
+impl WaitingAppRead {
+    fn new(topic: [u8; 32]) -> Self {
+        APP_READS_WAITING.with(|waiting| *waiting.borrow_mut().entry(topic).or_default() += 1);
+        Self(topic)
+    }
+}
+
+impl Drop for WaitingAppRead {
+    fn drop(&mut self) {
+        APP_READS_WAITING.with(|waiting| {
+            let mut waiting = waiting.borrow_mut();
+            if let Some(n) = waiting.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    waiting.remove(&self.0);
+                }
+            }
+        });
+    }
+}
+
 pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<String> {
     let device = crate::tree_sync::load_or_create_device().id();
+    let waiting = WaitingAppRead::new(topic);
     let fenced = with_recovery_lock(topic, {
         let path = path.clone();
         move |lock| async move {
+            drop(waiting);
             match lock.load_or_new(device).await {
                 Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
                 Err(e) => {
