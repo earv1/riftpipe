@@ -19,7 +19,7 @@ use crate::{recovery::SessionRebirths, WebrtcLink};
 
 thread_local! {
     /// The active tree connection, if any (single-threaded wasm).
-    static SYNC: RefCell<Option<TreeSync>> = RefCell::new(None);
+    static SYNC: RefCell<Option<TreeSync>> = const { RefCell::new(None) };
 }
 
 /// Connect to the peer sharing `room` (the connection id) via the signaling server,
@@ -639,11 +639,13 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths:
                         crate::opfs::queue_local_record(topic, &rec, &b);
                     }
                 }
-                None if !exists && held.is_some() && !syncer.is_tombstoned(&path) => {
-                    if syncer.local_delete(&path).is_some() {
-                        if let Some(rec) = syncer.durable(&path) {
-                            crate::opfs::queue_local_delete_record(topic, &rec);
-                        }
+                None if !exists
+                    && held.is_some()
+                    && !syncer.is_tombstoned(&path)
+                    && syncer.local_delete(&path).is_some() =>
+                {
+                    if let Some(rec) = syncer.durable(&path) {
+                        crate::opfs::queue_local_delete_record(topic, &rec);
                     }
                 }
                 _ => {}
@@ -1457,7 +1459,7 @@ mod tests {
     async fn offline_wal_append_writes_raw_lines_and_lists_them() {
         crate::gossip::clear_active();
         crate::opfs::set_active_board(riftpipe_core::crypto::generate_secret());
-        assert_eq!(wal_append("v.wal".into(), "@a".into()).await.unwrap(), false);
+        assert!(!wal_append("v.wal".into(), "@a".into()).await.unwrap());
         assert_eq!(crate::opfs::read_path("v.wal").await.as_deref(), Some("\\@a\n"));
         let entries: serde_json::Value = serde_json::from_str(&wal_entries_json("v.wal".into()).await).unwrap();
         assert_eq!(entries, serde_json::json!([{ "writer": "", "seq": -1, "payload": "@a" }]));
@@ -1473,7 +1475,7 @@ mod tests {
         crate::gossip::clear_active();
         let topic = riftpipe_core::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
-        assert_eq!(wal_append("v.wal".into(), "y".into()).await.unwrap(), false);
+        assert!(!wal_append("v.wal".into(), "y".into()).await.unwrap());
 
         let mut remote = Syncer::new("r");
         let m = remote.local_wal("v.wal", &["x"]).unwrap();
@@ -1507,7 +1509,7 @@ mod tests {
         let topic = riftpipe_core::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         let sy = RefCell::new(crate::opfs::restore_syncer(topic, "me".into()).await);
-        assert_eq!(wal_append("v.wal".into(), "late".into()).await.unwrap(), false);
+        assert!(!wal_append("v.wal".into(), "late".into()).await.unwrap());
 
         let lock = crate::opfs::wal_lock(topic).await;
         let files = crate::opfs::wal_files(topic).await;

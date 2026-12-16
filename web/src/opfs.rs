@@ -1053,15 +1053,17 @@ async fn drain_writes() {
                     record = None;
                 }
             }
-            Some(FileOp::Remove) => {
-                if !matches!(remove_path_in(&topic, &path).await, Ok(true)) && file_still_there(&topic, &path).await {
-                    // The file couldn't be removed: keep its live record (a `Deleted` record next
-                    // to a present file would restore as a re-creation, overruling the delete for
-                    // every peer). A restart re-learns the delete from peers.
-                    web_sys::console::warn_1(&format!("[opfs] could not delete {path}; keeping its record").into());
-                    record = None;
-                }
+            Some(FileOp::Remove)
+                if !matches!(remove_path_in(&topic, &path).await, Ok(true))
+                    && file_still_there(&topic, &path).await =>
+            {
+                // The file couldn't be removed: keep its live record (a `Deleted` record next
+                // to a present file would restore as a re-creation, overruling the delete for
+                // every peer). A restart re-learns the delete from peers.
+                web_sys::console::warn_1(&format!("[opfs] could not delete {path}; keeping its record").into());
+                record = None;
             }
+            Some(FileOp::Remove) => {}
             None => {}
         }
         for f in w.after {
