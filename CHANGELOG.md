@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-16
+
 ### Changed
 - Browser invite links: a waiting requester's invite channel resolve gap now adapts to how long it has waited
   (`ResolveGate::channel`, riftpipe/tk_1b3ba92e). After the existing 2, 5, 10 s quick retries on an empty or
@@ -14,7 +16,6 @@ release may change the wire protocol or the on-disk formats.
   (`CHANNEL_RESOLVE_GAP_MS`), and backs off further, to 30 s, past a 5-minute wait
   (`CHANNEL_RESOLVE_LONG_GAP_MS`/`CHANNEL_RESOLVE_LONG_WAIT_MS`). The fast phase's floor caps a requester at
   `CHANNEL_RESOLVE_MAX_PER_MIN` (20) resolves/minute.
-
 ## [0.1.9] - 2026-12-16
 
 ### Fixed
