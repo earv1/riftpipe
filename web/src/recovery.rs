@@ -1682,8 +1682,9 @@ mod tests {
         .unwrap();
     }
 
-    /// Every hold and record-token write in a tab uses one IndexedDB connection (tk_1325ef64), opened
-    /// again only once the one it had can't start a transaction.
+    /// Every hold and record-token write in a tab uses one IndexedDB connection (tk_1325ef64), which
+    /// sees sibling tabs' commits, and is opened again only once the one it had can't start a
+    /// transaction or got a `versionchange`.
     #[wasm_bindgen_test]
     async fn recovery_web_holds_share_one_connection() {
         let topic = generate_secret();
@@ -1732,6 +1733,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(database_opens(), opens + 1, "a closed connection is replaced");
+
+        // Another connection deletes (or upgrades) the database: this tab's closes rather than block
+        // it, and the next use opens a new one.
+        let deleted: Promise = Function::new_with_args(
+            "name",
+            "return new Promise((done) => { const r = indexedDB.deleteDatabase(name); \
+             r.onsuccess = () => done('deleted'); r.onblocked = () => done('blocked'); r.onerror = () => done('error'); })",
+        )
+        .call1(&JsValue::NULL, &RECOVERY_MAGIC.into())
+        .unwrap()
+        .into();
+        assert_eq!(JsFuture::from(deleted).await.unwrap().as_string().as_deref(), Some("deleted"));
+        assert!(DATABASE.with(|db| db.borrow().is_none()), "versionchange forgets the connection");
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(matches!(lock.load(device).await, Lookup::Missing));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(database_opens(), opens + 2);
     }
 
     /// A hold reads the record token from IndexedDB once, and a token write in the hold keeps it
