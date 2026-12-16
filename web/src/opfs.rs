@@ -1991,7 +1991,8 @@ mod tests {
     }
 
     /// A record write by this tab keeps its other known records under the new token (tk_1325ef64),
-    /// unless another tab wrote a record since they were read: then none carry over.
+    /// a failed one too, less its own path's; unless another tab wrote a record since they were read:
+    /// then none carry over.
     #[wasm_bindgen_test]
     async fn known_records_survive_a_write_to_another_path() {
         use riftpipe_core::sync::DurableKind;
@@ -2013,6 +2014,14 @@ mod tests {
         assert_eq!(known("a.md", token.clone()).await, rec("a.md", 1), "kept across two later writes");
         assert_eq!(known("b.md", token.clone()).await, rec("b.md", 1), "kept across a later write");
         assert_eq!(known("c.md", token).await, rec("c.md", 1), "the written record");
+
+        // A failed write forgets only its own path's record.
+        write_record_as_older_build(&topic, &rec("c.md", 3)).await.unwrap();
+        inject_recovery_io(topic, "c.md", RecoveryIo::WriteRecord);
+        assert!(write_record_checked(&topic, &rec("c.md", 4)).await.is_err());
+        let token = record_token(topic).await;
+        assert_eq!(known("a.md", token.clone()).await, rec("a.md", 1), "kept across a failed write");
+        assert_eq!(known("c.md", token).await, rec("c.md", 3), "the failed path is reread from OPFS");
 
         // Another tab's write (its token bumps) and then this tab's: nothing carries over.
         crate::recovery::bump_record_token(&topic).await.unwrap();

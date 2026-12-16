@@ -64,6 +64,14 @@ impl RecoveryLock {
     }
 }
 
+impl Drop for RecoveryLock {
+    /// Keeps [`HELD_RECORD_TOKENS`] to holds in progress. Forgetting a token is always safe: the
+    /// next use reads it again.
+    fn drop(&mut self) {
+        HELD_RECORD_TOKENS.with(|held| held.borrow_mut().remove(&self.topic));
+    }
+}
+
 /// The callback returns the operation's promise itself, not a signal that the lock was acquired.
 /// Even if the awaiting caller goes away, the operation owns its lock until it settles.
 pub(crate) async fn with_recovery_lock<T, F, Fut>(topic: [u8; 32], f: F) -> Result<T, JsValue>
@@ -116,14 +124,13 @@ struct Database {
     db: IdbDatabase,
     /// Which [`open_database`] made it, so a late event can't forget a newer connection.
     id: u64,
-    _events: [Closure<dyn FnMut()>; 3],
+    _events: [Closure<dyn FnMut()>; 2],
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
         self.db.set_onversionchange(None);
         self.db.set_onclose(None);
-        self.db.set_onerror(None);
         self.db.close();
     }
 }
@@ -134,7 +141,7 @@ thread_local! {
     /// is committed when it starts, a sibling tab's writes included, so it stays valid across them.
     /// It is forgotten (and reopened on next use) when another connection asks to upgrade or delete
     /// the database (`versionchange`, which also closes it, so this tab never blocks that), when the
-    /// browser closes it (`close`), on an error reaching it, and when a transaction can't start on it.
+    /// browser closes it (`close`), and when a transaction can't start on it.
     static DATABASE: RefCell<Option<Rc<Database>>> = const { RefCell::new(None) };
     static DATABASE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -243,8 +250,10 @@ async fn open_database() -> Result<Database, JsValue> {
     result.map_err(|_| error("recovery database open was interrupted"))?
 }
 
-/// A new connection, which closes itself on `versionchange` and is forgotten on `versionchange`,
-/// `close` or `error` (see [`DATABASE`]).
+/// A new connection, which closes itself on `versionchange` and is forgotten on `versionchange` or
+/// `close` (see [`DATABASE`]). Not on `error`: what reaches the connection is a request's or
+/// transaction's error bubbling up, which leaves it usable; one that can't be used any more gets
+/// `close` or fails the next transaction's start.
 fn watch_database(db: IdbDatabase) -> Database {
     let id = DATABASE_OPENS.with(|n| {
         n.set(n.get() + 1);
@@ -258,11 +267,9 @@ fn watch_database(db: IdbDatabase) -> Database {
         }
     });
     let close = Closure::<dyn FnMut()>::new(move || forget_database(id));
-    let failed = Closure::<dyn FnMut()>::new(move || forget_database(id));
     db.set_onversionchange(Some(versionchange.as_ref().unchecked_ref()));
     db.set_onclose(Some(close.as_ref().unchecked_ref()));
-    db.set_onerror(Some(failed.as_ref().unchecked_ref()));
-    Database { db, id, _events: [versionchange, close, failed] }
+    Database { db, id, _events: [versionchange, close] }
 }
 
 fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue> {
@@ -357,6 +364,9 @@ async fn bump_record_token_unmeasured(topic: &[u8; 32]) -> Result<RecordTokenCha
     let key: JsValue = record_token_key(topic).into();
     let previous = store.get(&key)?;
     store.put_with_key(&JsValue::from_str(&fresh), &key)?;
+    if fail_next_write(topic) {
+        let _ = tx.abort();
+    }
     transaction_done(&tx).await?;
     Ok(RecordTokenChange { previous: previous.result()?.as_string(), fresh })
 }
@@ -1747,6 +1757,23 @@ mod tests {
             .unwrap();
         assert_eq!(token.as_deref(), Some("sibling"), "a new hold reads the token afresh");
         assert_eq!(record_token_reads(&topic), before + 1);
+
+        // A failed bump may or may not have committed: the hold reads the token again.
+        with_recovery_lock(topic, move |lock| async move {
+            assert_eq!(lock.record_token().await?.as_deref(), Some("sibling"));
+            abort_next_write(topic);
+            assert!(bump_record_token(&topic).await.is_err());
+            let reads = record_token_reads(&topic);
+            assert_eq!(lock.record_token().await?.as_deref(), Some("sibling"), "the aborted bump");
+            assert_eq!(record_token_reads(&topic), reads + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            HELD_RECORD_TOKENS.with(|held| !held.borrow().contains_key(&topic)),
+            "a hold's token is forgotten when it ends"
+        );
     }
 
     #[wasm_bindgen_test]
