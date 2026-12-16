@@ -279,7 +279,7 @@ use riftpipe_core::onboard::{clean_name, is_canonical_name, AskReannounce, JoinR
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
 use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
-use text_recovery::{DirectHello, LaneRequest, MeshText, Publish};
+use text_recovery::{DirectHello, LaneRequest, MeshText, Publish, RetryReason};
 use std::{cell::RefCell, rc::{Rc, Weak}};
 use wasm_bindgen::JsValue;
 use riftpipe_core::sync::SyncMsg;
@@ -1743,12 +1743,13 @@ const IDLE_STATUS: &str = r#"{"state":"idle","peers":0}"#;
 /// whose wake was missed.
 const RECOVERY_IDLE_SWEEP_MS: f64 = 30_000.0;
 
-/// The text lane's recovery, off the receive loop: a retry on every recovery wake, every second
-/// while something is pending, else every [`RECOVERY_IDLE_SWEEP_MS`]. Sends on `released` after a
-/// wake or a retry that released a held path, so the loop starts an anti-entropy round.
+/// The text lane's recovery, off the receive loop: a wake or the idle sweep
+/// ([`RECOVERY_IDLE_SWEEP_MS`]) retries every text path; the pending tick (every second while
+/// something is pending) retries only the blocked ones. Sends on `released` after a wake or a
+/// retry that released a held path, so the loop starts an anti-entropy round.
 fn spawn_recovery(
     lane: Rc<MeshText>,
-    mut wakes: futures_channel::mpsc::Receiver<()>,
+    mut wakes: futures_channel::mpsc::Receiver<RetryReason>,
     released: futures_channel::mpsc::UnboundedSender<()>,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
@@ -1757,28 +1758,33 @@ fn spawn_recovery(
             let mut tick = gloo_timers::future::TimeoutFuture::new(1_000).fuse();
             let woken = futures_util::select! {
                 wake = wakes.next() => match wake {
-                    Some(()) => true,
+                    Some(reason) => Some(reason),
                     None => break,
                 },
-                _ = tick => false,
+                _ = tick => None,
             };
             if !lane.session_alive() {
                 break;
             }
             let now = js_sys::Date::now();
             let sweep = now - last >= RECOVERY_IDLE_SWEEP_MS;
-            if !woken && !sweep && !lane.retry_pending() {
+            if woken.is_none() && !sweep && !lane.retry_pending() {
                 continue;
             }
-            if woken || sweep {
+            let reason = woken.unwrap_or(if sweep {
+                RetryReason::IdleSweep
+            } else {
+                RetryReason::Pending
+            });
+            if reason.sweeps() {
                 // A sibling tab from before the record token may have written records without
                 // setting it, so recheck every cached record against OPFS. (A sibling wake has
                 // already forgotten them in the recovery WakeListener, before this loop ran.)
                 crate::opfs::forget_known_records(&lane.topic());
                 last = now;
             }
-            let changed = lane.clone().retry().await;
-            if (woken || changed) && released.unbounded_send(()).is_err() {
+            let changed = lane.clone().retry(reason).await;
+            if (woken.is_some() || changed) && released.unbounded_send(()).is_err() {
                 break;
             }
         }
@@ -2115,12 +2121,12 @@ impl GossipTreeSync {
         {
             let mut wake = recovery_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if acquire.await.is_some() { let _ = wake.try_send(()); }
+                if acquire.await.is_some() { let _ = wake.try_send(RetryReason::Lease); }
             });
         }
         let recovery_wake = crate::recovery::WakeListener::new(topic, {
             let mut wake = recovery_tx.clone();
-            move || { let _ = wake.try_send(()); }
+            move || { let _ = wake.try_send(RetryReason::SiblingWake); }
         });
 
         let (sy, nb, rt, vs, snd, cph, st, ot, ms, lane) = (
@@ -2138,7 +2144,7 @@ impl GossipTreeSync {
         let ask_au = auth.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
-            lane.clone().retry().await;
+            lane.clone().retry(RetryReason::Startup).await;
             let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded::<()>();
             spawn_recovery(lane.clone(), recovery_rx, released_tx);
             let (lane_tx, lane_rx) = futures_channel::mpsc::unbounded();
@@ -2432,7 +2438,7 @@ impl GossipTreeSync {
             StorageListener::add(move |ev: web_sys::StorageEvent| {
                 let Some(key) = ev.key() else { return };
                 if key != trust_store_key(&topic) && key != epoch_store_key(&topic) { return; }
-                let _ = wake.try_send(());
+                let _ = wake.try_send(RetryReason::SiblingTrust);
             })
         };
 

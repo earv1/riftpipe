@@ -57,6 +57,53 @@ enum PathOutcome {
     AwaitingCompensator,
 }
 
+/// Why the text lane's recovery runs [`MeshText::retry`]. Every reason but `Pending` sweeps the board's text paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetryReason {
+    /// The session's first retry.
+    Startup,
+    /// A sibling tab's recovery wake ([`recovery::WakeListener`]).
+    SiblingWake,
+    /// A sibling tab changed this board's trust or epoch store (a `storage` event).
+    SiblingTrust,
+    /// This tab took the compensator lease.
+    Lease,
+    /// The idle sweep (`RECOVERY_IDLE_SWEEP_MS` in gossip.rs).
+    IdleSweep,
+    /// The once-a-second tick while something is pending ([`MeshText::retry_pending`]): it retries only the blocked
+    /// paths and the journal's intents.
+    Pending,
+}
+
+impl RetryReason {
+    pub(super) fn sweeps(self) -> bool {
+        self != RetryReason::Pending
+    }
+
+    /// The `mesh:retry:<reason>` span name.
+    fn measure(self) -> &'static str {
+        match self {
+            RetryReason::Startup => "mesh:retry:startup",
+            RetryReason::SiblingWake => "mesh:retry:sibling-wake",
+            RetryReason::SiblingTrust => "mesh:retry:sibling-trust",
+            RetryReason::Lease => "mesh:retry:lease",
+            RetryReason::IdleSweep => "mesh:retry:idle-sweep",
+            RetryReason::Pending => "mesh:retry:pending",
+        }
+    }
+}
+
+/// The `mesh:path:<input>` span name: the input [`MeshText::path_locked`] ran for.
+fn path_measure(input: &TextInput) -> &'static str {
+    match input {
+        TextInput::Admitted { .. } => "mesh:path:admitted",
+        TextInput::Save(_) => "mesh:path:save",
+        TextInput::Remove => "mesh:path:remove",
+        TextInput::Scan => "mesh:path:scan",
+        TextInput::Retry => "mesh:path:retry",
+    }
+}
+
 pub(super) struct MeshText {
     topic: [u8; 32],
     sy: Rc<SyncerCell>,
@@ -170,8 +217,10 @@ impl MeshText {
         notify: &mut Vec<Delivery>,
     ) -> Result<PathOutcome, JsValue> {
         let t = perf::start();
+        let kind = path_measure(&input);
         let outcome = self.path_locked_untimed(lock, path, input, notify).await;
         perf::measure("mesh:path", t);
+        perf::measure(kind, t);
         outcome
     }
 
@@ -863,25 +912,30 @@ impl MeshText {
         }
     }
 
-    pub(super) async fn retry(self: Rc<Self>) -> bool {
+    pub(super) async fn retry(self: Rc<Self>, reason: RetryReason) -> bool {
         let t = perf::start();
-        let changed = self.clone().retry_untimed().await;
+        let changed = self.clone().retry_untimed(reason).await;
         perf::measure("mesh:retry", t);
+        perf::measure(reason.measure(), t);
         changed
     }
 
-    async fn retry_untimed(self: Rc<Self>) -> bool {
+    async fn retry_untimed(self: Rc<Self>, reason: RetryReason) -> bool {
         if self.session.strong_count() == 0 {
             return false;
         }
         // Directory discovery is a hint. Neither a partial listing nor a failed
-        // read there decides whether a known record or file is missing.
-        let discovered = opfs::recovery_text_paths(self.topic)
-            .await
-            .unwrap_or_else(|e| {
-                warn(&e);
-                BTreeSet::new()
-            });
+        // read there decides whether a known record or file is missing. A pending tick skips it.
+        let discovered = if reason.sweeps() {
+            opfs::recovery_text_paths(self.topic)
+                .await
+                .unwrap_or_else(|e| {
+                    warn(&e);
+                    BTreeSet::new()
+                })
+        } else {
+            BTreeSet::new()
+        };
         let this = self.clone();
         let called = perf::start();
         let result = with_recovery_lock(self.topic, move |lock| async move {
@@ -906,8 +960,13 @@ impl MeshText {
             this.apply_locked(&lock, acc, None, &mut notify).await?;
             let mut paths = this.blocked_locked(&lock).await?;
             let blocked = paths.clone();
-            paths.extend(discovered);
-            paths.extend(this.cached_text_paths());
+            // A pending tick retries only the blocked paths and the journal's intents (`blocked_locked`),
+            // so a commit in this tab no longer rescans every clean path; the sweeps (startup, wakes,
+            // the idle sweep) still check them all.
+            if reason.sweeps() {
+                paths.extend(discovered);
+                paths.extend(this.cached_text_paths());
+            }
             const BATCH: usize = 8;
             let cursor = this.work.borrow().cursor.clone();
             let after = |p: &&String| cursor.as_ref().is_none_or(|c| *p > c);
@@ -1252,7 +1311,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         assert!(!tab.lane.sy.borrow().is_tombstoned(CARD));
         assert!(
             tab.changes.borrow().is_empty(),
@@ -1367,7 +1426,7 @@ mod tests {
         assert!(tab.drain().iter().any(contains_card), "no token change and no wake yet: the known record answers");
         let (send, wake) = futures_channel::oneshot::channel();
         let mut send = Some(send);
-        let _listener = recovery::WakeListener::new(topic, move || {
+        let _listener = recovery::WakeListener::in_sibling_tab(topic, move || {
             if let Some(send) = send.take() {
                 let _ = send.send(());
             }
@@ -1395,7 +1454,7 @@ mod tests {
         let _listener = recovery::WakeListener::new(topic, {
             let mut wake = wake_tx.clone();
             move || {
-                let _ = wake.try_send(());
+                let _ = wake.try_send(RetryReason::SiblingWake);
             }
         })
         .unwrap();
@@ -1415,6 +1474,113 @@ mod tests {
         assert!(
             matches!(woke, futures_util::future::Either::Right(_)),
             "the tab's own write woke its own recovery and ran a retry"
+        );
+    }
+
+    /// A sibling tab's commit still reaches this tab (tk_397eaa8f): its wake runs a full retry here, which reads the
+    /// sibling's record from OPFS and takes it in. `a` stands in for the other tab, so `b`'s wake (this page's tab id)
+    /// is a sibling's to it.
+    #[wasm_bindgen_test]
+    async fn recovery_web_sibling_write_wakes_a_full_retry() {
+        let topic = generate_secret();
+        let seed = generate_secret();
+        let a = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("tab-a"));
+        let (wake_tx, wake_rx) = futures_channel::mpsc::channel(1);
+        let _listener = recovery::WakeListener::in_sibling_tab(topic, {
+            let mut wake = wake_tx.clone();
+            move || {
+                let _ = wake.try_send(RetryReason::SiblingWake);
+            }
+        })
+        .unwrap();
+        let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded();
+        crate::gossip::spawn_recovery(a.lane.clone(), wake_rx, released_tx);
+        let b = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("tab-b"));
+        assert!(b
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save("theirs\n".into()))
+            .await
+            .unwrap());
+        let woke = futures_util::future::select(
+            released_rx.next(),
+            gloo_timers::future::TimeoutFuture::new(5_000),
+        )
+        .await;
+        assert!(
+            matches!(woke, futures_util::future::Either::Left(_)),
+            "the sibling's write must wake this tab's recovery"
+        );
+        assert!(b.lane.sy.borrow().durable(CARD).is_some());
+        assert_eq!(
+            a.lane.sy.borrow().durable(CARD),
+            b.lane.sy.borrow().durable(CARD),
+            "the woken retry takes in the sibling's committed record"
+        );
+        assert!(a.drain().iter().any(contains_card), "and publishes it");
+    }
+
+    /// An intent a crashed tab left in the journal still resumes on a pending tick: it skips clean paths, never the
+    /// journal's intents.
+    #[wasm_bindgen_test]
+    async fn recovery_web_pending_retry_resumes_an_intent_a_crashed_tab_left() {
+        let (topic, seed, cache, incoming) = fixture(false, true).await;
+        let crashed = Tab::new(topic, DeviceKey::from_seed(&seed), cache);
+        stop_after(topic, CARD, TextBarrier::Ready);
+        crashed.event(Some(incoming), Publish::None).await;
+        drop(crashed);
+        let id = DeviceKey::from_seed(&seed).id();
+        let intent = move || async move {
+            with_recovery_lock(topic, move |lock| async move {
+                Ok(lock.load_or_new(id).await?.text_intents().contains_key(CARD))
+            })
+            .await
+            .unwrap()
+        };
+        assert!(intent().await, "the crash leaves the intent in the journal");
+        let tab = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("restarted"));
+        tab.lane.clone().retry(RetryReason::Pending).await;
+        assert!(!intent().await, "the pending tick resumed and finished the intent");
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(lock
+                .read_visible_text(id, CARD)
+                .await?
+                .is_some_and(|text| !text.is_empty()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// With nothing blocked, a pending tick checks no clean path; a sweep does, and so picks up a checkout edited
+    /// outside `produce`.
+    #[wasm_bindgen_test]
+    async fn recovery_web_pending_retry_skips_clean_paths_until_a_sweep() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let writer = device_gossip_agent(&key);
+        let tab = Tab::new(topic, key, Syncer::new(writer.as_str()));
+        assert!(tab
+            .lane
+            .clone()
+            .produce(CARD.into(), TextInput::Save("mine\n".into()))
+            .await
+            .unwrap());
+        tab.drain();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_text_path_checked(&topic, CARD, "mine\nedited outside\n").await
+        })
+        .await
+        .unwrap();
+        tab.lane.clone().retry(RetryReason::Pending).await;
+        assert!(
+            !tab.drain().iter().any(contains_card),
+            "nothing blocked: the pending tick leaves clean paths alone"
+        );
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
+        assert!(
+            tab.drain().iter().any(contains_card),
+            "the idle sweep checks the checkout and publishes the edit"
         );
     }
 
@@ -1515,7 +1681,7 @@ mod tests {
             let waiter = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
             if fault {
                 inject_recovery_io(topic, CARD, RecoveryIo::ReadRecord);
-                waiter.lane.clone().retry().await;
+                waiter.lane.clone().retry(RetryReason::IdleSweep).await;
                 assert_eq!(
                     opfs::read_record_checked(&topic, CARD).await,
                     Lookup::Missing
@@ -1526,7 +1692,7 @@ mod tests {
                 );
                 assert!(!waiter.drain().iter().any(contains_card));
             }
-            waiter.lane.clone().retry().await;
+            waiter.lane.clone().retry(RetryReason::IdleSweep).await;
             assert_eq!(
                 opfs::read_record_checked(&topic, CARD).await,
                 Lookup::Found(expected.clone())
@@ -1610,7 +1776,7 @@ mod tests {
         let mut waiter = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("waiting"));
         let (grant, ()) = futures_util::join!(waiter.start_lease(), close);
         assert_eq!(grant, Some(LateLockGrant::AfterWait));
-        waiter.lane.clone().retry().await;
+        waiter.lane.clone().retry(RetryReason::IdleSweep).await;
         assert_eq!(
             opfs::read_record_checked(&topic, CARD).await,
             Lookup::Found(expected)
@@ -1633,7 +1799,7 @@ mod tests {
         })
         .await
         .unwrap();
-        old.lane.clone().retry().await;
+        old.lane.clone().retry(RetryReason::IdleSweep).await;
         with_recovery_lock(topic, move |lock| async move {
             assert!(lock
                 .read_visible_text(id, CARD)
@@ -1670,7 +1836,7 @@ mod tests {
             .unwrap());
         assert!(!other.drain().iter().any(contains_card));
         drop(original);
-        other.lane.clone().retry().await;
+        other.lane.clone().retry(RetryReason::IdleSweep).await;
         let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
             panic!("installed file")
         };
@@ -1712,7 +1878,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
             panic!("installed file")
         };
@@ -1775,13 +1941,13 @@ mod tests {
         assert!(repeated_deliveries.is_empty(), "waiting tabs must not wake each other in a loop");
         let (send, wake) = futures_channel::oneshot::channel();
         let mut send = Some(send);
-        let _listener = recovery::WakeListener::new(topic, move || {
+        let _listener = recovery::WakeListener::in_sibling_tab(topic, move || {
             if let Some(send) = send.take() { let _ = send.send(()); }
         }).unwrap();
         other.lane.notify(deliveries);
         wake.await.unwrap();
         assert!(!other.drain().iter().any(contains_card));
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         let mut sent_text = false;
         for msg in tab.drain() {
             if let SyncMsg::TextDelta { ops, .. } = msg {
@@ -1821,7 +1987,7 @@ mod tests {
         assert!(matches!(opfs::read_record_checked(&topic, CARD).await,
             Lookup::Found(DurablePath { kind: DurableKind::Deleted { .. }, .. })),
             "the removal must write a tombstone before trying to delete the checkout");
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Missing);
         assert!(tab.lane.sy.borrow().is_tombstoned(CARD));
     }
@@ -1839,7 +2005,7 @@ mod tests {
         let saved = format!("{installed}my work\n");
         assert!(tab.lane.clone().produce(CARD.into(), TextInput::Save(saved.clone())).await.unwrap());
         assert!(!tab.drain().iter().any(contains_card));
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         let mut sent = false;
         for msg in tab.drain() {
             if let SyncMsg::TextDelta { ops, .. } = msg {
@@ -1909,7 +2075,7 @@ mod tests {
             !tab.drain().iter().any(contains_card),
             "catch-up must not sign stale cached text after a sibling commit"
         );
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         assert!(
             tab.drain().iter().any(contains_card),
             "fresh checked state must become publishable"
@@ -2041,7 +2207,7 @@ mod tests {
                     .0
             );
         }
-        b.lane.clone().retry().await;
+        b.lane.clone().retry(RetryReason::IdleSweep).await;
         let Lookup::Found(text) = opfs::read_text_path_checked(&topic, CARD).await else {
             panic!("redo never installed")
         };
@@ -2186,7 +2352,7 @@ mod tests {
                 if let Some(send) = send.take() { let _ = send.send(()); }
             }
         }).unwrap();
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         caught_up.await.unwrap();
         assert!(tab.lane.caught_up() && !tab.lane.catch_up_held(),
             "a released path must not wait for another host Hello");
@@ -2310,7 +2476,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!spans.is_empty());
-        tab.lane.clone().retry().await;
+        tab.lane.clone().retry(RetryReason::IdleSweep).await;
         let Lookup::Found(record) = opfs::read_record_checked(&topic, CARD).await else {
             panic!("installed record")
         };

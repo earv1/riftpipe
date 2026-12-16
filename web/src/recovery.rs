@@ -1226,9 +1226,18 @@ async fn read_fenced_text_in(locks: Result<JsValue, JsValue>, topic: [u8; 32], p
     }
 }
 
+thread_local! {
+    /// This tab's id on its recovery wakes, so its own `WakeListener` skips them.
+    static TAB_ID: String = new_id().iter().map(|b| format!("{b:02x}")).collect();
+}
+
+/// Wakes the recovery of every other tab on board `topic`; this tab's own `WakeListener` skips it
+/// (a self-wake re-ran a full retry after every commit).
 pub(crate) fn wake_siblings(topic: [u8; 32]) {
     if let Ok(channel) = web_sys::BroadcastChannel::new(&lock_name(&topic)) {
-        let _ = channel.post_message(&JsValue::NULL);
+        TAB_ID.with(|id| {
+            let _ = channel.post_message(&JsValue::from_str(id));
+        });
         channel.close();
     }
 }
@@ -1239,14 +1248,36 @@ pub(crate) struct WakeListener {
 }
 
 impl WakeListener {
-    /// Calls `wake` on each sibling wake for `topic`, after forgetting this tab's known text records
-    /// at once: the waking tab may be an older build that wrote records without bumping the token.
-    pub(crate) fn new(topic: [u8; 32], mut wake: impl FnMut() + 'static) -> Option<Self> {
+    /// Calls `wake` on each sibling wake for `topic` (skipping this tab's own wakes), after
+    /// forgetting this tab's known text records at once: the waking tab may be an older build that
+    /// wrote records without bumping the token.
+    pub(crate) fn new(topic: [u8; 32], wake: impl FnMut() + 'static) -> Option<Self> {
+        let tab = TAB_ID.with(Clone::clone);
+        Self::for_tab(topic, tab, wake)
+    }
+
+    /// A listener standing in for another tab in a test page, so it takes this page's own wakes
+    /// as a sibling's.
+    #[cfg(test)]
+    pub(crate) fn in_sibling_tab(topic: [u8; 32], wake: impl FnMut() + 'static) -> Option<Self> {
+        Self::for_tab(topic, "sibling-tab".to_owned(), wake)
+    }
+
+    fn for_tab(
+        topic: [u8; 32],
+        tab: String,
+        mut wake: impl FnMut() + 'static,
+    ) -> Option<Self> {
         let channel = web_sys::BroadcastChannel::new(&lock_name(&topic)).ok()?;
-        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_| {
-            opfs::forget_known_records(&topic);
-            wake()
-        });
+        let event = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+            move |event: web_sys::MessageEvent| {
+                if event.data().as_string().as_deref() == Some(tab.as_str()) {
+                    return;
+                }
+                opfs::forget_known_records(&topic);
+                wake()
+            },
+        );
         channel.set_onmessage(Some(event.as_ref().unchecked_ref()));
         Some(Self {
             channel,
