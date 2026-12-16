@@ -401,7 +401,7 @@ impl Rendezvous {
                             .filter_map(addr_of)
                             .collect();
                         let new = addrs.iter().filter(|addr| known.insert(*addr.id.as_bytes())).count();
-                        gate.on_found(new);
+                        gate.on_found(now_ms(), new);
                         gate.on_record_dialable(addrs.iter().any(|addr| addr.relay_urls().next().is_some()));
                         if gate.has_quick_retry() {
                             relay_updates.get_or_insert_with(|| lookup.start_relay_updates());
