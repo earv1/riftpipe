@@ -4,8 +4,9 @@
 //! **Owner side.** While a board is open ([`listen`], started by `irohConnect`, stopped
 //! with the session), the page reads the board's invite records (`invites/*.rec`) and
 //! sits on the channel of each one that hasn't expired, listing itself in the channel's
-//! record. `createInvite()` makes and records a new invite, `boardInvites()` lists the live
-//! ones and `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
+//! record. `draftInvite()` makes a fresh, unrecorded invite (the Share dialog shows it), `activateInvite()`
+//! records it when it's copied, `createInvite()` does both at once (a card's Copy link), `boardInvites()` lists
+//! the live ones and `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
 //! them (only on a device that may answer: an Admin of a claimed board, anyone on an open
 //! one) and `answerInviteRequest()` approves (grant + board link sealed to the requester)
 //! or denies. A request on a revoked or expired invite is answered so at once.
@@ -335,38 +336,83 @@ pub fn board_id_of_topic(topic_hex: String) -> Option<String> {
 }
 
 /// What invite link `link` (a URL ending in `#inv1.…`, or the fragment alone) names, as
-/// JSON `{"board": <32 hex>, "expiresMs": <ms>}`; `null` if it isn't an invite link (an
+/// JSON `{"id", "board", "expiresMs"}` (`id`: 32 hex); `null` if it isn't an invite link (an
 /// old link carries the board's ticket instead).
 #[wasm_bindgen(js_name = parseInviteLink)]
 pub fn parse_invite_link(link: String) -> Option<String> {
     let l = InviteLink::parse(&link)?;
-    Some(serde_json::json!({ "board": hex(&l.board), "expiresMs": l.expires_ms }).to_string())
+    Some(serde_json::json!({ "id": hex(&l.id()), "board": hex(&l.board), "expiresMs": l.expires_ms }).to_string())
 }
 
-/// A new invite to the open board, recorded on the board, as the fragment an invite link
-/// carries (`inv1.…`): every call makes a new key. `ttl_ms` (tests) makes a new one that
-/// lasts that long. Rejects when this device can't write the board (where invites are
-/// recorded).
-#[wasm_bindgen(js_name = createInvite)]
-pub async fn create_invite(ttl_ms: Option<f64>) -> Result<String, JsValue> {
+/// A new invite to the open board, as the fragment an invite link carries (`inv1.…`), recorded nowhere: it works
+/// only once [`activate_invite`] records it, so a link nobody copied never reaches the board. Throws when the
+/// board isn't open or this device can't write it (where invites are recorded).
+#[wasm_bindgen(js_name = draftInvite)]
+pub fn draft_invite() -> Result<String, JsValue> {
+    let (topic, board, _, _) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
+    if !crate::gossip::active_may_make_invite(topic) {
+        return Err(JsValue::from_str("this device can't invite people to the board"));
+    }
+    Ok(InviteLink::generate(board, now_ms(), INVITE_TTL_MS).encode())
+}
+
+/// Activate invite `fragment` (a [`draft_invite`] result, or a URL ending in it): record it on the board, signed by
+/// this device and labelled with what it opens (`target`, app-defined, e.g. a card id; none = the board), a
+/// `title` and this device's name `by_name`. Resolves to its id (32 hex) once the record is stored here, so the
+/// link works before it's handed out. An invite already recorded resolves at once and records nothing. Rejects,
+/// recording nothing, when it isn't an invite link, names another board, has expired or was revoked, this device
+/// can't write the board, or the write fails.
+#[wasm_bindgen(js_name = activateInvite)]
+pub async fn activate_invite(fragment: String, target: Option<String>, title: Option<String>, by_name: Option<String>) -> Result<String, JsValue> {
     let (topic, board, records, wake) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
     if !crate::gossip::active_may_make_invite(topic) {
         return Err(JsValue::from_str("this device can't invite people to the board"));
     }
-    let me = crate::tree_sync::load_or_create_device();
+    let link = InviteLink::parse(&fragment).ok_or_else(|| JsValue::from_str("not an invite link"))?;
+    if link.board != board {
+        return Err(JsValue::from_str("that invite is for another board"));
+    }
     let now = now_ms();
+    let id = link.id();
+    let known = records.borrow().get(&id).map(|r| r.status(now));
+    match known {
+        Some(InviteStatus::Live) => return Ok(hex(&id)),
+        Some(InviteStatus::Revoked) => return Err(JsValue::from_str("that invite was revoked")),
+        Some(InviteStatus::Expired) => return Err(JsValue::from_str("that invite has expired")),
+        None if link.expired(now) => return Err(JsValue::from_str("that invite has expired")),
+        None => {}
+    }
+    // Recorded but not re-read yet (another tab, a moment ago): leave it as it is.
+    if let Ok(Some(_)) = crate::file::read_file(record_path(&id)).await {
+        let _ = wake.unbounded_send(());
+        return Ok(hex(&id));
+    }
+    let me = crate::tree_sync::load_or_create_device();
+    let rec = InviteRecord::create(&me, link, now).with_label(&me, target.as_deref(), title.as_deref().unwrap_or(""), by_name.as_deref().unwrap_or(""));
+    save_record(topic, rec, &records, &wake).await?;
+    crate::events::log("auth.invite.create", serde_json::json!({ "invite": hex(&id), "expiresMs": link.expires_ms }));
+    notify();
+    Ok(hex(&id))
+}
+
+/// A new invite to the open board, recorded at once, as its fragment (`inv1.…`): a card's Copy link, which
+/// copies straight away. `ttl_ms` (tests) makes it last that long instead of 24 h; `target`, `title`, `by_name`
+/// label it as [`activate_invite`] does. Rejects as [`activate_invite`] does.
+#[wasm_bindgen(js_name = createInvite)]
+pub async fn create_invite(ttl_ms: Option<f64>, target: Option<String>, title: Option<String>, by_name: Option<String>) -> Result<String, JsValue> {
+    let (_, board, _, _) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
     let ttl = ttl_ms.map_or(INVITE_TTL_MS, |t| t.max(0.0) as u64);
-    let link = InviteLink::generate(board, now, ttl);
-    save_record(topic, InviteRecord::create(&me, link, now), &records, &wake).await?;
-    crate::events::log("auth.invite.create", serde_json::json!({ "invite": hex(&link.id()), "expiresMs": link.expires_ms }));
+    let link = InviteLink::generate(board, now_ms(), ttl);
+    activate_invite(link.encode(), target, title, by_name).await?;
     Ok(link.encode())
 }
 
 /// The open board's live invites, newest first, as a JSON array of
-/// `{"id", "by", "mine", "createdMs", "expiresMs"}` (`by`: the maker's device id).
+/// `{"id", "by", "byName", "mine", "mayRevoke", "createdMs", "expiresMs", "target", "title"}`
+/// (`target` null for the board; `title`/`byName` "" when unlabelled).
 #[wasm_bindgen(js_name = boardInvites)]
 pub fn board_invites() -> String {
-    let Some((_, _, records, _)) = owner_handle() else { return "[]".into() };
+    let Some((topic, _, records, _)) = owner_handle() else { return "[]".into() };
     let me = crate::tree_sync::load_or_create_device().id();
     let now = now_ms();
     let records = records.borrow();
@@ -375,12 +421,17 @@ pub fn board_invites() -> String {
     let items: Vec<serde_json::Value> = live
         .into_iter()
         .map(|r| {
+            let label = r.valid_label();
             serde_json::json!({
                 "id": hex(&r.link.id()),
                 "by": hex(&r.by),
+                "byName": label.map_or("", |l| l.by_name.as_str()),
                 "mine": r.by == me,
+                "mayRevoke": crate::gossip::active_honors_invite(topic, r.by, Some(me)),
                 "createdMs": r.created_ms,
                 "expiresMs": r.link.expires_ms,
+                "target": label.and_then(|l| l.target.clone()),
+                "title": label.map_or("", |l| l.title.as_str()),
             })
         })
         .collect();
