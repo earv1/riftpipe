@@ -346,6 +346,13 @@ async fn read_checked_bytes(parent: &FileSystemDirectoryHandle, name: &str) -> R
 }
 
 pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Lookup<String> {
+    let t = crate::perf::start();
+    let lookup = read_text_path_unmeasured(topic, path).await;
+    crate::perf::measure("opfs:read-text", t);
+    lookup
+}
+
+async fn read_text_path_unmeasured(topic: &[u8; 32], path: &str) -> Lookup<String> {
     lookup_result(async {
         let name = text_leaf(path)?;
         if fail_recovery_io(topic, path, RecoveryIo::ReadText) {
@@ -446,7 +453,9 @@ pub(crate) async fn read_record_known(topic: &[u8; 32], path: &str) -> Lookup<Du
 
 pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
     let token = current_record_token(topic);
+    let t = crate::perf::start();
     let lookup = read_record_unknown(topic, path).await;
+    crate::perf::measure("opfs:read-record", t);
     // Keep what was read only if no record write landed meanwhile.
     if token.is_some() && stored_record_token(topic) == token {
         with_known_records(topic, |board| match &lookup {
@@ -482,7 +491,9 @@ async fn read_record_unknown(topic: &[u8; 32], path: &str) -> Lookup<DurablePath
 
 pub(crate) async fn write_record_checked(topic: &[u8; 32], record: &DurablePath) -> Result<(), JsValue> {
     text_leaf(&record.path)?;
+    let t = crate::perf::start();
     let result = write_record_unmarked(topic, record).await;
+    crate::perf::measure("opfs:write-record", t);
     record_written(topic, &record.path, result.is_ok().then_some(record));
     result
 }
@@ -534,6 +545,13 @@ pub(crate) async fn clear_recovery_record_temps(topic: &[u8; 32]) -> Result<(), 
 }
 
 pub(crate) async fn write_text_path_checked(topic: &[u8; 32], path: &str, content: &str) -> Result<(), JsValue> {
+    let t = crate::perf::start();
+    let written = write_text_path_unmeasured(topic, path, content).await;
+    crate::perf::measure("opfs:write-text", t);
+    written
+}
+
+async fn write_text_path_unmeasured(topic: &[u8; 32], path: &str, content: &str) -> Result<(), JsValue> {
     let name = text_leaf(path)?;
     let mut parent = board_root(topic).await?;
     if let Some((dirs, _)) = path.rsplit_once('/') {

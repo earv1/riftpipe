@@ -176,6 +176,15 @@ fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue>
     Ok(tx)
 }
 
+/// Records `performance.measure(name)` from `start` when dropped (every exit of a scope).
+struct MeasureOnDrop(&'static str, Option<f64>);
+
+impl Drop for MeasureOnDrop {
+    fn drop(&mut self) {
+        crate::perf::measure(self.0, self.1);
+    }
+}
+
 impl RecoveryLock {
     pub(crate) async fn load(&self, device: DeviceId) -> Lookup<RecoveryState> {
         match self.access(device, false, |state| Ok((state, ()))).await {
@@ -209,7 +218,22 @@ impl RecoveryLock {
         change: impl FnOnce(Option<RecoveryState>) -> Result<(Option<RecoveryState>, T), JsValue>
             + 'static,
     ) -> Result<(Option<RecoveryState>, T), JsValue> {
+        let t = crate::perf::start();
+        let accessed = self.access_unmeasured(device, write, change).await;
+        crate::perf::measure(if write { "recovery:idb-write" } else { "recovery:idb-read" }, t);
+        accessed
+    }
+
+    async fn access_unmeasured<T: 'static>(
+        &self,
+        device: DeviceId,
+        write: bool,
+        change: impl FnOnce(Option<RecoveryState>) -> Result<(Option<RecoveryState>, T), JsValue>
+            + 'static,
+    ) -> Result<(Option<RecoveryState>, T), JsValue> {
+        let t = crate::perf::start();
         let db = open_database().await?;
+        crate::perf::measure("recovery:idb-open", t);
         let tx = if write {
             strict_write_transaction(&db.0)?
         } else {
@@ -713,6 +737,7 @@ impl RecoveryLock {
         rebirths: &SessionRebirths,
     ) -> Result<Option<TextOutcome>, JsValue> {
         for _ in 0..16 {
+            let step = crate::perf::start();
             let state = self.load_or_new(device).await?;
             let Some(intent) = state.text_intents().get(path) else {
                 return Ok(None);
@@ -756,6 +781,18 @@ impl RecoveryLock {
                 );
             }
             let path_owned = path.to_owned();
+            crate::perf::measure("recovery:effect-inputs", step);
+            let step = crate::perf::start();
+            let span = match &effect {
+                TextEffect::Stage => "recovery:effect:stage",
+                TextEffect::WriteRecord => "recovery:effect:write-record",
+                TextEffect::MarkReady(_) => "recovery:effect:mark-ready",
+                TextEffect::Project => "recovery:effect:project",
+                TextEffect::MarkVisible => "recovery:effect:mark-visible",
+                TextEffect::Finish => "recovery:effect:finish",
+                _ => "recovery:effect:other",
+            };
+            let _measure = MeasureOnDrop(span, step);
             match effect {
                 TextEffect::Stage => {
                     let observed = match checked_before {
