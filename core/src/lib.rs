@@ -7,6 +7,7 @@
 pub mod antientropy;
 pub mod crypto;
 pub mod epoch;
+pub mod head;
 pub mod identity;
 pub mod image;
 pub mod invite;
@@ -22,6 +23,7 @@ pub mod rendezvous;
 pub mod sync;
 pub mod text;
 pub mod ticket;
+pub mod wake;
 pub mod wal;
 
 pub use text::EgWalkerText;

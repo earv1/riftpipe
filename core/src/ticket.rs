@@ -11,18 +11,63 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{BoardSecret, SECRET_LEN};
+use crate::identity::validate_server_url;
 
 pub const TICKET_V2_PREFIX: &str = "t2.";
 pub const MAX_TICKET_LEN: usize = 8 * 1024;
 pub const MAX_TICKET_EXTS: usize = 16;
-/// Reserved TLV extension tag for board-server `ServerHint { wake_url: String, endpoint_id: [u8; 32] }`.
+/// Reserved TLV extension tag for board-server [`ServerHint`].
 pub const EXT_SERVER_HINT: u8 = 1;
+
+/// Board-server hint carried in `TicketV2` extension tag [`EXT_SERVER_HINT`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ServerHint {
+    pub wake_url: String,
+    pub head_base_url: Option<String>,
+    pub endpoint_id: [u8; 32],
+}
+
+impl ServerHint {
+    /// Validate `wake_url` and optional `head_base_url` with [`validate_server_url`].
+    pub fn validate_urls(&self, allow_dev: bool) -> bool {
+        validate_server_url(&self.wake_url, allow_dev)
+            && self.head_base_url.as_deref().is_none_or(|u| validate_server_url(u, allow_dev))
+    }
+
+    /// Validate URLs and encode as a `(EXT_SERVER_HINT, bytes)` TLV extension entry.
+    pub fn encode_ext(&self, allow_dev: bool) -> Result<(u8, Vec<u8>), TicketError> {
+        if !self.validate_urls(allow_dev) {
+            return Err(TicketError::InvalidExt(EXT_SERVER_HINT));
+        }
+        let bytes = postcard::to_allocvec(self).map_err(|_| TicketError::InvalidExt(EXT_SERVER_HINT))?;
+        Ok((EXT_SERVER_HINT, bytes))
+    }
+
+    /// Decode a [`ServerHint`] extension payload, rejecting trailing bytes or invalid URLs.
+    pub fn decode_ext(bytes: &[u8], allow_dev: bool) -> Option<Self> {
+        let (hint, rem): (Self, &[u8]) = postcard::take_from_bytes(bytes).ok()?;
+        if !rem.is_empty() || !hint.validate_urls(allow_dev) {
+            return None;
+        }
+        Some(hint)
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TicketV2 {
     pub board: BoardSecret,
     pub host: Vec<u8>,
     pub exts: Vec<(u8, Vec<u8>)>,
+}
+
+impl TicketV2 {
+    /// Decode the [`ServerHint`] carried in extension tag [`EXT_SERVER_HINT`], if present and valid.
+    pub fn server_hint(&self, allow_dev: bool) -> Option<ServerHint> {
+        self.exts
+            .iter()
+            .find(|(tag, _)| *tag == EXT_SERVER_HINT)
+            .and_then(|(_, bytes)| ServerHint::decode_ext(bytes, allow_dev))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +79,7 @@ pub enum TicketError {
     TrailingBytes,
     TooManyExts,
     DuplicateExtTag(u8),
+    InvalidExt(u8),
 }
 
 impl fmt::Display for TicketError {
@@ -46,6 +92,7 @@ impl fmt::Display for TicketError {
             Self::TrailingBytes => f.write_str("trailing bytes in ticket payload"),
             Self::TooManyExts => f.write_str("too many ticket extensions"),
             Self::DuplicateExtTag(tag) => write!(f, "duplicate ticket extension tag {tag}"),
+            Self::InvalidExt(tag) => write!(f, "invalid ticket extension tag {tag}"),
         }
     }
 }
@@ -261,5 +308,84 @@ mod tests {
         assert_eq!(bound_bytes[0], 1);
         assert_eq!(&bound_bytes[1..33], &[0x42; 32]);
         assert_eq!(&bound_bytes[33..65], &[0x43; 32]);
+    }
+
+    #[test]
+    fn server_hint_round_trips_on_creator_bound_and_legacy_and_forces_t2() {
+        let hint = ServerHint {
+            wake_url: "https://board.example.com/wake".into(),
+            head_base_url: Some("https://cdn.example.com/heads".into()),
+            endpoint_id: [0x77; 32],
+        };
+        let ext = hint.encode_ext(false).expect("encode hint");
+        assert_eq!(ext.0, EXT_SERVER_HINT);
+
+        let host = vec![1, 2, 3, 4];
+        let bound = BoardSecret::CreatorBound { nonce: [0x11; 32], creator: [0x22; 32] };
+        let t_bound = encode(&bound, &host, std::slice::from_ref(&ext)).expect("encode bound");
+        assert!(t_bound.starts_with(TICKET_V2_PREFIX));
+        let d_bound = decode(&t_bound).expect("decode bound");
+        assert_eq!(d_bound.server_hint(false), Some(hint.clone()));
+
+        // Legacy + ServerHint emits t2., while extension-free Legacy stays bare hex.
+        let legacy = BoardSecret::Legacy([0x33; 32]);
+        let t_legacy_hint = encode(&legacy, &host, std::slice::from_ref(&ext)).expect("encode legacy hint");
+        assert!(t_legacy_hint.starts_with(TICKET_V2_PREFIX));
+        let d_legacy_hint = decode(&t_legacy_hint).expect("decode legacy hint");
+        assert_eq!(d_legacy_hint.server_hint(false), Some(hint));
+
+        let t_legacy_bare = encode(&legacy, &host, &[]).expect("encode legacy bare");
+        assert!(!t_legacy_bare.starts_with(TICKET_V2_PREFIX));
+        assert_eq!(decode(&t_legacy_bare).expect("decode bare").server_hint(false), None);
+    }
+
+    #[test]
+    fn server_hint_rejects_trailing_bytes_ssrf_urls_and_ignores_unknown_exts() {
+        let hint = ServerHint {
+            wake_url: "https://board.example.com/wake".into(),
+            head_base_url: None,
+            endpoint_id: [0x55; 32],
+        };
+        let (tag, mut bytes) = hint.encode_ext(false).unwrap();
+        assert_eq!(tag, EXT_SERVER_HINT);
+        bytes.push(0x00);
+        assert_eq!(ServerHint::decode_ext(&bytes, false), None);
+
+        let bound = BoardSecret::CreatorBound { nonce: [0x11; 32], creator: [0x22; 32] };
+        let with_trailing = TicketV2 {
+            board: bound,
+            host: vec![1, 2],
+            exts: vec![(99, vec![1, 2, 3]), (EXT_SERVER_HINT, bytes)],
+        };
+        let enc_trailing = encode_v2(&with_trailing).unwrap();
+        assert_eq!(decode(&enc_trailing).unwrap().server_hint(false), None);
+
+        // Unknown extension tags are ignored when valid ServerHint is absent or present.
+        let valid_ext = hint.encode_ext(false).unwrap();
+        let with_unknown = TicketV2 {
+            board: bound,
+            host: vec![1, 2],
+            exts: vec![(99, vec![9, 8, 7]), valid_ext],
+        };
+        let enc_unknown = encode_v2(&with_unknown).unwrap();
+        assert_eq!(decode(&enc_unknown).unwrap().server_hint(false), Some(hint));
+
+        // Private/loopback URLs rejected unless allow_dev = true.
+        let loopback = ServerHint {
+            wake_url: "http://127.0.0.1:8080/wake".into(),
+            head_base_url: Some("https://10.0.0.1/heads".into()),
+            endpoint_id: [0x88; 32],
+        };
+        assert_eq!(loopback.encode_ext(false), Err(TicketError::InvalidExt(EXT_SERVER_HINT)));
+
+        let loopback_only = ServerHint {
+            wake_url: "http://127.0.0.1:8080/wake".into(),
+            head_base_url: Some("http://localhost:8080/heads".into()),
+            endpoint_id: [0x88; 32],
+        };
+        assert_eq!(loopback_only.encode_ext(false), Err(TicketError::InvalidExt(EXT_SERVER_HINT)));
+        let (_, dev_bytes) = loopback_only.encode_ext(true).expect("allow_dev encodes loopback");
+        assert_eq!(ServerHint::decode_ext(&dev_bytes, false), None);
+        assert_eq!(ServerHint::decode_ext(&dev_bytes, true), Some(loopback_only));
     }
 }
