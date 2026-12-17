@@ -113,6 +113,8 @@ pub fn board_fingerprint(secret: &[u8; 32]) -> String {
 /// [`raise_auth_mark`]). Same key ⇒ same EndpointId, same secret ⇒ same topic: a restarted
 /// host is the SAME board.
 pub const HOST_FILE: &str = ".riftpipe-host";
+/// `<dir>/.riftpipe-host.v2`: postcard-encoded v2 `HostFile` (for creator-bound boards).
+pub const HOST_FILE_V2: &str = ".riftpipe-host.v2";
 /// `<dir>/.riftpipe-peers`: postcard `PeerBook` (peers seen on this board, with their
 /// last-seen times and last-known addresses). Machine-local: dot-paths never sync.
 pub const PEERS_FILE: &str = ".riftpipe-peers";
