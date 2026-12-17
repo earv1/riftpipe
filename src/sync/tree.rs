@@ -4659,6 +4659,42 @@ mod tests {
         std::fs::remove_dir_all(&db).ok();
     }
 
+    /// A fresh native TreePeer receiving `Lww`/`Record` (`row.toml`) before `TextDelta`
+    /// (`card.md`, `board.md`) writes each file cleanly with no replies or recovery churn, and converges.
+    #[test]
+    fn catchup_rows_before_text_converges_on_fresh_tree_peer() {
+        let (da, db) = (dir("catchup-order-a"), dir("catchup-order-b"));
+        let (mut a, mut b) = (TreePeer::new(), TreePeer::new());
+        std::fs::write(da.join("board.md"), "# Board\n\n- Backlog\n- Done\n").unwrap();
+        std::fs::write(da.join("meta.toml"), "v = 1\n").unwrap();
+        let card = "tickets/r1/card.md";
+        std::fs::create_dir_all(da.join("tickets/r1")).unwrap();
+        std::fs::write(da.join(card), "# Card One\n").unwrap();
+        write_row(&da, "column = \"Backlog\"\ndone = false\nposition = 0\n");
+        a.seed(&da);
+
+        let replies = a.apply_and_persist(b.hello(), &da);
+        let first_text = replies.iter().position(|m| matches!(m, SyncMsg::TextDelta { .. })).expect("text delta");
+        let last_meta = replies
+            .iter()
+            .rposition(|m| matches!(m, SyncMsg::Lww { .. } | SyncMsg::Record { .. }))
+            .expect("lww or record");
+        assert!(last_meta < first_text, "Lww/Record must precede TextDelta in Hello reply");
+
+        for m in replies {
+            let out = b.apply_and_persist(m, &db);
+            assert!(out.is_empty(), "fresh TreePeer should emit no replies during catch-up");
+        }
+        assert_eq!(std::fs::read_to_string(db.join("board.md")).unwrap(), "# Board\n\n- Backlog\n- Done\n");
+        assert_eq!(std::fs::read_to_string(db.join("meta.toml")).unwrap(), "v = 1\n");
+        assert_eq!(std::fs::read_to_string(db.join(card)).unwrap(), "# Card One\n");
+        assert_eq!(std::fs::read_to_string(db.join(ROW_P)).unwrap(), "column = \"Backlog\"\ndone = false\nposition = 0\n");
+        assert!(a.apply_and_persist(b.hello(), &da).is_empty(), "a sees b caught up");
+        assert!(b.apply_and_persist(a.hello(), &db).is_empty(), "b sees a caught up");
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
     /// A restart keeps every field's stamp; a field edited while down is re-stamped alone.
     #[test]
     fn row_restart_keeps_stamps_and_offline_edits_restamp_one_field() {
