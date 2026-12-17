@@ -1067,7 +1067,7 @@ impl TreeSync {
             }
             let applied = scratch.receive(msg);
             if let Some(change) = &applied.change {
-                crate::opfs::install_pair_text(board, change, &before).await?;
+                crate::opfs::install_pair_text(&lock, board, change, &before).await?;
             }
             // Only install the pair's in-memory tip after the checked file
             // projection. This transport does not own the mesh's causal records.

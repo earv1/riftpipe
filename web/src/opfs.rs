@@ -922,7 +922,10 @@ pub(crate) fn queue_merged_file(topic: [u8; 32], path: String, bytes: Vec<u8>, a
 
 /// Install a pair projection under the board operation lock.
 pub(crate) async fn install_pair_text(
-    topic: [u8; 32], change: &riftpipe_core::sync::Change, before: &Lookup<String>,
+    lock: &crate::recovery::RecoveryLock,
+    topic: [u8; 32],
+    change: &riftpipe_core::sync::Change,
+    before: &Lookup<String>,
 ) -> Result<(), JsValue> {
     use riftpipe_core::sync::Change;
     let path = match change { Change::Write { path, .. } | Change::Remove { path } => path };
@@ -930,13 +933,16 @@ pub(crate) async fn install_pair_text(
     if &current != before || matches!(current, Lookup::Unreadable(_)) {
         return Err(JsValue::from_str("pair merge has a stale checkout"));
     }
-    match change {
-        Change::Write { bytes, .. } => {
-            let text = std::str::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
-            write_text_path_checked(&topic, path, text).await
+    lock.with_direct_text_write(path, async {
+        match change {
+            Change::Write { bytes, .. } => {
+                let text = std::str::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                write_text_path_checked(&topic, path, text).await
+            }
+            Change::Remove { .. } => remove_text_path_checked(&topic, path).await.map(|_| ()),
         }
-        Change::Remove { .. } => remove_text_path_checked(&topic, path).await.map(|_| ()),
-    }
+    })
+    .await
 }
 
 thread_local! {
@@ -1065,30 +1071,43 @@ async fn drain_writes() {
             // text commits in the pair or mesh receive lane, not this queue.
             let device = crate::tree_sync::load_or_create_device().id();
             let text_path = path.clone();
+            let (file_op, record_op, after) = (w.file, w.record, w.after);
+            let has_file_op = file_op.is_some();
             let result = with_recovery_lock(topic, move |lock| async move {
+                if !valid_text_path(&text_path) {
+                    return Err(JsValue::from_str("invalid recovery text path"));
+                }
                 lock.require_unreserved_text(device, &text_path).await?;
-                match w.file {
-                    Some(FileOp::Write(bytes)) => write_path_in(&topic, &text_path, &bytes).await?,
-                    Some(FileOp::Remove) => { remove_text_path_checked(&topic, &text_path).await?; }
-                    None => {}
-                }
-                match w.record {
-                    Some(RecordOp::Write(bytes)) => {
-                        let record: DurablePath = postcard::from_bytes(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
-                        write_record_checked(&topic, &record).await?;
+                let apply_ops = async {
+                    match file_op {
+                        Some(FileOp::Write(bytes)) => write_path_in(&topic, &text_path, &bytes).await?,
+                        Some(FileOp::Remove) => { remove_text_path_checked(&topic, &text_path).await?; }
+                        None => {}
                     }
-                    Some(RecordOp::Remove) => {
-                        let root = board_root(&topic).await?;
-                        if let Ok(dir) = subdir(&root, SYNC_DIR, false).await {
-                            record_write_starts(&topic, &text_path).await?;
-                            let removed = JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&text_path)))).await;
-                            record_write_ends(&topic, &text_path, None).await;
-                            removed?;
+                    match record_op {
+                        Some(RecordOp::Write(bytes)) => {
+                            let record: DurablePath = postcard::from_bytes(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                            write_record_checked(&topic, &record).await?;
                         }
+                        Some(RecordOp::Remove) => {
+                            let root = board_root(&topic).await?;
+                            if let Ok(dir) = subdir(&root, SYNC_DIR, false).await {
+                                record_write_starts(&topic, &text_path).await?;
+                                let removed = JsFuture::from(dir.remove_entry(&format!("{}.rec", riftpipe_core::sync::record_name(&text_path)))).await;
+                                record_write_ends(&topic, &text_path, None).await;
+                                removed?;
+                            }
+                        }
+                        None => {}
                     }
-                    None => {}
+                    Ok::<_, JsValue>(())
+                };
+                if has_file_op {
+                    lock.with_direct_text_write(&text_path, apply_ops).await?;
+                } else {
+                    apply_ops.await?;
                 }
-                Ok(w.after)
+                Ok(after)
             }).await;
             match result {
                 Ok(after) => for f in after { f(); },
@@ -1523,8 +1542,12 @@ pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<
                 Lookup::Unreadable(e) => return Err(e.into()),
             }
             if active_board() != topic { return Ok(None); }
-            write_text_path_checked(&topic, &path, &text).await?;
-            remove_path_under(&q, &path).await?;
+            lock.with_direct_text_write(&path, async {
+                write_text_path_checked(&topic, &path, &text).await?;
+                remove_path_under(&q, &path).await?;
+                Ok::<_, JsValue>(())
+            })
+            .await?;
             Ok(Some(text))
         }).await;
     }
@@ -1553,11 +1576,12 @@ async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest:
             }
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             if let Some(text) = read_text(&dir, &name).await {
-                let result = if let (Some(topic), true) = (board, is_text_path(&path)) {
+                let result = if let (Some(topic), true) = (board, addresses_text(&path)) {
                     let device = crate::tree_sync::load_or_create_device().id();
                     with_recovery_lock(topic, move |lock| async move {
                         lock.require_unreserved_text(device, &path).await?;
-                        write_text_path_checked(&topic, &path, &text).await
+                        lock.with_direct_text_write(&path, write_text_path_checked(&topic, &path, &text))
+                            .await
                     }).await
                 } else {
                     write_path_under(dest, &path, text.as_bytes()).await
@@ -2190,12 +2214,12 @@ mod tests {
     async fn recovery_web_stale_pair_projection_preserves_new_checkout() {
         let topic = riftpipe_core::crypto::generate_secret();
         let path = "card.md";
-        with_recovery_lock(topic, move |_| async move {
+        with_recovery_lock(topic, move |lock| async move {
             write_text_path_checked(&topic, path, "old").await?;
             let old = read_text_path_checked(&topic, path).await;
             write_text_path_checked(&topic, path, "mesh edit").await?;
             let stale = riftpipe_core::sync::Change::Write { path: path.into(), bytes: b"pair edit".to_vec() };
-            assert!(install_pair_text(topic, &stale, &old).await.is_err());
+            assert!(install_pair_text(&lock, topic, &stale, &old).await.is_err());
             Ok(())
         }).await.unwrap();
         assert_eq!(read_text_path_checked(&topic, path).await, Lookup::Found("mesh edit".into()),
