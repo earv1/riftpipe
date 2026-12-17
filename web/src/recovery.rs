@@ -1096,11 +1096,14 @@ impl RecoveryLock {
             }
             TextDraft::Unchanged { .. } => Ok(None),
             TextDraft::CreateUntrackedEmpty => {
-                opfs::write_text_path_checked(&self.topic, path, "").await?;
+                self.with_direct_text_write(path, opfs::write_text_path_checked(&self.topic, path, ""))
+                    .await?;
                 Ok(Some(no_change(scratch.durable(path), true)))
             }
             TextDraft::RemoveUntrackedEmpty => {
-                let removed = opfs::remove_text_path_checked(&self.topic, path).await?;
+                let removed = self
+                    .with_direct_text_write(path, opfs::remove_text_path_checked(&self.topic, path))
+                    .await?;
                 Ok(Some(no_change(scratch.durable(path), removed)))
             }
         }

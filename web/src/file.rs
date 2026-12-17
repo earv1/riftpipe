@@ -42,6 +42,15 @@ async fn produce_text(
     path: String,
     snapshot: Option<String>,
 ) -> Result<bool, JsValue> {
+    produce_text_for_mode(topic, path, snapshot, crate::tree_sync::link_sync_up()).await
+}
+
+async fn produce_text_for_mode(
+    topic: [u8; 32],
+    path: String,
+    snapshot: Option<String>,
+    link: bool,
+) -> Result<bool, JsValue> {
     let input = || snapshot.clone().map_or(TextInput::Remove, TextInput::Save);
     if let Some(result) = crate::gossip::try_produce_text(topic, path.clone(), input()).await {
         return result;
@@ -51,20 +60,25 @@ async fn produce_text(
     // A disconnected write has a fresh writer identity, independent of any mesh session.
     let writer = crate::gossip::device_gossip_agent(&identity);
     let rebirths = SessionRebirths::default();
-    let link = crate::tree_sync::link_sync_up();
     let removing = snapshot.is_none();
     let Some(saved) = with_recovery_lock(topic, {
         let (path, input) = (path.clone(), input());
         move |lock| async move {
             if link {
                 lock.require_unreserved_text(device, &path).await?;
-                return match input {
-                    TextInput::Save(text) => opfs::write_text_path_checked(&topic, &path, &text)
-                        .await
-                        .map(|()| Some(true)),
-                    TextInput::Remove => opfs::remove_text_path_checked(&topic, &path).await.map(Some),
-                    _ => unreachable!("file API text producer"),
-                };
+                return lock
+                    .with_direct_text_write(&path, async {
+                        match input {
+                            TextInput::Save(text) => opfs::write_text_path_checked(&topic, &path, &text)
+                                .await
+                                .map(|()| Some(true)),
+                            TextInput::Remove => opfs::remove_text_path_checked(&topic, &path)
+                                .await
+                                .map(Some),
+                            _ => unreachable!("file API text producer"),
+                        }
+                    })
+                    .await;
             }
             let removed = if removing {
                 lock.read_visible_text(device, &path).await?.is_some()
