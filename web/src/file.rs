@@ -42,6 +42,15 @@ async fn produce_text(
     path: String,
     snapshot: Option<String>,
 ) -> Result<bool, JsValue> {
+    produce_text_for_mode(topic, path, snapshot, crate::tree_sync::link_sync_up()).await
+}
+
+async fn produce_text_for_mode(
+    topic: [u8; 32],
+    path: String,
+    snapshot: Option<String>,
+    link: bool,
+) -> Result<bool, JsValue> {
     let input = || snapshot.clone().map_or(TextInput::Remove, TextInput::Save);
     if let Some(result) = crate::gossip::try_produce_text(topic, path.clone(), input()).await {
         return result;
@@ -51,20 +60,25 @@ async fn produce_text(
     // A disconnected write has a fresh writer identity, independent of any mesh session.
     let writer = crate::gossip::device_gossip_agent(&identity);
     let rebirths = SessionRebirths::default();
-    let link = crate::tree_sync::link_sync_up();
     let removing = snapshot.is_none();
     let Some(saved) = with_recovery_lock(topic, {
         let (path, input) = (path.clone(), input());
         move |lock| async move {
             if link {
                 lock.require_unreserved_text(device, &path).await?;
-                return match input {
-                    TextInput::Save(text) => opfs::write_text_path_checked(&topic, &path, &text)
-                        .await
-                        .map(|()| Some(true)),
-                    TextInput::Remove => opfs::remove_text_path_checked(&topic, &path).await.map(Some),
-                    _ => unreachable!("file API text producer"),
-                };
+                return lock
+                    .with_direct_text_write(&path, async {
+                        match input {
+                            TextInput::Save(text) => opfs::write_text_path_checked(&topic, &path, &text)
+                                .await
+                                .map(|()| Some(true)),
+                            TextInput::Remove => opfs::remove_text_path_checked(&topic, &path)
+                                .await
+                                .map(Some),
+                            _ => unreachable!("file API text producer"),
+                        }
+                    })
+                    .await;
             }
             let removed = if removing {
                 lock.read_visible_text(device, &path).await?.is_some()
@@ -407,5 +421,54 @@ mod tests {
             Some(expected.as_str())
         );
         assert_eq!(link_topic("not-a-ticket".into()), None);
+    }
+
+    #[wasm_bindgen_test]
+    async fn writer_pair_link_save_and_remove_forces_lock_fallback() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let device = crate::tree_sync::load_or_create_device().id();
+        let path = "card.md";
+        recovery::with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, |_| Ok(())).await
+        })
+        .await
+        .unwrap();
+        let locks = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"locks".into()).ok());
+
+        for (next, expected) in [
+            (Some("pair-saved\n".to_string()), Some("pair-saved\n".to_string())),
+            (None, None),
+        ] {
+            let r1_ran = std::rc::Rc::new(std::cell::RefCell::new(false));
+            let opfs_ran = std::rc::Rc::new(std::cell::RefCell::new(false));
+            let before_fallbacks = recovery::unlocked_read_fallbacks(&topic);
+            let before_hits = recovery::unlocked_read_hits(&topic);
+            let got = recovery::read_fenced_text_with_hooks(
+                locks.clone().ok_or_else(|| JsValue::from_str("no locks")),
+                topic,
+                path.into(),
+                {
+                    let r1_ran = r1_ran.clone();
+                    async move {
+                        *r1_ran.borrow_mut() = true;
+                        assert!(produce_text_for_mode(topic, path.into(), next, true).await.unwrap());
+                    }
+                },
+                {
+                    let opfs_ran = opfs_ran.clone();
+                    async move {
+                        *opfs_ran.borrow_mut() = true;
+                    }
+                },
+            )
+            .await;
+            assert!(*r1_ran.borrow(), "after_r1 hook must fire");
+            assert!(*opfs_ran.borrow(), "after_opfs hook must fire");
+            assert_eq!(got, expected);
+            assert_eq!(recovery::unlocked_read_fallbacks(&topic), before_fallbacks + 1);
+            assert_eq!(recovery::unlocked_read_hits(&topic), before_hits);
+            assert!(recovery::in_flight_empty(topic).await);
+        }
     }
 }
