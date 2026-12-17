@@ -37,6 +37,10 @@ via `npm run diagrams` — edit the model, not the images.
   members write) or Anyone-with-link **Editor**. It is one Admin-signed
   `TrustEntry::Access`, set from the kanban's Share → General access, with
   `connect --accept --access <mode>`, or live with `riftpipe access <dir> <mode>`.
+- **Fresh boards are creator-bound** (`PROTOCOL_VERSION` 8): a new board mints a
+  `t2.` ticket (`BoardSecret::CreatorBound`) whose `v2` KDFs bind the creator's
+  `DeviceId` into the topic and keys. Only the creator's `BoundGenesis` — or a
+  targeted `ClaimDelegation` (`d1.` token / `delegate-claim`) — can claim it.
 
 If a board is sensitive, treat the URL like a password. In Editor mode,
 anyone you share it with can read and write the board.
@@ -47,9 +51,13 @@ anyone you share it with can read and write the board.
 
 ### What a share link grants
 
-The share link's URL fragment (`#…`) carries a **ticket**: a 32-byte random
-**secret** plus the host's relay/direct address (`hex(postcard((secret, addr)))`,
-identical on browser and CLI). The fragment never leaves the browser — it isn't
+The share link's URL fragment (`#…`) carries a **ticket**: for legacy v1 boards
+without extensions, a 32-byte random **secret** plus the host's relay/direct
+address (`hex(secret || postcard(EndpointAddr))`, identical on browser and
+CLI); for creator-bound boards or tickets carrying TLV extensions,
+`t2.<base64url>` (unpadded base64url of postcard-encoded `TicketV2 { board, host,
+exts }`, where `board` is `BoardSecret::CreatorBound { nonce, creator }` and
+TLV tag `1` is reserved for `ServerHint`). The fragment never leaves the browser — it isn't
 sent to the Pages server, and doesn't appear in referrers or server logs (the one
 property that makes a URL an acceptable place to put a secret at all).
 
@@ -87,18 +95,24 @@ link without `fp` falls back to the slug; an empty, malformed or repeated `fp` i
 
 A board is an [iroh-gossip](https://github.com/n0-computer/iroh-gossip) topic, and
 the `TopicId` is **`blake3::derive_key("…topic…", secret)`** — a one-way function
-of the secret. A stranger who learns the host's public `EndpointId` (which
+of the secret (for `BoardSecret::CreatorBound { nonce, creator }`, derived via a
+domain-separated `v2` context over `blake3::derive_key("riftpipe creator secret v1",
+nonce || creator)`). A stranger who learns the host's public `EndpointId` (which
 n0's discovery infrastructure sees) *cannot* derive the topic, so they can't find
 the board. This is Hypercore's `discoveryKey = hash(publicKey)` idea, applied to
 our gossip topic. The DHT record (`--discovery dht|both`, below) follows the same
-rule: it lives under a key derived from the secret, never under an EndpointId,
+rule: it lives under a key derived from the secret (with separate `v2` rendezvous
+key and AEAD contexts on creator-bound boards), never under an EndpointId,
 and its content is sealed — so it doesn't widen the attack surface either.
 
 ### Every frame is sealed
 
 Each gossip frame is AEAD-sealed with **XChaCha20-Poly1305** under a *separate*
 key, `blake3::derive_key("…aead…", secret)` (domain-separated from the topic id,
-so neither reveals the other). XChaCha's 192-bit nonce lets every peer use a fresh
+so neither reveals the other). Creator-bound boards use distinct `v2` BLAKE3
+contexts across topic, mesh AEAD, rendezvous key/AEAD, wake, and head keys — so
+a `v2` board cannot be downgraded to `v1`, and `BoardSecret` never exposes raw
+secret bytes to callers. XChaCha's 192-bit nonce lets every peer use a fresh
 random nonce with no shared counter — essential in a mesh where everyone encrypts
 independently. The relay and any non-holder see only ciphertext and cannot inject
 a frame that will decrypt. A peer on the wrong secret lands on a different topic
@@ -575,6 +589,34 @@ Known limits:
 - **A still-open v4 tab** rewriting `riftpipe:trust:v2:<topic>` can drop the
   v5 entries from localStorage; gossip restores them from peers.
 
+## Creator-bound claims (protocol v8)
+
+Fresh boards (`t2.` tickets, `BoardSecret::CreatorBound { nonce, creator }`) bind
+the creating device's `DeviceId` into the board secret and `v2` KDFs:
+
+- **Board-scoped `BoundGenesis`:** On a creator-bound board, legacy
+  `TrustEntry::Genesis` is rejected and `TrustLog` accepts only
+  `TrustEntry::BoundGenesis { founder, delegation, sig }`, whose signed payload
+  includes the board's gossip topic (`riftpipe-bound-genesis-v1`) so a genesis
+  from one board cannot be replayed onto another.
+- **Unclaimed boards stay `LinkEditor`:** Until a valid `BoundGenesis` is
+  applied, an unclaimed creator-bound board remains open (`AccessMode::LinkEditor`)
+  so link-holders can collaborate before the creator claims it.
+- **Targeted `ClaimDelegation`:** The creator can delegate the right to claim an
+  unclaimed board to one specific target `DeviceId` via `ClaimDelegation {
+  delegate, nonce, sig }` (carried in `MeshMsg::ClaimDelegation` or an offline
+  pasteable `d1.<base64url>` token via `riftpipe delegate-claim` /
+  `acceptClaimDelegation`). `TrustLog` and `ClaimDelegation` are clockless (no
+  wall-clock expiry); `riftpipe claim --force` or `delegate-claim --force`
+  replaces or cancels an unused pending delegation on the host.
+- **Host persistence (`.riftpipe-host.v2`):** Native creator-bound hosts store
+  `HostFile` (version 2, postcard-encoded) in `<dir>/.riftpipe-host.v2`,
+  including `sk`, `board`, `auth_mark`, and any pending `delegated`
+  `ClaimDelegation`.
+- **Lost-creator recovery:** If the creator's `.device` key is lost before the
+  board is claimed (and no valid `ClaimDelegation` was issued), the board cannot
+  be claimed in place — copy the files to a fresh board.
+
 ## Still open
 
 - **Signing (insider authenticity) + read/write split** — described above; the
@@ -651,7 +693,8 @@ Known limits:
     what a link-holder can already do: send its own claim first and fork the
     joiner onto that (next items). Either way the owner's board and the devices
     holding its claim are unaffected.
-- **An owner's claim can still race a joiner's.** The member a joiner caught up
+- **An owner's claim can still race a joiner's (legacy v1 boards only).** On
+  legacy v1 boards (`BoardSecret::Legacy`), the member a joiner caught up
   with vouches only for the auth log it holds, which has every claim made
   before the member last synced with a peer that held them. A claim made after
   that, and not yet arrived at the joiner, isn't covered: the joiner sees an
@@ -667,7 +710,8 @@ Known limits:
   converges and never flips back and forth. It converges as two forks, though,
   as the next item describes. Which claim should win such a race is the open
   owner decision on tk_b5b0eccc.
-- **A competing claim splits the devices that hear it first.** A board has one
+- **A competing claim splits the devices that hear it first (legacy v1 boards
+  only).** On legacy v1 boards (`BoardSecret::Legacy`), a board has one
   genesis, and each device keeps the first one it applies (`TrustLog`); a later
   genesis from another founder is ignored. A link-holder that claims a board
   before hearing the owner's claim (in the window above, or a modified client
@@ -677,6 +721,22 @@ Known limits:
   `a_stray_claim_heard_first_splits_a_third_device`). The owner's board and the
   devices that hold its claim are unaffected, so it is a fork, not a takeover.
   There is no tie-break rule yet.
+- **Creator-bound claim limits:**
+  - *Unclaimed `LinkEditor` window:* while a creator-bound board is unclaimed,
+    any link-holder can still read and write under `AccessMode::LinkEditor`
+    until `BoundGenesis` lands.
+  - *Leaked creator `.device`:* anyone who steals the creator's `.device` key
+    before claim can sign `BoundGenesis` or a `ClaimDelegation`.
+  - *`--force` double-delegation:* `delegate-claim --force` (or `claim --force`)
+    replaces or cancels an unused local delegation, but because `ClaimDelegation`
+    is clockless, a previously issued `d1.` token remains cryptographically valid
+    until some `BoundGenesis` is applied first.
+  - *`.riftpipe-host.v2` backup rollback:* restoring an older `.riftpipe-host.v2`
+    together with an older `auth.state` can roll back `auth_mark` or pending
+    delegation state, just like `.riftpipe-host`.
+  - *Lost creator before claim:* if the creator's `.device` is lost before
+    claiming (and no `ClaimDelegation` was saved), the board stays permanently
+    unclaimed; copy the files to a new board.
 - **The npm wrapper has no `--access`.** Use the `riftpipe` binary directly.
 - **A self-removal with no admin online holds every member's writes.** A
   device may revoke itself, but only an Admin rotates the epoch. Until an
@@ -730,8 +790,14 @@ all of this: even a renderer bug can't fetch a remote image.
 Live reconnection keeps a little state next to a board so a restart resumes the
 same board. None of it ever syncs (dot-paths are machine-local):
 
-- **`<dir>/.riftpipe-host`** (CLI `connect --accept`) holds the host's iroh secret
-  key **and the board secret**. The board secret is ticket-equivalent: anyone who
+- **`<dir>/.riftpipe-host.v2` and `<dir>/.riftpipe-host`** (CLI `connect --accept`)
+  hold the host's iroh secret key **and the board secret**. Fresh creator-bound
+  boards write postcard-encoded `HostFile` (version 2, including `sk`,
+  `BoardSecret::CreatorBound`, `auth_mark`, and any pending `ClaimDelegation`)
+  to `.riftpipe-host.v2`; legacy boards use text `.riftpipe-host`. `read_host`
+  fails closed (`Err(InvalidData)`) on any existing unparseable or corrupt host
+  file rather than minting a new board over it. The board secret is
+  ticket-equivalent: anyone who
   reads this file can join, read and (on an open board) write the board. Guard it
   like `<dir>/.device`; it is written mode `0600`. `--new-board` deletes it and
   mints a new board/link. A `--restricted` host resumes only together with the
