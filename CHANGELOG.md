@@ -6,6 +6,20 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Added
+- Browser perf span `opfs:known-record-miss`: a text-record check that this tab's known records couldn't answer
+  and read from OPFS (riftpipe/tk_1325ef64).
+
+### Changed
+- Browser mesh under load (riftpipe/tk_1325ef64): a tab keeps one IndexedDB connection to the recovery store
+  instead of opening one per recovery-lock hold and per record-token write (reopened after `versionchange`,
+  `close`, or a transaction that can't start); a hold reads the text-record token once; a text-record write keeps
+  the tab's other known records, re-keyed to the new token, unless another tab wrote a record since they were
+  read; a trust refresh still reads the ledger in the recovery lock but skips the trust rebuild when the ledger's
+  trust and the stored epochs are what it last installed and no revoke is prepared. New perf spans
+  `recovery:record-token` and `recovery:record-token-bump`; `recovery:idb-open` now counts connection opens.
+  No wire or format change.
+
 ## [0.1.12] - 2026-12-16
 
 ### Changed

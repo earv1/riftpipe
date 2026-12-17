@@ -43,28 +43,17 @@ pub(crate) struct RecoveryLock {
 
 #[derive(Default)]
 struct HeldStore {
-    db: Option<Rc<Database>>,
     /// The ledger for one device as of this hold's last read or committed write (`None` when absent).
     state: Option<(DeviceId, Option<RecoveryState>)>,
 }
 
 impl RecoveryLock {
     fn new(topic: [u8; 32]) -> Self {
+        HELD_RECORD_TOKENS.with(|held| held.borrow_mut().remove(&topic));
         Self {
             topic,
             held: RefCell::default(),
         }
-    }
-
-    async fn database(&self) -> Result<Rc<Database>, JsValue> {
-        if let Some(db) = self.held.borrow().db.clone() {
-            return Ok(db);
-        }
-        let t = crate::perf::start();
-        let db = Rc::new(open_database().await?);
-        crate::perf::measure("recovery:idb-open", t);
-        self.held.borrow_mut().db = Some(db.clone());
-        Ok(db)
     }
 
     fn held_state(&self, device: DeviceId) -> Option<Option<RecoveryState>> {
@@ -72,6 +61,14 @@ impl RecoveryLock {
             Some((held, state)) if *held == device => Some(state.clone()),
             _ => None,
         }
+    }
+}
+
+impl Drop for RecoveryLock {
+    /// Keeps [`HELD_RECORD_TOKENS`] to holds in progress. Forgetting a token is always safe: the
+    /// next use reads it again.
+    fn drop(&mut self) {
+        HELD_RECORD_TOKENS.with(|held| held.borrow_mut().remove(&self.topic));
     }
 }
 
@@ -122,11 +119,67 @@ where
     value.ok_or_else(|| error("recovery lock completed without running the operation"))
 }
 
-struct Database(IdbDatabase);
+/// An open connection to the recovery database, closed when dropped.
+struct Database {
+    db: IdbDatabase,
+    /// Which [`open_database`] made it, so a late event can't forget a newer connection.
+    id: u64,
+    _events: [Closure<dyn FnMut()>; 2],
+}
 
 impl Drop for Database {
     fn drop(&mut self) {
-        self.0.close();
+        self.db.set_onversionchange(None);
+        self.db.set_onclose(None);
+        self.db.close();
+    }
+}
+
+thread_local! {
+    /// This tab's connection to the recovery database, shared by every lock hold and record-token
+    /// write instead of an open per hold. A connection caches no data: each transaction reads what
+    /// is committed when it starts, a sibling tab's writes included, so it stays valid across them.
+    /// It is forgotten (and reopened on next use) when another connection asks to upgrade or delete
+    /// the database (`versionchange`, which also closes it, so this tab never blocks that), when the
+    /// browser closes it (`close`), and when a transaction can't start on it.
+    static DATABASE: RefCell<Option<Rc<Database>>> = const { RefCell::new(None) };
+    static DATABASE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Forget this tab's connection `id` (the next use reopens); a newer connection stays. The handle
+/// is dropped on a later task: this runs inside its own event handlers, which the drop frees.
+fn forget_database(id: u64) {
+    let stale = DATABASE.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        cached.as_ref().is_some_and(|db| db.id == id).then(|| cached.take()).flatten()
+    });
+    if let Some(stale) = stale {
+        wasm_bindgen_futures::spawn_local(async move { drop(stale) });
+    }
+}
+
+/// This tab's connection to the recovery database, opened if it has none.
+async fn database() -> Result<Rc<Database>, JsValue> {
+    if let Some(db) = DATABASE.with(|cached| cached.borrow().clone()) {
+        return Ok(db);
+    }
+    let t = crate::perf::start();
+    let db = Rc::new(open_database().await?);
+    crate::perf::measure("recovery:idb-open", t);
+    // Another open may have finished first (two boards in one tab): keep that one.
+    Ok(DATABASE.with(|cached| cached.borrow_mut().get_or_insert(db).clone()))
+}
+
+/// Start a transaction with `begin` on this tab's connection. A connection the browser closed
+/// under us (`InvalidStateError`) is forgotten and the transaction retried once on a new one.
+async fn transaction(begin: impl Fn(&IdbDatabase) -> Result<IdbTransaction, JsValue>) -> Result<IdbTransaction, JsValue> {
+    let db = database().await?;
+    match begin(&db.db) {
+        Err(e) if e.dyn_ref::<web_sys::DomException>().is_some_and(|e| e.name() == "InvalidStateError") => {
+            forget_database(db.id);
+            begin(&database().await?.db)
+        }
+        started => started,
     }
 }
 
@@ -158,7 +211,7 @@ async fn open_database() -> Result<Database, JsValue> {
             let db = request
                 .result()
                 .and_then(|db| db.dyn_into::<IdbDatabase>())
-                .map(Database);
+                .map(watch_database);
             if let Some(send) = send.borrow_mut().take() {
                 let _ = send.send(db);
             }
@@ -197,6 +250,28 @@ async fn open_database() -> Result<Database, JsValue> {
     result.map_err(|_| error("recovery database open was interrupted"))?
 }
 
+/// A new connection, which closes itself on `versionchange` and is forgotten on `versionchange` or
+/// `close` (see [`DATABASE`]). Not on `error`: what reaches the connection is a request's or
+/// transaction's error bubbling up, which leaves it usable; one that can't be used any more gets
+/// `close` or fails the next transaction's start.
+fn watch_database(db: IdbDatabase) -> Database {
+    let id = DATABASE_OPENS.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    let versionchange = Closure::<dyn FnMut()>::new({
+        let db = db.clone();
+        move || {
+            db.close();
+            forget_database(id);
+        }
+    });
+    let close = Closure::<dyn FnMut()>::new(move || forget_database(id));
+    db.set_onversionchange(Some(versionchange.as_ref().unchecked_ref()));
+    db.set_onclose(Some(close.as_ref().unchecked_ref()));
+    Database { db, id, _events: [versionchange, close] }
+}
+
 fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue> {
     // The third argument is not in web-sys's stable transaction bindings.
     let transaction: Function = Reflect::get(db, &"transaction".into())?.dyn_into()?;
@@ -219,6 +294,13 @@ fn strict_write_transaction(db: &IdbDatabase) -> Result<IdbTransaction, JsValue>
 /// The recovery store's key for board `topic`'s text-record token (never a hex board key).
 fn record_token_key(topic: &[u8; 32]) -> String {
     format!("record-token-{}", board_key(topic))
+}
+
+thread_local! {
+    /// Each board's text-record token as of the recovery-lock hold this tab has on it (absent: not
+    /// read yet in this hold). A hold starts with it forgotten ([`RecoveryLock::new`]); in the
+    /// hold, only this tab can change the token ([`bump_record_token`] keeps it current).
+    static HELD_RECORD_TOKENS: RefCell<std::collections::HashMap<[u8; 32], Option<String>>> = RefCell::default();
 }
 
 /// Wait for `tx` to commit; `Err` if it aborted.
@@ -253,17 +335,40 @@ async fn transaction_done(tx: &IdbTransaction) -> Result<(), JsValue> {
     }
 }
 
-/// Set board `topic`'s text-record token to a fresh value and return it. Every text-record write
-/// or removal does this before and after, under the recovery lock, so a tab that read the token in
-/// an earlier hold sees a different one and stops trusting the records it already knows.
-pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<String, JsValue> {
-    let db = open_database().await?;
+/// A text-record token change: the token the store held just before (`None`: never set) and the
+/// fresh one, read and written in one transaction.
+pub(crate) struct RecordTokenChange {
+    pub(crate) previous: Option<String>,
+    pub(crate) fresh: String,
+}
+
+/// Set board `topic`'s text-record token to a fresh value. Every text-record write or removal does
+/// this before and after, under the recovery lock, so a tab that read the token in an earlier hold
+/// sees a different one and stops trusting the records it already knows.
+pub(crate) async fn bump_record_token(topic: &[u8; 32]) -> Result<RecordTokenChange, JsValue> {
+    let t = crate::perf::start();
+    let bumped = bump_record_token_unmeasured(topic).await;
+    crate::perf::measure("recovery:record-token-bump", t);
+    HELD_RECORD_TOKENS.with(|held| match &bumped {
+        Ok(change) => held.borrow_mut().insert(*topic, Some(change.fresh.clone())),
+        // The put may or may not have committed: read the token again.
+        Err(_) => held.borrow_mut().remove(topic),
+    });
+    bumped
+}
+
+async fn bump_record_token_unmeasured(topic: &[u8; 32]) -> Result<RecordTokenChange, JsValue> {
     let fresh = board_key(&generate_secret());
-    let tx = strict_write_transaction(&db.0)?;
-    tx.object_store(BOARDS)?
-        .put_with_key(&JsValue::from_str(&fresh), &record_token_key(topic).into())?;
+    let tx = transaction(strict_write_transaction).await?;
+    let store = tx.object_store(BOARDS)?;
+    let key: JsValue = record_token_key(topic).into();
+    let previous = store.get(&key)?;
+    store.put_with_key(&JsValue::from_str(&fresh), &key)?;
+    if fail_next_write(topic) {
+        let _ = tx.abort();
+    }
     transaction_done(&tx).await?;
-    Ok(fresh)
+    Ok(RecordTokenChange { previous: previous.result()?.as_string(), fresh })
 }
 
 /// Records `performance.measure(name)` from `start` when dropped (every exit of a scope).
@@ -276,10 +381,24 @@ impl Drop for MeasureOnDrop {
 }
 
 impl RecoveryLock {
-    /// Board's text-record token as of this hold (`None` before any record write set one).
+    /// Board's text-record token as of this hold (`None` before any record write set one). Read from
+    /// IndexedDB once per hold: no other tab can change it while this one holds the lock.
     pub(crate) async fn record_token(&self) -> Result<Option<String>, JsValue> {
-        let db = self.database().await?;
-        let tx = db.0.transaction_with_str(BOARDS)?;
+        if let Some(token) = HELD_RECORD_TOKENS.with(|held| held.borrow().get(&self.topic).cloned()) {
+            return Ok(token);
+        }
+        #[cfg(test)]
+        RECORD_TOKEN_READS.with(|n| *n.borrow_mut().entry(self.topic).or_default() += 1);
+        let t = crate::perf::start();
+        let token = self.record_token_unmeasured().await;
+        crate::perf::measure("recovery:record-token", t);
+        let token = token?;
+        HELD_RECORD_TOKENS.with(|held| held.borrow_mut().insert(self.topic, token.clone()));
+        Ok(token)
+    }
+
+    async fn record_token_unmeasured(&self) -> Result<Option<String>, JsValue> {
+        let tx = transaction(|db| db.transaction_with_str(BOARDS)).await?;
         let request = tx.object_store(BOARDS)?.get(&record_token_key(&self.topic).into())?;
         transaction_done(&tx).await?;
         Ok(request.result()?.as_string())
@@ -341,11 +460,10 @@ impl RecoveryLock {
         change: impl FnOnce(Option<RecoveryState>) -> Result<(Option<RecoveryState>, T), JsValue>
             + 'static,
     ) -> Result<(Option<RecoveryState>, T), JsValue> {
-        let db = self.database().await?;
         let tx = if write {
-            strict_write_transaction(&db.0)?
+            transaction(strict_write_transaction).await?
         } else {
-            db.0.transaction_with_str(BOARDS)?
+            transaction(|db| db.transaction_with_str(BOARDS)).await?
         };
         let store = tx.object_store(BOARDS)?;
         let topic = self.topic;
@@ -1352,6 +1470,41 @@ fn checkpoint(_topic: [u8; 32], _path: &str, _barrier: TextBarrier) -> Result<()
 thread_local! {
     static FAIL_NEXT_WRITE: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
     static IDB_ACCESSES: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+    static RECORD_TOKEN_READS: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+/// How many times this tab has read board `topic`'s record token from IndexedDB.
+#[cfg(test)]
+pub(crate) fn record_token_reads(topic: &[u8; 32]) -> usize {
+    RECORD_TOKEN_READS.with(|n| n.borrow().get(topic).copied().unwrap_or(0))
+}
+
+/// How many IndexedDB connections this tab has opened.
+#[cfg(test)]
+fn database_opens() -> u64 {
+    DATABASE_OPENS.with(|n| n.get())
+}
+
+/// Put `value` at `key` in the recovery store as a sibling tab does: on its own connection, with
+/// nothing in this tab told.
+#[cfg(test)]
+async fn put_as_sibling(key: &str, value: &JsValue) -> Result<(), JsValue> {
+    let sibling = open_database().await?;
+    let tx = strict_write_transaction(&sibling.db)?;
+    tx.object_store(BOARDS)?.put_with_key(value, &key.into())?;
+    transaction_done(&tx).await
+}
+
+/// Store `state` as board `topic`'s ledger as a sibling tab does (see [`put_as_sibling`]).
+#[cfg(test)]
+pub(crate) async fn put_ledger_as_sibling(topic: &[u8; 32], state: &RecoveryState) -> Result<(), JsValue> {
+    put_as_sibling(&board_key(topic), &Uint8Array::from(state.encode().as_slice())).await
+}
+
+/// Store bytes that aren't a ledger as board `topic`'s, as a sibling tab does.
+#[cfg(test)]
+pub(crate) async fn put_unreadable_ledger_as_sibling(topic: &[u8; 32]) -> Result<(), JsValue> {
+    put_as_sibling(&board_key(topic), &Uint8Array::from(&b"not a ledger"[..])).await
 }
 
 #[cfg(test)]
@@ -1499,6 +1652,128 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Every hold and record-token write in a tab uses one IndexedDB connection (tk_1325ef64), which
+    /// sees sibling tabs' commits, and is opened again only once the one it had can't start a
+    /// transaction or got a `versionchange`.
+    #[wasm_bindgen_test]
+    async fn recovery_web_holds_share_one_connection() {
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let seed = key.seed();
+        let device = key.id();
+        let a = DeviceKey::generate().id();
+        with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, move |s| append_cut(s, &key, a, 1)).await.map(|_| ())
+        })
+        .await
+        .unwrap();
+        let opens = database_opens();
+        for _ in 0..3 {
+            with_recovery_lock(topic, move |lock| async move {
+                assert!(matches!(lock.load(device).await, Lookup::Found(s) if s.cuts().contains_key(&a)));
+                lock.record_token().await.map(|_| ())
+            })
+            .await
+            .unwrap();
+            bump_record_token(&topic).await.unwrap();
+        }
+        assert_eq!(database_opens(), opens, "holds and token writes reuse the tab's connection");
+
+        // A connection holds no data: a sibling tab's commit is what the next transaction reads.
+        let mut sibling = RecoveryState::new(topic, device);
+        let b = DeviceKey::generate().id();
+        append_cut(&mut sibling, &DeviceKey::from_seed(&seed), b, 2).unwrap();
+        put_ledger_as_sibling(&topic, &sibling).await.unwrap();
+        let opens = database_opens();
+        with_recovery_lock(topic, move |lock| async move {
+            let Lookup::Found(s) = lock.load(device).await else { panic!("lost the sibling's ledger") };
+            assert!(s.cuts().contains_key(&b) && !s.cuts().contains_key(&a), "reads the sibling's write");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(database_opens(), opens);
+
+        // Closed under us (a close by the page itself fires no `close` event).
+        DATABASE.with(|db| db.borrow().as_ref().unwrap().db.close());
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(matches!(lock.load(device).await, Lookup::Found(s) if s.cuts().contains_key(&b)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(database_opens(), opens + 1, "a closed connection is replaced");
+
+        // Another connection deletes (or upgrades) the database: this tab's closes rather than block
+        // it, and the next use opens a new one.
+        let deleted: Promise = Function::new_with_args(
+            "name",
+            "return new Promise((done) => { const r = indexedDB.deleteDatabase(name); \
+             r.onsuccess = () => done('deleted'); r.onblocked = () => done('blocked'); r.onerror = () => done('error'); })",
+        )
+        .call1(&JsValue::NULL, &RECOVERY_MAGIC.into())
+        .unwrap()
+        .into();
+        assert_eq!(JsFuture::from(deleted).await.unwrap().as_string().as_deref(), Some("deleted"));
+        assert!(DATABASE.with(|db| db.borrow().is_none()), "versionchange forgets the connection");
+        with_recovery_lock(topic, move |lock| async move {
+            assert!(matches!(lock.load(device).await, Lookup::Missing));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(database_opens(), opens + 2);
+    }
+
+    /// A hold reads the record token from IndexedDB once, and a token write in the hold keeps it
+    /// current (tk_1325ef64). The next hold reads it again: a sibling tab may have changed it.
+    #[wasm_bindgen_test]
+    async fn recovery_web_hold_reads_record_token_once() {
+        let topic = generate_secret();
+        let fresh = with_recovery_lock(topic, move |lock| async move {
+            assert_eq!(lock.record_token().await?, None);
+            let reads = record_token_reads(&topic);
+            assert_eq!(lock.record_token().await?, None);
+            let change = bump_record_token(&topic).await?;
+            assert_eq!(change.previous, None);
+            assert_eq!(lock.record_token().await?.as_deref(), Some(change.fresh.as_str()));
+            assert_eq!(record_token_reads(&topic), reads, "a hold reads its token once");
+            Ok(change.fresh)
+        })
+        .await
+        .unwrap();
+        let token = with_recovery_lock(topic, move |lock| async move { lock.record_token().await })
+            .await
+            .unwrap();
+        assert_eq!(token, Some(fresh));
+
+        // Between holds, a sibling tab writes a record (and sets the token).
+        put_as_sibling(&record_token_key(&topic), &"sibling".into()).await.unwrap();
+        let before = record_token_reads(&topic);
+        let token = with_recovery_lock(topic, move |lock| async move { lock.record_token().await })
+            .await
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("sibling"), "a new hold reads the token afresh");
+        assert_eq!(record_token_reads(&topic), before + 1);
+
+        // A failed bump may or may not have committed: the hold reads the token again.
+        with_recovery_lock(topic, move |lock| async move {
+            assert_eq!(lock.record_token().await?.as_deref(), Some("sibling"));
+            abort_next_write(topic);
+            assert!(bump_record_token(&topic).await.is_err());
+            let reads = record_token_reads(&topic);
+            assert_eq!(lock.record_token().await?.as_deref(), Some("sibling"), "the aborted bump");
+            assert_eq!(record_token_reads(&topic), reads + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            HELD_RECORD_TOKENS.with(|held| !held.borrow().contains_key(&topic)),
+            "a hold's token is forgotten when it ends"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1994,9 +2269,14 @@ mod tests {
         for read in overlapping {
             match read {
                 Lookup::Found(record) if record == old || record == new => {}
-                // Chromium can invalidate a File snapshot before arrayBuffer() reads it.
-                // Only an overlapping read may return this error; it is not absence.
-                Lookup::Unreadable(reason) if reason.starts_with("NotReadableError: ") => {
+                // Chromium can invalidate a File snapshot before arrayBuffer() reads it, or report
+                // the entry gone (`NotFoundError`) for a handle it had just found, once the move
+                // replaced it (a name that isn't there reads as `Missing`, not this). Only an
+                // overlapping read may return these errors; they are not absence. Reads overlap the
+                // move more often since a record token bump reuses the tab's connection.
+                Lookup::Unreadable(reason)
+                    if reason.starts_with("NotReadableError: ") || reason.starts_with("NotFoundError: ") =>
+                {
                     web_sys::console::log_1(
                         &format!("overlapping OPFS record read: {reason}").into(),
                     );
