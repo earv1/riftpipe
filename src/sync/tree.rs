@@ -26,7 +26,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochBook, Ingested, OpenError, Writer};
-use riftpipe_core::identity::{DeviceKey, Role, TrustEntry, TrustLog};
+use riftpipe_core::identity::{BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::recovery::{
     valid_text_path, DraftTextInput, Lookup, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextDraft, VisibleBase,
@@ -276,6 +276,7 @@ pub struct TreePeer {
     /// a dir reused for another board never restores (and ships) the old
     /// board's history. `None` = link sync.
     board: Option<[u8; 32]>,
+    binding: Option<BoardBinding>,
     /// (trust entries, epoch announces) counts last persisted to auth.state — skip unchanged saves.
     auth_saved: (usize, usize),
     /// The last auth.state save failed (reported once; retried on every `save_auth`).
@@ -385,6 +386,7 @@ impl TreePeer {
             inbox_overflow: false,
             warned_bad_name: false,
             board: None,
+            binding: None,
             auth_saved: (0, 0),
             auth_save_failing: false,
             auth_mark: false,
@@ -429,16 +431,28 @@ impl TreePeer {
         self.epochs.as_ref()?.latest_held_seq()
     }
 
-    /// Bind this tree to mesh board `board` (`H(secret)`): the trust log, so
-    /// passkey links made for it verify ([`TrustLog::set_board`]), and the
-    /// durable records (`<dir>/.riftpipe-sync/<hex board>/`). Call before
-    /// [`seed`](Self::seed).
-    pub fn set_board(&mut self, board: [u8; 32]) {
-        self.trust.set_board(riftpipe_core::identity::BoardBinding::legacy(board));
+    /// Bind this tree to mesh board `binding` (topic + optional creator): the trust log, so
+    /// `BoundGenesis` and passkey links made for it verify ([`TrustLog::set_board`]), and the
+    /// durable records (`<dir>/.riftpipe-sync/<hex board>/`). Call before [`seed`](Self::seed).
+    pub fn set_board(&mut self, binding: BoardBinding) {
+        self.binding = Some(binding);
+        self.trust.set_board(binding);
         for e in self.trust.take_newly_applied() {
             self.store_trust(e);
         }
-        self.board = Some(board);
+        self.board = Some(binding.topic);
+    }
+
+    /// Sign the appropriate genesis entry for this peer's bound board (`BoundGenesis` when
+    /// creator-bound, `Genesis` when legacy). `None` if no identity or board binding is set.
+    pub fn make_genesis(&self, delegation: Option<ClaimDelegation>) -> Option<TrustEntry> {
+        let key = self.identity.as_ref()?;
+        let binding = self.binding?;
+        if binding.creator.is_some() {
+            Some(key.bound_genesis(&binding.topic, delegation))
+        } else {
+            Some(key.genesis())
+        }
     }
 
     /// This device's id, if an identity is set.
@@ -1174,9 +1188,10 @@ impl TreePeer {
     }
 
     fn prepare_revoke(&mut self, dir: &Path, intent: RevokeIntent) -> std::io::Result<()> {
-        let Some(board) = self.board else {
+        let Some(binding) = self.binding else {
             return Err(recovery::storage_error("no board bound for revoke recovery"));
         };
+        let board = binding.topic;
         self.lock_mesh_tree(dir)?;
         self.lock_late(dir)?;
         self.save_auth(dir);
@@ -1190,7 +1205,7 @@ impl TreePeer {
             auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
         };
         let mut authoritative = TrustLog::new();
-        authoritative.set_board(riftpipe_core::identity::BoardBinding::legacy(board));
+        authoritative.set_board(binding);
         for entry in auth.trust {
             authoritative.apply(entry);
         }
@@ -3168,6 +3183,7 @@ mod tests {
     fn restricted_peer(seed: u8) -> TreePeer {
         let mut p = TreePeer::new();
         p.set_identity(DeviceKey::from_seed(&[seed; 32]), true);
+        p.set_board(BoardBinding::legacy(BOARD));
         p
     }
 
@@ -3193,7 +3209,7 @@ mod tests {
         let founder_key = DeviceKey::from_seed(&[1u8; 32]);
         let (df, dm, dc) = (dir(&format!("{tag}-f")), dir(&format!("{tag}-m")), dir(&format!("{tag}-c")));
         let mut founder = restricted_peer(1);
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.add_trust(founder_key.genesis());
         founder.add_trust(founder_key.grant(DeviceKey::from_seed(&[2u8; 32]).id(), Role::Member, [7u8; 16]));
         founder.add_trust(founder_key.grant(DeviceKey::from_seed(&[3u8; 32]).id(), Role::Member, [8u8; 16]));
@@ -3665,6 +3681,7 @@ mod tests {
         let dl = dir("write-block-viewer");
         let founder = viewer_founder();
         let mut l = TreePeer::new();
+        l.set_board(BoardBinding::legacy(BOARD));
         for m in founder.auth_catchup() {
             l.authorize_and_apply(m, &dl);
         }
@@ -5062,18 +5079,18 @@ mod tests {
         let d = dir("board-scoped-records");
         std::fs::write(d.join("a.md"), "# one\n").unwrap();
         let mut on_a = TreePeer::new();
-        on_a.set_board([0xa; 32]);
+        on_a.set_board(BoardBinding::legacy([0xa; 32]));
         on_a.seed(&d);
         let origin_a = text_origin(&on_a.full_state(), "a.md");
         drop(on_a);
 
         let mut on_b = TreePeer::new();
-        on_b.set_board([0xb; 32]);
+        on_b.set_board(BoardBinding::legacy([0xb; 32]));
         on_b.seed(&d);
         assert_ne!(text_origin(&on_b.full_state(), "a.md"), origin_a, "board B starts fresh");
 
         let mut a_again = TreePeer::new();
-        a_again.set_board([0xa; 32]);
+        a_again.set_board(BoardBinding::legacy([0xa; 32]));
         a_again.seed(&d);
         assert_eq!(text_origin(&a_again.full_state(), "a.md"), origin_a, "board A's history is intact");
         std::fs::remove_dir_all(&d).ok();
@@ -5119,9 +5136,9 @@ mod tests {
     fn restart_after_a_live_revoke_keeps_the_device_revoked_and_the_host_reads_and_rotates() {
         let (mut founder, df, mut member, dm, revokee, dc) = restricted_board("persist-revoke");
         let (b_id, c_id) = (DeviceKey::from_seed(&[2u8; 32]).id(), DeviceKey::from_seed(&[3u8; 32]).id());
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&df);
-        member.set_board(BOARD);
+        member.set_board(BoardBinding::legacy(BOARD));
         member.save_auth(&dm);
         for m in founder.revoke_device(c_id, &df) {
             member.authorize_and_apply(m, &dm);
@@ -5130,7 +5147,7 @@ mod tests {
         drop(founder);
 
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(f2.restore_auth(&df), AuthRestore::Restored { trust: 4, .. }));
         f2.add_trust(DeviceKey::from_seed(&[1u8; 32]).genesis());
         assert_eq!(f2.grant_at_startup(b_id), StartupGrant::AlreadyAuthorized);
@@ -5161,9 +5178,9 @@ mod tests {
     #[test]
     fn restricted_restart_keeps_tombstones_and_auth_state() {
         let (mut founder, df, mut member, dm, revokee, dc) = restricted_board("del-persist");
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&df);
-        member.set_board(BOARD);
+        member.set_board(BoardBinding::legacy(BOARD));
         member.save_auth(&dm);
 
         std::fs::write(df.join("x.bin"), b"v1").unwrap();
@@ -5189,7 +5206,7 @@ mod tests {
 
         drop(founder);
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(
             matches!(f2.restore_auth(&df), AuthRestore::Restored { .. }),
             "auth.state survived the record writes/removals in the same dir"
@@ -5228,12 +5245,12 @@ mod tests {
     #[test]
     fn a_restarted_member_reads_without_an_admin() {
         let (founder, df, mut member, dm, _revokee, dc) = restricted_board("persist-member");
-        member.set_board(BOARD);
+        member.set_board(BoardBinding::legacy(BOARD));
         member.save_auth(&dm);
         drop(member);
 
         let mut m2 = restricted_peer(2);
-        m2.set_board(BOARD);
+        m2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(m2.restore_auth(&dm), AuthRestore::Restored { .. }));
         assert_eq!(m2.epoch_held(), Some(1));
         assert!(m2.read_request().is_none(), "a restored member doesn't ask again");
@@ -5249,7 +5266,7 @@ mod tests {
     fn auth_state_is_owner_only_and_never_holds_a_raw_epoch_key() {
         let d = dir("persist-nokey");
         let mut founder = founder_peer();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&d);
         let path = auth_store::auth_path(&d, &BOARD);
         let bytes = std::fs::read(&path).unwrap();
@@ -5282,7 +5299,7 @@ mod tests {
     fn a_tampered_auth_state_restores_nothing() {
         let d = dir("persist-tamper");
         let mut founder = founder_peer();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&d);
         let path = auth_store::auth_path(&d, &BOARD);
         let original = std::fs::read(&path).unwrap();
@@ -5291,18 +5308,18 @@ mod tests {
         std::fs::write(&path, &tampered).unwrap();
 
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(f2.restore_auth(&d), AuthRestore::Rejected(_)));
         assert!(f2.members().is_empty());
         assert_eq!(f2.epoch_known(), None);
 
         std::fs::write(&path, &original).unwrap();
         let mut other_device = restricted_peer(9);
-        other_device.set_board(BOARD);
+        other_device.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(other_device.restore_auth(&d), AuthRestore::Rejected(_)), "written for another device");
 
         let mut other_board = restricted_peer(1);
-        other_board.set_board([0x5c; 32]);
+        other_board.set_board(BoardBinding::legacy([0x5c; 32]));
         assert_eq!(other_board.restore_auth(&d), AuthRestore::Absent);
         std::fs::remove_dir_all(&d).ok();
     }
@@ -5312,7 +5329,8 @@ mod tests {
     fn open_or_unbound_peers_neither_save_nor_restore() {
         let d = dir("persist-skip");
         assert_eq!(TreePeer::new().restore_auth(&d), AuthRestore::Skipped);
-        let mut unbound = founder_peer();
+        let mut unbound = TreePeer::new();
+        unbound.set_identity(DeviceKey::from_seed(&[1u8; 32]), true);
         assert_eq!(unbound.restore_auth(&d), AuthRestore::Skipped);
         unbound.save_auth(&d);
         assert!(!d.join(SYNC_DIR).exists(), "no board bound: nothing written");
@@ -5345,7 +5363,7 @@ mod tests {
     #[test]
     fn recovery_native_revoke_crash() {
         let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("recovery-revoke");
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&df);
         let before = stored_trust(&df);
         let journal = founder.records_dir(&df).join("recovery.bin");
@@ -5387,7 +5405,7 @@ mod tests {
             drop(founder);
 
             let mut fresh = restricted_peer(1);
-            fresh.set_board(BOARD);
+            fresh.set_board(BoardBinding::legacy(BOARD));
             fresh.restore_auth(&df);
             fresh.recover_auth(&df).unwrap();
             fresh.seed(&df);
@@ -5413,7 +5431,7 @@ mod tests {
     fn an_auth_write_failure_retries_the_prepared_revoke_before_sending() {
         let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("persist-abort");
         let c_id = DeviceKey::from_seed(&[3u8; 32]).id();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&df);
         let before = stored_trust(&df);
 
@@ -5428,7 +5446,7 @@ mod tests {
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(_))));
         assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)));
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(f2.restore_auth(&df), AuthRestore::Restored { .. }));
         assert!(f2.trust.is_revoked(&c_id), "the revoke is on disk");
         assert_eq!(f2.epoch_known(), Some(2), "and so is the rotation");
@@ -5443,7 +5461,7 @@ mod tests {
     fn a_failed_auth_save_is_retried() {
         let d = dir("persist-retry");
         let mut founder = founder_peer();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         let tmp = break_auth_writes(&d);
         founder.save_auth(&d);
         assert!(founder.auth_save_failing);
@@ -5463,14 +5481,14 @@ mod tests {
         let d = dir("persist-regrant");
         let x = DeviceKey::from_seed(&[6u8; 32]).id();
         let mut founder = founder_peer();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.grant_device(x, &d);
         founder.revoke_device(x, &d);
         founder.grant_device(x, &d);
         assert!(founder.trust.is_authorized(&x));
 
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(f2.restore_auth(&d), AuthRestore::Restored { trust: 4, .. }));
         assert!(f2.trust.is_authorized(&x));
         assert!(!f2.trust.is_revoked(&x));
@@ -5484,14 +5502,14 @@ mod tests {
     fn a_restored_epoch_that_still_wraps_a_revoked_device_rotates_at_startup() {
         let (mut founder, df, _member, dm, _revokee, dc) = restricted_board("persist-rotate");
         let (f_key, c_id) = (DeviceKey::from_seed(&[1u8; 32]), DeviceKey::from_seed(&[3u8; 32]).id());
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         founder.save_auth(&df);
         auth_store::save(&auth_store::auth_path(&df, &BOARD), &BOARD, &f_key, &[f_key.revoke(c_id, [9u8; 16])], &[])
             .unwrap();
         drop(founder);
 
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(f2.restore_auth(&df), AuthRestore::Restored { .. }));
         assert_eq!(f2.epoch_held(), Some(1), "epoch 1 restored, still wrapping the revoked device");
         assert!(f2.trust.is_revoked(&c_id));
@@ -5535,6 +5553,7 @@ mod tests {
         let (df, dl) = (dir("viewer-f"), dir("viewer-l"));
         let mut founder = viewer_founder();
         let mut l = TreePeer::new();
+        l.set_board(BoardBinding::legacy(BOARD));
         for m in founder.auth_catchup() {
             l.authorize_and_apply(m, &dl);
         }
@@ -5556,6 +5575,7 @@ mod tests {
 
         // A second link-holder that holds nothing yet asks; the founder answers with the board.
         let (mut l2, dl2) = (TreePeer::new(), dir("viewer-l2"));
+        l2.set_board(BoardBinding::legacy(BOARD));
         for m in founder.auth_catchup() {
             l2.authorize_and_apply(m, &dl2);
         }
@@ -5615,7 +5635,7 @@ mod tests {
     #[test]
     fn set_access_is_admin_only_persists_first_and_rotates_into_restricted() {
         let (mut founder, df, mut member, dm, _revokee, dc) = restricted_board("dial");
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         assert!(member.set_access(AccessMode::LinkViewer, &dm).is_empty(), "a Member can't move the dial");
         assert!(founder.set_access(AccessMode::Restricted, &df).is_empty(), "already restricted");
 
@@ -5648,11 +5668,12 @@ mod tests {
         let mut founder = founder_peer();
         std::fs::write(df.join("a.bin"), b"a").unwrap();
         founder.local_change(&df.join("a.bin"), &df).unwrap();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         let out = founder.set_access(AccessMode::LinkViewer, &df);
         assert!(out.iter().any(|m| matches!(m, MeshMsg::SignedSync(_))), "the full state goes out unsealed");
 
         let mut l = TreePeer::new();
+        l.set_board(BoardBinding::legacy(BOARD));
         std::fs::write(dl.join("l.bin"), b"l").unwrap();
         l.local_change(&dl.join("l.bin"), &dl).unwrap();
         let mut sent = Vec::new();
@@ -5793,6 +5814,8 @@ mod tests {
         std::fs::write(df.join("a.bin"), b"a").unwrap();
         founder.local_change(&df.join("a.bin"), &df).unwrap();
         let (mut l, mut l2) = (TreePeer::new(), TreePeer::new());
+        l.set_board(BoardBinding::legacy(BOARD));
+        l2.set_board(BoardBinding::legacy(BOARD));
         for m in founder.auth_catchup() {
             l.authorize_and_apply(wire(&m), &dl);
             l2.authorize_and_apply(m, &dl2);
@@ -5819,7 +5842,7 @@ mod tests {
     fn access_at_startup_never_overrides_a_stored_setting() {
         let df = dir("startup-access");
         let mut founder = founder_peer();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         assert_eq!(founder.access_at_startup(AccessMode::Restricted, &df), StartupAccess::Unchanged);
         assert_eq!(founder.access_at_startup(AccessMode::LinkViewer, &df), StartupAccess::Set);
         assert_eq!(founder.mode(), AccessMode::LinkViewer);
@@ -5827,7 +5850,7 @@ mod tests {
         drop(founder);
 
         let mut f2 = restricted_peer(1);
-        f2.set_board(BOARD);
+        f2.set_board(BoardBinding::legacy(BOARD));
         assert!(matches!(f2.restore_auth(&df), AuthRestore::Restored { .. }));
         f2.add_trust(DeviceKey::from_seed(&[1u8; 32]).genesis());
         assert_eq!(f2.access_at_startup(AccessMode::LinkViewer, &df), StartupAccess::Kept(AccessMode::Restricted));
@@ -5844,7 +5867,7 @@ mod tests {
         let f_key = DeviceKey::from_seed(&[1u8; 32]);
         let admin2 = DeviceKey::from_seed(&[6u8; 32]);
         let mut founder = founder_peer();
-        founder.set_board(BOARD);
+        founder.set_board(BoardBinding::legacy(BOARD));
         let access_count =
             |p: &TreePeer| p.auth_catchup().iter().filter(|m| matches!(m, MeshMsg::Trust(TrustEntry::Access { .. }))).count();
 
@@ -5899,7 +5922,7 @@ mod tests {
         }
         assert!(run_closed(&mut TreePeer::new(), &d).await.is_err(), "a second link must fail before seed");
         let mut mesh = restricted_peer(1);
-        mesh.set_board(BOARD);
+        mesh.set_board(BoardBinding::legacy(BOARD));
         assert!(mesh.recover_auth(&d).is_err(), "mesh cannot overlap a link");
         let dm = dir("mesh-link-writer-lock");
         mesh.recover_auth(&dm).unwrap();
@@ -5912,7 +5935,7 @@ mod tests {
         for (from, to) in [(Some(BOARD), None), (None, Some(BOARD)), (Some(BOARD), Some([42; 32]))] {
             let d = dir("pending-namespace-switch");
             let mut original = if from.is_some() { restricted_peer(1) } else { TreePeer::new() };
-            if let Some(topic) = from { original.set_board(topic); }
+            if let Some(topic) = from { original.set_board(BoardBinding::legacy(topic)); }
             original.text.faults.insert(("card.md".into(), Barrier::Projected));
             assert!(save_text(&mut original, &d, "projected but not committed\n").is_empty());
             assert!(original.text_busy("card.md"));
@@ -5920,7 +5943,7 @@ mod tests {
 
             let mut other = TreePeer::new();
             let result = if let Some(topic) = to {
-                other.set_board(topic);
+                other.set_board(BoardBinding::legacy(topic));
                 other.recover_auth(&d).map_err(Into::into)
             } else {
                 let (link, remote) = mock_pair();
@@ -5936,27 +5959,27 @@ mod tests {
             drop(other);
 
             let mut original = if from.is_some() { restricted_peer(1) } else { TreePeer::new() };
-            if let Some(topic) = from { original.set_board(topic); }
+            if let Some(topic) = from { original.set_board(BoardBinding::legacy(topic)); }
             original.recover_auth(&d).unwrap();
             original.seed(&d);
             assert!(!original.text_busy("card.md"));
             drop(original);
             let mut other = TreePeer::new();
-            if let Some(topic) = to { other.set_board(topic); }
+            if let Some(topic) = to { other.set_board(BoardBinding::legacy(topic)); }
             other.recover_auth(&d).unwrap();
             std::fs::remove_dir_all(&d).unwrap();
         }
 
         let d = dir("pending-fresh-host");
-        let (_, secret) = super::super::mesh::load_or_create_host(&d, false).unwrap();
+        let host = super::super::mesh::load_or_create_host(&d, false).unwrap();
         let mut original = TreePeer::new();
-        original.set_board(riftpipe_core::crypto::topic_from_secret(&secret));
+        original.set_board(BoardBinding::from_secret(&host.board));
         original.text.faults.insert(("card.md".into(), Barrier::Projected));
         assert!(save_text(&mut original, &d, "pending host checkout\n").is_empty());
         drop(original);
         let error = super::super::mesh::load_or_create_host(&d, true).expect_err("old host key is needed for recovery");
         assert!(error.to_string().contains("card.md"));
-        assert_eq!(super::super::mesh::load_or_create_host(&d, false).unwrap().1, secret);
+        assert_eq!(super::super::mesh::load_or_create_host(&d, false).unwrap().board, host.board);
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -6051,7 +6074,7 @@ mod tests {
         let alias = d.join("preview.bin");
         std::os::unix::fs::symlink(path, &alias).unwrap();
         let mut fresh = restricted_peer(1);
-        fresh.set_board(BOARD);
+        fresh.set_board(BoardBinding::legacy(BOARD));
         fresh.restore_auth(&d);
         fresh.recover_auth(&d).unwrap();
         fresh.text_state(&d).unwrap();
@@ -6285,7 +6308,7 @@ mod tests {
 
     fn restart_founder(dir: &Path) -> TreePeer {
         let mut fresh = restricted_peer(1);
-        fresh.set_board(BOARD);
+        fresh.set_board(BoardBinding::legacy(BOARD));
         fresh.restore_auth(dir);
         fresh.recover_auth(dir).unwrap();
         fresh.seed(dir);
@@ -6681,10 +6704,10 @@ mod tests {
     fn only_one_process_per_dir_compensates() {
         let d = dir("recovery-lock");
         let mut a = restricted_peer(1);
-        a.set_board(BOARD);
+        a.set_board(BoardBinding::legacy(BOARD));
         a.recover_auth(&d).unwrap();
         let mut b = restricted_peer(1);
-        b.set_board([0x44; 32]);
+        b.set_board(BoardBinding::legacy([0x44; 32]));
         assert!(b.recover_auth(&d).is_err(), "the directory lock also covers a different topic");
         drop(a);
         b.recover_auth(&d).unwrap();
@@ -6757,7 +6780,7 @@ mod tests {
         use crate::sync::{manifest::Manifest, workspace::Workspace};
         let d = dir("pending-tree-folder-switch");
         let mut mesh = restricted_peer(1);
-        mesh.set_board(BOARD);
+        mesh.set_board(BoardBinding::legacy(BOARD));
         mesh.lock_recovery_namespace(&d).unwrap();
         mesh.text.faults.insert(("card.md".into(), Barrier::Projected));
         assert!(save_text(&mut mesh, &d, "projected\n").is_empty());
@@ -6765,7 +6788,7 @@ mod tests {
         let error = Workspace::new(&d, Manifest::default(), false).err().expect("folder open must refuse a pending tree journal");
         assert!(error.to_string().contains("card.md"));
         let mut mesh = restricted_peer(1);
-        mesh.set_board(BOARD);
+        mesh.set_board(BoardBinding::legacy(BOARD));
         mesh.lock_recovery_namespace(&d).unwrap();
         mesh.seed(&d);
         drop(mesh);
@@ -6814,7 +6837,7 @@ mod tests {
         std::fs::create_dir_all(&ns).unwrap();
         std::fs::write(ns.join(recovery::RECOVERY_FILE), b"not a journal").unwrap();
         let mut mesh = restricted_peer(1);
-        mesh.set_board(BOARD);
+        mesh.set_board(BoardBinding::legacy(BOARD));
         let error = mesh.lock_recovery_namespace(&d).unwrap_err().to_string();
         assert!(error.contains("unreadable") && error.contains("verified backup") && error.contains("clean checkout"), "{error}");
         assert!(!error.contains("resume"), "a corrupt journal cannot be resumed: {error}");

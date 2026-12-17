@@ -59,7 +59,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 
 use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
-use riftpipe_core::crypto::{topic_from_secret, MeshCipher};
+use riftpipe_core::crypto::{BoardSecret, MeshCipher};
+use riftpipe_core::identity::{BoardBinding, ClaimDelegation};
 use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
@@ -71,41 +72,34 @@ use crate::sync::tree::{scan_files, AuthRestore, TreePeer};
 
 /// The gossip topic for a board secret — `H(secret)`, so it's underivable
 /// without the share link. Identical to `web/src/gossip.rs::topic_of`.
-pub fn topic_of(secret: &[u8; 32]) -> TopicId {
-    TopicId::from_bytes(topic_from_secret(secret))
+pub fn topic_of(board: &BoardSecret) -> TopicId {
+    TopicId::from_bytes(board.topic())
 }
 
-/// Encode a mesh ticket: `hex(postcard((secret, addr)))` — the exact encoding of
-/// `web/src/iroh_link.rs::ticket_of` and the inverse of [`decode_ticket`],
-/// so a browser or CLI peer joins our board from the printed string. The 32-byte
-/// **secret** both names the topic (`H(secret)`) and keys the frame cipher, so
-/// possession of the ticket is what grants access (see `SECURITY.md`).
-pub fn encode_ticket(secret: &[u8; 32], addr: &EndpointAddr) -> String {
-    postcard::to_allocvec(&(secret, addr))
-        .unwrap_or_default()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedMeshTicket {
+    pub board: BoardSecret,
+    pub addr: EndpointAddr,
+    pub exts: Vec<(u8, Vec<u8>)>,
 }
 
-/// Decode a mesh ticket into `(secret, addr)` — the inverse of
-/// [`encode_ticket`], matching `web/src/iroh_link.rs`. `None` if `s` isn't
-/// a valid such ticket (so the caller falls through to signaling).
-pub fn decode_ticket(s: &str) -> Option<([u8; 32], EndpointAddr)> {
-    if s.is_empty() || !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bytes: Vec<u8> = (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect::<Option<_>>()?;
-    postcard::from_bytes(&bytes).ok()
+/// Encode a mesh ticket via `riftpipe_core::ticket`. Legacy extension-free boards stay bare hex;
+/// creator-bound boards or tickets with extensions encode as `t2.<base64url>`.
+pub fn encode_ticket(board: &BoardSecret, addr: &EndpointAddr, exts: &[(u8, Vec<u8>)]) -> String {
+    let host = postcard::to_allocvec(addr).unwrap_or_default();
+    riftpipe_core::ticket::encode(board, &host, exts).unwrap_or_default()
 }
 
-/// A short, loggable name for the board a secret opens: the first 4 bytes of its topic
-/// (`H(secret)`) as hex — the suffix of [`crate::boards::list::fallback_slug`]. Logs print this
-/// (and the host's EndpointId), never the ticket: the ticket's first 64 hex ARE the secret.
-pub fn board_fingerprint(secret: &[u8; 32]) -> String {
-    topic_from_secret(secret)[..4].iter().map(|b| format!("{b:02x}")).collect()
+/// Decode a mesh ticket (`t2.` or legacy v1 hex), rejecting trailing bytes on `EndpointAddr`.
+pub fn decode_ticket(s: &str) -> Option<DecodedMeshTicket> {
+    let t = riftpipe_core::ticket::decode(s).ok()?;
+    let (addr, rem): (EndpointAddr, &[u8]) = postcard::take_from_bytes(&t.host).ok()?;
+    rem.is_empty().then_some(DecodedMeshTicket { board: t.board, addr, exts: t.exts })
+}
+
+/// A short, loggable name for the board: the first 4 bytes of its topic as hex.
+pub fn board_fingerprint(board: &BoardSecret) -> String {
+    board.topic()[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `<dir>/.riftpipe-host`: line 1 = iroh secret key hex, line 2 = board secret hex, optional
@@ -141,37 +135,69 @@ pub(super) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 /// Parse `<dir>/.riftpipe-host` (line 1 = iroh secret key hex, line 2 = board secret hex),
 /// sealed or plaintext (`secrets::read_secret_file`). `Ok(None)` if absent or unparseable;
 /// `Err` if it exists but can't be read or won't unseal — never a reason to mint over it.
-fn read_host(dir: &Path) -> std::io::Result<Option<(SecretKey, [u8; 32])>> {
-    let Some(bytes) = crate::secrets::read_secret_file(&dir.join(HOST_FILE))? else {
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct HostFile {
+    pub version: u8, // 1 = legacy .riftpipe-host, 2 = .riftpipe-host.v2
+    pub sk: [u8; 32],
+    pub board: BoardSecret,
+    pub auth_mark: u64,
+    pub delegated: Option<ClaimDelegation>,
+}
+
+impl HostFile {
+    pub fn secret_key(&self) -> SecretKey {
+        SecretKey::from_bytes(&self.sk)
+    }
+}
+
+fn invalid_data(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Read `<dir>/.riftpipe-host.v2` (preferred) or legacy `<dir>/.riftpipe-host`.
+/// Fails closed (`Err(InvalidData)`) on any existing unparseable host file; returns `Ok(None)` only when absent.
+pub fn read_host(dir: &Path) -> std::io::Result<Option<HostFile>> {
+    let v2_path = dir.join(HOST_FILE_V2);
+    if let Some(bytes) = crate::secrets::read_secret_file(&v2_path)? {
+        let (host, rem): (HostFile, &[u8]) = postcard::take_from_bytes(&bytes)
+            .map_err(|e| invalid_data(format!("{}: invalid host file ({e})", v2_path.display())))?;
+        if !rem.is_empty() || host.version != 2 {
+            return Err(invalid_data(format!("{}: invalid v2 host file", v2_path.display())));
+        }
+        return Ok(Some(host));
+    }
+    let v1_path = dir.join(HOST_FILE);
+    let Some(bytes) = crate::secrets::read_secret_file(&v1_path)? else {
         return Ok(None);
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| invalid_data(format!("{}: invalid utf-8 in host file", v1_path.display())))?;
     let mut lines = text.lines();
-    let parsed = lines
-        .next()
-        .and_then(parse_hex32)
-        .zip(lines.next().and_then(parse_hex32))
-        .map(|(k, s)| (SecretKey::from_bytes(&k), s));
-    Ok(parsed)
+    let sk = lines.next().and_then(parse_hex32)
+        .ok_or_else(|| invalid_data(format!("{}: invalid host secret key", v1_path.display())))?;
+    let secret = lines.next().and_then(parse_hex32)
+        .ok_or_else(|| invalid_data(format!("{}: invalid board secret", v1_path.display())))?;
+    let auth_mark = match lines.next() {
+        None => 0,
+        Some(line) => line.trim().parse::<u64>()
+            .map_err(|_| invalid_data(format!("{}: invalid auth mark", v1_path.display())))?,
+    };
+    if lines.next().is_some() {
+        return Err(invalid_data(format!("{}: unexpected trailing lines in host file", v1_path.display())));
+    }
+    Ok(Some(HostFile { version: 1, sk, board: BoardSecret::Legacy(secret), auth_mark, delegated: None }))
 }
 
 /// Does starting a host on `dir` resume an existing board? `fresh` = `--new-board`.
-/// An unparseable host file is not a resume: `load_or_create_host` mints a new
-/// board over it. One that can't be read (a sealed file that won't open) counts as
-/// a resume; `load_or_create_host` refuses it.
 pub fn host_resumes(dir: &Path, fresh: bool) -> bool {
     !fresh && !matches!(read_host(dir), Ok(None))
 }
 
-/// Load `<dir>/.riftpipe-host`'s persisted identity, or mint and save a fresh
-/// one. `fresh` forgets any existing file first (`--new-board`: mint a new
-/// link). Same key ⇒ same `EndpointId` ⇒ a restarted host is the SAME board.
-/// Written sealed when `dir` holds the `secrets::MARKER_FILE`.
-pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 32])> {
-    let path = dir.join(HOST_FILE);
+/// Load `<dir>/.riftpipe-host.v2` or `.riftpipe-host`, or mint a fresh v2 creator-bound host file.
+pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<HostFile> {
     let existing = if fresh { None } else { read_host(dir).map_err(anyerr)? };
     if let Some(host) = existing {
-        // A resumed file loosened by hand (or by an older build) goes back to owner-only.
+        let path = dir.join(if host.version == 2 { HOST_FILE_V2 } else { HOST_FILE });
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -183,60 +209,76 @@ pub fn load_or_create_host(dir: &Path, fresh: bool) -> Result<(SecretKey, [u8; 3
     }
     // Refuse before replacing the key needed to resume an interrupted original board.
     super::recovery::check_other_namespaces(&dir.join(super::tree::SYNC_DIR), None)?;
+    if fresh {
+        let _ = std::fs::remove_file(dir.join(HOST_FILE_V2));
+        let _ = std::fs::remove_file(dir.join(HOST_FILE));
+    }
+    let device = load_or_create_device(dir).map_err(anyerr)?;
     let sk = SecretKey::generate();
-    let secret = riftpipe_core::crypto::generate_secret();
-    write_host(dir, &sk, &secret, 0).map_err(anyerr)?;
-    Ok((sk, secret))
+    let board = BoardSecret::generate_bound(device.id());
+    let host = HostFile { version: 2, sk: sk.to_bytes(), board, auth_mark: 0, delegated: None };
+    write_host(dir, &host).map_err(anyerr)?;
+    Ok(host)
 }
 
-fn host_text(sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> String {
-    let mark = if auth_mark > 0 { format!("{auth_mark}\n") } else { String::new() };
-    format!("{}\n{}\n{mark}", hex32(&sk.to_bytes()), hex32(secret))
+fn host_payload(host: &HostFile) -> std::io::Result<(PathBuf, Vec<u8>)> {
+    match host.version {
+        1 => {
+            let BoardSecret::Legacy(secret) = host.board else {
+                return Err(invalid_data("v1 host file requires legacy board secret"));
+            };
+            let mark = if host.auth_mark > 0 { format!("{}\n", host.auth_mark) } else { String::new() };
+            let text = format!("{}\n{}\n{mark}", hex32(&host.sk), hex32(&secret));
+            Ok((PathBuf::from(HOST_FILE), text.into_bytes()))
+        }
+        2 => {
+            let bytes = postcard::to_allocvec(host).map_err(|e| invalid_data(e.to_string()))?;
+            Ok((PathBuf::from(HOST_FILE_V2), bytes))
+        }
+        v => Err(invalid_data(format!("unsupported host file version {v}"))),
+    }
 }
 
-fn write_host(dir: &Path, sk: &SecretKey, secret: &[u8; 32], auth_mark: u64) -> std::io::Result<()> {
-    let text = host_text(sk, secret, auth_mark);
-    crate::secrets::write_secret_file(&dir.join(HOST_FILE), text.as_bytes(), crate::secrets::is_sealed_dir(dir))
+pub fn write_host(dir: &Path, host: &HostFile) -> std::io::Result<()> {
+    let (rel, bytes) = host_payload(host)?;
+    crate::secrets::write_secret_file(&dir.join(rel), &bytes, crate::secrets::is_sealed_dir(dir))
 }
 
-/// The auth.state high-water mark recorded in `<dir>/.riftpipe-host` (0 if none).
+pub fn write_host_verified(dir: &Path, host: &HostFile) -> std::io::Result<()> {
+    let (rel, bytes) = host_payload(host)?;
+    let path = dir.join(rel);
+    let was_sealed = std::fs::read(&path).is_ok_and(|b| b.starts_with(crate::secrets::SEALED_PREFIX.as_bytes()));
+    let seal = was_sealed || crate::secrets::is_sealed_dir(dir);
+    crate::secrets::write_secret_file_verified(&path, &bytes, seal)
+}
+
+/// The auth.state high-water mark recorded in `<dir>/.riftpipe-host[.v2]` (0 if none).
 pub fn read_auth_mark(dir: &Path) -> u64 {
-    let bytes = crate::secrets::read_secret_file(&dir.join(HOST_FILE)).ok().flatten().unwrap_or_default();
-    String::from_utf8_lossy(&bytes).lines().nth(2).and_then(|l| l.trim().parse().ok()).unwrap_or(0)
+    read_host(dir).ok().flatten().map_or(0, |h| h.auth_mark)
 }
 
-/// Raise the auth.state high-water mark in `<dir>/.riftpipe-host` to `count` (the
-/// item count of the auth.state just written — it never shrinks). A resume then
-/// refuses an auth.state holding fewer items: an older copy of the file (a backup
-/// restore, or a rollback to undo a revoke). Call AFTER the auth.state write, so a
-/// crash in between leaves the mark behind the file, never ahead of it.
+/// Raise the auth.state high-water mark in `<dir>/.riftpipe-host[.v2]` to `count`.
 pub fn raise_auth_mark(dir: &Path, count: u64) -> std::io::Result<()> {
-    if count <= read_auth_mark(dir) {
+    let mut host = read_host(dir)?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no parseable host file"))?;
+    if count <= host.auth_mark {
         return Ok(());
     }
-    let (sk, secret) = read_host(dir)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no parseable host file"))?;
-    write_host(dir, &sk, &secret, count)
+    host.auth_mark = count;
+    write_host(dir, &host)
 }
 
-/// Remove the auth.state high-water mark from `<dir>/.riftpipe-host`, keeping the host
-/// identity and board secret, so the next restricted resume accepts the trust log on disk
-/// even if it is older than the mark (a restored backup). Returns the mark removed (0 = there
-/// was none; the file is then left untouched). The file is rewritten verified
-/// (`secrets::write_secret_file_verified`), sealed when it was sealed or `dir` is sealed.
-/// Only for a stopped host: a running one raises the mark again on its next save.
+/// Remove the auth.state high-water mark from `<dir>/.riftpipe-host[.v2]`, preserving identity, board, and delegated.
 pub fn drop_auth_mark(dir: &Path) -> std::io::Result<u64> {
-    let path = dir.join(HOST_FILE);
-    let (sk, secret) = read_host(dir)?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no parseable host file", path.display()))
+    let mut host = read_host(dir)?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no parseable host file", dir.display()))
     })?;
-    let mark = read_auth_mark(dir);
+    let mark = host.auth_mark;
     if mark == 0 {
         return Ok(0);
     }
-    let was_sealed = std::fs::read(&path)?.starts_with(crate::secrets::SEALED_PREFIX.as_bytes());
-    let seal = was_sealed || crate::secrets::is_sealed_dir(dir);
-    crate::secrets::write_secret_file_verified(&path, host_text(&sk, &secret, 0).as_bytes(), seal)?;
+    host.auth_mark = 0;
+    write_host_verified(dir, &host)?;
     Ok(mark)
 }
 
@@ -348,15 +390,16 @@ pub fn load_or_create_endpoint_key(dir: &Path) -> std::io::Result<SecretKey> {
 /// file: an existing board without a trust log must stay refused. Errs unless the result
 /// passes the resume check.
 pub fn found_restricted_host(dir: &Path, access: riftpipe_core::epoch::AccessMode) -> Result<()> {
-    let (_, secret) =
-        read_host(dir).map_err(anyerr)?.ok_or_else(|| anyerr(format!("{}/{HOST_FILE}: no host file", dir.display())))?;
-    let board = topic_from_secret(&secret);
+    let host = read_host(dir)
+        .map_err(anyerr)?
+        .ok_or_else(|| anyerr(format!("{}/{HOST_FILE}: no host file", dir.display())))?;
+    let binding = BoardBinding::from_secret(&host.board);
     let device = |dir: &Path| load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())));
     let key = device(dir)?;
-    let genesis = key.genesis();
+    let genesis = if binding.creator.is_some() { key.bound_genesis(&binding.topic, None) } else { key.genesis() };
     let mut founder = TreePeer::new();
     founder.set_identity(key, true);
-    founder.set_board(board);
+    founder.set_board(binding);
     match founder.restore_auth(dir) {
         AuthRestore::Absent if read_auth_mark(dir) > 0 => {
             return refuse(dir, "its persisted trust log/epochs are gone, though it saved some before");
@@ -373,7 +416,7 @@ pub fn found_restricted_host(dir: &Path, access: riftpipe_core::epoch::AccessMod
     }
     let mut resumed = TreePeer::new();
     resumed.set_identity(device(dir)?, true);
-    resumed.set_board(board);
+    resumed.set_board(binding);
     let restore = resumed.restore_auth(dir);
     check_restricted_resume(dir, true, &restore, resumed.founder(), resumed.device_id(), read_auth_mark(dir))
 }
@@ -466,7 +509,7 @@ pub struct MeshConn {
     peers: PeerBook,
     /// The board's topic bytes (`H(secret)`): binds passkey links and scopes
     /// the tree's durable records.
-    board: [u8; 32],
+    binding: BoardBinding,
     /// See [`MeshConn::receive_blackout`].
     blackout: Arc<std::sync::atomic::AtomicBool>,
     /// The board-record publish/resolve task (`dht`/`both` discovery only).
@@ -478,7 +521,7 @@ pub struct MeshConn {
 
 /// Inputs to [`MeshConn::join_with`].
 pub struct JoinOpts {
-    pub secret: [u8; 32],
+    pub board: BoardSecret,
     pub bootstrap: Option<EndpointAddr>,
     /// Persisted identity (host restart = same EndpointId); `None` = fresh key.
     pub secret_key: Option<SecretKey>,
@@ -495,7 +538,7 @@ impl MeshConn {
     /// without waiting on discovery. The `secret` both names the topic and
     /// keys the frame cipher, so only link-holders find and can read the board.
     pub async fn join_with(opts: JoinOpts) -> Result<MeshConn> {
-        let JoinOpts { secret, bootstrap, secret_key, peers, discovery } = opts;
+        let JoinOpts { board, bootstrap, secret_key, peers, discovery } = opts;
         // Seed the bootstrap address so we can dial it without waiting on discovery.
         let lookup = MeshAddressLookup::default();
         let mut boot = Vec::new();
@@ -529,16 +572,16 @@ impl MeshConn {
             .accept(iroh_gossip::ALPN, gossip.clone())
             .spawn();
         let topic = gossip
-            .subscribe(topic_of(&secret), vec![])
+            .subscribe(topic_of(&board), vec![])
             .await
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
         // Start the address producer before any bootstrap dials can resolve IP-only addresses.
-        let rendezvous = Rendezvous::spawn(endpoint.clone(), lookup.clone(), sender.clone(), secret, &discovery);
+        let rendezvous = Rendezvous::spawn_for(endpoint.clone(), lookup.clone(), sender.clone(), board, &discovery);
         if !boot.is_empty() {
             sender.join_peers(boot).await.map_err(anyerr)?;
         }
-        let cipher = MeshCipher::from_secret(&secret);
+        let cipher = board.mesh_cipher();
         Ok(MeshConn {
             endpoint,
             _router: router,
@@ -549,22 +592,20 @@ impl MeshConn {
             bootstrap: bootstrap_id,
             cipher,
             peers,
-            board: topic_from_secret(&secret),
+            binding: BoardBinding::from_secret(&board),
             blackout: Arc::default(),
             rendezvous,
             lookup,
         })
     }
 
-    /// Bind a fresh endpoint and subscribe to the board's topic (`H(secret)`).
-    /// `bootstrap` is the host's address (from the share-link ticket) for a
-    /// joiner, or `None` when WE start the swarm (the host role).
-    pub async fn join(secret: [u8; 32], bootstrap: Option<EndpointAddr>) -> Result<MeshConn> {
+    /// Bind a fresh endpoint and subscribe to the board's topic.
+    pub async fn join(board: BoardSecret, bootstrap: Option<EndpointAddr>) -> Result<MeshConn> {
         Self::join_with(JoinOpts {
-            secret,
+            board,
             bootstrap,
             secret_key: None,
-            peers: PeerBook::new(topic_from_secret(&secret)),
+            peers: PeerBook::new(board.topic()),
             discovery: DiscoveryConfig::default(),
         })
         .await
@@ -589,19 +630,19 @@ impl MeshConn {
 /// [`super::tree::run`]: one `select!` loop over watcher events (`rx`), gossip
 /// events, and — when `poll` is set because the watcher failed — a slow rescan.
 pub async fn join_and_run(
-    secret: [u8; 32],
+    board: BoardSecret,
     host_addr: EndpointAddr,
     dir: &Path,
     peer: &mut TreePeer,
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    join_and_run_with(secret, host_addr, DiscoveryConfig::default(), dir, peer, rx, poll).await
+    join_and_run_with(board, host_addr, DiscoveryConfig::default(), dir, peer, rx, poll).await
 }
 
 /// [`join_and_run`] with an explicit [`DiscoveryConfig`] (`connect --discovery`).
 pub async fn join_and_run_with(
-    secret: [u8; 32],
+    board: BoardSecret,
     host_addr: EndpointAddr,
     discovery: DiscoveryConfig,
     dir: &Path,
@@ -610,7 +651,7 @@ pub async fn join_and_run_with(
     poll: bool,
 ) -> Result<()> {
     let host_id = host_addr.id;
-    let topic = topic_from_secret(&secret);
+    let topic = board.topic();
     // The same EndpointId every session, so the host's book keeps one live id for us.
     // Unreadable (e.g. a sealed key whose keystore is unavailable): a one-off key, file kept.
     let secret_key = match load_or_create_endpoint_key(dir) {
@@ -621,14 +662,14 @@ pub async fn join_and_run_with(
         }
     };
     let conn = MeshConn::join_with(JoinOpts {
-        secret,
+        board,
         bootstrap: Some(host_addr),
         secret_key: Some(secret_key),
         peers: load_peer_book(dir, topic),
         discovery,
     })
     .await?;
-    eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&secret), host_id, conn.my_id);
+    eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&board), host_id, conn.my_id);
     run(conn, dir, peer, rx, poll).await
 }
 
@@ -817,7 +858,7 @@ pub async fn run(
         bootstrap,
         cipher,
         peers: mut book,
-        board,
+        binding,
         blackout,
         rendezvous,
         lookup,
@@ -826,7 +867,7 @@ pub async fn run(
     let out = Out::new();
     let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
     peer.lock_mesh_tree(dir)?;
-    peer.set_board(board);
+    peer.set_board(binding);
     peer.recover_auth(dir)?;
     let my_id_bytes = *my_id.as_bytes();
     // The gossiped routing map `id -> [neighbors]` (kept for parity with the
@@ -1348,9 +1389,10 @@ mod tests {
     #[test]
     fn board_fingerprint_is_the_topic_prefix_not_the_secret() {
         let secret = [0xabu8; 32];
-        let fp = board_fingerprint(&secret);
+        let board = BoardSecret::Legacy(secret);
+        let fp = board_fingerprint(&board);
         assert_eq!(fp.len(), 8);
-        assert_eq!(format!("board-{fp}"), crate::boards::list::fallback_slug(&topic_from_secret(&secret)));
+        assert_eq!(format!("board-{fp}"), crate::boards::list::fallback_slug(&board.topic()));
         assert!(!hex32(&secret).contains(&fp));
     }
 
@@ -1392,6 +1434,7 @@ mod tests {
         let auth_scopes = |genesis: bool, viewer: bool| {
             let mut peer = TreePeer::new();
             peer.set_identity(key(), genesis);
+            peer.set_board(BoardBinding::legacy([0; 32]));
             if genesis {
                 peer.add_trust(key().genesis());
             }
@@ -1426,6 +1469,7 @@ mod tests {
         let key = DeviceKey::from_seed(&[4; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[4; 32]), true);
+        peer.set_board(BoardBinding::legacy([0; 32]));
         peer.add_trust(key.genesis());
         peer.startup();
         let position = |batch: &[(Scope, Option<String>, MeshMsg)], want: fn(&MeshMsg) -> bool| {
@@ -1458,6 +1502,7 @@ mod tests {
         let key = DeviceKey::from_seed(&[4; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[4; 32]), true);
+        peer.set_board(BoardBinding::legacy([0; 32]));
         peer.add_trust(key.genesis());
         peer.startup();
         let answer = auth_complete_answer(&peer, [7; 32], true);
@@ -1490,21 +1535,23 @@ mod tests {
     #[test]
     fn host_identity_persists_and_new_board_mints_fresh() {
         let d = dir("host-identity");
-        let (sk1, secret1) = load_or_create_host(&d, false).unwrap();
-        let (sk2, secret2) = load_or_create_host(&d, false).unwrap();
-        assert_eq!(sk1.to_bytes(), sk2.to_bytes(), "same dir, same restart identity");
-        assert_eq!(secret1, secret2, "same dir, same board secret");
+        let h1 = load_or_create_host(&d, false).unwrap();
+        let h2 = load_or_create_host(&d, false).unwrap();
+        assert_eq!(h1.sk, h2.sk, "same dir, same restart identity");
+        assert_eq!(h1.board, h2.board, "same dir, same board secret");
+        assert_eq!(h1.version, 2);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(d.join(HOST_FILE)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(d.join(HOST_FILE_V2)).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "host identity file is owner-only");
         }
 
-        let (sk3, secret3) = load_or_create_host(&d, true).unwrap();
-        assert_ne!(sk3.to_bytes(), sk1.to_bytes(), "--new-board mints a fresh key");
-        assert_ne!(secret3, secret1, "--new-board mints a fresh board secret");
+        let h3 = load_or_create_host(&d, true).unwrap();
+        assert_ne!(h3.sk, h1.sk, "--new-board mints a fresh key");
+        assert_ne!(h3.board, h1.board, "--new-board mints a fresh board secret");
+        assert_ne!(h3.board.topic(), h1.board.topic());
 
         std::fs::remove_dir_all(&d).ok();
     }
@@ -1518,16 +1565,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let d = dir("host-perms");
-        let host = d.join(HOST_FILE);
-        std::fs::write(&host, "corrupt\n").unwrap();
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (sk, _) = load_or_create_host(&d, false).unwrap();
+        let host = d.join(HOST_FILE_V2);
+        let h = load_or_create_host(&d, false).unwrap();
         assert_eq!(mode(&host), 0o600, "minted owner-only");
-        assert!(!d.join(format!("{HOST_FILE}.tmp")).exists(), "no tmp left behind");
+        assert!(!d.join(format!("{HOST_FILE_V2}.tmp")).exists(), "no tmp left behind");
 
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (sk2, _) = load_or_create_host(&d, false).unwrap();
-        assert_eq!(sk2.to_bytes(), sk.to_bytes(), "resumed, not re-minted");
+        let h2 = load_or_create_host(&d, false).unwrap();
+        assert_eq!(h2.sk, h.sk, "resumed, not re-minted");
         assert_eq!(mode(&host), 0o600, "a loosened file is tightened on resume");
         std::fs::remove_dir_all(&d).ok();
     }
@@ -1561,18 +1606,18 @@ mod tests {
         let d = dir("auth-mark");
         assert_eq!(read_auth_mark(&d), 0, "no host file");
         assert!(raise_auth_mark(&d, 3).is_err(), "no host file to record it in");
-        let (sk, secret) = load_or_create_host(&d, false).unwrap();
+        let h1 = load_or_create_host(&d, false).unwrap();
         assert_eq!(read_auth_mark(&d), 0);
         raise_auth_mark(&d, 5).unwrap();
         raise_auth_mark(&d, 2).unwrap();
         assert_eq!(read_auth_mark(&d), 5, "never lowered");
         assert!(host_resumes(&d, false));
-        let (sk2, secret2) = load_or_create_host(&d, false).unwrap();
-        assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board");
+        let h2 = load_or_create_host(&d, false).unwrap();
+        assert_eq!((h2.sk, h2.board), (h1.sk, h1.board), "same board");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(d.join(HOST_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(d.join(HOST_FILE_V2)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         load_or_create_host(&d, true).unwrap();
         assert_eq!(read_auth_mark(&d), 0, "--new-board starts a new mark");
@@ -1587,15 +1632,16 @@ mod tests {
         use riftpipe_core::epoch::AccessMode;
         for mode in [AccessMode::Restricted, AccessMode::LinkViewer, AccessMode::LinkEditor] {
             let d = dir(&format!("found-{}", mode.as_str()));
-            let (_, secret) = load_or_create_host(&d, false).unwrap();
-            let board = topic_from_secret(&secret);
+            let host = load_or_create_host(&d, false).unwrap();
+            let binding = BoardBinding::from_secret(&host.board);
+            let board = binding.topic;
             found_restricted_host(&d, mode).unwrap();
             assert!(read_auth_mark(&d) >= 2, "genesis + epoch 1 recorded");
 
             let resume = |d: &Path| {
                 let mut p = TreePeer::new();
                 p.set_identity(load_or_create_device(d).unwrap(), true);
-                p.set_board(board);
+                p.set_board(binding);
                 let restore = p.restore_auth(d);
                 let ok = check_restricted_resume(d, true, &restore, p.founder(), p.device_id(), read_auth_mark(d));
                 (p, ok)
@@ -1622,15 +1668,16 @@ mod tests {
     fn an_older_auth_state_copy_is_refused_on_resume() {
         use riftpipe_core::identity::{DeviceKey, Role};
         let d = dir("auth-rollback");
-        let (_, secret) = load_or_create_host(&d, false).unwrap();
-        let board = topic_from_secret(&secret);
-        let f_key = DeviceKey::from_seed(&[1u8; 32]);
+        let host_file = load_or_create_host(&d, false).unwrap();
+        let binding = BoardBinding::from_secret(&host_file.board);
+        let board = binding.topic;
+        let f_key = load_or_create_device(&d).unwrap();
         let x = DeviceKey::from_seed(&[6u8; 32]).id();
         let mut host = TreePeer::new();
-        host.set_identity(DeviceKey::from_seed(&[1u8; 32]), true);
-        host.set_board(board);
+        host.set_identity(DeviceKey::from_seed(&f_key.seed()), true);
+        host.set_board(binding);
         host.track_auth_mark();
-        host.add_trust(f_key.genesis());
+        host.add_trust(f_key.bound_genesis(&board, None));
         host.add_trust(f_key.grant(x, Role::Member, [1u8; 16]));
         let _ = host.startup();
         host.save_auth(&d);
@@ -1642,8 +1689,8 @@ mod tests {
 
         let resume = |d: &Path| {
             let mut p = TreePeer::new();
-            p.set_identity(DeviceKey::from_seed(&[1u8; 32]), true);
-            p.set_board(board);
+            p.set_identity(DeviceKey::from_seed(&f_key.seed()), true);
+            p.set_board(binding);
             let r = p.restore_auth(d);
             check_restricted_resume(d, true, &r, p.founder(), p.device_id(), read_auth_mark(d))
         };
@@ -1666,28 +1713,29 @@ mod tests {
         load_or_create_host(&d, false).unwrap();
         assert!(host_resumes(&d, false));
         assert!(!host_resumes(&d, true), "--new-board");
-        std::fs::write(d.join(HOST_FILE), "corrupt\n").unwrap();
-        assert!(!host_resumes(&d, false), "a corrupt host file is re-minted, not resumed");
+        std::fs::write(d.join(HOST_FILE_V2), b"corrupt").unwrap();
+        assert!(read_host(&d).is_err(), "corrupt v2 host file fails closed");
+        assert!(host_resumes(&d, false), "corrupt host file is not absent/fresh");
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// `drop_auth_mark` removes line 3 of a plaintext host file and reports it; with no mark it
+    /// `drop_auth_mark` clears the mark on the host file and reports it; with no mark it
     /// leaves the file byte-for-byte; the identity and board secret are kept either way.
     #[test]
     fn drop_auth_mark_removes_only_the_mark() {
         let d = dir("drop-mark");
         assert!(drop_auth_mark(&d).is_err(), "no host file");
-        let (sk, secret) = load_or_create_host(&d, false).unwrap();
-        let host = d.join(HOST_FILE);
+        let h1 = load_or_create_host(&d, false).unwrap();
+        let host = d.join(HOST_FILE_V2);
         let unmarked = std::fs::read(&host).unwrap();
         assert_eq!(drop_auth_mark(&d).unwrap(), 0, "nothing to remove");
         assert_eq!(std::fs::read(&host).unwrap(), unmarked, "left untouched");
         raise_auth_mark(&d, 6).unwrap();
         assert_eq!(drop_auth_mark(&d).unwrap(), 6);
         assert_eq!(read_auth_mark(&d), 0);
-        assert_eq!(std::fs::read(&host).unwrap(), unmarked, "plaintext stays plaintext, lines 1–2 kept");
-        let (sk2, secret2) = load_or_create_host(&d, false).unwrap();
-        assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board");
+        assert_eq!(std::fs::read(&host).unwrap(), unmarked, "identity and board kept");
+        let h2 = load_or_create_host(&d, false).unwrap();
+        assert_eq!((h2.sk, h2.board), (h1.sk, h1.board), "same board");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1720,20 +1768,20 @@ mod tests {
 
         seal_dir(&board).unwrap();
         assert!(is_sealed_dir(&board));
-        let (sk, secret) = load_or_create_host(&board, false).unwrap();
-        let host = board.join(HOST_FILE);
+        let h1 = load_or_create_host(&board, false).unwrap();
+        let host = board.join(HOST_FILE_V2);
         assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX), "minted sealed");
         raise_auth_mark(&board, 4).unwrap();
         assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX), "re-written sealed");
         assert_eq!(read_auth_mark(&board), 4);
         assert!(host_resumes(&board, false));
-        let (sk2, secret2) = load_or_create_host(&board, false).unwrap();
-        assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board");
+        let h2 = load_or_create_host(&board, false).unwrap();
+        assert_eq!((h2.sk, h2.board), (h1.sk, h1.board), "same board");
         assert_eq!(drop_auth_mark(&board).unwrap(), 4, "reports the mark it removed");
         assert!(std::fs::read_to_string(&host).unwrap().starts_with(SEALED_PREFIX), "re-sealed after the drop");
         assert_eq!(read_auth_mark(&board), 0);
-        let (sk3, secret3) = load_or_create_host(&board, false).unwrap();
-        assert_eq!((sk3.to_bytes(), secret3), (sk.to_bytes(), secret), "same board after the drop");
+        let h3 = load_or_create_host(&board, false).unwrap();
+        assert_eq!((h3.sk, h3.board), (h1.sk, h1.board), "same board after the drop");
         raise_auth_mark(&board, 5).unwrap();
 
         let before = std::fs::read(&host).unwrap();
@@ -1934,5 +1982,36 @@ mod tests {
         let _stuck = spawn_drain_with(stalled.clone(), |_, _| std::future::pending::<()>());
         stalled.swarm(&MeshMsg::Version { id: [9; 32], proto: PROTOCOL_VERSION });
         assert!(!stalled.flush(Duration::from_millis(100)).await, "a stalled sender can't hold shutdown");
+    }
+
+    #[test]
+    fn read_host_and_load_or_create_fail_closed_on_corrupt_host_files() {
+        let d_v2 = dir("corrupt-host-v2");
+        let v2_path = d_v2.join(HOST_FILE_V2);
+        let corrupt_v2 = b"not-a-postcard-host-file".to_vec();
+        std::fs::write(&v2_path, &corrupt_v2).unwrap();
+        assert_eq!(read_host(&d_v2).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(load_or_create_host(&d_v2, false).is_err());
+        assert_eq!(std::fs::read(&v2_path).unwrap(), corrupt_v2, "corrupt v2 host file left untouched");
+        std::fs::remove_dir_all(&d_v2).ok();
+
+        let d_v1 = dir("corrupt-host-v1");
+        let v1_path = d_v1.join(HOST_FILE);
+        let corrupt_v1 = b"not-hex\n".to_vec();
+        std::fs::write(&v1_path, &corrupt_v1).unwrap();
+        assert_eq!(read_host(&d_v1).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(load_or_create_host(&d_v1, false).is_err());
+        assert_eq!(std::fs::read(&v1_path).unwrap(), corrupt_v1, "corrupt v1 host file left untouched");
+        std::fs::remove_dir_all(&d_v1).ok();
+    }
+
+    #[test]
+    fn decode_ticket_rejects_trailing_bytes_in_endpoint_addr() {
+        let addr = EndpointAddr::new(SecretKey::generate().public());
+        let mut host = postcard::to_allocvec(&addr).unwrap();
+        host.push(0x01);
+        let bound = BoardSecret::CreatorBound { nonce: [0x11; 32], creator: [0x22; 32] };
+        let bad = riftpipe_core::ticket::encode(&bound, &host, &[]).unwrap();
+        assert!(decode_ticket(&bad).is_none());
     }
 }

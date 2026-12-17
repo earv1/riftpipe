@@ -11,7 +11,7 @@ use crate::boards::list::{
 };
 use crate::boards::meta::{clean_name, read_name, write_board_md_if_absent, write_name_if_absent};
 use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
-use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE};
+use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE, HOST_FILE_V2};
 use crate::sync::status::{read_sync_status, SyncStatus};
 
 pub const RUN_STATUS_FILE: &str = "boards-run.json";
@@ -420,6 +420,7 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         if let Err(e) = found_restricted_host(&dir, mode) {
             // Unfounded: drop the minted board, so a rerun mints and founds a new one.
             let _ = std::fs::remove_file(dir.join(HOST_FILE));
+            let _ = std::fs::remove_file(dir.join(HOST_FILE_V2));
             eprintln!("[riftpipe] boards: {e}");
             return 1;
         }
@@ -436,7 +437,7 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
     0
 }
 
-fn slug_from_link(link: &str, secret: &[u8; 32], as_slug: Option<String>) -> String {
+fn slug_from_link(link: &str, topic: &[u8; 32], as_slug: Option<String>) -> String {
     if let Some(s) = as_slug {
         return s;
     }
@@ -447,8 +448,7 @@ fn slug_from_link(link: &str, secret: &[u8; 32], as_slug: Option<String>) -> Str
             }
         }
     }
-    let topic = riftpipe_core::crypto::topic_from_secret(secret);
-    fallback_slug(&topic)
+    fallback_slug(topic)
 }
 
 /// Where `boards join` takes its link from. The argument form leaks: any user on the machine
@@ -516,11 +516,11 @@ fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
     };
     let link = link.as_str();
     let ticket = link.rsplit('#').next().unwrap_or(link);
-    let Some((secret, _addr)) = decode_ticket(ticket) else {
+    let Some(decoded) = decode_ticket(ticket) else {
         eprintln!("not a board link");
         return 2;
     };
-    let slug = slug_from_link(link, &secret, flags.as_slug);
+    let slug = slug_from_link(link, &decoded.board.topic(), flags.as_slug);
     let dir = match resolve_target_dir(flags.dir, &slug) {
         Ok(d) => d,
         Err(e) => {
@@ -835,7 +835,11 @@ fn cmd_reset_auth_mark(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("no board “{slug}” on this device");
         return 1;
     };
-    let host_file = entry.dir.join(crate::sync::mesh::HOST_FILE);
+    let host_file = if entry.dir.join(HOST_FILE_V2).exists() {
+        entry.dir.join(HOST_FILE_V2)
+    } else {
+        entry.dir.join(HOST_FILE)
+    };
     if let Some(why) = running_peer(&entry.dir) {
         eprintln!(
             "“{slug}”'s peer is running ({why}) — stop it first: a running host records the mark again on its next save"

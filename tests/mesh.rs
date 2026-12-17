@@ -17,6 +17,8 @@ use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshCo
 use riftpipe::sync::status::read_sync_status;
 use riftpipe::sync::tree::TreePeer;
 use riftpipe_core::reconnect::PeerBook;
+use riftpipe_core::crypto::{topic_from_secret, BoardSecret};
+use riftpipe_core::identity::BoardBinding;
 
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -37,7 +39,7 @@ async fn native_peers_converge_over_gossip_mesh() {
     // ticket carries. Peer A = host role (no bootstrap); B joins with the same
     // secret + A's address.
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     // Acquire a relay home + direct addresses so the addr is dialable, like the
     // browser's wait_for_addr / networking.rs's online() preamble.
     let _ = tokio::time::timeout(Duration::from_secs(10), host.endpoint().online()).await;
@@ -74,7 +76,7 @@ async fn native_peers_converge_over_gossip_mesh() {
     let (db_task, addr) = (db.clone(), host_addr.clone());
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &db_task, &mut peer, &mut rx_b, false).await;
     });
 
     // Converged when A's file is on B's disk and B's file on A's.
@@ -186,7 +188,7 @@ async fn restricted_mesh_accepts_an_authorized_writer() {
     let db = dir("ra-member");
     let secret = riftpipe_core::crypto::generate_secret();
 
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
     // The member's device id (same seed reconstructs the same key on both ends).
@@ -202,6 +204,7 @@ async fn restricted_mesh_accepts_an_authorized_writer() {
         let mut peer = TreePeer::new();
         let founder = DeviceKey::from_seed(&[41u8; 32]);
         peer.set_identity(DeviceKey::from_seed(&[41u8; 32]), true); // restricted
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis()); // founder = Admin
         peer.add_trust(founder.grant(member_id, Role::Member, [1u8; 16])); // grant the member
         let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_a, false).await;
@@ -210,7 +213,7 @@ async fn restricted_mesh_accepts_an_authorized_writer() {
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[42u8; 32]), true); // the granted member
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &db_task, &mut peer, &mut rx_b, false).await;
     });
 
     let want = df.join("member.bin");
@@ -242,7 +245,7 @@ async fn restricted_mesh_rejects_an_unauthorized_writer() {
     let dc = dir("rr-outsider");
     let secret = riftpipe_core::crypto::generate_secret();
 
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
     // Founder writes a file that must NOT reach the outsider (read is gated).
@@ -255,6 +258,7 @@ async fn restricted_mesh_rejects_an_unauthorized_writer() {
         let mut peer = TreePeer::new();
         let founder = DeviceKey::from_seed(&[51u8; 32]);
         peer.set_identity(DeviceKey::from_seed(&[51u8; 32]), true); // restricted
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis()); // founder = Admin; the outsider is NOT granted
         let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_a, false).await;
     });
@@ -264,7 +268,7 @@ async fn restricted_mesh_rejects_an_unauthorized_writer() {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[52u8; 32]), true); // signs, but ungranted
         tokio::select! {
-            _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &dc_task, &mut peer, &mut rx_c, false) => {}
             _ = stop_c_rx => {}
         }
         peer
@@ -315,7 +319,7 @@ async fn restricted_mesh_revoked_device_loses_read_after_rotation() {
     use riftpipe_core::identity::{DeviceKey, Role};
     let (df, db, dc) = (dir("rv-founder"), dir("rv-member"), dir("rv-revoked"));
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[62u8; 32]).id();
     let c_id = DeviceKey::from_seed(&[63u8; 32]).id();
@@ -329,6 +333,7 @@ async fn restricted_mesh_revoked_device_loses_read_after_rotation() {
         let founder = DeviceKey::from_seed(&[61u8; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[61u8; 32]), true);
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis());
         peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
         peer.add_trust(founder.grant(c_id, Role::Member, [2u8; 16]));
@@ -338,7 +343,7 @@ async fn restricted_mesh_revoked_device_loses_read_after_rotation() {
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[62u8; 32]), true);
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_b, &db_task, &mut peer, &mut rx_b, false).await;
     });
     let (stop_c, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
     let (dc_task, addr_c) = (dc.clone(), host_addr.clone());
@@ -346,7 +351,7 @@ async fn restricted_mesh_revoked_device_loses_read_after_rotation() {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[63u8; 32]), true);
         tokio::select! {
-            _ = riftpipe::sync::mesh::join_and_run(secret, addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
             _ = stop_c_rx => {}
         }
         peer
@@ -391,7 +396,7 @@ async fn restricted_mesh_request_then_approve_via_control_file() {
 
     let (df, dj) = (dir("rq-founder"), dir("rq-joiner"));
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
     let (_tx_a, mut rx_a) = push_file(&df, "secret.bin", b"members only");
@@ -402,6 +407,7 @@ async fn restricted_mesh_request_then_approve_via_control_file() {
         let founder = DeviceKey::from_seed(&[71u8; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[71u8; 32]), true);
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis()); // founder = Admin; no grants yet
         let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_a, false).await;
     });
@@ -410,7 +416,7 @@ async fn restricted_mesh_request_then_approve_via_control_file() {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[72u8; 32]), true);
         peer.set_request_name("Bob");
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dj_task, &mut peer, &mut rx_j, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &dj_task, &mut peer, &mut rx_j, false).await;
     });
 
     let j_id = DeviceKey::from_seed(&[72u8; 32]).id();
@@ -541,11 +547,13 @@ async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
     std::fs::write(dh.join("a.md"), "# v1\n").unwrap();
     std::fs::write(dh.join("m.toml"), "col = 1\n").unwrap();
 
-    let (sk, secret) = load_or_create_host(&dh, false).unwrap();
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let host_file = load_or_create_host(&dh, false).unwrap();
+    let sk = host_file.secret_key();
+    let board = host_file.board;
+    let topic = board.topic();
 
     let host = MeshConn::join_with(JoinOpts {
-        secret,
+        board,
         bootstrap: None,
         secret_key: Some(sk.clone()),
         peers: load_peer_book(&dh, topic),
@@ -571,7 +579,7 @@ async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
     let (dj_task, addr_j, discovery_j) = (dj.clone(), addr.clone(), discovery.clone());
     let joiner_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr_j, discovery_j, &dj_task, &mut peer, &mut rx_j, false)
+        let _ = riftpipe::sync::mesh::join_and_run_with(board, addr_j, discovery_j, &dj_task, &mut peer, &mut rx_j, false)
             .await;
     });
 
@@ -598,11 +606,12 @@ async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     // Restart: same dir ⇒ same persisted identity ⇒ same board.
-    let (sk2, secret2) = load_or_create_host(&dh, false).unwrap();
+    let host2 = load_or_create_host(&dh, false).unwrap();
+    let sk2 = host2.secret_key();
     assert_eq!(sk2.to_bytes(), sk.to_bytes(), "restart keeps the same identity");
-    assert_eq!(secret2, secret, "restart keeps the same board secret");
+    assert_eq!(host2.board, board, "restart keeps the same board secret");
     let host2 = MeshConn::join_with(JoinOpts {
-        secret: secret2,
+        board: host2.board,
         bootstrap: None,
         secret_key: Some(sk2),
         peers: load_peer_book(&dh, topic),
@@ -660,8 +669,10 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
     let dj = dir("crash-joiner");
     std::fs::write(dh.join("a.md"), "# v1\n").unwrap();
     // The CLI loads this same identity + board secret from `<dh>/.riftpipe-host`.
-    let (sk, secret) = load_or_create_host(&dh, false).unwrap();
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let host_file = load_or_create_host(&dh, false).unwrap();
+    let sk = host_file.secret_key();
+    let board = host_file.board;
+    let topic = board.topic();
 
     let ticket_file = PathBuf::from(format!("{}.ticket", dh.display()));
     let _ = std::fs::remove_file(&ticket_file);
@@ -684,18 +695,16 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
     })
     .await
     .expect("CLI host never wrote its ticket");
-    let bytes: Vec<u8> = (0..ticket.len() / 2)
-        .map(|i| u8::from_str_radix(&ticket[i * 2..i * 2 + 2], 16).unwrap())
-        .collect();
-    let (t_secret, addr): ([u8; 32], iroh::EndpointAddr) = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(t_secret, secret, "the CLI hosts the persisted board");
+    let decoded = riftpipe::sync::mesh::decode_ticket(&ticket).unwrap();
+    assert_eq!(decoded.board, board, "the CLI hosts the persisted board");
+    let addr = decoded.addr;
     assert_eq!(addr.id, sk.public(), "the CLI uses the persisted identity");
 
     let (tx_j, mut rx_j) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let dj_task = dj.clone();
     let joiner_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr, no_discovery(), &dj_task, &mut peer, &mut rx_j, false)
+        let _ = riftpipe::sync::mesh::join_and_run_with(board, addr, no_discovery(), &dj_task, &mut peer, &mut rx_j, false)
             .await;
     });
     wait_for(&[dj.join("a.md")], "joiner gets the CLI host's tree").await;
@@ -715,7 +724,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
 
     // Restart well inside the joiner's QUIC idle timeout, same identity.
     let host2 = MeshConn::join_with(JoinOpts {
-        secret,
+        board,
         bootstrap: None,
         secret_key: Some(sk),
         peers: load_peer_book(&dh, topic),
@@ -727,6 +736,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
     let dh_task2 = dh.clone();
     let host_task2 = tokio::spawn(async move {
         let mut peer = TreePeer::new();
+        peer.set_identity(device_of(&dh_task2), false);
         let _ = riftpipe::sync::mesh::run(host2, &dh_task2, &mut peer, &mut rx_h2, false).await;
     });
 
@@ -752,7 +762,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
 #[test]
 fn restricted_cli_host_without_persisted_auth_refuses_to_resume() {
     let d = dir("restricted-restart");
-    let (sk, _) = load_or_create_host(&d, false).unwrap();
+    let h1 = load_or_create_host(&d, false).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
         .args(["connect", "--accept"])
         .arg(&d)
@@ -762,8 +772,8 @@ fn restricted_cli_host_without_persisted_auth_refuses_to_resume() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("rerun with --new-board"), "refused with a hint, got: {stderr}");
     assert!(!stderr.contains("[mesh] host id"), "never went online: {stderr}");
-    let (sk2, _) = load_or_create_host(&d, false).unwrap();
-    assert_eq!(sk2.to_bytes(), sk.to_bytes(), "the persisted identity is untouched");
+    let h2 = load_or_create_host(&d, false).unwrap();
+    assert_eq!(h2.sk, h1.sk, "the persisted identity is untouched");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -849,8 +859,8 @@ fn restricted_cli_host_restart_resumes_and_keeps_a_live_revoke() {
         riftpipe::sync::control::read_state(&d).is_some() && !has_member(&x)
     });
 
-    let (_, secret) = load_or_create_host(&d, false).unwrap();
-    let p = riftpipe::sync::auth_store::auth_path(&d, &riftpipe_core::crypto::topic_from_secret(&secret));
+    let h = load_or_create_host(&d, false).unwrap();
+    let p = riftpipe::sync::auth_store::auth_path(&d, &h.board.topic());
     assert!(p.is_file(), "the host persisted its trust log + epochs");
     #[cfg(unix)]
     {
@@ -895,8 +905,8 @@ fn restricted_cli_host_killed_before_its_mesh_loop_still_resumes() {
     let out1 = std::fs::read_to_string(&log1).unwrap();
     assert!(!out1.contains("rotated to epoch"), "killed before the mesh loop's startup: {out1}");
 
-    let (_, secret) = load_or_create_host(&d, false).unwrap();
-    let board = riftpipe_core::crypto::topic_from_secret(&secret);
+    let h = load_or_create_host(&d, false).unwrap();
+    let board = h.board.topic();
     let p = riftpipe::sync::auth_store::auth_path(&d, &board);
     match riftpipe::sync::auth_store::load(&p, &board, &device_of(&d)) {
         riftpipe::sync::auth_store::Loaded::Found(s) => {
@@ -942,8 +952,8 @@ fn restricted_cli_joiner_restores_and_replaces_a_corrupt_state() {
     );
     wait_until("the host printed its ticket", POLL, || ticket_file.is_file());
     let ticket = std::fs::read_to_string(&ticket_file).unwrap();
-    let (_, secret) = load_or_create_host(&dh, false).unwrap();
-    let board = riftpipe_core::crypto::topic_from_secret(&secret);
+    let h = load_or_create_host(&dh, false).unwrap();
+    let board = h.board.topic();
     let path = auth_path(&dj, &board);
     let joiner = |log: &PathBuf| {
         spawn_cli(&["connect".as_ref(), ticket.trim().as_ref(), dj.as_os_str(), "--restricted".as_ref()], log)
@@ -1000,7 +1010,7 @@ async fn mesh_lww_burst_converges_without_a_settle_write() {
     let db = dir("burst-joiner");
     let secret = riftpipe_core::crypto::generate_secret();
 
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let blackout = host.receive_blackout();
 
@@ -1015,7 +1025,7 @@ async fn mesh_lww_burst_converges_without_a_settle_write() {
     let (db_task, addr) = (db.clone(), host_addr.clone());
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &db_task, &mut peer, &mut rx_b, false).await;
     });
 
     wait_for(&[db.join("seed.toml")], "joiner gets the host's seed file").await;
@@ -1089,7 +1099,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
     std::fs::write(da.join("gone-offline.md"), "# gone offline\n").unwrap();
 
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
     let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -1108,7 +1118,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
     let (db_task, addr_b) = (db.clone(), host_addr.clone());
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_b, &db_task, &mut peer, &mut rx_b, false).await;
         drop(tx_b);
     });
 
@@ -1118,7 +1128,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
     let c_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         tokio::select! {
-            _ = riftpipe::sync::mesh::join_and_run(secret, addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
             _ = stop_c_rx => {}
         }
         drop(tx_c);
@@ -1161,7 +1171,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
     let (dc_task2, addr_c2) = (dc.clone(), host_addr.clone());
     let c_task2 = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_c2, &dc_task2, &mut peer, &mut rx_c2, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_c2, &dc_task2, &mut peer, &mut rx_c2, false).await;
         drop(tx_c2);
     });
 
@@ -1229,7 +1239,7 @@ async fn mesh_wal_appends_converge_and_catch_up_a_restarted_peer() {
     let logs = |roots: &[&PathBuf]| roots.iter().map(|r| r.join("log.wal")).collect::<Vec<_>>();
 
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
     let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -1245,7 +1255,7 @@ async fn mesh_wal_appends_converge_and_catch_up_a_restarted_peer() {
     let (db_task, addr_b) = (db.clone(), host_addr.clone());
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_b, &db_task, &mut peer, &mut rx_b, false).await;
     });
 
     let (tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -1254,7 +1264,7 @@ async fn mesh_wal_appends_converge_and_catch_up_a_restarted_peer() {
     let c_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         tokio::select! {
-            _ = riftpipe::sync::mesh::join_and_run(secret, addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
             _ = stop_c_rx => {}
         }
         drop(tx_c);
@@ -1287,7 +1297,7 @@ async fn mesh_wal_appends_converge_and_catch_up_a_restarted_peer() {
     let (dc_task2, addr_c2) = (dc.clone(), host_addr.clone());
     let c_task2 = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_c2, &dc_task2, &mut peer, &mut rx_c2, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_c2, &dc_task2, &mut peer, &mut rx_c2, false).await;
         drop(tx_c2);
     });
     wait_wal(&logs(&[&da, &db, &dc]), 4, "the restarted C catches up on 4 frames").await;
@@ -1313,7 +1323,7 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
     std::fs::write(da.join("keep.md"), "# keep\n").unwrap();
     let secret = riftpipe_core::crypto::generate_secret();
 
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let blackout = host.receive_blackout();
 
@@ -1331,7 +1341,7 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
     let (db_task, addr) = (db.clone(), host_addr.clone());
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &db_task, &mut peer, &mut rx_b, false).await;
     });
 
     wait_for(&[db.join("doomed.md"), db.join("keep.md")], "joiner gets both files").await;
@@ -1406,7 +1416,7 @@ async fn viewer_mesh_link_holders_read_only_members_write() {
     use riftpipe_core::identity::{DeviceKey, Role};
     let (df, db, dl, dx) = (dir("vw-founder"), dir("vw-member"), dir("vw-link"), dir("vw-x"));
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[82u8; 32]).id();
     let x_id = DeviceKey::from_seed(&[83u8; 32]).id();
@@ -1421,6 +1431,7 @@ async fn viewer_mesh_link_holders_read_only_members_write() {
         let founder = DeviceKey::from_seed(&[81u8; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[81u8; 32]), true);
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis());
         peer.add_trust(founder.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
         peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
@@ -1430,19 +1441,19 @@ async fn viewer_mesh_link_holders_read_only_members_write() {
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[82u8; 32]), true);
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_b, &db_task, &mut peer, &mut rx_b, false).await;
     });
     let (dl_task, addr_l) = (dl.clone(), host_addr.clone());
     let l_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_l, &dl_task, &mut peer, &mut rx_l, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_l, &dl_task, &mut peer, &mut rx_l, false).await;
     });
     let (dx_task, addr_x) = (dx.clone(), host_addr.clone());
     let x_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[83u8; 32]), true);
         peer.set_request_name("x");
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_x, &dx_task, &mut peer, &mut rx_x, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_x, &dx_task, &mut peer, &mut rx_x, false).await;
     });
 
     wait_for(&[db.join("board.bin"), dl.join("board.bin"), dx.join("board.bin")], "everyone with the link reads").await;
@@ -1490,7 +1501,7 @@ async fn access_dial_transitions_gain_then_lose_link_read() {
     use riftpipe_core::identity::{DeviceKey, Role};
     let (df, db, dl) = (dir("ad-founder"), dir("ad-member"), dir("ad-link"));
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[85u8; 32]).id();
 
@@ -1503,6 +1514,7 @@ async fn access_dial_transitions_gain_then_lose_link_read() {
         let founder = DeviceKey::from_seed(&[84u8; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[84u8; 32]), true);
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis());
         peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
         let _ = riftpipe::sync::mesh::run(host, &df_task, &mut peer, &mut rx_f, false).await;
@@ -1511,12 +1523,12 @@ async fn access_dial_transitions_gain_then_lose_link_read() {
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[85u8; 32]), true);
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_b, &db_task, &mut peer, &mut rx_b, false).await;
     });
     let (dl_task, addr_l) = (dl.clone(), host_addr.clone());
     let l_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_l, &dl_task, &mut peer, &mut rx_l, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_l, &dl_task, &mut peer, &mut rx_l, false).await;
     });
 
     wait_for(&[db.join("f1.bin")], "the member reads").await;
@@ -1562,7 +1574,7 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
     use riftpipe_core::identity::{DeviceKey, Role};
     let (df, db, dc) = (dir("vr-founder"), dir("vr-member"), dir("vr-revoked"));
     let secret = riftpipe_core::crypto::generate_secret();
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[87u8; 32]).id();
     let c_id = DeviceKey::from_seed(&[88u8; 32]).id();
@@ -1576,6 +1588,7 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
         let founder = DeviceKey::from_seed(&[86u8; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[86u8; 32]), true);
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
         peer.add_trust(founder.genesis());
         peer.add_trust(founder.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
         peer.add_trust(founder.grant(b_id, Role::Member, [1u8; 16]));
@@ -1586,7 +1599,7 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
     let b_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[87u8; 32]), true);
-        let _ = riftpipe::sync::mesh::join_and_run(secret, addr_b, &db_task, &mut peer, &mut rx_b, false).await;
+        let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_b, &db_task, &mut peer, &mut rx_b, false).await;
     });
     let (stop_c, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
     let (dc_task, addr_c) = (dc.clone(), host_addr.clone());
@@ -1594,7 +1607,7 @@ async fn viewer_mesh_revoked_member_loses_write_then_read() {
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[88u8; 32]), true);
         tokio::select! {
-            _ = riftpipe::sync::mesh::join_and_run(secret, addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr_c, &dc_task, &mut peer, &mut rx_c, false) => {}
             _ = stop_c_rx => {}
         }
         peer
@@ -1663,7 +1676,7 @@ async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
     let topic = riftpipe_core::crypto::topic_from_secret(&secret);
 
     let host = MeshConn::join_with(JoinOpts {
-        secret,
+        board: BoardSecret::Legacy(secret),
         bootstrap: None,
         secret_key: None,
         peers: riftpipe_core::reconnect::PeerBook::new(topic),
@@ -1681,7 +1694,7 @@ async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
     wait_listed(&relay, &secret, host_id, "host publishes the board record").await;
 
     let joiner = MeshConn::join_with(JoinOpts {
-        secret,
+        board: BoardSecret::Legacy(secret),
         bootstrap: None,
         secret_key: None,
         peers: riftpipe_core::reconnect::PeerBook::new(topic),
@@ -1719,7 +1732,7 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     let topic = riftpipe_core::crypto::topic_from_secret(&secret);
 
     let host = MeshConn::join_with(JoinOpts {
-        secret,
+        board: BoardSecret::Legacy(secret),
         bootstrap: None,
         secret_key: None,
         peers: riftpipe_core::reconnect::PeerBook::new(topic),
@@ -1741,7 +1754,7 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     });
 
     let j1 = MeshConn::join_with(JoinOpts {
-        secret,
+        board: BoardSecret::Legacy(secret),
         bootstrap: Some(addr.clone()),
         secret_key: None,
         peers: load_peer_book(&dj1, topic),
@@ -1767,7 +1780,7 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     let dj2_task = dj2.clone();
     let j2_task = tokio::spawn(async move {
         let mut peer = TreePeer::new();
-        let _ = riftpipe::sync::mesh::join_and_run_with(secret, addr, cfg, &dj2_task, &mut peer, &mut rx_j2, false)
+        let _ = riftpipe::sync::mesh::join_and_run_with(BoardSecret::Legacy(secret), addr, cfg, &dj2_task, &mut peer, &mut rx_j2, false)
             .await;
     });
     wait_for(&[dj2.join("a.md")], "j2 gets a.md from j1, found via the board record").await;
@@ -1878,7 +1891,7 @@ async fn rendezvous_relay_address_unblocks_pending_lan_dial() {
         .expect("bind host");
     let gossip = iroh_gossip::Gossip::builder().spawn(host.clone());
     let _router = iroh::protocol::Router::builder(host.clone()).accept(iroh_gossip::ALPN, gossip.clone()).spawn();
-    let _topic = gossip.subscribe(riftpipe::sync::mesh::topic_of(&secret), vec![]).await.expect("host subscribes");
+    let _topic = gossip.subscribe(riftpipe::sync::mesh::topic_of(&BoardSecret::Legacy(secret)), vec![]).await.expect("host subscribes");
     tokio::time::timeout(Duration::from_secs(10), host.online()).await.expect("host relay is ready");
 
     let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP sink");
@@ -2085,7 +2098,7 @@ async fn both_mode_redial_refreshes_dns_while_a_board_backend_is_still_timing_ou
         .unwrap();
     let gossip = iroh_gossip::Gossip::builder().spawn(joiner.clone());
     let secret = riftpipe_core::crypto::generate_secret();
-    let (sender, _receiver) = gossip.subscribe(riftpipe::sync::mesh::topic_of(&secret), vec![]).await.unwrap().split();
+    let (sender, _receiver) = gossip.subscribe(riftpipe::sync::mesh::topic_of(&BoardSecret::Legacy(secret)), vec![]).await.unwrap().split();
     let _rendezvous = Rendezvous::spawn(joiner.clone(), board.clone(), sender, secret, &cfg).expect("both-mode board task");
 
     let started = Instant::now();
@@ -2199,7 +2212,7 @@ fn cli_rejects_an_unknown_discovery_mode() {
     assert!(!out.status.success(), "exits non-zero");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("unknown --discovery"), "says why: {err}");
-    assert!(!d.join(".riftpipe-host").exists(), "nothing was hosted");
+    assert!(!d.join(".riftpipe-host").exists() && !d.join(".riftpipe-host.v2").exists(), "nothing was hosted");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -2219,9 +2232,9 @@ fn spawn_cli_all_output(args: &[&std::ffi::OsStr], log: &std::path::Path) -> Kil
 
 /// No 16-hex run of the ticket's board secret (its first 64 hex) appears in `text`.
 fn assert_no_board_secret(text: &str, ticket: &str, what: &str) {
-    let secret = &ticket.trim()[..64];
-    for start in 0..=secret.len() - 16 {
-        assert!(!text.contains(&secret[start..start + 16]), "{what} shows the board secret: {text}");
+    let body = ticket.trim().strip_prefix("t2.").unwrap_or(ticket.trim());
+    for start in 0..=body.len() - 16 {
+        assert!(!text.contains(&body[start..start + 16]), "{what} shows the board secret: {text}");
     }
 }
 
@@ -2241,9 +2254,11 @@ fn cli_host_and_joiner_never_log_the_ticket() {
         std::fs::read_to_string(&ticket_file).is_ok_and(|t| !t.trim().is_empty())
     });
     let ticket = std::fs::read_to_string(&ticket_file).unwrap().trim().to_string();
-    let (_, secret) = load_or_create_host(&dh, false).unwrap();
-    assert_eq!(&ticket[..64], secret.iter().map(|b| format!("{b:02x}")).collect::<String>(), "a ticket starts with its secret");
-    let fp = riftpipe::sync::mesh::board_fingerprint(&secret);
+    let h = load_or_create_host(&dh, false).unwrap();
+    let decoded = riftpipe::sync::mesh::decode_ticket(&ticket).expect("decode ticket");
+    assert!(ticket.starts_with("t2."), "new host uses t2. ticket: {ticket}");
+    assert_eq!(decoded.board, h.board, "a ticket carries its host's board secret");
+    let fp = riftpipe::sync::mesh::board_fingerprint(&h.board);
 
     let joiner = spawn_cli_all_output(&["connect".as_ref(), ticket.as_ref(), dj.as_os_str()], &logs[1]);
     wait_until("the joiner synced a.md", POLL, || dj.join("a.md").is_file());
@@ -2263,7 +2278,7 @@ fn cli_host_and_joiner_never_log_the_ticket() {
     // --print-ticket: the explicit request still prints it.
     let printer = spawn_cli_all_output(&["connect".as_ref(), "--accept".as_ref(), dh.as_os_str(), "--print-ticket".as_ref()], &logs[2]);
     wait_until("--print-ticket printed the ticket", POLL, || {
-        std::fs::read_to_string(&logs[2]).is_ok_and(|l| l.contains(&ticket[..64]))
+        std::fs::read_to_string(&logs[2]).is_ok_and(|l| l.contains(&ticket[..48.min(ticket.len())]))
     });
     drop(printer);
 
@@ -2288,7 +2303,7 @@ async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
     std::fs::write(dh.join("a.md"), "# a\n").unwrap();
     let secret = riftpipe_core::crypto::generate_secret();
     let topic = riftpipe_core::crypto::topic_from_secret(&secret);
-    let host = MeshConn::join(secret, None).await.expect("host join");
+    let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let addr = dialable_addr(&host).await;
     let (tx_h, mut rx_h) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     tx_h.send(dh.join("a.md")).unwrap();
@@ -2303,7 +2318,7 @@ async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
         tokio::spawn(async move {
             let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
             let mut peer = TreePeer::new();
-            let _ = riftpipe::sync::mesh::join_and_run(secret, addr, &dj, &mut peer, &mut rx, false).await;
+            let _ = riftpipe::sync::mesh::join_and_run(BoardSecret::Legacy(secret), addr, &dj, &mut peer, &mut rx, false).await;
             n
         })
     };

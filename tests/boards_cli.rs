@@ -7,6 +7,7 @@ use riftpipe::boards::list::fallback_slug;
 use riftpipe::boards::meta::read_name;
 use riftpipe::sync::mesh::encode_ticket;
 use riftpipe_core::crypto::topic_from_secret;
+use riftpipe_core::crypto::BoardSecret;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("riftpipe-boards-cli-{}-{tag}", std::process::id()));
@@ -89,10 +90,10 @@ fn boards_list_host_join_remove_link() {
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(out.contains("hosting board “alpha”"));
     assert_eq!(read_name(&root.join("alpha")).as_deref(), Some("Alpha One"));
-    assert!(root.join("alpha/.riftpipe-host").is_file());
+    assert!(root.join("alpha/.riftpipe-host.v2").is_file());
     // A managed board's host file is sealed under the device master key (File backend here).
     assert!(root.join("alpha/.riftpipe-sealed").is_file());
-    let host_text = std::fs::read_to_string(root.join("alpha/.riftpipe-host")).unwrap();
+    let host_text = std::fs::read_to_string(root.join("alpha/.riftpipe-host.v2")).unwrap();
     assert!(host_text.starts_with("rpsealed1:"), "host file not sealed");
     assert!(cfg.join("keys/master").is_file());
 
@@ -128,7 +129,7 @@ fn boards_list_host_join_remove_link() {
     // join with a ticket built by encode_ticket
     let secret = [7u8; 32];
     let addr = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
-    let ticket = encode_ticket(&secret, &addr);
+    let ticket = encode_ticket(&BoardSecret::Legacy(secret), &addr, &[]);
     let url = format!("https://x/?b=client-x#{ticket}");
     let (out, err, code) = boards(&cfg, &root, &["join", &url]);
     assert_eq!(code, Some(0), "stderr: {err}");
@@ -152,7 +153,7 @@ fn boards_list_host_join_remove_link() {
     // join without ?b= -> slug board-<8 hex>
     let secret2 = [9u8; 32];
     let addr2 = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
-    let ticket2 = encode_ticket(&secret2, &addr2);
+    let ticket2 = encode_ticket(&BoardSecret::Legacy(secret2), &addr2, &[]);
     let expected_slug = fallback_slug(&topic_from_secret(&secret2));
     assert!(expected_slug.starts_with("board-") && expected_slug.len() == 14);
     let (out, err, code) = boards(&cfg, &root, &["join", &ticket2]);
@@ -526,7 +527,7 @@ fn a_plain_connect_dir_resumes_the_same_board_plain_then_sealed() {
     let secret = [0x22u8; 32];
     let host_fixture = format!("{}\n{}\n7\n", "11".repeat(32), "22".repeat(32));
     let device_seed = "33".repeat(32);
-    let ticket = encode_ticket(&secret, &iroh::EndpointAddr::new(sk.public()));
+    let ticket = encode_ticket(&BoardSecret::Legacy(secret), &iroh::EndpointAddr::new(sk.public()), &[]);
     let sidecar = base.join("data-boards.ticket");
     std::fs::write(dir.join(".riftpipe-host"), &host_fixture).unwrap();
     std::fs::write(dir.join(".device"), &device_seed).unwrap();
@@ -536,8 +537,8 @@ fn a_plain_connect_dir_resumes_the_same_board_plain_then_sealed() {
 
     // After the upgrade, plain connect (no marker): same board, files untouched, no master key.
     assert!(host_resumes(&dir, false));
-    let (sk1, secret1) = load_or_create_host(&dir, false).unwrap();
-    assert_eq!((sk1.to_bytes(), secret1), (sk.to_bytes(), secret));
+    let h1 = load_or_create_host(&dir, false).unwrap();
+    assert_eq!((h1.sk, h1.board), (sk.to_bytes(), BoardSecret::Legacy(secret)));
     assert_eq!(read_auth_mark(&dir), 7);
     assert_eq!(device_id(&cfg, &dir), expected_device);
     assert_eq!(std::fs::read_to_string(dir.join(".riftpipe-host")).unwrap(), host_fixture);
@@ -561,9 +562,9 @@ fn a_plain_connect_dir_resumes_the_same_board_plain_then_sealed() {
     }
     assert_eq!(riftpipe::secrets::read_secret_file(&dir.join(".riftpipe-host")).unwrap().unwrap(), host_fixture.as_bytes());
     assert!(host_resumes(&dir, false));
-    let (sk2, secret2) = load_or_create_host(&dir, false).unwrap();
-    assert_eq!((sk2.to_bytes(), secret2), (sk.to_bytes(), secret), "same board after sealing");
-    assert_eq!(topic_from_secret(&secret2), topic_from_secret(&secret));
+    let h2 = load_or_create_host(&dir, false).unwrap();
+    assert_eq!((h2.sk, h2.board), (sk.to_bytes(), BoardSecret::Legacy(secret)), "same board after sealing");
+    assert_eq!(h2.board.topic(), topic_from_secret(&secret));
     assert_eq!(read_auth_mark(&dir), 7, "the auth mark survives sealing");
     assert_eq!(device_id(&cfg, &dir), expected_device, "same device after sealing");
     let (out, err, code) = boards(&cfg, &root, &["link", "riftpipe"]);
@@ -582,7 +583,7 @@ fn a_plaintext_join_link_still_works_and_gets_sealed(cfg: &Path, root: &Path) {
     use riftpipe::boards::list::{BoardEntry, BoardList, Role};
 
     let secret = [5u8; 32];
-    let ticket = encode_ticket(&secret, &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()));
+    let ticket = encode_ticket(&BoardSecret::Legacy(secret), &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()), &[]);
     let list_path = cfg.join("boards.toml");
     let mut old = BoardList::load(&list_path).unwrap();
     let before = old.boards.len();
@@ -638,7 +639,7 @@ fn run_refuses_a_sealed_host_file_that_wont_open() {
 
     let (_, err, code) = boards(&cfg, &root, &["host", "lost"]);
     assert_eq!(code, Some(0), "stderr: {err}");
-    let host = root.join("lost/.riftpipe-host");
+    let host = root.join("lost/.riftpipe-host.v2");
     let before = std::fs::read(&host).unwrap();
     std::fs::remove_file(cfg.join("keys/master")).unwrap();
 
@@ -791,11 +792,9 @@ fn boards_output_never_shows_the_board_secret() {
     let run_log = std::fs::read_to_string(&log).unwrap();
     shown += &run_log;
 
-    let secret = &ticket[..64];
-    let fp = riftpipe::sync::mesh::board_fingerprint(&riftpipe::sync::mesh::decode_ticket(&ticket).unwrap().0);
-    for start in 0..=secret.len() - 16 {
-        assert!(!shown.contains(&secret[start..start + 16]), "the board secret is shown: {shown}");
-    }
+    let decoded = riftpipe::sync::mesh::decode_ticket(&ticket).unwrap();
+    let fp = riftpipe::sync::mesh::board_fingerprint(&decoded.board);
+    assert_no_plaintext_ticket(&shown, &ticket);
     assert!(run_log.contains(&format!("(board {fp})")), "the host is named by fingerprint: {run_log}");
     assert!(run_log.contains(&format!("joining sealed board {fp}")), "the join is named by fingerprint: {run_log}");
 
@@ -831,7 +830,7 @@ fn boards_join_reads_the_link_from_stdin_or_a_file() {
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let link_of = |seed: u8| {
-        let ticket = encode_ticket(&[seed; 32], &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()));
+        let ticket = encode_ticket(&BoardSecret::Legacy([seed; 32]), &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()), &[]);
         (format!("https://x/?b=from-url-{seed}#{ticket}"), ticket)
     };
 
