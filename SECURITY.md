@@ -606,8 +606,8 @@ the creating device's `DeviceId` into the board secret and `v2` KDFs:
   unclaimed board to one specific target `DeviceId` via `ClaimDelegation {
   delegate, nonce, sig }` (carried in `MeshMsg::ClaimDelegation` or an offline
   pasteable `d1.<base64url>` token via `riftpipe delegate-claim` /
-  `acceptClaimDelegation`). `TrustLog` and `ClaimDelegation` are clockless (no
-  wall-clock expiry); `riftpipe claim --force` or `delegate-claim --force`
+  `acceptClaimDelegation`). `BoundGenesis` and `ClaimDelegation` carry no
+  wall-clock expiry; `riftpipe claim --force` or `delegate-claim --force`
   replaces or cancels an unused pending delegation on the host.
 - **Host persistence (`.riftpipe-host.v2`):** Native creator-bound hosts store
   `HostFile` (version 2, postcard-encoded) in `<dir>/.riftpipe-host.v2`,
