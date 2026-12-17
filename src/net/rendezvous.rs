@@ -31,11 +31,12 @@ use iroh_gossip::GossipSender;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::time::{interval, MissedTickBehavior};
 
+use riftpipe_core::crypto::BoardSecret;
 pub use riftpipe_core::rendezvous::DiscoveryMode;
 use riftpipe_core::rendezvous::{
-    bep44_signable, fingerprint, open_txt, publish_seq_us, relays_or_default, seal_txt, signing_seed, Entry,
-    PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME,
-    VERIFY_DELAY_MS,
+    bep44_signable, fingerprint, open_txt_for, publish_seq_us, relays_or_default, seal_txt_for, signing_seed_for,
+    Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS,
+    TXT_NAME, VERIFY_DELAY_MS,
 };
 
 use super::dht::DirectDht;
@@ -77,10 +78,14 @@ pub fn endpoint_builder(cfg: &DiscoveryConfig) -> iroh::endpoint::Builder {
         .transport_config(super::transport::mesh_quic_config())
 }
 
-/// The key the board record is signed and stored under (derived from the board
-/// secret; shared by every link holder).
+/// The key the board record is signed and stored under (derived from `board`).
+pub fn board_key_for(board: &BoardSecret) -> SecretKey {
+    SecretKey::from_bytes(&signing_seed_for(board))
+}
+
+/// Legacy v1 wrapper around [`board_key_for`].
 pub fn board_key(secret: &[u8; 32]) -> SecretKey {
-    SecretKey::from_bytes(&signing_seed(secret))
+    board_key_for(&BoardSecret::Legacy(*secret))
 }
 
 /// Our record entry: `addr`'s addresses as [`encode_addrs`] trims them.
@@ -118,9 +123,14 @@ pub fn addr_of(e: &Entry) -> Option<EndpointAddr> {
     Some(EndpointAddr::from_parts(id, addrs))
 }
 
-/// Open the record inside a signed packet (`None` if absent or not sealed with `secret`).
+/// Open the record inside a signed packet (`None` if absent or not sealed with `board`).
+pub fn open_packet_for(board: &BoardSecret, p: &SignedPacket) -> Option<Record> {
+    open_txt_for(board, &p.txt_records(TXT_NAME))
+}
+
+/// Legacy v1 wrapper around [`open_packet_for`].
 pub fn open_packet(secret: &[u8; 32], p: &SignedPacket) -> Option<Record> {
-    open_txt(secret, &p.txt_records(TXT_NAME))
+    open_packet_for(&BoardSecret::Legacy(*secret), p)
 }
 
 /// Where the record is stored.
@@ -195,15 +205,15 @@ pub fn relay_backends(ep: &Endpoint, urls: &[String]) -> Vec<Backend> {
 /// The union of the fresh entries ([`Record::retain_fresh`]) in every backend's
 /// record, plus the newest packet timestamp (µs) seen under the board key —
 /// sealed by us or not — which the next publish must beat.
-async fn resolve_with_seq(backends: &[Backend], secret: &[u8; 32]) -> (Record, Option<u64>) {
-    let key = board_key(secret).public();
+async fn resolve_with_seq_for(backends: &[Backend], board: &BoardSecret) -> (Record, Option<u64>) {
+    let key = board_key_for(board).public();
     let now = now_ms();
     let mut rec = Record::default();
     let mut newest: Option<u64> = None;
     for b in backends {
         let Some(p) = b.get(key).await else { continue };
         newest = newest.max(Some(p.timestamp().as_micros()));
-        if let Some(mut r) = open_packet(secret, &p) {
+        if let Some(mut r) = open_packet_for(board, &p) {
             r.retain_fresh(now);
             rec.union(r);
         }
@@ -211,16 +221,19 @@ async fn resolve_with_seq(backends: &[Backend], secret: &[u8; 32]) -> (Record, O
     (rec, newest)
 }
 
-/// The union of the fresh entries in every backend's record (empty if none has one).
-pub async fn resolve_once(backends: &[Backend], secret: &[u8; 32]) -> Record {
-    resolve_with_seq(backends, secret).await.0
+/// The union of the fresh entries in every backend's record for `board` (empty if none has one).
+pub async fn resolve_once_for(backends: &[Backend], board: &BoardSecret) -> Record {
+    resolve_with_seq_for(backends, board).await.0
 }
 
-/// Sign the sealed `txt` under the board key with sequence number
-/// `publish_seq_us(now, newest_seen_us)`: never below a packet already stored,
-/// even one written by a peer whose clock runs ahead of ours.
-pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket> {
-    let key = board_key(secret);
+/// Legacy v1 wrapper around [`resolve_once_for`].
+pub async fn resolve_once(backends: &[Backend], secret: &[u8; 32]) -> Record {
+    resolve_once_for(backends, &BoardSecret::Legacy(*secret)).await
+}
+
+/// Sign the sealed `txt` under `board`'s key with sequence number `publish_seq_us(now, newest_seen_us)`.
+pub fn sign_record_for(board: &BoardSecret, txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket> {
+    let key = board_key_for(board);
     let draft = SignedPacket::from_txt_strings(&key, TXT_NAME, txt, RECORD_TTL_S).map_err(anyerr)?;
     let now_us = draft.timestamp().as_micros();
     let seq = publish_seq_us(now_us, newest_seen_us);
@@ -238,13 +251,20 @@ pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64
     SignedPacket::from_bytes(p.as_bytes()).map_err(anyerr)
 }
 
-/// Resolve, put `me` first, seal, sign (beating the newest stored packet), and
-/// PUT to every backend. Returns `(backends that accepted, peers listed)`;
-/// `Err` if none accepted. Even a single DHT acknowledgment counts here;
-/// the running rendezvous task separately retries under-replicated writes.
-pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
-    let out = publish(backends, secret, me).await?;
+/// Legacy v1 wrapper around [`sign_record_for`].
+pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket> {
+    sign_record_for(&BoardSecret::Legacy(*secret), txt, newest_seen_us)
+}
+
+/// Resolve, put `me` first, seal, sign (beating the newest stored packet), and PUT to every backend.
+pub async fn publish_once_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<(usize, usize)> {
+    let out = publish_for(backends, board, me).await?;
     Ok((out.accepted, out.listed))
+}
+
+/// Legacy v1 wrapper around [`publish_once_for`].
+pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<(usize, usize)> {
+    publish_once_for(backends, &BoardSecret::Legacy(*secret), me).await
 }
 
 struct PublishOutcome {
@@ -253,12 +273,12 @@ struct PublishOutcome {
     retry_dht: bool,
 }
 
-async fn publish(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<PublishOutcome> {
-    let (mut rec, newest) = resolve_with_seq(backends, secret).await;
+async fn publish_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<PublishOutcome> {
+    let (mut rec, newest) = resolve_with_seq_for(backends, board).await;
     let now = now_ms();
     rec.upsert(entry_of(me, now), now);
-    let txt = seal_txt(secret, &rec).map_err(anyerr)?;
-    let packet = sign_record(secret, &txt, newest)?;
+    let txt = seal_txt_for(board, &rec).map_err(anyerr)?;
+    let packet = sign_record_for(board, &txt, newest)?;
     let mut accepted = 0;
     let mut last_err = None;
     let mut retry_dht = false;
@@ -280,13 +300,10 @@ async fn publish(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> 
     Ok(PublishOutcome { accepted, listed: rec.entries.len(), retry_dht })
 }
 
-/// Publish, then resolve again after `VERIFY_DELAY_MS`: our entry missing
-/// means a concurrent publisher overwrote us (the key is shared), which
-/// counts as a failure so the schedule retries.
-async fn publish_and_verify(backends: &[Backend], secret: &[u8; 32], me: &EndpointAddr) -> Result<PublishOutcome> {
-    let out = publish(backends, secret, me).await?;
+async fn publish_and_verify_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<PublishOutcome> {
+    let out = publish_for(backends, board, me).await?;
     tokio::time::sleep(Duration::from_millis(VERIFY_DELAY_MS)).await;
-    let rec = resolve_once(backends, secret).await;
+    let rec = resolve_once_for(backends, board).await;
     if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
         return Err(anyerr("clobbered by a concurrent publish"));
     }
@@ -320,13 +337,13 @@ impl Drop for Rendezvous {
 }
 
 impl Rendezvous {
-    /// Start the board-record task, or `None` when `cfg.mode` doesn't use the
+    /// Start the board-record task for `board`, or `None` when `cfg.mode` doesn't use the
     /// record or no backend is usable. Resolves once immediately.
-    pub fn spawn(
+    pub fn spawn_for(
         endpoint: Endpoint,
         lookup: MeshAddressLookup,
         sender: GossipSender,
-        secret: [u8; 32],
+        board: BoardSecret,
         cfg: &DiscoveryConfig,
     ) -> Option<Rendezvous> {
         if !cfg.mode.uses_rendezvous() {
@@ -343,14 +360,25 @@ impl Rendezvous {
             backends.len(),
             if cfg.direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
         );
-        Some(Self::spawn_with_backends(endpoint, lookup, sender, secret, backends, cfg.direct_dht))
+        Some(Self::spawn_with_backends_for(endpoint, lookup, sender, board, backends, cfg.direct_dht))
     }
 
-    fn spawn_with_backends(
+    /// Legacy v1 wrapper around [`Rendezvous::spawn_for`].
+    pub fn spawn(
         endpoint: Endpoint,
         lookup: MeshAddressLookup,
         sender: GossipSender,
         secret: [u8; 32],
+        cfg: &DiscoveryConfig,
+    ) -> Option<Rendezvous> {
+        Self::spawn_for(endpoint, lookup, sender, BoardSecret::Legacy(secret), cfg)
+    }
+
+    fn spawn_with_backends_for(
+        endpoint: Endpoint,
+        lookup: MeshAddressLookup,
+        sender: GossipSender,
+        board: BoardSecret,
         mut backends: Vec<Backend>,
         start_dht: bool,
     ) -> Rendezvous {
@@ -395,7 +423,7 @@ impl Rendezvous {
                         if backends.is_empty() || !gate.allow(now_ms()) {
                             continue;
                         }
-                        let rec = resolve_once(&backends, &secret).await;
+                        let rec = resolve_once_for(&backends, &board).await;
                         let addrs: Vec<_> = rec.entries.iter()
                             .filter(|e| e.id != *me.as_bytes())
                             .filter_map(addr_of)
@@ -455,7 +483,7 @@ impl Rendezvous {
                         if !sched.due(now_ms(), fp) {
                             continue;
                         }
-                        let result = publish_and_verify(&backends, &secret, &addr).await;
+                        let result = publish_and_verify_for(&backends, &board, &addr).await;
                         let now = now_ms();
                         schedule_publish_result(&mut sched, now, fp, &result);
                         match result {
@@ -507,6 +535,7 @@ mod tests {
     use iroh::address_lookup::AddressLookup;
     use iroh::endpoint::presets;
     use riftpipe_core::rendezvous::{ENTRY_MAX_AGE_MS, PUBLISH_EVERY_MS, PUBLISH_MIN_GAP_MS, PUBLISH_RETRY_MIN_MS};
+    use riftpipe_core::rendezvous::seal_txt;
     use tokio::{net::UdpSocket, task::JoinSet};
 
     use crate::net::pkarr_relay::LocalPkarrRelay;
@@ -598,7 +627,7 @@ mod tests {
         let mut sched = PublishSchedule::new(0, 1);
         let mut now = 0;
         for delay in [PUBLISH_RETRY_MIN_MS, PUBLISH_RETRY_MIN_MS * 2] {
-            let result = publish_and_verify(&backends, &s, &me).await;
+            let result = publish_and_verify_for(&backends, &BoardSecret::Legacy(s), &me).await;
             let out = result.as_ref().expect("one DHT node and the relay still accept the packet");
             assert_eq!((out.accepted, out.listed), (2, 1));
             assert!(out.retry_dht, "one acknowledgment is not enough");
@@ -616,7 +645,7 @@ mod tests {
         assert_eq!(dht.dropped.load(Ordering::Relaxed), 4, "two nodes dropped each of two puts");
 
         dht.drop_puts.store(false, Ordering::Relaxed);
-        let result = publish_and_verify(&backends, &s, &me).await;
+        let result = publish_and_verify_for(&backends, &BoardSecret::Legacy(s), &me).await;
         let out = result.as_ref().expect("publish after loss recovers");
         assert_eq!(out.accepted, 2);
         assert!(!out.retry_dht, "three acknowledgments are enough");
@@ -637,7 +666,7 @@ mod tests {
         let s = secret();
         let key = board_key(&s).public();
         let lookup = MeshAddressLookup::default();
-        let _rendezvous = Rendezvous::spawn_with_backends(ep.clone(), lookup, sender, s, backends, false);
+        let _rendezvous = Rendezvous::spawn_with_backends_for(ep.clone(), lookup, sender, BoardSecret::Legacy(s), backends, false);
 
         let relay = &relay;
         let wait_for_put = |after: Option<u64>| async move {
@@ -988,5 +1017,25 @@ mod tests {
         lookup.add_endpoint_addr(lan.clone());
         assert!(Rendezvous::spawn(ep.clone(), lookup.clone(), sender, secret(), &none).is_none());
         assert_eq!(lookup.resolve(lan.id).unwrap().count().now_or_never(), Some(1), "no producer: do not wait");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creator_bound_rendezvous_roundtrip_and_v1_isolation() {
+        let relay = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
+        let ep = local_endpoint().await;
+        let backends = relay_backends(&ep, &[relay.url().to_string()]);
+        let nonce = [0x21u8; 32];
+        let creator = [0x42u8; 32];
+        let bound = BoardSecret::CreatorBound { nonce, creator };
+        let (accepted, listed) = publish_once_for(&backends, &bound, &ep.addr()).await.unwrap();
+        assert_eq!((accepted, listed), (1, 1));
+        let rec = resolve_once_for(&backends, &bound).await;
+        assert_eq!(rec.entries.len(), 1);
+        assert_eq!(rec.entries[0].id, *ep.id().as_bytes());
+        let pkt = relay.get(&board_key_for(&bound).public()).expect("packet stored");
+        assert!(open_packet_for(&bound, &pkt).is_some());
+        let base = blake3::derive_key("riftpipe creator secret v1", &[nonce, creator].concat());
+        assert!(open_packet_for(&BoardSecret::Legacy(base), &pkt).is_none());
+        assert!(open_packet(&base, &pkt).is_none());
     }
 }

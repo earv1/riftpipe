@@ -1542,6 +1542,7 @@ mod tests {
         let admin = DeviceKey::from_seed(&[1; 32]);
         let member = DeviceKey::from_seed(&[3; 32]).id();
         let mut trust = TrustLog::new();
+        trust.set_board(crate::identity::BoardBinding::legacy(TOPIC));
         assert!(trust.apply(admin.genesis()));
         assert!(trust.apply(admin.grant(member, Role::Member, [0; 16])));
         let revoke =

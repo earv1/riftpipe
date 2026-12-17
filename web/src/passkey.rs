@@ -128,7 +128,9 @@ pub async fn claim_with_passkey() -> Result<bool, JsValue> {
     if !rp_supported() {
         return Ok(false);
     }
-    crate::gossip::active_claim_ready()?;
+    if !crate::gossip::active_claim_ready()? {
+        return Ok(false);
+    }
     let rp_id = hostname();
     let session = crate::gossip::active_session();
     let Some(cred) = passkey_for_claim(&rp_id).await else {

@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use futures_util::{FutureExt, StreamExt};
 use iroh_gossip::{Event, GossipSender};
-use riftpipe_core::crypto::MeshCipher;
+use riftpipe_core::crypto::{BoardSecret, MeshCipher};
 use riftpipe_core::invite::{
     board_id_of, record_path, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
     InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Offered, Verdict, INVITES_DIR, INVITE_TTL_MS,
@@ -90,8 +90,8 @@ fn send(sender: &GossipSender, cipher: &MeshCipher, msg: &InviteMsg) {
 /// URL ending in `#<ticket>`.
 fn topic_of_link(link: &str) -> Option<[u8; 32]> {
     let ticket = link.rsplit_once('#').map_or(link, |(_, t)| t);
-    let (secret, _) = crate::iroh_link::parse_ticket(ticket).ok()?;
-    Some(riftpipe_core::crypto::topic_from_secret(&secret))
+    let decoded = crate::iroh_link::parse_ticket(ticket).ok()?;
+    Some(decoded.board.topic())
 }
 
 /// One joined invite channel on the owner side.
@@ -105,8 +105,9 @@ struct Channel {
 /// The owner side for the open board.
 struct Owner {
     topic: [u8; 32],
-    board: BoardId,
-    secret: [u8; 32],
+    board_id: BoardId,
+    board: BoardSecret,
+    exts: Vec<(u8, Vec<u8>)>,
     node: crate::gossip::Node,
     inbox: Rc<RefCell<InviteInbox>>,
     /// The board's honored invite records, by id (re-read every [`RECORDS_EVERY_MS`]).
@@ -164,11 +165,11 @@ async fn prune_records(topic: [u8; 32], board: &BoardId) -> usize {
     pruned
 }
 
-/// Start listening on the open board's invites (`secret`, gossip `topic`), replacing any
-/// listener for another board.
-pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [u8; 32]) {
+/// Start listening on the open board's invites (`board`, carried `exts`, gossip `topic`),
+/// replacing any listener for another board.
+pub(crate) async fn listen(node: crate::gossip::Node, board: BoardSecret, exts: Vec<(u8, Vec<u8>)>, topic: [u8; 32]) {
     stop_listening();
-    let board = board_id_of(&topic);
+    let board_id = board_id_of(&topic);
     web_sys::console::info_1(&format!("[invite] listening on the board's invites ({})", crate::rendezvous::page_time()).into());
     let inbox = Rc::new(RefCell::new(InviteInbox::default()));
     let records = Rc::new(RefCell::new(HashMap::new()));
@@ -191,7 +192,7 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
                 let now = now_ms();
                 if reread {
                     last_read = Some(now);
-                    let fresh = read_records(topic, &board).await;
+                    let fresh = read_records(topic, &board_id).await;
                     if crate::opfs::active_board() != topic {
                         break;
                     }
@@ -211,7 +212,7 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
                     }
                     if last_prune.is_none_or(|t| now.saturating_sub(t) >= PRUNE_EVERY_MS) {
                         last_prune = Some(now);
-                        let pruned = prune_records(topic, &board).await;
+                        let pruned = prune_records(topic, &board_id).await;
                         if pruned > 0 {
                             web_sys::console::info_1(&format!("[invite] pruned {pruned} expired invite record(s)").into());
                         }
@@ -230,7 +231,7 @@ pub(crate) async fn listen(node: crate::gossip::Node, secret: [u8; 32], topic: [
         });
     }
     OWNER.with(|o| {
-        *o.borrow_mut() = Some(Owner { topic, board, secret, node, inbox, records, channels, wake, _stop: stop_tx })
+        *o.borrow_mut() = Some(Owner { topic, board_id, board, exts, node, inbox, records, channels, wake, _stop: stop_tx })
     });
     notify();
 }
@@ -353,7 +354,7 @@ fn owner_handle() -> Option<OwnerHandle> {
         o.borrow()
             .as_ref()
             .filter(|o| o.topic == crate::opfs::active_board())
-            .map(|o| (o.topic, o.board, o.records.clone(), o.wake.clone()))
+            .map(|o| (o.topic, o.board_id, o.records.clone(), o.wake.clone()))
     })
 }
 
@@ -567,7 +568,7 @@ pub async fn answer_invite_request(device_hex: String, approve: bool, my_name: S
     let answered = OWNER.with(|o| {
         let o = o.borrow();
         let o = o.as_ref().filter(|o| o.topic == topic)?;
-        let link = crate::iroh_link::ticket_of(&o.secret, &o.node.addr());
+        let link = crate::iroh_link::ticket_of(&o.board, &o.node.addr(), &o.exts);
         let (invite, answer) = o.inbox.borrow_mut().answer(
             &me,
             &my_name,

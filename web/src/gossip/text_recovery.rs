@@ -426,9 +426,10 @@ impl MeshText {
                 if this.session.strong_count() == 0 {
                     return Err(storage_error("board session closed"));
                 }
+                let binding = this.au.borrow().binding;
                 let (_, acc) = update_trust_locked(
                     &lock,
-                    this.topic,
+                    binding,
                     &this.au,
                     &this.sy,
                     TrustAction::Refresh,
@@ -663,7 +664,19 @@ impl MeshText {
     /// full auth log (its auth log comes ahead of its Hello; see `CatchUpSource`). A claim made
     /// now would fork this device off a board another device may have claimed.
     pub(super) fn claim_waits_for_catch_up(&self) -> bool {
-        self.joined && !self.caught_up() && !self.au.borrow().locked()
+        let a = self.au.borrow();
+        if a.locked() {
+            return false;
+        }
+        if a.binding.creator.is_some() && a.can_claim() {
+            return false; // creator or verified delegate bypasses catch-up wait
+        }
+        self.joined && !self.caught_up()
+    }
+
+    pub(super) fn claim_creator_blocked(&self) -> bool {
+        let a = self.au.borrow();
+        !a.locked() && a.binding.creator.is_some() && !a.can_claim()
     }
 
     /// This session holds the board's full auth log: it hosts the board, or it caught up with a
@@ -800,8 +813,9 @@ impl MeshText {
         let (ok, mut acc) = match action {
             Some(action) => {
                 let t = perf::start();
+                let binding = self.au.borrow().binding;
                 let updated =
-                    update_trust_locked(lock, self.topic, &self.au, &self.sy, action, &self.session)
+                    update_trust_locked(lock, binding, &self.au, &self.sy, action, &self.session)
                         .await?;
                 perf::measure("mesh:trust", t);
                 updated
@@ -969,9 +983,10 @@ impl MeshText {
             if retry_fails(&this.topic) {
                 return Err(JsValue::from_str("retry failed (test)"));
             }
+            let binding = this.au.borrow().binding;
             let (_, acc) = update_trust_locked(
                 &lock,
-                this.topic,
+                binding,
                 &this.au,
                 &this.sy,
                 TrustAction::Refresh,
@@ -1146,7 +1161,7 @@ mod tests {
             let lane = Rc::new(MeshText::new(
                 topic,
                 Rc::new(RefCell::new(cache)),
-                Rc::new(RefCell::new(Auth::new(key, topic))),
+                Rc::new(RefCell::new(Auth::new(key, BoardBinding::legacy(topic)))),
                 Rc::downgrade(&session),
                 Rc::new(std::cell::Cell::new(false)),
                 Out {
@@ -2278,11 +2293,11 @@ mod tests {
         .await
         .unwrap();
         let node = Node::bind(SecretKey::generate()).await.unwrap();
-        let mesh = node.join(secret, None, &[]).await.unwrap();
+        let mesh = node.join(riftpipe_core::crypto::BoardSecret::Legacy(secret), None, &[]).await.unwrap();
         let (granted, held) = futures_channel::oneshot::channel();
         let name = format!("riftpipe-late-{}", hex32(&topic));
         LATE_LOCK_GRANTED.with(|hook| hook.replace(Some((name.clone(), granted))));
-        let a = GossipTreeSync::new(mesh, cache, Rc::new(|_| {}), Auth::new(key, topic));
+        let a = GossipTreeSync::new(mesh, cache, Rc::new(|_| {}), Auth::new(key, BoardBinding::legacy(topic)));
         let lane = a.text.clone();
         set_active(a);
         held.await.unwrap();

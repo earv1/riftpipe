@@ -435,6 +435,7 @@ fn ticket_sidecar(dir: &Path) -> Option<PathBuf> {
 pub fn seal_dir(dir: &Path) -> io::Result<()> {
     let files = [
         Some(dir.join(crate::sync::mesh::HOST_FILE)),
+        Some(dir.join(crate::sync::mesh::HOST_FILE_V2)),
         Some(dir.join(DEVICE_FILE)),
         Some(dir.join(crate::sync::mesh::ENDPOINT_KEY_FILE)),
         ticket_sidecar(dir),
@@ -662,6 +663,20 @@ mod tests {
             .map(|p| std::fs::read(p).unwrap())
             .collect();
         assert_eq!(before, after, "a second seal_dir changes nothing");
+    }
+
+    #[test]
+    fn seal_dir_seals_host_v2_in_place() {
+        let env = Env::new("sealdirv2");
+        let dir = env.root.join("beta");
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_v2 = dir.join(crate::sync::mesh::HOST_FILE_V2);
+        let raw = vec![1u8, 2, 3, 4, 5, 6];
+        std::fs::write(&host_v2, &raw).unwrap();
+        seal_dir(&dir).unwrap();
+        assert!(is_sealed_dir(&dir));
+        assert!(std::fs::read_to_string(&host_v2).unwrap().starts_with(SEALED_PREFIX));
+        assert_eq!(read_secret_file(&host_v2).unwrap().unwrap(), raw);
     }
 
     #[test]

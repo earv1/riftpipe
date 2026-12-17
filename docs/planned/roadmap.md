@@ -964,6 +964,11 @@ over riftpipe's wasm file API). What remains:
       secrets, and the app's board list AES-GCM encrypted under a
       non-extractable WebCrypto key (`keys/master`), with verify-before-delete
       migration from `localStorage`.
+25. **Creator-bound claims** — *done* (`v0.1.17`, `PROTOCOL_VERSION` 8, `docs/creator-bound-claims.md`).
+    New boards use `BoardSecret::CreatorBound { nonce, creator }` with `v2` KDFs, `t2.` tickets,
+    and `.riftpipe-host.v2`; genesis claims (`TrustEntry::BoundGenesis`) require the creator or a
+    `ClaimDelegation` (`d1.` / `MeshMsg::ClaimDelegation`), with `delegate-claim`, `claim --force`,
+    `acceptClaimDelegation`, and `authState().canClaim`. Legacy v1 boards stay v7-compatible.
 
 ## Deliberately NOT doing
 

@@ -145,7 +145,7 @@ pub(crate) fn dispatch_file_changed(path: &str) {
 /// Once `node` has a dialable (relay) address, fire a `riftpipe:host-ticket` CustomEvent on
 /// `window` (detail: board `secret`'s ticket with that address), so the app replaces the
 /// address-less link it was handed. Gives up when the page leaves board `topic`.
-async fn announce_host_ticket(node: crate::gossip::Node, secret: [u8; 32], topic: [u8; 32]) {
+async fn announce_host_ticket(node: crate::gossip::Node, board: riftpipe_core::crypto::BoardSecret, exts: Vec<(u8, Vec<u8>)>, topic: [u8; 32]) {
     loop {
         gloo_timers::future::TimeoutFuture::new(250).await;
         if crate::opfs::active_board() != topic {
@@ -157,7 +157,7 @@ async fn announce_host_ticket(node: crate::gossip::Node, secret: [u8; 32], topic
         }
         if let Some(w) = web_sys::window() {
             let init = web_sys::CustomEventInit::new();
-            init.set_detail(&JsValue::from_str(&crate::iroh_link::ticket_of(&secret, &addr)));
+            init.set_detail(&JsValue::from_str(&crate::iroh_link::ticket_of(&board, &addr, &exts)));
             if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("riftpipe:host-ticket", &init) {
                 let _ = w.dispatch_event(&ev);
             }
@@ -189,6 +189,17 @@ pub(crate) async fn page_node(sk: iroh::SecretKey) -> Result<crate::gossip::Node
 /// the relay address follows as `riftpipe:host-ticket` when it had none), and
 /// accepts a peer. With a ticket, this peer joins that host. Returns the host ticket (host)
 /// or null (joiner). The app's pushes sync automatically thereafter.
+fn ticket_is_host(
+    parsed: Option<&crate::iroh_link::DecodedTicket>,
+    my_id: iroh::EndpointId,
+    my_device_id: riftpipe_core::identity::DeviceId,
+) -> bool {
+    match parsed {
+        Some(t) => t.addr.id == my_id && t.board.creator().is_none_or(|c| c == my_device_id),
+        None => true,
+    }
+}
+
 #[wasm_bindgen(js_name = irohConnect)]
 pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result<JsValue, JsValue> {
     use crate::gossip::GossipTreeSync;
@@ -203,35 +214,38 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // there's no link, OR the link is our OWN (its address is us — a reloaded
     // host recognizing its share link). The board SECRET — not our endpoint id —
     // now defines the topic + frame cipher.
-    let parsed = if ticket.is_empty() { None } else { parse_ticket(&ticket).ok() };
-    let is_host = match &parsed {
-        Some((_, addr)) => addr.id == my_id,
-        None => true,
+    let parsed = if ticket.is_empty() {
+        None
+    } else {
+        Some(parse_ticket(&ticket).map_err(|e| JsValue::from_str(&format!("not a board link: {e}")))?)
     };
+    let device = load_or_create_device();
+    let is_host = ticket_is_host(parsed.as_ref(), my_id, device.id());
 
     // Our own link is authoritative for the secret if present (survives a
     // localStorage wipe that kept the URL); else persist-or-mint one. A joiner's
     // link carries the secret and the host to dial.
-    let secret = match &parsed {
-        Some((s, _)) => *s,
-        None => load_or_create_board_secret(),
+    let (board, exts) = match &parsed {
+        Some(t) => (t.board, t.exts.clone()),
+        None => (load_or_create_board_secret(), Vec::new()),
     };
     if is_host {
-        persist_board_secret(&secret);
+        persist_board_secret(&board);
     }
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
-    let topic = enter_board(riftpipe_core::crypto::topic_from_secret(&secret)).await;
+    let binding = riftpipe_core::identity::BoardBinding::from_secret(&board);
+    let topic = enter_board(binding.topic).await;
     let on_merged = opfs_on_merged(on_change, topic, true);
     // Device-linking auth: always carry this device's identity + the trust log
     // and epoch announces persisted for this board (its topic). The board is
     // "open" until someone locks it (adds a genesis); `lockBoard()` does that
     // live. See `web::gossip::Auth`.
     let claimed = crate::opfs::board_claimed(&topic).await;
-    let auth = crate::gossip::Auth::load_authoritative(load_or_create_device(), topic, claimed).await?;
+    let writer = crate::gossip::device_gossip_agent(&device);
+    let auth = crate::gossip::Auth::load_authoritative(device, binding, claimed).await?;
     // Bootstrap and the live text lane share one writer identity and rebirth order.
     let rebirths = SessionRebirths::default();
-    let writer = crate::gossip::device_gossip_agent(&load_or_create_device());
     let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, writer, &rebirths).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
@@ -243,18 +257,18 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         .collect();
 
     let (mesh, my_ticket) = if is_host {
-        let mesh = node.join(secret, None, &known).await.map_err(|e| JsValue::from_str(&e))?;
+        let mesh = node.join(board, None, &known).await.map_err(|e| JsValue::from_str(&e))?;
         // The board is usable before the endpoint reaches a relay (offline, or a slow relay):
         // the ticket carries what the endpoint has now — an id alone still dials through
         // discovery — and the one with the relay address follows as `riftpipe:host-ticket`.
         let addr = node.addr();
         if addr.addrs.is_empty() {
-            wasm_bindgen_futures::spawn_local(announce_host_ticket(node.clone(), secret, topic));
+            wasm_bindgen_futures::spawn_local(announce_host_ticket(node.clone(), board, exts.clone(), topic));
         }
-        (mesh, Some(ticket_of(&secret, &addr)))
+        (mesh, Some(ticket_of(&board, &addr, &exts)))
     } else {
-        let addr = parsed.unwrap().1;
-        let mesh = node.join(secret, Some(addr), &known).await.map_err(|e| JsValue::from_str(&e))?;
+        let addr = parsed.unwrap().addr;
+        let mesh = node.join(board, Some(addr), &known).await.map_err(|e| JsValue::from_str(&e))?;
         (mesh, None)
     };
 
@@ -267,7 +281,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     apply_unsent(topic, &mut syncer, &rebirths).await;
     crate::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
     // Listen for requests on the board's invite links while the board is open.
-    wasm_bindgen_futures::spawn_local(crate::invite::listen(node.clone(), secret, topic));
+    wasm_bindgen_futures::spawn_local(crate::invite::listen(node.clone(), board, exts, topic));
     // Event lines whose batched push found no session (appended after the restore read the tree).
     wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
     reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
@@ -283,11 +297,11 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
 pub(crate) fn page_board_topic() -> [u8; 32] {
     let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
     let ticket = hash.trim_start_matches('#');
-    let secret = match crate::iroh_link::parse_ticket(ticket) {
-        Ok((s, _)) if !ticket.is_empty() => s,
+    let board = match crate::iroh_link::parse_ticket(ticket) {
+        Ok(t) if !ticket.is_empty() => t.board,
         _ => load_or_create_board_secret(),
     };
-    riftpipe_core::crypto::topic_from_secret(&secret)
+    board.topic()
 }
 
 /// Scope the file tree to board `topic`, upgrade a pre-scoping OPFS root once,
@@ -328,7 +342,7 @@ fn legacy_root_decision(opening: &[u8; 32]) -> LegacyRoot {
         return d;
     }
     let d = decide_legacy_root(
-        persisted_board_secret().map(|s| riftpipe_core::crypto::topic_from_secret(&s)),
+        persisted_board_secret().map(|s| s.topic()),
         crate::gossip::legacy_trust_founder(),
         load_or_create_device().id(),
         *opening,
@@ -525,24 +539,35 @@ const BOARD_SECRET_KEY: &str = "riftpipe:board_secret";
 /// one. Persisting it keeps the board's topic (`H(secret)`) — and so the share
 /// link — stable across reloads, exactly as [`load_or_create_secret_key`] keeps
 /// the endpoint identity stable.
-pub(crate) fn load_or_create_board_secret() -> [u8; 32] {
-    if let Some(secret) = persisted_board_secret() {
-        return secret;
+pub(crate) fn load_or_create_board_secret() -> riftpipe_core::crypto::BoardSecret {
+    if let Some(board) = persisted_board_secret() {
+        return board;
     }
-    let secret = riftpipe_core::crypto::generate_secret();
-    persist_board_secret(&secret);
-    secret
+    let board = riftpipe_core::crypto::BoardSecret::generate_bound(load_or_create_device().id());
+    persist_board_secret(&board);
+    board
 }
-
-/// The board secret this browser hosts (persisted), if any — never mints one.
-pub(crate) fn persisted_board_secret() -> Option<[u8; 32]> {
-    hex32(&crate::secrets::get(BOARD_SECRET_KEY)?)
+pub(crate) fn persisted_board_secret() -> Option<riftpipe_core::crypto::BoardSecret> {
+    let raw = crate::secrets::get(BOARD_SECRET_KEY)?;
+    if let Some(rest) = raw.strip_prefix("v2:") {
+        let (n, c) = rest.split_once(':')?;
+        return Some(riftpipe_core::crypto::BoardSecret::CreatorBound {
+            nonce: hex32(n)?,
+            creator: hex32(c)?,
+        });
+    }
+    hex32(&raw).map(riftpipe_core::crypto::BoardSecret::Legacy)
 }
-
-/// Persist `secret` as the board secret (so a reloaded host keeps the same
+/// Persist `board` as the board secret (so a reloaded host keeps the same
 /// topic + link).
-pub(crate) fn persist_board_secret(secret: &[u8; 32]) {
-    crate::secrets::set(BOARD_SECRET_KEY, &to_hex(secret));
+pub(crate) fn persist_board_secret(board: &riftpipe_core::crypto::BoardSecret) {
+    let encoded = match board {
+        riftpipe_core::crypto::BoardSecret::Legacy(s) => to_hex(s),
+        riftpipe_core::crypto::BoardSecret::CreatorBound { nonce, creator } => {
+            format!("v2:{}:{}", to_hex(nonce), to_hex(creator))
+        }
+    };
+    crate::secrets::set(BOARD_SECRET_KEY, &encoded);
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -1535,7 +1560,8 @@ mod tests {
     async fn going_live_pushes_writes_and_deletes_made_after_restore() {
         use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, try_is_tombstoned, Auth, GossipTreeSync, Mesh};
         let secret = riftpipe_core::crypto::generate_secret();
-        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let board = riftpipe_core::crypto::BoardSecret::Legacy(secret);
+        let topic = board.topic();
         clear_active();
         crate::opfs::set_active_board(topic);
         crate::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
@@ -1546,10 +1572,10 @@ mod tests {
         crate::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
         assert!(crate::file::delete_file("p/gone.md".into()).await.unwrap());
         assert!(syncer.durable("p/board.md").is_none(), "the restored Syncer lacks the late file");
-        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), board, None).await.expect("mesh");
         let device = load_or_create_device();
         apply_unsent(topic, &mut syncer, &rebirths).await;
-        set_active(GossipTreeSync::with_rebirths(mesh, syncer, Rc::new(|_| {}), Auth::load(device, topic), rebirths));
+        set_active(GossipTreeSync::with_rebirths(mesh, syncer, Rc::new(|_| {}), Auth::load(device, riftpipe_core::identity::BoardBinding::legacy(topic)), rebirths));
         let late = try_held_disk(topic, "p/board.md");
         let kept = try_held_disk(topic, "p/kept.md");
         let gone = try_is_tombstoned(topic, "p/gone.md");
@@ -1593,5 +1619,52 @@ mod tests {
         });
         assert!(syncer.is_tombstoned("p/gone.json"), "the unsent delete is a tombstone");
         assert!(ships_delete, "the catch-up ships the unsent delete");
+    }
+
+    #[wasm_bindgen_test]
+    async fn iroh_connect_rejects_malformed_ticket_and_guards_is_host() {
+        use crate::iroh_link::DecodedTicket;
+        use riftpipe_core::crypto::{generate_secret, BoardSecret};
+
+        let prior = crate::secrets::get(BOARD_SECRET_KEY);
+        assert!(
+            iroh_connect("t2.not-valid".into(), js_sys::Function::new_no_args(""))
+                .await
+                .is_err()
+        );
+
+        let my_id = load_or_create_secret_key().public();
+        let my_device_id = load_or_create_device().id();
+        let own_board = BoardSecret::generate_bound(my_device_id);
+        persist_board_secret(&own_board);
+
+        let addr = iroh::EndpointAddr::from_parts(my_id, []);
+        let foreign = DecodedTicket {
+            board: BoardSecret::generate_bound([0x99; 32]),
+            addr: addr.clone(),
+            exts: vec![],
+        };
+        assert!(!ticket_is_host(Some(&foreign), my_id, my_device_id));
+
+        let own = DecodedTicket {
+            board: own_board,
+            addr: addr.clone(),
+            exts: vec![],
+        };
+        assert!(ticket_is_host(Some(&own), my_id, my_device_id));
+
+        let legacy = DecodedTicket {
+            board: BoardSecret::Legacy(generate_secret()),
+            addr,
+            exts: vec![],
+        };
+        assert!(ticket_is_host(Some(&legacy), my_id, my_device_id));
+        assert!(ticket_is_host(None, my_id, my_device_id));
+        assert_eq!(persisted_board_secret(), Some(own_board));
+
+        match prior {
+            Some(v) => crate::secrets::set(BOARD_SECRET_KEY, &v),
+            None => crate::secrets::remove(BOARD_SECRET_KEY),
+        }
     }
 }

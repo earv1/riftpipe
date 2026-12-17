@@ -249,9 +249,10 @@ layout a native `riftpipe connect` working copy shows as real files.
 A board's peers (browser tabs and `riftpipe connect` CLIs) share one
 iroh-gossip topic. When one of them reloads or restarts, it comes back as the
 *same* peer on the *same* board: its key and board secret persist (localStorage,
-or `<dir>/.riftpipe-host`; a CLI joiner's key in `<dir>/.riftpipe-endpoint`), and its per-path sync history persists in the
+or `<dir>/.riftpipe-host.v2` for creator-bound boards / `<dir>/.riftpipe-host`
+for legacy boards; a CLI joiner's key in `<dir>/.riftpipe-endpoint`), and its per-path sync history persists in the
 never-synced `.riftpipe-sync/` dir and is restored before the mesh starts. A
-restricted peer likewise restores its trust log and verified epoch announces
+restricted (or claimed) peer likewise restores its trust log and verified epoch announces
 (`auth.state`) first, so a revoked device stays revoked. A swarm-wide `Hello` on
 every `NeighborUp` makes a one-sided reconnect pull what the other side has and
 we lack. A neighbor that re-dials us after a same-key restart is swapped in
@@ -409,9 +410,11 @@ the browser bundle is a generic **file library** (`web/src/file.rs`:
 plus a synced per-device **event log** (`web/src/events.rs`: `logEvent`/
 `readEvents`, `events/<device-id>.jsonl`, `riftpipe:event`); `kanban-wasm`
 carries no Rust of its own. Mesh frames are AEAD-sealed under the ticket
-secret, and writes on a claimed board are signed and checked against the
-replicated trust log (claim / request-to-join / approve via `MeshMsg::Trust`
-and `MeshMsg::Request`) — see `docs/security/`.
+secret (with `t2.` creator-bound tickets deriving separate `v2` topic/AEAD/rendezvous
+keys from `BoardSecret::CreatorBound`), and writes on a claimed board are signed
+and checked against the replicated trust log (claim via `BoundGenesis` or
+`ClaimDelegation` / request-to-join / approve via `MeshMsg::Trust` and
+`MeshMsg::Request`) — see `docs/security/` and `SECURITY.md`.
 
 Still open (tracked in `docs/planned/roadmap.md` §Architecture / hygiene):
 

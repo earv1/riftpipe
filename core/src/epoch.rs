@@ -548,6 +548,7 @@ mod tests {
         let m = DeviceKey::from_seed(&[2; 32]);
         let stranger = DeviceKey::from_seed(&[3; 32]);
         let mut trust = TrustLog::new();
+        trust.set_board(crate::identity::BoardBinding::legacy([0; 32]));
         trust.apply(f.genesis());
         trust.apply(f.grant(m.id(), Role::Member, [1; 16]));
         let mut r = AccessResend::new();
@@ -650,6 +651,7 @@ mod tests {
         assert_eq!(board_mode(&empty, true), AccessMode::Restricted);
 
         let mut t = TrustLog::new();
+        t.set_board(crate::identity::BoardBinding::legacy([0; 32]));
         assert!(t.apply(founder.genesis()));
         assert_eq!(board_mode(&t, false), AccessMode::Restricted);
 
@@ -671,6 +673,7 @@ mod tests {
 
     fn trust_of(entries: Vec<TrustEntry>) -> TrustLog {
         let mut t = TrustLog::new();
+        t.set_board(crate::identity::BoardBinding::legacy([0; 32]));
         for e in entries {
             assert!(t.apply(e));
         }
@@ -801,6 +804,7 @@ mod tests {
         fb.maintain(&f, &trust);
 
         let mut m_trust = TrustLog::new();
+        m_trust.set_board(crate::identity::BoardBinding::legacy([0; 32]));
         let mut mb = EpochBook::new(&m);
         feed(&mut mb, fb.announces(), &m_trust);
         assert_eq!(mb.latest_known(), None, "signer not known as Admin yet");

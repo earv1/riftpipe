@@ -266,6 +266,63 @@ async fn main() {
                 _ => eprintln!("usage: riftpipe {verb} <dir|board> <device-id>   # applied by the running `connect … --restricted` admin peer on <dir>"),
             }
         }
+        "delegate-claim" => {
+            let mut force = false;
+            let mut pos = Vec::new();
+            for a in &args[2..] {
+                if a == "--force" {
+                    force = true;
+                } else if a.starts_with('-') {
+                    eprintln!("[riftpipe] delegate-claim: unknown flag {a}");
+                    std::process::exit(2);
+                } else {
+                    pos.push(a.as_str());
+                }
+            }
+            let [dir, id] = pos.as_slice() else {
+                eprintln!("usage: riftpipe delegate-claim <dir|board> <device-id> [--force]");
+                std::process::exit(2);
+            };
+            let Some(target) = hex_to_32(id) else {
+                eprintln!("[riftpipe] delegate-claim: invalid device-id (expected 64 hex chars)");
+                std::process::exit(2);
+            };
+            let path = riftpipe::boards::list::resolve_dir(dir);
+            match riftpipe::sync::mesh::delegate_claim_dir(&path, target, force) {
+                Ok(token) => println!("{token}"),
+                Err(e) => {
+                    eprintln!("[riftpipe] delegate-claim: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "claim" => {
+            let mut force = false;
+            let mut pos = Vec::new();
+            for a in &args[2..] {
+                if a == "--force" {
+                    force = true;
+                } else if a.starts_with('-') {
+                    eprintln!("[riftpipe] claim: unknown flag {a}");
+                    std::process::exit(2);
+                } else {
+                    pos.push(a.as_str());
+                }
+            }
+            let [dir] = pos.as_slice() else {
+                eprintln!("usage: riftpipe claim <dir|board> [--force]");
+                std::process::exit(2);
+            };
+            let path = riftpipe::boards::list::resolve_dir(dir);
+            match riftpipe::sync::mesh::claim_dir(&path, force) {
+                Ok(true) => println!("queued claim for the running peer on {}", path.display()),
+                Ok(false) => println!("claimed board in {}", path.display()),
+                Err(e) => {
+                    eprintln!("[riftpipe] claim: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         // Read-only views of a running restricted peer's auth state, written to
         // <dir>/.riftpipe-auth.json by the mesh loop (`riftpipe::sync::control`).
         "requests" | "members" => {
@@ -437,6 +494,7 @@ async fn main() {
             };
             if let Err(e) = res {
                 eprintln!("[riftpipe] connect failed: {e}");
+                std::process::exit(1);
             }
         }
         "serve" => {
@@ -545,6 +603,8 @@ async fn main() {
             eprintln!("  riftpipe approve <dir> <device-id|safety-code>  # grant a pending join request, by id or safety code");
             eprintln!("  riftpipe members <dir> [--json]      # list a running restricted board's authorized devices");
             eprintln!("  riftpipe access <dir> [restricted|viewer|editor]  # show or change a running board's general access (Admin; restricted rotates the read key)");
+            eprintln!("  riftpipe delegate-claim <dir> <device-id> [--force]  # issue a one-time creator delegation token (d1.…) for a peer to claim the board");
+            eprintln!("  riftpipe claim <dir> [--force]      # claim a creator-bound board as its creator (--force cancels an unused delegation)");
             eprintln!("  riftpipe serve <dir> [--port 8080]  # static-host a folder + SSE change events at /events");
             eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
@@ -552,7 +612,7 @@ async fn main() {
             eprintln!("                                      # env RIFTPIPE_IROH_RELAY=<url>, RIFTPIPE_IROH_PKARR=<url>: every endpoint uses that iroh relay / that pkarr relay instead of n0's relays / n0's DNS");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
-            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark>   # manage this device's board list and sync");
+            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark|delegate-claim|claim>   # manage this device's board list and sync");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
             eprintln!("(text-crdt / rsync-file / wal-db / lww-record / image — PNG tile merge). See DESIGN.md §17.");
@@ -672,25 +732,26 @@ async fn connect_dial(
 ) -> riftpipe::net::Result<()> {
     // A share link carries the ticket in its URL fragment (after the LAST '#').
     let target = target.rsplit('#').next().unwrap_or(target);
-    if let Some((secret, addr)) = riftpipe::sync::mesh::decode_ticket(target) {
+    if let Some(decoded) = riftpipe::sync::mesh::decode_ticket(target) {
         // Browser mesh path: join the board's sealed gossip swarm as a native
-        // peer. The secret from the ticket derives the topic + frame cipher.
-        // (No --metrics here yet: the metrics side-car reports a single peer's
-        // connection_kind, which doesn't fit a swarm — phase 2.)
+        // peer. The ticket's BoardSecret derives the topic + frame cipher.
         let dir = riftpipe::sync::tree::prepare_dir(std::path::Path::new(dir))?;
         let (watcher, mut rx) = riftpipe::sync::tree::watch(&dir);
         let mut peer = riftpipe::sync::tree::TreePeer::new();
         peer.lock_mesh_tree(&dir)?;
-        let board = riftpipe_core::crypto::topic_from_secret(&secret);
-        apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, board)?;
+        let binding = riftpipe_core::identity::BoardBinding::from_secret(&decoded.board);
+        apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, binding)?;
         eprintln!(
             "[riftpipe] joining sealed board {} (host {}); syncing {}",
-            riftpipe::sync::mesh::board_fingerprint(&secret),
-            addr.id,
+            riftpipe::sync::mesh::board_fingerprint(&decoded.board),
+            decoded.addr.id,
             dir.display()
         );
-        return riftpipe::sync::mesh::join_and_run_with(secret, addr, discovery, &dir, &mut peer, &mut rx, watcher.is_none())
+        return riftpipe::sync::mesh::join_and_run_with(decoded.board, decoded.addr, discovery, &dir, &mut peer, &mut rx, watcher.is_none())
             .await;
+    }
+    if riftpipe_core::ticket::is_prefixed_link(target) {
+        return Err(riftpipe::net::anyerr("invalid or unsupported board ticket (t2./inv1.)"));
     }
     // Connection-id path (WebRTC via signaling). There's no iroh Endpoint here,
     // so the tmux metrics side-car (which needs one for `connection_kind`)
@@ -743,10 +804,10 @@ fn apply_auth(
     dir: &std::path::Path,
     opts: &Opts,
     role: AuthRole,
-    board: [u8; 32],
+    binding: riftpipe_core::identity::BoardBinding,
 ) -> riftpipe::net::Result<()> {
     use riftpipe::sync::tree::{AuthRestore, StartupGrant};
-    peer.set_board(board);
+    peer.set_board(binding);
     peer.lock_recovery_namespace(dir)?;
     let access = match opts.access.as_deref() {
         None => None,
@@ -759,12 +820,18 @@ fn apply_auth(
         if opts.name.is_some() {
             eprintln!("[auth] --name only applies with --restricted (ignored)");
         }
+        if matches!(role, AuthRole::Host { .. }) && binding.creator.is_some() {
+            let key = riftpipe::sync::mesh::load_or_create_device(dir)
+                .map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
+            peer.set_identity(key, false);
+            let _ = peer.restore_auth(dir);
+        }
         return Ok(());
     }
     let key = riftpipe::sync::mesh::load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
     let id_hex: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
-    let genesis = key.genesis();
     peer.set_identity(key, true);
+    let genesis = peer.make_genesis(None).ok_or_else(|| anyerr("missing identity or board binding"))?;
     let restore = peer.restore_auth(dir);
     if access.is_some() && matches!(role, AuthRole::Joiner) {
         eprintln!("[auth] --access only applies to the host (connect --accept); a joiner follows the board's setting — an Admin changes it with `riftpipe access <dir> <mode>`");
@@ -863,24 +930,24 @@ async fn connect_accept(
     // restart resumes the SAME board (same topic, same EndpointId) instead of
     // a different one.
     let resuming = mesh::host_resumes(&dir, opts.new_board);
-    let (sk, secret) = mesh::load_or_create_host(&dir, opts.new_board)?;
-    let board = riftpipe_core::crypto::topic_from_secret(&secret);
-    apply_auth(&mut peer, &dir, opts, AuthRole::Host { resuming }, board)?; // founder: genesis + any --grant ids
+    let host = mesh::load_or_create_host(&dir, opts.new_board)?;
+    let binding = riftpipe_core::identity::BoardBinding::from_secret(&host.board);
+    apply_auth(&mut peer, &dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
     let (watcher, mut rx) = tree::watch(&dir);
 
     // Go online (best-effort relay home) so the ticket dials cross-network.
-    let peers = mesh::load_peer_book(&dir, board);
+    let peers = mesh::load_peer_book(&dir, host.board.topic());
     let conn = mesh::MeshConn::join_with(mesh::JoinOpts {
-        secret,
+        board: host.board,
         bootstrap: None,
-        secret_key: Some(sk),
+        secret_key: Some(host.secret_key()),
         peers,
         discovery,
     })
     .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
     let addr = local_addr(conn.endpoint()).await;
-    let ticket = mesh::encode_ticket(&secret, &addr);
+    let ticket = mesh::encode_ticket(&host.board, &addr, &[]);
     let sidecar = write_ticket_sidecar(&dir, &ticket);
     announce_ticket(
         &ticket,
@@ -888,12 +955,13 @@ async fn connect_accept(
         opts.print_ticket,
         "share this ticket — a browser or CLI joins the same sealed board with `connect`",
     );
+    let host_file_name = if host.version == 2 { mesh::HOST_FILE_V2 } else { mesh::HOST_FILE };
     eprintln!(
         "[mesh] host id {} (board {}) — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
         conn.endpoint().id(),
-        mesh::board_fingerprint(&secret),
+        mesh::board_fingerprint(&host.board),
         dir.display(),
-        mesh::HOST_FILE
+        host_file_name
     );
     eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir.display());
 

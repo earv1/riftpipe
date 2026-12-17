@@ -6,6 +6,7 @@
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
+use riftpipe_core::crypto::BoardSecret;
 
 /// ALPN for the browser tree-sync protocol.
 pub const ALPN: &[u8] = b"riftpipe/tree/0";
@@ -47,24 +48,34 @@ pub async fn wait_for_addr(ep: &Endpoint) -> EndpointAddr {
     }
     ep.addr()
 }
-
-/// Encode a share ticket: `hex(postcard((secret, addr)))`. The 32-byte board
-/// **secret** both names the gossip topic (`H(secret)`) and keys the frame
-/// cipher, so possession of the ticket is what grants access (see `SECURITY.md`).
-/// Byte-identical to the native `encode_mesh_ticket`, so a browser link opens on
-/// the CLI and vice versa.
-pub fn ticket_of(secret: &[u8; 32], addr: &EndpointAddr) -> String {
-    let bytes = postcard::to_allocvec(&(secret, addr)).unwrap_or_default();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// A decoded share ticket: the board capability, the host's relay address, and
+/// any TLV extensions (e.g. a board-server `ServerHint`) carried alongside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTicket {
+    pub board: BoardSecret,
+    pub addr: EndpointAddr,
+    pub exts: Vec<(u8, Vec<u8>)>,
 }
 
-/// Decode a share ticket into `(secret, addr)` — the inverse of [`ticket_of`].
-pub fn parse_ticket(ticket: &str) -> Result<([u8; 32], EndpointAddr), String> {
-    let bytes: Vec<u8> = (0..ticket.len() / 2)
-        .map(|i| u8::from_str_radix(&ticket[i * 2..i * 2 + 2], 16))
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    postcard::from_bytes(&bytes).map_err(|e| e.to_string())
+/// Encode a share ticket via `riftpipe_core::ticket`. Legacy extension-free boards stay
+/// bare hex; creator-bound boards or tickets with extensions encode as `t2.<base64url>`.
+/// Byte-identical to the native `encode_ticket`, so a browser link opens on the CLI and
+/// vice versa.
+pub fn ticket_of(board: &BoardSecret, addr: &EndpointAddr, exts: &[(u8, Vec<u8>)]) -> String {
+    let host = postcard::to_allocvec(addr).unwrap_or_default();
+    riftpipe_core::ticket::encode(board, &host, exts).unwrap_or_default()
+}
+
+/// Decode a share ticket into its board, address, and extensions — the inverse of
+/// [`ticket_of`]. Rejects trailing bytes after the `EndpointAddr`.
+pub fn parse_ticket(ticket: &str) -> Result<DecodedTicket, String> {
+    let t = riftpipe_core::ticket::decode(ticket).map_err(|e| e.to_string())?;
+    let (addr, rem): (EndpointAddr, &[u8]) =
+        postcard::take_from_bytes(&t.host).map_err(|e| e.to_string())?;
+    if !rem.is_empty() {
+        return Err("trailing bytes in ticket payload".to_string());
+    }
+    Ok(DecodedTicket { board: t.board, addr, exts: t.exts })
 }
 
 async fn write_framed(s: &mut SendStream, msg: &[u8]) -> Result<(), String> {

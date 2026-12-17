@@ -368,8 +368,8 @@ pub async fn wal_entries_in(board: String, path: String) -> String {
 #[wasm_bindgen(js_name = linkTopic)]
 pub fn link_topic(link: String) -> Option<String> {
     let ticket = link.rsplit_once('#').map_or(link.as_str(), |(_, t)| t);
-    let (secret, _) = crate::iroh_link::parse_ticket(ticket).ok()?;
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let decoded = crate::iroh_link::parse_ticket(ticket).ok()?;
+    let topic = decoded.board.topic();
     Some(topic.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -409,9 +409,10 @@ mod tests {
         assert!(list_dir_in("zz".into(), "".into()).await.is_empty());
 
         let secret = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::crypto::BoardSecret::Legacy(secret);
         let addr = iroh::EndpointAddr::from_parts(iroh::SecretKey::generate().public(), []);
-        let ticket = crate::iroh_link::ticket_of(&secret, &addr);
-        let expected = hex32(&riftpipe_core::crypto::topic_from_secret(&secret));
+        let ticket = crate::iroh_link::ticket_of(&board, &addr, &[]);
+        let expected = hex32(&board.topic());
         assert_eq!(
             link_topic(ticket.clone()).as_deref(),
             Some(expected.as_str())
@@ -421,6 +422,28 @@ mod tests {
             Some(expected.as_str())
         );
         assert_eq!(link_topic("not-a-ticket".into()), None);
+
+        let creator = [0x42; 32];
+        let bound = riftpipe_core::crypto::BoardSecret::CreatorBound { nonce: secret, creator };
+        let bound_ticket = crate::iroh_link::ticket_of(&bound, &addr, &[]);
+        assert!(bound_ticket.starts_with("t2."));
+        let bound_expected = hex32(&bound.topic());
+        assert_eq!(
+            link_topic(bound_ticket.clone()).as_deref(),
+            Some(bound_expected.as_str())
+        );
+        assert_eq!(
+            link_topic(format!("https://example.test/#{bound_ticket}")).as_deref(),
+            Some(bound_expected.as_str())
+        );
+        assert_ne!(bound.topic(), board.topic());
+        let trailing_ticket = riftpipe_core::ticket::encode_v2(&riftpipe_core::ticket::TicketV2 {
+            board: bound,
+            host: [postcard::to_allocvec(&addr).unwrap(), vec![0x01]].concat(),
+            exts: vec![],
+        })
+        .unwrap();
+        assert!(crate::iroh_link::parse_ticket(&trailing_ticket).is_err());
     }
 
     #[wasm_bindgen_test]

@@ -79,6 +79,20 @@ impl DeviceKey {
         TrustEntry::Genesis { founder, sig }
     }
 
+    /// Creator signs a targeted delegation allowing `delegate` to sign `BoundGenesis`
+    /// on `board` (gossip topic).
+    pub fn delegate_claim(&self, board: &[u8; 32], delegate: DeviceId, nonce: [u8; 16]) -> ClaimDelegation {
+        let sig = self.sign(&claim_delegate_msg(board, &delegate, &nonce)).to_vec();
+        ClaimDelegation { delegate, nonce, sig }
+    }
+
+    /// Sign a creator-bound board root (`BoundGenesis`) scoped to `board`.
+    pub fn bound_genesis(&self, board: &[u8; 32], delegation: Option<ClaimDelegation>) -> TrustEntry {
+        let founder = self.id();
+        let sig = self.sign(&bound_genesis_msg(board, &founder, &delegation)).to_vec();
+        TrustEntry::BoundGenesis { founder, delegation, sig }
+    }
+
     /// Grant `device` a role (an Admin action — validated on apply). `nonce`
     /// makes re-grants distinct; callers pass a fresh random one.
     pub fn grant(&self, device: DeviceId, role: Role, nonce: [u8; 16]) -> TrustEntry {
@@ -195,11 +209,73 @@ pub enum TrustEntry {
     /// rejected). A board with a founder but no winning `Access` entry is Restricted (today's
     /// claimed-board behaviour, unchanged). APPENDED (protocol v7).
     Access { mode: AccessMode, clock: u64, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
+    /// Creator-bound board root (protocol v8, APPENDED at index 6).
+    BoundGenesis { founder: DeviceId, delegation: Option<ClaimDelegation>, sig: Vec<u8> },
+}
+
+/// A board's trust-root binding: its gossip topic and, for v2 boards, the creating device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardBinding {
+    pub topic: [u8; 32],
+    pub creator: Option<DeviceId>,
+}
+
+impl BoardBinding {
+    pub fn legacy(topic: [u8; 32]) -> Self {
+        Self { topic, creator: None }
+    }
+    pub fn creator_bound(topic: [u8; 32], creator: DeviceId) -> Self {
+        Self { topic, creator: Some(creator) }
+    }
+    pub fn from_secret(secret: &crate::crypto::BoardSecret) -> Self {
+        Self { topic: secret.topic(), creator: secret.creator() }
+    }
+}
+
+const CLAIM_DELEGATE_TOKEN_PREFIX: &str = "d1.";
+const MAX_CLAIM_DELEGATE_TOKEN_LEN: usize = 1024;
+
+/// Creator-signed delegation allowing one target device to sign `BoundGenesis`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaimDelegation {
+    pub delegate: DeviceId,
+    pub nonce: [u8; 16],
+    pub sig: Vec<u8>,
+}
+
+impl ClaimDelegation {
+    /// Verify that `creator` signed this delegation for `board` and `self.delegate`.
+    pub fn verify(&self, board: &[u8; 32], creator: &DeviceId) -> bool {
+        verify(creator, &claim_delegate_msg(board, &self.delegate, &self.nonce), &self.sig)
+    }
+
+    /// Offline pasteable token (`d1.<base64url>`).
+    pub fn encode_token(&self) -> String {
+        let bytes = postcard::to_allocvec(self).expect("encode");
+        format!("{CLAIM_DELEGATE_TOKEN_PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&bytes))
+    }
+
+    /// Decode an offline `d1.` delegation token, rejecting oversize or trailing-byte inputs.
+    pub fn decode_token(s: &str) -> Option<Self> {
+        if s.len() > MAX_CLAIM_DELEGATE_TOKEN_LEN {
+            return None;
+        }
+        let body = s.strip_prefix(CLAIM_DELEGATE_TOKEN_PREFIX)?;
+        let bytes = data_encoding::BASE64URL_NOPAD.decode(body.as_bytes()).ok()?;
+        let (d, rem): (Self, &[u8]) = postcard::take_from_bytes(&bytes).ok()?;
+        rem.is_empty().then_some(d)
+    }
 }
 
 // Domain-separated to-be-signed payloads (postcard, so field order is fixed).
 fn genesis_msg(founder: &DeviceId) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-genesis-v1", founder)).expect("encode")
+}
+fn claim_delegate_msg(board: &[u8; 32], delegate: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
+    postcard::to_allocvec(&("riftpipe-claim-delegate-v1", board, delegate, nonce)).expect("encode")
+}
+fn bound_genesis_msg(board: &[u8; 32], founder: &DeviceId, delegation: &Option<ClaimDelegation>) -> Vec<u8> {
+    postcard::to_allocvec(&("riftpipe-bound-genesis-v1", board, founder, delegation)).expect("encode")
 }
 fn grant_msg(device: &DeviceId, role: Role, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-grant-v1", device, role, by, nonce)).expect("encode")
@@ -207,7 +283,6 @@ fn grant_msg(device: &DeviceId, role: Role, by: &DeviceId, nonce: &[u8; 16]) -> 
 fn revoke_msg(device: &DeviceId, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-revoke-v1", device, by, nonce)).expect("encode")
 }
-
 fn passkey_msg(cred: &PasskeyCredential, role: Role, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-passkey-v1", cred, role, by, nonce)).expect("encode")
 }
@@ -238,6 +313,7 @@ pub(crate) fn valid_signed_revoke(entry: &TrustEntry, signer: &DeviceId, target:
 pub(crate) fn entry_id(e: &TrustEntry) -> [u8; 32] {
     match e {
         TrustEntry::Genesis { sig, .. }
+        | TrustEntry::BoundGenesis { sig, .. }
         | TrustEntry::Grant { sig, .. }
         | TrustEntry::Revoke { sig, .. }
         | TrustEntry::Passkey { sig, .. }
@@ -275,6 +351,8 @@ const MAX_PENDING_PASSKEY_LINKS: usize = 64;
 /// How many not-yet-applicable `Access` entries a [`TrustLog`] buffers: any identity
 /// (a link-holder's too) can sign them, and one whose signer isn't an Admin defers.
 const MAX_PENDING_ACCESS: usize = 64;
+/// How many not-yet-applicable `Genesis` / `BoundGenesis` entries a [`TrustLog`] buffers before [`TrustLog::set_board`].
+const MAX_PENDING_GENESIS: usize = 8;
 
 /// One applied `TrustEntry::Access`: it counts toward [`TrustLog::access`] only while
 /// its signer is an Admin.
@@ -290,9 +368,9 @@ struct AccessSetting {
 /// The authorized device set for one board, built from [`TrustEntry`]s.
 #[derive(Default)]
 pub struct TrustLog {
-    /// The board this log belongs to (its gossip topic) — what passkey links are
-    /// bound to. `None` until [`TrustLog::set_board`].
-    board: Option<[u8; 32]>,
+    /// The board binding (gossip topic and optional creator) — what `BoundGenesis` and
+    /// `PasskeyLink` are scoped to. `None` until [`TrustLog::set_board`].
+    board: Option<BoardBinding>,
     founder: Option<DeviceId>,
     roles: HashMap<DeviceId, Role>,
     /// Entries whose signature checked out but that couldn't apply yet.
@@ -319,9 +397,14 @@ impl TrustLog {
     /// the board derives identically. A passkey link's challenge includes it, so a
     /// link made for one board never applies on another — even one with the same
     /// founder and passkey. `PasskeyLink`s wait (deferred) until this is set.
-    pub fn set_board(&mut self, board: [u8; 32]) {
+    pub fn set_board(&mut self, board: BoardBinding) {
         self.board = Some(board);
         self.drain_pending();
+    }
+
+    /// This log's board binding, if set via [`TrustLog::set_board`].
+    pub fn binding(&self) -> Option<BoardBinding> {
+        self.board
     }
 
     /// Is `id` currently authorized (any role)?
@@ -430,6 +513,10 @@ impl TrustLog {
                 true
             }
             Outcome::Deferred => {
+                let is_genesis = |e: &TrustEntry| matches!(e, TrustEntry::Genesis { .. } | TrustEntry::BoundGenesis { .. });
+                if is_genesis(&entry) && self.pending.iter().filter(|e| is_genesis(e)).count() >= MAX_PENDING_GENESIS {
+                    return false;
+                }
                 let is_link = |e: &TrustEntry| matches!(e, TrustEntry::PasskeyLink { .. });
                 if is_link(&entry) && self.pending.iter().filter(|e| is_link(e)).count() >= MAX_PENDING_PASSKEY_LINKS {
                     return false;
@@ -478,8 +565,35 @@ impl TrustLog {
                 if !verify(founder, &genesis_msg(founder), sig) {
                     return Outcome::Rejected;
                 }
-                // Exactly one genesis; a second (even a different founder) is ignored.
+                let Some(binding) = self.board else {
+                    return Outcome::Deferred;
+                };
+                // Creator-bound boards reject legacy Genesis; exactly one genesis per board.
+                if binding.creator.is_some() || self.founder.is_some() {
+                    return Outcome::Rejected;
+                }
+                self.founder = Some(*founder);
+                self.roles.insert(*founder, Role::Admin);
+                Outcome::Applied
+            }
+            TrustEntry::BoundGenesis { founder, delegation, sig } => {
+                let Some(binding) = self.board else {
+                    return Outcome::Deferred;
+                };
+                let Some(creator) = binding.creator else {
+                    return Outcome::Rejected;
+                };
                 if self.founder.is_some() {
+                    return Outcome::Rejected;
+                }
+                if !verify(founder, &bound_genesis_msg(&binding.topic, founder, delegation), sig) {
+                    return Outcome::Rejected;
+                }
+                let authorized = match delegation {
+                    None => *founder == creator,
+                    Some(d) => d.delegate == *founder && d.verify(&binding.topic, &creator),
+                };
+                if !authorized {
                     return Outcome::Rejected;
                 }
                 self.founder = Some(*founder);
@@ -542,7 +656,7 @@ impl TrustLog {
             }
             TrustEntry::PasskeyLink { device, cred_id, nonce, assertion } => {
                 // Needs the board and genesis (binding scope) and the registration — may arrive later.
-                let (Some(board), Some(founder), Some(reg)) = (self.board, self.founder, self.passkeys.get(cred_id)) else {
+                let (Some(binding), Some(founder), Some(reg)) = (self.board, self.founder, self.passkeys.get(cred_id)) else {
                     return Outcome::Deferred;
                 };
                 // A passkey speaks only while its registrant is still an Admin. Checked
@@ -551,7 +665,7 @@ impl TrustLog {
                 if self.role(&reg.by) != Some(Role::Admin) {
                     return Outcome::Deferred;
                 }
-                if !reg.cred.verify(assertion, &passkey_link_challenge(&board, &founder, device, nonce)) {
+                if !reg.cred.verify(assertion, &passkey_link_challenge(&binding.topic, &founder, device, nonce)) {
                     return Outcome::Rejected;
                 }
                 let role = reg.role;
@@ -592,11 +706,16 @@ mod tests {
     fn nonce(n: u8) -> [u8; 16] {
         [n; 16]
     }
+    fn legacy_log() -> TrustLog {
+        let mut log = TrustLog::new();
+        log.set_board(BoardBinding::legacy([0; 32]));
+        log
+    }
 
     #[test]
     fn genesis_authorizes_founder_as_admin() {
         let founder = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         assert!(log.apply(founder.genesis()));
         assert_eq!(log.role(&founder.id()), Some(Role::Admin));
         assert_eq!(log.founder(), Some(founder.id()));
@@ -606,7 +725,7 @@ mod tests {
     fn admin_grant_authorizes_new_device() {
         let founder = DeviceKey::generate();
         let phone = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         assert!(log.apply(founder.grant(phone.id(), Role::Member, nonce(1))));
         assert_eq!(log.role(&phone.id()), Some(Role::Member));
@@ -617,7 +736,7 @@ mod tests {
         let founder = DeviceKey::generate();
         let member = DeviceKey::generate();
         let outsider = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(member.id(), Role::Member, nonce(1)));
 
@@ -637,7 +756,7 @@ mod tests {
         let founder = DeviceKey::generate();
         let laptop = DeviceKey::generate();
         let phone = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(laptop.id(), Role::Admin, nonce(1)));
         assert!(log.apply(laptop.grant(phone.id(), Role::Member, nonce(2))));
@@ -649,7 +768,7 @@ mod tests {
         let founder = DeviceKey::generate();
         let attacker = DeviceKey::generate();
         let victim = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         // A random key grants itself power: not applied (its grant never validates).
         assert!(!log.apply(attacker.grant(victim.id(), Role::Admin, nonce(1))));
@@ -668,7 +787,7 @@ mod tests {
         let g_laptop = founder.grant(laptop.id(), Role::Admin, nonce(1)); // needs founder
         let genesis = founder.genesis();
 
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         assert!(!log.apply(g_phone)); // deferred (laptop unknown)
         assert!(!log.apply(g_laptop)); // deferred (founder unknown)
         assert!(log.apply(genesis)); // unlocks the cascade
@@ -682,7 +801,7 @@ mod tests {
         let founder = DeviceKey::generate();
         let phone = DeviceKey::generate();
         let tablet = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(phone.id(), Role::Member, nonce(1)));
         log.apply(founder.grant(tablet.id(), Role::Member, nonce(2)));
@@ -700,7 +819,7 @@ mod tests {
     fn the_founder_cannot_be_revoked() {
         let founder = DeviceKey::generate();
         let admin2 = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(admin2.id(), Role::Admin, nonce(1)));
         // Even another Admin can't lock out the root.
@@ -712,7 +831,7 @@ mod tests {
     fn tampered_entry_is_rejected() {
         let founder = DeviceKey::generate();
         let phone = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         let mut g = founder.grant(phone.id(), Role::Member, nonce(1));
         if let TrustEntry::Grant { sig, .. } = &mut g {
@@ -729,7 +848,7 @@ mod tests {
         let founder = DeviceKey::generate();
         let recovery = DeviceKey::generate();
         let new_device = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(recovery.id(), Role::Admin, nonce(1)));
 
@@ -742,7 +861,7 @@ mod tests {
     fn apply_is_idempotent_and_a_second_genesis_is_ignored() {
         let founder = DeviceKey::generate();
         let other = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         let g = founder.genesis();
         assert!(log.apply(g.clone()));
         assert!(log.apply(g), "replaying the same entry is a no-op that still reports applied");
@@ -776,7 +895,7 @@ mod tests {
         let founder = DeviceKey::generate();
         let member = DeviceKey::generate();
         let outsider = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(member.id(), Role::Member, nonce(1)));
 
@@ -795,7 +914,7 @@ mod tests {
     fn tampered_or_spoofed_writes_are_rejected() {
         let founder = DeviceKey::generate();
         let attacker = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
 
         // Tampered payload: signature no longer matches.
@@ -815,7 +934,7 @@ mod tests {
     fn is_revoked_tracks_revoke_and_regrant() {
         let founder = DeviceKey::generate();
         let phone = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(phone.id(), Role::Member, nonce(1)));
         assert!(!log.is_revoked(&phone.id()));
@@ -835,7 +954,7 @@ mod tests {
         let random = DeviceKey::generate();
         let member = DeviceKey::generate();
         let target = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(member.id(), Role::Member, nonce(1)));
         log.apply(founder.grant(target.id(), Role::Member, nonce(2)));
@@ -876,7 +995,7 @@ mod tests {
     const BOARD: [u8; 32] = [0xb0; 32];
     fn board_log() -> TrustLog {
         let mut log = TrustLog::new();
-        log.set_board(BOARD);
+        log.set_board(BoardBinding::legacy(BOARD));
         log
     }
     fn link(
@@ -1018,7 +1137,7 @@ mod tests {
         log_a.apply(founder_a.register_passkey(cred.clone(), Role::Admin, nonce(1)));
 
         let mut log_b = TrustLog::new();
-        log_b.set_board([0xb1; 32]);
+        log_b.set_board(BoardBinding::legacy([0xb1; 32]));
         log_b.apply(founder_b.genesis());
         log_b.apply(founder_b.register_passkey(cred.clone(), Role::Admin, nonce(1)));
 
@@ -1138,7 +1257,7 @@ mod tests {
         let (sk, cred) = soft_passkey(1, "localhost");
         let mut log_a = board_log();
         let mut log_b = TrustLog::new();
-        log_b.set_board([0xb1; 32]);
+        log_b.set_board(BoardBinding::legacy([0xb1; 32]));
         for log in [&mut log_a, &mut log_b] {
             log.apply(founder.genesis());
             log.apply(founder.register_passkey(cred.clone(), Role::Admin, nonce(1)));
@@ -1159,7 +1278,7 @@ mod tests {
         log.apply(founder.genesis());
         log.apply(founder.register_passkey(cred.clone(), Role::Admin, nonce(1)));
         assert!(!log.apply(link(&sk, &cred, &founder.id(), phone.id(), nonce(2))), "no board yet: deferred");
-        log.set_board(BOARD);
+        log.set_board(BoardBinding::legacy(BOARD));
         assert_eq!(log.role(&phone.id()), Some(Role::Admin), "applies once the board is known");
     }
 
@@ -1187,7 +1306,7 @@ mod tests {
     fn access_needs_an_admin_and_a_valid_signature() {
         let founder = DeviceKey::generate();
         let member = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         log.apply(founder.grant(member.id(), Role::Member, nonce(1)));
 
@@ -1212,14 +1331,14 @@ mod tests {
         let e1 = a.set_access(AccessMode::LinkViewer, 1, nonce(2));
         let e2 = b.set_access(AccessMode::Restricted, 2, nonce(3));
 
-        let mut forward = TrustLog::new();
+        let mut forward = legacy_log();
         forward.apply(a.genesis());
         forward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
         assert!(forward.apply(e1.clone()));
         assert!(forward.apply(e2.clone()));
         assert_eq!(forward.access(), Some(AccessMode::Restricted));
 
-        let mut backward = TrustLog::new();
+        let mut backward = legacy_log();
         backward.apply(a.genesis());
         backward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
         assert!(backward.apply(e2));
@@ -1236,14 +1355,14 @@ mod tests {
         let e_lo = lo.set_access(AccessMode::LinkViewer, 1, nonce(2));
         let e_hi = hi.set_access(AccessMode::Restricted, 1, nonce(3));
 
-        let mut forward = TrustLog::new();
+        let mut forward = legacy_log();
         forward.apply(a.genesis());
         forward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
         assert!(forward.apply(e_lo.clone()));
         assert!(forward.apply(e_hi.clone()));
         assert_eq!(forward.access(), Some(AccessMode::Restricted), "greater DeviceId wins the tie");
 
-        let mut backward = TrustLog::new();
+        let mut backward = legacy_log();
         backward.apply(a.genesis());
         backward.apply(a.grant(b.id(), Role::Admin, nonce(1)));
         assert!(backward.apply(e_hi));
@@ -1255,7 +1374,7 @@ mod tests {
     fn access_waits_for_its_signers_grant() {
         let founder = DeviceKey::generate();
         let admin2 = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
 
         let e = admin2.set_access(AccessMode::LinkViewer, 1, nonce(1));
@@ -1270,7 +1389,7 @@ mod tests {
     #[test]
     fn next_access_clock_moves_past_the_winner() {
         let founder = DeviceKey::generate();
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(founder.genesis());
         assert_eq!(log.next_access_clock(), Some(1));
 
@@ -1293,7 +1412,7 @@ mod tests {
     fn a_revoked_admins_access_stops_winning_in_either_order() {
         let (f, _b, grant, f_restricted, b_viewer, revoke) = revoked_admin_setup();
         // Access applied while B was an Admin, then the revoke.
-        let mut before = TrustLog::new();
+        let mut before = legacy_log();
         before.apply(f.genesis());
         before.apply(grant.clone());
         before.apply(f_restricted.clone());
@@ -1304,7 +1423,7 @@ mod tests {
         assert_eq!(before.next_access_clock(), Some(2), "the next clock follows the remaining winner");
 
         // The revoke first, then B's Access (e.g. relayed by B to a fresh joiner).
-        let mut after = TrustLog::new();
+        let mut after = legacy_log();
         after.apply(f.genesis());
         after.apply(grant);
         after.apply(f_restricted);
@@ -1316,7 +1435,7 @@ mod tests {
     #[test]
     fn a_max_clock_access_entry_is_rejected_and_the_dial_keeps_moving() {
         let f = DeviceKey::from_seed(&[1; 32]);
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(f.genesis());
         assert!(!log.apply(f.set_access(AccessMode::LinkViewer, u64::MAX, nonce(1))), "u64::MAX is rejected");
         assert_eq!(log.access(), None);
@@ -1334,7 +1453,7 @@ mod tests {
     fn waiting_access_entries_are_capped() {
         let f = DeviceKey::from_seed(&[1; 32]);
         let stranger = DeviceKey::from_seed(&[9; 32]);
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(f.genesis());
         for i in 0..(MAX_PENDING_ACCESS as u64 + 10) {
             log.apply(stranger.set_access(AccessMode::LinkEditor, i + 1, nonce(1)));
@@ -1347,7 +1466,7 @@ mod tests {
     fn take_newly_applied_returns_entries_released_from_the_buffer() {
         let f = DeviceKey::from_seed(&[1; 32]);
         let b = DeviceKey::from_seed(&[2; 32]);
-        let mut log = TrustLog::new();
+        let mut log = legacy_log();
         log.apply(f.genesis());
         let e = b.set_access(AccessMode::LinkViewer, 1, nonce(1));
         assert!(!log.apply(e.clone()));
@@ -1357,5 +1476,122 @@ mod tests {
         assert_eq!(released.len(), 1);
         assert_eq!(entry_id(&released[0]), entry_id(&e));
         assert!(log.take_newly_applied().is_empty());
+    }
+
+    #[test]
+    fn bound_genesis_rejects_stray_non_creator_on_third_device() {
+        let creator = DeviceKey::generate();
+        let stray = DeviceKey::generate();
+        let topic = [0x21; 32];
+        let mut third = TrustLog::new();
+        third.set_board(BoardBinding::creator_bound(topic, creator.id()));
+
+        // Stray non-creator BoundGenesis (no delegation) and legacy Genesis are both rejected.
+        assert!(!third.apply(stray.bound_genesis(&topic, None)));
+        assert!(!third.apply(stray.genesis()));
+        assert_eq!(third.founder(), None);
+        assert!(!third.is_authorized(&stray.id()));
+
+        // Creator's BoundGenesis subsequently applies.
+        assert!(third.apply(creator.bound_genesis(&topic, None)));
+        assert_eq!(third.founder(), Some(creator.id()));
+        assert_eq!(third.role(&creator.id()), Some(Role::Admin));
+    }
+
+    #[test]
+    fn bound_genesis_accepts_creator_delegated_claim_and_rejects_wrong_delegate() {
+        let creator = DeviceKey::generate();
+        let delegate = DeviceKey::generate();
+        let impostor = DeviceKey::generate();
+        let topic = [0x22; 32];
+        let del = creator.delegate_claim(&topic, delegate.id(), nonce(7));
+
+        let mut log = TrustLog::new();
+        log.set_board(BoardBinding::creator_bound(topic, creator.id()));
+        // Impostor trying to use delegate's delegation is rejected.
+        assert!(!log.apply(impostor.bound_genesis(&topic, Some(del.clone()))));
+        assert_eq!(log.founder(), None);
+        // Creator-delegated device claim applies.
+        assert!(log.apply(delegate.bound_genesis(&topic, Some(del))));
+        assert_eq!(log.founder(), Some(delegate.id()));
+        assert_eq!(log.role(&delegate.id()), Some(Role::Admin));
+        assert!(!log.is_authorized(&creator.id()));
+    }
+
+    #[test]
+    fn bound_genesis_rejects_cross_board_replay() {
+        let creator = DeviceKey::generate();
+        let delegate = DeviceKey::generate();
+        let topic_a = [0x31; 32];
+        let topic_b = [0x32; 32];
+
+        let mut log_b = TrustLog::new();
+        log_b.set_board(BoardBinding::creator_bound(topic_b, creator.id()));
+        // Creator's BoundGenesis signed for topic A is rejected on topic B.
+        assert!(!log_b.apply(creator.bound_genesis(&topic_a, None)));
+        assert_eq!(log_b.founder(), None);
+        // ClaimDelegation signed for topic A cannot authorize BoundGenesis on topic B.
+        let del_a = creator.delegate_claim(&topic_a, delegate.id(), nonce(1));
+        assert!(!log_b.apply(delegate.bound_genesis(&topic_b, Some(del_a))));
+        assert_eq!(log_b.founder(), None);
+    }
+
+    #[test]
+    fn legacy_board_accepts_genesis_and_rejects_bound_genesis() {
+        let founder = DeviceKey::generate();
+        let topic = [0x41; 32];
+        let mut log = TrustLog::new();
+        log.set_board(BoardBinding::legacy(topic));
+        assert!(!log.apply(founder.bound_genesis(&topic, None)));
+        assert_eq!(log.founder(), None);
+        assert!(log.apply(founder.genesis()));
+        assert_eq!(log.founder(), Some(founder.id()));
+    }
+
+    #[test]
+    fn genesis_defers_until_board_bound_and_respects_pending_cap() {
+        let creator = DeviceKey::generate();
+        let topic = [0x51; 32];
+        let mut log = TrustLog::new();
+        // Buffer MAX_PENDING_GENESIS unverified entries before set_board.
+        for i in 0..MAX_PENDING_GENESIS {
+            let other = DeviceKey::from_seed(&[i as u8 + 10; 32]);
+            assert!(!log.apply(other.bound_genesis(&topic, None)));
+        }
+        assert_eq!(log.pending.len(), MAX_PENDING_GENESIS);
+        // One more exceeds MAX_PENDING_GENESIS and is dropped.
+        let real_entry = creator.bound_genesis(&topic, None);
+        assert!(!log.apply(real_entry.clone()));
+        assert_eq!(log.pending.len(), MAX_PENDING_GENESIS);
+
+        // Binding drops all stray buffered entries and allows the real entry afterward.
+        log.set_board(BoardBinding::creator_bound(topic, creator.id()));
+        assert_eq!(log.founder(), None);
+        assert!(log.pending.is_empty());
+        assert!(log.apply(real_entry));
+        assert_eq!(log.founder(), Some(creator.id()));
+        assert_eq!(log.binding(), Some(BoardBinding::creator_bound(topic, creator.id())));
+        // Deferred genuine Genesis / BoundGenesis before cap drains cleanly when set_board arrives.
+        let mut deferred_log = TrustLog::new();
+        assert!(!deferred_log.apply(creator.bound_genesis(&topic, None)));
+        deferred_log.set_board(BoardBinding::creator_bound(topic, creator.id()));
+        assert_eq!(deferred_log.founder(), Some(creator.id()));
+    }
+
+    #[test]
+    fn claim_delegation_token_roundtrip_and_rejects_trailing_bytes() {
+        let creator = DeviceKey::generate();
+        let delegate = DeviceKey::generate();
+        let topic = [0x61; 32];
+        let del = creator.delegate_claim(&topic, delegate.id(), nonce(9));
+        let tok = del.encode_token();
+        assert!(tok.starts_with(CLAIM_DELEGATE_TOKEN_PREFIX));
+        assert_eq!(ClaimDelegation::decode_token(&tok), Some(del.clone()));
+        assert!(ClaimDelegation::decode_token("bad.prefix").is_none());
+        assert!(ClaimDelegation::decode_token(&format!("d1.{}", "a".repeat(MAX_CLAIM_DELEGATE_TOKEN_LEN + 10))).is_none());
+        let mut bytes = postcard::to_allocvec(&del).unwrap();
+        bytes.push(0x01);
+        let trailing = format!("{CLAIM_DELEGATE_TOKEN_PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&bytes));
+        assert!(ClaimDelegation::decode_token(&trailing).is_none());
     }
 }

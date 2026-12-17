@@ -26,19 +26,19 @@ model {
     description 'No link. May learn a host EndpointId (public key) from discovery infra.'
   }
 
-  // ---- Shipped: sealed board (PROTOCOL_VERSION 2) ----
+  // ---- Shipped: sealed board (PROTOCOL_VERSION 2; creator-bound t2. + BoundGenesis in PROTOCOL_VERSION 8) ----
   sealed = system 'Board mesh — today (sealed)' {
     sharelink = artifact 'Share link' {
-      description 'URL fragment = ticket: 32-byte SECRET + host address. Never sent to any server.'
+      description 'URL fragment = ticket: 32-byte SECRET + host address (or t2. creator-bound ticket in PROTOCOL_VERSION 8). Never sent to any server.'
     }
     topic = component 'Gossip topic' {
-      description 'TopicId = H(secret) — underivable from public identity'
+      description 'TopicId = H(secret) (or v2 creator-bound KDF in PROTOCOL_VERSION 8) — underivable from public identity'
     }
     aead = component 'AEAD frame seal' {
       description 'Every MeshMsg sealed with KDF(secret) (XChaCha20-Poly1305). Relay + non-holders see only ciphertext.'
     }
     peers = component 'Peers' {
-      description 'Browser (riftpipe-web) + CLI (riftpipe connect) — same topic, same key, same frames'
+      description 'Browser (riftpipe-web) + CLI (riftpipe connect) — same topic, same key, same frames; PROTOCOL_VERSION 8 adds BoundGenesis creator-bound claims'
     }
   }
 
