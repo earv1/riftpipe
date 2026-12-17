@@ -345,6 +345,7 @@ mod tests {
         // Write authority: applying the grant (under the founder's genesis)
         // authorizes the newcomer as a Member.
         let mut log = TrustLog::new();
+        log.set_board(crate::identity::BoardBinding::legacy([0; 32]));
         log.apply(founder.genesis());
         assert!(log.apply(grant));
         assert_eq!(log.role(&newcomer.id()), Some(Role::Member));

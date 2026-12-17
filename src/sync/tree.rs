@@ -434,7 +434,7 @@ impl TreePeer {
     /// durable records (`<dir>/.riftpipe-sync/<hex board>/`). Call before
     /// [`seed`](Self::seed).
     pub fn set_board(&mut self, board: [u8; 32]) {
-        self.trust.set_board(board);
+        self.trust.set_board(riftpipe_core::identity::BoardBinding::legacy(board));
         for e in self.trust.take_newly_applied() {
             self.store_trust(e);
         }
@@ -1190,7 +1190,7 @@ impl TreePeer {
             auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
         };
         let mut authoritative = TrustLog::new();
-        authoritative.set_board(board);
+        authoritative.set_board(riftpipe_core::identity::BoardBinding::legacy(board));
         for entry in auth.trust {
             authoritative.apply(entry);
         }
