@@ -429,7 +429,7 @@ impl TextActivity {
             || activity.ring.first().is_some_and(|(s, _)| *s == 0)
             || (!activity.ring.is_empty()
                 && (activity.ring.last().map(|(s, _)| *s) != Some(activity.seq)
-                    || activity.ring.windows(2).any(|w| w[1].0 != w[0].0 + 1)))
+                    || activity.ring.windows(2).any(|w| w[0].0.checked_add(1) != Some(w[1].0))))
         {
             return Err(error("invalid text activity"));
         }
@@ -464,12 +464,13 @@ impl TextActivity {
             return false;
         }
         let tail = &self.ring[self.ring.len() - needed..];
-        let mut expected = since_seq + 1;
-        for (s, p) in tail {
+        for (i, (s, p)) in tail.iter().enumerate() {
+            let Some(expected) = (i as u64).checked_add(1).and_then(|d| since_seq.checked_add(d)) else {
+                return false;
+            };
             if *s != expected || p == path {
                 return false;
             }
-            expected += 1;
         }
         true
     }
@@ -1666,12 +1667,14 @@ pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<St
     read_fenced_text_in(navigator_locks(), topic, path).await
 }
 
+struct UnlockedReady {
+    state: RecoveryState,
+    activity: TextActivity,
+    record_token: Option<String>,
+}
+
 enum UnlockedSnapshot {
-    Ready {
-        state: RecoveryState,
-        activity: TextActivity,
-        record_token: Option<String>,
-    },
+    Ready(Box<UnlockedReady>),
     MissingLedger,
 }
 
@@ -1699,11 +1702,11 @@ async fn read_unlocked_snapshot(
                 .ok_or_else(|| error("invalid IndexedDB record token value type"))?,
         )
     };
-    Ok(UnlockedSnapshot::Ready {
+    Ok(UnlockedSnapshot::Ready(Box::new(UnlockedReady {
         state,
         activity,
         record_token,
-    })
+    })))
 }
 
 enum FastRead {
@@ -1759,27 +1762,23 @@ where
         };
     }
     // R1: check ledger + text activity + record token before reading OPFS.
-    let Ok(UnlockedSnapshot::Ready {
-        state: s1,
-        activity: a1,
-        record_token: token1,
-    }) = read_unlocked_snapshot(topic, device).await
-    else {
+    let Ok(UnlockedSnapshot::Ready(r1)) = read_unlocked_snapshot(topic, device).await else {
         return FastRead::Fallback {
             saw_in_flight: false,
         };
     };
-    if s1.text_intents().contains_key(path) {
+    if r1.state.text_intents().contains_key(path) {
         return FastRead::Fallback {
-            saw_in_flight: !a1.in_flight.is_empty(),
+            saw_in_flight: !r1.activity.in_flight.is_empty(),
         };
     }
-    if a1.in_flight.contains(path) {
+    if r1.activity.in_flight.contains(path) {
         return FastRead::Fallback {
             saw_in_flight: true,
         };
     }
-    let seq1 = a1.seq;
+    let seq1 = r1.activity.seq;
+    let token1 = r1.record_token;
     after_first_ledger.await;
 
     // R2: single-attempt OPFS read, decoded strictly before R3 starts.
@@ -1815,34 +1814,29 @@ where
         };
     }
     // R3: second read-only IDB tx started strictly after OPFS arrayBuffer resolved.
-    let Ok(UnlockedSnapshot::Ready {
-        state: s2,
-        activity: a2,
-        record_token: token2,
-    }) = read_unlocked_snapshot(topic, device).await
-    else {
+    let Ok(UnlockedSnapshot::Ready(r2)) = read_unlocked_snapshot(topic, device).await else {
         return FastRead::Fallback {
             saw_in_flight: false,
         };
     };
-    if s2.text_intents().contains_key(path) {
+    if r2.state.text_intents().contains_key(path) {
         return FastRead::Fallback {
-            saw_in_flight: !a2.in_flight.is_empty(),
+            saw_in_flight: !r2.activity.in_flight.is_empty(),
         };
     }
-    if a2.in_flight.contains(path) {
+    if r2.activity.in_flight.contains(path) {
         return FastRead::Fallback {
             saw_in_flight: true,
         };
     }
-    if token1 != token2 {
+    if token1 != r2.record_token {
         return FastRead::Fallback {
-            saw_in_flight: !a2.in_flight.is_empty(),
+            saw_in_flight: !r2.activity.in_flight.is_empty(),
         };
     }
-    if !a2.unchanged_for_path(seq1, path) {
+    if !r2.activity.unchanged_for_path(seq1, path) {
         return FastRead::Fallback {
-            saw_in_flight: !a2.in_flight.is_empty(),
+            saw_in_flight: !r2.activity.in_flight.is_empty(),
         };
     }
     FastRead::Hit(text)
@@ -3048,6 +3042,19 @@ mod tests {
             in_flight: Default::default(),
         };
         assert!(TextActivity::decode(&wrong_tail.encode()).is_err());
+        let wrapped_max = TextActivity {
+            seq: 1,
+            ring: vec![(u64::MAX, "a.md".into()), (0, "b.md".into()), (1, "c.md".into())],
+            in_flight: Default::default(),
+        };
+        assert!(TextActivity::decode(&wrapped_max.encode()).is_err());
+        let at_max = TextActivity {
+            seq: u64::MAX,
+            ring: vec![(u64::MAX, "other.md".into())],
+            in_flight: Default::default(),
+        };
+        assert!(at_max.unchanged_for_path(u64::MAX - 1, CARD));
+        assert!(!at_max.unchanged_for_path(u64::MAX - 1, "other.md"));
     }
 
     #[wasm_bindgen_test]
@@ -3377,6 +3384,83 @@ mod tests {
         assert_eq!(got, Some("before\n".into()));
         assert_eq!(unlocked_read_fallbacks(&topic), 1);
         assert_eq!(unlocked_read_hits(&topic), 0);
+        let after_activity = with_recovery_lock(topic, |lock| async move { lock.read_text_activity().await })
+            .await
+            .unwrap();
+        assert!(!after_activity.unchanged_for_path(0, CARD));
+    }
+
+    #[wasm_bindgen_test]
+    async fn unlocked_read_falls_back_on_interleaved_ring_with_unchanged_token() {
+        let topic = generate_secret();
+        let key = crate::tree_sync::load_or_create_device();
+        let device = key.id();
+        let writer = crate::gossip::device_gossip_agent(&key);
+        let before_rec = seed_clean_card(topic, device, CARD, "before\n").await;
+        let (initial_state, saved_token) = with_recovery_lock(topic, move |lock| async move {
+            Ok((lock.load_or_new(device).await?, lock.record_token().await?.unwrap()))
+        })
+        .await
+        .unwrap();
+
+        let r1_ran = Rc::new(RefCell::new(false));
+        let opfs_ran = Rc::new(RefCell::new(false));
+        let got = read_fenced_text_with_hooks(
+            navigator_locks(),
+            topic,
+            CARD.into(),
+            {
+                let r1_ran = r1_ran.clone();
+                let writer = writer.clone();
+                async move {
+                    *r1_ran.borrow_mut() = true;
+                    with_recovery_lock(topic, move |lock| async move {
+                        stop_after(topic, CARD, TextBarrier::Project);
+                        assert!(matches!(
+                            lock.resume_text_locked(
+                                device,
+                                &writer,
+                                CARD,
+                                TextInput::Save("projected\n".into()),
+                                false,
+                                &SessionRebirths::default(),
+                            )
+                            .await,
+                            TextOutcome::Blocked(_)
+                        ));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+            },
+            {
+                let opfs_ran = opfs_ran.clone();
+                let before_rec = before_rec.clone();
+                let initial_state = initial_state.clone();
+                let saved_token = saved_token.clone();
+                async move {
+                    *opfs_ran.borrow_mut() = true;
+                    with_recovery_lock(topic, move |_| async move {
+                        opfs::write_record_checked(&topic, &before_rec).await?;
+                        opfs::write_text_path_checked(&topic, CARD, "before\n").await?;
+                        put_ledger_as_sibling(&topic, &initial_state).await?;
+                        // Restore R1's record token so R3 does not short-circuit on token1 != token2;
+                        // only TextActivity::unchanged_for_path can trigger the fallback.
+                        put_as_sibling(&record_token_key(&topic), &saved_token.into()).await
+                    })
+                    .await
+                    .unwrap();
+                }
+            },
+        )
+        .await;
+
+        assert!(*r1_ran.borrow());
+        assert!(*opfs_ran.borrow());
+        assert_eq!(got, Some("before\n".into()));
+        assert_eq!(unlocked_read_fallbacks(&topic), 1);
+        assert_eq!(unlocked_read_hits(&topic), 0);
     }
 
     #[wasm_bindgen_test]
@@ -3501,8 +3585,7 @@ mod tests {
                 let _ = release_rx.await;
                 Ok(())
             })
-            .await
-            .map_err(|e| e)?;
+            .await?;
             Ok(JsValue::UNDEFINED)
         });
         held_rx.await.unwrap();
@@ -3709,6 +3792,9 @@ mod tests {
             .await
             .unwrap();
 
+        let before = with_recovery_lock(topic, |lock| async move { lock.read_text_activity().await })
+            .await
+            .unwrap();
         assert_direct_writer_fallback(topic, CARD, Some(""), false, {
             let writer = writer.clone();
             move || async move {
@@ -3719,14 +3805,62 @@ mod tests {
             }
         })
         .await;
+        let after_create =
+            with_recovery_lock(topic, |lock| async move { lock.read_text_activity().await })
+                .await
+                .unwrap();
+        assert_eq!(after_create.seq, before.seq + 2);
+        assert_eq!(
+            after_create.ring.last(),
+            Some(&(after_create.seq, CARD.to_owned()))
+        );
 
-        assert_direct_writer_fallback(topic, CARD, None, true, move || async move {
-            assert!(matches!(
-                run(topic, device, &writer, TextInput::Remove, false).await,
-                TextOutcome::NoChange { saved: true, .. }
-            ));
+        assert_direct_writer_fallback(topic, CARD, None, true, {
+            let writer = writer.clone();
+            move || async move {
+                assert!(matches!(
+                    run(topic, device, &writer, TextInput::Remove, false).await,
+                    TextOutcome::NoChange { saved: true, .. }
+                ));
+            }
         })
         .await;
+
+        // Also execute CreateUntrackedEmpty inside after_opfs so R2 reads None (not 0-byte)
+        // and R3 must fall back purely via TextActivity::unchanged_for_path.
+        let r1_ran = Rc::new(RefCell::new(false));
+        let opfs_ran = Rc::new(RefCell::new(false));
+        let before_fallbacks = unlocked_read_fallbacks(&topic);
+        let before_hits = unlocked_read_hits(&topic);
+        let got = read_fenced_text_with_hooks(
+            navigator_locks(),
+            topic,
+            CARD.into(),
+            {
+                let r1_ran = r1_ran.clone();
+                async move {
+                    *r1_ran.borrow_mut() = true;
+                }
+            },
+            {
+                let opfs_ran = opfs_ran.clone();
+                let writer = writer.clone();
+                async move {
+                    *opfs_ran.borrow_mut() = true;
+                    assert!(matches!(
+                        run(topic, device, &writer, TextInput::Save(String::new()), false).await,
+                        TextOutcome::NoChange { saved: true, .. }
+                    ));
+                }
+            },
+        )
+        .await;
+        assert!(*r1_ran.borrow());
+        assert!(*opfs_ran.borrow());
+        assert_eq!(got, Some(String::new()));
+        assert_eq!(unlocked_read_fallbacks(&topic), before_fallbacks + 1);
+        assert_eq!(unlocked_read_hits(&topic), before_hits);
+        assert!(in_flight_empty(topic).await);
     }
 
     #[wasm_bindgen_test]
