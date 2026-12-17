@@ -979,20 +979,21 @@ impl RecoveryLock {
         rebirths: &SessionRebirths,
         record_read: Option<Lookup<DurablePath>>,
     ) -> Result<Option<TextOutcome>, JsValue> {
-        // The path's record: `record_read` (what OPFS held earlier in this hold), else read once, then
-        // carried from one transition to the next. It stays what OPFS holds: the recovery lock keeps
-        // every other tab from writing a record until this hold ends, and the only record write here
-        // is `WriteRecord`, which carries the record it wrote.
-        let mut record = match record_read {
-            Some(record) => record,
-            None => opfs::read_record_checked(&self.topic, path).await,
-        };
+        // The path's record: `record_read` (what OPFS held earlier in this hold), else read once there
+        // is an intent, then carried from one transition to the next. It stays what OPFS holds: the
+        // recovery lock keeps every other tab from writing a record until this hold ends, and the only
+        // record write here is `WriteRecord`, which carries the record it wrote.
+        let mut carried = record_read;
         for _ in 0..16 {
             let step = crate::perf::start();
             let state = self.load_or_new(device).await?;
             let Some(intent) = state.text_intents().get(path) else {
                 return Ok(None);
             };
+            if carried.is_none() {
+                carried = Some(opfs::read_record_checked(&self.topic, path).await);
+            }
+            let record = carried.as_ref().expect("record read above");
             let mut written = None;
             let witness = if let (
                 ProjectionPhase::Ready {
@@ -1000,7 +1001,7 @@ impl RecoveryLock {
                     native_parent: None,
                 },
                 Lookup::Found(rec),
-            ) = (intent.phase(), &record)
+            ) = (intent.phase(), record)
             {
                 if record_proves_intent(rec, intent, projection) {
                     Some(self.observe_ready(path, intent, projection).await?)
@@ -1196,7 +1197,7 @@ impl RecoveryLock {
                 TextEffect::Done => return Ok(None),
             }
             if let Some(written) = written {
-                record = Lookup::Found(written);
+                carried = Some(Lookup::Found(written));
             }
         }
         Err(error("recovery transition batch exhausted"))
@@ -1999,7 +2000,9 @@ mod tests {
     }
 
     /// A text check reads the record beside the text (tk_89ce1599), each from OPFS on every check:
-    /// a record a sibling tab wrote between two checks is the one the second check answers.
+    /// a record a sibling tab wrote between two checks is the one the second check answers, even
+    /// when that tab is on a build from before the record token (no token change, so this tab's
+    /// known records still hold the old record).
     #[wasm_bindgen_test]
     async fn recovery_web_run_text_reads_the_record_a_sibling_wrote() {
         let topic = generate_secret();
@@ -2023,10 +2026,10 @@ mod tests {
         assert!(matches!(&scan, TextOutcome::NoChange { record: Some(r), .. } if *r == old));
         assert_eq!(opfs::record_reads(&topic), reads + 1);
 
-        // A sibling tab writes the record and the text between the two checks.
+        // A sibling tab on an older build writes the record and the text between the two checks.
         let written = theirs.clone();
         with_recovery_lock(topic, move |_| async move {
-            opfs::write_record_checked(&topic, &written).await?;
+            opfs::write_record_as_older_build(&topic, &written).await?;
             opfs::write_text_path_checked(&topic, CARD, "theirs\n").await
         })
         .await
