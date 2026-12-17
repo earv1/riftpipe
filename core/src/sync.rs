@@ -159,7 +159,9 @@ pub enum Restored {
 /// `MeshMsg::ClaimDelegation` (index 11). A v7 peer fails to decode either and skips it,
 /// while remaining wire-compatible on legacy v1 boards (`BoardSecret::Legacy`). Creator-bound
 /// v2 boards use `t2.` tickets and separate v2 topic/AEAD contexts, so v7 peers never join them.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// v9: board server additions — APPENDED `TrustEntry::Server` (index 7) and
+/// `MeshMsg::InboxOverflow` (index 12). A v8 peer fails to decode either and skips it cleanly.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -389,6 +391,29 @@ pub enum MeshMsg {
     /// Creator's signed delegation allowing one target device to sign `BoundGenesis`
     /// on an unclaimed creator-bound board (protocol v8, APPENDED at index 11).
     ClaimDelegation(crate::identity::ClaimDelegation),
+    /// Server-signed notification that the board's `JoinRequest` inbox overflowed (protocol v9, APPENDED at index 12).
+    InboxOverflow { by: crate::identity::DeviceId, sig: Vec<u8> },
+}
+
+fn inbox_overflow_msg(board: &[u8; 32], by: &crate::identity::DeviceId) -> Vec<u8> {
+    postcard::to_allocvec(&("riftpipe-inbox-overflow-v1", board, by)).expect("encode")
+}
+
+/// Sign a [`MeshMsg::InboxOverflow`] notice scoped to `board` (its gossip topic).
+pub fn sign_inbox_overflow(key: &crate::identity::DeviceKey, board: &[u8; 32]) -> MeshMsg {
+    let by = key.id();
+    let sig = key.sign(&inbox_overflow_msg(board, &by)).to_vec();
+    MeshMsg::InboxOverflow { by, sig }
+}
+
+/// Verify a [`MeshMsg::InboxOverflow`] signature against `board` and current `trust` authorization.
+pub fn verify_inbox_overflow(
+    board: &[u8; 32],
+    by: &crate::identity::DeviceId,
+    sig: &[u8],
+    trust: &crate::identity::TrustLog,
+) -> bool {
+    trust.is_authorized(by) && crate::identity::verify(by, &inbox_overflow_msg(board, by), sig)
 }
 
 /// The least time between two answers to one neighbor's `MeshMsg::AuthCompleteRequest`.
@@ -3829,6 +3854,165 @@ mod wire_compat {
         }
     }
 
+    /// Pin all 13 `MeshMsg` variant indexes (0..=12, including v8 `ClaimDelegation` = 11 and v9 `InboxOverflow` = 12).
+    #[test]
+    fn mesh_msg_variant_indexes_are_pinned() {
+        use crate::identity::{DeviceKey, SignedWrite};
+        let k = DeviceKey::from_seed(&[5u8; 32]);
+        let cases: Vec<(MeshMsg, u8)> = vec![
+            (MeshMsg::Sync(SyncMsg::Resync { path: "p".into() }), 0),
+            (MeshMsg::Presence { id: [0; 32], neighbors: vec![] }, 1),
+            (MeshMsg::Chunk { id: 1, index: 0, total: 2, bytes: vec![9] }, 2),
+            (MeshMsg::Version { id: [0; 32], proto: 1 }, 3),
+            (MeshMsg::Trust(k.genesis()), 4),
+            (MeshMsg::SignedSync(SignedWrite { author: [0; 32], sig: vec![], payload: vec![] }), 5),
+            (MeshMsg::Request(crate::onboard::JoinRequest::create(&k, "x")), 6),
+            (MeshMsg::Epoch(crate::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
+            (MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
+            (MeshMsg::AuthComplete { id: [0; 32], founder: None }, 9),
+            (MeshMsg::AuthCompleteRequest, 10),
+            (MeshMsg::ClaimDelegation(k.delegate_claim(&[1; 32], [2; 32], [3; 16])), 11),
+            (sign_inbox_overflow(&k, &[1; 32]), 12),
+        ];
+        for (msg, index) in cases {
+            let bytes = postcard::to_allocvec(&msg).unwrap();
+            assert_eq!(bytes[0], index, "MeshMsg variant index moved");
+        }
+    }
+
+    /// Pin all 8 `TrustEntry` variant indexes (0..=7, including v8 `BoundGenesis` = 6 and v9 `Server` = 7).
+    #[test]
+    fn trust_entry_variant_indexes_are_pinned() {
+        use crate::epoch::AccessMode;
+        use crate::identity::{DeviceKey, Role, ServerSpec, TrustEntry};
+        use crate::passkey::{PasskeyAssertion, PasskeyCredential, ALG_ES256};
+        let k = DeviceKey::from_seed(&[7u8; 32]);
+        let cred = PasskeyCredential { id: vec![1; 16], alg: ALG_ES256, public_key: vec![4; 65], rp_id: "localhost".into() };
+        let link = TrustEntry::PasskeyLink {
+            device: [2; 32],
+            cred_id: vec![1; 16],
+            nonce: [3; 16],
+            assertion: PasskeyAssertion {
+                authenticator_data: vec![0; 37],
+                client_data_json: b"{}".to_vec(),
+                signature: vec![1],
+            },
+        };
+        let spec = ServerSpec {
+            wake_url: "https://wake.example.com/wake".into(),
+            head_base_url: Some("https://heads.example.com".into()),
+            endpoint_id: [9; 32],
+            device_id: [8; 32],
+        };
+        let cases: Vec<(TrustEntry, u8)> = vec![
+            (k.genesis(), 0),
+            (k.grant([1; 32], Role::Member, [0; 16]), 1),
+            (k.revoke([1; 32], [0; 16]), 2),
+            (k.register_passkey(cred, Role::Admin, [0; 16]), 3),
+            (link, 4),
+            (k.set_access(AccessMode::LinkViewer, 1, [0; 16]), 5),
+            (k.bound_genesis(&[1; 32], None), 6),
+            (k.set_server(&[1; 32], Some(spec), 1, [0; 16]), 7),
+        ];
+        for (e, index) in cases {
+            assert_eq!(postcard::to_allocvec(&e).unwrap()[0], index, "TrustEntry variant index moved");
+            let mesh_bytes = postcard::to_allocvec(&MeshMsg::Trust(e)).unwrap();
+            assert_eq!(&mesh_bytes[..2], [4, index], "MeshMsg::Trust(..) wire prefix moved");
+        }
+    }
+    /// Protocol v9: APPENDED `TrustEntry::Server` (index 7) and `MeshMsg::InboxOverflow` (index 12).
+    /// Prove a v8 decoder skips both cleanly while decoding v8 frames, and test `sign_inbox_overflow` / `verify_inbox_overflow`.
+    #[test]
+    fn v8_decoder_rejects_v9_variants_cleanly() {
+        use crate::epoch::AccessMode;
+        use crate::identity::{BoardBinding, ClaimDelegation, DeviceKey, Role, ServerSpec, TrustLog};
+        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+
+        #[derive(serde::Deserialize)]
+        enum LegacyV8TrustEntry {
+            #[allow(dead_code)]
+            Genesis { founder: [u8; 32], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Grant { device: [u8; 32], role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Revoke { device: [u8; 32], by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Passkey { cred: PasskeyCredential, role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            PasskeyLink { device: [u8; 32], cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+            #[allow(dead_code)]
+            Access { mode: AccessMode, clock: u64, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            BoundGenesis { founder: [u8; 32], delegation: Option<ClaimDelegation>, sig: Vec<u8> },
+        }
+
+        #[derive(serde::Deserialize)]
+        enum LegacyV8MeshMsg {
+            #[allow(dead_code)]
+            Sync(SyncMsg),
+            #[allow(dead_code)]
+            Presence { id: [u8; 32], neighbors: Vec<[u8; 32]> },
+            #[allow(dead_code)]
+            Chunk { id: u64, index: u32, total: u32, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            Version { id: [u8; 32], proto: u32 },
+            #[allow(dead_code)]
+            Trust(LegacyV8TrustEntry),
+            #[allow(dead_code)]
+            SignedSync(crate::identity::SignedWrite),
+            #[allow(dead_code)]
+            Request(crate::onboard::JoinRequest),
+            #[allow(dead_code)]
+            Epoch(crate::epoch::EpochAnnounce),
+            #[allow(dead_code)]
+            Sealed(crate::epoch::SealedMsg),
+            #[allow(dead_code)]
+            AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
+            #[allow(dead_code)]
+            AuthCompleteRequest,
+            #[allow(dead_code)]
+            ClaimDelegation(ClaimDelegation),
+        }
+
+        let founder = DeviceKey::from_seed(&[11u8; 32]);
+        let srv = DeviceKey::from_seed(&[12u8; 32]);
+        let topic = [0x55; 32];
+        let spec = ServerSpec {
+            wake_url: "https://wake.example.com/wake".into(),
+            head_base_url: None,
+            endpoint_id: [1; 32],
+            device_id: srv.id(),
+        };
+        let server_entry = founder.set_server(&topic, Some(spec), 1, [2; 16]);
+        let server_bytes = postcard::to_allocvec(&server_entry).unwrap();
+        let mesh_server_bytes = postcard::to_allocvec(&MeshMsg::Trust(server_entry)).unwrap();
+        let overflow_msg = sign_inbox_overflow(&srv, &topic);
+        let overflow_bytes = postcard::to_allocvec(&overflow_msg).unwrap();
+
+        assert!(postcard::from_bytes::<LegacyV8TrustEntry>(&server_bytes).is_err());
+        assert!(postcard::from_bytes::<LegacyV8MeshMsg>(&mesh_server_bytes).is_err());
+        assert!(postcard::from_bytes::<LegacyV8MeshMsg>(&overflow_bytes).is_err());
+
+        // Sanity: v8 still decodes v8 frames.
+        let bound_bytes = postcard::to_allocvec(&MeshMsg::Trust(founder.bound_genesis(&topic, None))).unwrap();
+        assert!(postcard::from_bytes::<LegacyV8MeshMsg>(&bound_bytes).is_ok());
+
+        // Verify sign_inbox_overflow / verify_inbox_overflow authorization + board scoping.
+        let mut trust = TrustLog::new();
+        trust.set_board(BoardBinding::legacy(topic));
+        trust.apply(founder.genesis());
+        if let MeshMsg::InboxOverflow { by, sig } = overflow_msg {
+            assert!(!verify_inbox_overflow(&topic, &by, &sig, &trust), "unauthorized device rejected");
+            trust.apply(founder.grant(srv.id(), Role::Member, [3; 16]));
+            assert!(verify_inbox_overflow(&topic, &by, &sig, &trust), "authorized member verifies");
+            assert!(!verify_inbox_overflow(&[0x99; 32], &by, &sig, &trust), "wrong board rejected");
+            trust.apply(founder.revoke(srv.id(), [4; 16]));
+            assert!(!verify_inbox_overflow(&topic, &by, &sig, &trust), "revoked member rejected");
+        } else {
+            panic!("expected InboxOverflow");
+        }
+    }
+
     /// A peer answers each neighbor's `AuthCompleteRequest` at most once per
     /// `AUTH_COMPLETE_ANSWER_MS`, so a waiting browser that asks every
     /// `AUTH_COMPLETE_REQUEST_MS` always gets an answer.
@@ -4740,7 +4924,7 @@ mod tests {
 
     #[test]
     fn durable_record_layout_is_pinned() {
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
         let lww = DurablePath { path: "a".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
         let bytes = postcard::to_allocvec(&lww).unwrap();
         let mut expected = vec![1u8, 97, 1, 1];
