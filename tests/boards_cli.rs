@@ -1104,3 +1104,93 @@ fn status_shows_each_boards_link() {
     assert!(line("d").contains("— not running, last synced 3"), "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn legacy_v1_host_file_and_link_unchanged() {
+    use riftpipe::sync::mesh::{
+        decode_ticket, drop_auth_mark, load_or_create_device, load_or_create_host, raise_auth_mark,
+        read_host, set_delegated, HOST_FILE, HOST_FILE_V2,
+    };
+    use riftpipe::sync::tree::TreePeer;
+    use riftpipe_core::crypto::BoardSecret;
+    use riftpipe_core::identity::{BoardBinding, DeviceKey};
+
+    let base = temp_dir("legacy-v1");
+    let dv1 = base.join("v1");
+    let dv2 = base.join("v2");
+    std::fs::create_dir_all(&dv1).unwrap();
+    std::fs::create_dir_all(&dv2).unwrap();
+
+    let sk = iroh::SecretKey::generate();
+    let secret = [0x42u8; 32];
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    std::fs::write(dv1.join(HOST_FILE), format!("{}\n{}\n", hex(&sk.to_bytes()), hex(&secret))).unwrap();
+
+    let h = load_or_create_host(&dv1, false).unwrap();
+    assert_eq!(h.version, 1);
+    assert_eq!(h.board, BoardSecret::Legacy(secret));
+    assert!(!dv1.join(HOST_FILE_V2).exists(), "legacy dir stays on v1 host file");
+
+    let addr = iroh::EndpointAddr::new(h.secret_key().public());
+    let link = encode_ticket(&h.board, &addr, &[]);
+    assert!(!link.starts_with("t2."), "legacy v1 emits bare hex ticket: {link}");
+    let decoded = decode_ticket(&link).expect("v1 link decodes");
+    assert_eq!(decoded.board, BoardSecret::Legacy(secret));
+
+    let binding = BoardBinding::from_secret(&h.board);
+    assert_eq!(binding.creator, None);
+    let k1 = DeviceKey::from_seed(&[1u8; 32]);
+    let k2 = DeviceKey::from_seed(&[2u8; 32]);
+
+    let mut reject_bound = TreePeer::new();
+    reject_bound.set_board(binding);
+    reject_bound.set_identity(DeviceKey::from_seed(&[2u8; 32]), true);
+    assert!(!reject_bound.add_trust(k2.bound_genesis(&binding.topic, None)));
+    assert_eq!(reject_bound.founder(), None, "legacy board rejects BoundGenesis");
+
+    let mut accept_genesis = TreePeer::new();
+    accept_genesis.set_board(binding);
+    accept_genesis.set_identity(DeviceKey::from_seed(&[1u8; 32]), true);
+    assert!(accept_genesis.add_trust(k1.genesis()));
+    assert_eq!(accept_genesis.founder(), Some(k1.id()), "legacy board accepts Genesis");
+
+    let h2 = load_or_create_host(&dv2, false).unwrap();
+    assert_eq!(h2.version, 2);
+    let creator_key = load_or_create_device(&dv2).unwrap();
+    let del = creator_key.delegate_claim(&h2.board.topic(), k2.id(), [9u8; 16]);
+    set_delegated(&dv2, Some(del.clone())).unwrap();
+    raise_auth_mark(&dv2, 42).unwrap();
+    let after_raise = read_host(&dv2).unwrap().unwrap();
+    assert_eq!(after_raise.auth_mark, 42);
+    assert_eq!(after_raise.delegated.as_ref(), Some(&del), "raise_auth_mark preserves delegated");
+    assert_eq!(drop_auth_mark(&dv2).unwrap(), 42);
+    let after_drop = read_host(&dv2).unwrap().unwrap();
+    assert_eq!(after_drop.auth_mark, 0);
+    assert_eq!(after_drop.delegated.as_ref(), Some(&del), "drop_auth_mark preserves delegated");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn malformed_t2_and_inv1_reject_without_signaling() {
+    let base = temp_dir("malformed-ticket");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let sig_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    for (idx, bad) in ["t2.bad", "inv1.bad"].iter().enumerate() {
+        let d = base.join(format!("peer-{idx}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+            .args(["connect", bad, d.to_str().unwrap(), "--signal", &sig_url])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad} must exit non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("invalid or unsupported board ticket"), "{bad} stderr: {stderr}");
+        let err = listener.accept().expect_err("must never dial --signal on malformed prefixed ticket");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

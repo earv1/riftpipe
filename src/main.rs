@@ -266,6 +266,63 @@ async fn main() {
                 _ => eprintln!("usage: riftpipe {verb} <dir|board> <device-id>   # applied by the running `connect … --restricted` admin peer on <dir>"),
             }
         }
+        "delegate-claim" => {
+            let mut force = false;
+            let mut pos = Vec::new();
+            for a in &args[2..] {
+                if a == "--force" {
+                    force = true;
+                } else if a.starts_with('-') {
+                    eprintln!("[riftpipe] delegate-claim: unknown flag {a}");
+                    std::process::exit(2);
+                } else {
+                    pos.push(a.as_str());
+                }
+            }
+            let [dir, id] = pos.as_slice() else {
+                eprintln!("usage: riftpipe delegate-claim <dir|board> <device-id> [--force]");
+                std::process::exit(2);
+            };
+            let Some(target) = hex_to_32(id) else {
+                eprintln!("[riftpipe] delegate-claim: invalid device-id (expected 64 hex chars)");
+                std::process::exit(2);
+            };
+            let path = riftpipe::boards::list::resolve_dir(dir);
+            match riftpipe::sync::mesh::delegate_claim_dir(&path, target, force) {
+                Ok(token) => println!("{token}"),
+                Err(e) => {
+                    eprintln!("[riftpipe] delegate-claim: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "claim" => {
+            let mut force = false;
+            let mut pos = Vec::new();
+            for a in &args[2..] {
+                if a == "--force" {
+                    force = true;
+                } else if a.starts_with('-') {
+                    eprintln!("[riftpipe] claim: unknown flag {a}");
+                    std::process::exit(2);
+                } else {
+                    pos.push(a.as_str());
+                }
+            }
+            let [dir] = pos.as_slice() else {
+                eprintln!("usage: riftpipe claim <dir|board> [--force]");
+                std::process::exit(2);
+            };
+            let path = riftpipe::boards::list::resolve_dir(dir);
+            match riftpipe::sync::mesh::claim_dir(&path, force) {
+                Ok(true) => println!("queued claim for the running peer on {}", path.display()),
+                Ok(false) => println!("claimed board in {}", path.display()),
+                Err(e) => {
+                    eprintln!("[riftpipe] claim: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         // Read-only views of a running restricted peer's auth state, written to
         // <dir>/.riftpipe-auth.json by the mesh loop (`riftpipe::sync::control`).
         "requests" | "members" => {
@@ -437,6 +494,7 @@ async fn main() {
             };
             if let Err(e) = res {
                 eprintln!("[riftpipe] connect failed: {e}");
+                std::process::exit(1);
             }
         }
         "serve" => {
@@ -545,6 +603,8 @@ async fn main() {
             eprintln!("  riftpipe approve <dir> <device-id|safety-code>  # grant a pending join request, by id or safety code");
             eprintln!("  riftpipe members <dir> [--json]      # list a running restricted board's authorized devices");
             eprintln!("  riftpipe access <dir> [restricted|viewer|editor]  # show or change a running board's general access (Admin; restricted rotates the read key)");
+            eprintln!("  riftpipe delegate-claim <dir> <device-id> [--force]  # issue a one-time creator delegation token (d1.…) for a peer to claim the board");
+            eprintln!("  riftpipe claim <dir> [--force]      # claim a creator-bound board as its creator (--force cancels an unused delegation)");
             eprintln!("  riftpipe serve <dir> [--port 8080]  # static-host a folder + SSE change events at /events");
             eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
@@ -552,7 +612,7 @@ async fn main() {
             eprintln!("                                      # env RIFTPIPE_IROH_RELAY=<url>, RIFTPIPE_IROH_PKARR=<url>: every endpoint uses that iroh relay / that pkarr relay instead of n0's relays / n0's DNS");
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
-            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark>   # manage this device's board list and sync");
+            eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark|delegate-claim|claim>   # manage this device's board list and sync");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
             eprintln!("(text-crdt / rsync-file / wal-db / lww-record / image — PNG tile merge). See DESIGN.md §17.");

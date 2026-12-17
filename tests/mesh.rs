@@ -2355,3 +2355,310 @@ async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
     std::fs::remove_dir_all(&dh).ok();
     std::fs::remove_dir_all(&dj).ok();
 }
+
+/// Creator-bound claims stop an unclaimed or modified peer's stray genesis (forged
+/// `BoundGenesis` or legacy `Genesis`), even when a third peer hears B BEFORE the real creator A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creator_bound_stray_claim_rejected_on_third_peer() {
+    use riftpipe::sync::auth_store::{auth_path, load, Loaded};
+    use riftpipe::sync::tree::AuthRestore;
+    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::sync::MeshMsg;
+
+    let (da, dc) = (dir("cb-stray-a"), dir("cb-stray-c"));
+    let a_key = DeviceKey::from_seed(&[101u8; 32]);
+    let b_key = DeviceKey::from_seed(&[102u8; 32]);
+    let c_key = DeviceKey::from_seed(&[103u8; 32]);
+    let a_hex = hex(&a_key.id());
+    let b_hex = hex(&b_key.id());
+
+    let board = BoardSecret::generate_bound(a_key.id());
+    let topic = board.topic();
+    let binding = BoardBinding::from_secret(&board);
+
+    // Start third peer C first so it hears B before creator A ever joins.
+    let c_conn = MeshConn::join(board, None).await.expect("C join");
+    let c_addr = dialable_addr(&c_conn).await;
+    let (_tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (stop_c, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
+    let dc_task = dc.clone();
+    let c_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[103u8; 32]), true);
+        tokio::select! {
+            _ = riftpipe::sync::mesh::run(c_conn, &dc_task, &mut peer, &mut rx_c, false) => {}
+            _ = stop_c_rx => {}
+        }
+    });
+
+    // Non-creator B connects to C first and broadcasts BOTH forged BoundGenesis and legacy Genesis.
+    let b_conn = MeshConn::join(board, Some(c_addr.clone())).await.expect("B join");
+    wait_state(&dc, "C is initialized", |s| s["members"].is_array()).await;
+    tokio::time::timeout(BUDGET, async {
+        while read_sync_status(&dc).is_none_or(|st| st.peers < 1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("C sees B as a neighbor");
+    b_conn
+        .broadcast_for_test(&MeshMsg::Trust(b_key.bound_genesis(&topic, None)))
+        .await
+        .expect("B broadcasts forged BoundGenesis");
+    b_conn
+        .broadcast_for_test(&MeshMsg::Trust(b_key.genesis()))
+        .await
+        .expect("B broadcasts legacy Genesis");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let c_state = riftpipe::sync::control::read_state(&dc).expect("C auth state");
+    assert!(
+        c_state["members"].as_array().is_some_and(|m| m.is_empty()),
+        "C must reject B's forged BoundGenesis and legacy Genesis: {c_state}"
+    );
+    assert!(matches!(load(&auth_path(&dc, &topic), &topic, &c_key), Loaded::Absent));
+
+    // Now the real creator A arrives, grants C, and pushes a sealed file.
+    let (_tx_a, mut rx_a) = push_file(&da, "truth.bin", b"from real creator");
+    let da_task = da.clone();
+    let a_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_board(binding);
+        let grant = a_key.grant(c_key.id(), Role::Member, [1u8; 16]);
+        peer.set_identity(a_key, true);
+        let gen = peer.make_genesis(None).expect("BoundGenesis");
+        assert!(peer.add_trust(gen));
+        peer.add_trust(grant);
+        let _ = riftpipe::sync::mesh::join_and_run(board, c_addr, &da_task, &mut peer, &mut rx_a, false).await;
+    });
+
+    wait_for(&[dc.join("truth.bin")], "C accepts creator A's BoundGenesis and syncs").await;
+    let c_state = riftpipe::sync::control::read_state(&dc).expect("C updated auth state");
+    let members = c_state["members"].as_array().unwrap();
+    assert!(
+        members.iter().any(|m| m["device"] == a_hex.as_str() && m["founder"] == true),
+        "A is founder: {c_state}"
+    );
+    assert!(
+        !members.iter().any(|m| m["device"] == b_hex.as_str()),
+        "B stays excluded: {c_state}"
+    );
+
+    let _ = stop_c.send(());
+    let _ = c_task.await;
+    a_task.abort();
+    let _ = b_conn.endpoint().close().await;
+
+    // Verify C persists A as founder across restart.
+    let mut c_restarted = TreePeer::new();
+    c_restarted.set_board(binding);
+    c_restarted.set_identity(DeviceKey::from_seed(&[103u8; 32]), true);
+    assert!(matches!(c_restarted.restore_auth(&dc), AuthRestore::Restored { .. }));
+    assert_eq!(c_restarted.founder(), Some(DeviceKey::from_seed(&[101u8; 32]).id()));
+
+    for d in [&da, &dc] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// An open v2 CLI host delegates claim rights to peer B; B claims via `BoundGenesis { delegation }`,
+/// both third peer C and open host A accept B as founder, and A restores B on restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creator_bound_delegated_claim_accepted_and_persisted_on_open_host() {
+    use riftpipe::sync::auth_store::{auth_path, load, Loaded};
+    use riftpipe_core::identity::{ClaimDelegation, DeviceKey, TrustLog};
+
+    let (da, db, dc) = (dir("cb-del-a"), dir("cb-del-b"), dir("cb-del-c"));
+    let ticket_file = PathBuf::from(format!("{}.ticket", da.display()));
+    let _ = std::fs::remove_file(&ticket_file);
+    let logs = [cli_log("cb-del-a1"), cli_log("cb-del-a2")];
+
+    let host1 = spawn_cli(&["connect".as_ref(), "--accept".as_ref(), da.as_os_str()], &logs[0]);
+    wait_until("open v2 CLI host wrote ticket", POLL, || {
+        std::fs::read_to_string(&ticket_file).is_ok_and(|t| !t.trim().is_empty())
+            && riftpipe::sync::control::read_state(&da).is_some()
+    });
+    let ticket = std::fs::read_to_string(&ticket_file).unwrap().trim().to_string();
+    assert!(ticket.starts_with("t2."), "open v2 CLI host emits t2. ticket: {ticket}");
+    let decoded = riftpipe::sync::mesh::decode_ticket(&ticket).expect("decode ticket");
+    let board = decoded.board;
+    let topic = board.topic();
+    let binding = BoardBinding::from_secret(&board);
+    let a_addr = decoded.addr;
+
+    let b_key = DeviceKey::from_seed(&[112u8; 32]);
+    let b_id = b_key.id();
+    let b_hex = hex(&b_id);
+    let c_key = DeviceKey::from_seed(&[113u8; 32]);
+
+    let del_out = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["delegate-claim", da.to_str().unwrap(), &b_hex])
+        .output()
+        .expect("run delegate-claim");
+    assert!(
+        del_out.status.success(),
+        "delegate-claim failed: {}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+    let tok = String::from_utf8_lossy(&del_out.stdout).trim().to_string();
+    assert!(tok.starts_with("d1."), "expected d1. token: {tok}");
+    let delegation = ClaimDelegation::decode_token(&tok).expect("valid delegation token");
+
+    let (_tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (dc_task, a_addr_c) = (dc.clone(), a_addr.clone());
+    let c_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(c_key, true);
+        let _ = riftpipe::sync::mesh::join_and_run(board, a_addr_c, &dc_task, &mut peer, &mut rx_c, false).await;
+    });
+    wait_until("C connected to A", POLL, || read_sync_status(&dc).is_some_and(|st| st.peers >= 1));
+
+    let (_tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let db_task = db.clone();
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_board(binding);
+        peer.set_identity(b_key, true);
+        let gen = peer.make_genesis(Some(delegation)).expect("delegated BoundGenesis");
+        assert!(peer.add_trust(gen));
+        let _ = riftpipe::sync::mesh::join_and_run(board, a_addr, &db_task, &mut peer, &mut rx_b, false).await;
+    });
+
+    let is_founder_b = |s: &serde_json::Value| {
+        s["members"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|e| e["device"] == b_hex.as_str() && e["founder"] == true))
+    };
+    wait_state(&dc, "third peer C accepts B as founder", is_founder_b).await;
+    wait_state(&da, "open host A accepts B as founder", is_founder_b).await;
+
+    let a_dev = device_of(&da);
+    wait_until("host A persisted B's founder entry in auth.state", POLL, || {
+        let Loaded::Found(s) = load(&auth_path(&da, &topic), &topic, &a_dev) else {
+            return false;
+        };
+        let mut log = TrustLog::new();
+        log.set_board(binding);
+        for e in s.trust {
+            let _ = log.apply(e);
+        }
+        log.founder() == Some(b_id)
+    });
+
+    b_task.abort();
+    c_task.abort();
+    drop(host1);
+    wait_until("host 1 stopped cleanly", POLL, || !riftpipe::sync::control::peer_running(&da));
+
+    let _host2 = spawn_cli(&["connect".as_ref(), "--accept".as_ref(), da.as_os_str()], &logs[1]);
+    wait_state(&da, "restarted host A restores B as founder from auth.state", is_founder_b).await;
+
+    drop(_host2);
+    for d in [&da, &db, &dc] {
+        std::fs::remove_dir_all(d).ok();
+    }
+    let _ = std::fs::remove_file(&ticket_file);
+    for l in &logs {
+        std::fs::remove_file(l).ok();
+    }
+}
+
+/// Delegating to B then running `claim --force` cancels the unused delegation on creator host A,
+/// raises `auth_mark` in `.riftpipe-host.v2`, and ensures peer C rejects B's later delegated claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creator_bound_claim_force_cancels_unused_delegation() {
+    use riftpipe_core::identity::{ClaimDelegation, DeviceKey};
+    use riftpipe_core::sync::MeshMsg;
+
+    let (da, dc) = (dir("cb-force-a"), dir("cb-force-c"));
+    let ticket_file = PathBuf::from(format!("{}.ticket", da.display()));
+    let _ = std::fs::remove_file(&ticket_file);
+    let log_a = cli_log("cb-force-a");
+
+    let _host = spawn_cli(&["connect".as_ref(), "--accept".as_ref(), da.as_os_str()], &log_a);
+    wait_until("open v2 CLI host wrote ticket", POLL, || {
+        std::fs::read_to_string(&ticket_file).is_ok_and(|t| !t.trim().is_empty())
+            && riftpipe::sync::control::read_state(&da).is_some()
+    });
+    let ticket = std::fs::read_to_string(&ticket_file).unwrap().trim().to_string();
+    let decoded = riftpipe::sync::mesh::decode_ticket(&ticket).expect("decode ticket");
+    let board = decoded.board;
+    let topic = board.topic();
+    let a_addr = decoded.addr;
+    let a_id = device_of(&da).id();
+    let a_hex = hex(&a_id);
+
+    let b_key = DeviceKey::from_seed(&[122u8; 32]);
+    let b_hex = hex(&b_key.id());
+    let c_key = DeviceKey::from_seed(&[123u8; 32]);
+
+    let del_out = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["delegate-claim", da.to_str().unwrap(), &b_hex])
+        .output()
+        .expect("run delegate-claim");
+    assert!(del_out.status.success());
+    let tok = String::from_utf8_lossy(&del_out.stdout).trim().to_string();
+    let delegation = ClaimDelegation::decode_token(&tok).expect("d1 token");
+
+    let no_force = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["claim", da.to_str().unwrap()])
+        .output()
+        .expect("run claim without --force");
+    assert!(!no_force.status.success(), "claim without --force must refuse when delegation is active");
+
+    let forced = std::process::Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args(["claim", da.to_str().unwrap(), "--force"])
+        .output()
+        .expect("run claim --force");
+    assert!(
+        forced.status.success(),
+        "claim --force failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+
+    wait_until("auth_mark raised and delegated cleared in .riftpipe-host.v2", POLL, || {
+        riftpipe::sync::mesh::read_auth_mark(&da) > 0
+            && riftpipe::sync::mesh::read_host(&da).ok().flatten().is_some_and(|h| h.delegated.is_none())
+    });
+
+    let (_tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (dc_task, a_addr_c) = (dc.clone(), a_addr.clone());
+    let c_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_identity(c_key, true);
+        let _ = riftpipe::sync::mesh::join_and_run(board, a_addr_c, &dc_task, &mut peer, &mut rx_c, false).await;
+    });
+    let is_founder_a = |s: &serde_json::Value| {
+        s["members"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|e| e["device"] == a_hex.as_str() && e["founder"] == true))
+    };
+    wait_state(&dc, "third peer C accepts A as founder", is_founder_a).await;
+
+    let b_conn = MeshConn::join(board, Some(a_addr)).await.expect("B join");
+    b_conn
+        .broadcast_for_test(&MeshMsg::Trust(b_key.bound_genesis(&topic, Some(delegation))))
+        .await
+        .expect("B sends stale delegated BoundGenesis");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let c_state = riftpipe::sync::control::read_state(&dc).expect("C auth state");
+    assert!(is_founder_a(&c_state), "A stays founder: {c_state}");
+    assert!(
+        !c_state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["device"] == b_hex.as_str()),
+        "B's canceled delegated claim must be rejected: {c_state}"
+    );
+
+    c_task.abort();
+    let _ = b_conn.endpoint().close().await;
+    drop(_host);
+    for d in [&da, &dc] {
+        std::fs::remove_dir_all(d).ok();
+    }
+    let _ = std::fs::remove_file(&ticket_file);
+    std::fs::remove_file(&log_a).ok();
+}

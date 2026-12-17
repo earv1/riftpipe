@@ -282,6 +282,127 @@ pub fn drop_auth_mark(dir: &Path) -> std::io::Result<u64> {
     Ok(mark)
 }
 
+/// Update (or clear) the pending `delegated` field in `<dir>/.riftpipe-host.v2`, preserving
+/// signing key, board secret, and auth high-water mark.
+pub fn set_delegated(
+    dir: &Path,
+    delegation: Option<riftpipe_core::identity::ClaimDelegation>,
+) -> std::io::Result<()> {
+    let mut host = read_host(dir)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{}: no parseable host file", dir.display()),
+        )
+    })?;
+    if host.version != 2 && delegation.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "legacy v1 host does not support claim delegations",
+        ));
+    }
+    host.delegated = delegation;
+    write_host_verified(dir, &host)
+}
+
+fn read_creator_key(dir: &Path, creator: [u8; 32]) -> std::result::Result<riftpipe_core::identity::DeviceKey, String> {
+    let bytes = crate::secrets::read_secret_file(&dir.join(".device"))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{}: missing .device key", dir.display()))?;
+    let seed = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| parse_hex32(s.trim()))
+        .ok_or_else(|| format!("{}: invalid .device key", dir.display()))?;
+    let key = riftpipe_core::identity::DeviceKey::from_seed(&seed);
+    if key.id() != creator {
+        return Err(format!("{}: .device key does not match board creator", dir.display()));
+    }
+    Ok(key)
+}
+
+/// Issue (or idempotently reuse) a claim delegation for `target` on the creator-bound host `dir`.
+/// Returns the encoded `d1.` delegation token.
+pub fn delegate_claim_dir(dir: &Path, target: [u8; 32], force: bool) -> std::result::Result<String, String> {
+    let host = read_host(dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no host file in {}", dir.display()))?;
+    let Some(creator) = host.board.creator() else {
+        return Err("legacy v1 host does not support delegate-claim (only v2 creator-bound hosts)".to_string());
+    };
+    let key = read_creator_key(dir, creator)?;
+    let topic = host.board.topic();
+    let auth_p = crate::sync::auth_store::auth_path(dir, &topic);
+    if auth_p.exists() {
+        match crate::sync::auth_store::load(&auth_p, &topic, &key) {
+            crate::sync::auth_store::Loaded::Found(s) => {
+                let mut log = riftpipe_core::identity::TrustLog::new();
+                log.set_board(BoardBinding::from_secret(&host.board));
+                for e in s.trust {
+                    let _ = log.apply(e);
+                }
+                if log.founder().is_some() {
+                    return Err("board is already claimed".to_string());
+                }
+            }
+            crate::sync::auth_store::Loaded::Corrupt(why) => {
+                return Err(format!("existing auth.state could not be loaded: {why}"));
+            }
+            crate::sync::auth_store::Loaded::Absent => {}
+        }
+    }
+    let delegation = match &host.delegated {
+        Some(existing) if existing.delegate == target => existing.clone(),
+        Some(_) if !force => {
+            return Err("another device is already delegated to claim this board (pass --force to replace)".to_string());
+        }
+        _ => {
+            let d = key.delegate_claim(&topic, target, rand::random());
+            set_delegated(dir, Some(d.clone())).map_err(|e| e.to_string())?;
+            d
+        }
+    };
+    let token = delegation.encode_token();
+    if crate::sync::control::peer_running(dir) {
+        crate::sync::control::append(dir, "delegate-claim", &token).map_err(|e| e.to_string())?;
+    }
+    Ok(token)
+}
+
+/// Claim a creator-bound board (`BoundGenesis { delegation: None }`) as its creator.
+/// Returns `Ok(true)` if queued to a running peer, `Ok(false)` if claimed offline.
+pub fn claim_dir(dir: &Path, force: bool) -> std::result::Result<bool, String> {
+    let host = read_host(dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no host file in {}", dir.display()))?;
+    let Some(creator) = host.board.creator() else {
+        return Err("legacy v1 host does not support claim (use --restricted/--access)".to_string());
+    };
+    let key = read_creator_key(dir, creator)?;
+    if host.delegated.is_some() && !force {
+        return Err("an active claim delegation exists (pass --force to cancel it and claim)".to_string());
+    }
+    if crate::sync::control::peer_running(dir) {
+        let verb = if force { "claim-force" } else { "claim" };
+        crate::sync::control::append(dir, verb, "").map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    let _lock = crate::sync::control::lock_peer(dir)
+        .ok_or_else(|| format!("cannot lock {} (another peer may be starting)", dir.display()))?;
+    let mut peer = TreePeer::new();
+    peer.set_board(BoardBinding::from_secret(&host.board));
+    peer.set_identity(key, false);
+    if let AuthRestore::Rejected(why) = peer.restore_auth(dir) {
+        return Err(format!("existing auth.state rejected: {why}"));
+    }
+    if peer.founder().is_some() {
+        return Err("board is already claimed".to_string());
+    }
+    if peer.claim_self(dir).is_empty() {
+        return Err("failed to claim board".to_string());
+    }
+    set_delegated(dir, None).map_err(|e| e.to_string())?;
+    Ok(false)
+}
+
 /// Write `contents` to `path` so it is NEVER readable by others, not even
 /// briefly: a fresh tmp file created with mode 0600 (unix), then renamed over
 /// `path` (which replaces any looser-permissioned file there). The parent dir is
@@ -622,6 +743,14 @@ impl MeshConn {
     #[doc(hidden)]
     pub fn receive_blackout(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.blackout.clone()
+    }
+
+    /// Test hook: broadcast an arbitrary `MeshMsg` (e.g. a forged claim) over the sealed swarm.
+    #[doc(hidden)]
+    pub async fn broadcast_for_test(&self, msg: &MeshMsg) -> Result<()> {
+        let plain = postcard::to_allocvec(msg).map_err(anyerr)?;
+        let sealed = self.cipher.seal(&plain);
+        self.sender.broadcast(bytes::Bytes::from(sealed)).await.map_err(anyerr)
     }
 }
 
@@ -983,6 +1112,16 @@ pub async fn run(
     let mut pending_controls = VecDeque::new();
     let mut control_tick = interval(Duration::from_secs(1));
     control_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut active_delegation: Option<(riftpipe_core::identity::ClaimDelegation, std::time::Instant)> =
+        if bootstrap.is_none() && peer.founder().is_none() {
+            read_host(dir)
+                .ok()
+                .flatten()
+                .and_then(|h| h.delegated)
+                .map(|d| (d, std::time::Instant::now()))
+        } else {
+            None
+        };
 
     // A keyless restricted peer re-announces its join request: an Admin who
     // comes online later, or who isn't a direct neighbor, still sees it.
@@ -1093,6 +1232,33 @@ pub async fn run(
                         crate::sync::control::Command::Grant(id) => peer.grant_device(id, dir),
                         crate::sync::control::Command::Approve(id) => peer.approve_request(id, dir),
                         crate::sync::control::Command::Access(m) => peer.set_access(m, dir),
+                        crate::sync::control::Command::DelegateClaim(d) => {
+                            if bootstrap.is_none() && peer.founder().is_none() {
+                                let msg = MeshMsg::ClaimDelegation(d.clone());
+                                active_delegation = Some((d, std::time::Instant::now()));
+                                vec![msg]
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        crate::sync::control::Command::Claim { force } => {
+                            if bootstrap.is_some() {
+                                eprintln!("[auth] claim ignored: only the board host can claim");
+                                Vec::new()
+                            } else if active_delegation.is_some() && !force {
+                                eprintln!("[auth] claim refused: active claim delegation exists (use --force to cancel)");
+                                Vec::new()
+                            } else {
+                                let msgs = peer.claim_self(dir);
+                                if !msgs.is_empty() {
+                                    active_delegation = None;
+                                    if let Err(e) = set_delegated(dir, None) {
+                                        eprintln!("[auth] clearing delegation in {} failed: {e}", dir.display());
+                                    }
+                                }
+                                msgs
+                            }
+                        }
                     };
                     for m in &msgs {
                         out.swarm(m);
@@ -1200,6 +1366,8 @@ pub async fn run(
                             MeshMsg::Chunk { .. } => {}
                             // Only a link-joined browser acts on it (its claim wait).
                             MeshMsg::AuthComplete { .. } => {}
+                            // ClaimDelegation broadcasts are acted on by link-joined browsers; native joiners ignore them.
+                            MeshMsg::ClaimDelegation(_) => {}
                             // A waiting browser lost our AuthComplete: say it again, as to a new neighbor.
                             MeshMsg::AuthCompleteRequest => {
                                 if m.scope.is_direct() && auth_complete_answers.due(from, now_ms()) {
@@ -1225,6 +1393,9 @@ pub async fn run(
                                     sync.set_blocked(peer.write_block());
                                     sync.save();
                                 }
+                                if peer.founder().is_some() {
+                                    active_delegation = None;
+                                }
                                 // Only a Hello straight from its sender says how that
                                 // neighbor compares to us: a relayed (swarm) one names
                                 // the relayer in `delivered_from`.
@@ -1241,6 +1412,15 @@ pub async fn run(
                         eprintln!("[mesh] neighbor up: {id}");
                         for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, bootstrap.is_none()) {
                             out.push(scope, key, &m);
+                        }
+                        if peer.founder().is_some() {
+                            active_delegation = None;
+                        } else if bootstrap.is_none() {
+                            if let Some((d, since)) = &active_delegation {
+                                if since.elapsed() < Duration::from_secs(86_400) {
+                                    out.push(Scope::Swarm, None, &MeshMsg::ClaimDelegation(d.clone()));
+                                }
+                            }
                         }
                         ae.on_neighbor_up(ae_now(), *id.as_bytes());
                         let list: Vec<[u8; 32]> =

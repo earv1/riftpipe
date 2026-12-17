@@ -1161,6 +1161,26 @@ impl TreePeer {
         self.retry_revokes(dir)
     }
 
+    /// Claim an unclaimed board as its creator (`claim` / `claim --force`): signs
+    /// `BoundGenesis { delegation: None }` (or legacy `Genesis`), enables high-water
+    /// auth-mark tracking, mints epoch 1, and persists `auth.state` + `auth_mark`.
+    pub fn claim_self(&mut self, dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked || self.trust.founder().is_some() {
+            return Vec::new();
+        }
+        let Some(genesis) = self.make_genesis(None) else {
+            return Vec::new();
+        };
+        if !self.add_trust(genesis.clone()) {
+            return Vec::new();
+        }
+        self.track_auth_mark();
+        let mut out = vec![MeshMsg::Trust(genesis)];
+        out.extend(self.startup());
+        self.save_auth(dir);
+        out
+    }
+
     /// Hold the directory lock across auth restore, startup actions and the mesh loop.
     pub fn lock_mesh_tree(&mut self, dir: &Path) -> std::io::Result<()> {
         if self.mesh_lock.is_none() {

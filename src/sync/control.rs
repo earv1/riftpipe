@@ -86,6 +86,10 @@ pub enum Command {
     Approve([u8; 32]),
     /// Move the general-access dial (`access <restricted|viewer|editor>`).
     Access(AccessMode),
+    /// Creator-signed delegation to broadcast for claiming (`delegate-claim <d1.…>`).
+    DelegateClaim(riftpipe_core::identity::ClaimDelegation),
+    /// Creator claims the board itself (`claim` or `claim-force`).
+    Claim { force: bool },
 }
 
 /// Parse 64 hex chars into a 32-byte array.
@@ -101,17 +105,27 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// `revoke <64 hex>` | `grant <64 hex>` | `approve <64 hex>` |
-/// `access <restricted|viewer|editor>` (surrounding whitespace ok).
+/// `access <restricted|viewer|editor>` | `delegate-claim <d1.…>` | `claim` | `claim-force`
+/// (surrounding whitespace ok).
 pub fn parse_line(line: &str) -> Option<Command> {
     let line = line.trim();
     let mut parts = line.split_whitespace();
     let verb = parts.next()?;
-    let arg = parts.next()?;
+    let Some(arg) = parts.next() else {
+        return match verb {
+            "claim" => Some(Command::Claim { force: false }),
+            "claim-force" => Some(Command::Claim { force: true }),
+            _ => None,
+        };
+    };
     if parts.next().is_some() {
         return None;
     }
     if verb == "access" {
         return AccessMode::parse(arg).map(Command::Access);
+    }
+    if verb == "delegate-claim" {
+        return riftpipe_core::identity::ClaimDelegation::decode_token(arg).map(Command::DelegateClaim);
     }
     let id = hex32(arg)?;
     match verb {
@@ -363,6 +377,20 @@ mod tests {
         assert_eq!(parse_line("access bogus"), None);
         assert_eq!(parse_line("access"), None);
         assert_eq!(parse_line("access viewer x"), None);
+    }
+
+    #[test]
+    fn parse_line_accepts_delegate_claim_and_claim() {
+        use riftpipe_core::identity::{ClaimDelegation, DeviceKey};
+        let k = DeviceKey::from_seed(&[9u8; 32]);
+        let d: ClaimDelegation = k.delegate_claim(&[1u8; 32], k.id(), [2u8; 16]);
+        let tok = d.encode_token();
+        assert_eq!(parse_line(&format!("delegate-claim {tok}")), Some(Command::DelegateClaim(d)));
+        assert_eq!(parse_line("delegate-claim d1.bad"), None);
+        assert_eq!(parse_line("delegate-claim"), None);
+        assert_eq!(parse_line("claim"), Some(Command::Claim { force: false }));
+        assert_eq!(parse_line("  claim-force  "), Some(Command::Claim { force: true }));
+        assert_eq!(parse_line("claim extra"), None);
     }
 
     #[test]

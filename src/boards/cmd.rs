@@ -71,6 +71,7 @@ struct Flags {
     link_file: Option<String>,
     restricted: bool,
     json: bool,
+    force: bool,
 }
 
 enum ParseResult {
@@ -88,6 +89,8 @@ fn allowed_flags(verb: &str) -> &'static [&'static str] {
         "status" => &[],
         "alive" => &[],
         "reset-auth-mark" => &[],
+        "delegate-claim" => &["--force"],
+        "claim" => &["--force"],
         _ => &[],
     }
 }
@@ -100,7 +103,7 @@ fn parse_flags(args: &[String], verb: &str) -> ParseResult {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--restricted" | "--json" | "--name" | "--dir" | "--access" | "--as"
+            "--restricted" | "--json" | "--force" | "--name" | "--dir" | "--access" | "--as"
             | "--request-name" | "--web" | "--link-file" => {
                 if verb == "host" && a == "--restricted" {
                     return ParseResult::Err("use --access restricted".to_string());
@@ -108,10 +111,11 @@ fn parse_flags(args: &[String], verb: &str) -> ParseResult {
                 if !allowed.contains(&a) {
                     return ParseResult::Err(format!("{verb} does not take {a}"));
                 }
-                if matches!(a, "--restricted" | "--json") {
+                if matches!(a, "--restricted" | "--json" | "--force") {
                     match a {
                         "--restricted" => flags.restricted = true,
                         "--json" => flags.json = true,
+                        "--force" => flags.force = true,
                         _ => unreachable!(),
                     }
                 } else {
@@ -159,6 +163,8 @@ fn print_usage() {
     eprintln!("                                                        running; silent, for liveness probes");
     eprintln!("  reset-auth-mark <slug>                                drop a stopped host's auth mark, to resume a restored");
     eprintln!("                                                        older trust log");
+    eprintln!("  delegate-claim <slug> <device-id> [--force]         issue a claim delegation token (d1.…) for a peer");
+    eprintln!("  claim <slug> [--force]                                claim a creator-bound board as its creator");
 }
 
 fn strip_trailing_slashes(p: PathBuf) -> PathBuf {
@@ -865,6 +871,84 @@ fn cmd_reset_auth_mark(flags: Flags, pos: Vec<String>) -> i32 {
         }
     }
 }
+fn parse_device_id(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn lookup_board_entry(slug: &str) -> Result<BoardEntry, i32> {
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return Err(1);
+        }
+    };
+    let Some(entry) = list.get(slug).cloned() else {
+        eprintln!("no board “{slug}” on this device");
+        return Err(1);
+    };
+    Ok(entry)
+}
+
+fn cmd_delegate_claim(flags: Flags, pos: Vec<String>) -> i32 {
+    let [slug, id] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    let Some(target) = parse_device_id(id) else {
+        eprintln!("[riftpipe] boards: invalid device-id (expected 64 hex chars)");
+        return 2;
+    };
+    let Ok(entry) = lookup_board_entry(slug) else { return 1 };
+    if entry.role != Role::Host {
+        eprintln!("“{slug}” is a joined board — only the host creator can delegate claims");
+        return 1;
+    }
+    match crate::sync::mesh::delegate_claim_dir(&entry.dir, target, flags.force) {
+        Ok(token) => {
+            println!("{token}");
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_claim(flags: Flags, pos: Vec<String>) -> i32 {
+    let [slug] = pos.as_slice() else {
+        print_usage();
+        return 2;
+    };
+    let Ok(entry) = lookup_board_entry(slug) else { return 1 };
+    if entry.role != Role::Host {
+        eprintln!("“{slug}” is a joined board — only the host creator can claim");
+        return 1;
+    }
+    match crate::sync::mesh::claim_dir(&entry.dir, flags.force) {
+        Ok(true) => {
+            println!("queued claim for “{slug}”");
+            0
+        }
+        Ok(false) => {
+            println!("claimed board “{slug}”");
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            1
+        }
+    }
+}
+
 
 /// Dispatch `riftpipe boards <verb> …` (`args[0]` = binary, `args[1]` = "boards").
 pub fn run(args: &[String]) -> i32 {
@@ -872,7 +956,7 @@ pub fn run(args: &[String]) -> i32 {
         print_usage();
         return 2;
     };
-    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status" | "alive" | "reset-auth-mark") {
+    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status" | "alive" | "reset-auth-mark" | "delegate-claim" | "claim") {
         print_usage();
         return 2;
     }
@@ -893,6 +977,8 @@ pub fn run(args: &[String]) -> i32 {
         "status" => cmd_status(flags, pos),
         "alive" => cmd_alive(pos),
         "reset-auth-mark" => cmd_reset_auth_mark(flags, pos),
+        "delegate-claim" => cmd_delegate_claim(flags, pos),
+        "claim" => cmd_claim(flags, pos),
         _ => unreachable!(),
     }
 }
