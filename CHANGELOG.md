@@ -6,6 +6,16 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+### Added
+- Browser perf spans `opfs:recovery-text-paths` and `opfs:clear-record-temps`, and `opfs:known-record-hit` (a
+  zero-length span counting the publication check's known-record answers) (riftpipe/tk_89ce1599).
+
+### Changed
+- Browser mesh under load (riftpipe/tk_89ce1599): a text check reads the path's text record and its text together
+  instead of one after the other. A recovery commit reads its record once, carrying it through every transition and
+  over from the check that planned it, instead of reading it again at each transition. Records still come from OPFS
+  on every check, never from this tab's known records. No wire or format change.
+
 ## [0.1.13] - 2026-12-17
 
 ### Added
