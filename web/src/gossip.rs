@@ -1088,6 +1088,8 @@ const SAVE_REVOKE_ERROR: &str = "Unable to save removal. Check browser storage a
 /// `MeshText::claim_waits_for_catch_up`).
 const CLAIM_SYNCING_ERROR: &str =
     "Board still syncing: a device that joined by a link can claim the board once it has caught up with the link's host or another member that has the board's full auth log.";
+const CLAIM_CREATOR_ONLY_ERROR: &str =
+    "Only the board's creator (or a delegated device) can claim this board.";
 
 fn storage_error(message: &str) -> JsValue { JsValue::from_str(message) }
 
@@ -3074,8 +3076,13 @@ async fn active_trust(session: Weak<()>, action: TrustAction) -> Result<bool, Js
 /// Take a local trust action on the session's lane. A claim on a board this session joined by a
 /// link is refused with [`CLAIM_SYNCING_ERROR`] until it has caught up (see `CatchUpSource`).
 async fn lane_trust(text: Rc<MeshText>, action: TrustAction) -> Result<bool, JsValue> {
-    if matches!(action, TrustAction::Claim | TrustAction::ClaimPasskey(_)) && text.claim_waits_for_catch_up() {
-        return Err(JsValue::from_str(CLAIM_SYNCING_ERROR));
+    if matches!(action, TrustAction::Claim | TrustAction::ClaimPasskey(_)) {
+        if text.claim_creator_blocked() {
+            return Err(JsValue::from_str(CLAIM_CREATOR_ONLY_ERROR));
+        }
+        if text.claim_waits_for_catch_up() {
+            return Err(JsValue::from_str(CLAIM_SYNCING_ERROR));
+        }
     }
     let public_error = if matches!(action, TrustAction::Revoke(_)) { SAVE_REVOKE_ERROR } else { SAVE_AUTH_ERROR };
     text.process(action, None, None, Publish::None).await.map(|(ok, _)| ok).map_err(|e| {
@@ -3095,9 +3102,27 @@ pub(crate) async fn active_lock() -> Result<bool, JsValue> {
 
 /// `Err(`[`CLAIM_SYNCING_ERROR`]`)` while a claim on the active board must wait for the link's
 /// host — checked before a passkey claim prompts for a passkey.
-pub(crate) fn active_claim_ready() -> Result<(), JsValue> {
-    let waits = GOSSIP.with(|c| c.borrow().as_ref().is_some_and(|bs| bs.text.claim_waits_for_catch_up()));
-    if waits { Err(JsValue::from_str(CLAIM_SYNCING_ERROR)) } else { Ok(()) }
+pub(crate) fn active_claim_ready() -> Result<bool, JsValue> {
+    GOSSIP.with(|c| {
+        let guard = c.borrow();
+        let Some(bs) = guard.as_ref() else {
+            return Ok(false);
+        };
+        let (locked, is_admin, creator_blocked) = {
+            let a = bs.auth.borrow();
+            (a.locked(), a.is_admin(), a.binding.creator.is_some() && !a.can_claim())
+        };
+        if locked {
+            return Ok(is_admin);
+        }
+        if creator_blocked {
+            return Err(JsValue::from_str(CLAIM_CREATOR_ONLY_ERROR));
+        }
+        if bs.text.claim_waits_for_catch_up() {
+            return Err(JsValue::from_str(CLAIM_SYNCING_ERROR));
+        }
+        Ok(true)
+    })
 }
 
 pub(crate) async fn active_grant(device: [u8; 32]) -> Result<bool, JsValue> {

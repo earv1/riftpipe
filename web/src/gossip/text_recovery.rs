@@ -664,7 +664,19 @@ impl MeshText {
     /// full auth log (its auth log comes ahead of its Hello; see `CatchUpSource`). A claim made
     /// now would fork this device off a board another device may have claimed.
     pub(super) fn claim_waits_for_catch_up(&self) -> bool {
-        self.joined && !self.caught_up() && !self.au.borrow().locked()
+        let a = self.au.borrow();
+        if a.locked() {
+            return false;
+        }
+        if a.binding.creator.is_some() && a.can_claim() {
+            return false; // creator or verified delegate bypasses catch-up wait
+        }
+        self.joined && !self.caught_up()
+    }
+
+    pub(super) fn claim_creator_blocked(&self) -> bool {
+        let a = self.au.borrow();
+        !a.locked() && a.binding.creator.is_some() && !a.can_claim()
     }
 
     /// This session holds the board's full auth log: it hosts the board, or it caught up with a
