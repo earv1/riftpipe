@@ -422,6 +422,28 @@ mod tests {
             Some(expected.as_str())
         );
         assert_eq!(link_topic("not-a-ticket".into()), None);
+
+        let creator = [0x42; 32];
+        let bound = riftpipe_core::crypto::BoardSecret::CreatorBound { nonce: secret, creator };
+        let bound_ticket = crate::iroh_link::ticket_of(&bound, &addr, &[]);
+        assert!(bound_ticket.starts_with("t2."));
+        let bound_expected = hex32(&bound.topic());
+        assert_eq!(
+            link_topic(bound_ticket.clone()).as_deref(),
+            Some(bound_expected.as_str())
+        );
+        assert_eq!(
+            link_topic(format!("https://example.test/#{bound_ticket}")).as_deref(),
+            Some(bound_expected.as_str())
+        );
+        assert_ne!(bound.topic(), board.topic());
+        let trailing_ticket = riftpipe_core::ticket::encode_v2(&riftpipe_core::ticket::TicketV2 {
+            board: bound,
+            host: [postcard::to_allocvec(&addr).unwrap(), vec![0x01]].concat(),
+            exts: vec![],
+        })
+        .unwrap();
+        assert!(crate::iroh_link::parse_ticket(&trailing_ticket).is_err());
     }
 
     #[wasm_bindgen_test]

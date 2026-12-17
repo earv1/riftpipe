@@ -1620,4 +1620,51 @@ mod tests {
         assert!(syncer.is_tombstoned("p/gone.json"), "the unsent delete is a tombstone");
         assert!(ships_delete, "the catch-up ships the unsent delete");
     }
+
+    #[wasm_bindgen_test]
+    async fn iroh_connect_rejects_malformed_ticket_and_guards_is_host() {
+        use crate::iroh_link::DecodedTicket;
+        use riftpipe_core::crypto::{generate_secret, BoardSecret};
+
+        let prior = crate::secrets::get(BOARD_SECRET_KEY);
+        assert!(
+            iroh_connect("t2.not-valid".into(), js_sys::Function::new_no_args(""))
+                .await
+                .is_err()
+        );
+
+        let my_id = load_or_create_secret_key().public();
+        let my_device_id = load_or_create_device().id();
+        let own_board = BoardSecret::generate_bound(my_device_id);
+        persist_board_secret(&own_board);
+
+        let addr = iroh::EndpointAddr::from_parts(my_id, []);
+        let foreign = DecodedTicket {
+            board: BoardSecret::generate_bound([0x99; 32]),
+            addr: addr.clone(),
+            exts: vec![],
+        };
+        assert!(!ticket_is_host(Some(&foreign), my_id, my_device_id));
+
+        let own = DecodedTicket {
+            board: own_board,
+            addr: addr.clone(),
+            exts: vec![],
+        };
+        assert!(ticket_is_host(Some(&own), my_id, my_device_id));
+
+        let legacy = DecodedTicket {
+            board: BoardSecret::Legacy(generate_secret()),
+            addr,
+            exts: vec![],
+        };
+        assert!(ticket_is_host(Some(&legacy), my_id, my_device_id));
+        assert!(ticket_is_host(None, my_id, my_device_id));
+        assert_eq!(persisted_board_secret(), Some(own_board));
+
+        match prior {
+            Some(v) => crate::secrets::set(BOARD_SECRET_KEY, &v),
+            None => crate::secrets::remove(BOARD_SECRET_KEY),
+        }
+    }
 }
