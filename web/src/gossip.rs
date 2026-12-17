@@ -1345,7 +1345,8 @@ struct LateLease {
 
 impl LateLease {
     fn start(topic: [u8; 32], held: Rc<std::cell::Cell<bool>>) -> (Self, impl std::future::Future<Output = Option<LateLockGrant>>) {
-        let name = format!("riftpipe-late-{}", hex32(&topic));
+        let v2_name = crate::recovery::v2_lock_name(&topic);
+        let late_name = crate::recovery::late_lock_name(&topic);
         let abort = web_sys::AbortController::new().ok();
         let signal = abort.as_ref().map(web_sys::AbortController::signal);
         let (release, released) = futures_channel::oneshot::channel();
@@ -1353,11 +1354,42 @@ impl LateLease {
             let held = held.clone();
             async move {
                 let signal = signal?;
+                let v2_release_tx = request_shared_v2_lock(&v2_name, &signal).await?;
                 let released = Rc::new(RefCell::new(Some(released)));
-                match request_late_lock(&name, true, &signal, held.clone(), released.clone()).await {
-                    Some(true) => Some(LateLockGrant::Free),
-                    Some(false) => request_late_lock(&name, false, &signal, held, released).await.filter(|got| *got).map(|_| LateLockGrant::AfterWait),
-                    None => None,
+                fn hold_v2_until(
+                    promise: js_sys::Promise,
+                    v2_release_tx: futures_channel::oneshot::Sender<()>,
+                ) {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                        drop(v2_release_tx);
+                    });
+                }
+                match request_late_lock(&late_name, true, &signal, held.clone(), released.clone()).await {
+                    (Some(true), Some(late_promise)) => {
+                        hold_v2_until(late_promise, v2_release_tx);
+                        Some(LateLockGrant::Free)
+                    }
+                    (Some(false), _) => {
+                        match request_late_lock(&late_name, false, &signal, held, released).await {
+                            (Some(true), Some(late_promise)) => {
+                                hold_v2_until(late_promise, v2_release_tx);
+                                Some(LateLockGrant::AfterWait)
+                            }
+                            (_, Some(late_promise)) => {
+                                let _ = wasm_bindgen_futures::JsFuture::from(late_promise).await;
+                                drop(v2_release_tx);
+                                None
+                            }
+                            (_, None) => None,
+                        }
+                    }
+                    (_, Some(late_promise)) => {
+                        let _ = wasm_bindgen_futures::JsFuture::from(late_promise).await;
+                        drop(v2_release_tx);
+                        None
+                    }
+                    (_, None) => None,
                 }
             }
         };
@@ -1376,13 +1408,10 @@ impl Drop for LateLease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LateLockGrant { Free, AfterWait }
 
-async fn request_late_lock(
+async fn request_shared_v2_lock(
     name: &str,
-    if_available: bool,
     signal: &web_sys::AbortSignal,
-    held: Rc<std::cell::Cell<bool>>,
-    released: Rc<RefCell<Option<futures_channel::oneshot::Receiver<()>>>>,
-) -> Option<bool> {
+) -> Option<futures_channel::oneshot::Sender<()>> {
     use futures_util::{future::{select, Either}, FutureExt};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::{future_to_promise, JsFuture};
@@ -1390,6 +1419,50 @@ async fn request_late_lock(
     let window = web_sys::window()?;
     let locks = js_sys::Reflect::get(&window.navigator(), &"locks".into()).ok()?;
     let request = js_sys::Reflect::get(&locks, &"request".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+    let (grant_tx, grant_rx) = futures_channel::oneshot::channel::<Option<futures_channel::oneshot::Sender<()>>>();
+    let (release_tx, release_rx) = futures_channel::oneshot::channel::<()>();
+    let granted = wasm_bindgen::closure::Closure::once({
+        let signal = signal.clone();
+        move |lock: JsValue| -> js_sys::Promise {
+            if lock.is_null() || lock.is_undefined() || signal.aborted() {
+                let _ = grant_tx.send(None);
+                return js_sys::Promise::resolve(&JsValue::UNDEFINED);
+            }
+            if grant_tx.send(Some(release_tx)).is_err() {
+                return js_sys::Promise::resolve(&JsValue::UNDEFINED);
+            }
+            future_to_promise(async move {
+                let _ = release_rx.await;
+                Ok(JsValue::UNDEFINED)
+            })
+        }
+    });
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"mode".into(), &"shared".into()).ok()?;
+    js_sys::Reflect::set(&options, &"signal".into(), signal).ok()?;
+    let request = request.call3(&locks, &name.into(), &options, granted.as_ref()).ok()?;
+    match select(grant_rx, JsFuture::from(js_sys::Promise::resolve(&request))).await {
+        Either::Left((grant, _)) => grant.ok().flatten(),
+        Either::Right((_, grant)) => grant.now_or_never().and_then(Result::ok).flatten(),
+    }
+}
+
+async fn request_late_lock(
+    name: &str,
+    if_available: bool,
+    signal: &web_sys::AbortSignal,
+    held: Rc<std::cell::Cell<bool>>,
+    released: Rc<RefCell<Option<futures_channel::oneshot::Receiver<()>>>>,
+) -> (Option<bool>, Option<js_sys::Promise>) {
+    use futures_util::{future::{select, Either}, FutureExt};
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::{future_to_promise, JsFuture};
+    if signal.aborted() { return (None, None); }
+    let Some(window) = web_sys::window() else { return (None, None); };
+    let Ok(locks) = js_sys::Reflect::get(&window.navigator(), &"locks".into()) else { return (None, None); };
+    let Some(request) = js_sys::Reflect::get(&locks, &"request".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) else {
+        return (None, None);
+    };
     let (tx, rx) = futures_channel::oneshot::channel::<bool>();
     let granted = wasm_bindgen::closure::Closure::once({
         let signal = signal.clone();
@@ -1413,18 +1486,24 @@ async fn request_late_lock(
     });
     let options = js_sys::Object::new();
     if if_available {
-        js_sys::Reflect::set(&options, &"ifAvailable".into(), &true.into()).ok()?;
-    } else {
-        js_sys::Reflect::set(&options, &"signal".into(), signal).ok()?;
+        if js_sys::Reflect::set(&options, &"ifAvailable".into(), &true.into()).is_err() {
+            return (None, None);
+        }
+    } else if js_sys::Reflect::set(&options, &"signal".into(), signal).is_err() {
+        return (None, None);
     }
-    let request = request.call3(&locks, &name.into(), &options, granted.as_ref()).ok()?;
+    let Ok(request) = request.call3(&locks, &name.into(), &options, granted.as_ref()) else {
+        return (None, None);
+    };
+    let promise = js_sys::Promise::resolve(&request);
     #[cfg(test)]
     if !if_available { notify_late_lock(&LATE_LOCK_REQUESTED, name); }
     // Await rejection as well as the grant. An aborted pending request never calls its callback.
-    match select(rx, JsFuture::from(js_sys::Promise::resolve(&request))).await {
+    let grant = match select(rx, JsFuture::from(promise.clone())).await {
         Either::Left((grant, _)) => grant.ok(),
         Either::Right((_, grant)) => grant.now_or_never().and_then(Result::ok),
-    }
+    };
+    (grant, Some(promise))
 }
 
 #[cfg(test)]

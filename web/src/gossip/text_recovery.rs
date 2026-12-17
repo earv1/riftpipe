@@ -505,13 +505,22 @@ impl MeshText {
             .filter(|path| is_text_path(path))
     }
 
+    async fn current_record_token(&self, lock: &RecoveryLock) -> Result<Option<String>, JsValue> {
+        if recovery::older_build_present(&self.topic).await {
+            opfs::forget_known_records(&self.topic);
+            Ok(None)
+        } else {
+            lock.record_token().await
+        }
+    }
+
     async fn checked_publication_locked(
         &self,
         lock: &RecoveryLock,
     ) -> Result<BTreeSet<String>, JsValue> {
         let t = perf::start();
         let mut blocked = self.blocked_locked(lock).await?;
-        let token = lock.record_token().await?;
+        let token = self.current_record_token(lock).await?;
         for path in self.cached_text_paths() {
             self.check_cached_path(&path, token.as_deref(), &mut blocked).await;
         }
@@ -546,7 +555,7 @@ impl MeshText {
             SyncMsg::Hello { .. } => self.checked_publication_locked(lock).await,
             SyncMsg::Resync { path } if is_text_path(path) => {
                 let mut blocked = self.blocked_locked(lock).await?;
-                let token = lock.record_token().await?;
+                let token = self.current_record_token(lock).await?;
                 self.check_cached_path(path, token.as_deref(), &mut blocked).await;
                 Ok(blocked)
             }

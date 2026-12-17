@@ -34,6 +34,93 @@ fn lock_name(topic: &[u8; 32]) -> String {
     format!("{RECOVERY_MAGIC}-{}", board_key(topic))
 }
 
+pub(crate) fn late_lock_name(topic: &[u8; 32]) -> String {
+    format!("riftpipe-late-{}", board_key(topic))
+}
+
+pub(crate) fn v2_lock_name(topic: &[u8; 32]) -> String {
+    format!("riftpipe-v2-{}", board_key(topic))
+}
+
+/// Returns `true` if any tab holds or is queued for `topic`'s late or recovery lock without
+/// holding a shared `riftpipe-v2-<topic>` lock, or if `locks.query()` cannot be inspected
+/// (failing closed).
+pub(crate) async fn older_build_present(topic: &[u8; 32]) -> bool {
+    let Ok(locks) = navigator_locks() else {
+        return true;
+    };
+    older_build_present_in(&locks, topic).await
+}
+
+/// [`older_build_present`] against a provided `navigator.locks` handle.
+pub(crate) async fn older_build_present_in(locks: &JsValue, topic: &[u8; 32]) -> bool {
+    let Ok(query_val) = Reflect::get(locks, &"query".into()) else {
+        return true;
+    };
+    let Ok(query) = query_val.dyn_into::<Function>() else {
+        return true;
+    };
+    let Ok(promise) = query.call0(locks) else {
+        return true;
+    };
+    let Ok(snapshot) = JsFuture::from(Promise::resolve(&promise)).await else {
+        return true;
+    };
+    let (Ok(held_val), Ok(pending_val)) = (
+        Reflect::get(&snapshot, &"held".into()),
+        Reflect::get(&snapshot, &"pending".into()),
+    ) else {
+        return true;
+    };
+    if !js_sys::Array::is_array(&held_val) || !js_sys::Array::is_array(&pending_val) {
+        return true;
+    }
+    let held: js_sys::Array = held_val.unchecked_into();
+    let pending: js_sys::Array = pending_val.unchecked_into();
+    let v2 = v2_lock_name(topic);
+    let late = late_lock_name(topic);
+    let recovery = lock_name(topic);
+
+    let mut v2_clients = std::collections::HashSet::new();
+    for entry in held.iter() {
+        let name = Reflect::get(&entry, &"name".into())
+            .ok()
+            .and_then(|v| v.as_string());
+        let mode = Reflect::get(&entry, &"mode".into())
+            .ok()
+            .and_then(|v| v.as_string());
+        let client_id = Reflect::get(&entry, &"clientId".into())
+            .ok()
+            .and_then(|v| v.as_string());
+        if name.as_deref() == Some(v2.as_str()) && mode.as_deref() == Some("shared") {
+            if let Some(id) = client_id.filter(|id| !id.is_empty()) {
+                v2_clients.insert(id);
+            }
+        }
+    }
+
+    for entry in held.iter().chain(pending.iter()) {
+        let Ok(name_val) = Reflect::get(&entry, &"name".into()) else {
+            return true;
+        };
+        let Some(name) = name_val.as_string() else {
+            return true;
+        };
+        if name == late || name == recovery {
+            let Ok(client_val) = Reflect::get(&entry, &"clientId".into()) else {
+                return true;
+            };
+            let Some(client_id) = client_val.as_string().filter(|id| !id.is_empty()) else {
+                return true;
+            };
+            if !v2_clients.contains(&client_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) struct RecoveryLock {
     topic: [u8; 32],
     /// What this hold has already read from IndexedDB. Every write to the recovery store runs
@@ -99,20 +186,37 @@ where
     Fut: Future<Output = Result<T, JsValue>> + 'static,
 {
     let request: Function = Reflect::get(&locks, &"request".into())?.dyn_into()?;
+    let options = js_sys::Object::new();
+    Reflect::set(&options, &"mode".into(), &"shared".into())?;
     let result = Rc::new(RefCell::new(None));
-    let callback = Closure::once_into_js({
+    let v2_callback = Closure::once_into_js({
+        let locks = locks.clone();
+        let request = request.clone();
         let result = result.clone();
-        move |lock: JsValue| -> Promise {
+        move |v2_lock: JsValue| -> Promise {
             future_to_promise(async move {
-                if lock.is_null() || lock.is_undefined() {
-                    return Err(error("recovery lock was not granted"));
+                if v2_lock.is_null() || v2_lock.is_undefined() {
+                    return Err(error("v2 lock was not granted"));
                 }
-                result.replace(Some(f(RecoveryLock::new(topic)).await?));
+                let callback = Closure::once_into_js({
+                    let result = result.clone();
+                    move |lock: JsValue| -> Promise {
+                        future_to_promise(async move {
+                            if lock.is_null() || lock.is_undefined() {
+                                return Err(error("recovery lock was not granted"));
+                            }
+                            result.replace(Some(f(RecoveryLock::new(topic)).await?));
+                            Ok(JsValue::UNDEFINED)
+                        })
+                    }
+                });
+                let inner = request.call2(&locks, &lock_name(&topic).into(), &callback)?;
+                JsFuture::from(Promise::resolve(&inner)).await?;
                 Ok(JsValue::UNDEFINED)
             })
         }
     });
-    let promise = request.call2(&locks, &lock_name(&topic).into(), &callback)?;
+    let promise = request.call3(&locks, &v2_lock_name(&topic).into(), &options, &v2_callback)?;
     // A same-origin iframe may return a promise from a different JS realm.
     JsFuture::from(Promise::resolve(&promise)).await?;
     let value = result.borrow_mut().take();
