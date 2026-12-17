@@ -30,11 +30,9 @@
 //! chunks ([`seal_txt`] / [`open_txt`]) so it can ride a pkarr record's `_rp`
 //! TXT strings or an equivalent BitTorrent-DHT mutable item.
 
-use crate::crypto::MeshCipher;
+use crate::crypto::BoardSecret;
 use serde::{Deserialize, Serialize};
 
-/// blake3 context for the record's signing key: `blake3::derive_key(SIGNING_CONTEXT, secret)`.
-const SIGNING_CONTEXT: &str = "riftpipe board rendezvous key v1";
 /// DNS TXT record name the sealed chunks live under.
 pub const TXT_NAME: &str = "_rp";
 /// Wire version tag for [`Record`]'s postcard encoding (not `PROTOCOL_VERSION` —
@@ -119,11 +117,15 @@ pub const DEFAULT_PKARR_RELAYS: &[&str] = &["https://pkarr.pubky.app", "https://
 /// AEAD associated data bound into the sealed record (not encrypted, not transmitted).
 const AAD: &[u8] = b"riftpipe rendezvous record v1";
 
-/// The record's signing seed: `blake3::derive_key(SIGNING_CONTEXT, secret)`. Only
-/// link holders (who know the board secret) can derive this, so the record key
-/// never reveals — and is never derived from — any device's identity.
+/// The record's signing seed for `board`. Only link holders (who know the board secret)
+/// can derive this, so the record key never reveals — and is never derived from — any device's identity.
+pub fn signing_seed_for(board: &BoardSecret) -> [u8; 32] {
+    board.rendezvous_signing_seed()
+}
+
+/// Legacy v1 signing seed wrapper; invite channels still use a raw 32-byte secret.
 pub fn signing_seed(secret: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key(SIGNING_CONTEXT, secret)
+    signing_seed_for(&BoardSecret::Legacy(*secret))
 }
 
 /// First 8 bytes of `blake3::hash(bytes)`, read little-endian — a cheap content
@@ -205,12 +207,12 @@ impl std::fmt::Display for RecordTooLarge {
     }
 }
 
-/// Seal `record` under the rendezvous AEAD key and split it into DNS-TXT-safe
+/// Seal `record` under `board`'s rendezvous AEAD key and split it into DNS-TXT-safe
 /// chunks. The plaintext (`postcard((RECORD_VERSION, record))`) is zero-padded
 /// to [`PADDED_LEN`], dropping the oldest entries (from the end — `entries[0]`,
 /// the publisher, is kept) until it fits, so the sealed record is always
 /// exactly [`MAX_SEALED_LEN`] bytes: 4 chunks of at most [`TXT_CHUNK`] chars.
-pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Result<Vec<String>, RecordTooLarge> {
+pub fn seal_txt_for(board: &BoardSecret, record: &Record) -> Result<Vec<String>, RecordTooLarge> {
     let mut rec = record.clone();
     let mut plain = loop {
         let plain = postcard::to_allocvec(&(RECORD_VERSION, &rec)).map_err(|_| RecordTooLarge)?;
@@ -223,7 +225,7 @@ pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Result<Vec<String>, Recor
         rec.entries.pop();
     };
     plain.resize(PADDED_LEN, 0);
-    let sealed = MeshCipher::from_rendezvous(secret).seal_aad(&plain, AAD);
+    let sealed = board.rendezvous_cipher().seal_aad(&plain, AAD);
     let encoded = data_encoding::BASE64URL_NOPAD.encode(&sealed);
     let pieces: Vec<String> = encoded
         .as_bytes()
@@ -239,11 +241,16 @@ pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Result<Vec<String>, Recor
     Ok(pieces)
 }
 
-/// Inverse of [`seal_txt`]: chunks may arrive in any order (`Vec<String>` from
+/// Legacy v1 wrapper around [`seal_txt_for`]; invite channels still use a raw 32-byte secret.
+pub fn seal_txt(secret: &[u8; 32], record: &Record) -> Result<Vec<String>, RecordTooLarge> {
+    seal_txt_for(&BoardSecret::Legacy(*secret), record)
+}
+
+/// Inverse of [`seal_txt_for`]: chunks may arrive in any order (`Vec<String>` from
 /// DNS TXT records has no guaranteed order), so this sorts by the leading
 /// index digit and requires exactly `0..n` with no gap or duplicate before
 /// reassembling, decoding, opening, and version-checking.
-pub fn open_txt(secret: &[u8; 32], txt: &[String]) -> Option<Record> {
+pub fn open_txt_for(board: &BoardSecret, txt: &[String]) -> Option<Record> {
     let mut parts: Vec<(u8, &str)> = Vec::with_capacity(txt.len());
     for t in txt {
         let d = t.as_bytes().first().copied()?;
@@ -260,9 +267,14 @@ pub fn open_txt(secret: &[u8; 32], txt: &[String]) -> Option<Record> {
     }
     let encoded: String = parts.iter().map(|(_, s)| *s).collect();
     let sealed = data_encoding::BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
-    let plain = MeshCipher::from_rendezvous(secret).open_aad(&sealed, AAD)?;
+    let plain = board.rendezvous_cipher().open_aad(&sealed, AAD)?;
     let ((version, record), padding): ((u8, Record), &[u8]) = postcard::take_from_bytes(&plain).ok()?;
     (version == RECORD_VERSION && padding.iter().all(|&b| b == 0)).then_some(record)
+}
+
+/// Legacy v1 wrapper around [`open_txt_for`]; invite channels still use a raw 32-byte secret.
+pub fn open_txt(secret: &[u8; 32], txt: &[String]) -> Option<Record> {
+    open_txt_for(&BoardSecret::Legacy(*secret), txt)
 }
 
 /// The BEP-44 / pkarr signed message for a mutable item with sequence `seq`
@@ -602,6 +614,7 @@ pub fn resolve_reusable(resolved_at: u64, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::MeshCipher;
 
     #[test]
     fn signing_seed_is_deterministic_and_secret_dependent() {
@@ -1037,5 +1050,19 @@ mod tests {
                 "window starting at {start} ms had {count} resolves (cap {CHANNEL_RESOLVE_MAX_PER_MIN})"
             );
         }
+    }
+
+    #[test]
+    fn creator_bound_rendezvous_roundtrip_and_v1_isolation() {
+        let nonce = [0x33u8; 32];
+        let creator = [0x44u8; 32];
+        let bound = BoardSecret::CreatorBound { nonce, creator };
+        let rec = Record { entries: vec![Entry { id: [1u8; 32], addr: vec![2, 3, 4], seen_ms: 1234 }] };
+        let txt = seal_txt_for(&bound, &rec).expect("seal creator-bound record");
+        assert_eq!(open_txt_for(&bound, &txt), Some(rec));
+        let base = blake3::derive_key("riftpipe creator secret v1", &[nonce, creator].concat());
+        assert!(open_txt_for(&BoardSecret::Legacy(base), &txt).is_none());
+        assert!(open_txt(&base, &txt).is_none());
+        assert!(open_txt_for(&BoardSecret::CreatorBound { nonce, creator: [0x55u8; 32] }, &txt).is_none());
     }
 }
