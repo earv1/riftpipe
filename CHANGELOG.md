@@ -6,6 +6,22 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-17
+
+### Added
+- Browser perf spans `recovery:read-unlocked-hit` and `recovery:read-unlocked-fallback` (riftpipe/tk_fac7070c).
+
+### Changed
+- Lock-free app text reads (`riftpipe-web`, riftpipe/tk_fac7070c): `readFile`, `readFileBytes`, `readFileIn`, and
+  `readFileBytesIn` now bypass `RecoveryLock` via a double-checked `readonly` IndexedDB snapshot (`RecoveryState`,
+  `TextActivity` counter and 128-entry ring, `record_token`) around a single-attempt OPFS byte read when no recovery
+  intent or direct text writer is active on `path`.
+- All 6 intent-less OPFS text writers mark `TextActivity` under `RecoveryLock`, self-healing stale `in_flight` markers
+  on fallback.
+- Older-build gate (`riftpipe-v2-<topic>` shared lock held alongside `riftpipe-recovery-v2-<topic>` and before
+  `riftpipe-late-<topic>`) disables unlocked app reads and `KNOWN_RECORDS` whenever an older build tab holds or awaits
+  either lock, or `navigator.locks.query()` cannot be inspected. No wire or format change.
+
 ## [0.1.15] - 2026-12-17
 
 ### Changed
