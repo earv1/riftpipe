@@ -6,6 +6,29 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-17
+
+### Added
+- Creator-bound claims (`riftpipe-core`, `riftpipe`, `riftpipe-web`):
+  - `t2.` (`t2.<base64url>`) versioned board tickets (`TICKET_V2_PREFIX`) and `BoardSecret::CreatorBound { nonce, creator }`
+    with `v2` domain-separated KDFs (`TOPIC_V2_CONTEXT`, `AEAD_V2_CONTEXT`, `RENDEZVOUS_KEY_V2_CONTEXT`,
+    `RENDEZVOUS_AEAD_V2_CONTEXT`, `WAKE_KEY_V2_CONTEXT`, `HEAD_KEY_V2_CONTEXT`).
+  - `TrustEntry::BoundGenesis { founder, delegation, sig }` (appended at variant index 6) and `ClaimDelegation`
+    (`delegate`, `nonce`, `sig`, no expiry), encoded as offline `d1.<base64url>` tokens (`ClaimDelegation::decode_token`)
+    or broadcast via `MeshMsg::ClaimDelegation` (appended at variant index 11).
+  - `.riftpipe-host.v2` (`HOST_FILE_V2`) postcard-encoded host file storing the `version` and optional pending
+    `delegated: Option<ClaimDelegation>`.
+  - Native CLI commands `riftpipe delegate-claim <dir|board> <device-id> [--force]` (and `riftpipe boards delegate-claim`),
+    plus `riftpipe claim <dir|board> [--force]` (`claim-force` control command) to cancel an active unused delegation
+    and claim as creator.
+  - Browser wasm exports `acceptClaimDelegation(token)` (`d1.`) and `authState()` fields `canClaim`, `creator`, and
+    `delegated`.
+
+### Changed
+- `PROTOCOL_VERSION` bumped from `7` to `8` (`riftpipe-core`) for appended `TrustEntry::BoundGenesis` and
+  `MeshMsg::ClaimDelegation`; `v2` creator-bound boards use `t2.` tickets and `v2` KDF contexts so v7 peers do not
+  join them, while legacy v1 bare-hex boards remain compatible with v7 peers.
+
 ## [0.1.16] - 2026-12-17
 
 ### Added

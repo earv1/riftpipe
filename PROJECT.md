@@ -275,6 +275,12 @@ kanban board uses in the browser.
   are held, from `TreePeer::write_block`), written only on change and "stopped" at session end. riftboard prints
   one line on stderr after each write (`sync: connected …` / `saved here; not synced yet: <why>`), and
   `riftboard boards [--json]` and `riftpipe boards status` show each board's link. Plan: `maintainer/plans/plan-sync-state.md`.
+- **Creator-bound claims** (`v0.1.17`, `PROTOCOL_VERSION` 8, `docs/creator-bound-claims.md`):
+  new boards use `BoardSecret::CreatorBound { nonce, creator }`, `t2.` tickets, `v2` KDFs, and
+  `.riftpipe-host.v2`, restricting genesis claims (`TrustEntry::BoundGenesis`) to the creator
+  or a `ClaimDelegation` (`d1.` / `MeshMsg::ClaimDelegation`, `delegate-claim`, `claim --force`,
+  `acceptClaimDelegation`, `authState().canClaim`). Legacy v1 bare-hex boards remain compatible
+  with v7 peers.
 
 ## Planned (design docs)
 - **P2P kanban — files as the database** — *built*; the app's own roadmap is

@@ -1,6 +1,6 @@
 # Creator-bound claims
 
-**Status:** Design (card `tk_4ccb7365`, owner decision on `tk_b5b0eccc`: option 3). Security-reviewed with Gemini (`gemini-4-neon-medium`).
+**Status:** Shipped (v0.1.17) (card `tk_4ccb7365`, owner decision on `tk_b5b0eccc`: option 3). Security-reviewed with Gemini (`gemini-4-neon-medium`).
 
 ## Goal
 
