@@ -2662,3 +2662,299 @@ async fn creator_bound_claim_force_cancels_unused_delegation() {
     let _ = std::fs::remove_file(&ticket_file);
     std::fs::remove_file(&log_a).ok();
 }
+
+/// Simulated v7 peer interoperating with a v8 host on a legacy v1 board (`BoardSecret::Legacy`):
+/// (a) files sync cleanly both ways,
+/// (b) v8 `VersionMonitor` flags `theirs=7 ours=8`,
+/// (c) legacy `Genesis` claim from the v7 peer applies on v8 and both converge,
+/// (d) v8-only frames (`BoundGenesis`, `ClaimDelegation`) fail decoding cleanly under `LegacyV7MeshMsg`
+///     without breaking the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v7_peer_interops_on_legacy_board_and_skips_v8_frames() {
+    use futures_util::StreamExt;
+    use riftpipe::net::mesh_address_lookup::MeshAddressLookup;
+    use riftpipe::sync::mesh::{topic_of, write_host, HostFile};
+    use riftpipe_core::epoch::AccessMode;
+    use riftpipe_core::identity::{DeviceKey, Role, TrustLog};
+    use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
+    use riftpipe_core::sync::{MeshMsg, SyncMsg, VersionMonitor, PROTOCOL_VERSION};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(serde::Deserialize)]
+    enum LegacyV7TrustEntry {
+        #[allow(dead_code)]
+        Genesis { founder: [u8; 32], sig: Vec<u8> },
+        #[allow(dead_code)]
+        Grant { device: [u8; 32], role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+        #[allow(dead_code)]
+        Revoke { device: [u8; 32], by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+        #[allow(dead_code)]
+        Passkey { cred: PasskeyCredential, role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+        #[allow(dead_code)]
+        PasskeyLink { device: [u8; 32], cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+        #[allow(dead_code)]
+        Access { mode: AccessMode, clock: u64, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+    }
+
+    #[derive(serde::Deserialize)]
+    enum LegacyV7MeshMsg {
+        Sync(SyncMsg),
+        #[allow(dead_code)]
+        Presence { id: [u8; 32], neighbors: Vec<[u8; 32]> },
+        Chunk { id: u64, index: u32, total: u32, bytes: Vec<u8> },
+        #[allow(dead_code)]
+        Version { id: [u8; 32], proto: u32 },
+        #[allow(dead_code)]
+        Trust(LegacyV7TrustEntry),
+        #[allow(dead_code)]
+        SignedSync(riftpipe_core::identity::SignedWrite),
+        #[allow(dead_code)]
+        Request(riftpipe_core::onboard::JoinRequest),
+        #[allow(dead_code)]
+        Epoch(riftpipe_core::epoch::EpochAnnounce),
+        #[allow(dead_code)]
+        Sealed(riftpipe_core::epoch::SealedMsg),
+        #[allow(dead_code)]
+        AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
+        #[allow(dead_code)]
+        AuthCompleteRequest,
+    }
+
+    let (da, db) = (dir("v7-v8-a"), dir("v7-v8-b"));
+
+    let secret = riftpipe_core::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+    let topic = board.topic();
+    let binding = BoardBinding::from_secret(&board);
+    let host_sk = iroh::SecretKey::generate();
+    write_host(
+        &da,
+        &HostFile {
+            version: 1,
+            sk: host_sk.to_bytes(),
+            board,
+            auth_mark: 0,
+            delegated: None,
+        },
+    )
+    .expect("write legacy v1 host file");
+
+    let a_key = DeviceKey::from_seed(&[206u8; 32]);
+    let host_conn = MeshConn::join(board, None).await.expect("v8 host join");
+    let a_addr = dialable_addr(&host_conn).await;
+    let (tx_a, mut rx_a) = push_file(&da, "from-v8.toml", b"from = \"v8\"\n");
+    let (stop_a, stop_a_rx) = tokio::sync::oneshot::channel::<()>();
+    let da_task = da.clone();
+    let a_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        peer.set_board(binding);
+        peer.set_identity(a_key, false);
+        tokio::select! {
+            _ = riftpipe::sync::mesh::run(host_conn, &da_task, &mut peer, &mut rx_a, false) => {}
+            _ = stop_a_rx => {}
+        }
+    });
+    wait_state(&da, "v8 host initialized", |s| s["members"].is_array()).await;
+
+    // Simulated v7 peer on the same legacy topic.
+    let v7_key = DeviceKey::from_seed(&[207u8; 32]);
+    let v7_id = v7_key.id();
+    let v7_hex = hex(&v7_id);
+    let lookup = MeshAddressLookup::default();
+    lookup.add_endpoint_addr(a_addr.clone());
+    let v7_ep = riftpipe::net::rendezvous::endpoint_builder(&DiscoveryConfig::default())
+        .address_lookup(lookup)
+        .bind()
+        .await
+        .expect("v7 endpoint bind");
+    let v7_ep_id = *v7_ep.id().as_bytes();
+    let v7_gossip = iroh_gossip::Gossip::builder().spawn(v7_ep.clone());
+    let _v7_router = iroh::protocol::Router::builder(v7_ep.clone())
+        .accept(iroh_gossip::ALPN, v7_gossip.clone())
+        .spawn();
+    let (v7_sender, mut v7_receiver) = v7_gossip
+        .subscribe(topic_of(&board), vec![a_addr.id])
+        .await
+        .expect("v7 subscribe")
+        .split();
+
+    let cipher = board.mesh_cipher();
+    let seal_and_send = |msg: &MeshMsg| {
+        let plain = postcard::to_allocvec(msg).unwrap();
+        bytes::Bytes::from(cipher.seal(&plain))
+    };
+
+    let skipped_v8 = Arc::new(AtomicUsize::new(0));
+    let skipped_v8_task = skipped_v8.clone();
+    let v7_neighbors = Arc::new(AtomicUsize::new(0));
+    let v7_neighbors_task = v7_neighbors.clone();
+    let db_task = db.clone();
+    let cipher_rx = board.mesh_cipher();
+    let (v7_up_tx, v7_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let v7_rx_task = tokio::spawn(async move {
+        let mut v7_up_tx = Some(v7_up_tx);
+        let mut chunks: HashMap<u64, Vec<Option<Vec<u8>>>> = HashMap::new();
+        while let Some(Ok(ev)) = v7_receiver.next().await {
+            match ev {
+                iroh_gossip::Event::NeighborUp(_) => {
+                    v7_neighbors_task.fetch_add(1, Ordering::Relaxed);
+                    if let Some(tx) = v7_up_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    continue;
+                }
+                iroh_gossip::Event::Received(m) => {
+                    let Some(plain) = cipher_rx.open(&m.content) else { continue };
+                    let decoded = match postcard::from_bytes::<LegacyV7MeshMsg>(&plain) {
+                        Ok(LegacyV7MeshMsg::Chunk { id, index, total, bytes }) => {
+                            let entry = chunks.entry(id).or_insert_with(|| vec![None; total as usize]);
+                            if let Some(slot) = entry.get_mut(index as usize) {
+                                *slot = Some(bytes);
+                            }
+                            if entry.iter().all(|s| s.is_some()) {
+                                let full: Vec<u8> = chunks
+                                    .remove(&id)
+                                    .unwrap()
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .collect();
+                                match postcard::from_bytes::<LegacyV7MeshMsg>(&full) {
+                                    Ok(msg) => msg,
+                                    Err(_) => {
+                                        skipped_v8_task.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            skipped_v8_task.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    let sync_msg = match decoded {
+                        LegacyV7MeshMsg::Sync(s) => Some(s),
+                        LegacyV7MeshMsg::SignedSync(sw) => {
+                            postcard::from_bytes::<SyncMsg>(&sw.payload).ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(SyncMsg::Lww { path, bytes, .. }) = sync_msg {
+                        let target = db_task.join(&path);
+                        if let Some(parent) = target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(target, bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Wait for both sides to see NeighborUp, then announce v7 Version, legacy Genesis,
+    // Hello, and a file from v7.
+    tokio::time::timeout(BUDGET, v7_up_rx)
+        .await
+        .expect("v7 NeighborUp timed out")
+        .expect("v7_rx_task dropped");
+    wait_until("v8 host sees v7 neighbor", POLL, || {
+        read_sync_status(&da).is_some_and(|st| st.peers >= 1)
+    });
+    v7_sender
+        .broadcast(seal_and_send(&MeshMsg::Version { id: v7_ep_id, proto: 7 }))
+        .await
+        .expect("v7 sends Version { proto: 7 }");
+    let v7_genesis = v7_key.genesis();
+    v7_sender
+        .broadcast(seal_and_send(&MeshMsg::Trust(v7_genesis.clone())))
+        .await
+        .expect("v7 sends legacy Genesis");
+    v7_sender
+        .broadcast(seal_and_send(&MeshMsg::Trust(
+            v7_key.set_access(AccessMode::LinkEditor, 1, [1u8; 16]),
+        )))
+        .await
+        .expect("v7 sets LinkEditor access");
+    v7_sender
+        .broadcast(seal_and_send(&MeshMsg::Sync(SyncMsg::Hello {
+            versions: vec![],
+            lww_versions: vec![],
+        })))
+        .await
+        .expect("v7 sends Hello");
+    v7_sender
+        .broadcast(seal_and_send(&MeshMsg::Sync(SyncMsg::Lww {
+            path: "from-v7.toml".into(),
+            version: 1,
+            bytes: b"from = \"v7\"\n".to_vec(),
+        })))
+        .await
+        .expect("v7 sends from-v7.toml");
+
+    // (a) Files sync cleanly both ways.
+    wait_for(&[da.join("from-v7.toml"), db.join("from-v8.toml")], "v7/v8 bidirectional file sync").await;
+    assert_eq!(std::fs::read(da.join("from-v7.toml")).unwrap(), b"from = \"v7\"\n");
+    assert_eq!(std::fs::read(db.join("from-v8.toml")).unwrap(), b"from = \"v8\"\n");
+
+    // (b) v8 VersionMonitor flags theirs=7 ours=8.
+    assert_eq!(PROTOCOL_VERSION, 8);
+    let mut vm = VersionMonitor::new();
+    let flagged = vm.on_version(v7_ep_id, 7).expect("VersionMonitor flags v7 peer");
+    assert_eq!((flagged.proto, PROTOCOL_VERSION), (7, 8));
+
+    // (c) Legacy Genesis claim from v7 peer applies on v8 and both converge.
+    wait_state(&da, "v8 host accepts v7 peer's legacy Genesis", |s| {
+        s["members"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|e| e["device"] == v7_hex.as_str() && e["founder"] == true))
+    })
+    .await;
+    let mut v7_log = TrustLog::new();
+    v7_log.set_board(binding);
+    assert!(v7_log.apply(v7_genesis));
+    assert_eq!(v7_log.founder(), Some(v7_id));
+
+    // (d) v8-only frames (BoundGenesis, ClaimDelegation) fail decoding cleanly under LegacyV7MeshMsg
+    //     without breaking the session (subsequent v7-compatible file sync still works).
+    let other_key = DeviceKey::from_seed(&[208u8; 32]);
+    let delegation = v7_key.delegate_claim(&topic, other_key.id(), [9u8; 16]);
+    let bound_genesis = other_key.bound_genesis(&topic, Some(delegation.clone()));
+    let _ = tokio::time::timeout(Duration::from_secs(10), v7_ep.online()).await;
+    let injector = MeshConn::join(board, Some(v7_ep.addr())).await.expect("injector join");
+    wait_until("v7 peer sees injector neighbor", POLL, || {
+        v7_neighbors.load(Ordering::Relaxed) >= 2
+    });
+    injector
+        .broadcast_for_test(&MeshMsg::Trust(bound_genesis))
+        .await
+        .expect("broadcast BoundGenesis");
+    injector
+        .broadcast_for_test(&MeshMsg::ClaimDelegation(delegation))
+        .await
+        .expect("broadcast ClaimDelegation");
+    wait_until("v7 peer skipped both v8-only frames cleanly", POLL, || {
+        skipped_v8.load(Ordering::Relaxed) >= 2
+    });
+
+    // Confirm session is still alive after skipping v8-only frames.
+    std::fs::write(da.join("after-skip.toml"), "still = \"alive\"\n").unwrap();
+    tx_a.send(da.join("after-skip.toml")).unwrap();
+    wait_for(&[db.join("after-skip.toml")], "v7 session continues receiving after skipping v8 frames").await;
+    assert_eq!(std::fs::read(db.join("after-skip.toml")).unwrap(), b"still = \"alive\"\n");
+
+    v7_rx_task.abort();
+    let _ = stop_a.send(());
+    let _ = a_task.await;
+    let _ = injector.endpoint().close().await;
+    let _ = v7_ep.close().await;
+    for d in [&da, &db] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
