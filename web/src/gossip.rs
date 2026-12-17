@@ -1664,7 +1664,9 @@ fn load_trust_entries(binding: &BoardBinding, me: &[u8; 32], migrate: bool) -> V
     }
     // A creator-bound (v2) board never migrates the unscoped pre-v2 legacy log: its
     // `Genesis` entry can't satisfy this board's `BoundGenesis` rules anyway.
-    let migrate = migrate && binding.creator.is_none();
+    if binding.creator.is_some() {
+        return Vec::new();
+    }
     let own_board = crate::tree_sync::persisted_board_secret().is_some_and(|s| &s.topic() == topic);
     if !own_board {
         return Vec::new();
@@ -4969,5 +4971,235 @@ mod tests {
         clear_active();
     }
 
+    #[wasm_bindgen_test]
+    async fn creator_bound_passkey_claim_roles() {
+        use crate::rendezvous::{DiscoveryMode, WebDiscovery};
+
+        let cfg = WebDiscovery {
+            mode: DiscoveryMode::Dht,
+            pkarr_relays: Some(vec![]),
+            ..Default::default()
+        };
+        let node = Node::bind_with(SecretKey::generate(), &cfg)
+            .await
+            .expect("bind");
+
+        let a_seed = [151; 32];
+        let b_seed = [152; 32];
+        let a_key = DeviceKey::from_seed(&a_seed);
+        let b_key = DeviceKey::from_seed(&b_seed);
+
+        let activate = |board: riftpipe_core::crypto::BoardSecret, auth: Auth| {
+            let node = &node;
+            async move {
+                clear_active();
+                let mesh = node.join(board, None, &[]).await.expect("join");
+                set_active(GossipTreeSync::new(
+                    mesh,
+                    riftpipe_core::sync::Syncer::new(gossip_agent()),
+                    Rc::new(|_| {}),
+                    auth,
+                ));
+                GOSSIP.with(|c| c.borrow().as_ref().unwrap().text.clone())
+            }
+        };
+
+        // (a) Non-creator joiner on unclaimed creator-bound board.
+        let board_a = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding_a = BoardBinding::from_secret(&board_a);
+        let auth_a = Auth::load_authoritative(DeviceKey::from_seed(&b_seed), binding_a, false)
+            .await
+            .unwrap();
+        let text_a = activate(board_a, auth_a).await;
+        assert_eq!(
+            active_claim_ready().unwrap_err().as_string().as_deref(),
+            Some(CLAIM_CREATOR_ONLY_ERROR)
+        );
+        let (_, cred_a) = soft_passkey(11, "localhost");
+        assert_eq!(
+            lane_trust(text_a, TrustAction::ClaimPasskey(cred_a))
+                .await
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some(CLAIM_CREATOR_ONLY_ERROR)
+        );
+
+        // (b) Creator on unclaimed creator-bound board.
+        let board_b = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding_b = BoardBinding::from_secret(&board_b);
+        let auth_b = Auth::load_authoritative(DeviceKey::from_seed(&a_seed), binding_b, false)
+            .await
+            .unwrap();
+        let text_b = activate(board_b, auth_b).await;
+        assert_eq!(active_claim_ready(), Ok(true));
+        let (_, cred_b) = soft_passkey(12, "localhost");
+        assert_eq!(lane_trust(text_b, TrustAction::ClaimPasskey(cred_b.clone())).await, Ok(true));
+        GOSSIP.with(|c| {
+            let guard = c.borrow();
+            let bs = guard.as_ref().unwrap();
+            let a = bs.auth.borrow();
+            assert!(a.entries.iter().any(|e| matches!(
+                e,
+                TrustEntry::BoundGenesis { founder, delegation: None, .. } if *founder == a_key.id()
+            )));
+            assert!(a.entries.iter().any(|e| matches!(
+                e,
+                TrustEntry::Passkey { cred, .. } if *cred == cred_b
+            )));
+        });
+
+        // (c) Delegated browser on unclaimed creator-bound board.
+        let board_c = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding_c = BoardBinding::from_secret(&board_c);
+        clear_delegation(&binding_c.topic);
+        let auth_c = Auth::load_authoritative(DeviceKey::from_seed(&b_seed), binding_c, false)
+            .await
+            .unwrap();
+        let text_c = activate(board_c, auth_c).await;
+        let delegation = a_key.delegate_claim(&binding_c.topic, b_key.id(), [7; 16]);
+        assert_eq!(accept_claim_delegation(delegation.encode_token()), Ok(true));
+        assert_eq!(active_claim_ready(), Ok(true));
+        let (_, cred_c) = soft_passkey(13, "localhost");
+        assert_eq!(lane_trust(text_c, TrustAction::ClaimPasskey(cred_c.clone())).await, Ok(true));
+        GOSSIP.with(|c| {
+            let guard = c.borrow();
+            let bs = guard.as_ref().unwrap();
+            let a = bs.auth.borrow();
+            assert!(a.entries.iter().any(|e| matches!(
+                e,
+                TrustEntry::BoundGenesis { founder, delegation: Some(d), .. }
+                    if *founder == b_key.id() && *d == delegation
+            )));
+            assert!(a.entries.iter().any(|e| matches!(
+                e,
+                TrustEntry::Passkey { cred, .. } if *cred == cred_c
+            )));
+        });
+        clear_delegation(&binding_c.topic);
+
+        let session = Rc::new(());
+        let receive_entries = |binding: BoardBinding, entries: Vec<TrustEntry>| {
+            let session = &session;
+            async move {
+                let auth_rc = GOSSIP.with(|c| c.borrow().as_ref().unwrap().auth.clone());
+                let acc = Accepted {
+                    apply: vec![],
+                    read_only: vec![],
+                    send: entries.into_iter().map(MeshMsg::Trust).collect(),
+                    send_full_state: false,
+                };
+                hear(binding, &auth_rc, session, &acc).await;
+            }
+        };
+
+        // (d) Non-creator Admin on already-claimed creator-bound board.
+        let board_d = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding_d = BoardBinding::from_secret(&board_d);
+        let auth_d = Auth::load_authoritative(DeviceKey::from_seed(&b_seed), binding_d, false)
+            .await
+            .unwrap();
+        let text_d = activate(board_d, auth_d).await;
+        receive_entries(
+            binding_d,
+            vec![
+                a_key.bound_genesis(&binding_d.topic, None),
+                a_key.grant(b_key.id(), Role::Admin, Auth::fresh_nonce()),
+            ],
+        )
+        .await;
+        assert_eq!(active_claim_ready(), Ok(true));
+        let (_, cred_d) = soft_passkey(14, "localhost");
+        assert_eq!(lane_trust(text_d, TrustAction::ClaimPasskey(cred_d.clone())).await, Ok(true));
+        GOSSIP.with(|c| {
+            let guard = c.borrow();
+            let bs = guard.as_ref().unwrap();
+            let a = bs.auth.borrow();
+            assert_eq!(a.passkeys_for("localhost"), vec![cred_d]);
+        });
+
+        // (e) Non-Admin Member on already-claimed creator-bound board.
+        let board_e = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding_e = BoardBinding::from_secret(&board_e);
+        let auth_e = Auth::load_authoritative(DeviceKey::from_seed(&b_seed), binding_e, false)
+            .await
+            .unwrap();
+        let text_e = activate(board_e, auth_e).await;
+        receive_entries(
+            binding_e,
+            vec![
+                a_key.bound_genesis(&binding_e.topic, None),
+                a_key.grant(b_key.id(), Role::Member, Auth::fresh_nonce()),
+            ],
+        )
+        .await;
+        assert_eq!(active_claim_ready(), Ok(false));
+        let (_, cred_e) = soft_passkey(15, "localhost");
+        assert_eq!(lane_trust(text_e, TrustAction::ClaimPasskey(cred_e)).await, Ok(false));
+
+        clear_active();
+    }
+
+    #[wasm_bindgen_test]
+    async fn legacy_v1_board_unchanged_and_no_legacy_migration_for_v2() {
+        let store = local_storage().expect("localStorage");
+        let prior_secret = crate::secrets::get("riftpipe:board_secret");
+        let _ = store.remove_item(LEGACY_TRUST_STORE_KEY);
+
+        // Legacy joiner still waits for catch-up before claiming.
+        let topic = riftpipe_core::crypto::generate_secret();
+        let binding = BoardBinding::legacy(topic);
+        let session = Rc::new(());
+        let sy = Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new(gossip_agent())));
+        let au = Rc::new(RefCell::new(
+            Auth::load_authoritative(DeviceKey::from_seed(&[161; 32]), binding, false)
+                .await
+                .unwrap(),
+        ));
+        let (wake, _) = futures_channel::mpsc::unbounded();
+        let text = Rc::new(MeshText::new(
+            topic,
+            sy,
+            au,
+            Rc::downgrade(&session),
+            Rc::new(std::cell::Cell::new(false)),
+            Out {
+                q: Rc::new(RefCell::new(OutQueue::new())),
+                wake,
+            },
+            Rc::new(|_| {}),
+            SessionRebirths::default(),
+            true,
+            [10; 32],
+        ));
+        assert!(text.claim_waits_for_catch_up());
+        assert_eq!(
+            lane_trust(text, TrustAction::Claim)
+                .await
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some(CLAIM_SYNCING_ERROR)
+        );
+
+        // Legacy trust in localStorage is NOT migrated into a v2 creator-bound board.
+        let me_key = DeviceKey::from_seed(&[162; 32]);
+        let me_id = me_key.id();
+        store_hex_postcard(LEGACY_TRUST_STORE_KEY, &vec![me_key.genesis()]);
+        let v2_board = riftpipe_core::crypto::BoardSecret::CreatorBound {
+            nonce: [42; 32],
+            creator: me_id,
+        };
+        crate::tree_sync::persist_board_secret(&v2_board);
+        let loaded = load_trust_entries(&BoardBinding::from_secret(&v2_board), &me_id, true);
+        assert!(loaded.is_empty());
+        assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_some());
+
+        let _ = store.remove_item(LEGACY_TRUST_STORE_KEY);
+        match prior_secret {
+            Some(s) => crate::secrets::set("riftpipe:board_secret", &s),
+            None => crate::secrets::remove("riftpipe:board_secret"),
+        }
+    }
 
 }
