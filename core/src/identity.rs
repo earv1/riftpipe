@@ -228,17 +228,33 @@ pub enum TrustEntry {
 
 pub const MAX_SERVER_URL_LEN: usize = 256;
 pub const MAX_PENDING_SERVER: usize = 64;
+pub const MAX_PENDING_SERVER_PER_SIGNER: usize = 4;
 
 fn is_denied_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.octets()[0] == 0
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.octets()[0] == 0
+        || ip.octets()[0] >= 240
 }
 
 fn is_denied_ipv6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
-    if ip.is_loopback() || ip.is_unspecified() {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
-    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
+    // ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10).
+    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48) prefixes.
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || seg[..3] == [0x0064, 0xff9b, 0x0001] {
+        return true;
+    }
+    // IPv4-translated (::ffff:0:0:0/96).
+    if seg[..6] == [0, 0, 0, 0, 0xffff, 0] {
         return true;
     }
     // IPv4-mapped IPv6 (::ffff:0:0/96) and IPv4-compatible (::/96).
@@ -264,8 +280,10 @@ fn is_valid_dns_label(label: &str) -> bool {
 
 fn looks_numeric_or_hex_label(label: &str) -> bool {
     label.bytes().all(|b| b.is_ascii_digit())
-        || label.strip_prefix("0x").or_else(|| label.strip_prefix("0X"))
-            .map_or(false, |h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        || label
+            .strip_prefix("0x")
+            .or_else(|| label.strip_prefix("0X"))
+            .map_or(false, |h| h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Validate a server wake or head base URL with strict SSRF defenses.
@@ -346,7 +364,14 @@ pub fn validate_server_url(raw: &str, allow_dev: bool) -> bool {
         return lower == "localhost";
     }
     if !allow_dev {
-        if lower == "localhost" || lower.ends_with(".localhost") {
+        if labels.len() < 2 {
+            return false;
+        }
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+        {
             return false;
         }
         if let Some(last) = labels.last() {
@@ -725,8 +750,16 @@ impl TrustLog {
                 true
             }
             Outcome::Deferred => {
-                if matches!(entry, TrustEntry::Server { .. }) {
-                    if self.pending_server.len() >= MAX_PENDING_SERVER {
+                if let TrustEntry::Server { by, .. } = &entry {
+                    if self.pending_server.len() >= MAX_PENDING_SERVER
+                        || self.pending_server.iter().any(|e| entry_id(e) == id)
+                        || self
+                            .pending_server
+                            .iter()
+                            .filter(|e| matches!(e, TrustEntry::Server { by: b, .. } if b == by))
+                            .count()
+                            >= MAX_PENDING_SERVER_PER_SIGNER
+                    {
                         return false;
                     }
                     self.pending_server.push(entry);
@@ -1909,6 +1942,28 @@ mod tests {
             "https://[::ffff:0.0.0.0]/wake",
             "https://2130706433/wake",
             "https://0x7f000001/wake",
+            "https://127.0.0.0x/",
+            "https://127.0.0.0X/",
+            "https://0x/",
+            "https://minio/",
+            "https://metadata/",
+            "https://service.local/wake",
+            "https://service.LOCAL./wake",
+            "https://metadata.google.internal/computeMetadata",
+            "https://[64:ff9b::127.0.0.1]/wake",
+            "https://[64:ff9b::1]/wake",
+            "https://[64:ff9b:1::1]/wake",
+            "https://[::ffff:0:127.0.0.1]/wake",
+            "https://[::ffff:0:1.1.1.1]/wake",
+            "https://[ff02::1]/wake",
+            "https://[fec0::1]/wake",
+            "https://224.0.0.1/wake",
+            "https://239.255.255.255/wake",
+            "https://255.255.255.255/wake",
+            "https://240.0.0.1/wake",
+            "https://254.0.0.1/wake",
+            "https://[::ffff:224.0.0.1]/wake",
+            "https://[::ffff:240.0.0.1]/wake",
             "http://127.0.0.1:8080/wake",
             "http://localhost:8080/wake",
             "http://[::1]:8080/wake",
@@ -1921,6 +1976,8 @@ mod tests {
         assert!(validate_server_url("http://[::1]:8080/wake", true));
         assert!(validate_server_url("http://localhost:8080/wake", true));
         assert!(validate_server_url("https://10.0.0.1:8443/wake", true));
+        assert!(validate_server_url("https://minio/", true));
+        assert!(validate_server_url("https://service.local/wake", true));
         assert!(!validate_server_url("http://example.com/wake", true));
         assert!(!validate_server_url("http://10.0.0.1/wake", true));
     }
@@ -2072,5 +2129,24 @@ mod tests {
         let mut expected = vec![entry_id(&g), entry_id(&grant_a2), entry_id(&grant_srv), entry_id(&srv_entry)];
         expected.sort_unstable();
         assert_eq!(log.applied_entry_ids(), expected);
+
+        // Dedupe by entry_id and per-signer cap on pending_server.
+        let mut per_signer = TrustLog::new();
+        let spammer = DeviceKey::from_seed(&[0x71; 32]);
+        let other = DeviceKey::from_seed(&[0x72; 32]);
+        let dup_entry = spammer.set_server(&topic, Some(spec.clone()), 1, nonce(1));
+        assert!(!per_signer.apply(dup_entry.clone()));
+        assert!(!per_signer.apply(dup_entry));
+        assert_eq!(per_signer.pending_server.len(), 1);
+        for i in 2..=MAX_PENDING_SERVER_PER_SIGNER {
+            assert!(!per_signer.apply(spammer.set_server(&topic, Some(spec.clone()), i as u64, nonce(i as u8))));
+        }
+        assert_eq!(per_signer.pending_server.len(), MAX_PENDING_SERVER_PER_SIGNER);
+        // Next distinct entry from the same signer exceeds per-signer cap and is dropped.
+        assert!(!per_signer.apply(spammer.set_server(&topic, Some(spec.clone()), 99, nonce(99))));
+        assert_eq!(per_signer.pending_server.len(), MAX_PENDING_SERVER_PER_SIGNER);
+        // A different signer can still buffer its entry.
+        assert!(!per_signer.apply(other.set_server(&topic, Some(spec), 1, nonce(1))));
+        assert_eq!(per_signer.pending_server.len(), MAX_PENDING_SERVER_PER_SIGNER + 1);
     }
 }

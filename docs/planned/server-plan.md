@@ -99,7 +99,7 @@ Card 2 (tk_1d3998da)
      - `pub fn mac_wake_link(board: &BoardSecret, topic: &[u8; 32], server_endpoint_id: &[u8; 32], ts: u64, nonce: &[u8; 16], peer_addr_bytes: &[u8], reason: WakeReason) -> WakeAuth` using `blake3::keyed_hash(&board.wake_key(), &msg)`.
      - `pub fn verify_wake_link(board: &BoardSecret, auth: &WakeAuth, ...) -> bool` using constant-time `blake3::Hash::eq`.
      - `pub fn within_clock_skew(now_secs: u64, ts: u64) -> bool` (`now_secs.abs_diff(ts) <= WAKE_MAX_SKEW_SECS`).
-     - `pub struct WakeReplayCache` (bounded `VecDeque`/`HashMap<([u8; 32], [u8; 16]), u64>` evicting entries older than `WAKE_REPLAY_TTL_SECS` and capping at `WAKE_REPLAY_CAP = 4096`) with `pub fn check_and_insert(&mut self, topic: [u8; 32], nonce: [u8; 16], now_secs: u64) -> bool`.
+     - `pub struct WakeReplayCache` (bounded `VecDeque`/`HashMap<([u8; 32], [u8; 16]), u64>` purging entries older than `WAKE_REPLAY_TTL_SECS` and failing closed at `WAKE_REPLAY_CAP = 4096` without evicting unexpired entries) with `pub fn contains(&self, topic: [u8; 32], nonce: [u8; 16], now_secs: u64) -> bool` and `pub fn insert(&mut self, topic: [u8; 32], nonce: [u8; 16], now_secs: u64) -> bool`.
   2. Export `pub mod wake;` in `core/src/lib.rs`.
   3. Add unit tests in `core/src/wake.rs`: device sign/verify, link MAC verify (v1 vs v2 separation), tampered `server_endpoint_id` or `peer_addr_bytes` or `reason` fails, `ts ±61 s` fails, replay cache rejects duplicate within 120 s and enforces 4096 cap.
 - **Check:** `BUILDQ_TIER=low deploy/hal-check.sh -- 'cargo nextest run -p riftpipe-core wake::'` — all wake auth and replay cache tests pass.
@@ -296,8 +296,8 @@ Card 2 (tk_1d3998da)
      - `DELETE /admin/boards/{topic_hex}` (`Bearer <ADMIN_TOKEN>`): removes board from `server/boards.enc`, deletes `meta/`, `bundles/`, `heads/`, returns `204`.
      - `OPTIONS /wake` (wildcard CORS preflight) and `POST /wake` (body cap `4 KiB`, wildcard CORS): strictly **before** returning `200 OK`, loading the bundle, or starting iroh:
        1. Lookup `topic` in cached `boards.enc` → unknown = `401`.
-       2. Check `within_clock_skew` and `WakeReplayCache` → fail = `401`.
-       3. Verify Ed25519 signature or `BoardSecret::wake_key()` MAC over `wake_signing_bytes` → fail = `401`.
+       2. Check `within_clock_skew` and `WakeReplayCache::contains` → fail = `401`.
+       3. Verify Ed25519 signature or `BoardSecret::wake_key()` MAC over `wake_signing_bytes`, then call `WakeReplayCache::insert` (fail closed at cap) → fail = `401`.
        4. Load/read cached `meta/<topic_hex>.rpm` (re-verifying `trust` on cold load) and enforce pre-seed gate (`!meta.auth_caught_up`: reject all `"link"` wakes with `401`; allow `"device"` only from Admin in `meta.trust` when `claimed` or `seed_device_id` when unclaimed) and post-seed authorization.
        5. Enforce persisted cooldown (`meta.last_member_wake_ms` / `meta.last_link_wake_ms`: 30 s member/open, 5 min unapproved Restricted link-holder or `invite`), per-caller window, and global cap (`4` concurrent sessions/pod, `16` callers/board) → over limit = `429 Too Many Requests` with `Retry-After` header.
   4. Add unit tests for HTTP admission (`401` on unknown topic/bad sig/replay/pre-seed link, `429` before `200` on persisted cooldown, constant-time `ADMIN_TOKEN`, `MAX_BOARDS` enforcement, CORS headers).

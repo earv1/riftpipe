@@ -154,7 +154,7 @@ pub fn within_clock_skew(now_secs: u64, ts: u64) -> bool {
     now_secs.abs_diff(ts) <= WAKE_MAX_SKEW_SECS
 }
 
-/// Bounded in-memory replay cache keyed by `(topic, nonce)` with FIFO eviction at [`WAKE_REPLAY_CAP`].
+/// Bounded in-memory replay cache keyed by `(topic, nonce)` failing closed at [`WAKE_REPLAY_CAP`].
 #[derive(Default, Debug)]
 pub struct WakeReplayCache {
     seen: HashMap<([u8; 32], [u8; 16]), u64>,
@@ -174,9 +174,18 @@ impl WakeReplayCache {
         self.seen.is_empty()
     }
 
-    /// Return `true` and record `(topic, nonce)` if unseen within [`WAKE_REPLAY_TTL_SECS`];
-    /// return `false` on replay.
-    pub fn check_and_insert(&mut self, topic: [u8; 32], nonce: [u8; 16], now_secs: u64) -> bool {
+    /// Return `true` when `(topic, nonce)` was recorded within [`WAKE_REPLAY_TTL_SECS`].
+    /// Checked before verifying a signature/MAC so replays are rejected without crypto work.
+    pub fn contains(&self, topic: [u8; 32], nonce: [u8; 16], now_secs: u64) -> bool {
+        self.seen
+            .get(&(topic, nonce))
+            .is_some_and(|&inserted_at| now_secs.saturating_sub(inserted_at) <= WAKE_REPLAY_TTL_SECS)
+    }
+
+    /// Record `(topic, nonce)` after cryptographic verification succeeds. Returns `false` if
+    /// already seen within [`WAKE_REPLAY_TTL_SECS`] or if [`WAKE_REPLAY_CAP`] unexpired entries
+    /// are held (fails closed without evicting unexpired entries).
+    pub fn insert(&mut self, topic: [u8; 32], nonce: [u8; 16], now_secs: u64) -> bool {
         while let Some(&(old_key, inserted_at)) = self.order.front() {
             if now_secs.saturating_sub(inserted_at) > WAKE_REPLAY_TTL_SECS {
                 self.order.pop_front();
@@ -191,14 +200,8 @@ impl WakeReplayCache {
         if self.seen.contains_key(&key) {
             return false;
         }
-        while self.seen.len() >= WAKE_REPLAY_CAP {
-            if let Some((evicted_key, evicted_at)) = self.order.pop_front() {
-                if self.seen.get(&evicted_key) == Some(&evicted_at) {
-                    self.seen.remove(&evicted_key);
-                }
-            } else {
-                break;
-            }
+        if self.seen.len() >= WAKE_REPLAY_CAP {
+            return false;
         }
         self.seen.insert(key, now_secs);
         self.order.push_back((key, now_secs));
@@ -285,35 +288,46 @@ mod tests {
     }
 
     #[test]
-    fn replay_cache_rejects_within_ttl_and_caps_at_4096() {
+    fn replay_cache_splits_contains_insert_and_fails_closed_at_cap() {
         let mut cache = WakeReplayCache::new();
         let topic = [0xaa; 32];
         let nonce = [0xbb; 16];
 
-        assert!(cache.check_and_insert(topic, nonce, 1000));
-        assert!(!cache.check_and_insert(topic, nonce, 1000));
-        assert!(!cache.check_and_insert(topic, nonce, 1000 + WAKE_REPLAY_TTL_SECS));
-        assert!(cache.check_and_insert(topic, nonce, 1000 + WAKE_REPLAY_TTL_SECS + 1));
+        assert!(!cache.contains(topic, nonce, 1000));
+        assert!(cache.insert(topic, nonce, 1000));
+        assert!(cache.contains(topic, nonce, 1000));
+        assert!(!cache.insert(topic, nonce, 1000));
+        assert!(cache.contains(topic, nonce, 1000 + WAKE_REPLAY_TTL_SECS));
+        assert!(!cache.insert(topic, nonce, 1000 + WAKE_REPLAY_TTL_SECS));
+        assert!(!cache.contains(topic, nonce, 1000 + WAKE_REPLAY_TTL_SECS + 1));
+        assert!(cache.insert(topic, nonce, 1000 + WAKE_REPLAY_TTL_SECS + 1));
 
         // Different topic with same nonce is distinct.
-        assert!(cache.check_and_insert([0xcc; 32], nonce, 1200));
+        assert!(!cache.contains([0xcc; 32], nonce, 1200));
+        assert!(cache.insert([0xcc; 32], nonce, 1200));
 
-        // Fill up to WAKE_REPLAY_CAP and verify FIFO eviction keeps len capped.
+        // Fill up to WAKE_REPLAY_CAP and verify failing closed without evicting unexpired entries.
         let mut capped = WakeReplayCache::new();
         for i in 0..WAKE_REPLAY_CAP {
             let mut n = [0u8; 16];
             n[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            assert!(capped.check_and_insert(topic, n, 2000));
+            assert!(capped.insert(topic, n, 2000));
         }
         assert_eq!(capped.len(), WAKE_REPLAY_CAP);
 
         let extra_nonce = [0xff; 16];
-        assert!(capped.check_and_insert(topic, extra_nonce, 2000));
+        assert!(!capped.contains(topic, extra_nonce, 2000));
+        assert!(!capped.insert(topic, extra_nonce, 2000));
         assert_eq!(capped.len(), WAKE_REPLAY_CAP);
 
-        // Oldest entry (i == 0) was evicted to make room.
+        // Oldest unexpired entry (i == 0) was NOT evicted.
         let first_nonce = [0u8; 16];
-        assert!(capped.check_and_insert(topic, first_nonce, 2000));
+        assert!(capped.contains(topic, first_nonce, 2000));
+        assert!(!capped.insert(topic, first_nonce, 2000));
         assert_eq!(capped.len(), WAKE_REPLAY_CAP);
+
+        // Once the TTL expires, expired entries drain and new inserts succeed again.
+        assert!(capped.insert(topic, extra_nonce, 2000 + WAKE_REPLAY_TTL_SECS + 1));
+        assert_eq!(capped.len(), 1);
     }
 }
