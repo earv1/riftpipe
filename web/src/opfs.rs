@@ -459,6 +459,8 @@ pub(crate) async fn read_record_known(topic: &[u8; 32], path: &str, token: Optio
         return read_record_checked(topic, path).await;
     };
     if let Some(record) = with_known_records(topic, token, |board| board.records.get(path).cloned()) {
+        // A zero-length span: `opfs:known-record-hit` counts the hits.
+        crate::perf::measure("opfs:known-record-hit", crate::perf::start());
         return Lookup::Found(record);
     }
     // A miss: the record wasn't known as of `token` (`opfs:known-record-miss` counts them).
@@ -562,6 +564,13 @@ const RECOVERY_RECORD_TEMP: &str = ".recovery-record-";
 
 /// Only call while holding the board operation lock; no live temp can then belong to a sibling.
 pub(crate) async fn clear_recovery_record_temps(topic: &[u8; 32]) -> Result<(), JsValue> {
+    let t = crate::perf::start();
+    let cleared = clear_recovery_record_temps_unmeasured(topic).await;
+    crate::perf::measure("opfs:clear-record-temps", t);
+    cleared
+}
+
+async fn clear_recovery_record_temps_unmeasured(topic: &[u8; 32]) -> Result<(), JsValue> {
     let Some(root) = checked_board_root(topic).await? else { return Ok(()) };
     let Some(dir) = checked_dir(&root, SYNC_DIR).await? else { return Ok(()) };
     for name in list(&dir).await {
@@ -1379,6 +1388,13 @@ pub(crate) async fn restore_text_path(
 /// Find live text paths without opening (or importing) their bytes. Known
 /// tombstones and journal paths come from the caller's cache and ledger.
 pub(crate) async fn recovery_text_paths(topic: [u8; 32]) -> Result<BTreeSet<String>, JsValue> {
+    let t = crate::perf::start();
+    let paths = recovery_text_paths_unmeasured(topic).await;
+    crate::perf::measure("opfs:recovery-text-paths", t);
+    paths
+}
+
+async fn recovery_text_paths_unmeasured(topic: [u8; 32]) -> Result<BTreeSet<String>, JsValue> {
     let mut paths = BTreeSet::new();
     let mut stack = vec![(board_root(&topic).await?, String::new())];
     while let Some((dir, prefix)) = stack.pop() {
