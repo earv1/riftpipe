@@ -669,7 +669,7 @@ impl RecoveryLock {
                 };
             }
             if let Some(mut committed) = self
-                .resume_intent(device, writer, path, Some(lease), rebirths)
+                .resume_intent(device, writer, path, Some(lease), rebirths, None)
                 .await?
             {
                 if let TextOutcome::Committed { resync, .. } = &mut committed {
@@ -734,6 +734,7 @@ impl RecoveryLock {
                 writer,
                 path,
                 &mut scratch,
+                record.as_ref(),
                 base.clone(),
                 draft,
                 &state,
@@ -782,6 +783,7 @@ impl RecoveryLock {
                 writer,
                 path,
                 &mut scratch,
+                record.as_ref(),
                 base,
                 draft,
                 &state,
@@ -802,6 +804,7 @@ impl RecoveryLock {
         writer: &str,
         path: &str,
         scratch: &mut Syncer,
+        record: Option<&DurablePath>,
         base: VisibleBase,
         draft: DraftTextInput<'_>,
         state: &RecoveryState,
@@ -839,7 +842,9 @@ impl RecoveryLock {
                 self.update(device, move |s| s.plan(*intent).map_err(error))
                     .await?;
                 checkpoint(self.topic, path, TextBarrier::Planned)?;
-                self.resume_intent(device, writer, path, None, rebirths)
+                // The intent was planned on `record`: no record was written since it was read.
+                let record_read = record.map_or(Lookup::Missing, |r| Lookup::Found(r.clone()));
+                self.resume_intent(device, writer, path, None, rebirths, Some(record_read))
                     .await
             }
             TextDraft::Unchanged { replies } if resync_cache.is_some() || !replies.is_empty() => {
@@ -940,7 +945,7 @@ impl RecoveryLock {
             ProjectionPhase::Visible(_) => {
                 // Finish the installed checkout first. A new intent then owns the removal.
                 if let Some(TextOutcome::AwaitingCompensator) = self
-                    .resume_intent(device, writer, path, Some(lease), rebirths)
+                    .resume_intent(device, writer, path, Some(lease), rebirths, None)
                     .await?
                 {
                     return Ok(TextOutcome::AwaitingCompensator);
@@ -972,14 +977,23 @@ impl RecoveryLock {
         path: &str,
         redo_lease: Option<bool>,
         rebirths: &SessionRebirths,
+        record_read: Option<Lookup<DurablePath>>,
     ) -> Result<Option<TextOutcome>, JsValue> {
+        // The path's record: `record_read` (what OPFS held earlier in this hold), else read once, then
+        // carried from one transition to the next. It stays what OPFS holds: the recovery lock keeps
+        // every other tab from writing a record until this hold ends, and the only record write here
+        // is `WriteRecord`, which carries the record it wrote.
+        let mut record = match record_read {
+            Some(record) => record,
+            None => opfs::read_record_checked(&self.topic, path).await,
+        };
         for _ in 0..16 {
             let step = crate::perf::start();
             let state = self.load_or_new(device).await?;
             let Some(intent) = state.text_intents().get(path) else {
                 return Ok(None);
             };
-            let record = opfs::read_record_checked(&self.topic, path).await;
+            let mut written = None;
             let witness = if let (
                 ProjectionPhase::Ready {
                     projection,
@@ -1045,7 +1059,9 @@ impl RecoveryLock {
                     checkpoint(self.topic, path, TextBarrier::Staged)?;
                 }
                 TextEffect::WriteRecord => {
-                    opfs::write_record_checked(&self.topic, projection()?.candidate()).await?;
+                    let candidate = projection()?.candidate();
+                    opfs::write_record_checked(&self.topic, candidate).await?;
+                    written = Some(candidate.clone());
                     checkpoint(self.topic, path, TextBarrier::Record)?;
                 }
                 TextEffect::CheckBefore => return Err(error("missing checked before observation")),
@@ -1178,6 +1194,9 @@ impl RecoveryLock {
                 }
                 TextEffect::Blocked(e) => return Err(error(&e)),
                 TextEffect::Done => return Ok(None),
+            }
+            if let Some(written) = written {
+                record = Lookup::Found(written);
             }
         }
         Err(error("recovery transition batch exhausted"))
@@ -2018,6 +2037,55 @@ mod tests {
             "the sibling's record"
         );
         assert_eq!(opfs::record_reads(&topic), reads + 2);
+    }
+
+    /// A commit reads its record from OPFS once, in the text check that plans it, and carries it
+    /// through every transition (tk_89ce1599). An intent a sibling tab left after writing its record
+    /// (it stopped at Ready) resumes in a later hold from the record on disk.
+    #[wasm_bindgen_test]
+    async fn recovery_web_commit_carries_its_record_between_transitions() {
+        let topic = generate_secret();
+        let device = DeviceKey::generate().id();
+        let mut mine = Syncer::new("mine");
+        mine.local_text(CARD, OLD).unwrap();
+        let old = mine.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &old).await?;
+            opfs::write_text_path_checked(&topic, CARD, OLD).await
+        })
+        .await
+        .unwrap();
+
+        for text in ["hello world\nfirst\n", "hello world\nsecond\n"] {
+            let reads = opfs::record_reads(&topic);
+            let TextOutcome::Committed { record, .. } =
+                run(topic, device, "mine", TextInput::Save(text.into()), false).await
+            else {
+                panic!("the save did not commit");
+            };
+            assert_eq!(opfs::record_reads(&topic), reads + 1, "one OPFS record read per commit");
+            assert_eq!(opfs::read_record_checked(&topic, CARD).await, Lookup::Found(record));
+            assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Found(text.into()));
+        }
+
+        // A sibling tab commits a save and stops after Ready, its record written.
+        let theirs = "hello world\nsibling\n";
+        stop_after(topic, CARD, TextBarrier::Ready);
+        assert!(matches!(
+            run(topic, device, "sibling", TextInput::Save(theirs.into()), false).await,
+            TextOutcome::Blocked(_)
+        ));
+        let Lookup::Found(sibling_record) = opfs::read_record_checked(&topic, CARD).await else {
+            panic!("the sibling's record");
+        };
+        let reads = opfs::record_reads(&topic);
+        let resumed = run(topic, device, "mine", TextInput::Retry, false).await;
+        assert!(
+            matches!(&resumed, TextOutcome::Committed { record, .. } if *record == sibling_record),
+            "resumes from the sibling's record"
+        );
+        assert_eq!(opfs::record_reads(&topic), reads + 1);
+        assert_eq!(opfs::read_text_path_checked(&topic, CARD).await, Lookup::Found(theirs.into()));
     }
 
     #[wasm_bindgen_test]
