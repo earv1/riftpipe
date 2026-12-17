@@ -492,6 +492,8 @@ pub(crate) async fn read_record_checked(topic: &[u8; 32], path: &str) -> Lookup<
 }
 
 async fn read_record_unknown(topic: &[u8; 32], path: &str) -> Lookup<DurablePath> {
+    #[cfg(test)]
+    RECORD_READS.with(|n| *n.borrow_mut().entry(*topic).or_default() += 1);
     lookup_result(async {
         text_leaf(path)?;
         if fail_recovery_io(topic, path, RecoveryIo::ReadRecord) {
@@ -621,6 +623,17 @@ pub(crate) enum RecoveryIo { ReadText, ReadRecord, WriteText, WriteRecord, MoveR
 #[cfg(test)]
 thread_local! {
     static FAIL_RECOVERY_IO: RefCell<Option<([u8; 32], String, RecoveryIo)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_READS: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+/// How many text records of board `topic` this tab has read from OPFS.
+#[cfg(test)]
+pub(crate) fn record_reads(topic: &[u8; 32]) -> usize {
+    RECORD_READS.with(|n| n.borrow().get(topic).copied().unwrap_or(0))
 }
 
 #[cfg(test)]

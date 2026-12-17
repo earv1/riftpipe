@@ -682,8 +682,14 @@ impl RecoveryLock {
                 return Ok(committed);
             }
         }
-        let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
-        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
+        // Neither read depends on the other: both files are only written under this lock.
+        let (record, observed) = futures_util::future::join(
+            opfs::read_record_checked(&self.topic, path),
+            opfs::read_text_path_checked(&self.topic, path),
+        )
+        .await;
+        let record = checked_record(record)?;
+        let observed = observed_text(observed)?;
         let mut scratch = Syncer::new(writer);
         scratch.set_defer_conflicts(matches!(
             input,
@@ -1971,6 +1977,47 @@ mod tests {
             .into_iter()
             .find(|m| matches!(m, SyncMsg::TextDelta { .. }))
             .unwrap()
+    }
+
+    /// A text check reads the record beside the text (tk_89ce1599), each from OPFS on every check:
+    /// a record a sibling tab wrote between two checks is the one the second check answers.
+    #[wasm_bindgen_test]
+    async fn recovery_web_run_text_reads_the_record_a_sibling_wrote() {
+        let topic = generate_secret();
+        let device = DeviceKey::generate().id();
+        let mut mine = Syncer::new("mine");
+        mine.local_text(CARD, OLD).unwrap();
+        let old = mine.durable(CARD).unwrap();
+        let mut sibling = Syncer::new("sibling");
+        sibling.local_text(CARD, "theirs\n").unwrap();
+        let theirs = sibling.durable(CARD).unwrap();
+        let written = old.clone();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &written).await?;
+            opfs::write_text_path_checked(&topic, CARD, OLD).await
+        })
+        .await
+        .unwrap();
+
+        let reads = opfs::record_reads(&topic);
+        let scan = run(topic, device, "mine", TextInput::Scan, false).await;
+        assert!(matches!(&scan, TextOutcome::NoChange { record: Some(r), .. } if *r == old));
+        assert_eq!(opfs::record_reads(&topic), reads + 1);
+
+        // A sibling tab writes the record and the text between the two checks.
+        let written = theirs.clone();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &written).await?;
+            opfs::write_text_path_checked(&topic, CARD, "theirs\n").await
+        })
+        .await
+        .unwrap();
+        let scan = run(topic, device, "mine", TextInput::Scan, false).await;
+        assert!(
+            matches!(&scan, TextOutcome::NoChange { record: Some(r), .. } if *r == theirs),
+            "the sibling's record"
+        );
+        assert_eq!(opfs::record_reads(&topic), reads + 2);
     }
 
     #[wasm_bindgen_test]
