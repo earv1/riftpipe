@@ -26,6 +26,7 @@ pub mod monitor;
 pub mod net;
 pub mod rows;
 pub mod secrets;
+pub mod server;
 pub mod sync;
 
 /// Unit tests that set RIFTPIPE_CONFIG_DIR or RIFTPIPE_KEYSTORE (process-wide) hold this.
