@@ -155,7 +155,11 @@ pub enum Restored {
 /// drops its writes) — the bump surfaces that.
 /// v6: tree/mesh deletes — two APPENDED SyncMsg variants, Delete (8, a tombstone) and Restore (9). A v5 peer fails to decode either and skips it, so it keeps deleted files and re-offers them on catch-up (v6 peers re-assert the delete) — the bump surfaces that.
 /// v7 (one bump, four additions): (a) tree-dialect WAL — APPENDED SyncMsg::WalFrames (10); a `.wal` path's entry in Hello.versions carries its per-writer contiguous watermarks. A v6 peer skips WalFrames (gets no WAL appends) and reads the Hello entry as a text doc it lacks (bounded anti-entropy retries). (b) the general-access dial — one APPENDED TrustEntry variant (Access, index 5) carried in MeshMsg::Trust. A v6 peer fails to decode it and skips it, so it keeps treating a claimed board as Restricted (seals its writes, drops unsealed ones). (c) `.png` files (`is_image_path`) sync as tile images on the existing strategy-channel variants (`StratAdvert` = an `image::ImageSv`, `StratDelta` = a tile patch), which the tree/mesh dialect now speaks for image paths, instead of whole-file `Lww`. No new variants. A v6 peer ignores the strategy messages and still sends `Lww` for its `.png` writes, which v7 ignores, so images don't sync across v6/v7. (d) rows as documents — APPENDED SyncMsg::Record (11) + per-field merge for record paths (row.toml); a peer without it skips Record and treats row.toml as whole-file LWW (its Hello entry for a row is read as an LWW version), so such boards don't exchange rows. The bump surfaces all four.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// v8: creator-bound claims — APPENDED `TrustEntry::BoundGenesis` (index 6) and
+/// `MeshMsg::ClaimDelegation` (index 11). A v7 peer fails to decode either and skips it,
+/// while remaining wire-compatible on legacy v1 boards (`BoardSecret::Legacy`). Creator-bound
+/// v2 boards use `t2.` tickets and separate v2 topic/AEAD contexts, so v7 peers never join them.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -382,6 +386,9 @@ pub enum MeshMsg {
     /// catch-up, `AuthComplete`, then its `Hello`. APPENDED: older peers skip it. No
     /// protocol bump.
     AuthCompleteRequest,
+    /// Creator's signed delegation allowing one target device to sign `BoundGenesis`
+    /// on an unclaimed creator-bound board (protocol v8, APPENDED at index 11).
+    ClaimDelegation(crate::identity::ClaimDelegation),
 }
 
 /// The least time between two answers to one neighbor's `MeshMsg::AuthCompleteRequest`.
@@ -3513,6 +3520,7 @@ mod wire_compat {
             (MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
             (MeshMsg::AuthComplete { id: [0; 32], founder: None }, 9),
             (MeshMsg::AuthCompleteRequest, 10),
+            (MeshMsg::ClaimDelegation(k.delegate_claim(&[1; 32], [2; 32], [3; 16])), 11),
         ];
         for (msg, index) in cases {
             let bytes = postcard::to_allocvec(&msg).unwrap();
@@ -3738,6 +3746,87 @@ mod wire_compat {
         // Sanity check: the legacy enum reads a frame it does know.
         let bytes = postcard::to_allocvec(&MeshMsg::Trust(k.genesis())).unwrap();
         assert!(postcard::from_bytes::<LegacyMeshMsg>(&bytes).is_ok());
+    }
+
+    /// Protocol v8: APPENDED `TrustEntry::BoundGenesis` (index 6) and `MeshMsg::ClaimDelegation`
+    /// (index 11). Pin their discriminants and prove a v7 peer skips them cleanly while still
+    /// decoding all v7 frames on legacy boards.
+    #[test]
+    fn v8_bound_genesis_and_claim_delegation_pinned_and_v7_peers_skip_them() {
+        use crate::epoch::AccessMode;
+        use crate::identity::{DeviceKey, Role};
+        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+
+        let creator = DeviceKey::from_seed(&[9u8; 32]);
+        let delegate = DeviceKey::from_seed(&[10u8; 32]);
+        let topic = [0xab; 32];
+        let delegation = creator.delegate_claim(&topic, delegate.id(), [7; 16]);
+        let bound_genesis = delegate.bound_genesis(&topic, Some(delegation.clone()));
+
+        let bound_genesis_bytes = postcard::to_allocvec(&bound_genesis).unwrap();
+        assert_eq!(bound_genesis_bytes[0], 6, "TrustEntry::BoundGenesis variant index moved");
+        let mesh_bound_genesis_bytes = postcard::to_allocvec(&MeshMsg::Trust(bound_genesis)).unwrap();
+        assert_eq!(&mesh_bound_genesis_bytes[..2], [4, 6], "MeshMsg::Trust(BoundGenesis) wire prefix moved");
+
+        let mesh_delegation_bytes = postcard::to_allocvec(&MeshMsg::ClaimDelegation(delegation)).unwrap();
+        assert_eq!(mesh_delegation_bytes[0], 11, "MeshMsg::ClaimDelegation variant index moved");
+
+        #[derive(serde::Deserialize)]
+        enum LegacyV7TrustEntry {
+            #[allow(dead_code)]
+            Genesis { founder: [u8; 32], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Grant { device: [u8; 32], role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Revoke { device: [u8; 32], by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            Passkey { cred: PasskeyCredential, role: Role, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+            #[allow(dead_code)]
+            PasskeyLink { device: [u8; 32], cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+            #[allow(dead_code)]
+            Access { mode: AccessMode, clock: u64, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+        }
+
+        #[derive(serde::Deserialize)]
+        enum LegacyV7MeshMsg {
+            #[allow(dead_code)]
+            Sync(SyncMsg),
+            #[allow(dead_code)]
+            Presence { id: [u8; 32], neighbors: Vec<[u8; 32]> },
+            #[allow(dead_code)]
+            Chunk { id: u64, index: u32, total: u32, bytes: Vec<u8> },
+            #[allow(dead_code)]
+            Version { id: [u8; 32], proto: u32 },
+            #[allow(dead_code)]
+            Trust(LegacyV7TrustEntry),
+            #[allow(dead_code)]
+            SignedSync(crate::identity::SignedWrite),
+            #[allow(dead_code)]
+            Request(crate::onboard::JoinRequest),
+            #[allow(dead_code)]
+            Epoch(crate::epoch::EpochAnnounce),
+            #[allow(dead_code)]
+            Sealed(crate::epoch::SealedMsg),
+            #[allow(dead_code)]
+            AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
+            #[allow(dead_code)]
+            AuthCompleteRequest,
+        }
+
+        assert!(postcard::from_bytes::<LegacyV7TrustEntry>(&bound_genesis_bytes).is_err());
+        assert!(postcard::from_bytes::<LegacyV7MeshMsg>(&mesh_bound_genesis_bytes).is_err());
+        assert!(postcard::from_bytes::<LegacyV7MeshMsg>(&mesh_delegation_bytes).is_err());
+
+        // v7 peers still decode all v7 frames cleanly from a v8 peer on a legacy board.
+        for msg in [
+            MeshMsg::Trust(creator.genesis()),
+            MeshMsg::Trust(creator.set_access(AccessMode::LinkViewer, 1, [0; 16])),
+            MeshMsg::AuthComplete { id: [1; 32], founder: Some(creator.id()) },
+            MeshMsg::Sync(SyncMsg::Hello { versions: vec![], lww_versions: vec![] }),
+        ] {
+            let bytes = postcard::to_allocvec(&msg).unwrap();
+            assert!(postcard::from_bytes::<LegacyV7MeshMsg>(&bytes).is_ok());
+        }
     }
 
     /// A peer answers each neighbor's `AuthCompleteRequest` at most once per
@@ -4651,7 +4740,7 @@ mod tests {
 
     #[test]
     fn durable_record_layout_is_pinned() {
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
         let lww = DurablePath { path: "a".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
         let bytes = postcard::to_allocvec(&lww).unwrap();
         let mut expected = vec![1u8, 97, 1, 1];
