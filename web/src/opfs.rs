@@ -352,6 +352,38 @@ pub(crate) async fn read_text_path_checked(topic: &[u8; 32], path: &str) -> Look
     lookup
 }
 
+/// Strict, single-attempt byte read for an unlocked app text read (`valid_text_path` checked):
+/// walks `checked_parent` (no empty-component skipping) and calls [`read_checked_bytes`]
+/// (`getFile` + `arrayBuffer`) with no `NotReadableError` retry loop so concurrent writes
+/// fall back to `RecoveryLock` immediately.
+/// Returns `Ok(None)` only when the board/parent/file is absent (`NotFoundError`),
+/// `Ok(Some(bytes))` once `arrayBuffer` resolves, or `Err(e)` on any read error
+/// (including `NotReadableError`).
+pub(crate) async fn read_text_bytes_unlocked(
+    topic: &[u8; 32],
+    path: &str,
+) -> Result<Option<Vec<u8>>, JsValue> {
+    let t = crate::perf::start();
+    let result = async {
+        let name = text_leaf(path)?;
+        if fail_recovery_io(topic, path, RecoveryIo::ReadText) {
+            return Err(web_sys::DomException::new_with_message_and_name(
+                "injected OPFS read failure",
+                "NotReadableError",
+            )
+            .map(JsValue::from)
+            .unwrap_or_else(|_| JsValue::from_str("NotReadableError")));
+        }
+        let Some(parent) = checked_parent(topic, path).await? else {
+            return Ok(None);
+        };
+        read_checked_bytes(&parent, name).await
+    }
+    .await;
+    crate::perf::measure("opfs:read-text", t);
+    result
+}
+
 async fn read_text_path_unmeasured(topic: &[u8; 32], path: &str) -> Lookup<String> {
     lookup_result(async {
         let name = text_leaf(path)?;

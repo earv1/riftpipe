@@ -475,6 +475,25 @@ impl TextActivity {
     }
 }
 
+fn decode_state_cursor(
+    cursor: JsValue,
+    topic: &[u8; 32],
+    device: &DeviceId,
+) -> Result<Option<RecoveryState>, JsValue> {
+    if cursor.is_null() {
+        Ok(None)
+    } else {
+        let bytes: Uint8Array = cursor
+            .dyn_into::<IdbCursorWithValue>()?
+            .value()?
+            .dyn_into()
+            .map_err(|_| error("invalid IndexedDB recovery value type"))?;
+        Ok(Some(
+            RecoveryState::decode(&bytes.to_vec(), topic, device).map_err(|e| error(&e))?,
+        ))
+    }
+}
+
 fn decode_activity_cursor(cursor: JsValue) -> Result<TextActivity, JsValue> {
     if cursor.is_null() {
         Ok(TextActivity::default())
@@ -691,20 +710,7 @@ impl RecoveryLock {
             );
             move || {
                 let evaluated: Result<_, JsValue> = (|| {
-                    let cursor = state_req.result()?;
-                    let old = if cursor.is_null() {
-                        None
-                    } else {
-                        let bytes: Uint8Array = cursor
-                            .dyn_into::<IdbCursorWithValue>()?
-                            .value()?
-                            .dyn_into()
-                            .map_err(|_| error("invalid IndexedDB recovery value type"))?;
-                        Some(
-                            RecoveryState::decode(&bytes.to_vec(), &topic, &device)
-                                .map_err(|e| error(&e))?,
-                        )
-                    };
+                    let old = decode_state_cursor(state_req.result()?, &topic, &device)?;
                     let old_snapshot = old.clone();
                     let mut output = change(old)?;
                     if let (true, Some(state)) = (write, output.0.as_ref()) {
@@ -1660,9 +1666,221 @@ pub(crate) async fn read_fenced_text(topic: [u8; 32], path: String) -> Option<St
     read_fenced_text_in(navigator_locks(), topic, path).await
 }
 
+enum UnlockedSnapshot {
+    Ready {
+        state: RecoveryState,
+        activity: TextActivity,
+        record_token: Option<String>,
+    },
+    MissingLedger,
+}
+
+async fn read_unlocked_snapshot(
+    topic: [u8; 32],
+    device: DeviceId,
+) -> Result<UnlockedSnapshot, JsValue> {
+    let tx = transaction(|db| db.transaction_with_str(BOARDS)).await?;
+    let store = tx.object_store(BOARDS)?;
+    let state_req = store.open_cursor_with_range(&board_key(&topic).into())?;
+    let activity_req = store.open_cursor_with_range(&text_activity_key(&topic).into())?;
+    let token_req = store.open_cursor_with_range(&record_token_key(&topic).into())?;
+    transaction_done(&tx).await?;
+    let Some(state) = decode_state_cursor(state_req.result()?, &topic, &device)? else {
+        return Ok(UnlockedSnapshot::MissingLedger);
+    };
+    let activity = decode_activity_cursor(activity_req.result()?)?;
+    let token_cursor = token_req.result()?;
+    let record_token = if token_cursor.is_null() {
+        None
+    } else {
+        let val = token_cursor.dyn_into::<IdbCursorWithValue>()?.value()?;
+        Some(
+            val.as_string()
+                .ok_or_else(|| error("invalid IndexedDB record token value type"))?,
+        )
+    };
+    Ok(UnlockedSnapshot::Ready {
+        state,
+        activity,
+        record_token,
+    })
+}
+
+enum FastRead {
+    Hit(Option<String>),
+    Fallback { saw_in_flight: bool },
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNLOCKED_READ_HITS: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+    static UNLOCKED_READ_FALLBACKS: RefCell<std::collections::HashMap<[u8; 32], usize>> = RefCell::default();
+}
+
+#[cfg(test)]
+pub(crate) fn unlocked_read_hits(topic: &[u8; 32]) -> usize {
+    UNLOCKED_READ_HITS.with(|n| n.borrow().get(topic).copied().unwrap_or(0))
+}
+
+#[cfg(test)]
+pub(crate) fn unlocked_read_fallbacks(topic: &[u8; 32]) -> usize {
+    UNLOCKED_READ_FALLBACKS.with(|n| n.borrow().get(topic).copied().unwrap_or(0))
+}
+
+async fn try_read_unlocked_text<F1, F2>(
+    locks: &JsValue,
+    topic: [u8; 32],
+    device: DeviceId,
+    path: &str,
+    after_first_ledger: F1,
+    after_opfs_read: F2,
+) -> FastRead
+where
+    F1: Future<Output = ()>,
+    F2: Future<Output = ()>,
+{
+    if !valid_text_path(path) {
+        return FastRead::Fallback {
+            saw_in_flight: false,
+        };
+    }
+    if older_build_present_in(locks, &topic).await {
+        return FastRead::Fallback {
+            saw_in_flight: false,
+        };
+    }
+    // R1: check ledger + text activity + record token before reading OPFS.
+    let Ok(UnlockedSnapshot::Ready {
+        state: s1,
+        activity: a1,
+        record_token: token1,
+    }) = read_unlocked_snapshot(topic, device).await
+    else {
+        return FastRead::Fallback {
+            saw_in_flight: false,
+        };
+    };
+    if s1.text_intents().contains_key(path) {
+        return FastRead::Fallback {
+            saw_in_flight: !a1.in_flight.is_empty(),
+        };
+    }
+    if a1.in_flight.contains(path) {
+        return FastRead::Fallback {
+            saw_in_flight: true,
+        };
+    }
+    let seq1 = a1.seq;
+    after_first_ledger.await;
+
+    // R2: single-attempt OPFS read, decoded strictly before R3 starts.
+    let bytes = match opfs::read_text_bytes_unlocked(&topic, path).await {
+        Ok(b) => b,
+        Err(_) => {
+            return FastRead::Fallback {
+                saw_in_flight: false,
+            }
+        }
+    };
+    let text = match bytes {
+        None => None,
+        Some(b) if b.is_empty() => {
+            return FastRead::Fallback {
+                saw_in_flight: false,
+            }
+        }
+        Some(b) => {
+            let Ok(s) = String::from_utf8(b) else {
+                return FastRead::Fallback {
+                    saw_in_flight: false,
+                };
+            };
+            Some(s)
+        }
+    };
+    after_opfs_read.await;
+
+    if older_build_present_in(locks, &topic).await {
+        return FastRead::Fallback {
+            saw_in_flight: false,
+        };
+    }
+    // R3: second read-only IDB tx started strictly after OPFS arrayBuffer resolved.
+    let Ok(UnlockedSnapshot::Ready {
+        state: s2,
+        activity: a2,
+        record_token: token2,
+    }) = read_unlocked_snapshot(topic, device).await
+    else {
+        return FastRead::Fallback {
+            saw_in_flight: false,
+        };
+    };
+    if s2.text_intents().contains_key(path) {
+        return FastRead::Fallback {
+            saw_in_flight: !a2.in_flight.is_empty(),
+        };
+    }
+    if a2.in_flight.contains(path) {
+        return FastRead::Fallback {
+            saw_in_flight: true,
+        };
+    }
+    if token1 != token2 {
+        return FastRead::Fallback {
+            saw_in_flight: !a2.in_flight.is_empty(),
+        };
+    }
+    if !a2.unchanged_for_path(seq1, path) {
+        return FastRead::Fallback {
+            saw_in_flight: !a2.in_flight.is_empty(),
+        };
+    }
+    FastRead::Hit(text)
+}
+
 /// [`read_fenced_text`] through the `navigator.locks` object `locks`.
 async fn read_fenced_text_in(locks: Result<JsValue, JsValue>, topic: [u8; 32], path: String) -> Option<String> {
+    read_fenced_text_with_hooks(
+        locks,
+        topic,
+        path,
+        std::future::ready(()),
+        std::future::ready(()),
+    )
+    .await
+}
+
+pub(crate) async fn read_fenced_text_with_hooks<F1, F2>(
+    locks: Result<JsValue, JsValue>,
+    topic: [u8; 32],
+    path: String,
+    after_first_ledger: F1,
+    after_opfs_read: F2,
+) -> Option<String>
+where
+    F1: Future<Output = ()>,
+    F2: Future<Output = ()>,
+{
     let device = crate::tree_sync::load_or_create_device().id();
+    let mut saw_in_flight = false;
+    if let Ok(ref l) = locks {
+        let t = crate::perf::start();
+        match try_read_unlocked_text(l, topic, device, &path, after_first_ledger, after_opfs_read).await {
+            FastRead::Hit(text) => {
+                crate::perf::measure("recovery:read-unlocked-hit", t);
+                #[cfg(test)]
+                UNLOCKED_READ_HITS.with(|n| *n.borrow_mut().entry(topic).or_default() += 1);
+                return text;
+            }
+            FastRead::Fallback { saw_in_flight: stale } => {
+                crate::perf::measure("recovery:read-unlocked-fallback", t);
+                #[cfg(test)]
+                UNLOCKED_READ_FALLBACKS.with(|n| *n.borrow_mut().entry(topic).or_default() += 1);
+                saw_in_flight = stale;
+            }
+        }
+    }
     // Dropped once the read holds the lock, or when the lock request fails without running it.
     let waiting = Rc::new(RefCell::new(Some(WaitingAppRead::new(topic))));
     let read = {
@@ -1670,6 +1888,9 @@ async fn read_fenced_text_in(locks: Result<JsValue, JsValue>, topic: [u8; 32], p
         let waiting = waiting.clone();
         move |lock: RecoveryLock| async move {
             waiting.borrow_mut().take();
+            if saw_in_flight {
+                let _ = lock.clear_stale_in_flight().await;
+            }
             match lock.load_or_new(device).await {
                 Ok(state) => Ok(Some(lock.read_visible_from(&state, &path).await)),
                 Err(e) => {
