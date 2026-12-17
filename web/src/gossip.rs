@@ -4784,5 +4784,190 @@ mod tests {
         }).await.unwrap();
     }
 
+    #[wasm_bindgen_test]
+    async fn creator_bound_stray_claim_rejected_on_third_device() {
+        let a_key = DeviceKey::from_seed(&[131; 32]);
+        let b_key = DeviceKey::from_seed(&[132; 32]);
+        let c_key = DeviceKey::from_seed(&[133; 32]);
+        let board = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding = BoardBinding::from_secret(&board);
+
+        let stray = Accepted {
+            apply: vec![],
+            read_only: vec![],
+            send: vec![
+                MeshMsg::Trust(b_key.bound_genesis(&binding.topic, None)),
+                MeshMsg::Trust(b_key.genesis()),
+            ],
+            send_full_state: false,
+        };
+        let creator_claim = Accepted {
+            apply: vec![],
+            read_only: vec![],
+            send: vec![MeshMsg::Trust(a_key.bound_genesis(&binding.topic, None))],
+            send_full_state: false,
+        };
+
+        let session = Rc::new(());
+        let c = Rc::new(RefCell::new(
+            Auth::load_authoritative(c_key, binding, false).await.unwrap(),
+        ));
+        hear(binding, &c, &session, &stray).await;
+        assert!(c.borrow().trust.founder().is_none(), "stray claims from non-creator are rejected");
+        assert!(c.borrow().entries.is_empty());
+
+        hear(binding, &c, &session, &creator_claim).await;
+        assert_eq!(c.borrow().trust.founder(), Some(a_key.id()));
+
+        let reloaded = Auth::load_authoritative(DeviceKey::from_seed(&[133; 32]), binding, true)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.trust.founder(), Some(a_key.id()));
+    }
+
+    #[wasm_bindgen_test]
+    async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() {
+        use crate::rendezvous::{DiscoveryMode, WebDiscovery};
+
+        let a_key = DeviceKey::from_seed(&[141; 32]);
+        let b_key = DeviceKey::from_seed(&[142; 32]);
+        let x_key = DeviceKey::from_seed(&[143; 32]);
+        let c_key = DeviceKey::from_seed(&[144; 32]);
+        let board = riftpipe_core::crypto::BoardSecret::generate_bound(a_key.id());
+        let binding = BoardBinding::from_secret(&board);
+        clear_delegation(&binding.topic);
+
+        // Pre-filter negatives on unclaimed browser B.
+        let mut b = Auth::load_authoritative(DeviceKey::from_seed(&[142; 32]), binding, false)
+            .await
+            .unwrap();
+        let wrong_delegate = a_key.delegate_claim(&binding.topic, x_key.id(), [1; 16]);
+        assert!(!b.ingest_gossip_delegation(wrong_delegate));
+        assert!(b.delegation.is_none());
+        assert!(local_storage()
+            .unwrap()
+            .get_item(&delegation_store_key(&binding.topic))
+            .unwrap()
+            .is_none());
+
+        let mut bad_sig = a_key.delegate_claim(&binding.topic, b_key.id(), [1; 16]);
+        bad_sig.sig[0] ^= 0xff;
+        assert!(!b.ingest_gossip_delegation(bad_sig));
+        assert!(b.delegation.is_none());
+        assert!(local_storage()
+            .unwrap()
+            .get_item(&delegation_store_key(&binding.topic))
+            .unwrap()
+            .is_none());
+
+        let mut b_claimed = Auth::load_authoritative(DeviceKey::from_seed(&[142; 32]), binding, false)
+            .await
+            .unwrap();
+        b_claimed.add_trust(a_key.bound_genesis(&binding.topic, None));
+        let d1 = a_key.delegate_claim(&binding.topic, b_key.id(), [2; 16]);
+        assert!(!b_claimed.ingest_gossip_delegation(d1.clone()));
+        assert!(b_claimed.delegation.is_none());
+
+        assert!(b.ingest_gossip_delegation(d1.clone()));
+        assert_eq!(b.delegation.as_ref(), Some(&d1));
+        let d2 = a_key.delegate_claim(&binding.topic, b_key.id(), [3; 16]);
+        assert!(!b.ingest_gossip_delegation(d2));
+        assert_eq!(b.delegation.as_ref(), Some(&d1));
+        assert_eq!(load_delegation(&binding, &b_key.id()), Some(d1.clone()));
+
+        // Positive path: offline active session + d1. token + catch-up bypass + claim + third device.
+        clear_delegation(&binding.topic);
+        clear_active();
+        let cfg = WebDiscovery {
+            mode: DiscoveryMode::Dht,
+            pkarr_relays: Some(vec![]),
+            ..Default::default()
+        };
+        let node = Node::bind_with(SecretKey::generate(), &cfg)
+            .await
+            .expect("bind");
+        let mesh = node.join(board, None, &[]).await.expect("join");
+        let b_auth = Auth::load_authoritative(DeviceKey::from_seed(&[142; 32]), binding, false)
+            .await
+            .unwrap();
+        set_active(GossipTreeSync::new(
+            mesh,
+            riftpipe_core::sync::Syncer::new(gossip_agent()),
+            Rc::new(|_| {}),
+            b_auth,
+        ));
+
+        GOSSIP.with(|c| {
+            let guard = c.borrow();
+            let bs = guard.as_ref().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&bs.auth_state()).unwrap();
+            assert_eq!(v["canClaim"], false);
+        });
+        assert_eq!(accept_claim_delegation("d1.invalid".into()), Ok(false));
+        assert_eq!(accept_claim_delegation(d1.encode_token()), Ok(true));
+        assert_eq!(load_delegation(&binding, &b_key.id()), Some(d1.clone()));
+        GOSSIP.with(|c| {
+            let guard = c.borrow();
+            let bs = guard.as_ref().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&bs.auth_state()).unwrap();
+            assert_eq!(v["canClaim"], true);
+            assert_eq!(v["delegated"], true);
+        });
+
+        let session = Rc::new(());
+        let sy = Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new(gossip_agent())));
+        let b_rc = Rc::new(RefCell::new(
+            Auth::load_authoritative(DeviceKey::from_seed(&[142; 32]), binding, false)
+                .await
+                .unwrap(),
+        ));
+        assert_eq!(b_rc.borrow().delegation.as_ref(), Some(&d1));
+        let (wake, _) = futures_channel::mpsc::unbounded();
+        let text = MeshText::new(
+            binding.topic,
+            sy.clone(),
+            b_rc.clone(),
+            Rc::downgrade(&session),
+            Rc::new(std::cell::Cell::new(false)),
+            Out {
+                q: Rc::new(RefCell::new(OutQueue::new())),
+                wake,
+            },
+            Rc::new(|_| {}),
+            SessionRebirths::default(),
+            true,
+            [9; 32],
+        );
+        assert!(!text.claim_waits_for_catch_up());
+
+        let (ok, acc) = trust_action(binding, b_rc.clone(), sy, Rc::downgrade(&session), TrustAction::Claim)
+            .await
+            .expect("delegated claim");
+        assert!(ok);
+        assert!(acc.send.iter().any(|m| matches!(
+            m,
+            MeshMsg::Trust(TrustEntry::BoundGenesis {
+                founder,
+                delegation: Some(got_d),
+                ..
+            }) if *founder == b_key.id() && *got_d == d1
+        )));
+        assert!(b_rc.borrow().delegation.is_none());
+        assert!(local_storage()
+            .unwrap()
+            .get_item(&delegation_store_key(&binding.topic))
+            .unwrap()
+            .is_none());
+
+        let mut c = Auth::new(c_key, binding);
+        assert!(c.trust.founder().is_none());
+        for m in &acc.send {
+            c.accept(dup(m));
+        }
+        assert_eq!(c.trust.founder(), Some(b_key.id()));
+
+        clear_active();
+    }
+
 
 }
