@@ -299,6 +299,8 @@ const EPOCH_STORE_PREFIX: &str = "riftpipe:epochs:";
 /// localStorage key prefix: `riftpipe:ask:<hex topic>` = our pending join request on that board
 /// (`JoinRequest::encode`), so a reload keeps waiting on the same ask (same safety code).
 const ASK_STORE_PREFIX: &str = "riftpipe:ask:";
+/// localStorage key prefix: `riftpipe:claim_delegation:<hex topic>` = `hex(postcard(ClaimDelegation))`.
+const DELEGATION_STORE_PREFIX: &str = "riftpipe:claim_delegation:";
 
 /// What handling a message (or an auth action) produced, for the driver to act
 /// on: content to apply to the syncer, read requests to answer without trusting
@@ -462,6 +464,25 @@ impl Auth {
             self.my_request = None;
             self.ask_schedule.clear();
             forget_ask(&self.topic());
+        }
+        if self.trust.founder().is_some() {
+            self.delegation = None;
+            clear_delegation(&self.topic());
+        }
+    }
+
+    fn ingest_gossip_delegation(&mut self, d: ClaimDelegation) -> bool {
+        let Some(creator) = self.binding.creator else { return false };
+        if !self.locked()
+            && d.delegate == self.my_id()
+            && self.delegation.is_none()
+            && d.verify(&self.topic(), &creator)
+        {
+            persist_delegation(&self.topic(), &d);
+            self.delegation = Some(d);
+            true
+        } else {
+            false
         }
     }
 
@@ -1078,6 +1099,9 @@ impl Auth {
             let state = load_trust_locked(&lock, binding, a.my_id()).await?;
             ordered_auth(binding, a.identity.seed(), state.accepted_trust().expect("initialized trust"))?;
             a.install_trust(&state, Vec::new(), false);
+            if !a.locked() {
+                a.delegation = load_delegation(&binding, &a.my_id());
+            }
             a.restore_ask();
             Ok(a)
         }).await.map_err(|e| {
@@ -1095,6 +1119,10 @@ impl Auth {
         // The ledger is append-only: iterating in accepted order preserves access and re-grants.
         for e in state.accepted_trust().expect("initialized trust") {
             if !self.trust.holds(e) { self.add_trust(e.clone()); }
+        }
+        if self.trust.founder().is_some() {
+            self.delegation = None;
+            clear_delegation(&self.topic());
         }
         self.deferred_trust = deferred;
         let mut ing = self.epochs.retry_pending(&self.trust);
@@ -1196,9 +1224,9 @@ async fn update_trust_locked(
     lock: &RecoveryLock, binding: BoardBinding, au: &RefCell<Auth>, sy: &SyncerCell,
     action: TrustAction, session: &Weak<()>,
 ) -> Result<(bool, Accepted), JsValue> {
-    let (seed, device, claimed, pending) = {
+    let (seed, device, claimed, pending, delegation) = {
         let a = au.borrow();
-        (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone())
+        (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone(), a.delegation.clone())
     };
     if matches!(action, TrustAction::Refresh) {
         // Read in the lock, so every write committed before it (a sibling tab's, a bare prepared
@@ -1224,6 +1252,7 @@ async fn update_trust_locked(
     let entries = state.accepted_trust().expect("initialized trust");
     let mut draft = ordered_auth(binding, seed, entries)?;
     draft.claimed_hint = claimed;
+    draft.delegation = delegation;
     let n = entries.len();
     let mut ok = false;
     let mut rotate = false;
@@ -1570,6 +1599,30 @@ fn load_ask(topic: &[u8; 32]) -> Option<JoinRequest> {
 fn forget_ask(topic: &[u8; 32]) {
     if let Some(store) = local_storage() {
         let _ = store.remove_item(&ask_store_key(topic));
+    }
+}
+
+fn delegation_store_key(topic: &[u8; 32]) -> String {
+    format!("{DELEGATION_STORE_PREFIX}{}", hex32(topic))
+}
+
+fn persist_delegation(topic: &[u8; 32], d: &ClaimDelegation) {
+    store_hex_postcard(&delegation_store_key(topic), d);
+}
+
+fn load_delegation(binding: &BoardBinding, me: &[u8; 32]) -> Option<ClaimDelegation> {
+    let creator = binding.creator?;
+    let d: ClaimDelegation = load_hex_postcard(&delegation_store_key(&binding.topic))?;
+    if d.delegate == *me && d.verify(&binding.topic, &creator) {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn clear_delegation(topic: &[u8; 32]) {
+    if let Some(store) = local_storage() {
+        let _ = store.remove_item(&delegation_store_key(topic));
     }
 }
 
@@ -2200,6 +2253,10 @@ fn dispatch_mesh_event(event: &str, detail: &str) {
     }
 }
 
+fn dispatch_auth_change(topic: &[u8; 32]) {
+    dispatch_mesh_event("riftpipe:auth-change", &hex32(topic));
+}
+
 /// Store `(state, peers)` in `cell` and announce it, changed or not — a new
 /// session's first status must reach the app even if it equals the cell's
 /// initial value (the pill may still show the previous board's).
@@ -2519,7 +2576,11 @@ impl GossipTreeSync {
                                     publish(&mut lane_results, Publish::AuthComplete);
                                 }
                             }
-                            MeshMsg::ClaimDelegation(_) => {}
+                            MeshMsg::ClaimDelegation(d) => {
+                                if ask_au.borrow_mut().ingest_gossip_delegation(d) {
+                                    dispatch_auth_change(&topic);
+                                }
+                            }
                             // Data messages (Trust / Request / Epoch / Sealed /
                             // Sync / SignedSync) — auth decides: auth state is
                             // ingested; a write is opened (if sealed), verified
@@ -3147,6 +3208,34 @@ pub(crate) fn active_auth_state() -> String {
             r#"{"locked":false,"device":"","authorized":false,"isAuthor":false,"author":"","requested":false,"canRead":true,"canWrite":true,"access":"editor","epoch":0,"isAdmin":false,"passkeys":0,"passkeyHere":false,"canClaim":false,"creator":"","delegated":false}"#.into()
         })
     })
+}
+
+/// Accept a creator-signed claim-delegation token (`d1.<base64url>`) for the active board.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = acceptClaimDelegation)]
+pub fn accept_claim_delegation(token: String) -> Result<bool, JsValue> {
+    let Some(d) = ClaimDelegation::decode_token(&token) else {
+        return Ok(false);
+    };
+    let accepted = GOSSIP.with(|c| {
+        let guard = c.borrow();
+        let bs = guard.as_ref()?;
+        let mut a = bs.auth.borrow_mut();
+        let creator = a.binding.creator?;
+        if !a.locked() && d.delegate == a.my_id() && d.verify(&a.topic(), &creator) {
+            let topic = a.topic();
+            persist_delegation(&topic, &d);
+            a.delegation = Some(d);
+            Some(topic)
+        } else {
+            None
+        }
+    });
+    if let Some(topic) = accepted {
+        dispatch_auth_change(&topic);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Debug: this peer's direct neighbors in the mesh (hex ids), as a JSON array.
