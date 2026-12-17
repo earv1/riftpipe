@@ -2269,9 +2269,14 @@ mod tests {
         for read in overlapping {
             match read {
                 Lookup::Found(record) if record == old || record == new => {}
-                // Chromium can invalidate a File snapshot before arrayBuffer() reads it.
-                // Only an overlapping read may return this error; it is not absence.
-                Lookup::Unreadable(reason) if reason.starts_with("NotReadableError: ") => {
+                // Chromium can invalidate a File snapshot before arrayBuffer() reads it, or report
+                // the entry gone (`NotFoundError`) for a handle it had just found, once the move
+                // replaced it (a name that isn't there reads as `Missing`, not this). Only an
+                // overlapping read may return these errors; they are not absence. Reads overlap the
+                // move more often since a record token bump reuses the tab's connection.
+                Lookup::Unreadable(reason)
+                    if reason.starts_with("NotReadableError: ") || reason.starts_with("NotFoundError: ") =>
+                {
                     web_sys::console::log_1(
                         &format!("overlapping OPFS record read: {reason}").into(),
                     );
