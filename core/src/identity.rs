@@ -24,6 +24,7 @@
 //! A registered passkey can vouch for further devices (`Passkey` + `PasskeyLink`, `core::passkey`).
 
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,14 @@ impl DeviceKey {
         let sig = self.sign(&access_msg(mode, clock, &by, &nonce)).to_vec();
         TrustEntry::Access { mode, clock, by, nonce, sig }
     }
+
+    /// Set or clear the board's on-demand server (an Admin action — validated on apply).
+    /// `board`: gossip topic (`BoardSecret::topic()`); `clock`: [`TrustLog::next_server_clock`]; `nonce`: fresh random.
+    pub fn set_server(&self, board: &[u8; 32], server: Option<ServerSpec>, clock: u64, nonce: [u8; 16]) -> TrustEntry {
+        let by = self.id();
+        let sig = self.sign(&server_msg(board, &server, clock, &by, &nonce)).to_vec();
+        TrustEntry::Server { server, clock, by, nonce, sig }
+    }
 }
 
 /// Verify `sig` by `id` over `msg`. `false` on a bad key, wrong-length, or bad
@@ -211,8 +220,159 @@ pub enum TrustEntry {
     Access { mode: AccessMode, clock: u64, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
     /// Creator-bound board root (protocol v8, APPENDED at index 6).
     BoundGenesis { founder: DeviceId, delegation: Option<ClaimDelegation>, sig: Vec<u8> },
+    /// `by` (must be a current Admin) sets or clears the board's on-demand server. Among applied
+    /// entries whose signer is an Admin *right now*, the one with the largest `(clock, by, nonce)`
+    /// wins; `clock` is [`TrustLog::next_server_clock`] (`u64::MAX` is rejected). APPENDED (protocol v9, index 7).
+    Server { server: Option<ServerSpec>, clock: u64, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
 }
 
+pub const MAX_SERVER_URL_LEN: usize = 256;
+pub const MAX_PENDING_SERVER: usize = 64;
+
+fn is_denied_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.octets()[0] == 0
+}
+
+fn is_denied_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // IPv4-mapped IPv6 (::ffff:0:0/96) and IPv4-compatible (::/96).
+    if seg[..6] == [0, 0, 0, 0, 0, 0xffff] || seg[..6] == [0, 0, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        return is_denied_ipv4(v4);
+    }
+    false
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn looks_numeric_or_hex_label(label: &str) -> bool {
+    label.bytes().all(|b| b.is_ascii_digit())
+        || label.strip_prefix("0x").or_else(|| label.strip_prefix("0X"))
+            .map_or(false, |h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Validate a server wake or head base URL with strict SSRF defenses.
+pub fn validate_server_url(raw: &str, allow_dev: bool) -> bool {
+    if raw.is_empty() || raw.len() > MAX_SERVER_URL_LEN || !raw.is_ascii() {
+        return false;
+    }
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    if raw.contains(['@', '?', '#', '\\']) {
+        return false;
+    }
+    let (is_http, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return false;
+    };
+    if is_http && !allow_dev {
+        return false;
+    }
+    let (authority, _path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() || authority.contains('%') {
+        return false;
+    }
+    if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else { return false };
+        let inner = &authority[1..end];
+        let port_part = &authority[end + 1..];
+        if !port_part.is_empty() {
+            let Some(p) = port_part.strip_prefix(':') else { return false };
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(n) if n > 0) {
+                return false;
+            }
+        }
+        let Ok(v6) = inner.parse::<Ipv6Addr>() else { return false };
+        if is_http {
+            return v6 == Ipv6Addr::LOCALHOST;
+        }
+        return allow_dev || !is_denied_ipv6(v6);
+    }
+    if authority.contains(['[', ']']) {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(n) if n > 0) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        if is_http {
+            return v4 == Ipv4Addr::LOCALHOST;
+        }
+        return allow_dev || !is_denied_ipv4(v4);
+    }
+    if host.ends_with("..") {
+        return false;
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if !labels.iter().all(|l| is_valid_dns_label(l)) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_http {
+        return lower == "localhost";
+    }
+    if !allow_dev {
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return false;
+        }
+        if let Some(last) = labels.last() {
+            if looks_numeric_or_hex_label(last) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// On-demand board server specification published by an Admin in [`TrustEntry::Server`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ServerSpec {
+    pub wake_url: String,
+    pub head_base_url: Option<String>,
+    pub endpoint_id: [u8; 32],
+    pub device_id: DeviceId,
+}
+
+impl ServerSpec {
+    pub fn validate_urls(&self, allow_dev: bool) -> bool {
+        validate_server_url(&self.wake_url, allow_dev)
+            && self.head_base_url.as_deref().map_or(true, |u| validate_server_url(u, allow_dev))
+    }
+}
 /// A board's trust-root binding: its gossip topic and, for v2 boards, the creating device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardBinding {
@@ -289,6 +449,9 @@ fn passkey_msg(cred: &PasskeyCredential, role: Role, by: &DeviceId, nonce: &[u8;
 fn access_msg(mode: AccessMode, clock: u64, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-access-v1", mode, clock, by, nonce)).expect("encode")
 }
+fn server_msg(board: &[u8; 32], server: &Option<ServerSpec>, clock: u64, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
+    postcard::to_allocvec(&("riftpipe-server-v1", board, server, clock, by, nonce)).expect("encode")
+}
 /// The WebAuthn challenge a passkey signs to link `device` into `board` (its gossip
 /// topic, see [`TrustLog::set_board`]) founded by `founder`. The board scopes it to
 /// one board — even across boards with the same founder and passkey; `nonce` makes
@@ -317,7 +480,8 @@ pub(crate) fn entry_id(e: &TrustEntry) -> [u8; 32] {
         | TrustEntry::Grant { sig, .. }
         | TrustEntry::Revoke { sig, .. }
         | TrustEntry::Passkey { sig, .. }
-        | TrustEntry::Access { sig, .. } => *blake3::hash(sig).as_bytes(),
+        | TrustEntry::Access { sig, .. }
+        | TrustEntry::Server { sig, .. } => *blake3::hash(sig).as_bytes(),
         TrustEntry::PasskeyLink { device, cred_id, nonce, .. } => {
             let msg = postcard::to_allocvec(&("riftpipe-passkey-link-id", device, cred_id, nonce)).expect("encode");
             *blake3::hash(&msg).as_bytes()
@@ -365,6 +529,14 @@ struct AccessSetting {
     entry: TrustEntry,
 }
 
+#[derive(Clone, Debug)]
+struct ServerSetting {
+    clock: u64,
+    by: DeviceId,
+    nonce: [u8; 16],
+    server: Option<ServerSpec>,
+}
+
 /// The authorized device set for one board, built from [`TrustEntry`]s.
 #[derive(Default)]
 pub struct TrustLog {
@@ -375,6 +547,8 @@ pub struct TrustLog {
     roles: HashMap<DeviceId, Role>,
     /// Entries whose signature checked out but that couldn't apply yet.
     pending: Vec<TrustEntry>,
+    /// Deferred `TrustEntry::Server` entries awaiting `board` or Admin signer grant.
+    pending_server: Vec<TrustEntry>,
     /// Entries out of `pending` that applied since the last [`TrustLog::take_newly_applied`].
     drained: Vec<TrustEntry>,
     /// Dedup — entry ids already applied (idempotent replay).
@@ -386,6 +560,10 @@ pub struct TrustLog {
     /// Every applied `Access` entry; the winner is recomputed against the current roles
     /// ([`TrustLog::access`]), so revoking a signer drops its settings in any arrival order.
     access: Vec<AccessSetting>,
+    /// Every applied `Server` entry; the winner is recomputed against current Admin roles.
+    server_entries: Vec<ServerSetting>,
+    /// Allow loopback/dev URLs (`http://localhost`, private IPs) in tests and local dev.
+    allow_dev_urls: bool,
 }
 
 impl TrustLog {
@@ -464,6 +642,40 @@ impl TrustLog {
             Some(a) => Some(a.clock.saturating_add(1)).filter(|c| *c < u64::MAX),
         }
     }
+    /// Allow loopback/dev server URLs (`http://localhost`, private IPs) during tests and local dev.
+    pub fn set_allow_dev_urls(&mut self, allow: bool) {
+        self.allow_dev_urls = allow;
+    }
+
+    fn server_winner(&self) -> Option<&ServerSetting> {
+        self.server_entries
+            .iter()
+            .filter(|s| self.role(&s.by) == Some(Role::Admin))
+            .max_by_key(|s| (s.clock, s.by, s.nonce))
+    }
+
+    /// The board's active on-demand server: the highest `(clock, by, nonce)` among applied
+    /// `TrustEntry::Server` entries whose signer is currently an Admin, provided the winning
+    /// server's `device_id` is still authorized.
+    pub fn server(&self) -> Option<&ServerSpec> {
+        let spec = self.server_winner()?.server.as_ref()?;
+        self.is_authorized(&spec.device_id).then_some(spec)
+    }
+
+    /// Next clock for a new `TrustEntry::Server` (one past the winning clock, saturated below `u64::MAX`).
+    pub fn next_server_clock(&self) -> u64 {
+        match self.server_winner() {
+            None => 1,
+            Some(s) => s.clock.saturating_add(1).min(u64::MAX - 1),
+        }
+    }
+
+    /// Sorted `entry_id`s of all applied entries (excluding pending buffers), for `core::head`.
+    pub fn applied_entry_ids(&self) -> Vec<[u8; 32]> {
+        let mut ids: Vec<[u8; 32]> = self.applied.iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
 
     /// Entries that applied out of the buffer (their signer became known) since the
     /// last call — callers that store and re-send only applied entries add these.
@@ -513,6 +725,13 @@ impl TrustLog {
                 true
             }
             Outcome::Deferred => {
+                if matches!(entry, TrustEntry::Server { .. }) {
+                    if self.pending_server.len() >= MAX_PENDING_SERVER {
+                        return false;
+                    }
+                    self.pending_server.push(entry);
+                    return false;
+                }
                 let is_genesis = |e: &TrustEntry| matches!(e, TrustEntry::Genesis { .. } | TrustEntry::BoundGenesis { .. });
                 if is_genesis(&entry) && self.pending.iter().filter(|e| is_genesis(e)).count() >= MAX_PENDING_GENESIS {
                     return false;
@@ -549,6 +768,21 @@ impl TrustLog {
                         progressed = true;
                     }
                     Outcome::Deferred => self.pending.push(e),
+                    Outcome::Rejected => {}
+                }
+            }
+            for e in std::mem::take(&mut self.pending_server) {
+                let id = entry_id(&e);
+                if self.applied.contains(&id) {
+                    continue;
+                }
+                match self.try_apply(&e) {
+                    Outcome::Applied => {
+                        self.applied.insert(id);
+                        self.drained.push(e);
+                        progressed = true;
+                    }
+                    Outcome::Deferred => self.pending_server.push(e),
                     Outcome::Rejected => {}
                 }
             }
@@ -689,6 +923,34 @@ impl TrustLog {
                             nonce: *nonce,
                             mode: *mode,
                             entry: entry.clone(),
+                        });
+                        Outcome::Applied
+                    }
+                    _ => Outcome::Deferred,
+                }
+            }
+            TrustEntry::Server { server, clock, by, nonce, sig } => {
+                if *clock == u64::MAX {
+                    return Outcome::Rejected;
+                }
+                if let Some(spec) = server {
+                    if !spec.validate_urls(self.allow_dev_urls) {
+                        return Outcome::Rejected;
+                    }
+                }
+                let Some(binding) = self.board else {
+                    return Outcome::Deferred;
+                };
+                if !verify(by, &server_msg(&binding.topic, server, *clock, by, nonce), sig) {
+                    return Outcome::Rejected;
+                }
+                match self.role(by) {
+                    Some(Role::Admin) => {
+                        self.server_entries.push(ServerSetting {
+                            clock: *clock,
+                            by: *by,
+                            nonce: *nonce,
+                            server: server.clone(),
                         });
                         Outcome::Applied
                     }
@@ -1593,5 +1855,222 @@ mod tests {
         bytes.push(0x01);
         let trailing = format!("{CLAIM_DELEGATE_TOKEN_PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&bytes));
         assert!(ClaimDelegation::decode_token(&trailing).is_none());
+    }
+    fn test_server_spec(dev: &DeviceKey, suffix: &str) -> ServerSpec {
+        ServerSpec {
+            wake_url: format!("https://wake{suffix}.example.com/wake"),
+            head_base_url: Some(format!("https://head{suffix}.example.com/heads")),
+            endpoint_id: [0xaa; 32],
+            device_id: dev.id(),
+        }
+    }
+
+    #[test]
+    fn server_url_validation_rejects_ssrf_and_malformed_urls() {
+        // Valid public URLs.
+        assert!(validate_server_url("https://wake.example.com/wake", false));
+        assert!(validate_server_url("https://wake.example.com:8443/v1/wake", false));
+        assert!(validate_server_url("https://1.1.1.1/wake", false));
+        assert!(validate_server_url("https://[2606:4700:4700::1111]:8443/wake", false));
+
+        // Length, ASCII, whitespace, userinfo/query/fragment.
+        assert!(!validate_server_url("", false));
+        assert!(!validate_server_url(&format!("https://a.example.com/{}", "x".repeat(MAX_SERVER_URL_LEN)), false));
+        assert!(!validate_server_url("https://wake.example.com/wake ", false));
+        assert!(!validate_server_url("https://wake.example.com/\u{00e9}", false));
+        assert!(!validate_server_url("https://user@wake.example.com/wake", false));
+        assert!(!validate_server_url("https://wake.example.com/wake?x=1", false));
+        assert!(!validate_server_url("https://wake.example.com/wake#frag", false));
+        assert!(!validate_server_url("https://wake.example.com:0/wake", false));
+
+        // Private, loopback, link-local, unspecified, and IPv4-mapped IPv6 under https://.
+        for bad in [
+            "https://localhost/wake",
+            "https://sub.localhost/wake",
+            "https://localhost.:8443/wake",
+            "https://127.0.0.1/wake",
+            "https://127.1.2.3:8443/wake",
+            "https://10.0.0.1/wake",
+            "https://172.16.0.1/wake",
+            "https://172.31.255.254/wake",
+            "https://192.168.1.1/wake",
+            "https://169.254.169.254/latest/meta-data",
+            "https://0.0.0.0/wake",
+            "https://[::1]/wake",
+            "https://[::]/wake",
+            "https://[fc00::1]/wake",
+            "https://[fd12:3456::1]/wake",
+            "https://[fe80::1]/wake",
+            "https://[::ffff:127.0.0.1]/wake",
+            "https://[::ffff:10.0.0.1]/wake",
+            "https://[::ffff:169.254.169.254]/wake",
+            "https://[::ffff:192.168.1.1]/wake",
+            "https://[::ffff:172.16.0.1]/wake",
+            "https://[::ffff:0.0.0.0]/wake",
+            "https://2130706433/wake",
+            "https://0x7f000001/wake",
+            "http://127.0.0.1:8080/wake",
+            "http://localhost:8080/wake",
+            "http://[::1]:8080/wake",
+        ] {
+            assert!(!validate_server_url(bad, false), "must reject when allow_dev=false: {bad}");
+        }
+
+        // allow_dev allows loopback http:// and dev https://, still rejects non-loopback http://.
+        assert!(validate_server_url("http://127.0.0.1:8080/wake", true));
+        assert!(validate_server_url("http://[::1]:8080/wake", true));
+        assert!(validate_server_url("http://localhost:8080/wake", true));
+        assert!(validate_server_url("https://10.0.0.1:8443/wake", true));
+        assert!(!validate_server_url("http://example.com/wake", true));
+        assert!(!validate_server_url("http://10.0.0.1/wake", true));
+    }
+
+    #[test]
+    fn server_lww_and_tie_break_by_signer_then_nonce() {
+        let a = DeviceKey::from_seed(&[1; 32]);
+        let b = DeviceKey::from_seed(&[2; 32]);
+        let srv = DeviceKey::from_seed(&[3; 32]);
+        let topic = [0x11; 32];
+        let (lo, hi) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+
+        let spec1 = test_server_spec(&srv, "1");
+        let spec2 = test_server_spec(&srv, "2");
+        let spec3 = test_server_spec(&srv, "3");
+
+        let e_lo = lo.set_server(&topic, Some(spec1.clone()), 1, nonce(1));
+        let e_hi = hi.set_server(&topic, Some(spec2.clone()), 1, nonce(2));
+        let e_higher_clock = lo.set_server(&topic, Some(spec3.clone()), 2, nonce(1));
+
+        let mut forward = TrustLog::new();
+        forward.set_board(BoardBinding::legacy(topic));
+        forward.apply(a.genesis());
+        forward.apply(a.grant(b.id(), Role::Admin, nonce(10)));
+        forward.apply(a.grant(srv.id(), Role::Member, nonce(11)));
+        assert!(forward.apply(e_lo.clone()));
+        assert_eq!(forward.server(), Some(&spec1));
+        assert!(forward.apply(e_hi.clone()));
+        assert_eq!(forward.server(), Some(&spec2), "greater DeviceId breaks clock tie");
+        assert_eq!(forward.next_server_clock(), 2);
+        assert!(forward.apply(e_higher_clock.clone()));
+        assert_eq!(forward.server(), Some(&spec3));
+        assert_eq!(forward.next_server_clock(), 3);
+
+        let mut backward = TrustLog::new();
+        backward.set_board(BoardBinding::legacy(topic));
+        backward.apply(a.genesis());
+        backward.apply(a.grant(b.id(), Role::Admin, nonce(10)));
+        backward.apply(a.grant(srv.id(), Role::Member, nonce(11)));
+        assert!(backward.apply(e_higher_clock));
+        assert!(backward.apply(e_hi));
+        assert!(backward.apply(e_lo));
+        assert_eq!(backward.server(), Some(&spec3));
+
+        // Same clock and signer: greater nonce wins.
+        let n_lo = a.set_server(&topic, Some(spec1.clone()), 3, nonce(1));
+        let n_hi = a.set_server(&topic, Some(spec2.clone()), 3, nonce(9));
+        assert!(backward.apply(n_lo));
+        assert!(backward.apply(n_hi));
+        assert_eq!(backward.server(), Some(&spec2));
+    }
+
+    #[test]
+    fn server_rejects_non_admin_bad_clock_and_cross_board_replay() {
+        let founder = DeviceKey::generate();
+        let member = DeviceKey::generate();
+        let srv = DeviceKey::generate();
+        let topic_a = [0x21; 32];
+        let topic_b = [0x22; 32];
+        let spec = test_server_spec(&srv, "");
+
+        let mut log = TrustLog::new();
+        log.set_board(BoardBinding::legacy(topic_a));
+        log.apply(founder.genesis());
+        log.apply(founder.grant(member.id(), Role::Member, nonce(1)));
+        log.apply(founder.grant(srv.id(), Role::Member, nonce(2)));
+
+        assert!(!log.apply(member.set_server(&topic_a, Some(spec.clone()), 1, nonce(3))), "Member cannot set server");
+        assert!(!log.apply(founder.set_server(&topic_a, Some(spec.clone()), u64::MAX, nonce(4))), "u64::MAX rejected");
+        assert!(!log.apply(founder.set_server(&topic_b, Some(spec.clone()), 1, nonce(5))), "cross-board replay rejected");
+        assert_eq!(log.server(), None);
+
+        // SSRF URL rejected unless allow_dev_urls is set.
+        let mut dev_spec = spec.clone();
+        dev_spec.wake_url = "http://127.0.0.1:8080/wake".into();
+        assert!(!log.apply(founder.set_server(&topic_a, Some(dev_spec.clone()), 1, nonce(6))));
+        assert_eq!(log.server(), None);
+
+        let mut dev_log = TrustLog::new();
+        dev_log.set_allow_dev_urls(true);
+        dev_log.set_board(BoardBinding::legacy(topic_a));
+        dev_log.apply(founder.genesis());
+        dev_log.apply(founder.grant(srv.id(), Role::Member, nonce(2)));
+        assert!(dev_log.apply(founder.set_server(&topic_a, Some(dev_spec.clone()), 1, nonce(7))));
+        assert_eq!(dev_log.server(), Some(&dev_spec));
+    }
+
+    #[test]
+    fn server_revoked_device_or_clear_yields_none() {
+        let founder = DeviceKey::generate();
+        let srv = DeviceKey::generate();
+        let topic = [0x31; 32];
+        let spec = test_server_spec(&srv, "");
+
+        let mut log = TrustLog::new();
+        log.set_board(BoardBinding::legacy(topic));
+        log.apply(founder.genesis());
+        log.apply(founder.grant(srv.id(), Role::Member, nonce(1)));
+        assert!(log.apply(founder.set_server(&topic, Some(spec.clone()), 1, nonce(2))));
+        assert_eq!(log.server(), Some(&spec));
+
+        // Revoking the server device clears server() immediately.
+        assert!(log.apply(founder.revoke(srv.id(), nonce(3))));
+        assert_eq!(log.server(), None);
+
+        // Re-granting restores it unless cleared by server: None.
+        assert!(log.apply(founder.grant(srv.id(), Role::Member, nonce(4))));
+        assert_eq!(log.server(), Some(&spec));
+        assert!(log.apply(founder.set_server(&topic, None, log.next_server_clock(), nonce(5))));
+        assert_eq!(log.server(), None);
+        assert_eq!(log.next_server_clock(), 3);
+    }
+
+    #[test]
+    fn server_pending_buffer_respects_cap_and_drains_and_applied_entry_ids() {
+        let founder = DeviceKey::generate();
+        let admin2 = DeviceKey::generate();
+        let srv = DeviceKey::generate();
+        let topic = [0x41; 32];
+        let spec = test_server_spec(&srv, "");
+
+        let mut capped = TrustLog::new();
+        capped.set_board(BoardBinding::legacy(topic));
+        capped.apply(founder.genesis());
+        for i in 0..MAX_PENDING_SERVER {
+            let stranger = DeviceKey::from_seed(&[i as u8 + 10; 32]);
+            assert!(!capped.apply(stranger.set_server(&topic, Some(spec.clone()), 1, nonce(i as u8))));
+        }
+        assert_eq!(capped.pending_server.len(), MAX_PENDING_SERVER);
+        // 65th deferred entry is dropped.
+        assert!(!capped.apply(admin2.set_server(&topic, Some(spec.clone()), 1, nonce(99))));
+        assert_eq!(capped.pending_server.len(), MAX_PENDING_SERVER);
+
+        // Fresh log: entry deferred before set_board + admin grant drains and shows in applied_entry_ids.
+        let mut log = TrustLog::new();
+        let srv_entry = admin2.set_server(&topic, Some(spec.clone()), 1, nonce(1));
+        assert!(!log.apply(srv_entry.clone()));
+        assert!(log.applied_entry_ids().is_empty());
+
+        log.set_board(BoardBinding::legacy(topic));
+        let g = founder.genesis();
+        let grant_a2 = founder.grant(admin2.id(), Role::Admin, nonce(2));
+        let grant_srv = founder.grant(srv.id(), Role::Member, nonce(3));
+        assert!(log.apply(g.clone()));
+        assert!(log.apply(grant_srv.clone()));
+        assert!(log.apply(grant_a2.clone()));
+        assert_eq!(log.server(), Some(&spec));
+
+        let mut expected = vec![entry_id(&g), entry_id(&grant_a2), entry_id(&grant_srv), entry_id(&srv_entry)];
+        expected.sort_unstable();
+        assert_eq!(log.applied_entry_ids(), expected);
     }
 }
