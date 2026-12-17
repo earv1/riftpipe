@@ -1061,7 +1061,6 @@ impl Auth {
         {
             self.installs += 1;
         }
-        self.installed = Some(InstalledTrust::read(&self.topic, state));
         let (was_authorized, was_held) = (self.authorized(), self.writes_held());
         // The ledger is append-only: iterating in accepted order preserves access and re-grants.
         for e in state.accepted_trust().expect("initialized trust") {
@@ -1081,6 +1080,8 @@ impl Auth {
         self.release_if_unheld(was_held, &mut acc);
         if !was_authorized && self.authorized() { acc.send.extend(self.read_request()); }
         self.note_mode_change(&mut acc);
+        // Read last: epochs this install stored itself are already in this Auth's book.
+        self.installed = Some(InstalledTrust::read(&self.topic, state));
         acc
     }
 }
@@ -1100,7 +1101,7 @@ impl InstalledTrust {
     fn read(topic: &[u8; 32], state: &RecoveryState) -> Self {
         let trust = state.accepted_trust().expect("initialized trust");
         InstalledTrust {
-            trust: postcard::to_allocvec(trust).unwrap_or_default(),
+            trust: postcard::to_allocvec(trust).expect("trust entries serialize"),
             epochs: local_storage().and_then(|s| s.get_item(&epoch_store_key(topic)).ok().flatten()),
         }
     }
@@ -4439,10 +4440,9 @@ mod tests {
         .await;
         assert!(refresh(&tab).await.0, "the sibling's claim");
         assert!(tab.borrow().trust.founder().is_some());
-        // Now an admin of a claimed board, that refresh started this tab's first epoch and stored
-        // it: the stored epochs changed, so the next refresh installs once more.
-        assert!(refresh(&tab).await.0, "this tab's own new epoch");
-        assert_eq!(refresh(&tab).await, (false, 0));
+        // Now an admin of a claimed board, that refresh started this tab's first epoch and stored it:
+        // already in this Auth, so the next refresh has nothing to install.
+        assert_eq!(refresh(&tab).await, (false, 0), "this tab's own new epoch");
 
         sibling_writes(topic, seed, move |state, sibling| {
             sibling.add_trust(sibling.identity.grant(target, Role::Member, Auth::fresh_nonce()));
