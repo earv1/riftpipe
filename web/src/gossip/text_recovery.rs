@@ -3040,4 +3040,86 @@ mod tests {
         let au = host.lane.au.borrow();
         assert!(!auth_catchup(&au, [9; 32], true).iter().any(|(_, m)| matches!(m, MeshMsg::AuthComplete { .. })));
     }
+
+    #[wasm_bindgen_test]
+    async fn older_build_tab_disables_known_record_cache_while_new_build_keeps_it() {
+        use js_sys::{Function, Promise};
+        use wasm_bindgen::JsValue;
+        use wasm_bindgen_futures::JsFuture;
+
+        let topic = generate_secret();
+        let key = DeviceKey::generate();
+        let mut cache = Syncer::new(device_gossip_agent(&key));
+        cache.local_text(CARD, OLD).unwrap();
+        let rec = cache.durable(CARD).unwrap();
+        with_recovery_lock(topic, move |_| async move {
+            opfs::write_record_checked(&topic, &rec).await?;
+            opfs::write_text_path_checked(&topic, CARD, OLD).await
+        })
+        .await
+        .unwrap();
+
+        // New-build Tab holding LateLease (shared riftpipe-v2 + exclusive riftpipe-late)
+        // must keep KNOWN_RECORDS hits across publications.
+        let mut tab = Tab::new(topic, key, cache);
+        tab.hold_lease().await;
+        assert!(!recovery::older_build_present(&topic).await);
+        opfs::forget_known_records(&topic);
+
+        let r0 = opfs::record_reads(&topic);
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert_eq!(opfs::record_reads(&topic), r0 + 1, "first publish reads OPFS");
+        tab.drain();
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert_eq!(opfs::record_reads(&topic), r0 + 1, "second publish hits KNOWN_RECORDS");
+        tab.drain();
+
+        // An iframe waiting pending on riftpipe-late-<hex> without holding riftpipe-v2-<hex>
+        // makes older_build_present == true and disables KNOWN_RECORDS.
+        let late_name = recovery::late_lock_name(&topic);
+        let spawn_pending = Function::new_with_args(
+            "name",
+            r#"
+            const frame = document.createElement('iframe');
+            document.body.append(frame);
+            frame.contentWindow.eval(`name => {
+                navigator.locks.request(name, () => new Promise(() => {})).catch(() => {});
+            }`)(name);
+            return frame;
+        "#,
+        );
+        let frame = spawn_pending.call1(&JsValue::NULL, &late_name.into()).unwrap();
+        for _ in 0..50 {
+            if recovery::older_build_present(&topic).await {
+                break;
+            }
+            gloo_timers::future::TimeoutFuture::new(10).await;
+        }
+        assert!(recovery::older_build_present(&topic).await);
+
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert_eq!(
+            opfs::record_reads(&topic),
+            r0 + 2,
+            "pending older-build tab must disable KNOWN_RECORDS and force OPFS read"
+        );
+        tab.drain();
+
+        // Closing the older-build iframe restores KNOWN_RECORDS hits.
+        let _ = Function::new_with_args("frame", "frame.remove()").call1(&JsValue::NULL, &frame);
+        for _ in 0..50 {
+            if !recovery::older_build_present(&topic).await {
+                break;
+            }
+            gloo_timers::future::TimeoutFuture::new(10).await;
+        }
+        assert!(!recovery::older_build_present(&topic).await);
+
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert_eq!(opfs::record_reads(&topic), r0 + 3, "re-populates KNOWN_RECORDS");
+        tab.drain();
+        tab.event(None, Publish::Hello(Scope::Swarm)).await;
+        assert_eq!(opfs::record_reads(&topic), r0 + 3, "KNOWN_RECORDS hits restored");
+        let _ = JsFuture::from(Promise::resolve(&JsValue::UNDEFINED)).await;
+    }
 }

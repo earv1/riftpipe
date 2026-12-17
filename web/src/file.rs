@@ -422,4 +422,53 @@ mod tests {
         );
         assert_eq!(link_topic("not-a-ticket".into()), None);
     }
+
+    #[wasm_bindgen_test]
+    async fn writer_pair_link_save_and_remove_forces_lock_fallback() {
+        let topic = riftpipe_core::crypto::generate_secret();
+        let device = crate::tree_sync::load_or_create_device().id();
+        let path = "card.md";
+        recovery::with_recovery_lock(topic, move |lock| async move {
+            lock.update(device, |_| Ok(())).await
+        })
+        .await
+        .unwrap();
+        let locks = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"locks".into()).ok());
+
+        for (next, expected) in [
+            (Some("pair-saved\n".to_string()), Some("pair-saved\n".to_string())),
+            (None, None),
+        ] {
+            let r1_ran = std::rc::Rc::new(std::cell::RefCell::new(false));
+            let opfs_ran = std::rc::Rc::new(std::cell::RefCell::new(false));
+            let before_fallbacks = recovery::unlocked_read_fallbacks(&topic);
+            let before_hits = recovery::unlocked_read_hits(&topic);
+            let got = recovery::read_fenced_text_with_hooks(
+                locks.clone().ok_or_else(|| JsValue::from_str("no locks")),
+                topic,
+                path.into(),
+                {
+                    let r1_ran = r1_ran.clone();
+                    async move {
+                        *r1_ran.borrow_mut() = true;
+                        assert!(produce_text_for_mode(topic, path.into(), next, true).await.unwrap());
+                    }
+                },
+                {
+                    let opfs_ran = opfs_ran.clone();
+                    async move {
+                        *opfs_ran.borrow_mut() = true;
+                    }
+                },
+            )
+            .await;
+            assert!(*r1_ran.borrow(), "after_r1 hook must fire");
+            assert!(*opfs_ran.borrow(), "after_opfs hook must fire");
+            assert_eq!(got, expected);
+            assert_eq!(recovery::unlocked_read_fallbacks(&topic), before_fallbacks + 1);
+            assert_eq!(recovery::unlocked_read_hits(&topic), before_hits);
+            assert!(recovery::in_flight_empty(topic).await);
+        }
+    }
 }
