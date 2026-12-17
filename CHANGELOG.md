@@ -6,6 +6,14 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-17
+
+### Changed
+- Catch-up order (`riftpipe-core`, riftpipe/tk_54ec1181): `Hello` replies and `full_state` now send LWW files and
+  records (`row.toml`) ahead of text deltas, each section sorted by path, so small structural metadata isn't
+  queued behind slow durable text commits on a loaded receiver and `board.md` ships ahead of `tickets/*`.
+  No wire or format change.
+
 ## [0.1.14] - 2026-12-17
 
 ### Added
