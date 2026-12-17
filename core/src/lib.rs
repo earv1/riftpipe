@@ -22,6 +22,7 @@ pub mod rendezvous;
 pub mod sync;
 pub mod text;
 pub mod ticket;
+pub mod wake;
 pub mod wal;
 
 pub use text::EgWalkerText;
