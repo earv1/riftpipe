@@ -289,6 +289,17 @@ impl EpochBook {
             .and_then(|latest| self.wrapped.get(&latest))
             .is_some_and(|ds| ds.contains(device))
     }
+    /// Held encryption key for `id`, if this device was wrapped into that epoch.
+    pub fn epoch_key(&self, id: EpochId) -> Option<&EpochKey> {
+        self.keys.iter().rev().find(|((_, eid), _)| *eid == id).map(|(_, key)| key)
+    }
+    /// Sorted `blake3(sig)` ids of every accepted `EpochAnnounce`.
+    pub fn accepted_announce_ids(&self) -> Vec<[u8; 32]> {
+        let mut ids: Vec<[u8; 32]> =
+            self.announces.iter().map(|a| *blake3::hash(&a.sig).as_bytes()).collect();
+        ids.sort();
+        ids
+    }
 
     /// Record a device's encryption key from its self-signed request (the only
     /// trusted id → key binding). `false` if the signature doesn't verify.

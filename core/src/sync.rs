@@ -12,7 +12,7 @@
 //! no re-touch needed. No I/O, no clock — callers persist the result, and their
 //! [`DurablePath`] records, and pass a millisecond `now` for LWW versions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -919,6 +919,18 @@ pub enum Change {
 
 /// What `receive` produced. Drivers apply `change` (write / delete the file), THEN rewrite `save`'s
 /// durable record from `durable(save)` — or delete that record when `durable` is `None`.
+/// Canonical, deterministically sorted snapshot of a [`Syncer`]'s replicated state
+/// for computing the public head object's `state_digest`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeadStateInput {
+    pub docs: Vec<(String, Origin, Vv)>,
+    pub wals: Vec<(String, Vec<(String, u64, u32)>)>,
+    pub lww: Vec<(String, u64, [u8; 32])>,
+    pub records: Vec<(String, u64)>,
+    pub images: Vec<(String, Vec<u8>)>,
+    pub tombs: Vec<(String, Vec<u64>, u64)>,
+}
+
 #[derive(Default)]
 pub struct Applied {
     pub change: Option<Change>,
@@ -1505,6 +1517,111 @@ impl Syncer {
             });
         }
         None
+    }
+
+    /// Every path's durable record (`docs`, `lww`, `records`, `images`, `tombs`, and
+    /// standalone superseded markers), sorted by path. `.wal` paths return `None` from
+    /// [`Self::durable`] and are materialized as files instead.
+    pub fn all_durable(&self) -> Vec<DurablePath> {
+        let mut paths: BTreeSet<&str> = BTreeSet::new();
+        for p in self
+            .docs
+            .keys()
+            .chain(self.wals.keys())
+            .chain(self.lww.keys())
+            .chain(self.records.keys())
+            .chain(self.images.keys())
+            .chain(self.tombs.keys())
+            .chain(self.superseded.keys())
+        {
+            paths.insert(p.as_str());
+        }
+        paths.into_iter().filter_map(|p| self.durable(p)).collect()
+    }
+
+    /// Non-text file bytes (`lww`, `wals`, `records`, `images`) needed to restore a
+    /// [`Syncer`] via [`Self::restore`] and [`Self::wal_observe`], sorted by path.
+    pub fn materialize_files(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+        for (path, (_, bytes)) in &self.lww {
+            out.push((path.clone(), bytes.clone()));
+        }
+        for (path, r) in &self.wals {
+            if !r.is_empty() {
+                out.push((path.clone(), crate::wal::encode_lines(&r.frames()).into_bytes()));
+            }
+        }
+        for (path, r) in &self.records {
+            out.push((path.clone(), record::materialize(r)));
+        }
+        for (path, img) in &self.images {
+            out.push((path.clone(), img.materialize()));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Canonical, deterministically sorted snapshot of replicated state for `core::head`.
+    pub fn head_state_input(&self) -> HeadStateInput {
+        let mut docs: Vec<(String, Origin, Vv)> = self
+            .docs
+            .iter()
+            .map(|(path, doc)| {
+                let mut vv = doc.version_vector();
+                vv.sort();
+                (path.clone(), doc.origin(), vv)
+            })
+            .collect();
+        docs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut wals: Vec<(String, Vec<(String, u64, u32)>)> = self
+            .wals
+            .iter()
+            .filter_map(|(path, r)| {
+                let wm = r.watermarks();
+                if wm.is_empty() {
+                    return None;
+                }
+                let entries: Vec<(String, u64, u32)> = wm
+                    .into_iter()
+                    .map(|(w, s)| {
+                        let h = r.prefix_hash(&w, s).unwrap_or_default();
+                        (w, s, h)
+                    })
+                    .collect();
+                Some((path.clone(), entries))
+            })
+            .collect();
+        wals.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut lww: Vec<(String, u64, [u8; 32])> = self
+            .lww
+            .iter()
+            .map(|(path, (version, bytes))| (path.clone(), *version, *blake3::hash(bytes).as_bytes()))
+            .collect();
+        lww.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut records: Vec<(String, u64)> =
+            self.records.iter().map(|(path, r)| (path.clone(), record::digest(r))).collect();
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut images: Vec<(String, Vec<u8>)> =
+            self.images.iter().map(|(path, img)| (path.clone(), img.sv())).collect();
+        images.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut tombs: Vec<(String, Vec<u64>, u64)> = self
+            .tombs
+            .iter()
+            .map(|(path, tomb)| {
+                let mut ids = tomb.t.ids.clone();
+                ids.sort_unstable();
+                ids.dedup();
+                (path.clone(), ids, tomb.t.version)
+            })
+            .collect();
+        tombs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        HeadStateInput { docs, wals, lww, records, images, tombs }
     }
 
     /// Install one validated committed text record without diffing tree bytes. Neither an
