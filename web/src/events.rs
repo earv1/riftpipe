@@ -789,10 +789,10 @@ mod tests {
         let dev = device_hex();
         let full = format!("{}\n", "x".repeat(SEGMENT_MAX_BYTES - 10));
         crate::opfs::write_path_in(&topic, &log_path("", &dev), full.as_bytes()).await.unwrap();
-        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
         let device = crate::tree_sync::load_or_create_device();
-        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, topic)));
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::identity::BoardBinding::legacy(topic))));
         let s1 = segment_path("", &dev, 1);
         let moved = "{\"kind\":\"mesh.merge\",\"path\":\"riftpipe/board.md\"}\n";
         crate::tree_sync::push(&s1, moved.as_bytes()); // held by the Syncer, not in OPFS
@@ -936,10 +936,10 @@ mod tests {
         let text = crate::opfs::read_path(&path).await.expect("the line is on disk");
         let apath = log_path("alpha", &device_hex());
         let atext = crate::opfs::read_path(&apath).await.expect("the dir's line is on disk");
-        let mesh = Mesh::join(iroh::SecretKey::generate(), secret, None).await.expect("mesh");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
         let device = crate::tree_sync::load_or_create_device();
-        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, topic)));
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::identity::BoardBinding::legacy(topic))));
         assert_eq!(try_held_disk(topic, &path), Some(None), "the new session's Syncer lacks the log");
         push_unsynced(topic).await;
         let held = try_held_disk(topic, &path);
