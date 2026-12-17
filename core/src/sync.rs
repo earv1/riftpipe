@@ -1204,26 +1204,36 @@ impl Syncer {
     }
 
     /// The cached LWW entries a peer with inventory `their` (path → version)
-    /// needs: every entry it lacks or holds an older version of. LWW-safe by
+    /// needs: every entry it lacks or holds an older version of, sorted by path. LWW-safe by
     /// construction — the receiver's `apply(Lww)` still drops anything that
     /// doesn't beat its local version, so a newer local file is never regressed.
-    /// Then every record whose digest differs from theirs (or that they lack), as a full
-    /// `Record` — the receiver joins it, so it never regresses a field either.
+    /// Then every record whose digest differs from theirs (or that they lack), sorted by path, as
+    /// a full `Record` — the receiver joins it, so it never regresses a field either.
     fn lww_updates_for(&self, their: &HashMap<String, u64>) -> Vec<SyncMsg> {
-        self.lww
+        let mut lww_paths: Vec<&String> = self
+            .lww
             .iter()
             .filter(|(path, (version, _))| their.get(*path).is_none_or(|tv| *version > *tv))
-            .map(|(path, (version, bytes))| SyncMsg::Lww {
-                path: path.clone(),
-                version: *version,
-                bytes: bytes.clone(),
+            .map(|(path, _)| path)
+            .collect();
+        lww_paths.sort();
+        let mut record_paths: Vec<&String> = self
+            .records
+            .iter()
+            .filter(|(p, r)| their.get(*p) != Some(&record::digest(r)))
+            .map(|(p, _)| p)
+            .collect();
+        record_paths.sort();
+        lww_paths
+            .into_iter()
+            .map(|path| {
+                let (version, bytes) = &self.lww[path];
+                SyncMsg::Lww { path: path.clone(), version: *version, bytes: bytes.clone() }
             })
-            .chain(
-                self.records
-                    .iter()
-                    .filter(|(p, r)| their.get(*p) != Some(&record::digest(r)))
-                    .map(|(p, r)| SyncMsg::Record { path: p.clone(), fields: record::to_vec(r) }),
-            )
+            .chain(record_paths.into_iter().map(|p| SyncMsg::Record {
+                path: p.clone(),
+                fields: record::to_vec(&self.records[p]),
+            }))
             .collect()
     }
 
@@ -1257,24 +1267,25 @@ impl Syncer {
         Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
     }
 
-    /// Full self-contained state of every text doc, LWW file, image, record and tombstone (a `Delete` per deleted
-    /// path, last, sorted) — broadcast to a newly-joined neighbor (gossip has no per-peer delta) so
-    /// it catches up + merges. `.wal` logs contribute their lowest-seq frames up to
-    /// `WAL_REPLY_MAX_BYTES`; `Hello` rounds bring the rest.
+    /// Full self-contained state of every LWW file, record, text doc, WAL, image and tombstone (a
+    /// `Delete` per deleted path, last, sorted) — broadcast to a newly-joined neighbor (gossip has
+    /// no per-peer delta) so it catches up + merges. Structural/record files precede text deltas so
+    /// small metadata isn't queued behind slow durable text commits on a loaded receiver. `.wal`
+    /// logs contribute their lowest-seq frames up to `WAL_REPLY_MAX_BYTES`; `Hello` rounds bring
+    /// the rest.
     pub fn full_state(&self) -> Vec<SyncMsg> {
-        let mut msgs: Vec<SyncMsg> = self
-            .docs
-            .iter()
-            .filter_map(|(path, doc)| {
-                doc.ops_since(&[]).map(|ops| SyncMsg::TextDelta {
-                    path: path.clone(),
-                    ops,
-                    vv: doc.version_vector(),
-                    origin: doc.origin(),
-                })
+        let mut msgs = self.lww_updates_for(&HashMap::new());
+        let mut doc_paths: Vec<&String> = self.docs.keys().collect();
+        doc_paths.sort();
+        msgs.extend(doc_paths.into_iter().filter_map(|path| {
+            let doc = &self.docs[path];
+            doc.ops_since(&[]).map(|ops| SyncMsg::TextDelta {
+                path: path.clone(),
+                ops,
+                vv: doc.version_vector(),
+                origin: doc.origin(),
             })
-            .collect();
-        msgs.extend(self.lww_updates_for(&HashMap::new()));
+        }));
         // WAL logs: capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first — `Hello` rounds send
         // the rest.
         let mut wal_paths: Vec<&String> = self.wals.keys().collect();
@@ -1854,9 +1865,15 @@ impl Syncer {
                         self.advance_peer_vv(path, vv);
                     }
                 }
-                // Reply with what the peer is missing from each of our docs.
-                let mut replies = Vec::new();
-                let paths: Vec<String> = self.docs.keys().filter(|path| !blocked(path)).cloned().collect();
+                // LWW and records first: small structural files ship ahead of text deltas so
+                // receivers aren't waiting for rows behind slow durable text commits. One round,
+                // no storms — a Hello never provokes another Hello, and applying Lww/Record
+                // produces no replies.
+                let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
+                let mut replies = self.lww_updates_for(&their_lww);
+                // Reply with what the peer is missing from each of our docs, sorted by path.
+                let mut paths: Vec<String> = self.docs.keys().filter(|path| !blocked(path)).cloned().collect();
+                paths.sort();
                 for path in paths {
                     let their_vv = their.get(&path).cloned().unwrap_or_default();
                     if let Some(ops) = self.docs.get(&path).unwrap().ops_since(&their_vv) {
@@ -1867,11 +1884,6 @@ impl Syncer {
                         replies.push(SyncMsg::TextDelta { path, ops, vv, origin });
                     }
                 }
-                // LWW: ship any structural file the peer lacks or is stale on.
-                // One round, no storms — a Hello never provokes another Hello,
-                // and applying an Lww produces no replies.
-                let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
-                replies.extend(self.lww_updates_for(&their_lww));
                 // WAL: every frame past the peer's contiguous watermarks, plus our copy of
                 // any writer prefix whose hash differs from theirs (equivocation repair).
                 // Capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first; the next round sends more.
@@ -7075,6 +7087,101 @@ mod record_sync {
         assert!(matches!(r.replies.as_slice(), [SyncMsg::Delete { .. }]));
         assert!(a.is_tombstoned(ROW));
         assert!(a.full_state().iter().any(|m| matches!(m, SyncMsg::Delete { path, .. } if path == ROW)));
+    }
+
+    #[test]
+    fn catchup_sends_lww_and_records_before_text_deltas_sorted() {
+        let mut a = Syncer::new("a");
+        a.local_text("tickets/tk_2/card.md", "# Two\n");
+        a.local_text("tickets/tk_1/card.md", "# One\n");
+        a.local_text("board.md", "# Board\n\n- Backlog\n- Done\n");
+        a.local_lww("tickets/tk_2/row.toml", b"column = \"Backlog\"\ndone = false\nposition = 1\n".to_vec(), 200);
+        a.local_lww("tickets/tk_1/row.toml", b"column = \"Backlog\"\ndone = false\nposition = 0\n".to_vec(), 100);
+        a.local_lww("z.toml", b"v = 2\n".to_vec(), 200);
+        a.local_lww("a.toml", b"v = 1\n".to_vec(), 100);
+
+        let check_order = |label: &str, msgs: &[SyncMsg]| {
+            let first_text = msgs
+                .iter()
+                .position(|m| matches!(m, SyncMsg::TextDelta { .. }))
+                .expect("at least one TextDelta");
+            let last_meta = msgs
+                .iter()
+                .rposition(|m| matches!(m, SyncMsg::Lww { .. } | SyncMsg::Record { .. }))
+                .expect("at least one Lww or Record");
+            assert!(
+                last_meta < first_text,
+                "{label}: every Lww and Record must precede every TextDelta (last_meta={last_meta}, first_text={first_text})"
+            );
+            let lww_paths: Vec<&str> = msgs
+                .iter()
+                .filter_map(|m| match m {
+                    SyncMsg::Lww { path, .. } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lww_paths, vec!["a.toml", "z.toml"], "{label}: Lww paths sorted");
+            let record_paths: Vec<&str> = msgs
+                .iter()
+                .filter_map(|m| match m {
+                    SyncMsg::Record { path, .. } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                record_paths,
+                vec!["tickets/tk_1/row.toml", "tickets/tk_2/row.toml"],
+                "{label}: Record paths sorted"
+            );
+            let text_paths: Vec<&str> = msgs
+                .iter()
+                .filter_map(|m| match m {
+                    SyncMsg::TextDelta { path, .. } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                text_paths,
+                vec!["board.md", "tickets/tk_1/card.md", "tickets/tk_2/card.md"],
+                "{label}: TextDelta paths sorted (board.md first)"
+            );
+        };
+
+        let hello_replies = a.receive(Syncer::new("b").hello()).replies;
+        check_order("Hello reply", &hello_replies);
+
+        let full = a.full_state();
+        check_order("full_state", &full);
+
+        // Fresh receiver converges cleanly when Lww and Record arrive before TextDelta:
+        // no replies, no resyncs, no parked paths, matching bytes and consistent Hellos.
+        for (name, msgs) in [("hello_receiver", hello_replies), ("full_state_receiver", full)] {
+            let mut rx = Syncer::new(name);
+            let mut written: HashMap<String, Vec<u8>> = HashMap::new();
+            for m in msgs {
+                let applied = rx.receive(m);
+                assert!(applied.replies.is_empty(), "{name}: unexpected reply on catch-up");
+                assert!(rx.parked_paths().is_empty(), "{name}: unexpected parked path");
+                if let Some(Change::Write { path, bytes }) = applied.change {
+                    written.insert(path, bytes);
+                }
+            }
+            assert_eq!(written.get("a.toml").map(Vec::as_slice), Some(&b"v = 1\n"[..]));
+            assert_eq!(written.get("z.toml").map(Vec::as_slice), Some(&b"v = 2\n"[..]));
+            assert_eq!(
+                written.get("tickets/tk_1/row.toml").map(Vec::as_slice),
+                Some(&b"column = \"Backlog\"\ndone = false\nposition = 0\n"[..])
+            );
+            assert_eq!(
+                written.get("tickets/tk_2/row.toml").map(Vec::as_slice),
+                Some(&b"column = \"Backlog\"\ndone = false\nposition = 1\n"[..])
+            );
+            assert_eq!(written.get("board.md").map(Vec::as_slice), Some(&b"# Board\n\n- Backlog\n- Done\n"[..]));
+            assert_eq!(written.get("tickets/tk_1/card.md").map(Vec::as_slice), Some(&b"# One\n"[..]));
+            assert_eq!(written.get("tickets/tk_2/card.md").map(Vec::as_slice), Some(&b"# Two\n"[..]));
+            assert!(a.compare_hello(&rx.hello()).unwrap().consistent(), "{name}: a vs rx consistent");
+            assert!(rx.compare_hello(&a.hello()).unwrap().consistent(), "{name}: rx vs a consistent");
+        }
     }
 }
 
