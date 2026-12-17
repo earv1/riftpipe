@@ -23,10 +23,11 @@ use iroh_gossip::GossipSender;
 use wasm_bindgen::prelude::*;
 
 pub use riftpipe_core::rendezvous::DiscoveryMode;
+use riftpipe_core::crypto::BoardSecret;
 use riftpipe_core::rendezvous::{
-    bep44_signable, fingerprint, open_txt, parse_relays, publish_seq_us, relays_or_default, resolve_reusable, seal_txt,
-    signing_seed, Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S,
-    TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
+    bep44_signable, fingerprint, open_txt_for, parse_relays, publish_seq_us, relays_or_default, resolve_reusable,
+    seal_txt_for, signing_seed_for, Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS,
+    MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
 };
 
 /// How this page's endpoint finds its peers (set by [`set_discovery`]).
@@ -139,8 +140,8 @@ pub fn endpoint_builder(cfg: &WebDiscovery) -> iroh::endpoint::Builder {
 }
 
 /// The key the board record is signed and stored under (shared by every link holder).
-pub fn board_key(secret: &[u8; 32]) -> SecretKey {
-    SecretKey::from_bytes(&signing_seed(secret))
+pub fn board_key(board: &BoardSecret) -> SecretKey {
+    SecretKey::from_bytes(&signing_seed_for(board))
 }
 
 /// Our record entry: the first relay URL, then up to 3 IP addresses, trimmed
@@ -164,9 +165,9 @@ pub fn addr_of(e: &Entry) -> Option<EndpointAddr> {
     Some(EndpointAddr::from_parts(id, addrs))
 }
 
-/// Open the record inside a signed packet (`None` if absent or not sealed with `secret`).
-pub fn open_packet(secret: &[u8; 32], p: &SignedPacket) -> Option<Record> {
-    open_txt(secret, &p.txt_records(TXT_NAME))
+/// Open the record inside a signed packet (`None` if absent or not sealed with `board`).
+pub fn open_packet(board: &BoardSecret, p: &SignedPacket) -> Option<Record> {
+    open_txt_for(board, &p.txt_records(TXT_NAME))
 }
 
 /// `f`, or `None` if it takes longer than `ms`.
@@ -226,8 +227,8 @@ pub struct Resolved {
 
 /// Resolve the record at every relay at once (a relay that has no packet under the key can
 /// take seconds to say so), and what each relay call took.
-async fn resolve_record(backends: &[RelayBackend], secret: &[u8; 32]) -> (Resolved, Vec<RelayCall>) {
-    let key = board_key(secret).public();
+async fn resolve_record(backends: &[RelayBackend], board: &BoardSecret) -> (Resolved, Vec<RelayCall>) {
+    let key = board_key(board).public();
     let now = now_ms();
     let answers = futures_util::future::join_all(backends.iter().map(|b| async move {
         let got = timeout(BACKEND_TIMEOUT_MS as u32, b.client.resolve(key)).await;
@@ -245,7 +246,7 @@ async fn resolve_record(backends: &[RelayBackend], secret: &[u8; 32]) -> (Resolv
         calls.push(RelayCall { host: b.host.clone(), ms, outcome });
         if let Some(Ok(p)) = got {
             out.newest_us = out.newest_us.max(Some(p.timestamp().as_micros()));
-            if let Some(mut r) = open_packet(secret, &p) {
+            if let Some(mut r) = open_packet(board, &p) {
                 r.retain_fresh(now);
                 out.record.union(r);
             }
@@ -255,15 +256,15 @@ async fn resolve_record(backends: &[RelayBackend], secret: &[u8; 32]) -> (Resolv
 }
 
 /// The union of the fresh entries in every relay's record (empty if none has one).
-pub async fn resolve_once(backends: &[RelayBackend], secret: &[u8; 32]) -> Record {
-    resolve_record(backends, secret).await.0.record
+pub async fn resolve_once(backends: &[RelayBackend], board: &BoardSecret) -> Record {
+    resolve_record(backends, board).await.0.record
 }
 
 /// Sign the sealed `txt` under the board key with sequence number
 /// `publish_seq_us(now, newest_seen_us)` — never below a stored packet, even
 /// one from a peer whose clock runs ahead of ours.
-pub fn sign_record(secret: &[u8; 32], txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket, String> {
-    let key = board_key(secret);
+pub fn sign_record(board: &BoardSecret, txt: &[String], newest_seen_us: Option<u64>) -> Result<SignedPacket, String> {
+    let key = board_key(board);
     let draft = SignedPacket::from_txt_strings(&key, TXT_NAME, txt, RECORD_TTL_S).map_err(|e| e.to_string())?;
     let now_us = draft.timestamp().as_micros();
     let seq = publish_seq_us(now_us, newest_seen_us);
@@ -317,7 +318,7 @@ impl PublishReport {
 /// `Err` (with the timing so far) if none accepted.
 pub async fn publish_once(
     backends: &[RelayBackend],
-    secret: &[u8; 32],
+    board: &BoardSecret,
     me: &EndpointAddr,
     fresh: Option<(u64, Resolved)>,
 ) -> Result<PublishReport, String> {
@@ -328,7 +329,7 @@ pub async fn publish_once(
             resolved
         }
         None => {
-            let (resolved, calls) = resolve_record(backends, secret).await;
+            let (resolved, calls) = resolve_record(backends, board).await;
             report.resolve = calls;
             resolved
         }
@@ -336,8 +337,8 @@ pub async fn publish_once(
     let Resolved { record: mut rec, newest_us } = resolved;
     let now = now_ms();
     rec.upsert(entry_of(me, now), now);
-    let txt = seal_txt(secret, &rec).map_err(|e| e.to_string())?;
-    let packet = sign_record(secret, &txt, newest_us)?;
+    let txt = seal_txt_for(board, &rec).map_err(|e| e.to_string())?;
+    let packet = sign_record(board, &txt, newest_us)?;
     let t = now_ms();
     let puts = futures_util::future::join_all(backends.iter().map(|b| {
         let packet = &packet;
@@ -377,13 +378,13 @@ pub async fn publish_once(
 /// missing means a concurrent publisher overwrote us (the key is shared).
 async fn verify_publish(
     backends: &[RelayBackend],
-    secret: &[u8; 32],
+    board: &BoardSecret,
     me: &EndpointAddr,
     mut report: PublishReport,
 ) -> Result<PublishReport, String> {
     gloo_timers::future::TimeoutFuture::new(VERIFY_DELAY_MS as u32).await;
     let t = now_ms();
-    let rec = resolve_once(backends, secret).await;
+    let rec = resolve_once(backends, board).await;
     report.verify_ms = Some(now_ms().saturating_sub(t));
     if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
         return Err(format!("clobbered by a concurrent publish ({})", report.timing()));
@@ -471,7 +472,7 @@ impl Rendezvous {
         endpoint: Endpoint,
         lookup: MemoryLookup,
         sender: GossipSender,
-        secret: [u8; 32],
+        board: BoardSecret,
         cfg: &WebDiscovery,
     ) -> Option<Rendezvous> {
         if !cfg.mode.uses_rendezvous() {
@@ -483,7 +484,7 @@ impl Rendezvous {
             return None;
         }
         info(&format!("[discovery] mode={} — board record via {} pkarr relay(s)", cfg.mode.as_str(), clients.len()));
-        Some(Self::start(endpoint, lookup, sender, secret, clients, true, RecordKind::Board))
+        Some(Self::start(endpoint, lookup, sender, board, clients, true, RecordKind::Board))
     }
 
     /// Start the channel-record task for invite channel `secret` (`crate::invite`), in any
@@ -507,14 +508,22 @@ impl Rendezvous {
             warn("[rendezvous] no usable pkarr relays — invite channel record disabled");
             return None;
         }
-        Some(Self::start(endpoint, lookup, sender, secret, clients, publish, RecordKind::InviteChannel))
+        Some(Self::start(
+            endpoint,
+            lookup,
+            sender,
+            BoardSecret::Legacy(secret),
+            clients,
+            publish,
+            RecordKind::InviteChannel,
+        ))
     }
 
     fn start(
         endpoint: Endpoint,
         lookup: MemoryLookup,
         sender: GossipSender,
-        secret: [u8; 32],
+        board: BoardSecret,
         clients: Vec<RelayBackend>,
         publish: bool,
         kind: RecordKind,
@@ -570,7 +579,7 @@ impl Rendezvous {
                             continue;
                         }
                         let resolve_at = now_ms();
-                        let (resolved, calls) = resolve_record(&clients, &secret).await;
+                        let (resolved, calls) = resolve_record(&clients, &board).await;
                         let rec = &resolved.record;
                         if std::mem::take(&mut first_resolve) {
                             info(&format!("[rendezvous] {record} first resolve ({}): {}", page_time(), calls_summary(&calls)));
@@ -621,7 +630,7 @@ impl Rendezvous {
                             continue;
                         }
                         let publish_at = now_ms();
-                        let published = publish_once(&clients, &secret, &addr, last_resolve.take()).await;
+                        let published = publish_once(&clients, &board, &addr, last_resolve.take()).await;
                         // Logged before the verify: a requester can find us from the first accept on.
                         if std::mem::take(&mut first_publish) {
                             info(&first_publish_timing(
@@ -633,7 +642,7 @@ impl Rendezvous {
                             ));
                         }
                         let result = match published {
-                            Ok(report) => verify_publish(&clients, &secret, &addr, report).await,
+                            Ok(report) => verify_publish(&clients, &board, &addr, report).await,
                             Err(e) => Err(e),
                         };
                         let now = now_ms();
@@ -678,15 +687,15 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn rendezvous_packet_round_trips() {
-        let secret = riftpipe_core::crypto::generate_secret();
+        let board = BoardSecret::Legacy(riftpipe_core::crypto::generate_secret());
         let me = EndpointAddr::from_parts(SecretKey::generate().public(), []);
         let mut rec = Record::default();
         rec.upsert(entry_of(&me, 42), 42);
-        let txt = seal_txt(&secret, &rec).expect("seal");
-        let p = SignedPacket::from_txt_strings(&board_key(&secret), TXT_NAME, &txt, RECORD_TTL_S).expect("sign");
+        let txt = seal_txt_for(&board, &rec).expect("seal");
+        let p = SignedPacket::from_txt_strings(&board_key(&board), TXT_NAME, &txt, RECORD_TTL_S).expect("sign");
         let p = SignedPacket::from_bytes(p.as_bytes()).expect("verifies");
-        assert_eq!(p.public_key(), board_key(&secret).public());
-        assert_eq!(open_packet(&secret, &p), Some(rec.clone()));
+        assert_eq!(p.public_key(), board_key(&board).public());
+        assert_eq!(open_packet(&board, &p), Some(rec.clone()));
         assert_eq!(addr_of(&rec.entries[0]).map(|a| a.id), Some(me.id));
     }
 
@@ -694,13 +703,13 @@ mod tests {
     /// packet is still signed newer, and it verifies.
     #[wasm_bindgen_test]
     fn sign_record_outruns_a_fast_clock() {
-        let secret = riftpipe_core::crypto::generate_secret();
-        let txt = seal_txt(&secret, &Record::default()).expect("seal");
+        let board = BoardSecret::Legacy(riftpipe_core::crypto::generate_secret());
+        let txt = seal_txt_for(&board, &Record::default()).expect("seal");
         let ahead_us = (now_ms() + 3_600_000) * 1_000;
-        let p = sign_record(&secret, &txt, Some(ahead_us)).expect("sign");
+        let p = sign_record(&board, &txt, Some(ahead_us)).expect("sign");
         assert_eq!(p.timestamp().as_micros(), ahead_us + 1);
         assert!(SignedPacket::from_bytes(p.as_bytes()).is_ok());
-        assert_eq!(open_packet(&secret, &p), Some(Record::default()));
+        assert_eq!(open_packet(&board, &p), Some(Record::default()));
     }
 
     /// A requester with no peers resolves the invite channel record in three phases after

@@ -107,13 +107,13 @@ impl Node {
         self.endpoint.addr()
     }
 
-    /// Subscribe to board `secret`'s topic on this endpoint. `bootstrap` is the host's
+    /// Subscribe to board `board`'s topic on this endpoint. `bootstrap` is the host's
     /// address (joiner) or None (host); `known` = remembered peers to dial too.
-    /// The `secret` both names the topic (`H(secret)`) and keys the frame cipher, so
+    /// The `board` secret both names the topic (`H(secret)`) and keys the frame cipher, so
     /// only link-holders find and can read the board.
     pub async fn join(
         &self,
-        secret: [u8; 32],
+        board: riftpipe_core::crypto::BoardSecret,
         bootstrap: Option<EndpointAddr>,
         known: &[EndpointId],
     ) -> Result<Mesh, String> {
@@ -131,7 +131,7 @@ impl Node {
         }
         let topic = self
             .gossip
-            .subscribe(topic_of(&secret), boot)
+            .subscribe(TopicId::from_bytes(board.topic()), boot)
             .await
             .map_err(|e| e.to_string())?;
         let (sender, receiver) = topic.split();
@@ -139,7 +139,7 @@ impl Node {
             self.endpoint.clone(),
             self.lookup.clone(),
             sender.clone(),
-            secret,
+            board,
             &self.discovery,
         );
         Ok(Mesh {
@@ -148,7 +148,7 @@ impl Node {
             receiver,
             my_id,
             bootstrap: bootstrap_id,
-            cipher: riftpipe_core::crypto::MeshCipher::from_secret(&secret),
+            cipher: board.mesh_cipher(),
             rendezvous,
         })
     }
@@ -273,7 +273,7 @@ impl Mesh {
 use riftpipe_core::sync::MeshMsg;
 
 use riftpipe_core::epoch::{board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested, Writer};
-use riftpipe_core::identity::{passkey_link_challenge, DeviceKey, Role, TrustEntry, TrustLog};
+use riftpipe_core::identity::{passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use riftpipe_core::recovery::{Lookup, RecoveryState, RevokeIntent};
@@ -337,9 +337,13 @@ impl Accepted {
 /// `docs/security/`.
 pub struct Auth {
     identity: DeviceKey,
-    /// The board's gossip topic (`H(secret)`) — scopes the persisted trust log
-    /// and epochs to this board.
-    topic: [u8; 32],
+    /// The board's trust-root binding — gossip topic (`H(secret)`) and, for v2
+    /// boards, the creating device — scopes the persisted trust log and epochs
+    /// to this board and decides which genesis entry this peer may sign.
+    binding: BoardBinding,
+    /// A creator-signed `ClaimDelegation` for this device, cached across reloads
+    /// until this board has a founder (`install_trust`/`add_trust` clear it).
+    delegation: Option<ClaimDelegation>,
     trust: TrustLog,
     entries: Vec<TrustEntry>,
     seen: std::collections::HashSet<[u8; 32]>,
@@ -379,13 +383,14 @@ pub struct Auth {
 }
 
 impl Auth {
-    fn new(identity: DeviceKey, topic: [u8; 32]) -> Self {
+    fn new(identity: DeviceKey, binding: BoardBinding) -> Self {
         let epochs = EpochBook::new(&identity);
         let mut trust = TrustLog::new();
-        trust.set_board(topic);
+        trust.set_board(binding);
         Auth {
             identity,
-            topic,
+            binding,
+            delegation: None,
             trust,
             entries: Vec::new(),
             seen: Default::default(),
@@ -407,14 +412,19 @@ impl Auth {
         }
     }
 
+    /// This board's gossip topic (`binding.topic`).
+    fn topic(&self) -> [u8; 32] {
+        self.binding.topic
+    }
+
     #[cfg(test)]
-    pub fn load(identity: DeviceKey, topic: [u8; 32]) -> Self {
-        let mut a = Self::new(identity, topic);
+    pub fn load(identity: DeviceKey, binding: BoardBinding) -> Self {
+        let mut a = Self::new(identity, binding);
         a.legacy_test_storage = true;
-        for e in load_trust_entries(&topic, &a.identity.id(), true) {
+        for e in load_trust_entries(&binding, &a.identity.id(), true) {
             a.add_trust(e);
         }
-        for an in load_epochs(&topic) {
+        for an in load_epochs(&binding.topic) {
             a.epochs.ingest(an, &a.trust);
         }
         a.last_mode = a.mode();
@@ -442,7 +452,7 @@ impl Auth {
         }
         #[cfg(test)]
         if self.legacy_test_storage {
-            persist_trust_entries(&self.topic, &self.entries);
+            persist_trust_entries(&self.topic(), &self.entries);
         }
         // A grant may have resolved pending asks: drop any request whose device
         // is now authorized, and clear our own once we're in.
@@ -451,7 +461,7 @@ impl Auth {
         if self.my_request.is_some() && self.trust.is_authorized(&self.my_id()) {
             self.my_request = None;
             self.ask_schedule.clear();
-            forget_ask(&self.topic);
+            forget_ask(&self.topic());
         }
     }
 
@@ -618,7 +628,7 @@ impl Auth {
         if old != AccessMode::Restricted && mode == AccessMode::Restricted {
             if let Some(a) = self.epochs.rotate(&self.identity, &self.trust) {
                 web_sys::console::info_1(&format!("[epoch] rotated to epoch {} for the switch to restricted", a.seq).into());
-                persist_epochs(&self.topic, self.epochs.announces());
+                persist_epochs(&self.topic(), self.epochs.announces());
                 acc.send.push(MeshMsg::Epoch(a));
             }
         }
@@ -676,7 +686,7 @@ impl Auth {
             return None;
         }
         let nonce = Self::fresh_nonce();
-        Some((passkey_link_challenge(&self.topic, &founder, &self.my_id(), &nonce), nonce, creds))
+        Some((passkey_link_challenge(&self.topic(), &founder, &self.my_id(), &nonce), nonce, creds))
     }
 
     /// Join with a passkey assertion (from the ceremony `passkey_link_ask` set up). It
@@ -690,7 +700,7 @@ impl Auth {
     fn link_by_passkey(&mut self, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion) -> Option<Accepted> {
         let founder = self.trust.founder()?;
         let (cred, _) = self.trust.passkeys().into_iter().find(|(c, _)| c.id == cred_id)?;
-        if !cred.verify(&assertion, &passkey_link_challenge(&self.topic, &founder, &self.my_id(), &nonce)) {
+        if !cred.verify(&assertion, &passkey_link_challenge(&self.topic(), &founder, &self.my_id(), &nonce)) {
             return None;
         }
         let e = TrustEntry::PasskeyLink { device: self.my_id(), cred_id, nonce, assertion };
@@ -737,7 +747,7 @@ impl Auth {
             return None;
         }
         let req = JoinRequest::create(&self.identity, clean_name(name));
-        persist_ask(&self.topic, &req);
+        persist_ask(&self.topic(), &req);
         self.my_request = Some(req.clone());
         self.ask_schedule.on_sent(js_sys::Date::now() as u64);
         Some(MeshMsg::Request(req))
@@ -770,9 +780,9 @@ impl Auth {
     /// Reload: pick our persisted ask on this board back up — still waiting, same safety
     /// code — unless we've been granted since (then it's dropped).
     fn restore_ask(&mut self) {
-        let Some(req) = load_ask(&self.topic) else { return };
+        let Some(req) = load_ask(&self.topic()) else { return };
         if req.device_id != self.my_id() || !req.verify() || self.authorized() {
-            forget_ask(&self.topic);
+            forget_ask(&self.topic());
             return;
         }
         self.my_request = Some(req);
@@ -877,7 +887,7 @@ impl Auth {
             web_sys::console::info_1(&format!("[epoch] rotated to epoch {seq} — {n} device(s) wrapped in").into());
         }
         if !m.announces.is_empty() {
-            persist_epochs(&self.topic, self.epochs.announces());
+            persist_epochs(&self.topic(), self.epochs.announces());
         }
         acc.send = m.announces.into_iter().map(MeshMsg::Epoch).collect();
         acc.send_full_state = m.added > 0;
@@ -905,7 +915,7 @@ impl Auth {
     /// wrapped a revoked device), then run Admin maintenance.
     fn followups(&mut self, ing: Ingested) -> Accepted {
         if ing.changed {
-            persist_epochs(&self.topic, self.epochs.announces());
+            persist_epochs(&self.topic(), self.epochs.announces());
         }
         if let Some(seq) = ing.unheld {
             web_sys::console::info_1(
@@ -1001,7 +1011,7 @@ impl Auth {
     #[cfg(test)]
     fn sync_from_storage(&mut self, key: &str, value: &str) -> Accepted {
         let mut acc = Accepted::default();
-        if key == trust_store_key(&self.topic) {
+        if key == trust_store_key(&self.topic()) {
             let (was_authorized, was_held) = (self.authorized(), self.writes_held());
             for e in decode_hex_postcard::<Vec<TrustEntry>>(value).unwrap_or_default() {
                 if !self.seen.contains(&trust_entry_id(&e)) {
@@ -1012,7 +1022,7 @@ impl Auth {
             // them before maintenance, or this tab (same device — so also the
             // founder) would mint a duplicate epoch of its own.
             let mut ing = self.epochs.retry_pending(&self.trust);
-            for a in load_epochs(&self.topic) {
+            for a in load_epochs(&self.topic()) {
                 ing.absorb(self.epochs.ingest(a, &self.trust));
             }
             acc = self.followups(ing);
@@ -1021,7 +1031,7 @@ impl Auth {
                 acc.send.extend(self.read_request());
             }
             self.note_mode_change(&mut acc);
-        } else if key == epoch_store_key(&self.topic) {
+        } else if key == epoch_store_key(&self.topic()) {
             for a in decode_hex_postcard::<Vec<EpochAnnounce>>(value).unwrap_or_default() {
                 acc.merge(self.accept(MeshMsg::Epoch(a)));
             }
@@ -1068,11 +1078,11 @@ impl Auth {
         }
         self.deferred_trust = deferred;
         let mut ing = self.epochs.retry_pending(&self.trust);
-        for an in load_epochs(&self.topic) { ing.absorb(self.epochs.ingest(an, &self.trust)); }
+        for an in load_epochs(&self.topic()) { ing.absorb(self.epochs.ingest(an, &self.trust)); }
         let mut acc = Accepted::default();
         if rotate && self.mode() == AccessMode::Restricted {
             if let Some(a) = self.epochs.rotate(&self.identity, &self.trust) {
-                persist_epochs(&self.topic, self.epochs.announces());
+                persist_epochs(&self.topic(), self.epochs.announces());
                 acc.send.push(MeshMsg::Epoch(a));
             }
         }
@@ -1081,7 +1091,7 @@ impl Auth {
         if !was_authorized && self.authorized() { acc.send.extend(self.read_request()); }
         self.note_mode_change(&mut acc);
         // Read last: epochs this install stored itself are already in this Auth's book.
-        self.installed = Some(InstalledTrust::read(&self.topic, state));
+        self.installed = Some(InstalledTrust::read(&self.topic(), state));
         acc
     }
 }
@@ -1108,7 +1118,7 @@ impl InstalledTrust {
 }
 
 fn ordered_auth(topic: [u8; 32], seed: [u8; 32], entries: &[TrustEntry]) -> Result<Auth, JsValue> {
-    let mut a = Auth::new(DeviceKey::from_seed(&seed), topic);
+    let mut a = Auth::new(DeviceKey::from_seed(&seed), BoardBinding::legacy(topic));
     for e in entries {
         let n = a.entries.len();
         a.add_trust(e.clone());
@@ -1128,7 +1138,7 @@ async fn load_trust_locked(lock: &RecoveryLock, topic: [u8; 32], device: [u8; 32
     };
     if state.accepted_trust().is_none() {
         // Seed once from supported localStorage trust; the v1 text journal is not migrated.
-        let mut a = Auth::new(DeviceKey::from_seed(&[0; 32]), topic);
+        let mut a = Auth::new(DeviceKey::from_seed(&[0; 32]), BoardBinding::legacy(topic));
         for e in load_trust_entries(&topic, &device, false) { a.add_trust(e); }
         state = lock.update(device, move |s| {
             s.set_accepted_trust(a.entries).map_err(storage_error)?;
@@ -1572,12 +1582,15 @@ fn persist_trust_entries(topic: &[u8; 32], entries: &[TrustEntry]) {
 /// board this device claimed); any other founder's log could lock the host out
 /// of its own board, so it's dropped and gossip restores the real one. Either
 /// way the legacy key is removed. Else empty.
-fn load_trust_entries(topic: &[u8; 32], me: &[u8; 32], migrate: bool) -> Vec<TrustEntry> {
+fn load_trust_entries(binding: &BoardBinding, me: &[u8; 32], migrate: bool) -> Vec<TrustEntry> {
+    let topic = &binding.topic;
     if let Some(entries) = load_hex_postcard::<Vec<TrustEntry>>(&trust_store_key(topic)) {
         return entries;
     }
-    let own_board = crate::tree_sync::persisted_board_secret()
-        .is_some_and(|s| &riftpipe_core::crypto::topic_from_secret(&s) == topic);
+    // A creator-bound (v2) board never migrates the unscoped pre-v2 legacy log: its
+    // `Genesis` entry can't satisfy this board's `BoundGenesis` rules anyway.
+    let migrate = migrate && binding.creator.is_none();
+    let own_board = crate::tree_sync::persisted_board_secret().is_some_and(|s| &s.topic() == topic);
     if !own_board {
         return Vec::new();
     }
@@ -1588,7 +1601,7 @@ fn load_trust_entries(topic: &[u8; 32], me: &[u8; 32], migrate: bool) -> Vec<Tru
         if let Some(store) = local_storage() { let _ = store.remove_item(LEGACY_TRUST_STORE_KEY); }
     }
     let mut legacy = TrustLog::new();
-    legacy.set_board(*topic);
+    legacy.set_board(BoardBinding::legacy(*topic));
     for e in &entries {
         legacy.apply(e.clone());
     }
@@ -1604,6 +1617,7 @@ fn load_trust_entries(topic: &[u8; 32], me: &[u8; 32], migrate: bool) -> Vec<Tru
 pub(crate) fn legacy_trust_founder() -> Option<Option<[u8; 32]>> {
     let entries = load_hex_postcard::<Vec<TrustEntry>>(LEGACY_TRUST_STORE_KEY)?;
     let mut legacy = TrustLog::new();
+    legacy.set_board(BoardBinding::legacy([0; 32]));
     for e in entries {
         legacy.apply(e);
     }
@@ -2220,7 +2234,7 @@ impl GossipTreeSync {
         let neighbors = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
         let routing = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
-        let topic = auth.topic;
+        let topic = auth.topic();
         let auth = Rc::new(RefCell::new(auth));
         let session = Rc::new(());
         mark_claimed_if_due(&auth, topic);
@@ -3255,7 +3269,7 @@ mod tests {
         Rc::new(MeshText::new(
             topic,
             Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new("idle"))),
-            Rc::new(RefCell::new(Auth::new(DeviceKey::from_seed(&[72; 32]), topic))),
+            Rc::new(RefCell::new(Auth::new(DeviceKey::from_seed(&[72; 32]), BoardBinding::legacy(topic)))),
             std::rc::Weak::new(),
             Rc::new(std::cell::Cell::new(false)),
             Out { q: Rc::new(RefCell::new(OutQueue::new())), wake },
@@ -3307,7 +3321,7 @@ mod tests {
     /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.
     #[wasm_bindgen_test]
     fn neighbor_up_hello_goes_swarm_wide() {
-        let au = Auth::load(DeviceKey::from_seed(&[71; 32]), riftpipe_core::crypto::generate_secret());
+        let au = Auth::load(DeviceKey::from_seed(&[71; 32]), BoardBinding::legacy(riftpipe_core::crypto::generate_secret()));
         let mut sy = riftpipe_core::sync::Syncer::new("nu");
         sy.local_text("a.md", "alpha\n").expect("a local edit");
         let batch = neighbor_up_catchup(&au, &sy, [7; 32], |_| false, false);
@@ -3352,13 +3366,13 @@ mod tests {
     fn claim_persists_per_board() {
         let topic_a = riftpipe_core::crypto::generate_secret();
         let topic_b = riftpipe_core::crypto::generate_secret();
-        let mut a = Auth::load(DeviceKey::from_seed(&[31; 32]), topic_a);
+        let mut a = Auth::load(DeviceKey::from_seed(&[31; 32]), BoardBinding::legacy(topic_a));
         a.lock_as_author().expect("A claims board A");
-        let mut b = Auth::load(DeviceKey::from_seed(&[32; 32]), topic_b);
+        let mut b = Auth::load(DeviceKey::from_seed(&[32; 32]), BoardBinding::legacy(topic_b));
         assert!(!b.locked(), "board A's claim doesn't leak onto board B");
         b.lock_as_author().expect("B claims board B");
 
-        let a2 = Auth::load(DeviceKey::from_seed(&[31; 32]), topic_a);
+        let a2 = Auth::load(DeviceKey::from_seed(&[31; 32]), BoardBinding::legacy(topic_a));
         assert!(a2.locked() && a2.is_author(), "board A is still claimed after board B persisted");
         assert!(a2.can_read() && a2.epochs.latest_held_seq() == Some(1), "A re-opens its epoch key");
 
@@ -3368,14 +3382,14 @@ mod tests {
         let store = local_storage().expect("localStorage");
         let other_founder = vec![DeviceKey::from_seed(&[33; 32]).genesis()];
         store_hex_postcard(LEGACY_TRUST_STORE_KEY, &other_founder);
-        let foreign = Auth::load(DeviceKey::from_seed(&[34; 32]), riftpipe_core::crypto::generate_secret());
+        let foreign = Auth::load(DeviceKey::from_seed(&[34; 32]), BoardBinding::legacy(riftpipe_core::crypto::generate_secret()));
         assert!(!foreign.locked(), "legacy log must not migrate into a board we don't host");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_some(), "legacy log kept");
 
         let prior_secret = crate::secrets::get("riftpipe:board_secret");
         let own_secret = riftpipe_core::crypto::generate_secret();
         crate::tree_sync::persist_board_secret(&own_secret);
-        let own = Auth::load(DeviceKey::from_seed(&[34; 32]), riftpipe_core::crypto::topic_from_secret(&own_secret));
+        let own = Auth::load(DeviceKey::from_seed(&[34; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&own_secret)));
         assert!(!own.locked(), "another founder's legacy log must not lock the host out of its own board");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_none(), "the foreign legacy log is dropped");
 
@@ -3383,7 +3397,7 @@ mod tests {
         store_hex_postcard(LEGACY_TRUST_STORE_KEY, &mine);
         let own_secret = riftpipe_core::crypto::generate_secret();
         crate::tree_sync::persist_board_secret(&own_secret);
-        let own = Auth::load(DeviceKey::from_seed(&[35; 32]), riftpipe_core::crypto::topic_from_secret(&own_secret));
+        let own = Auth::load(DeviceKey::from_seed(&[35; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&own_secret)));
         assert!(own.locked() && own.is_author(), "our own legacy claim migrates into our hosted board");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_none(), "legacy key removed after migration");
         match prior_secret {
@@ -3416,7 +3430,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn claimed_hint_holds_writes_until_the_trust_log_arrives() {
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut fresh = Auth::load(DeviceKey::from_seed(&[41; 32]), topic);
+        let mut fresh = Auth::load(DeviceKey::from_seed(&[41; 32]), BoardBinding::legacy(topic));
         fresh.set_claimed_hint();
         assert!(fresh.locked() && !fresh.can_read(), "treated as claimed, no key yet");
         let lww = SyncMsg::Lww { path: "x".into(), version: 1, bytes: b"1".to_vec() };
@@ -3425,7 +3439,7 @@ mod tests {
         assert!(fresh.accept(plain).apply.is_empty(), "unsealed writes are dropped");
         assert!(fresh.lock_as_author().is_none(), "a known-claimed board can't be re-claimed");
 
-        let mut owner = Auth::load(DeviceKey::from_seed(&[42; 32]), riftpipe_core::crypto::generate_secret());
+        let mut owner = Auth::load(DeviceKey::from_seed(&[42; 32]), BoardBinding::legacy(riftpipe_core::crypto::generate_secret()));
         let acc = owner.lock_as_author().unwrap();
         assert!(owner.take_claim_to_mark(), "a fresh claim is marked once");
         assert!(!owner.take_claim_to_mark());
@@ -3440,11 +3454,11 @@ mod tests {
     #[wasm_bindgen_test]
     fn sibling_tab_claim_arrives_via_storage() {
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut early = Auth::load(DeviceKey::from_seed(&[61; 32]), topic);
+        let mut early = Auth::load(DeviceKey::from_seed(&[61; 32]), BoardBinding::legacy(topic));
         let lww = |p: &str| SyncMsg::Lww { path: p.into(), version: 1, bytes: b"1".to_vec() };
         assert!(matches!(early.sign(lww("a")), Some(MeshMsg::Sync(_))), "open board: plain Sync");
 
-        let mut claimer = Auth::load(DeviceKey::from_seed(&[61; 32]), topic);
+        let mut claimer = Auth::load(DeviceKey::from_seed(&[61; 32]), BoardBinding::legacy(topic));
         claimer.lock_as_author().unwrap();
         let store = local_storage().unwrap();
         let (tk, ek) = (trust_store_key(&topic), epoch_store_key(&topic));
@@ -3464,9 +3478,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn two_tabs_persist_the_union() {
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut tab1 = Auth::load(DeviceKey::from_seed(&[51; 32]), topic);
+        let mut tab1 = Auth::load(DeviceKey::from_seed(&[51; 32]), BoardBinding::legacy(topic));
         tab1.lock_as_author().unwrap();
-        let mut tab2 = Auth::load(DeviceKey::from_seed(&[51; 32]), topic);
+        let mut tab2 = Auth::load(DeviceKey::from_seed(&[51; 32]), BoardBinding::legacy(topic));
         assert!(tab2.is_author(), "tab 2 loaded the claim");
         let (x, y) = ([52; 32], [53; 32]);
         tab1.make_grant(x).unwrap();
@@ -3474,7 +3488,7 @@ mod tests {
         tab1.make_revoke(x).unwrap();
         tab2.make_grant([54; 32]).unwrap(); // must not roll the revoke back
 
-        let reloaded = Auth::load(DeviceKey::from_seed(&[51; 32]), topic);
+        let reloaded = Auth::load(DeviceKey::from_seed(&[51; 32]), BoardBinding::legacy(topic));
         assert!(reloaded.trust.is_revoked(&x), "tab 1's revoke survived tab 2's later write");
         assert!(reloaded.trust.is_authorized(&y) && reloaded.trust.is_authorized(&[54; 32]));
 
@@ -3491,7 +3505,7 @@ mod tests {
     /// swarm-wide: nothing else repairs lost auth state.
     #[wasm_bindgen_test]
     fn neighbor_up_auth_catchup_is_swarm_wide_on_a_claimed_board() {
-        let mut a = Auth::load(DeviceKey::from_seed(&[72; 32]), riftpipe_core::crypto::generate_secret());
+        let mut a = Auth::load(DeviceKey::from_seed(&[72; 32]), BoardBinding::legacy(riftpipe_core::crypto::generate_secret()));
         a.lock_as_author().expect("unclaimed board locks");
         let sy = riftpipe_core::sync::Syncer::new("nu");
         let batch = neighbor_up_catchup(&a, &sy, [7; 32], |_| false, false);
@@ -3564,8 +3578,8 @@ mod tests {
     #[wasm_bindgen_test]
     async fn a_stray_claim_heard_first_splits_a_third_device() {
         use riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[111; 32]), generate_secret());
-        let mut b = Auth::load(DeviceKey::from_seed(&[112; 32]), generate_secret());
+        let mut a = Auth::load(DeviceKey::from_seed(&[111; 32]), BoardBinding::legacy(generate_secret()));
+        let mut b = Auth::load(DeviceKey::from_seed(&[112; 32]), BoardBinding::legacy(generate_secret()));
         let a_claim = a.lock_as_author().expect("A claims");
         let b_claim = b.lock_as_author().expect("B claims before it has heard A's claim");
         deliver(&b_claim, &mut a);
@@ -3614,8 +3628,8 @@ mod tests {
     #[wasm_bindgen_test]
     fn viewer_board_reads_unsealed_and_gates_writes() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[91; 32]), topic());
-        let mut b = Auth::load(DeviceKey::from_seed(&[92; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[91; 32]), BoardBinding::legacy(topic()));
+        let mut b = Auth::load(DeviceKey::from_seed(&[92; 32]), BoardBinding::legacy(topic()));
         let claim = a.lock_as_author().expect("unclaimed board locks");
         deliver(&claim, &mut b);
         let r = a.set_access(AccessMode::LinkViewer).expect("the owner moves the dial");
@@ -3644,9 +3658,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn switch_to_restricted_rotates_and_blinds_link_holders() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[93; 32]), topic());
-        let mut m = Auth::load(DeviceKey::from_seed(&[94; 32]), topic());
-        let mut b = Auth::load(DeviceKey::from_seed(&[95; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[93; 32]), BoardBinding::legacy(topic()));
+        let mut m = Auth::load(DeviceKey::from_seed(&[94; 32]), BoardBinding::legacy(topic()));
+        let mut b = Auth::load(DeviceKey::from_seed(&[95; 32]), BoardBinding::legacy(topic()));
         claim_and_grant(&mut a, &mut m, &mut [&mut b]);
         let v = a.set_access(AccessMode::LinkViewer).unwrap();
         deliver(&v, &mut b);
@@ -3670,10 +3684,10 @@ mod tests {
     #[wasm_bindgen_test]
     fn set_access_is_admin_only_and_skips_no_ops() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut fresh = Auth::load(DeviceKey::from_seed(&[96; 32]), topic());
+        let mut fresh = Auth::load(DeviceKey::from_seed(&[96; 32]), BoardBinding::legacy(topic()));
         assert!(fresh.set_access(AccessMode::LinkViewer).is_none(), "an unclaimed board has no dial");
-        let mut a = Auth::load(DeviceKey::from_seed(&[97; 32]), topic());
-        let mut m = Auth::load(DeviceKey::from_seed(&[98; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[97; 32]), BoardBinding::legacy(topic()));
+        let mut m = Auth::load(DeviceKey::from_seed(&[98; 32]), BoardBinding::legacy(topic()));
         claim_and_grant(&mut a, &mut m, &mut []);
         assert!(a.set_access(AccessMode::Restricted).is_none(), "already restricted");
         assert!(m.set_access(AccessMode::LinkViewer).is_none(), "a Member can't move the dial");
@@ -3684,8 +3698,8 @@ mod tests {
     #[wasm_bindgen_test]
     fn members_still_open_sealed_content_after_opening_up() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[99; 32]), topic());
-        let mut m = Auth::load(DeviceKey::from_seed(&[100; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[99; 32]), BoardBinding::legacy(topic()));
+        let mut m = Auth::load(DeviceKey::from_seed(&[100; 32]), BoardBinding::legacy(topic()));
         claim_and_grant(&mut a, &mut m, &mut []);
         let sealed = m.sign(lww("pre")).unwrap();
         assert!(matches!(sealed, MeshMsg::Sealed(_)));
@@ -3699,8 +3713,8 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_member_that_missed_the_switch_to_restricted_is_sent_the_access_entry() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[102; 32]), topic());
-        let mut m = Auth::load(DeviceKey::from_seed(&[103; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[102; 32]), BoardBinding::legacy(topic()));
+        let mut m = Auth::load(DeviceKey::from_seed(&[103; 32]), BoardBinding::legacy(topic()));
         claim_and_grant(&mut a, &mut m, &mut []);
         deliver(&a.set_access(AccessMode::LinkViewer).unwrap(), &mut m);
         let r = a.set_access(AccessMode::Restricted).unwrap();
@@ -3723,12 +3737,12 @@ mod tests {
     /// neither re-sent in the catch-up nor persisted.
     #[wasm_bindgen_test]
     fn waiting_access_entries_are_not_resent() {
-        let mut a = Auth::load(DeviceKey::from_seed(&[104; 32]), riftpipe_core::crypto::generate_secret());
+        let mut a = Auth::load(DeviceKey::from_seed(&[104; 32]), BoardBinding::legacy(riftpipe_core::crypto::generate_secret()));
         a.lock_as_author().unwrap();
         a.add_trust(DeviceKey::from_seed(&[105; 32]).set_access(AccessMode::LinkEditor, 1, [1; 16]));
         assert_eq!(a.mode(), AccessMode::Restricted);
         assert!(!a.catchup().iter().any(|x| matches!(x, MeshMsg::Trust(TrustEntry::Access { .. }))));
-        let reloaded = Auth::load(DeviceKey::from_seed(&[104; 32]), a.topic);
+        let reloaded = Auth::load(DeviceKey::from_seed(&[104; 32]), BoardBinding::legacy(a.topic()));
         assert!(!reloaded.entries.iter().any(|x| matches!(x, TrustEntry::Access { .. })), "not persisted");
     }
 
@@ -3737,9 +3751,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn sibling_tab_access_change_arrives_via_storage() {
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut tab1 = Auth::load(DeviceKey::from_seed(&[101; 32]), topic);
+        let mut tab1 = Auth::load(DeviceKey::from_seed(&[101; 32]), BoardBinding::legacy(topic));
         tab1.lock_as_author().unwrap();
-        let mut tab2 = Auth::load(DeviceKey::from_seed(&[101; 32]), topic);
+        let mut tab2 = Auth::load(DeviceKey::from_seed(&[101; 32]), BoardBinding::legacy(topic));
         assert_eq!(tab2.mode(), AccessMode::Restricted);
         tab1.set_access(AccessMode::LinkViewer).unwrap();
         let tk = trust_store_key(&topic);
@@ -3754,9 +3768,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_named_request_reaches_the_inbox_with_the_requesters_safety_code() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[106; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[106; 32]), BoardBinding::legacy(topic()));
         let claim = a.lock_as_author().expect("unclaimed board locks");
-        let mut b = Auth::load(DeviceKey::from_seed(&[107; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[107; 32]), BoardBinding::legacy(topic()));
         deliver(&claim, &mut b);
         assert!(b.locked() && !b.authorized());
 
@@ -3781,8 +3795,8 @@ mod tests {
     /// lets b in. On a Restricted board and a Viewer board (riftboard's "Ask to edit" on both).
     fn an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(mode: AccessMode, seeds: (u8, u8)) {
         let (topic_a, topic_b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
-        let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), topic_a);
-        let mut b = Auth::load(DeviceKey::from_seed(&[seeds.1; 32]), topic_b);
+        let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), BoardBinding::legacy(topic_a));
+        let mut b = Auth::load(DeviceKey::from_seed(&[seeds.1; 32]), BoardBinding::legacy(topic_b));
         deliver(&a.lock_as_author().expect("unclaimed board locks"), &mut b);
         if mode != AccessMode::Restricted {
             deliver(&a.set_access(mode).expect("owner moves the dial"), &mut b);
@@ -3791,7 +3805,7 @@ mod tests {
         let _lost = b.request_access("Bob").expect("b asks while the owner is away");
         let safety = b.my_request.as_ref().unwrap().safety_code();
 
-        let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), topic_a);
+        let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), BoardBinding::legacy(topic_a));
         assert!(a.is_author() && a.pending().is_empty(), "the reloaded owner has heard no ask");
         b.ask_schedule.on_sent(0); // the ask went out long before the owner came back
         let mut asks = 0;
@@ -3827,8 +3841,8 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_pending_ask_repeats_and_survives_a_reload() {
         let (topic_a, topic_b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
-        let mut a = Auth::load(DeviceKey::from_seed(&[125; 32]), topic_a);
-        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), topic_b);
+        let mut a = Auth::load(DeviceKey::from_seed(&[125; 32]), BoardBinding::legacy(topic_a));
+        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(topic_b));
         deliver(&a.lock_as_author().expect("unclaimed board locks"), &mut b);
         assert!(b.ask_due(u64::MAX).is_none(), "nothing asked, nothing repeated");
         a.accept(b.request_access("Bob").expect("b asks"));
@@ -3843,17 +3857,17 @@ mod tests {
         a.accept(b.ask_due(now + 20_000).expect("then 15 s later"));
         assert_eq!(a.pending().len(), 1, "one inbox entry however often b asks");
 
-        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), topic_b);
+        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(topic_b));
         assert!(b.locked() && !b.authorized());
         let mine = b.my_request.as_ref().expect("the reloaded requester is still waiting");
         assert_eq!(mine.safety_code(), safety, "same safety code after the reload");
         assert!(b.ask_due(js_sys::Date::now() as u64 + 5_000).is_some(), "and keeps asking");
-        let elsewhere = Auth::load(DeviceKey::from_seed(&[126; 32]), riftpipe_core::crypto::generate_secret());
+        let elsewhere = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(riftpipe_core::crypto::generate_secret()));
         assert!(elsewhere.my_request.is_none(), "an ask is per board");
 
         deliver(&a.make_grant(b.my_id()).expect("owner approves b"), &mut b);
         assert!(b.authorized() && b.my_request.is_none());
-        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), topic_b);
+        let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(topic_b));
         assert!(b.my_request.is_none() && b.ask_due(u64::MAX).is_none(), "granted: no ask after a reload");
     }
 
@@ -3862,9 +3876,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_wrapped_members_repeated_request_draws_the_auth_state_again() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[73; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[73; 32]), BoardBinding::legacy(topic()));
         a.lock_as_author().expect("unclaimed board locks");
-        let mut b = Auth::load(DeviceKey::from_seed(&[74; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[74; 32]), BoardBinding::legacy(topic()));
         a.accept(MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new())));
         a.make_grant(b.my_id()).expect("owner grants b");
         assert_eq!(b.epochs.latest_held_seq(), None, "b never got the grant nor the wrap");
@@ -3885,12 +3899,12 @@ mod tests {
         // (random) topic so none starts from another's persisted claim/epochs —
         // everything b and c know must arrive over the "wire" below.
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[11; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[11; 32]), BoardBinding::legacy(topic()));
         let acc = a.lock_as_author().expect("unclaimed board locks");
         assert_eq!(a.epochs.latest_held_seq(), Some(1), "claiming mints epoch 1");
 
-        let mut b = Auth::load(DeviceKey::from_seed(&[12; 32]), topic());
-        let mut c = Auth::load(DeviceKey::from_seed(&[13; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[12; 32]), BoardBinding::legacy(topic()));
+        let mut c = Auth::load(DeviceKey::from_seed(&[13; 32]), BoardBinding::legacy(topic()));
         let (b_id, c_id) = (b.my_id(), c.my_id());
         assert!(!b.locked() && !c.locked(), "b and c start fresh");
         deliver(&acc, &mut b);
@@ -3938,11 +3952,11 @@ mod tests {
     #[wasm_bindgen_test]
     fn claimed_board_gates_deletes() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[81; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[81; 32]), BoardBinding::legacy(topic()));
         let claim = a.lock_as_author().expect("unclaimed board locks");
-        let mut b = Auth::load(DeviceKey::from_seed(&[82; 32]), topic());
-        let mut c = Auth::load(DeviceKey::from_seed(&[83; 32]), topic());
-        let mut d = Auth::load(DeviceKey::from_seed(&[84; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[82; 32]), BoardBinding::legacy(topic()));
+        let mut c = Auth::load(DeviceKey::from_seed(&[83; 32]), BoardBinding::legacy(topic()));
+        let mut d = Auth::load(DeviceKey::from_seed(&[84; 32]), BoardBinding::legacy(topic()));
         for to in [&mut b, &mut c, &mut d] {
             deliver(&claim, to);
         }
@@ -3973,10 +3987,10 @@ mod tests {
     #[wasm_bindgen_test]
     fn regrant_lifts_the_hold_and_resends() {
         let topic = riftpipe_core::crypto::generate_secret;
-        let mut a = Auth::load(DeviceKey::from_seed(&[71; 32]), topic());
+        let mut a = Auth::load(DeviceKey::from_seed(&[71; 32]), BoardBinding::legacy(topic()));
         let claim = a.lock_as_author().unwrap();
-        let mut b = Auth::load(DeviceKey::from_seed(&[72; 32]), topic());
-        let mut c = Auth::load(DeviceKey::from_seed(&[73; 32]), topic());
+        let mut b = Auth::load(DeviceKey::from_seed(&[72; 32]), BoardBinding::legacy(topic()));
+        let mut c = Auth::load(DeviceKey::from_seed(&[73; 32]), BoardBinding::legacy(topic()));
         deliver(&claim, &mut b);
         deliver(&claim, &mut c);
         a.accept(b.request_access("").unwrap());
@@ -4058,14 +4072,14 @@ mod tests {
             sleep_ms(50).await;
         }
         let host_addr = host_mesh.addr();
-        let host_bs = GossipTreeSync::new(host_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(|_| {}), crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), riftpipe_core::crypto::topic_from_secret(&secret)));
+        let host_bs = GossipTreeSync::new(host_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(|_| {}), crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&secret))));
 
         let join_sk = SecretKey::generate();
         let joiner_mesh = Mesh::join(join_sk, secret, Some(host_addr)).await.expect("joiner");
         let got: Collected = Rc::new(RefCell::new(Vec::new()));
         let g = got.clone();
         let _joiner_bs =
-            GossipTreeSync::new(joiner_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }), crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), riftpipe_core::crypto::topic_from_secret(&secret)));
+            GossipTreeSync::new(joiner_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }), crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&secret))));
 
         // Let the swarm form, then the host pushes a file.
         sleep_ms(2500).await;
@@ -4103,7 +4117,7 @@ mod tests {
             sleep_ms(50).await;
         }
         let host_addr = host_mesh.addr();
-        let auth = || crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), riftpipe_core::crypto::topic_from_secret(&secret));
+        let auth = || crate::gossip::Auth::load(riftpipe_core::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&secret)));
         let host_bs = GossipTreeSync::new(host_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(|_| {}), auth());
 
         let join_sk = SecretKey::generate();
@@ -4168,9 +4182,9 @@ mod tests {
         // One board (one topic) for all three devices: load them before anything is
         // persisted, so none starts from another's stored log.
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut a = Auth::load(DeviceKey::from_seed(&[81; 32]), topic);
-        let mut b = Auth::load(DeviceKey::from_seed(&[82; 32]), topic);
-        let mut c = Auth::load(DeviceKey::from_seed(&[83; 32]), topic);
+        let mut a = Auth::load(DeviceKey::from_seed(&[81; 32]), BoardBinding::legacy(topic));
+        let mut b = Auth::load(DeviceKey::from_seed(&[82; 32]), BoardBinding::legacy(topic));
+        let mut c = Auth::load(DeviceKey::from_seed(&[83; 32]), BoardBinding::legacy(topic));
         let (sk, cred) = soft_passkey(1, "localhost");
         let (ok, claim) = a.claim_with_passkey(cred.clone());
         assert!(ok && a.is_author(), "claimed and registered");
@@ -4214,9 +4228,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_passkey_link_is_scoped_to_its_board() {
         let (topic_1, topic_2) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
-        let mut owner_1 = Auth::load(DeviceKey::from_seed(&[86; 32]), topic_1);
-        let mut owner_2 = Auth::load(DeviceKey::from_seed(&[86; 32]), topic_2);
-        let mut phone = Auth::load(DeviceKey::from_seed(&[87; 32]), topic_1);
+        let mut owner_1 = Auth::load(DeviceKey::from_seed(&[86; 32]), BoardBinding::legacy(topic_1));
+        let mut owner_2 = Auth::load(DeviceKey::from_seed(&[86; 32]), BoardBinding::legacy(topic_2));
+        let mut phone = Auth::load(DeviceKey::from_seed(&[87; 32]), BoardBinding::legacy(topic_1));
         let (sk, cred) = soft_passkey(1, "localhost");
         let (_, claim_1) = owner_1.claim_with_passkey(cred.clone());
         assert!(owner_2.claim_with_passkey(cred.clone()).0);
@@ -4234,9 +4248,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_removed_registrants_passkey_is_not_offered() {
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut a = Auth::load(DeviceKey::from_seed(&[88; 32]), topic);
-        let mut b = Auth::load(DeviceKey::from_seed(&[89; 32]), topic);
-        let mut c = Auth::load(DeviceKey::from_seed(&[90; 32]), topic);
+        let mut a = Auth::load(DeviceKey::from_seed(&[88; 32]), BoardBinding::legacy(topic));
+        let mut b = Auth::load(DeviceKey::from_seed(&[89; 32]), BoardBinding::legacy(topic));
+        let mut c = Auth::load(DeviceKey::from_seed(&[90; 32]), BoardBinding::legacy(topic));
         let claim = a.lock_as_author().expect("unclaimed board locks");
         deliver(&claim, &mut b);
         deliver(&claim, &mut c);
@@ -4271,8 +4285,8 @@ mod tests {
         // One board (one topic) for both devices: load both before anything is
         // persisted, so neither starts from the other's stored log.
         let topic = riftpipe_core::crypto::generate_secret();
-        let mut a = Auth::load(DeviceKey::from_seed(&[84; 32]), topic);
-        let mut b = Auth::load(DeviceKey::from_seed(&[85; 32]), topic);
+        let mut a = Auth::load(DeviceKey::from_seed(&[84; 32]), BoardBinding::legacy(topic));
+        let mut b = Auth::load(DeviceKey::from_seed(&[85; 32]), BoardBinding::legacy(topic));
         let (sk, cred) = soft_passkey(1, "localhost");
         let (_, claim) = a.claim_with_passkey(cred.clone());
         deliver(&claim, &mut b);
@@ -4306,7 +4320,7 @@ mod tests {
             m1,
             riftpipe_core::sync::Syncer::new(gossip_agent()),
             Rc::new(|_| {}),
-            Auth::load(DeviceKey::from_seed(&[81; 32]), riftpipe_core::crypto::topic_from_secret(&s1)),
+            Auth::load(DeviceKey::from_seed(&[81; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&s1))),
         );
         drop(first);
 
@@ -4316,7 +4330,7 @@ mod tests {
             m2,
             riftpipe_core::sync::Syncer::new(gossip_agent()),
             Rc::new(|_| {}),
-            Auth::load(DeviceKey::from_seed(&[82; 32]), riftpipe_core::crypto::topic_from_secret(&s2)),
+            Auth::load(DeviceKey::from_seed(&[82; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&s2))),
         );
         let addr = a.wait_for_addr().await;
 
@@ -4328,7 +4342,7 @@ mod tests {
             mb,
             riftpipe_core::sync::Syncer::new(gossip_agent()),
             Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }),
-            Auth::load(DeviceKey::from_seed(&[82; 32]), riftpipe_core::crypto::topic_from_secret(&s2)),
+            Auth::load(DeviceKey::from_seed(&[82; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&s2))),
         );
 
         sleep_ms(2500).await;
@@ -4359,7 +4373,7 @@ mod tests {
             m1,
             riftpipe_core::sync::Syncer::new(gossip_agent()),
             Rc::new(|_| {}),
-            Auth::load(DeviceKey::from_seed(&[85; 32]), riftpipe_core::crypto::topic_from_secret(&s1)),
+            Auth::load(DeviceKey::from_seed(&[85; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&s1))),
         );
         let addr = a.wait_for_addr().await;
         let b = Node::bind(SecretKey::generate()).await.expect("bind b");
@@ -4428,7 +4442,7 @@ mod tests {
             mesh,
             riftpipe_core::sync::Syncer::new(gossip_agent()),
             Rc::new(|_| {}),
-            Auth::load(DeviceKey::from_seed(&[84; 32]), riftpipe_core::crypto::topic_from_secret(&secret)),
+            Auth::load(DeviceKey::from_seed(&[84; 32]), BoardBinding::legacy(riftpipe_core::crypto::topic_from_secret(&secret))),
         ));
         for _ in 0..100 {
             if !seen.borrow().is_empty() {

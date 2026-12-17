@@ -368,8 +368,8 @@ pub async fn wal_entries_in(board: String, path: String) -> String {
 #[wasm_bindgen(js_name = linkTopic)]
 pub fn link_topic(link: String) -> Option<String> {
     let ticket = link.rsplit_once('#').map_or(link.as_str(), |(_, t)| t);
-    let (secret, _) = crate::iroh_link::parse_ticket(ticket).ok()?;
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let decoded = crate::iroh_link::parse_ticket(ticket).ok()?;
+    let topic = decoded.board.topic();
     Some(topic.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -409,9 +409,10 @@ mod tests {
         assert!(list_dir_in("zz".into(), "".into()).await.is_empty());
 
         let secret = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::crypto::BoardSecret::Legacy(secret);
         let addr = iroh::EndpointAddr::from_parts(iroh::SecretKey::generate().public(), []);
-        let ticket = crate::iroh_link::ticket_of(&secret, &addr);
-        let expected = hex32(&riftpipe_core::crypto::topic_from_secret(&secret));
+        let ticket = crate::iroh_link::ticket_of(&board, &addr, &[]);
+        let expected = hex32(&board.topic());
         assert_eq!(
             link_topic(ticket.clone()).as_deref(),
             Some(expected.as_str())
