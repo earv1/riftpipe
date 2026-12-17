@@ -6,6 +6,8 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-17
+
 ### Added
 - Browser perf spans `opfs:recovery-text-paths` and `opfs:clear-record-temps`, and `opfs:known-record-hit` (a
   zero-length span counting the publication check's known-record answers) (riftpipe/tk_89ce1599).
