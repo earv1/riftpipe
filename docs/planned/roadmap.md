@@ -95,7 +95,7 @@ sense to do it, not strict priority.
 5. **Multi-peer (N-writer)** — *done, as a gossip mesh.* A board is an **iroh-gossip
    topic** (= the host's EndpointId); peers broadcast `SyncMsg`s epidemically and the
    swarm routes them — no fixed hub, it self-organizes and survives peers leaving.
-   The N-peer-safe origin merge (already built) converges everyone. `web/src/gossip.rs`
+   The N-peer-safe origin merge (already built) converges everyone. `web/src/network/gossip/mod.rs`
    (`Mesh` + `GossipTreeSync`); the app's `irohConnect` joins the mesh. A `NeighborUp`
    catches a newcomer up with our full board. **Debug:** `riftpipe.connectedPeers()`
    (direct neighbors) and `riftpipe.routingMap()` (the gossiped `{id:[neighbors]}`
@@ -202,7 +202,7 @@ sense to do it, not strict priority.
     the npm wrapper doesn't parse `[mesh] status=` lines. Pre-existing and
     separate: the fresh joiner's `ensureSeed` `board.md` origin race. (Out-of-order
     OPFS writes of rapid merges to one file are fixed: every merged write goes
-    through one serialized, latest-wins-per-path queue in `web/src/opfs.rs`.)
+    through one serialized, latest-wins-per-path queue in `web/src/storage/opfs.rs`.)
   - *Needs real-network verification:* the host re-dialling remembered peers by id
     only (n0 pkarr publish/resolve across real NATs; else recovery waits for the
     joiner's rejoin after QUIC idle — in `--discovery dht` a PeerBook id is
@@ -306,7 +306,7 @@ over riftpipe's wasm file API). What remains:
    further ("filify the API").* `riftpipe-web` is app-generic (links, gossip,
    `opfs` helpers, `tree_sync` — `BoardSync` is now `TreeSync`, browser ALPN
    `riftpipe/tree/0`) and `riftpipe-core` is CRDT + sync protocol + wal only.
-   The browser bundle is now a generic **file library**: `web/src/file.rs`
+   The browser bundle is now a generic **file library**: `web/src/storage/file.rs`
    exports `readFile`/`writeFile`/`listDir` over the synced OPFS tree
    (`writeFile` persists *and* pushes, channel picked by `is_text_path`), and
    a remote merge fires a per-path `riftpipe:file-changed` CustomEvent (the
@@ -359,7 +359,7 @@ over riftpipe's wasm file API). What remains:
     persisted iroh identity + board secret (new topic ⇒ fresh share ticket and
     a fresh, empty per-board OPFS tree), clears the hash, and reloads as the
     host of an empty board. The old board's files stay in its own tree.
-15. ~~Consolidate `opfs_root` helpers~~ — *done* (one `web/src/opfs.rs` module).
+15. ~~Consolidate `opfs_root` helpers~~ — *done* (one `web/src/storage/opfs.rs` module).
 16. ~~TypeScript-first glue (npm wrapper)~~ — *done (local package; publishing is
     **not planned** — the project is local-only).* `npm/`: zero-runtime-dependency
     TypeScript package typing the language-agnostic seams — `PipeSession`
@@ -735,7 +735,7 @@ over riftpipe's wasm file API). What remains:
   peer verifies it offline (`core::passkey` — signature, `rpIdHash`, UP,
   type, challenge), and the device joins as an Admin with no approve click;
   an online Admin then wraps it into the epoch. The ceremony is generic
-  (`web/src/passkey.rs`: `passkeySupported` / `claimWithPasskey` /
+  (`web/src/security/passkey.rs`: `passkeySupported` / `claimWithPasskey` /
   `linkWithPasskey`; RP ID = page hostname, IP origins unsupported). **Proven
   in real browsers** with CDP virtual authenticators (`e2e/passkey-link.mjs`
   in `run-browser-auth.sh`). Not built: passkey revocation, attestation, the
@@ -778,7 +778,7 @@ over riftpipe's wasm file API). What remains:
 17. **Event log** — *done, now a generic library primitive.* The per-peer
     change log lost its writer when the servers were removed; it briefly lived
     in `kanban-wasm`'s handler, was dropped with it in the "filify" change, and
-    is back app-agnostic in `web/src/events.rs`: each device appends to its own
+    is back app-agnostic in `web/src/storage/events.rs`: each device appends to its own
     `events/<device-id>.jsonl` in the synced tree (one writer per file ⇒ zero
     merge conflicts; rides LWW per `is_text_path`), keyed by the same device
     identity that signs writes. Wasm exports `logEvent(kind, dataJson)` /
@@ -836,7 +836,7 @@ over riftpipe's wasm file API). What remains:
     newly-parked path, and any later successful merge un-parks it.
 21. **Mesh anti-entropy** — *done.* Gossip delivery is best-effort, and a
     dropped broadcast used to be repaired only by the next `NeighborUp`. Now
-    each mesh driver (`src/sync/mesh.rs`, `web/src/gossip.rs`) periodically
+    each mesh driver (`src/sync/mesh.rs`, `web/src/network/gossip/mod.rs`) periodically
     sends its `Hello` (version vectors + LWW inventory — the digest) to direct
     neighbors, scheduled by `core::antientropy::AntiEntropy` (Trickle-style,
     seeded jitter): 2 s doubling to 128 s; a state change (the Syncer
@@ -959,7 +959,7 @@ over riftpipe's wasm file API). What remains:
       carry `.riftpipe-sealed` and seal `.riftpipe-host`, `.device`, and
       `auth.state` at rest as `rpsealed1:` (XChaCha20-Poly1305); plain
       `riftpipe connect` keeps plaintext files.
-    - **Browser key store (`web/src/secrets.rs`):** `riftpipe-secrets`
+    - **Browser key store (`web/src/security/secrets.rs`):** `riftpipe-secrets`
       IndexedDB holds the device signing seed, iroh endpoint key, hosted board
       secrets, and the app's board list AES-GCM encrypted under a
       non-extractable WebCrypto key (`keys/master`), with verify-before-delete

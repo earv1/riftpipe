@@ -17,10 +17,10 @@
 //! framed, the log only grows; `deleteFile` refuses). The app's VIEW (what it folds the
 //! entries into) is derived locally and never synced.
 
-use crate::opfs::addresses_text;
+use crate::storage::opfs::addresses_text;
 use crate::{
-    opfs,
-    recovery::{self, with_recovery_lock, SessionRebirths, TextInput, TextOutcome},
+    storage::opfs,
+    sync::recovery::{self, with_recovery_lock, SessionRebirths, TextInput, TextOutcome},
 };
 use wasm_bindgen::prelude::*;
 
@@ -42,7 +42,7 @@ async fn produce_text(
     path: String,
     snapshot: Option<String>,
 ) -> Result<bool, JsValue> {
-    produce_text_for_mode(topic, path, snapshot, crate::tree_sync::link_sync_up()).await
+    produce_text_for_mode(topic, path, snapshot, crate::sync::tree_sync::link_sync_up()).await
 }
 
 async fn produce_text_for_mode(
@@ -52,13 +52,13 @@ async fn produce_text_for_mode(
     link: bool,
 ) -> Result<bool, JsValue> {
     let input = || snapshot.clone().map_or(TextInput::Remove, TextInput::Save);
-    if let Some(result) = crate::gossip::try_produce_text(topic, path.clone(), input()).await {
+    if let Some(result) = crate::network::gossip::try_produce_text(topic, path.clone(), input()).await {
         return result;
     }
-    let identity = crate::tree_sync::load_or_create_device();
+    let identity = crate::sync::tree_sync::load_or_create_device();
     let device = identity.id();
     // A disconnected write has a fresh writer identity, independent of any mesh session.
-    let writer = crate::gossip::device_gossip_agent(&identity);
+    let writer = crate::network::gossip::device_gossip_agent(&identity);
     let rebirths = SessionRebirths::default();
     let removing = snapshot.is_none();
     let Some(saved) = with_recovery_lock(topic, {
@@ -101,24 +101,24 @@ async fn produce_text_for_mode(
         web_sys::console::warn_1(&e);
         JsValue::from_str("Unable to save text safely. Check browser storage and retry.")
     })? else {
-        crate::recovery::wake_siblings(topic);
-        return Err(crate::recovery::AWAITING_COMPENSATOR.into());
+        crate::sync::recovery::wake_siblings(topic);
+        return Err(crate::sync::recovery::AWAITING_COMPENSATOR.into());
     };
     if opfs::active_board() == topic {
-        if link && crate::tree_sync::link_sync_up() {
+        if link && crate::sync::tree_sync::link_sync_up() {
             match snapshot {
-                Some(text) => crate::tree_sync::push_text(&path, &text),
-                None => crate::tree_sync::delete(&path),
+                Some(text) => crate::sync::tree_sync::push_text(&path, &text),
+                None => crate::sync::tree_sync::delete(&path),
             }
-        } else if let Some(result) = crate::tree_sync::try_observe_pair_save(topic, path.clone()).await {
+        } else if let Some(result) = crate::sync::tree_sync::try_observe_pair_save(topic, path.clone()).await {
             // The pair went live while this saved through the offline lane.
             if let Err(e) = result { web_sys::console::warn_1(&e); }
         } else {
             // A connecting mesh may have read the tree before this save. If it
             // just went live, scan the saved checkout; never replay our bytes.
-            crate::tree_sync::note_unsent(&path);
+            crate::sync::tree_sync::note_unsent(&path);
             if let Some(Err(e)) =
-                crate::gossip::try_produce_text(topic, path, TextInput::Scan).await
+                crate::network::gossip::try_produce_text(topic, path, TextInput::Scan).await
             {
                 web_sys::console::warn_1(&e);
             }
@@ -148,15 +148,15 @@ pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     if riftpipe_core::sync::is_wal_path(&path) {
         // Under the board's `.wal` lock until the framed rewrite lands, so a merge landing
         // meanwhile can't read the raw lines and frame them a second time.
-        let topic = crate::opfs::active_board();
-        let _wal = crate::opfs::wal_lock(topic).await;
-        crate::opfs::write_path(&path, content.as_bytes()).await?;
-        crate::tree_sync::push(&path, content.as_bytes());
-        crate::opfs::writes_settled(topic, Some(&path)).await;
+        let topic = crate::storage::opfs::active_board();
+        let _wal = crate::storage::opfs::wal_lock(topic).await;
+        crate::storage::opfs::write_path(&path, content.as_bytes()).await?;
+        crate::sync::tree_sync::push(&path, content.as_bytes());
+        crate::storage::opfs::writes_settled(topic, Some(&path)).await;
         return Ok(());
     }
-    crate::opfs::write_path(&path, content.as_bytes()).await?;
-    crate::tree_sync::push(&path, content.as_bytes());
+    crate::storage::opfs::write_path(&path, content.as_bytes()).await?;
+    crate::sync::tree_sync::push(&path, content.as_bytes());
     Ok(())
 }
 
@@ -181,8 +181,8 @@ pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<bool, JsVa
             .await
             .map(|_| true);
     }
-    crate::opfs::write_path(&path, &bytes).await?;
-    Ok(crate::tree_sync::push(&path, &bytes))
+    crate::storage::opfs::write_path(&path, &bytes).await?;
+    Ok(crate::sync::tree_sync::push(&path, &bytes))
 }
 
 /// Delete the file at `path` from the synced tree: remove it from OPFS (pruning directories left
@@ -198,8 +198,8 @@ pub async fn delete_file(path: String) -> Result<bool, JsValue> {
             "a .wal log is append-only and can't be deleted",
         ));
     }
-    let removed = crate::opfs::remove_path(&path).await?;
-    crate::tree_sync::delete(&path);
+    let removed = crate::storage::opfs::remove_path(&path).await?;
+    crate::sync::tree_sync::delete(&path);
     Ok(removed)
 }
 
@@ -210,7 +210,7 @@ pub async fn delete_file(path: String) -> Result<bool, JsValue> {
 /// or dot path, or an invalid payload.
 #[wasm_bindgen(js_name = walAppend)]
 pub async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> {
-    crate::tree_sync::wal_append(path, payload).await
+    crate::sync::tree_sync::wal_append(path, payload).await
 }
 
 /// The `.wal` log `path`'s entries in agreed order, as a JSON array of
@@ -218,7 +218,7 @@ pub async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> 
 /// `seq: -1`. `"[]"` if the log doesn't exist.
 #[wasm_bindgen(js_name = walEntries)]
 pub async fn wal_entries(path: String) -> String {
-    crate::tree_sync::wal_entries_json(path).await
+    crate::sync::tree_sync::wal_entries_json(path).await
 }
 
 /// Whether `path` is known DELETED on the synced tree (a tombstone — this peer or a peer deleted
@@ -226,30 +226,30 @@ pub async fn wal_entries(path: String) -> String {
 /// when one is up for the active board, else the path's durable record.
 #[wasm_bindgen(js_name = isDeleted)]
 pub async fn is_deleted(path: String) -> bool {
-    match crate::tree_sync::is_tombstoned(&path) {
+    match crate::sync::tree_sync::is_tombstoned(&path) {
         Some(t) => t,
-        None => crate::opfs::record_is_deleted(&path).await,
+        None => crate::storage::opfs::record_is_deleted(&path).await,
     }
 }
 
 /// Whether a FILE (not a directory) exists at `path` on the synced tree — without reading it.
 #[wasm_bindgen(js_name = isFile)]
 pub async fn is_file(path: String) -> bool {
-    crate::opfs::path_is_file(&path).await
+    crate::storage::opfs::path_is_file(&path).await
 }
 
 /// Entry names directly under directory `path` (`""` = the tree root), as a JS
 /// array of strings. Empty if the directory doesn't exist.
 #[wasm_bindgen(js_name = listDir)]
 pub async fn list_dir(path: String) -> Vec<String> {
-    crate::opfs::list_path(&path).await
+    crate::storage::opfs::list_path(&path).await
 }
 
 /// Files kept aside in the never-synced quarantine (`.legacy-root/`: a pre-board-scoping
 /// tree this browser could not safely give to any board), as `/`-separated paths.
 #[wasm_bindgen(js_name = listQuarantine)]
 pub async fn list_quarantine() -> Vec<String> {
-    crate::opfs::quarantine_files().await
+    crate::storage::opfs::quarantine_files().await
 }
 
 /// Move quarantined `paths` into the current board: persist each **and** push it to
@@ -260,11 +260,11 @@ pub async fn list_quarantine() -> Vec<String> {
 /// pushed to — a board the user didn't pick.
 #[wasm_bindgen(js_name = restoreQuarantine)]
 pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsValue> {
-    let topic = crate::opfs::active_board();
+    let topic = crate::storage::opfs::active_board();
     let mut restored = Vec::new();
     for path in paths {
-        let moved = crate::opfs::restore_quarantined(&topic, &path).await?;
-        if crate::opfs::active_board() != topic {
+        let moved = crate::storage::opfs::restore_quarantined(&topic, &path).await?;
+        if crate::storage::opfs::active_board() != topic {
             // Switched mid-move: a file just moved is in `topic`'s storage, and
             // syncs to its peers when the page next connects to it — never push
             // it into the board now live.
@@ -272,16 +272,16 @@ pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsVal
             break;
         }
         if let Some(text) = moved {
-            if addresses_text(&path) && !crate::tree_sync::link_sync_up() {
-                crate::tree_sync::note_unsent(&path);
+            if addresses_text(&path) && !crate::sync::tree_sync::link_sync_up() {
+                crate::sync::tree_sync::note_unsent(&path);
                 if let Some(Err(e)) =
-                    crate::gossip::try_produce_text(topic, path.clone(), TextInput::Scan).await
+                    crate::network::gossip::try_produce_text(topic, path.clone(), TextInput::Scan).await
                 {
                     web_sys::console::warn_1(&e);
                 }
                 recovery::wake_siblings(topic);
             } else {
-                crate::tree_sync::push(&path, text.as_bytes());
+                crate::sync::tree_sync::push(&path, text.as_bytes());
             }
             restored.push(path);
         }
@@ -294,7 +294,7 @@ pub async fn restore_quarantine(paths: Vec<String>) -> Result<Vec<String>, JsVal
 /// event) can tell it would now land on a different board.
 #[wasm_bindgen(js_name = activeBoard)]
 pub fn active_board() -> String {
-    crate::opfs::active_board()
+    crate::storage::opfs::active_board()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -336,7 +336,7 @@ pub async fn list_dir_in(board: String, path: String) -> Vec<String> {
     let Some(topic) = topic_from_hex(&board) else {
         return Vec::new();
     };
-    crate::opfs::list_path_in(&topic, &path).await
+    crate::storage::opfs::list_path_in(&topic, &path).await
 }
 
 /// Whether a FILE (not a directory) exists at `path` on board `board` (64 hex chars); `false` if
@@ -346,7 +346,7 @@ pub async fn is_file_in(board: String, path: String) -> bool {
     let Some(topic) = topic_from_hex(&board) else {
         return false;
     };
-    crate::opfs::path_is_file_in(&topic, &path).await
+    crate::storage::opfs::path_is_file_in(&topic, &path).await
 }
 
 /// The `.wal` log `path`'s entries on board `board` (64 hex chars) as JSON; `"[]"` if absent or
@@ -356,10 +356,10 @@ pub async fn wal_entries_in(board: String, path: String) -> String {
     let Some(topic) = topic_from_hex(&board) else {
         return "[]".into();
     };
-    if topic == crate::opfs::active_board() {
-        crate::tree_sync::wal_entries_json(path).await
+    if topic == crate::storage::opfs::active_board() {
+        crate::sync::tree_sync::wal_entries_json(path).await
     } else {
-        crate::tree_sync::wal_entries_json_in(topic, path).await
+        crate::sync::tree_sync::wal_entries_json_in(topic, path).await
     }
 }
 
@@ -368,7 +368,7 @@ pub async fn wal_entries_in(board: String, path: String) -> String {
 #[wasm_bindgen(js_name = linkTopic)]
 pub fn link_topic(link: String) -> Option<String> {
     let ticket = link.rsplit_once('#').map_or(link.as_str(), |(_, t)| t);
-    let decoded = crate::iroh_link::parse_ticket(ticket).ok()?;
+    let decoded = crate::network::iroh_link::parse_ticket(ticket).ok()?;
     let topic = decoded.board.topic();
     Some(topic.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -389,7 +389,7 @@ mod tests {
         let hex_a = hex32(&a);
         let hex_b = hex32(&b);
 
-        crate::opfs::write_path_in(&a, "a/b.md", b"x")
+        crate::storage::opfs::write_path_in(&a, "a/b.md", b"x")
             .await
             .unwrap();
 
@@ -411,7 +411,7 @@ mod tests {
         let secret = riftpipe_core::security::crypto::generate_secret();
         let board = riftpipe_core::security::crypto::BoardSecret::Legacy(secret);
         let addr = iroh::EndpointAddr::from_parts(iroh::SecretKey::generate().public(), []);
-        let ticket = crate::iroh_link::ticket_of(&board, &addr, &[]);
+        let ticket = crate::network::iroh_link::ticket_of(&board, &addr, &[]);
         let expected = hex32(&board.topic());
         assert_eq!(
             link_topic(ticket.clone()).as_deref(),
@@ -425,7 +425,7 @@ mod tests {
 
         let creator = [0x42; 32];
         let bound = riftpipe_core::security::crypto::BoardSecret::CreatorBound { nonce: secret, creator };
-        let bound_ticket = crate::iroh_link::ticket_of(&bound, &addr, &[]);
+        let bound_ticket = crate::network::iroh_link::ticket_of(&bound, &addr, &[]);
         assert!(bound_ticket.starts_with("t2."));
         let bound_expected = hex32(&bound.topic());
         assert_eq!(
@@ -443,13 +443,13 @@ mod tests {
             exts: vec![],
         })
         .unwrap();
-        assert!(crate::iroh_link::parse_ticket(&trailing_ticket).is_err());
+        assert!(crate::network::iroh_link::parse_ticket(&trailing_ticket).is_err());
     }
 
     #[wasm_bindgen_test]
     async fn writer_pair_link_save_and_remove_forces_lock_fallback() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         let path = "card.md";
         recovery::with_recovery_lock(topic, move |lock| async move {
             lock.update(device, |_| Ok(())).await

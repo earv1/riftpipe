@@ -205,7 +205,7 @@ kanban board uses in the browser.
   `docs/planned/roadmap.md` §Security ("CLI request/approve").
 - **Passkey ceremony** (branch `passkey-ceremony`): claim/add/link with a
   passkey, verified offline (`core::passkey`, `TrustEntry::Passkey`/
-  `PasskeyLink`, `web/src/passkey.rs`); e2e `passkey-link.mjs` in
+  `PasskeyLink`, `web/src/security/passkey.rs`); e2e `passkey-link.mjs` in
   `run-browser-auth.sh`; `PROTOCOL_VERSION` 5. Details: `SECURITY.md`
   §"Passkey device linking".
 - **Live reconnection** (branch `live-reconnect`): a reloaded/restarted host or
@@ -263,7 +263,7 @@ kanban board uses in the browser.
   in one `boards run` process (one OS thread and tokio runtime per board).
   Secrets at rest are sealed with a device master key: native `src/security/secrets.rs`
   (macOS Keychain / `secret-tool` / `<config>/keys/master`, `rpsealed1:`
-  XChaCha20-Poly1305) and browser `web/src/secrets.rs` (`riftpipe-secrets`
+  XChaCha20-Poly1305) and browser `web/src/security/secrets.rs` (`riftpipe-secrets`
   IndexedDB encrypted under a non-extractable WebCrypto AES-GCM key, holding
   device/iroh/board secrets and the browser's board list). Kanban uses a
   board switcher (`?b=<slug>`), New board / Add board, one live board per tab,

@@ -414,15 +414,15 @@ Card 2 (tk_1d3998da)
 - **Worker:** `pi`
 - **Tags:** `[Q5]`
 - **Parallelizable with:** `6.1`, `6.2` (after `6.3`).
-- **Files:** `web/src/gossip.rs` (`Auth` lines 340–1050, `GossipTreeSync` lines 1742–2200), `web/src/tree_sync.rs` (wasm exports lines 409–525), `web/src/iroh_link.rs`.
+- **Files:** `web/src/network/gossip/mod.rs` (`Auth` lines 340–1050, `GossipTreeSync` lines 1742–2200), `web/src/sync/tree_sync.rs` (wasm exports lines 409–525), `web/src/network/iroh_link.rs`.
 - **Change:**
-  1. In `web/src/iroh_link.rs`: expose `ServerHint` extraction from decoded `t2.` tickets and allow encoding `t2.` tickets with optional `ServerHint` (`EXT_SERVER_HINT = 1`) when `TrustLog::server()` is active.
-  2. In `web/src/gossip.rs`:
+  1. In `web/src/network/iroh_link.rs`: expose `ServerHint` extraction from decoded `t2.` tickets and allow encoding `t2.` tickets with optional `ServerHint` (`EXT_SERVER_HINT = 1`) when `TrustLog::server()` is active.
+  2. In `web/src/network/gossip/mod.rs`:
      - Add `inbox_overflow: bool` to `Auth` and include `"inboxOverflow"` + `"server"` (`Option<{ wakeUrl, headBaseUrl, endpointId, deviceId }>`) in `active_auth_state()` JSON.
      - Handle incoming `MeshMsg::InboxOverflow { by, sig }` via `verify_inbox_overflow`, setting `auth.inbox_overflow = true` (clearing only once pending requests are drained).
      - Add `Auth::add_server(spec: ServerSpec, enc_pub: EncPublic)` (grants `Role::Member`, wraps current epoch key, appends `TrustEntry::Server { server: Some(spec) }`) and `Auth::remove_server()` (revokes `server.device_id`, rotates epoch, appends `TrustEntry::Server { server: None }`).
      - In `GossipTreeSync`, schedule `web::wake` checks on: `10 s` un-acked local edit, `5 s` zero-neighbor delay for returning members, and `0 s` immediate check on fresh `t2.` link with `ServerHint`; always run `check_head` first and cache `last_synced_ms`.
-  3. In `web/src/tree_sync.rs`, add `#[wasm_bindgen]` exports:
+  3. In `web/src/sync/tree_sync.rs`, add `#[wasm_bindgen]` exports:
      - `addServer(wake_url: String, admin_token: String) -> Result<String, JsValue>` (fetches `/info`, calls `POST /admin/boards` passing `claimed` + verified initial `trust_entries` or `seed_device_id`, runs `Auth::add_server`, fires initial Admin `"device"` seed wake, returns server status JSON).
      - `removeServer(admin_token: Option<String>) -> Result<bool, JsValue>` (runs `Auth::remove_server` and calls `DELETE /admin/boards/{topic}` when token given).
      - `serverStatus() -> Result<String, JsValue>` (runs `check_head` without waking and returns `{ configured, wakeUrl, headBaseUrl, deviceId, lastSyncedMs, state }` JSON).

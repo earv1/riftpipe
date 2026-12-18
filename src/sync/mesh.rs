@@ -1,11 +1,11 @@
 //! Native driver for the browser's **gossip-mesh** dialect: a shared tree is an
 //! iroh-gossip topic keyed by the *host's* EndpointId, and every peer broadcasts
-//! `riftpipe_core::sync::MeshMsg`s epidemically (see `web/src/gossip.rs`, which
+//! `riftpipe_core::sync::MeshMsg`s epidemically (see `web/src/network/gossip/mod.rs`, which
 //! speaks the identical wire layout). This is how `riftpipe connect` joins a
 //! shared folder hosted by a browser: same topic, same postcard frames, same catch-up
 //! semantics — the CLI is just another swarm member.
 //!
-//! Mirrors `web/src/gossip.rs`'s `GossipTreeSync` behavior exactly:
+//! Mirrors `web/src/network/gossip/mod.rs`'s `GossipTreeSync` behavior exactly:
 //! - received `Sync` → merge via the shared `Syncer`, persist, broadcast replies
 //!   (on a restricted board content travels as epoch-`Sealed`; see `TreePeer`)
 //! - `NeighborUp` → trust log + epoch announces, our whole tree (`full_state`), a
@@ -72,7 +72,7 @@ use crate::net::{anyerr, Result};
 use crate::sync::tree::{scan_files, AuthRestore, TreePeer};
 
 /// The gossip topic for a board secret — `H(secret)`, so it's underivable
-/// without the share link. Identical to `web/src/gossip.rs::topic_of`.
+/// without the share link. Identical to `web/src/network/gossip/mod.rs::topic_of`.
 pub fn topic_of(board: &BoardSecret) -> TopicId {
     TopicId::from_bytes(board.topic())
 }

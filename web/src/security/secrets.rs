@@ -508,7 +508,7 @@ export function exportRejects(key) {
         assert_eq!(ls().get_item("riftpipe:device").unwrap(), None, "plaintext removed");
         assert_eq!(sealed("riftpipe:device").await.as_deref(), Some(seed.as_str()), "sealed copy");
         assert_eq!(get("riftpipe:device").as_deref(), Some(seed.as_str()));
-        assert_eq!(crate::tree_sync::device_id().len(), 64, "the device loads from the sealed seed");
+        assert_eq!(crate::sync::tree_sync::device_id().len(), 64, "the device loads from the sealed seed");
 
         ls().set_item("riftpipe:device", &seed).unwrap();
         unlock().await;

@@ -264,7 +264,7 @@ click. Decisions:
    with fixed DER prefixes in core (`PasskeyCredential::from_spki`) — no
    CBOR/COSE parser.
 7. **The ceremony lives in the generic `riftpipe-web` crate**
-   (`web/src/passkey.rs`, `#[wasm_bindgen(inline_js)]` over
+   (`web/src/security/passkey.rs`, `#[wasm_bindgen(inline_js)]` over
    `navigator.credentials`: `passkeySupported` / `claimWithPasskey` /
    `linkWithPasskey`); the kanban app only renders buttons.
 8. **Read access after linking:** the device broadcasts its `PasskeyLink`, then

@@ -48,7 +48,7 @@ impl WebDiscovery {
         relays_or_default(&self.pkarr_relays)
     }
 
-    /// Where invite channel records live (`crate::invite`), whatever the discovery mode: the
+    /// Where invite channel records live (`crate::security::invite`), whatever the discovery mode: the
     /// `setDiscovery` pkarr relays when given, else the `setIrohNet` pkarr relay (a hermetic
     /// page has no other), else the defaults.
     pub fn channel_relay_urls(&self) -> Vec<String> {
@@ -487,7 +487,7 @@ impl Rendezvous {
         Some(Self::start(endpoint, lookup, sender, board, clients, true, RecordKind::Board))
     }
 
-    /// Start the channel-record task for invite channel `secret` (`crate::invite`), in any
+    /// Start the channel-record task for invite channel `secret` (`crate::security::invite`), in any
     /// discovery mode: a requester has nothing else to find the board's owner devices by.
     /// An owner device `publish`es itself at once, then resolves; a requester only resolves.
     /// Resolves are paced by [`ResolveGate::channel`]: 2, 5, 10 s apart while the record is

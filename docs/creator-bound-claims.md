@@ -37,7 +37,7 @@ Move ticket encoding into `riftpipe-core` (shared by native and web; `host` is o
 ### Local persistence
 
 - **Native:** Keep `.riftpipe-host` untouched for legacy boards and store new v2 hosts in **`.riftpipe-host.v2`** (a typed `HostFile { sk, board, auth_mark, delegated }` struct so `raise_auth_mark`/`drop_auth_mark` never clobber `delegated`, and an older binary pointed at the dir cannot overwrite the v2 key). Make v8+ `read_host` fail closed (`Err`) on unparseable existing files. Creating any new CLI board ensures `<dir>/.device` exists, and open v2 CLI hosts load `.device` and persist received `TrustEntry`s in `auth.state` so they remember a delegated claim across restarts.
-- **Browser:** Store `v2:<nonce_hex>:<creator_hex>` in `riftpipe:board_secret` (guarding `LEGACY_TRUST_STORE_KEY` migration to `Legacy` only). Route `linkTopic`, `page_board_topic`, and `web/src/invite.rs` (`Owner` + `topic_of_link`) through `core::ticket` + `BoardSecret`, sealing the full `t2.` ticket (including `exts`) on invite approval.
+- **Browser:** Store `v2:<nonce_hex>:<creator_hex>` in `riftpipe:board_secret` (guarding `LEGACY_TRUST_STORE_KEY` migration to `Legacy` only). Route `linkTopic`, `page_board_topic`, and `web/src/security/invite.rs` (`Owner` + `topic_of_link`) through `core::ticket` + `BoardSecret`, sealing the full `t2.` ticket (including `exts`) on invite approval.
 
 ### Genesis entry and enforcement
 
@@ -73,7 +73,7 @@ pub struct ClaimDelegation {
 }
 ```
 
-1. The browser joins the board and exposes its `deviceId()` (already exported by `web/src/tree_sync.rs`, or via `JoinRequest`).
+1. The browser joins the board and exposes its `deviceId()` (already exported by `web/src/sync/tree_sync.rs`, or via `JoinRequest`).
 2. On the CLI creator, the owner runs `riftpipe delegate-claim <dir> <device-id>` (or `riftpipe boards delegate-claim <slug> <device-id>`).
 3. The CLI signs `ClaimDelegation`, saves it in `.riftpipe-host.v2` (refusing to self-claim or issue a second delegation without `--force`), sends `MeshMsg::ClaimDelegation` (re-sent on `NeighborUp` while unclaimed), and prints a pasteable token for offline handoff.
 4. In the browser gossip loop, `MeshMsg::ClaimDelegation` is matched explicitly before `other =>` (avoiding `TrustAction::Refresh` lock contention) and discarded before Ed25519 verification unless `creator.is_some()`, `founder.is_none()`, `d.delegate == my_id`, and no valid delegation is held yet. Once verified, it is cached in `localStorage` keyed by topic (cleared once `founder.is_some()`), enabling Claim.
@@ -92,7 +92,7 @@ Nobody can claim the board — peers cannot distinguish "creator lost" from "cre
 
 ## 4. Passkey claims (`claimWithPasskey`)
 
-`claimWithPasskey()` (`web/src/passkey.rs`) writes a genesis (if unclaimed) plus `TrustEntry::Passkey { role: Admin, by: my_id }`. `active_claim_ready()` checks lock state **before** the OS WebAuthn prompt:
+`claimWithPasskey()` (`web/src/security/passkey.rs`) writes a genesis (if unclaimed) plus `TrustEntry::Passkey { role: Admin, by: my_id }`. `active_claim_ready()` checks lock state **before** the OS WebAuthn prompt:
 
 - **Already claimed (`locked()`):** allow iff `is_admin()` (so a non-creator Admin can still register a passkey); otherwise return `false` without prompting.
 - **Unclaimed (`!locked()`):** if `creator.is_some()` and this device is neither `creator` nor a verified delegate, reject with `"Only the board's creator (or a delegated device) can claim this board."` (legacy boards keep `claim_waits_for_catch_up()`).

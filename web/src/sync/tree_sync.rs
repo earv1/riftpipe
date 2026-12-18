@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use riftpipe_core::{sync::recovery::Lookup, sync::{Change, SyncMsg, Syncer}};
 use wasm_bindgen::prelude::*;
 
-use crate::{recovery::SessionRebirths, WebrtcLink};
+use crate::{network::webrtc::WebrtcLink, sync::recovery::SessionRebirths};
 
 thread_local! {
     /// The active tree connection, if any (single-threaded wasm).
@@ -32,8 +32,8 @@ pub async fn connect_and_sync(
     room: String,
     on_change: js_sys::Function,
 ) -> Result<(), JsValue> {
-    let link = crate::connect_via_signaling(&ws_url, &room).await?;
-    crate::gossip::clear_active();
+    let link = crate::network::webrtc::connect_via_signaling(&ws_url, &room).await?;
+    crate::network::gossip::clear_active();
     // No topic on this transport: the tree is this page's board (its link or
     // its own hosted board), the same one pre-connect reads used.
     let board = enter_board(page_board_topic()).await;
@@ -49,7 +49,7 @@ pub async fn connect_and_sync(
 async fn pair_text_base(
     topic: [u8; 32], path: &str, writer: String, cached: Option<riftpipe_core::sync::DurablePath>,
 ) -> Result<(Syncer, Lookup<String>), JsValue> {
-    use crate::opfs;
+    use crate::storage::opfs;
     let before = opfs::read_text_path_checked(&topic, path).await;
     let snapshot = match &before {
         Lookup::Found(text) => Some(text.as_str()),
@@ -91,7 +91,7 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], text_installed: 
                     // Record the merge for history/debugging (coalesced) — but events/
                     // paths are skipped inside log_merge, or logging a merged log
                     // would recurse forever.
-                    crate::events::log_merge(&p);
+                    crate::storage::events::log_merge(&p);
                     dispatch_file_changed(&p);
                     let _ = cb.call0(&JsValue::NULL);
                 };
@@ -114,17 +114,17 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], text_installed: 
                 }
                 // Queued (not spawned) so the path's record, queued right after by the
                 // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
-                crate::opfs::queue_merged_file(board, path, bytes, after);
+                crate::storage::opfs::queue_merged_file(board, path, bytes, after);
             }
             Change::Remove { path } => {
                 let p = path.clone();
                 let after = move || {
-                    crate::events::log_delete(&p);
+                    crate::storage::events::log_delete(&p);
                     dispatch_file_changed(&p);
                     let _ = cb.call0(&JsValue::NULL);
                 };
                 if text_installed && riftpipe_core::sync::is_text_path(&path) { after(); }
-                else { crate::opfs::queue_removed_file(board, path, after); }
+                else { crate::storage::opfs::queue_removed_file(board, path, after); }
             }
         }
     })
@@ -145,10 +145,10 @@ pub(crate) fn dispatch_file_changed(path: &str) {
 /// Once `node` has a dialable (relay) address, fire a `riftpipe:host-ticket` CustomEvent on
 /// `window` (detail: board `secret`'s ticket with that address), so the app replaces the
 /// address-less link it was handed. Gives up when the page leaves board `topic`.
-async fn announce_host_ticket(node: crate::gossip::Node, board: riftpipe_core::security::crypto::BoardSecret, exts: Vec<(u8, Vec<u8>)>, topic: [u8; 32]) {
+async fn announce_host_ticket(node: crate::network::gossip::Node, board: riftpipe_core::security::crypto::BoardSecret, exts: Vec<(u8, Vec<u8>)>, topic: [u8; 32]) {
     loop {
         gloo_timers::future::TimeoutFuture::new(250).await;
-        if crate::opfs::active_board() != topic {
+        if crate::storage::opfs::active_board() != topic {
             return;
         }
         let addr = node.addr();
@@ -157,7 +157,7 @@ async fn announce_host_ticket(node: crate::gossip::Node, board: riftpipe_core::s
         }
         if let Some(w) = web_sys::window() {
             let init = web_sys::CustomEventInit::new();
-            init.set_detail(&JsValue::from_str(&crate::iroh_link::ticket_of(&board, &addr, &exts)));
+            init.set_detail(&JsValue::from_str(&crate::network::iroh_link::ticket_of(&board, &addr, &exts)));
             if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("riftpipe:host-ticket", &init) {
                 let _ = w.dispatch_event(&ev);
             }
@@ -168,17 +168,17 @@ async fn announce_host_ticket(node: crate::gossip::Node, board: riftpipe_core::s
 
 thread_local! {
     /// The page's one iroh endpoint (see `gossip::Node`).
-    static NODE: RefCell<Option<crate::gossip::Node>> = const { RefCell::new(None) };
+    static NODE: RefCell<Option<crate::network::gossip::Node>> = const { RefCell::new(None) };
 }
 
 /// The page's `Node` for `sk`: the bound one if it is `sk`'s, else bind and keep it.
 /// A different key only happens after "New board", which reloads the page anyway.
-pub(crate) async fn page_node(sk: iroh::SecretKey) -> Result<crate::gossip::Node, String> {
+pub(crate) async fn page_node(sk: iroh::SecretKey) -> Result<crate::network::gossip::Node, String> {
     let bound = NODE.with(|c| c.borrow().clone());
     if let Some(node) = bound.filter(|n| n.id() == sk.public()) {
         return Ok(node);
     }
-    let node = crate::gossip::Node::bind(sk).await?;
+    let node = crate::network::gossip::Node::bind(sk).await?;
     NODE.with(|c| *c.borrow_mut() = Some(node.clone()));
     Ok(node)
 }
@@ -190,7 +190,7 @@ pub(crate) async fn page_node(sk: iroh::SecretKey) -> Result<crate::gossip::Node
 /// accepts a peer. With a ticket, this peer joins that host. Returns the host ticket (host)
 /// or null (joiner). The app's pushes sync automatically thereafter.
 fn ticket_is_host(
-    parsed: Option<&crate::iroh_link::DecodedTicket>,
+    parsed: Option<&crate::network::iroh_link::DecodedTicket>,
     my_id: iroh::EndpointId,
     my_device_id: riftpipe_core::security::identity::DeviceId,
 ) -> bool {
@@ -202,13 +202,13 @@ fn ticket_is_host(
 
 #[wasm_bindgen(js_name = irohConnect)]
 pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result<JsValue, JsValue> {
-    use crate::gossip::GossipTreeSync;
-    use crate::iroh_link::{parse_ticket, ticket_of};
+    use crate::network::gossip::GossipTreeSync;
+    use crate::network::iroh_link::{parse_ticket, ticket_of};
     let sk = load_or_create_secret_key();
     let my_id = sk.public();
 
     // Tear down any prior mesh session. The endpoint is reused (never rebound).
-    crate::gossip::clear_active();
+    crate::network::gossip::clear_active();
 
     // Parse an incoming link into (board secret, host address). We host when
     // there's no link, OR the link is our OWN (its address is us — a reloaded
@@ -241,16 +241,16 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // and epoch announces persisted for this board (its topic). The board is
     // "open" until someone locks it (adds a genesis); `lockBoard()` does that
     // live. See `web::gossip::Auth`.
-    let claimed = crate::opfs::board_claimed(&topic).await;
-    let writer = crate::gossip::device_gossip_agent(&device);
-    let auth = crate::gossip::Auth::load_authoritative(device, binding, claimed).await?;
+    let claimed = crate::storage::opfs::board_claimed(&topic).await;
+    let writer = crate::network::gossip::device_gossip_agent(&device);
+    let auth = crate::network::gossip::Auth::load_authoritative(device, binding, claimed).await?;
     // Bootstrap and the live text lane share one writer identity and rebirth order.
     let rebirths = SessionRebirths::default();
-    let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, writer, &rebirths).await;
+    let mut syncer = crate::storage::opfs::restore_syncer_with_rebirths(topic, writer, &rebirths).await;
     let node = page_node(sk).await.map_err(|e| JsValue::from_str(&e))?;
     // Peers seen on this board before: dialed now too (a reloaded host has no
     // bootstrap of its own — this is how it finds its joiners again).
-    let known: Vec<iroh::EndpointId> = crate::gossip::load_peer_book(&topic)
+    let known: Vec<iroh::EndpointId> = crate::network::gossip::load_peer_book(&topic)
         .ids()
         .iter()
         .filter_map(|b| iroh::EndpointId::from_bytes(b).ok())
@@ -274,17 +274,17 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
 
     // Under the board's `.wal` lock: read the `.wal` files, go live, then re-observe them —
     // a `walAppend` made offline since `restore_syncer` read them is framed and sent.
-    let wal_lock = crate::opfs::wal_lock(topic).await;
-    let wal_files = crate::opfs::wal_files(topic).await;
+    let wal_lock = crate::storage::opfs::wal_lock(topic).await;
+    let wal_files = crate::storage::opfs::wal_files(topic).await;
     // Files written or deleted with no session up (after the restore read the tree) join the
     // Syncer before any merge can land; no await between this and going live.
     apply_unsent(topic, &mut syncer, &rebirths).await;
-    crate::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
+    crate::network::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
     // Listen for requests on the board's invite links while the board is open.
-    wasm_bindgen_futures::spawn_local(crate::invite::listen(node.clone(), board, exts, topic));
+    wasm_bindgen_futures::spawn_local(crate::security::invite::listen(node.clone(), board, exts, topic));
     // Event lines whose batched push found no session (appended after the restore read the tree).
-    wasm_bindgen_futures::spawn_local(crate::events::push_unsynced(topic));
-    reobserve_wal_files(topic, wal_files, |p, t| crate::gossip::try_observe_wal(topic, p, t)).await;
+    wasm_bindgen_futures::spawn_local(crate::storage::events::push_unsynced(topic));
+    reobserve_wal_files(topic, wal_files, |p, t| crate::network::gossip::try_observe_wal(topic, p, t)).await;
     drop(wal_lock);
 
     Ok(my_ticket.map(|t| JsValue::from_str(&t)).unwrap_or(JsValue::NULL))
@@ -297,7 +297,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
 pub(crate) fn page_board_topic() -> [u8; 32] {
     let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
     let ticket = hash.trim_start_matches('#');
-    let board = match crate::iroh_link::parse_ticket(ticket) {
+    let board = match crate::network::iroh_link::parse_ticket(ticket) {
         Ok(t) if !ticket.is_empty() => t.board,
         _ => load_or_create_board_secret(),
     };
@@ -307,11 +307,11 @@ pub(crate) fn page_board_topic() -> [u8; 32] {
 /// Scope the file tree to board `topic`, upgrade a pre-scoping OPFS root once,
 /// and nudge the UI to re-read (the page may have read another board's tree).
 async fn enter_board(topic: [u8; 32]) -> [u8; 32] {
-    crate::opfs::set_active_board(topic);
-    if crate::opfs::has_legacy_root().await {
+    crate::storage::opfs::set_active_board(topic);
+    if crate::storage::opfs::has_legacy_root().await {
         match legacy_root_decision(&topic) {
-            LegacyRoot::Adopt(board) => crate::opfs::adopt_legacy_root(&board).await,
-            LegacyRoot::Quarantine => crate::opfs::quarantine_legacy_root().await,
+            LegacyRoot::Adopt(board) => crate::storage::opfs::adopt_legacy_root(&board).await,
+            LegacyRoot::Quarantine => crate::storage::opfs::quarantine_legacy_root().await,
         };
     }
     dispatch_file_changed("");
@@ -343,7 +343,7 @@ fn legacy_root_decision(opening: &[u8; 32]) -> LegacyRoot {
     }
     let d = decide_legacy_root(
         persisted_board_secret().map(|s| s.topic()),
-        crate::gossip::legacy_trust_founder(),
+        crate::network::gossip::legacy_trust_founder(),
         load_or_create_device().id(),
         *opening,
     );
@@ -391,16 +391,16 @@ fn decide_legacy_root(
 }
 
 /// This device's persisted signing identity (secret `riftpipe:device`, sealed at
-/// rest — see [`crate::secrets`]), or a freshly minted + stored one. The seed is
+/// rest — see [`crate::security::secrets`]), or a freshly minted + stored one. The seed is
 /// secret; only the id is shared.
 pub(crate) fn load_or_create_device() -> riftpipe_core::security::identity::DeviceKey {
     use riftpipe_core::security::identity::DeviceKey;
     const STORE_KEY: &str = "riftpipe:device";
-    if let Some(seed) = crate::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
+    if let Some(seed) = crate::security::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
         return DeviceKey::from_seed(&seed);
     }
     let key = DeviceKey::generate();
-    crate::secrets::set(STORE_KEY, &to_hex(&key.seed()));
+    crate::security::secrets::set(STORE_KEY, &to_hex(&key.seed()));
     key
 }
 
@@ -419,9 +419,9 @@ pub fn device_id() -> String {
 /// owner's claim that hasn't arrived yet.
 #[wasm_bindgen(js_name = lockBoard)]
 pub async fn lock_board() -> Result<bool, JsValue> {
-    let ok = crate::gossip::active_lock().await?;
+    let ok = crate::network::gossip::active_lock().await?;
     if ok {
-        crate::events::log("auth.claim", serde_json::json!({}));
+        crate::storage::events::log("auth.claim", serde_json::json!({}));
     }
     Ok(ok)
 }
@@ -433,9 +433,9 @@ pub async fn lock_board() -> Result<bool, JsValue> {
 pub async fn grant_device(hex_id: String) -> Result<bool, JsValue> {
     match hex32(&hex_id) {
         Some(id) => {
-            let ok = crate::gossip::active_grant(id).await?;
+            let ok = crate::network::gossip::active_grant(id).await?;
             if ok {
-                crate::events::log("auth.grant", serde_json::json!({ "target": hex_id }));
+                crate::storage::events::log("auth.grant", serde_json::json!({ "target": hex_id }));
             }
             Ok(ok)
         }
@@ -450,9 +450,9 @@ pub async fn grant_device(hex_id: String) -> Result<bool, JsValue> {
 pub async fn revoke_device(hex_id: String) -> Result<bool, JsValue> {
     match hex32(&hex_id) {
         Some(id) => {
-            let ok = crate::gossip::active_revoke(id).await?;
+            let ok = crate::network::gossip::active_revoke(id).await?;
             if ok {
-                crate::events::log("auth.revoke", serde_json::json!({ "target": hex_id }));
+                crate::storage::events::log("auth.revoke", serde_json::json!({ "target": hex_id }));
             }
             Ok(ok)
         }
@@ -467,9 +467,9 @@ pub async fn revoke_device(hex_id: String) -> Result<bool, JsValue> {
 #[wasm_bindgen(js_name = setBoardAccess)]
 pub async fn set_board_access(mode: String) -> Result<bool, JsValue> {
     let Some(m) = riftpipe_core::security::epoch::AccessMode::parse(&mode) else { return Ok(false) };
-    let ok = crate::gossip::active_set_access(m).await?;
+    let ok = crate::network::gossip::active_set_access(m).await?;
     if ok {
-        crate::events::log("auth.access", serde_json::json!({ "mode": m.as_str() }));
+        crate::storage::events::log("auth.access", serde_json::json!({ "mode": m.as_str() }));
     }
     Ok(ok)
 }
@@ -478,7 +478,7 @@ pub async fn set_board_access(mode: String) -> Result<bool, JsValue> {
 /// `"admin"` or `"member"`) — the owner's members list.
 #[wasm_bindgen(js_name = boardMembers)]
 pub fn board_members() -> String {
-    crate::gossip::active_members()
+    crate::network::gossip::active_members()
 }
 
 /// **Ask for access**: request write access on a locked board. Broadcasts a
@@ -489,9 +489,9 @@ pub fn board_members() -> String {
 /// authorized.
 #[wasm_bindgen(js_name = requestAccess)]
 pub fn request_access(name: Option<String>) -> bool {
-    let ok = crate::gossip::active_request_access(name.as_deref().unwrap_or(""));
+    let ok = crate::network::gossip::active_request_access(name.as_deref().unwrap_or(""));
     if ok {
-        crate::events::log("auth.request", serde_json::json!({}));
+        crate::storage::events::log("auth.request", serde_json::json!({}));
     }
     ok
 }
@@ -500,7 +500,7 @@ pub fn request_access(name: Option<String>) -> bool {
 /// `{device, name, safety}` — the author's "someone asked" inbox.
 #[wasm_bindgen(js_name = pendingRequests)]
 pub fn pending_requests() -> String {
-    crate::gossip::active_pending_requests()
+    crate::network::gossip::active_pending_requests()
 }
 
 /// Auth state of the active board as JSON:
@@ -517,18 +517,18 @@ pub fn pending_requests() -> String {
 /// Admin); `passkeyHere` is `passkeys > 0`.
 #[wasm_bindgen(js_name = authState)]
 pub fn auth_state() -> String {
-    crate::gossip::active_auth_state()
+    crate::network::gossip::active_auth_state()
 }
 
 /// Load the browser's persisted iroh identity (secret `riftpipe:iroh_sk`), or
 /// generate + store one. A stable identity means a host's shareable ticket survives reloads.
 pub(crate) fn load_or_create_secret_key() -> iroh::SecretKey {
     const STORE_KEY: &str = "riftpipe:iroh_sk";
-    if let Some(bytes) = crate::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
+    if let Some(bytes) = crate::security::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
         return iroh::SecretKey::from_bytes(&bytes);
     }
     let sk = iroh::SecretKey::generate();
-    crate::secrets::set(STORE_KEY, &to_hex(&sk.to_bytes()));
+    crate::security::secrets::set(STORE_KEY, &to_hex(&sk.to_bytes()));
     sk
 }
 
@@ -548,7 +548,7 @@ pub(crate) fn load_or_create_board_secret() -> riftpipe_core::security::crypto::
     board
 }
 pub(crate) fn persisted_board_secret() -> Option<riftpipe_core::security::crypto::BoardSecret> {
-    let raw = crate::secrets::get(BOARD_SECRET_KEY)?;
+    let raw = crate::security::secrets::get(BOARD_SECRET_KEY)?;
     if let Some(rest) = raw.strip_prefix("v2:") {
         let (n, c) = rest.split_once(':')?;
         return Some(riftpipe_core::security::crypto::BoardSecret::CreatorBound {
@@ -567,7 +567,7 @@ pub(crate) fn persist_board_secret(board: &riftpipe_core::security::crypto::Boar
             format!("v2:{}:{}", to_hex(nonce), to_hex(creator))
         }
     };
-    crate::secrets::set(BOARD_SECRET_KEY, &encoded);
+    crate::security::secrets::set(BOARD_SECRET_KEY, &encoded);
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -620,10 +620,10 @@ thread_local! {
 /// the session goes live (e.g. a file the app creates while connecting) would otherwise never
 /// reach the Syncer, so peers would never be sent it.
 pub(crate) fn note_unsent(path: &str) {
-    if crate::gossip::is_active() || SYNC.with(|c| c.borrow().is_some()) {
+    if crate::network::gossip::is_active() || SYNC.with(|c| c.borrow().is_some()) {
         return;
     }
-    let board = crate::opfs::active_board();
+    let board = crate::storage::opfs::active_board();
     UNSENT.with(|u| u.borrow_mut().insert((board, path.to_string())));
 }
 
@@ -635,7 +635,7 @@ pub(crate) fn note_unsent(path: &str) {
 /// — the catch-up ships the Syncer's whole state. Loops until no path is left, and returns with
 /// none noted, so the caller can go live (synchronously) before any other write is noted.
 pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths: &SessionRebirths) {
-    let Ok(root) = crate::opfs::board_root(&topic).await else { return };
+    let Ok(root) = crate::storage::opfs::board_root(&topic).await else { return };
     loop {
         let mut paths: Vec<String> = UNSENT.with(|u| {
             let mut u = u.borrow_mut();
@@ -649,12 +649,12 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths:
         paths.sort();
         for path in paths {
             if riftpipe_core::sync::is_text_path(&path) {
-                crate::opfs::restore_text_path(topic, syncer, path, rebirths).await;
+                crate::storage::opfs::restore_text_path(topic, syncer, path, rebirths).await;
                 continue;
             }
-            crate::opfs::writes_settled(topic, Some(&path)).await;
-            let bytes = crate::opfs::read_path_bytes_under(&root, &path).await;
-            let exists = bytes.is_some() || crate::opfs::file_exists_in(&root, &path).await;
+            crate::storage::opfs::writes_settled(topic, Some(&path)).await;
+            let bytes = crate::storage::opfs::read_path_bytes_under(&root, &path).await;
+            let exists = bytes.is_some() || crate::storage::opfs::file_exists_in(&root, &path).await;
             let held = syncer.durable(&path).map(|d| d.disk);
             match bytes {
                 Some(b) if held != Some(*blake3::hash(&b).as_bytes()) => {
@@ -664,7 +664,7 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths:
                         let _ = syncer.local_lww(&path, b.clone(), js_sys::Date::now() as u64);
                     }
                     if let Some(rec) = syncer.durable(&path) {
-                        crate::opfs::queue_local_record(topic, &rec, &b);
+                        crate::storage::opfs::queue_local_record(topic, &rec, &b);
                     }
                 }
                 None if !exists
@@ -673,7 +673,7 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths:
                     && syncer.local_delete(&path).is_some() =>
                 {
                     if let Some(rec) = syncer.durable(&path) {
-                        crate::opfs::queue_local_delete_record(topic, &rec);
+                        crate::storage::opfs::queue_local_delete_record(topic, &rec);
                     }
                 }
                 _ => {}
@@ -689,13 +689,13 @@ pub(crate) async fn apply_unsent(topic: [u8; 32], syncer: &mut Syncer, rebirths:
 pub(crate) fn push_image(path: &str, bytes: &[u8]) -> bool {
     // Each push notes decodability BEFORE landing any write-back (a decodable save after an
     // undecodable one must re-arm writes first).
-    match crate::gossip::try_push_image(path, bytes) {
+    match crate::network::gossip::try_push_image(path, bytes) {
         Some(d) => d,
         None => SYNC.with(|c| match c.borrow().as_ref() {
             Some(s) => s.push_image(path, bytes),
             None => {
                 let d = riftpipe_core::file_types::binary::image::decode_rgba(bytes).is_some();
-                crate::opfs::note_image_decodable(crate::opfs::active_board(), path, d);
+                crate::storage::opfs::note_image_decodable(crate::storage::opfs::active_board(), path, d);
                 d
             }
         }),
@@ -705,7 +705,7 @@ pub(crate) fn push_image(path: &str, bytes: &[u8]) -> bool {
 /// Text-channel push (mesh if active, else link). Crate-internal: callers go
 /// through [`push`] so classification stays single-sourced.
 pub(crate) fn push_text(path: &str, content: &str) {
-    if crate::gossip::try_push_text(path, content) {
+    if crate::network::gossip::try_push_text(path, content) {
         return;
     }
     SYNC.with(|c| {
@@ -718,7 +718,7 @@ pub(crate) fn push_text(path: &str, content: &str) {
 /// LWW-channel push (mesh if active, else link). Crate-internal: callers go
 /// through [`push`] so classification stays single-sourced.
 pub(crate) fn push_lww(path: &str, bytes: &[u8]) {
-    if crate::gossip::try_push_lww(path, bytes) {
+    if crate::network::gossip::try_push_lww(path, bytes) {
         return;
     }
     SYNC.with(|c| {
@@ -731,7 +731,7 @@ pub(crate) fn push_lww(path: &str, bytes: &[u8]) {
 /// `.wal` snapshot push (mesh if active, else link): the app wrote the log's file —
 /// frame its raw lines and sync the new frames. Crate-internal: callers go through [`push`].
 pub(crate) fn push_wal_snapshot(path: &str, text: &str) {
-    if crate::gossip::try_push_wal_snapshot(path, text) {
+    if crate::network::gossip::try_push_wal_snapshot(path, text) {
         return;
     }
     SYNC.with(|c| {
@@ -741,7 +741,7 @@ pub(crate) fn push_wal_snapshot(path: &str, text: &str) {
     });
 }
 
-/// Append `payload` to the `.wal` log `path` (see [`crate::file::wal_append`]): framed and
+/// Append `payload` to the `.wal` log `path` (see [`crate::storage::file::wal_append`]): framed and
 /// sent live when a session is up (`true`), else written to OPFS as a raw line that the
 /// next connect frames (`false`).
 pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, JsValue> {
@@ -755,7 +755,7 @@ pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, Js
         return Err(JsValue::from_str("walAppend: a payload is one line of UTF-8, at most 16 KiB"));
     }
     let live = || {
-        crate::gossip::try_push_wal(&path, &payload)
+        crate::network::gossip::try_push_wal(&path, &payload)
             .or_else(|| SYNC.with(|c| c.borrow().as_ref().map(|s| s.push_wal(&path, &payload))))
     };
     if let Some(ok) = live() {
@@ -763,19 +763,19 @@ pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, Js
     }
     // Offline: a raw line, read-modify-written under the board's `.wal` lock (a restore or a
     // sync going live may be rewriting this file); re-check liveness once we hold it.
-    let topic = crate::opfs::active_board();
-    let _wal = crate::opfs::wal_lock(topic).await;
+    let topic = crate::storage::opfs::active_board();
+    let _wal = crate::storage::opfs::wal_lock(topic).await;
     if let Some(ok) = live() {
         return Ok(ok);
     }
-    crate::opfs::writes_settled(topic, Some(&path)).await;
-    let mut next = crate::opfs::read_path(&path).await.unwrap_or_default();
+    crate::storage::opfs::writes_settled(topic, Some(&path)).await;
+    let mut next = crate::storage::opfs::read_path(&path).await.unwrap_or_default();
     if !next.is_empty() && !next.ends_with('\n') {
         next.push('\n');
     }
     next.push_str(&riftpipe_core::file_types::wal::raw_line(&payload));
     next.push('\n');
-    crate::opfs::write_path(&path, next.as_bytes()).await?;
+    crate::storage::opfs::write_path(&path, next.as_bytes()).await?;
     dispatch_file_changed(&path);
     Ok(false)
 }
@@ -784,7 +784,7 @@ pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, Js
 /// that board — the mesh, else the link — sending any new frames: `(rewrite, the text the file
 /// should hold)`, or `None` if no sync is live for the board.
 pub(crate) fn observe_wal_live(topic: [u8; 32], path: &str, text: &str) -> Option<(bool, String)> {
-    crate::gossip::try_observe_wal(topic, path, text).or_else(|| {
+    crate::network::gossip::try_observe_wal(topic, path, text).or_else(|| {
         // No link session: nothing to ask the page for (the page may have no board link in its
         // URL, and asking would mint a hosted board's secret).
         if !link_sync_up() || topic != page_board_topic() {
@@ -805,12 +805,12 @@ pub(crate) async fn land_wal_merge(
     observe: impl FnOnce(&str) -> Option<String>,
     after: impl FnOnce() + 'static,
 ) {
-    let _wal = crate::opfs::wal_lock(topic).await;
-    crate::opfs::writes_settled(topic, Some(&path)).await;
-    let current = crate::opfs::read_path_in(&topic, &path).await;
+    let _wal = crate::storage::opfs::wal_lock(topic).await;
+    crate::storage::opfs::writes_settled(topic, Some(&path)).await;
+    let current = crate::storage::opfs::read_path_in(&topic, &path).await;
     let bytes = current.and_then(|t| observe(&t)).map(String::into_bytes).unwrap_or(merged);
-    crate::opfs::queue_merged_file(topic, path.clone(), bytes, after);
-    crate::opfs::writes_settled(topic, Some(&path)).await;
+    crate::storage::opfs::queue_merged_file(topic, path.clone(), bytes, after);
+    crate::storage::opfs::writes_settled(topic, Some(&path)).await;
 }
 
 /// Re-observe board `topic`'s `.wal` `files` (read under the `.wal` lock the caller holds,
@@ -824,10 +824,10 @@ pub(crate) async fn reobserve_wal_files(
     for (path, text) in files {
         if let Some((true, out)) = observe(&path, &text) {
             let p = path.clone();
-            crate::opfs::queue_merged_file(topic, path, out.into_bytes(), move || dispatch_file_changed(&p));
+            crate::storage::opfs::queue_merged_file(topic, path, out.into_bytes(), move || dispatch_file_changed(&p));
         }
     }
-    crate::opfs::writes_settled(topic, None).await;
+    crate::storage::opfs::writes_settled(topic, None).await;
 }
 
 fn wal_entry_json(writer: &str, seq: serde_json::Value, payload: &[u8]) -> serde_json::Value {
@@ -837,7 +837,7 @@ fn wal_entry_json(writer: &str, seq: serde_json::Value, payload: &[u8]) -> serde
 /// The `.wal` log `path`'s entries on board `topic` parsed from OPFS (frames, then raw lines
 /// as `writer: "", seq: -1`), as JSON. `"[]"` if the log doesn't exist.
 pub(crate) async fn wal_entries_json_in(topic: [u8; 32], path: String) -> String {
-    let text = crate::opfs::read_path_bytes_in(&topic, &path)
+    let text = crate::storage::opfs::read_path_bytes_in(&topic, &path)
         .await
         .and_then(|b| String::from_utf8(b).ok())
         .unwrap_or_default();
@@ -851,11 +851,11 @@ pub(crate) async fn wal_entries_json_in(topic: [u8; 32], path: String) -> String
     serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
 }
 
-/// The `.wal` log `path`'s entries as JSON (see [`crate::file::wal_entries`]): the live mesh
+/// The `.wal` log `path`'s entries as JSON (see [`crate::storage::file::wal_entries`]): the live mesh
 /// sync's agreed frames when one is up for the active board, else parsed from the OPFS file
 /// (frames, then raw lines as `writer: "", seq: -1`).
 pub(crate) async fn wal_entries_json(path: String) -> String {
-    match crate::gossip::try_wal_entries(crate::opfs::active_board(), &path) {
+    match crate::network::gossip::try_wal_entries(crate::storage::opfs::active_board(), &path) {
         Some(frames) => {
             let out: Vec<serde_json::Value> = frames
                 .iter()
@@ -863,15 +863,15 @@ pub(crate) async fn wal_entries_json(path: String) -> String {
                 .collect();
             serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
         }
-        None => wal_entries_json_in(crate::opfs::active_board(), path).await,
+        None => wal_entries_json_in(crate::storage::opfs::active_board(), path).await,
     }
 }
 
 /// Delete push (mesh if active, else link): tombstone `path` and sync the `Delete`.
-/// The caller ([`crate::file::delete_file`]) has already removed the file.
+/// The caller ([`crate::storage::file::delete_file`]) has already removed the file.
 pub(crate) fn delete(path: &str) {
     note_unsent(path);
-    if crate::gossip::try_push_delete(path) {
+    if crate::network::gossip::try_push_delete(path) {
         return;
     }
     SYNC.with(|c| {
@@ -882,10 +882,10 @@ pub(crate) fn delete(path: &str) {
 }
 
 /// Whether the live sync for the active board holds a tombstone for `path` (`None` if no session
-/// is up — then the durable record decides, see [`crate::file::is_deleted`]).
+/// is up — then the durable record decides, see [`crate::storage::file::is_deleted`]).
 pub(crate) fn is_tombstoned(path: &str) -> Option<bool> {
-    let topic = crate::opfs::active_board();
-    if let Some(t) = crate::gossip::try_is_tombstoned(topic, path) {
+    let topic = crate::storage::opfs::active_board();
+    if let Some(t) = crate::network::gossip::try_is_tombstoned(topic, path) {
         return Some(t);
     }
     if !link_sync_up() || topic != page_board_topic() {
@@ -913,18 +913,18 @@ async fn try_observe_pair_text(
         let session = active.as_ref().filter(|s| s.board == Some(board))?;
         Some((session.syncer.clone(), session.outbound.clone()))
     })?;
-    let activation = crate::opfs::active_board_activation();
+    let activation = crate::storage::opfs::active_board_activation();
     if activation.topic != board { return Some(Ok(())); }
     let device = load_or_create_device().id();
     let mut retry_delays = retry_delays_ms.iter().copied();
     loop {
         if !is_live_pair(activation, &syncer) { return Some(Ok(())); }
-        let result = crate::recovery::with_recovery_lock(board, {
+        let result = crate::sync::recovery::with_recovery_lock(board, {
             let (path, syncer, outbound) = (path.clone(), syncer.clone(), outbound.clone());
             move |lock| async move {
                 if !is_live_pair(activation, &syncer) { return Ok(()); }
                 lock.require_unreserved_text(device, &path).await?;
-                let checkout = crate::opfs::read_text_path_checked(&board, &path).await;
+                let checkout = crate::storage::opfs::read_text_path_checked(&board, &path).await;
                 if !is_live_pair(activation, &syncer) { return Ok(()); }
                 let message = match checkout {
                     Lookup::Found(text) => syncer.borrow_mut().local_text(&path, &text),
@@ -945,8 +945,8 @@ async fn try_observe_pair_text(
     }
 }
 
-fn is_live_pair(activation: crate::opfs::BoardActivation, syncer: &Rc<RefCell<Syncer>>) -> bool {
-    crate::opfs::active_board_activation() == activation && SYNC.with(|c| {
+fn is_live_pair(activation: crate::storage::opfs::BoardActivation, syncer: &Rc<RefCell<Syncer>>) -> bool {
+    crate::storage::opfs::active_board_activation() == activation && SYNC.with(|c| {
         c.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(&s.syncer, syncer))
     })
 }
@@ -1013,19 +1013,19 @@ impl TreeSync {
     }
 
     async fn prime_pair(board: [u8; 32]) {
-        match crate::opfs::recovery_text_paths(board).await {
+        match crate::storage::opfs::recovery_text_paths(board).await {
             Ok(paths) => for path in paths {
                 let Some(result) = try_observe_pair_text(board, path, &[]).await else { return };
                 if let Err(e) = result { web_sys::console::warn_1(&e); }
             },
             Err(e) => web_sys::console::warn_1(&e),
         }
-        crate::opfs::prime_pair_nontext(board).await;
+        crate::storage::opfs::prime_pair_nontext(board).await;
     }
 
     /// Over a relay-brokered iroh link (no signaling server, no host).
     pub fn over_iroh(
-        link: crate::iroh_link::IrohLink,
+        link: crate::network::iroh_link::IrohLink,
         on_merged: OnChange,
     ) -> TreeSync {
         let syncer = Rc::new(RefCell::new(Syncer::new(make_agent())));
@@ -1067,7 +1067,7 @@ impl TreeSync {
     async fn apply_board_inbound(
         board: [u8; 32], syncer: &Rc<RefCell<Syncer>>, msg: SyncMsg, on_merged: &OnChange, outbound: &UnboundedSender<Vec<u8>>,
     ) -> Result<(), JsValue> {
-        let Some(path) = msg.path().filter(|p| crate::opfs::addresses_text(p)).map(str::to_owned) else {
+        let Some(path) = msg.path().filter(|p| crate::storage::opfs::addresses_text(p)).map(str::to_owned) else {
             Self::apply_inbound(syncer, msg, on_merged, outbound);
             return Ok(());
         };
@@ -1080,7 +1080,7 @@ impl TreeSync {
         }
         let device = load_or_create_device().id();
         let live = syncer.clone();
-        let applied = crate::recovery::with_recovery_lock(board, move |lock| async move {
+        let applied = crate::sync::recovery::with_recovery_lock(board, move |lock| async move {
             lock.require_unreserved_text(device, &path).await?;
             let (writer, cached) = {
                 let sy = live.borrow();
@@ -1092,7 +1092,7 @@ impl TreeSync {
             }
             let applied = scratch.receive(msg);
             if let Some(change) = &applied.change {
-                crate::opfs::install_pair_text(&lock, board, change, &before).await?;
+                crate::storage::opfs::install_pair_text(&lock, board, change, &before).await?;
             }
             // Only install the pair's in-memory tip after the checked file
             // projection. This transport does not own the mesh's causal records.
@@ -1132,7 +1132,7 @@ impl TreeSync {
     /// copy). `false` if the bytes aren't a decodable PNG.
     pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
         let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
-        crate::opfs::note_image_decodable(crate::opfs::active_board(), path, !out.undecodable);
+        crate::storage::opfs::note_image_decodable(crate::storage::opfs::active_board(), path, !out.undecodable);
         for msg in &out.msgs {
             self.send(msg);
         }
@@ -1181,7 +1181,7 @@ impl TreeSync {
 
     fn queue_wal_file(&self, path: &str, text: String) {
         let p = path.to_string();
-        crate::opfs::queue_merged_file(crate::opfs::active_board(), path.into(), text.into_bytes(), move || {
+        crate::storage::opfs::queue_merged_file(crate::storage::opfs::active_board(), path.into(), text.into_bytes(), move || {
             dispatch_file_changed(&p)
         });
     }
@@ -1198,9 +1198,19 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::*;
 
+    /// A persisted iroh identity is stable across "reloads" (a second call reads the
+    /// stored key), so a host's shareable ticket survives a page reload. No network.
+    #[wasm_bindgen_test]
+    fn persisted_iroh_identity_is_stable() {
+        crate::security::secrets::remove("riftpipe:iroh_sk");
+        let id1 = crate::sync::tree_sync::load_or_create_secret_key().public();
+        let id2 = crate::sync::tree_sync::load_or_create_secret_key().public();
+        assert_eq!(id1, id2, "second call returns the persisted identity");
+    }
+
     #[wasm_bindgen_test]
     async fn recovery_web_review_pair_seeds_before_admitting_text() {
-        use crate::opfs;
+        use crate::storage::opfs;
         let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         let mut peer = Syncer::new("z-peer");
@@ -1224,7 +1234,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_review_pair_without_record_uses_ordinary_origin_order() {
-        use crate::opfs;
+        use crate::storage::opfs;
         for (local, remote) in [("pair-z", "pair-a"), ("pair-a", "pair-z")] {
             let topic = riftpipe_core::security::crypto::generate_secret();
             let path = "card.md";
@@ -1256,7 +1266,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_pair_reconnect_does_not_reauthor_a_sent_append() {
-        use crate::opfs;
+        use crate::storage::opfs;
         let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         let mut peer = Syncer::new("z-peer");
@@ -1279,7 +1289,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_pair_does_not_replace_a_sibling_recreation_record() {
-        use crate::opfs;
+        use crate::storage::opfs;
         let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         let mut peer = Syncer::new("peer");
@@ -1304,9 +1314,9 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_pair_primes_a_save_made_after_startup_read() {
-        use crate::{opfs, recovery::with_recovery_lock};
+        use crate::{storage::opfs, sync::recovery::with_recovery_lock};
         use futures_util::FutureExt;
-        crate::gossip::clear_active();
+        crate::network::gossip::clear_active();
         let previous = SYNC.with(|c| c.borrow_mut().take());
         for (straddles_activation, fail_post_save_read) in [(false, false), (true, false), (true, true)] {
             let topic = riftpipe_core::security::crypto::generate_secret();
@@ -1326,7 +1336,7 @@ mod tests {
                 syncer: Rc::new(RefCell::new(seeded)),
                 on_merged: Rc::new(|_| {}),
             };
-            let mut save = Box::pin(crate::file::write_file(path.into(), saved_text.into()));
+            let mut save = Box::pin(crate::storage::file::write_file(path.into(), saved_text.into()));
             if fail_post_save_read {
                 let (save, inject) = with_recovery_lock(topic, move |_| async move {
                     // Queue the offline save, then the fault, before either can acquire
@@ -1374,10 +1384,10 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_pair_priming_skips_blocked_text_without_retry() {
-        use crate::opfs;
+        use crate::storage::opfs;
         use futures_util::FutureExt;
 
-        crate::gossip::clear_active();
+        crate::network::gossip::clear_active();
         let topic = riftpipe_core::security::crypto::generate_secret();
         opfs::set_active_board(topic);
         opfs::write_text_path_checked(&topic, "a-blocked.md", "blocked").await.unwrap();
@@ -1409,7 +1419,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn recovery_web_pair_observation_ends_on_board_switch() {
-        use crate::opfs;
+        use crate::storage::opfs;
 
         let topic = riftpipe_core::security::crypto::generate_secret();
         opfs::set_active_board(topic);
@@ -1470,12 +1480,12 @@ mod tests {
     /// Session agents (the WAL writer ids, which stay in a log forever) are 64-bit random.
     #[wasm_bindgen_test]
     fn session_agents_are_64_bit() {
-        for (a, prefix) in [(make_agent(), 'p'), (crate::gossip::gossip_agent(), 'g')] {
+        for (a, prefix) in [(make_agent(), 'p'), (crate::network::gossip::gossip_agent(), 'g')] {
             assert_eq!(a.len(), 17, "{a}");
             assert!(a.starts_with(prefix) && a[1..].bytes().all(|b| b.is_ascii_hexdigit()), "{a}");
         }
         let device = load_or_create_device();
-        let a = crate::gossip::device_gossip_agent(&device);
+        let a = crate::network::gossip::device_gossip_agent(&device);
         assert_eq!(a.len(), 34, "{a}");
         let tag = riftpipe_core::security::provenance::device_tag(&device.id());
         assert_eq!(riftpipe_core::security::provenance::agent_tag(&a), Some(tag.as_str()), "{a}");
@@ -1485,10 +1495,10 @@ mod tests {
     /// `false`; `walEntries` lists it as `writer: "", seq: -1`. Bad input is refused.
     #[wasm_bindgen_test]
     async fn offline_wal_append_writes_raw_lines_and_lists_them() {
-        crate::gossip::clear_active();
-        crate::opfs::set_active_board(riftpipe_core::security::crypto::generate_secret());
+        crate::network::gossip::clear_active();
+        crate::storage::opfs::set_active_board(riftpipe_core::security::crypto::generate_secret());
         assert!(!wal_append("v.wal".into(), "@a".into()).await.unwrap());
-        assert_eq!(crate::opfs::read_path("v.wal").await.as_deref(), Some("\\@a\n"));
+        assert_eq!(crate::storage::opfs::read_path("v.wal").await.as_deref(), Some("\\@a\n"));
         let entries: serde_json::Value = serde_json::from_str(&wal_entries_json("v.wal".into()).await).unwrap();
         assert_eq!(entries, serde_json::json!([{ "writer": "", "seq": -1, "payload": "@a" }]));
         assert!(wal_append("v.md".into(), "x".into()).await.is_err());
@@ -1500,9 +1510,9 @@ mod tests {
     /// framed yet) survives the merge, is framed, and is sent — not overwritten.
     #[wasm_bindgen_test]
     async fn wal_merge_keeps_an_offline_raw_append() {
-        crate::gossip::clear_active();
+        crate::network::gossip::clear_active();
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         assert!(!wal_append("v.wal".into(), "y".into()).await.unwrap());
 
         let mut remote = Syncer::new("r");
@@ -1519,7 +1529,7 @@ mod tests {
         };
         land_wal_merge(topic, "v.wal".into(), bytes, observe, || {}).await;
 
-        let text = crate::opfs::read_path("v.wal").await.unwrap_or_default();
+        let text = crate::storage::opfs::read_path("v.wal").await.unwrap_or_default();
         assert_eq!(text.lines().filter(|l| l.starts_with('@')).count(), 2, "{text:?}");
         assert!(text.lines().any(|l| l.ends_with(" x")) && text.lines().any(|l| l.ends_with(" y")), "{text:?}");
         let sent_y = sent.borrow().iter().any(|m| match m {
@@ -1533,14 +1543,14 @@ mod tests {
     /// restore read them is framed (and the file rewritten) instead of hidden from the view.
     #[wasm_bindgen_test]
     async fn going_live_frames_an_append_made_after_restore() {
-        crate::gossip::clear_active();
+        crate::network::gossip::clear_active();
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
-        let sy = RefCell::new(crate::opfs::restore_syncer(topic, "me".into()).await);
+        crate::storage::opfs::set_active_board(topic);
+        let sy = RefCell::new(crate::storage::opfs::restore_syncer(topic, "me".into()).await);
         assert!(!wal_append("v.wal".into(), "late".into()).await.unwrap());
 
-        let lock = crate::opfs::wal_lock(topic).await;
-        let files = crate::opfs::wal_files(topic).await;
+        let lock = crate::storage::opfs::wal_lock(topic).await;
+        let files = crate::storage::opfs::wal_files(topic).await;
         reobserve_wal_files(topic, files, |p, t| {
             let obs = sy.borrow_mut().wal_observe(p, t);
             Some((obs.rewrite, obs.text))
@@ -1549,7 +1559,7 @@ mod tests {
         drop(lock);
 
         assert_eq!(sy.borrow().wal_entries("v.wal").len(), 1);
-        let text = crate::opfs::read_path("v.wal").await.unwrap_or_default();
+        let text = crate::storage::opfs::read_path("v.wal").await.unwrap_or_default();
         assert!(text.starts_with("@me 0 - late"), "{text:?}");
     }
 
@@ -1558,19 +1568,19 @@ mod tests {
     /// already read is left as is.
     #[wasm_bindgen_test]
     async fn going_live_pushes_writes_and_deletes_made_after_restore() {
-        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, try_is_tombstoned, Auth, GossipTreeSync, Mesh};
+        use crate::network::gossip::{clear_active, gossip_agent, set_active, try_held_disk, try_is_tombstoned, Auth, GossipTreeSync, Mesh};
         let secret = riftpipe_core::security::crypto::generate_secret();
         let board = riftpipe_core::security::crypto::BoardSecret::Legacy(secret);
         let topic = board.topic();
         clear_active();
-        crate::opfs::set_active_board(topic);
-        crate::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
-        crate::file::write_file("p/gone.md".into(), "# gone\n".into()).await.unwrap();
+        crate::storage::opfs::set_active_board(topic);
+        crate::storage::file::write_file("p/kept.md".into(), "# kept\n".into()).await.unwrap();
+        crate::storage::file::write_file("p/gone.md".into(), "# gone\n".into()).await.unwrap();
         let rebirths = SessionRebirths::default();
-        let mut syncer = crate::opfs::restore_syncer_with_rebirths(topic, gossip_agent(), &rebirths).await;
+        let mut syncer = crate::storage::opfs::restore_syncer_with_rebirths(topic, gossip_agent(), &rebirths).await;
         // Connecting: the restore has read the tree, no session is up yet.
-        crate::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
-        assert!(crate::file::delete_file("p/gone.md".into()).await.unwrap());
+        crate::storage::file::write_file("p/board.md".into(), "# Late\n\n- Todo\n".into()).await.unwrap();
+        assert!(crate::storage::file::delete_file("p/gone.md".into()).await.unwrap());
         assert!(syncer.durable("p/board.md").is_none(), "the restored Syncer lacks the late file");
         let mesh = Mesh::join(iroh::SecretKey::generate(), board, None).await.expect("mesh");
         let device = load_or_create_device();
@@ -1591,20 +1601,20 @@ mod tests {
     /// delete is a tombstone the catch-up ships (it is not silently dropped).
     #[wasm_bindgen_test]
     async fn going_live_keeps_unsent_changes_when_a_merge_lands_first() {
-        crate::gossip::clear_active();
+        crate::network::gossip::clear_active();
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         let row = "p/tickets/tk_1/row.toml";
-        crate::file::write_file(row.into(), "column = \"Todo\"\n".into()).await.unwrap();
-        crate::file::write_file("p/gone.json".into(), "{}".into()).await.unwrap();
-        let mut syncer = crate::opfs::restore_syncer(topic, "me".into()).await;
+        crate::storage::file::write_file(row.into(), "column = \"Todo\"\n".into()).await.unwrap();
+        crate::storage::file::write_file("p/gone.json".into(), "{}".into()).await.unwrap();
+        let mut syncer = crate::storage::opfs::restore_syncer(topic, "me".into()).await;
         // A peer moves the card (stamped after our restore, before our own late move).
         let mut remote = Syncer::new("r");
         let remote_row = remote.local_lww(row, b"column = \"Doing\"\n".to_vec(), js_sys::Date::now() as u64);
         gloo_timers::future::TimeoutFuture::new(5).await;
         // Connecting: this device moves the card and deletes a file; no session is up yet.
-        crate::file::write_file(row.into(), "column = \"Done\"\n".into()).await.unwrap();
-        assert!(crate::file::delete_file("p/gone.json".into()).await.unwrap());
+        crate::storage::file::write_file(row.into(), "column = \"Done\"\n".into()).await.unwrap();
+        assert!(crate::storage::file::delete_file("p/gone.json".into()).await.unwrap());
         apply_unsent(topic, &mut syncer, &SessionRebirths::default()).await;
         assert!(UNSENT.with(|u| u.borrow().iter().all(|k| k.0 != topic)), "nothing is left unsent");
 
@@ -1623,10 +1633,10 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn iroh_connect_rejects_malformed_ticket_and_guards_is_host() {
-        use crate::iroh_link::DecodedTicket;
+        use crate::network::iroh_link::DecodedTicket;
         use riftpipe_core::security::crypto::{generate_secret, BoardSecret};
 
-        let prior = crate::secrets::get(BOARD_SECRET_KEY);
+        let prior = crate::security::secrets::get(BOARD_SECRET_KEY);
         assert!(
             iroh_connect("t2.not-valid".into(), js_sys::Function::new_no_args(""))
                 .await
@@ -1663,8 +1673,8 @@ mod tests {
         assert_eq!(persisted_board_secret(), Some(own_board));
 
         match prior {
-            Some(v) => crate::secrets::set(BOARD_SECRET_KEY, &v),
-            None => crate::secrets::remove(BOARD_SECRET_KEY),
+            Some(v) => crate::security::secrets::set(BOARD_SECRET_KEY, &v),
+            None => crate::security::secrets::remove(BOARD_SECRET_KEY),
         }
     }
 }

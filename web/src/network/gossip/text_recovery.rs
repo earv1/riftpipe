@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::{
-    opfs, perf,
-    recovery::{self, SessionRebirths, TextOutcome},
+    perf,
+    storage::opfs,
+    sync::recovery::{self, SessionRebirths, TextOutcome},
 };
 use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloCmp};
 use std::{cell::Cell, collections::BTreeSet};
@@ -120,7 +121,7 @@ pub(super) struct MeshText {
     session: Weak<()>,
     holds_compensator: Rc<std::cell::Cell<bool>>,
     out: Out,
-    on_merged: crate::tree_sync::OnChange,
+    on_merged: crate::sync::tree_sync::OnChange,
     work: RefCell<Work>,
     rebirths: SessionRebirths,
     /// This session joined by a link: it bootstrapped off the link's host. Until it has caught up
@@ -162,7 +163,7 @@ impl MeshText {
         session: Weak<()>,
         holds_compensator: Rc<std::cell::Cell<bool>>,
         out: Out,
-        on_merged: crate::tree_sync::OnChange,
+        on_merged: crate::sync::tree_sync::OnChange,
         rebirths: SessionRebirths,
         joined: bool,
         my_id: [u8; 32],
@@ -1125,8 +1126,8 @@ pub(super) enum Publish {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opfs::{inject_recovery_io, RecoveryIo};
-    use crate::recovery::{stop_after, TextBarrier};
+    use crate::storage::opfs::{inject_recovery_io, RecoveryIo};
+    use crate::sync::recovery::{stop_after, TextBarrier};
     use futures_util::StreamExt;
     use riftpipe_core::{
         security::crypto::generate_secret,
@@ -1533,7 +1534,7 @@ mod tests {
         })
         .unwrap();
         let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded();
-        crate::gossip::spawn_recovery(tab.lane.clone(), wake_rx, released_tx);
+        crate::network::gossip::spawn_recovery(tab.lane.clone(), wake_rx, released_tx);
         assert!(tab
             .lane
             .clone()
@@ -1568,7 +1569,7 @@ mod tests {
         })
         .unwrap();
         let (released_tx, mut released_rx) = futures_channel::mpsc::unbounded();
-        crate::gossip::spawn_recovery(a.lane.clone(), wake_rx, released_tx);
+        crate::network::gossip::spawn_recovery(a.lane.clone(), wake_rx, released_tx);
         let b = Tab::new(topic, DeviceKey::from_seed(&seed), Syncer::new("tab-b"));
         assert!(b
             .lane
@@ -2134,7 +2135,7 @@ mod tests {
         assert!(matches!(installed, Lookup::Found(_)));
         let lane = tab.lane.clone();
         let result = with_recovery_lock(topic, move |lock| async move {
-            crate::recovery::abort_next_write(topic);
+            crate::sync::recovery::abort_next_write(topic);
             Ok(lane.path_locked(&lock, CARD, TextInput::Remove, &mut Vec::new()).await)
         }).await.unwrap();
         assert!(result.is_err());

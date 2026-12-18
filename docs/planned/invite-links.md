@@ -45,7 +45,7 @@ copied (the button, Ctrl/Cmd+C, or any copy of the link field), and a card's Cop
 at once. Revoking one ends only that link. A record may carry a signed label (what it opens, a title, its
 maker's name), which owner devices show in the list. Records are deleted a day after they expire.
 
-## Protocol (`core::invite`, `web/src/invite.rs`)
+## Protocol (`core::invite`, `web/src/security/invite.rs`)
 
 1. While the board is open, an owner device reads `invites/` (every 5 s, and right after a local change) and
    joins the channel of every invite that hasn't expired. It lists itself in the channel's pkarr record. Once an

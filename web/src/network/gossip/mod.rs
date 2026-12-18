@@ -15,7 +15,7 @@
 //! with backoff; NeighborUp sends a swarm-wide Hello so a one-sided reconnect
 //! pulls the other side's missed edits (`neighbor_up_catchup`).
 //!
-//! Discovery (`setDiscovery`, see `crate::rendezvous`): in `n0` mode (default) the
+//! Discovery (`setDiscovery`, see `crate::network::rendezvous`): in `n0` mode (default) the
 //! endpoint publishes/resolves via n0 DNS; in `dht`/`both` a board-record task
 //! publishes this peer into the sealed board record on pkarr relays and resolves
 //! it at join time and on total neighbor loss.
@@ -57,20 +57,20 @@ pub struct Node {
     lookup: MemoryLookup,
     /// How this endpoint was bound to find peers; each joined board's
     /// rendezvous task follows it.
-    discovery: crate::rendezvous::WebDiscovery,
+    discovery: crate::network::rendezvous::WebDiscovery,
 }
 
 impl Node {
     /// Bind the endpoint under `sk` with the page's discovery settings
     /// (`setDiscovery`) and mount gossip on it.
     pub async fn bind(sk: SecretKey) -> Result<Node, String> {
-        Node::bind_with(sk, &crate::rendezvous::current()).await
+        Node::bind_with(sk, &crate::network::rendezvous::current()).await
     }
 
     /// Bind the endpoint under `sk` with discovery `cfg` and mount gossip on it.
-    pub async fn bind_with(sk: SecretKey, cfg: &crate::rendezvous::WebDiscovery) -> Result<Node, String> {
+    pub async fn bind_with(sk: SecretKey, cfg: &crate::network::rendezvous::WebDiscovery) -> Result<Node, String> {
         let lookup = MemoryLookup::new();
-        let endpoint = crate::rendezvous::endpoint_builder(cfg)
+        let endpoint = crate::network::rendezvous::endpoint_builder(cfg)
             .secret_key(sk)
             .address_lookup(lookup.clone())
             .bind()
@@ -135,7 +135,7 @@ impl Node {
             .await
             .map_err(|e| e.to_string())?;
         let (sender, receiver) = topic.split();
-        let rendezvous = crate::rendezvous::Rendezvous::spawn(
+        let rendezvous = crate::network::rendezvous::Rendezvous::spawn(
             self.endpoint.clone(),
             self.lookup.clone(),
             sender.clone(),
@@ -154,12 +154,12 @@ impl Node {
     }
 }
 
-/// A joined invite channel (`crate::invite`): its sender and receiver, and the
+/// A joined invite channel (`crate::security::invite`): its sender and receiver, and the
 /// channel-record task that finds (and, for an owner device, lists) its peers.
 pub(crate) struct ChannelMesh {
     pub sender: GossipSender,
     pub receiver: GossipReceiver,
-    pub rendezvous: Option<crate::rendezvous::Rendezvous>,
+    pub rendezvous: Option<crate::network::rendezvous::Rendezvous>,
 }
 
 impl Node {
@@ -170,7 +170,7 @@ impl Node {
     pub(crate) async fn join_channel(&self, secret: [u8; 32], publish: bool) -> Result<ChannelMesh, String> {
         let topic = self.gossip.subscribe(topic_of(&secret), Vec::new()).await.map_err(|e| e.to_string())?;
         let (sender, receiver) = topic.split();
-        let rendezvous = crate::rendezvous::Rendezvous::spawn_channel(
+        let rendezvous = crate::network::rendezvous::Rendezvous::spawn_channel(
             self.endpoint.clone(),
             self.lookup.clone(),
             sender.clone(),
@@ -197,7 +197,7 @@ pub struct Mesh {
     /// secret — the relay and non-holders see only ciphertext.
     cipher: riftpipe_core::security::crypto::MeshCipher,
     /// The board-record publish/resolve task (`dht`/`both` discovery only).
-    rendezvous: Option<crate::rendezvous::Rendezvous>,
+    rendezvous: Option<crate::network::rendezvous::Rendezvous>,
 }
 
 impl Mesh {
@@ -255,7 +255,7 @@ impl Mesh {
         Option<EndpointId>,
         std::rc::Rc<riftpipe_core::security::crypto::MeshCipher>,
         Node,
-        Option<crate::rendezvous::Rendezvous>,
+        Option<crate::network::rendezvous::Rendezvous>,
     ) {
         (
             self.sender,
@@ -277,7 +277,7 @@ use riftpipe_core::security::identity::{passkey_link_challenge, BoardBinding, Cl
 use riftpipe_core::security::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use riftpipe_core::sync::recovery::{Lookup, RecoveryState, RevokeIntent};
-use crate::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
+use crate::sync::recovery::{with_recovery_lock, RecoveryLock, SessionRebirths, TextInput};
 mod text_recovery;
 use text_recovery::{DirectHello, LaneRequest, MeshText, Publish, RetryReason};
 use std::{cell::RefCell, rc::{Rc, Weak}};
@@ -1406,8 +1406,8 @@ struct LateLease {
 
 impl LateLease {
     fn start(topic: [u8; 32], held: Rc<std::cell::Cell<bool>>) -> (Self, impl std::future::Future<Output = Option<LateLockGrant>>) {
-        let v2_name = crate::recovery::v2_lock_name(&topic);
-        let late_name = crate::recovery::late_lock_name(&topic);
+        let v2_name = crate::sync::recovery::v2_lock_name(&topic);
+        let late_name = crate::sync::recovery::late_lock_name(&topic);
         let abort = web_sys::AbortController::new().ok();
         let signal = abort.as_ref().map(web_sys::AbortController::signal);
         let (release, released) = futures_channel::oneshot::channel();
@@ -1667,7 +1667,7 @@ fn load_trust_entries(binding: &BoardBinding, me: &[u8; 32], migrate: bool) -> V
     if binding.creator.is_some() {
         return Vec::new();
     }
-    let own_board = crate::tree_sync::persisted_board_secret().is_some_and(|s| &s.topic() == topic);
+    let own_board = crate::sync::tree_sync::persisted_board_secret().is_some_and(|s| &s.topic() == topic);
     if !own_board {
         return Vec::new();
     }
@@ -1756,7 +1756,7 @@ pub struct GossipTreeSync {
     session: Rc<()>,
     _late_lease: LateLease,
     text: Rc<MeshText>,
-    _recovery_wake: Option<crate::recovery::WakeListener>,
+    _recovery_wake: Option<crate::sync::recovery::WakeListener>,
     /// Feeds sibling tabs' persisted trust/epoch changes into `auth`.
     _storage: Option<StorageListener>,
     /// The page's endpoint this sync's topic is subscribed on (kept bound past it).
@@ -1832,7 +1832,7 @@ fn save_local_record(
     written: &[u8],
 ) {
     if let Some(rec) = sy.borrow().durable(path) {
-        crate::opfs::queue_local_record(topic, &rec, written);
+        crate::storage::opfs::queue_local_record(topic, &rec, written);
     }
 }
 
@@ -1840,7 +1840,7 @@ fn save_local_record(
 /// then pushed) — before the broadcast.
 fn save_local_delete_record(topic: [u8; 32], sy: &std::cell::RefCell<riftpipe_core::sync::Syncer>, path: &str) {
     if let Some(rec) = sy.borrow().durable(path) {
-        crate::opfs::queue_local_delete_record(topic, &rec);
+        crate::storage::opfs::queue_local_delete_record(topic, &rec);
     }
 }
 
@@ -1917,7 +1917,7 @@ struct MeshStats {
 /// claim survives a lost localStorage (see [`Auth::set_claimed_hint`]).
 fn mark_claimed_if_due(auth: &std::rc::Rc<std::cell::RefCell<Auth>>, topic: [u8; 32]) {
     if auth.borrow_mut().take_claim_to_mark() {
-        wasm_bindgen_futures::spawn_local(async move { crate::opfs::mark_board_claimed(&topic).await });
+        wasm_bindgen_futures::spawn_local(async move { crate::storage::opfs::mark_board_claimed(&topic).await });
     }
 }
 
@@ -2004,7 +2004,7 @@ fn spawn_recovery(
                 // A sibling tab from before the record token may have written records without
                 // setting it, so recheck every cached record against OPFS. (A sibling wake has
                 // already forgotten them in the recovery WakeListener, before this loop ran.)
-                crate::opfs::forget_known_records(&lane.topic());
+                crate::storage::opfs::forget_known_records(&lane.topic());
                 last = now;
             }
             let changed = lane.clone().retry(reason).await;
@@ -2281,19 +2281,19 @@ fn emit_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, 
 /// distinct origins. Tests only: the app authors under [`device_gossip_agent`].
 #[cfg(test)]
 pub(crate) fn gossip_agent() -> String {
-    format!("g{:016x}", crate::tree_sync::random_u64())
+    format!("g{:016x}", crate::sync::tree_sync::random_u64())
 }
 
 /// A device-bound per-session agent (maintainer/plans/plan-provenance.md): `d<tag>.<random 64-bit session>`.
 pub(crate) fn device_gossip_agent(device: &riftpipe_core::security::identity::DeviceKey) -> String {
-    riftpipe_core::security::provenance::device_agent(&device.id(), crate::tree_sync::random_u64())
+    riftpipe_core::security::provenance::device_agent(&device.id(), crate::sync::tree_sync::random_u64())
 }
 
 impl GossipTreeSync {
     pub fn new(
         mesh: Mesh,
         syncer: riftpipe_core::sync::Syncer,
-        on_merged: crate::tree_sync::OnChange,
+        on_merged: crate::sync::tree_sync::OnChange,
         auth: Auth,
     ) -> GossipTreeSync {
         Self::with_rebirths(mesh, syncer, on_merged, auth, SessionRebirths::default())
@@ -2302,7 +2302,7 @@ impl GossipTreeSync {
     pub(crate) fn with_rebirths(
         mesh: Mesh,
         syncer: riftpipe_core::sync::Syncer,
-        on_merged: crate::tree_sync::OnChange,
+        on_merged: crate::sync::tree_sync::OnChange,
         auth: Auth,
         rebirths: SessionRebirths,
     ) -> GossipTreeSync {
@@ -2352,7 +2352,7 @@ impl GossipTreeSync {
                 if acquire.await.is_some() { let _ = wake.try_send(RetryReason::Lease); }
             });
         }
-        let recovery_wake = crate::recovery::WakeListener::new(topic, {
+        let recovery_wake = crate::sync::recovery::WakeListener::new(topic, {
             let mut wake = recovery_tx.clone();
             move || { let _ = wake.try_send(RetryReason::SiblingWake); }
         });
@@ -2710,7 +2710,7 @@ impl GossipTreeSync {
     /// PNG.
     pub fn push_image(&self, path: &str, bytes: &[u8]) -> bool {
         let out = self.syncer.borrow_mut().local_image_outcome(path, bytes);
-        crate::opfs::land_local_image(self.topic, path, !out.undecodable, out.write_back.clone());
+        crate::storage::opfs::land_local_image(self.topic, path, !out.undecodable, out.write_back.clone());
         if !out.msgs.is_empty() || out.write_back.is_some() {
             save_local_record(self.topic, &self.syncer, path, out.write_back.as_deref().unwrap_or(bytes));
         }
@@ -2759,8 +2759,8 @@ impl GossipTreeSync {
         let (rewrite, out) = self.observe_wal(path, text);
         if rewrite {
             let p = path.to_string();
-            crate::opfs::queue_merged_file(self.topic, path.into(), out.into_bytes(), move || {
-                crate::tree_sync::dispatch_file_changed(&p)
+            crate::storage::opfs::queue_merged_file(self.topic, path.into(), out.into_bytes(), move || {
+                crate::sync::tree_sync::dispatch_file_changed(&p)
             });
         }
     }
@@ -2782,8 +2782,8 @@ impl GossipTreeSync {
     fn queue_wal_file(&self, path: &str) {
         let text = self.syncer.borrow().wal_text(path).unwrap_or_default();
         let p = path.to_string();
-        crate::opfs::queue_merged_file(self.topic, path.into(), text.into_bytes(), move || {
-            crate::tree_sync::dispatch_file_changed(&p)
+        crate::storage::opfs::queue_merged_file(self.topic, path.into(), text.into_bytes(), move || {
+            crate::sync::tree_sync::dispatch_file_changed(&p)
         });
     }
 
@@ -2963,7 +2963,7 @@ pub(crate) fn set_active(bs: GossipTreeSync) {
 /// Tear down the active sync: its receive task stops and the topic is left. The
 /// page's `Node` (endpoint) stays bound for the next board.
 pub(crate) fn clear_active() {
-    crate::invite::stop_listening();
+    crate::security::invite::stop_listening();
     let old = GOSSIP.with(|c| c.borrow_mut().take());
     if let Some(old) = old {
         old.text.set_catch_up_held(false);
@@ -3150,7 +3150,7 @@ pub(crate) fn active_request_access(name: &str) -> bool {
 }
 
 /// May `device` (`None` = this device) answer invite requests on board `topic`
-/// (`crate::invite`)? An Admin of a claimed board, or anyone on an open one. `false`
+/// (`crate::security::invite`)? An Admin of a claimed board, or anyone on an open one. `false`
 /// unless `topic` is the active board.
 pub(crate) fn active_may_answer_invite(topic: [u8; 32], device: Option<[u8; 32]>) -> bool {
     GOSSIP.with(|c| {
@@ -3526,9 +3526,9 @@ mod tests {
         assert!(!foreign.locked(), "legacy log must not migrate into a board we don't host");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_some(), "legacy log kept");
 
-        let prior_secret = crate::secrets::get("riftpipe:board_secret");
+        let prior_secret = crate::security::secrets::get("riftpipe:board_secret");
         let own_secret = riftpipe_core::security::crypto::generate_secret();
-        crate::tree_sync::persist_board_secret(&riftpipe_core::security::crypto::BoardSecret::Legacy(own_secret));
+        crate::sync::tree_sync::persist_board_secret(&riftpipe_core::security::crypto::BoardSecret::Legacy(own_secret));
         let own = Auth::load(DeviceKey::from_seed(&[34; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&own_secret)));
         assert!(!own.locked(), "another founder's legacy log must not lock the host out of its own board");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_none(), "the foreign legacy log is dropped");
@@ -3536,13 +3536,13 @@ mod tests {
         let mine = vec![DeviceKey::from_seed(&[35; 32]).genesis()];
         store_hex_postcard(LEGACY_TRUST_STORE_KEY, &mine);
         let own_secret = riftpipe_core::security::crypto::generate_secret();
-        crate::tree_sync::persist_board_secret(&riftpipe_core::security::crypto::BoardSecret::Legacy(own_secret));
+        crate::sync::tree_sync::persist_board_secret(&riftpipe_core::security::crypto::BoardSecret::Legacy(own_secret));
         let own = Auth::load(DeviceKey::from_seed(&[35; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&own_secret)));
         assert!(own.locked() && own.is_author(), "our own legacy claim migrates into our hosted board");
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_none(), "legacy key removed after migration");
         match prior_secret {
-            Some(s) => crate::secrets::set("riftpipe:board_secret", &s),
-            None => crate::secrets::remove("riftpipe:board_secret"),
+            Some(s) => crate::security::secrets::set("riftpipe:board_secret", &s),
+            None => crate::security::secrets::remove("riftpipe:board_secret"),
         }
     }
 
@@ -4212,14 +4212,14 @@ mod tests {
             sleep_ms(50).await;
         }
         let host_addr = host_mesh.addr();
-        let host_bs = GossipTreeSync::new(host_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(|_| {}), crate::gossip::Auth::load(riftpipe_core::security::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&secret))));
+        let host_bs = GossipTreeSync::new(host_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(|_| {}), crate::network::gossip::Auth::load(riftpipe_core::security::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&secret))));
 
         let join_sk = SecretKey::generate();
         let joiner_mesh = Mesh::join(join_sk, riftpipe_core::security::crypto::BoardSecret::Legacy(secret), Some(host_addr)).await.expect("joiner");
         let got: Collected = Rc::new(RefCell::new(Vec::new()));
         let g = got.clone();
         let _joiner_bs =
-            GossipTreeSync::new(joiner_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }), crate::gossip::Auth::load(riftpipe_core::security::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&secret))));
+            GossipTreeSync::new(joiner_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(move |c| if let Change::Write { path, bytes } = c { g.borrow_mut().push((path, bytes)) }), crate::network::gossip::Auth::load(riftpipe_core::security::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&secret))));
 
         // Let the swarm form, then the host pushes a file.
         sleep_ms(2500).await;
@@ -4257,7 +4257,7 @@ mod tests {
             sleep_ms(50).await;
         }
         let host_addr = host_mesh.addr();
-        let auth = || crate::gossip::Auth::load(riftpipe_core::security::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&secret)));
+        let auth = || crate::network::gossip::Auth::load(riftpipe_core::security::identity::DeviceKey::from_seed(&[0u8; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::topic_from_secret(&secret)));
         let host_bs = GossipTreeSync::new(host_mesh, riftpipe_core::sync::Syncer::new(gossip_agent()), Rc::new(|_| {}), auth());
 
         let join_sk = SecretKey::generate();
@@ -4546,7 +4546,7 @@ mod tests {
     /// board-record task is skipped (nothing to publish to) — the join still works.
     #[wasm_bindgen_test]
     async fn node_binds_in_dht_mode_without_relays() {
-        use crate::rendezvous::{DiscoveryMode, WebDiscovery};
+        use crate::network::rendezvous::{DiscoveryMode, WebDiscovery};
         let cfg = WebDiscovery { mode: DiscoveryMode::Dht, pkarr_relays: Some(vec![]), ..Default::default() };
         let node = Node::bind_with(SecretKey::generate(), &cfg).await.expect("bind in dht mode");
         let mesh = node.join(riftpipe_core::security::crypto::BoardSecret::Legacy(riftpipe_core::security::crypto::generate_secret()), None, &[]).await.expect("join");
@@ -4663,7 +4663,7 @@ mod tests {
             .unwrap();
             let mut sibling = ordered_auth(binding, seed, state.accepted_trust().unwrap()).unwrap();
             change(&mut state, &mut sibling);
-            crate::recovery::put_ledger_as_sibling(&binding.topic, &state).await.unwrap();
+            crate::sync::recovery::put_ledger_as_sibling(&binding.topic, &state).await.unwrap();
         }
         assert_eq!(refresh(&tab).await, (false, 0), "nothing changed since the load");
 
@@ -4720,7 +4720,7 @@ mod tests {
         assert_eq!(refresh(&tab).await, (false, 0));
 
         // An unreadable ledger fails the refresh: it never stands in for what was installed.
-        crate::recovery::put_unreadable_ledger_as_sibling(&topic).await.unwrap();
+        crate::sync::recovery::put_unreadable_ledger_as_sibling(&topic).await.unwrap();
         let failed = trust_action(binding, tab.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Refresh).await;
         assert!(matches!(failed, Err(e) if e.as_string().as_deref() == Some(SAVE_AUTH_ERROR)));
     }
@@ -4745,7 +4745,7 @@ mod tests {
         }
         let old_mirror = local_storage().unwrap().get_item(&trust_store_key(&topic)).unwrap().unwrap();
         let old_epochs = signer.borrow().epochs.announces().len();
-        crate::recovery::abort_next_write(topic);
+        crate::sync::recovery::abort_next_write(topic);
         let refused = trust_action(binding, signer.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Revoke(target)).await;
         assert!(matches!(refused, Err(e) if e.as_string().as_deref() == Some(SAVE_REVOKE_ERROR)));
         assert!(signer.borrow().trust.is_authorized(&target));
@@ -4829,7 +4829,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() {
-        use crate::rendezvous::{DiscoveryMode, WebDiscovery};
+        use crate::network::rendezvous::{DiscoveryMode, WebDiscovery};
 
         let a_key = DeviceKey::from_seed(&[141; 32]);
         let b_key = DeviceKey::from_seed(&[142; 32]);
@@ -4973,7 +4973,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn creator_bound_passkey_claim_roles() {
-        use crate::rendezvous::{DiscoveryMode, WebDiscovery};
+        use crate::network::rendezvous::{DiscoveryMode, WebDiscovery};
 
         let cfg = WebDiscovery {
             mode: DiscoveryMode::Dht,
@@ -5143,7 +5143,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn legacy_v1_board_unchanged_and_no_legacy_migration_for_v2() {
         let store = local_storage().expect("localStorage");
-        let prior_secret = crate::secrets::get("riftpipe:board_secret");
+        let prior_secret = crate::security::secrets::get("riftpipe:board_secret");
         let _ = store.remove_item(LEGACY_TRUST_STORE_KEY);
 
         // Legacy joiner still waits for catch-up before claiming.
@@ -5190,15 +5190,15 @@ mod tests {
             nonce: [42; 32],
             creator: me_id,
         };
-        crate::tree_sync::persist_board_secret(&v2_board);
+        crate::sync::tree_sync::persist_board_secret(&v2_board);
         let loaded = load_trust_entries(&BoardBinding::from_secret(&v2_board), &me_id, true);
         assert!(loaded.is_empty());
         assert!(store.get_item(LEGACY_TRUST_STORE_KEY).unwrap().is_some());
 
         let _ = store.remove_item(LEGACY_TRUST_STORE_KEY);
         match prior_secret {
-            Some(s) => crate::secrets::set("riftpipe:board_secret", &s),
-            None => crate::secrets::remove("riftpipe:board_secret"),
+            Some(s) => crate::security::secrets::set("riftpipe:board_secret", &s),
+            None => crate::security::secrets::remove("riftpipe:board_secret"),
         }
     }
 

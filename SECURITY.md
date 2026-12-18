@@ -470,7 +470,7 @@ Tests: `core::epoch` (`admit_truth_table`, `board_mode_follows_genesis_and_setti
 ## Expiring invite links
 
 riftboard's share actions (Share → Copy invite link, a card's Copy link) hand out **invite links**, not the
-board's ticket (`core::invite`, `web/src/invite.rs`; design:
+board's ticket (`core::invite`, `web/src/security/invite.rs`; design:
 [`docs/planned/invite-links.md`](docs/planned/invite-links.md)). The `#…` fragment, which browsers don't send to
 servers, carries `inv1.<key>.<board id>.<expires_ms>`: a random 128-bit invite key, the board's one-way id
 (`blake3::derive_key("riftpipe board id v1", topic)`, 128 bits), and the expiry.
@@ -536,7 +536,7 @@ passkey" / "🔑 Add passkey"); another of the owner's devices that has the same
 passkey (synced by iCloud Keychain / Google Password Manager / 1Password, a
 security key, or a phone) then joins with **"🔑 Link with my passkey"** — no
 approve click. Two trust-log entries carry it (`core::identity`,
-`PROTOCOL_VERSION` 5); the WebAuthn ceremony is `web/src/passkey.rs`, the
+`PROTOCOL_VERSION` 5); the WebAuthn ceremony is `web/src/security/passkey.rs`, the
 check `core::passkey`.
 
 - **Registration is Admin-signed.** `TrustEntry::Passkey { cred, role, by, … }`

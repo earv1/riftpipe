@@ -2,12 +2,12 @@
 
 **Historical (July 2026).** A snapshot of that branch; kept for the decision
 trail. Since then: `BoardSync` became the app-generic `TreeSync`
-(`web/src/tree_sync.rs`) and the default transport is the iroh-gossip mesh;
+(`web/src/sync/tree_sync.rs`) and the default transport is the iroh-gossip mesh;
 the in-browser handler and the `riftpipe kanban connect` verb are gone (the
 board domain is TypeScript, the CLI verb is `riftpipe connect`); live
 cross-peer UI updates come from the `riftpipe:file-changed` event (no
 `EventSource`); the two `opfs_root` helpers were consolidated
-(`web/src/opfs.rs`). Current status: [`roadmap.md`](roadmap.md),
+(`web/src/storage/opfs.rs`). Current status: [`roadmap.md`](roadmap.md),
 [`PROJECT.md`](../../PROJECT.md).
 
 A re-review after unifying the data model. What's solid, what's still broken, and
