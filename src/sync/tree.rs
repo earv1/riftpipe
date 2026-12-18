@@ -29,7 +29,7 @@ use riftpipe_core::epoch::{
     board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested,
     OpenError, Writer,
 };
-use riftpipe_core::identity::{BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog};
+use riftpipe_core::identity::{BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
 use riftpipe_core::onboard::JoinRequest;
 use riftpipe_core::recovery::{
     valid_text_path, DraftTextInput, Lookup, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextDraft, VisibleBase,
@@ -359,11 +359,13 @@ pub(crate) struct Outbound {
     swarm_keys: Vec<Option<String>>,
     /// How an applied Hello compared to our state (anti-entropy).
     pub(crate) hello: Option<HelloCmp>,
+    /// Verified author of an admitted `SignedSync` (or `Sealed(SignedSync)`).
+    pub(crate) author: Option<DeviceId>,
 }
 
 impl Outbound {
     fn swarm(swarm: Vec<MeshMsg>) -> Self {
-        Outbound { swarm, swarm_keys: Vec::new(), hello: None }
+        Outbound { swarm, swarm_keys: Vec::new(), hello: None, author: None }
     }
     /// Every swarm message with its coalescing key.
     pub(crate) fn keyed_swarm(self) -> impl Iterator<Item = (Option<String>, MeshMsg)> {
@@ -807,7 +809,7 @@ impl TreePeer {
     }
 
     /// Is this device in the trust log?
-    fn me_authorized(&self) -> bool {
+    pub(crate) fn me_authorized(&self) -> bool {
         self.device_id().is_some_and(|id| self.trust.is_authorized(&id))
     }
 
@@ -945,7 +947,7 @@ impl TreePeer {
 
     /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
     /// still asks gets our trust log and the latest epoch's announces again.
-    fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
+    pub(crate) fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
         let (Some(me), Some(book)) = (self.device_id(), self.epochs.as_ref()) else { return Vec::new() };
         if !self.auth_resend.due(&requester, &me, &self.trust, book, now_ms()) {
             return Vec::new();
@@ -1039,12 +1041,12 @@ impl TreePeer {
     /// trusting what it claims to hold; anything else is dropped. Returns replies
     /// already wrapped for the wire.
     fn apply_content(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
-        let (inner, writer) = match msg {
-            MeshMsg::Sync(s) => (s, Writer::Unsigned),
+        let (inner, writer, author) = match msg {
+            MeshMsg::Sync(s) => (s, Writer::Unsigned, None),
             MeshMsg::SignedSync(sw) => {
                 let Some(author) = sw.author_verified() else { return Outbound::default() };
                 let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return Outbound::default() };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) })
+                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) }, Some(author))
             }
             _ => return Outbound::default(),
         };
@@ -1067,9 +1069,13 @@ impl TreePeer {
                         self.sign_mesh(r).map(|m| (key, m))
                     })
                     .unzip();
-                Outbound { swarm, swarm_keys, hello }
+                Outbound { swarm, swarm_keys, hello, author }
             }
-            Admit::Apply => self.apply_admitted(inner, dir),
+            Admit::Apply => {
+                let mut ob = self.apply_admitted(inner, dir);
+                ob.author = author;
+                ob
+            }
         }
     }
 
@@ -1089,7 +1095,7 @@ impl TreePeer {
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
-        Outbound { swarm, swarm_keys, hello }
+        Outbound { swarm, swarm_keys, hello, author: None }
     }
 
     /// Auth-aware receive for every mesh message the driver doesn't handle itself
@@ -1362,7 +1368,7 @@ impl TreePeer {
     /// `EpochBook::maintain`): mint epoch 1 as founder, rotate away from a revoked
     /// device, add-wrap newly authorized devices. After an add-wrap our full state goes
     /// out (sealed on a restricted board), so the newcomer catches up.
-    fn maintenance(&mut self) -> Vec<MeshMsg> {
+    pub(crate) fn maintenance(&mut self) -> Vec<MeshMsg> {
         if self.recovery_auth_blocked || self.trust.founder().is_none() {
             return Vec::new();
         }

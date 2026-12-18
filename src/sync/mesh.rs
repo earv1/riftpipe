@@ -647,7 +647,7 @@ pub fn sanitize_peer_addr(raw: &EndpointAddr, allowed_relays: &[Url]) -> Endpoin
 
 /// Record the addresses `endpoint` knows for neighbor `id` in the book, the ones in
 /// active use first (trimmed by [`rendezvous::encode_addrs`]). `true` if they changed.
-async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: EndpointId) -> bool {
+pub(crate) async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: EndpointId) -> bool {
     let Some(info) = endpoint.remote_info(id).await else { return false };
     let mut addrs: Vec<_> = info.into_addrs().collect();
     addrs.sort_by_key(|a| !matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active));
@@ -942,7 +942,7 @@ async fn shutdown_signal() {
 
 /// The driver's one outbound queue (see `core::outqueue`) + its wakeup.
 #[derive(Clone)]
-struct Out {
+pub(crate) struct Out {
     q: Arc<std::sync::Mutex<OutQueue>>,
     wake: Arc<tokio::sync::Notify>,
     /// The drain is sending a popped message. Set while holding `q`'s lock, so
@@ -952,10 +952,10 @@ struct Out {
 
 /// How long a clean shutdown waits for queued messages (e.g. a revoke or grant
 /// issued in the last tick) to go out before the drain is aborted.
-const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
+pub(crate) const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
 
 impl Out {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Out {
             q: Arc::new(std::sync::Mutex::new(OutQueue::new())),
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -969,12 +969,12 @@ impl Out {
         self.sending.store(next.is_some(), std::sync::atomic::Ordering::SeqCst);
         next
     }
-    fn drained(&self) -> bool {
+    pub(crate) fn drained(&self) -> bool {
         let q = self.q.lock().unwrap();
         q.is_empty() && !self.sending.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Wait (up to `limit`) until the drain has sent everything queued.
-    async fn flush(&self, limit: Duration) -> bool {
+    pub(crate) async fn flush(&self, limit: Duration) -> bool {
         tokio::time::timeout(limit, async {
             while !self.drained() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -983,17 +983,20 @@ impl Out {
         .await
         .is_ok()
     }
-    fn push(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
+    pub(crate) fn push(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
         self.q.lock().unwrap().push(scope, key, m);
         self.wake.notify_one();
     }
-    fn swarm(&self, m: &MeshMsg) {
+    pub(crate) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
+    }
+    pub(crate) fn shed(&self) -> u64 {
+        self.q.lock().unwrap().shed()
     }
 }
 
 /// Aborts the drain task when `run` ends, however it ends.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -1006,7 +1009,7 @@ impl Drop for AbortOnDrop {
 /// read/inject. A failed send must not kill the session (anti-entropy repairs
 /// it), but it must be VISIBLE — a silently dropped broadcast reads as
 /// "synced" when it isn't.
-fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Out) -> AbortOnDrop {
+pub(crate) fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Out) -> AbortOnDrop {
     spawn_drain_with(out, move |scope, b| {
         let (sender, cipher) = (sender.clone(), cipher.clone());
         async move {
@@ -1580,7 +1583,7 @@ pub async fn run(
 ///   plumtree-eager peers: after a restart both ends of an edge can hold each
 ///   other lazy, and the Hello would never arrive (see
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
-fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+pub(crate) fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
     out.extend(auth_catchup(peer, my_id, hosts));
     out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
@@ -1594,7 +1597,7 @@ fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Sc
 
 /// The trust log and epoch announces (swarm on a claimed board), then, when this session
 /// `hosts` the board and its auth log went out, `AuthComplete` (swarm).
-fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+pub(crate) fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
     let mut out: Vec<_> = peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)).collect();
     if hosts && !peer.auth_recovery_blocked() && peer.is_auth_caught_up() {
@@ -1606,7 +1609,7 @@ fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Op
 /// Our answer to a neighbor's `MeshMsg::AuthCompleteRequest`: the auth catch-up with
 /// `AuthComplete`, then a `Hello` (swarm), in `neighbor_up_catchup`'s order. Nothing when
 /// we wouldn't send `AuthComplete` (a `join` session, or an unfinished revoke).
-fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     if !hosts || peer.auth_recovery_blocked() || !peer.is_auth_caught_up() {
         return Vec::new();
     }

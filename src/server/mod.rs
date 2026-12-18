@@ -3,3 +3,4 @@
 pub mod bundle;
 pub mod storage;
 pub mod http;
+pub mod wake_loop;

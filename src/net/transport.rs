@@ -40,7 +40,7 @@ fn quic_config() -> QuicTransportConfig {
 /// `noq_proto::TransportConfig::default().max_idle_timeout` at 30 seconds.
 pub(super) const MESH_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) fn mesh_quic_config() -> QuicTransportConfig {
+pub(crate) fn mesh_quic_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .max_idle_timeout(Some(MESH_QUIC_IDLE_TIMEOUT.try_into().expect("valid mesh idle timeout")))
         .build()
