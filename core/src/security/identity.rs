@@ -29,8 +29,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::epoch::AccessMode;
-use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+use crate::security::epoch::AccessMode;
+use crate::security::passkey::{PasskeyAssertion, PasskeyCredential};
 
 /// A device's public key — its stable identity on a board.
 pub type DeviceId = [u8; 32];
@@ -412,7 +412,7 @@ impl BoardBinding {
     pub fn creator_bound(topic: [u8; 32], creator: DeviceId) -> Self {
         Self { topic, creator: Some(creator) }
     }
-    pub fn from_secret(secret: &crate::crypto::BoardSecret) -> Self {
+    pub fn from_secret(secret: &crate::security::crypto::BoardSecret) -> Self {
         Self { topic: secret.topic(), creator: secret.creator() }
     }
 }
@@ -1268,7 +1268,7 @@ mod tests {
         let point = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
         let cred = PasskeyCredential {
             id: vec![seed; 16],
-            alg: crate::passkey::ALG_ES256,
+            alg: crate::security::passkey::ALG_ES256,
             public_key: point.as_bytes().to_vec(),
             rp_id: rp.into(),
         };
@@ -1276,14 +1276,14 @@ mod tests {
     }
     fn soft_assert(sk: &p256::ecdsa::SigningKey, rp: &str, challenge: &[u8]) -> PasskeyAssertion {
         use p256::ecdsa::signature::Signer as _;
-        let mut ad = crate::passkey::rp_id_hash(rp).to_vec();
+        let mut ad = crate::security::passkey::rp_id_hash(rp).to_vec();
         ad.extend_from_slice(&[0x05, 0, 0, 0, 0]);
         let cdj = format!(
             r#"{{"type":"webauthn.get","challenge":"{}","origin":"http://{rp}","crossOrigin":false}}"#,
-            crate::passkey::b64url(challenge)
+            crate::security::passkey::b64url(challenge)
         )
         .into_bytes();
-        let sig: p256::ecdsa::Signature = sk.sign(&crate::passkey::assertion_message(&ad, &cdj));
+        let sig: p256::ecdsa::Signature = sk.sign(&crate::security::passkey::assertion_message(&ad, &cdj));
         PasskeyAssertion { authenticator_data: ad, client_data_json: cdj, signature: sig.to_der().as_bytes().to_vec() }
     }
     /// The board (gossip topic) the passkey tests run on.
@@ -1499,7 +1499,7 @@ mod tests {
         let sk = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
         let cred = PasskeyCredential {
             id: vec![9; 16],
-            alg: crate::passkey::ALG_EDDSA,
+            alg: crate::security::passkey::ALG_EDDSA,
             public_key: sk.verifying_key().to_bytes().to_vec(),
             rp_id: "localhost".into(),
         };
@@ -1508,14 +1508,14 @@ mod tests {
         assert!(log.apply(founder.register_passkey(cred.clone(), Role::Admin, nonce(1))));
 
         let ch = passkey_link_challenge(&BOARD, &founder.id(), &phone.id(), &nonce(2));
-        let mut ad = crate::passkey::rp_id_hash("localhost").to_vec();
+        let mut ad = crate::security::passkey::rp_id_hash("localhost").to_vec();
         ad.extend_from_slice(&[0x05, 0, 0, 0, 0]);
         let cdj = format!(
             r#"{{"type":"webauthn.get","challenge":"{}","origin":"http://localhost","crossOrigin":false}}"#,
-            crate::passkey::b64url(&ch)
+            crate::security::passkey::b64url(&ch)
         )
         .into_bytes();
-        let signature = sk.sign(&crate::passkey::assertion_message(&ad, &cdj)).to_bytes().to_vec();
+        let signature = sk.sign(&crate::security::passkey::assertion_message(&ad, &cdj)).to_bytes().to_vec();
         let assertion = PasskeyAssertion { authenticator_data: ad, client_data_json: cdj, signature };
         let entry = TrustEntry::PasskeyLink { device: phone.id(), cred_id: cred.id.clone(), nonce: nonce(2), assertion };
         assert!(log.apply(entry));

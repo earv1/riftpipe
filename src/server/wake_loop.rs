@@ -25,13 +25,13 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::time::{interval, interval_at, MissedTickBehavior};
 use url::Url;
 
-use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
-use riftpipe_core::crypto::BoardSecret;
-use riftpipe_core::epoch::{board_mode, AccessMode};
-use riftpipe_core::head::head_id_hex;
-use riftpipe_core::identity::{BoardBinding, DeviceId, Role};
-use riftpipe_core::outqueue::Scope;
-use riftpipe_core::reconnect::{rejoin_targets, PeerBook, Rejoin};
+use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
+use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::security::epoch::{board_mode, AccessMode};
+use riftpipe_core::sync::head::head_id_hex;
+use riftpipe_core::security::identity::{BoardBinding, DeviceId, Role};
+use riftpipe_core::sync::outqueue::Scope;
+use riftpipe_core::network::reconnect::{rejoin_targets, PeerBook, Rejoin};
 use riftpipe_core::sync::{
     AuthCompleteAnswers, MeshAssembler, MeshMsg, PROTOCOL_VERSION,
 };
@@ -2011,7 +2011,7 @@ pub(crate) async fn load_board_bundle(
     state: &ServerState,
     board: &BoardSecret,
     meta: &BoardMetaV1,
-    enc_key: &riftpipe_core::keywrap::ClientEncKey,
+    enc_key: &riftpipe_core::security::keywrap::ClientEncKey,
 ) -> Result<(BoardBundleV1, Option<String>), BundleError> {
     match state.store().load_bundle(board, meta, enc_key).await {
         Ok((bundle, etag)) => Ok((bundle, Some(etag))),
@@ -2049,7 +2049,7 @@ pub(crate) fn build_server_peer(
     board: &BoardSecret,
     meta: &BoardMetaV1,
     bundle: &BoardBundleV1,
-    device_key: riftpipe_core::identity::DeviceKey,
+    device_key: riftpipe_core::security::identity::DeviceKey,
     allow_dev_urls: bool,
 ) -> TreePeer {
     let claimed = bundle.claimed || meta.claimed;
@@ -2188,12 +2188,12 @@ mod tests {
 
     use axum::http::StatusCode;
     use data_encoding::HEXLOWER;
-    use riftpipe_core::crypto::BoardSecret;
-    use riftpipe_core::head::{open_head_outer, open_head_state};
-    use riftpipe_core::identity::{DeviceKey, TrustEntry};
-    use riftpipe_core::onboard::JoinRequest;
-    use riftpipe_core::ticket;
-    use riftpipe_core::wake::{sign_wake_device, WakeReason};
+    use riftpipe_core::security::crypto::BoardSecret;
+    use riftpipe_core::sync::head::{open_head_outer, open_head_state};
+    use riftpipe_core::security::identity::{DeviceKey, TrustEntry};
+    use riftpipe_core::security::onboard::JoinRequest;
+    use riftpipe_core::security::ticket;
+    use riftpipe_core::network::wake::{sign_wake_device, WakeReason};
     use serde_json::json;
 
     use crate::server::bundle::{load_or_create_identity, BoardStore, StorageCrypto};
@@ -2349,7 +2349,7 @@ mod tests {
             reason,
         );
         let (dev_id, sig) = match auth {
-            riftpipe_core::wake::WakeAuth::Device { device_id, sig } => (device_id, sig),
+            riftpipe_core::network::wake::WakeAuth::Device { device_id, sig } => (device_id, sig),
             _ => unreachable!(),
         };
         let reason_str = match reason {
@@ -2637,13 +2637,13 @@ mod tests {
             .get(&format!("heads/{head_hex}"), 1024)
             .await
             .unwrap();
-        assert_eq!(head_obj.bytes.len(), riftpipe_core::head::HEAD_BLOB_LEN);
+        assert_eq!(head_obj.bytes.len(), riftpipe_core::sync::head::HEAD_BLOB_LEN);
         let outer = open_head_outer(&board, &head_obj.bytes).unwrap();
         assert_ne!(outer.epoch_id, [0u8; 8], "Restricted board head must be epoch-keyed");
 
         let _ = stop_tx.send(true);
         let admin_peer = admin_task.await.unwrap();
-        let mut book = riftpipe_core::epoch::EpochBook::new(&DeviceKey::from_seed(&[0x31; 32]));
+        let mut book = riftpipe_core::security::epoch::EpochBook::new(&DeviceKey::from_seed(&[0x31; 32]));
         for a in admin_peer.epoch_announces() {
             let _ = book.ingest(a.clone(), admin_peer.trust_log());
         }

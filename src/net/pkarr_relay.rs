@@ -2,7 +2,7 @@
 //! CORS so a browser peer can hit it directly. No DHT, no persistence — it
 //! exists for tests (`tests/mesh.rs`) and for self-hosting board discovery
 //! (`riftpipe pkarr-relay`), as an alternative to the public defaults in
-//! `riftpipe_core::rendezvous::DEFAULT_PKARR_RELAYS`.
+//! `riftpipe_core::network::rendezvous::DEFAULT_PKARR_RELAYS`.
 //!
 //! iroh's own `test_utils::DnsPkarrServer` is PUT-only, so it can't serve the
 //! resolves our rendezvous driver needs — hence this one.

@@ -1,4 +1,4 @@
-//! Native driver for the board rendezvous record (`riftpipe_core::rendezvous`
+//! Native driver for the board rendezvous record (`riftpipe_core::network::rendezvous`
 //! holds the record format, crypto and pacing policy; this module does the I/O).
 //!
 //! In `--discovery dht|both`, every mesh peer:
@@ -31,9 +31,9 @@ use iroh_gossip::GossipSender;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::time::{interval, MissedTickBehavior};
 
-use riftpipe_core::crypto::BoardSecret;
-pub use riftpipe_core::rendezvous::DiscoveryMode;
-use riftpipe_core::rendezvous::{
+use riftpipe_core::security::crypto::BoardSecret;
+pub use riftpipe_core::network::rendezvous::DiscoveryMode;
+use riftpipe_core::network::rendezvous::{
     bep44_signable, fingerprint, open_txt_for, publish_seq_us, relays_or_default, seal_txt_for, signing_seed_for,
     Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS,
     TXT_NAME, VERIFY_DELAY_MS,
@@ -534,8 +534,8 @@ mod tests {
     use futures_util::{FutureExt, StreamExt};
     use iroh::address_lookup::AddressLookup;
     use iroh::endpoint::presets;
-    use riftpipe_core::rendezvous::{ENTRY_MAX_AGE_MS, PUBLISH_EVERY_MS, PUBLISH_MIN_GAP_MS, PUBLISH_RETRY_MIN_MS};
-    use riftpipe_core::rendezvous::seal_txt;
+    use riftpipe_core::network::rendezvous::{ENTRY_MAX_AGE_MS, PUBLISH_EVERY_MS, PUBLISH_MIN_GAP_MS, PUBLISH_RETRY_MIN_MS};
+    use riftpipe_core::network::rendezvous::seal_txt;
     use tokio::{net::UdpSocket, task::JoinSet};
 
     use crate::net::pkarr_relay::LocalPkarrRelay;
@@ -782,7 +782,7 @@ mod tests {
         let now = now_ms();
         let entries = vec![
             entry_of(&a.addr(), now + 3_600_000),
-            entry_of(&b.addr(), now - riftpipe_core::rendezvous::ENTRY_MAX_AGE_MS - 1_000),
+            entry_of(&b.addr(), now - riftpipe_core::network::rendezvous::ENTRY_MAX_AGE_MS - 1_000),
             entry_of(&c.addr(), now - 1_000),
         ];
         store(&backends, &s, entries, None).await;
@@ -879,7 +879,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn third_quick_resolve_delivers_a_relay_after_slow_publish_verification() {
         use crate::net::mesh_address_lookup::RELAY_UPDATE_HARD_CAP;
-        use riftpipe_core::rendezvous::RESOLVE_UNDIALABLE_GAPS_MS;
+        use riftpipe_core::network::rendezvous::RESOLVE_UNDIALABLE_GAPS_MS;
         use tiny_http::{Method, Response, Server};
         use tokio::time::{sleep, timeout, Instant};
 

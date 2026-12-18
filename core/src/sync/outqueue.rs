@@ -135,7 +135,7 @@ impl OutQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::DeviceKey;
+    use crate::security::identity::DeviceKey;
 
     fn lww(path: &str, version: u64) -> MeshMsg {
         MeshMsg::Sync(SyncMsg::Lww { path: path.into(), version, bytes: vec![0; 10] })
@@ -273,7 +273,7 @@ mod tests {
     fn newer_record_replaces_queued_one() {
         let rec = |v: u64| SyncMsg::Record {
             path: "p".into(),
-            fields: vec![("k".into(), crate::record::Field { value: Some("v".into()), version: v })],
+            fields: vec![("k".into(), crate::file_types::record::Field { value: Some("v".into()), version: v })],
         };
         assert_eq!(coalesce_key(&rec(1)).as_deref(), Some("rec:p"));
         let mut q = OutQueue::new();

@@ -8,8 +8,8 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::BoardSecret;
-use crate::identity::{verify, DeviceId, DeviceKey};
+use crate::security::crypto::BoardSecret;
+use crate::security::identity::{verify, DeviceId, DeviceKey};
 
 /// Maximum allowed clock skew between client `ts` and server wall-clock time (seconds).
 pub const WAKE_MAX_SKEW_SECS: u64 = 60;

@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use riftpipe_core::recovery::{
+use riftpipe_core::sync::recovery::{
     next_text_effect, stage_text, valid_text_path, Lookup, NativeParent, ProjectionId, ProjectionPhase,
     ProjectionWitness, ReadyAck, ReadyFence, RecoveryState, TextEffect, TextIntent, VisibleAck,
 };
@@ -483,7 +483,7 @@ impl TextRecovery {
             let mut ready = None;
             if let (ProjectionPhase::Ready { projection, native_parent }, Lookup::Found(rec)) = (intent.phase(), &record) {
                 if !matches!(effect, TextEffect::Finish)
-                    && riftpipe_core::recovery::record_proves_intent(rec, &intent, projection)
+                    && riftpipe_core::sync::recovery::record_proves_intent(rec, &intent, projection)
                 {
                     let before = intent.checkout(projection.before(), projection.candidate()).map_err(storage_error)?;
                     let after = intent.checkout(projection.after(), projection.candidate()).map_err(storage_error)?;
@@ -813,7 +813,7 @@ mod projection {
 #[cfg(all(unix, test))]
 mod tests {
     use super::*;
-    use riftpipe_core::recovery::ProjectionWitness::{Installed, NotInstalled};
+    use riftpipe_core::sync::recovery::ProjectionWitness::{Installed, NotInstalled};
 
     #[test]
     fn recovery_native_idle_alias_gate_does_not_inspect_stages() {

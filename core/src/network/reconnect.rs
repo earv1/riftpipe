@@ -11,7 +11,7 @@ pub const REJOIN_LONELY_HOST_MAX_MS: u64 = 300_000;
 pub const PEER_BOOK_CAP: usize = 16;
 /// The most bytes a [`PeerBook`] keeps for one id's address (the board record's per-entry
 /// cap, which the transport layer already trims to: one relay URL and up to 3 IPs).
-pub const PEER_ADDR_MAX_LEN: usize = crate::rendezvous::MAX_ENTRY_ADDR_LEN;
+pub const PEER_ADDR_MAX_LEN: usize = crate::network::rendezvous::MAX_ENTRY_ADDR_LEN;
 
 /// When to re-dial after losing every neighbor: first attempt REJOIN_MIN_MS after the
 /// loss, then doubling to the cap (REJOIN_MAX_MS, or [`Rejoin::with_max`]); reset on any
@@ -86,7 +86,7 @@ impl PeerBook {
         self.addrs.resize(self.ids.len(), Vec::new());
     }
     /// `id`'s last-known address: an opaque postcard-encoded address list (the transport
-    /// layer owns the type, as with [`crate::rendezvous::Entry::addr`]), at most
+    /// layer owns the type, as with [`crate::network::rendezvous::Entry::addr`]), at most
     /// [`PEER_ADDR_MAX_LEN`] bytes. `None` if `id` isn't in the book or has none recorded.
     pub fn addr(&self, id: [u8; 32]) -> Option<&[u8]> {
         let i = self.ids.iter().position(|x| *x == id)?;

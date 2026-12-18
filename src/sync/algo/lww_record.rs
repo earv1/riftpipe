@@ -28,13 +28,13 @@
 //! its rusqlite dependency were **deleted** — its SQLite-bound machinery
 //! (connections, `_rp_*` tables) didn't fit the byte-snapshot `SyncStrategy`
 //! seam, so the idea was reimplemented here over parsed records. The model
-//! itself now lives in `riftpipe_core::record`, shared with the tree record
+//! itself now lives in `riftpipe_core::file_types::record`, shared with the tree record
 //! channel (`is_record_path` / `SyncMsg::Record`); this module is a thin
 //! `SyncStrategy` adapter over it.
 
 use serde::{Deserialize, Serialize};
 
-use riftpipe_core::record::{self, Field, Fields};
+use riftpipe_core::file_types::record::{self, Field, Fields};
 
 use crate::sync::strategy::{Kind, SyncStrategy};
 

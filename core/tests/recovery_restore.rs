@@ -93,7 +93,7 @@ fn syncer_restore_reordering_reference() {
 #[cfg(test)]
 mod journal {
     use super::*;
-    use riftpipe_core::recovery::{
+    use riftpipe_core::sync::recovery::{
         next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter,
         RecoveryState, TextDraft, TextEffect, VisibleAck, VisibleBase,
     };

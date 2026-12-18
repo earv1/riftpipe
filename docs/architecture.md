@@ -10,6 +10,12 @@
 riftpipe/
   Cargo.toml            root package (native binary) + workspace [core], exclude [web]
   core/                 riftpipe-core — pure, wasm-safe, the single source of truth
+    src/file_types/     text (eg-walker CRDT), binary/image, record (LWW), wal
+    src/security/       crypto, epoch, identity, invite, keywrap, onboard,
+                        passkey, provenance, ticket
+    src/network/        reconnect, rendezvous, wake
+    src/sync/           the tree sync protocol + antientropy, head, outqueue,
+                        recovery
   src/                  the native `riftpipe` binary (lib + main) — generic verbs only:
                         share · join · connect · serve · signal · query · boards
     boards/             local board list (`boards.toml`), `riftpipe-board.toml`
@@ -18,7 +24,7 @@ riftpipe/
                         file) and `rpsealed1:` secret-file sealing
     net/                transport: Link + Sink/Source seams, iroh QUIC, WebRTC,
                         negotiate (caps ladder + NegotiatedSession/Link), secure
-    crdt/               re-export shim over riftpipe_core::text
+    crdt/               re-export shim over riftpipe_core::file_types::text
     sync/               every sync driver: --pipe, mirror, folder, tree
       strategy.rs       the SyncStrategy trait + Kind (folder mode's Strategy seam)
       algo/             text_crdt, rsync, wal, lww_record, image (real)

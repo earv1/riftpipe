@@ -1,6 +1,6 @@
 //! Rows as documents — read-side helpers for `<root>/<table dir>/<id>/row.toml`
 //! (DESIGN.md §17.8). A row's fields file is the flat `key = value` format of
-//! [`riftpipe_core::record`]; `[[table]]` hints in `riftpipe.toml`
+//! [`riftpipe_core::file_types::record`]; `[[table]]` hints in `riftpipe.toml`
 //! ([`TableSpec`]) only type the values for queries — they never affect sync,
 //! and a value that doesn't fit its hint is still returned (untyped).
 //!
@@ -121,7 +121,7 @@ pub fn decode_value(raw: &str, ty: Option<FieldType>) -> Option<Value> {
 /// A row's fields, typed by `spec`'s hints where they fit (hints never lose data: a misfit is
 /// decoded untyped).
 pub fn parse_row(bytes: &[u8], spec: &TableSpec) -> BTreeMap<String, Value> {
-    riftpipe_core::record::parse(bytes)
+    riftpipe_core::file_types::record::parse(bytes)
         .into_iter()
         .filter_map(|(k, raw)| {
             let v = decode_value(&raw, spec.fields.get(&k).copied()).or_else(|| decode_value(&raw, None))?;

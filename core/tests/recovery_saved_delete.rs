@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use riftpipe_core::recovery::{
+use riftpipe_core::sync::recovery::{
     next_text_effect, stage_text, DraftTextInput, Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter,
     RecoveryState, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
 };

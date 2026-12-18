@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::StreamExt;
-use riftpipe_core::{recovery::Lookup, sync::{Change, SyncMsg, Syncer}};
+use riftpipe_core::{sync::recovery::Lookup, sync::{Change, SyncMsg, Syncer}};
 use wasm_bindgen::prelude::*;
 
 use crate::{recovery::SessionRebirths, WebrtcLink};
@@ -145,7 +145,7 @@ pub(crate) fn dispatch_file_changed(path: &str) {
 /// Once `node` has a dialable (relay) address, fire a `riftpipe:host-ticket` CustomEvent on
 /// `window` (detail: board `secret`'s ticket with that address), so the app replaces the
 /// address-less link it was handed. Gives up when the page leaves board `topic`.
-async fn announce_host_ticket(node: crate::gossip::Node, board: riftpipe_core::crypto::BoardSecret, exts: Vec<(u8, Vec<u8>)>, topic: [u8; 32]) {
+async fn announce_host_ticket(node: crate::gossip::Node, board: riftpipe_core::security::crypto::BoardSecret, exts: Vec<(u8, Vec<u8>)>, topic: [u8; 32]) {
     loop {
         gloo_timers::future::TimeoutFuture::new(250).await;
         if crate::opfs::active_board() != topic {
@@ -192,7 +192,7 @@ pub(crate) async fn page_node(sk: iroh::SecretKey) -> Result<crate::gossip::Node
 fn ticket_is_host(
     parsed: Option<&crate::iroh_link::DecodedTicket>,
     my_id: iroh::EndpointId,
-    my_device_id: riftpipe_core::identity::DeviceId,
+    my_device_id: riftpipe_core::security::identity::DeviceId,
 ) -> bool {
     match parsed {
         Some(t) => t.addr.id == my_id && t.board.creator().is_none_or(|c| c == my_device_id),
@@ -234,7 +234,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     }
     // Scope the file tree to this board BEFORE joining (a failed join still
     // works solo on the right tree).
-    let binding = riftpipe_core::identity::BoardBinding::from_secret(&board);
+    let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&board);
     let topic = enter_board(binding.topic).await;
     let on_merged = opfs_on_merged(on_change, topic, true);
     // Device-linking auth: always carry this device's identity + the trust log
@@ -393,8 +393,8 @@ fn decide_legacy_root(
 /// This device's persisted signing identity (secret `riftpipe:device`, sealed at
 /// rest — see [`crate::secrets`]), or a freshly minted + stored one. The seed is
 /// secret; only the id is shared.
-pub(crate) fn load_or_create_device() -> riftpipe_core::identity::DeviceKey {
-    use riftpipe_core::identity::DeviceKey;
+pub(crate) fn load_or_create_device() -> riftpipe_core::security::identity::DeviceKey {
+    use riftpipe_core::security::identity::DeviceKey;
     const STORE_KEY: &str = "riftpipe:device";
     if let Some(seed) = crate::secrets::get(STORE_KEY).as_deref().and_then(hex32) {
         return DeviceKey::from_seed(&seed);
@@ -466,7 +466,7 @@ pub async fn revoke_device(hex_id: String) -> Result<bool, JsValue> {
 /// link mode rotates the read key. `false` if we can't or `mode` is unknown.
 #[wasm_bindgen(js_name = setBoardAccess)]
 pub async fn set_board_access(mode: String) -> Result<bool, JsValue> {
-    let Some(m) = riftpipe_core::epoch::AccessMode::parse(&mode) else { return Ok(false) };
+    let Some(m) = riftpipe_core::security::epoch::AccessMode::parse(&mode) else { return Ok(false) };
     let ok = crate::gossip::active_set_access(m).await?;
     if ok {
         crate::events::log("auth.access", serde_json::json!({ "mode": m.as_str() }));
@@ -539,31 +539,31 @@ const BOARD_SECRET_KEY: &str = "riftpipe:board_secret";
 /// one. Persisting it keeps the board's topic (`H(secret)`) — and so the share
 /// link — stable across reloads, exactly as [`load_or_create_secret_key`] keeps
 /// the endpoint identity stable.
-pub(crate) fn load_or_create_board_secret() -> riftpipe_core::crypto::BoardSecret {
+pub(crate) fn load_or_create_board_secret() -> riftpipe_core::security::crypto::BoardSecret {
     if let Some(board) = persisted_board_secret() {
         return board;
     }
-    let board = riftpipe_core::crypto::BoardSecret::generate_bound(load_or_create_device().id());
+    let board = riftpipe_core::security::crypto::BoardSecret::generate_bound(load_or_create_device().id());
     persist_board_secret(&board);
     board
 }
-pub(crate) fn persisted_board_secret() -> Option<riftpipe_core::crypto::BoardSecret> {
+pub(crate) fn persisted_board_secret() -> Option<riftpipe_core::security::crypto::BoardSecret> {
     let raw = crate::secrets::get(BOARD_SECRET_KEY)?;
     if let Some(rest) = raw.strip_prefix("v2:") {
         let (n, c) = rest.split_once(':')?;
-        return Some(riftpipe_core::crypto::BoardSecret::CreatorBound {
+        return Some(riftpipe_core::security::crypto::BoardSecret::CreatorBound {
             nonce: hex32(n)?,
             creator: hex32(c)?,
         });
     }
-    hex32(&raw).map(riftpipe_core::crypto::BoardSecret::Legacy)
+    hex32(&raw).map(riftpipe_core::security::crypto::BoardSecret::Legacy)
 }
 /// Persist `board` as the board secret (so a reloaded host keeps the same
 /// topic + link).
-pub(crate) fn persist_board_secret(board: &riftpipe_core::crypto::BoardSecret) {
+pub(crate) fn persist_board_secret(board: &riftpipe_core::security::crypto::BoardSecret) {
     let encoded = match board {
-        riftpipe_core::crypto::BoardSecret::Legacy(s) => to_hex(s),
-        riftpipe_core::crypto::BoardSecret::CreatorBound { nonce, creator } => {
+        riftpipe_core::security::crypto::BoardSecret::Legacy(s) => to_hex(s),
+        riftpipe_core::security::crypto::BoardSecret::CreatorBound { nonce, creator } => {
             format!("v2:{}:{}", to_hex(nonce), to_hex(creator))
         }
     };
@@ -694,7 +694,7 @@ pub(crate) fn push_image(path: &str, bytes: &[u8]) -> bool {
         None => SYNC.with(|c| match c.borrow().as_ref() {
             Some(s) => s.push_image(path, bytes),
             None => {
-                let d = riftpipe_core::image::decode_rgba(bytes).is_some();
+                let d = riftpipe_core::file_types::binary::image::decode_rgba(bytes).is_some();
                 crate::opfs::note_image_decodable(crate::opfs::active_board(), path, d);
                 d
             }
@@ -751,7 +751,7 @@ pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, Js
     if path.split('/').any(|c| c.starts_with('.')) {
         return Err(JsValue::from_str("walAppend: dot-paths never sync"));
     }
-    if !riftpipe_core::wal::valid_payload(payload.as_bytes()) {
+    if !riftpipe_core::file_types::wal::valid_payload(payload.as_bytes()) {
         return Err(JsValue::from_str("walAppend: a payload is one line of UTF-8, at most 16 KiB"));
     }
     let live = || {
@@ -773,7 +773,7 @@ pub(crate) async fn wal_append(path: String, payload: String) -> Result<bool, Js
     if !next.is_empty() && !next.ends_with('\n') {
         next.push('\n');
     }
-    next.push_str(&riftpipe_core::wal::raw_line(&payload));
+    next.push_str(&riftpipe_core::file_types::wal::raw_line(&payload));
     next.push('\n');
     crate::opfs::write_path(&path, next.as_bytes()).await?;
     dispatch_file_changed(&path);
@@ -841,7 +841,7 @@ pub(crate) async fn wal_entries_json_in(topic: [u8; 32], path: String) -> String
         .await
         .and_then(|b| String::from_utf8(b).ok())
         .unwrap_or_default();
-    let parsed = riftpipe_core::wal::parse_lines(&text);
+    let parsed = riftpipe_core::file_types::wal::parse_lines(&text);
     let out: Vec<serde_json::Value> = parsed
         .frames
         .iter()
@@ -1201,7 +1201,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn recovery_web_review_pair_seeds_before_admitting_text() {
         use crate::opfs;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         let mut peer = Syncer::new("z-peer");
         peer.local_text(path, "x\n").unwrap();
@@ -1226,7 +1226,7 @@ mod tests {
     async fn recovery_web_review_pair_without_record_uses_ordinary_origin_order() {
         use crate::opfs;
         for (local, remote) in [("pair-z", "pair-a"), ("pair-a", "pair-z")] {
-            let topic = riftpipe_core::crypto::generate_secret();
+            let topic = riftpipe_core::security::crypto::generate_secret();
             let path = "card.md";
             opfs::write_text_path_checked(&topic, path, "x\n").await.unwrap();
             assert_eq!(opfs::read_record_checked(&topic, path).await, Lookup::Missing);
@@ -1257,7 +1257,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn recovery_web_pair_reconnect_does_not_reauthor_a_sent_append() {
         use crate::opfs;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         let mut peer = Syncer::new("z-peer");
         peer.local_text(path, "x\n").unwrap();
@@ -1280,7 +1280,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn recovery_web_pair_does_not_replace_a_sibling_recreation_record() {
         use crate::opfs;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         let mut peer = Syncer::new("peer");
         peer.local_text(path, "x\n").unwrap();
@@ -1309,7 +1309,7 @@ mod tests {
         crate::gossip::clear_active();
         let previous = SYNC.with(|c| c.borrow_mut().take());
         for (straddles_activation, fail_post_save_read) in [(false, false), (true, false), (true, true)] {
-            let topic = riftpipe_core::crypto::generate_secret();
+            let topic = riftpipe_core::security::crypto::generate_secret();
             let path = "card.md";
             let saved_text = "old\nsaved during startup\n";
             opfs::set_active_board(topic);
@@ -1378,7 +1378,7 @@ mod tests {
         use futures_util::FutureExt;
 
         crate::gossip::clear_active();
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         opfs::set_active_board(topic);
         opfs::write_text_path_checked(&topic, "a-blocked.md", "blocked").await.unwrap();
         opfs::write_text_path_checked(&topic, "b-next.md", "next").await.unwrap();
@@ -1411,7 +1411,7 @@ mod tests {
     fn recovery_web_pair_observation_ends_on_board_switch() {
         use crate::opfs;
 
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         opfs::set_active_board(topic);
         let (outbound, _) = unbounded();
         let syncer = Rc::new(RefCell::new(Syncer::new("pair")));
@@ -1424,7 +1424,7 @@ mod tests {
         let previous = SYNC.with(|c| c.borrow_mut().replace(pair));
         let activation = opfs::active_board_activation();
         assert!(is_live_pair(activation, &syncer));
-        opfs::set_active_board(riftpipe_core::crypto::generate_secret());
+        opfs::set_active_board(riftpipe_core::security::crypto::generate_secret());
         opfs::set_active_board(topic);
         let old_is_live = is_live_pair(activation, &syncer);
         let resumed_is_live = is_live_pair(opfs::active_board_activation(), &syncer);
@@ -1477,8 +1477,8 @@ mod tests {
         let device = load_or_create_device();
         let a = crate::gossip::device_gossip_agent(&device);
         assert_eq!(a.len(), 34, "{a}");
-        let tag = riftpipe_core::provenance::device_tag(&device.id());
-        assert_eq!(riftpipe_core::provenance::agent_tag(&a), Some(tag.as_str()), "{a}");
+        let tag = riftpipe_core::security::provenance::device_tag(&device.id());
+        assert_eq!(riftpipe_core::security::provenance::agent_tag(&a), Some(tag.as_str()), "{a}");
     }
 
     /// Offline (no mesh, no link) `walAppend` writes an escaped raw line to OPFS and resolves
@@ -1486,7 +1486,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn offline_wal_append_writes_raw_lines_and_lists_them() {
         crate::gossip::clear_active();
-        crate::opfs::set_active_board(riftpipe_core::crypto::generate_secret());
+        crate::opfs::set_active_board(riftpipe_core::security::crypto::generate_secret());
         assert!(!wal_append("v.wal".into(), "@a".into()).await.unwrap());
         assert_eq!(crate::opfs::read_path("v.wal").await.as_deref(), Some("\\@a\n"));
         let entries: serde_json::Value = serde_json::from_str(&wal_entries_json("v.wal".into()).await).unwrap();
@@ -1501,7 +1501,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn wal_merge_keeps_an_offline_raw_append() {
         crate::gossip::clear_active();
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         assert!(!wal_append("v.wal".into(), "y".into()).await.unwrap());
 
@@ -1534,7 +1534,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn going_live_frames_an_append_made_after_restore() {
         crate::gossip::clear_active();
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         let sy = RefCell::new(crate::opfs::restore_syncer(topic, "me".into()).await);
         assert!(!wal_append("v.wal".into(), "late".into()).await.unwrap());
@@ -1559,8 +1559,8 @@ mod tests {
     #[wasm_bindgen_test]
     async fn going_live_pushes_writes_and_deletes_made_after_restore() {
         use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, try_is_tombstoned, Auth, GossipTreeSync, Mesh};
-        let secret = riftpipe_core::crypto::generate_secret();
-        let board = riftpipe_core::crypto::BoardSecret::Legacy(secret);
+        let secret = riftpipe_core::security::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::BoardSecret::Legacy(secret);
         let topic = board.topic();
         clear_active();
         crate::opfs::set_active_board(topic);
@@ -1575,7 +1575,7 @@ mod tests {
         let mesh = Mesh::join(iroh::SecretKey::generate(), board, None).await.expect("mesh");
         let device = load_or_create_device();
         apply_unsent(topic, &mut syncer, &rebirths).await;
-        set_active(GossipTreeSync::with_rebirths(mesh, syncer, Rc::new(|_| {}), Auth::load(device, riftpipe_core::identity::BoardBinding::legacy(topic)), rebirths));
+        set_active(GossipTreeSync::with_rebirths(mesh, syncer, Rc::new(|_| {}), Auth::load(device, riftpipe_core::security::identity::BoardBinding::legacy(topic)), rebirths));
         let late = try_held_disk(topic, "p/board.md");
         let kept = try_held_disk(topic, "p/kept.md");
         let gone = try_is_tombstoned(topic, "p/gone.md");
@@ -1592,7 +1592,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn going_live_keeps_unsent_changes_when_a_merge_lands_first() {
         crate::gossip::clear_active();
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         let row = "p/tickets/tk_1/row.toml";
         crate::file::write_file(row.into(), "column = \"Todo\"\n".into()).await.unwrap();
@@ -1624,7 +1624,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn iroh_connect_rejects_malformed_ticket_and_guards_is_host() {
         use crate::iroh_link::DecodedTicket;
-        use riftpipe_core::crypto::{generate_secret, BoardSecret};
+        use riftpipe_core::security::crypto::{generate_secret, BoardSecret};
 
         let prior = crate::secrets::get(BOARD_SECRET_KEY);
         assert!(

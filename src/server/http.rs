@@ -22,13 +22,13 @@ use axum::{Json, Router};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use futures_util::stream;
 use iroh::EndpointAddr;
-use riftpipe_core::crypto::BoardSecret;
-use riftpipe_core::head::head_id_hex;
-use riftpipe_core::identity::{validate_server_url, DeviceId, Role, TrustEntry, TrustLog};
-use riftpipe_core::epoch::AccessMode;
+use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::sync::head::head_id_hex;
+use riftpipe_core::security::identity::{validate_server_url, DeviceId, Role, TrustEntry, TrustLog};
+use riftpipe_core::security::epoch::AccessMode;
 use riftpipe_core::sync::PROTOCOL_VERSION;
-use riftpipe_core::ticket;
-use riftpipe_core::wake::{
+use riftpipe_core::security::ticket;
+use riftpipe_core::network::wake::{
     verify_wake_device, verify_wake_link, within_clock_skew, WakeAuth, WakeReason, WakeReplayCache,
 };
 use serde::{Deserialize, Serialize};
@@ -1188,8 +1188,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use riftpipe_core::identity::DeviceKey;
-    use riftpipe_core::wake::{mac_wake_link, sign_wake_device};
+    use riftpipe_core::security::identity::DeviceKey;
+    use riftpipe_core::network::wake::{mac_wake_link, sign_wake_device};
 
     use crate::server::bundle::StorageCrypto;
     use crate::server::storage::LocalDirStorage;

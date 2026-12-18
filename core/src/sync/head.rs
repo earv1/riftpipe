@@ -11,10 +11,10 @@
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
 
-use crate::crypto::BoardSecret;
-use crate::epoch::{AccessMode, EpochBook, EpochId};
-use crate::identity::TrustLog;
-use crate::keywrap::EpochKey;
+use crate::security::crypto::BoardSecret;
+use crate::security::epoch::{AccessMode, EpochBook, EpochId};
+use crate::security::identity::TrustLog;
+use crate::security::keywrap::EpochKey;
 use crate::sync::HeadStateInput;
 
 /// Wire version of the public head object.
@@ -256,8 +256,8 @@ pub fn open_head_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{BoardBinding, DeviceKey, Role};
-    use crate::onboard::JoinRequest;
+    use crate::security::identity::{BoardBinding, DeviceKey, Role};
+    use crate::security::onboard::JoinRequest;
     use crate::sync::Syncer;
 
     fn board_v2(creator: [u8; 32]) -> BoardSecret {

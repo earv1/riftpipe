@@ -15,8 +15,8 @@
 //! devices are co-present; request-to-join approves a recognized name. A UI
 //! calls these functions for all the crypto; it only renders and confirms.
 
-use crate::identity::{verify, DeviceId, DeviceKey, Role, TrustEntry};
-use crate::keywrap::{wrap_epoch, ClientEncKey, EncPublic, EpochKey, WrappedEpoch};
+use crate::security::identity::{verify, DeviceId, DeviceKey, Role, TrustEntry};
+use crate::security::keywrap::{wrap_epoch, ClientEncKey, EncPublic, EpochKey, WrappedEpoch};
 use serde::{Deserialize, Serialize};
 
 /// Display names are self-asserted and shown to an Admin before approving, so
@@ -226,8 +226,8 @@ impl AskReannounce {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::TrustLog;
-    use crate::keywrap::{generate_epoch, open_epoch};
+    use crate::security::identity::TrustLog;
+    use crate::security::keywrap::{generate_epoch, open_epoch};
 
     #[test]
     fn ask_reannounce_backs_off_to_every_minute() {
@@ -345,7 +345,7 @@ mod tests {
         // Write authority: applying the grant (under the founder's genesis)
         // authorizes the newcomer as a Member.
         let mut log = TrustLog::new();
-        log.set_board(crate::identity::BoardBinding::legacy([0; 32]));
+        log.set_board(crate::security::identity::BoardBinding::legacy([0; 32]));
         log.apply(founder.genesis());
         assert!(log.apply(grant));
         assert_eq!(log.role(&newcomer.id()), Some(Role::Member));

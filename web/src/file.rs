@@ -384,8 +384,8 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn read_another_board_and_link_topic() {
-        let a = riftpipe_core::crypto::generate_secret();
-        let b = riftpipe_core::crypto::generate_secret();
+        let a = riftpipe_core::security::crypto::generate_secret();
+        let b = riftpipe_core::security::crypto::generate_secret();
         let hex_a = hex32(&a);
         let hex_b = hex32(&b);
 
@@ -408,8 +408,8 @@ mod tests {
         assert_eq!(read_file_in(hex_b, "a/b.md".into()).await.unwrap(), None);
         assert!(list_dir_in("zz".into(), "".into()).await.is_empty());
 
-        let secret = riftpipe_core::crypto::generate_secret();
-        let board = riftpipe_core::crypto::BoardSecret::Legacy(secret);
+        let secret = riftpipe_core::security::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::BoardSecret::Legacy(secret);
         let addr = iroh::EndpointAddr::from_parts(iroh::SecretKey::generate().public(), []);
         let ticket = crate::iroh_link::ticket_of(&board, &addr, &[]);
         let expected = hex32(&board.topic());
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(link_topic("not-a-ticket".into()), None);
 
         let creator = [0x42; 32];
-        let bound = riftpipe_core::crypto::BoardSecret::CreatorBound { nonce: secret, creator };
+        let bound = riftpipe_core::security::crypto::BoardSecret::CreatorBound { nonce: secret, creator };
         let bound_ticket = crate::iroh_link::ticket_of(&bound, &addr, &[]);
         assert!(bound_ticket.starts_with("t2."));
         let bound_expected = hex32(&bound.topic());
@@ -437,7 +437,7 @@ mod tests {
             Some(bound_expected.as_str())
         );
         assert_ne!(bound.topic(), board.topic());
-        let trailing_ticket = riftpipe_core::ticket::encode_v2(&riftpipe_core::ticket::TicketV2 {
+        let trailing_ticket = riftpipe_core::security::ticket::encode_v2(&riftpipe_core::security::ticket::TicketV2 {
             board: bound,
             host: [postcard::to_allocvec(&addr).unwrap(), vec![0x01]].concat(),
             exts: vec![],
@@ -448,7 +448,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn writer_pair_link_save_and_remove_forces_lock_fallback() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let device = crate::tree_sync::load_or_create_device().id();
         let path = "card.md";
         recovery::with_recovery_lock(topic, move |lock| async move {

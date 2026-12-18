@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use riftpipe_core::image::{encode_rgba, Rgba, TileImage};
+use riftpipe_core::file_types::binary::image::{encode_rgba, Rgba, TileImage};
 use riftpipe_core::sync::{DurableKind, DurablePath, Restored, Syncer, TreeTombstone};
 
 /// The system allocator, counting the bytes currently allocated.

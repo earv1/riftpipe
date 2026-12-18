@@ -14,7 +14,7 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet};
 
 use crate::recovery::{with_recovery_lock, SessionRebirths, TextInput, TextOutcome};
 
-use riftpipe_core::recovery::{valid_text_path, Lookup};
+use riftpipe_core::sync::recovery::{valid_text_path, Lookup};
 use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
 
 use wasm_bindgen::prelude::*;
@@ -566,7 +566,7 @@ async fn write_record_unmarked(topic: &[u8; 32], record: &DurablePath) -> Result
     let dir = subdir(&board_root(topic).await?, SYNC_DIR, true).await?;
     let bytes = postcard::to_allocvec(record).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let name = format!("{}.rec", riftpipe_core::sync::record_name(&record.path));
-    let temporary = format!("{RECOVERY_RECORD_TEMP}{}", hex(&riftpipe_core::crypto::generate_secret()));
+    let temporary = format!("{RECOVERY_RECORD_TEMP}{}", hex(&riftpipe_core::security::crypto::generate_secret()));
     let handle = create_file_handle(&dir, &temporary).await?;
     let result = async {
         // Refuse unsupported atomic installation before writing the payload.
@@ -1665,7 +1665,7 @@ mod tests {
     /// while B is active still goes to A.
     #[wasm_bindgen_test]
     async fn board_trees_are_isolated() {
-        let (a, b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let (a, b) = (riftpipe_core::security::crypto::generate_secret(), riftpipe_core::security::crypto::generate_secret());
         set_active_board(a);
         write_path("tickets/x/card.md", b"board A only").await.unwrap();
         assert_eq!(read_path("tickets/x/card.md").await.as_deref(), Some("board A only"));
@@ -1685,7 +1685,7 @@ mod tests {
     /// decodable write re-arms merges.
     #[wasm_bindgen_test]
     async fn merges_never_overwrite_an_undecodable_image_write() {
-        let board = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::generate_secret();
         set_active_board(board);
         write_path_in(&board, "att/pic.png", b"GIF89a").await.unwrap();
         note_image_decodable(board, "att/pic.png", false);
@@ -1703,7 +1703,7 @@ mod tests {
     /// bytes written back (decodability is noted first).
     #[wasm_bindgen_test]
     async fn write_back_after_an_undecodable_write_lands() {
-        let board = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::generate_secret();
         set_active_board(board);
         write_path_in(&board, "att/pic.png", b"GIF89a").await.unwrap();
         note_image_decodable(board, "att/pic.png", false);
@@ -1716,13 +1716,13 @@ mod tests {
     /// path through a file, an absent board.
     #[wasm_bindgen_test]
     async fn checked_reads_tell_absent_from_a_file() {
-        let board = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::generate_secret();
         write_path_in(&board, "t/x/row.toml", b"a = 1\n").await.unwrap();
         assert_eq!(read_path_bytes_in_checked(&board, "t/x/row.toml").await.unwrap().as_deref(), Some(&b"a = 1\n"[..]));
         for absent in ["t/x/nope.toml", "t/x", "t/x/row.toml/deeper", "nope/row.toml"] {
             assert_eq!(read_path_bytes_in_checked(&board, absent).await.unwrap(), None, "{absent}");
         }
-        let other = riftpipe_core::crypto::generate_secret();
+        let other = riftpipe_core::security::crypto::generate_secret();
         assert_eq!(read_path_bytes_in_checked(&other, "t/x/row.toml").await.unwrap(), None, "no such board");
     }
 
@@ -1731,7 +1731,7 @@ mod tests {
     /// makes the read's `File` snapshot unreadable.
     #[wasm_bindgen_test]
     async fn reads_while_a_write_is_in_flight_never_take_the_file_for_absent() {
-        let board = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::generate_secret();
         let row = |i: u32| format!("assignee = \"n{i}\"\ncolumn = \"Todo\"\n").into_bytes();
         write_path_in(&board, "t/x/row.toml", &row(0)).await.unwrap();
         let dir = subdir(&subdir(&board_root(&board).await.unwrap(), "t", false).await.unwrap(), "x", false).await.unwrap();
@@ -1767,7 +1767,7 @@ mod tests {
     /// syncable-tree walk (no lossy UTF-8 conversion anywhere).
     #[wasm_bindgen_test]
     async fn binary_file_round_trips_through_opfs() {
-        let board = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::generate_secret();
         set_active_board(board);
         let bytes = vec![0x89, b'P', 0xff, 0x00, 0xfe];
         write_path_in(&board, "att/blob.png", &bytes).await.unwrap();
@@ -1782,7 +1782,7 @@ mod tests {
     /// aborting the stream removes its swap file.
     #[wasm_bindgen_test]
     async fn browser_swap_files_are_never_listed_or_synced() {
-        let board = riftpipe_core::crypto::generate_secret();
+        let board = riftpipe_core::security::crypto::generate_secret();
         set_active_board(board);
         write_path("att/pic.png", b"png").await.unwrap();
         let att = subdir(&board_root(&board).await.unwrap(), "att", false).await.unwrap();
@@ -1809,7 +1809,7 @@ mod tests {
     /// The claimed marker is per board and never part of the synced tree.
     #[wasm_bindgen_test]
     async fn claimed_marker_is_per_board_and_unsynced() {
-        let (a, b) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let (a, b) = (riftpipe_core::security::crypto::generate_secret(), riftpipe_core::security::crypto::generate_secret());
         assert!(!board_claimed(&a).await);
         mark_board_claimed(&a).await;
         assert!(board_claimed(&a).await && !board_claimed(&b).await);
@@ -1821,7 +1821,7 @@ mod tests {
     /// stay put along with their directory.
     #[wasm_bindgen_test]
     async fn legacy_move_keeps_what_it_cannot_carry() {
-        let c = riftpipe_core::crypto::generate_secret();
+        let c = riftpipe_core::security::crypto::generate_secret();
         let root = opfs_root().await.unwrap();
         let dir = subdir(&root, "legacykeep", true).await.unwrap();
         write_text(&dir, "card.md", "text card").await.unwrap();
@@ -1844,7 +1844,7 @@ mod tests {
     /// adopted into a board, even when their bytes happen to be valid UTF-8.
     #[wasm_bindgen_test]
     async fn legacy_adoption_skips_riftdoc_root_files() {
-        let c = riftpipe_core::crypto::generate_secret();
+        let c = riftpipe_core::security::crypto::generate_secret();
         opfs_write("riftdoc-notes", b"utf8 crdt bytes").await.unwrap();
         opfs_write("legacy-board.md", b"# board").await.unwrap();
         adopt_legacy_root(&c).await;
@@ -1858,7 +1858,7 @@ mod tests {
     /// board tree, and never adopted afterwards.
     #[wasm_bindgen_test]
     async fn quarantined_legacy_root_stays_out_of_boards() {
-        let c = riftpipe_core::crypto::generate_secret();
+        let c = riftpipe_core::security::crypto::generate_secret();
         let root = opfs_root().await.unwrap();
         write_text(&subdir(&root, "claimedtickets", true).await.unwrap(), "card.md", "secret card").await.unwrap();
         assert!(has_legacy_root().await);
@@ -1875,7 +1875,7 @@ mod tests {
     /// and prunes directories the move empties inside the quarantine.
     #[wasm_bindgen_test]
     async fn quarantined_files_list_and_restore() {
-        let c = riftpipe_core::crypto::generate_secret();
+        let c = riftpipe_core::security::crypto::generate_secret();
         set_active_board(c);
         let q = subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, true).await.unwrap();
         write_path_under(&q, "qtickets/tk_r/card.md", b"# Restored").await.unwrap();
@@ -1912,7 +1912,7 @@ mod tests {
     /// and neither board gets it.
     #[wasm_bindgen_test]
     async fn quarantine_restore_stops_when_the_board_switched() {
-        let (c, d) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let (c, d) = (riftpipe_core::security::crypto::generate_secret(), riftpipe_core::security::crypto::generate_secret());
         let q = subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, true).await.unwrap();
         write_path_under(&q, "qswitch/card.md", b"# Mine").await.unwrap();
         set_active_board(d);
@@ -1929,7 +1929,7 @@ mod tests {
     /// in the board switched to — they stay quarantined.
     #[wasm_bindgen_test]
     async fn restore_all_never_writes_into_a_board_switched_to_mid_run() {
-        let (c, d) = (riftpipe_core::crypto::generate_secret(), riftpipe_core::crypto::generate_secret());
+        let (c, d) = (riftpipe_core::security::crypto::generate_secret(), riftpipe_core::security::crypto::generate_secret());
         let q = subdir(&opfs_root().await.unwrap(), LEGACY_QUARANTINE_DIR, true).await.unwrap();
         write_path_under(&q, "qmid/a.md", b"# A").await.unwrap();
         write_path_under(&q, "qmid/b.md", b"# B").await.unwrap();
@@ -1948,7 +1948,7 @@ mod tests {
     /// A pre-scoping tree at the OPFS root moves into the board it's adopted by.
     #[wasm_bindgen_test]
     async fn legacy_root_tree_is_adopted_once() {
-        let c = riftpipe_core::crypto::generate_secret();
+        let c = riftpipe_core::security::crypto::generate_secret();
         let root = opfs_root().await.unwrap();
         write_text(&subdir(&root, "legacytickets", true).await.unwrap(), "card.md", "old card").await.unwrap();
         assert!(adopt_legacy_root(&c).await, "the root tree moved");
@@ -1986,7 +1986,7 @@ mod tests {
     /// local edit that still merges cleanly with the pre-restart history.
     #[wasm_bindgen_test]
     async fn restore_syncer_resumes_history_and_lww_versions() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         write_path_in(&topic, "a.md", b"# one\n").await.unwrap();
         write_path_in(&topic, "m.toml", b"x = 1\n").await.unwrap();
 
@@ -2023,7 +2023,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn record_queue_keeps_the_latest_per_path() {
         use riftpipe_core::sync::DurableKind;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let rec_v1 = DurablePath { path: "p.md".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
         let rec_v2 = DurablePath { path: "p.md".into(), kind: DurableKind::Lww { version: 2 }, disk: [1; 32] };
         queue_record(topic, &rec_v1);
@@ -2049,7 +2049,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn known_record_is_reread_after_another_tab_writes() {
         use riftpipe_core::sync::DurableKind;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let rec_v1 = DurablePath { path: "k.md".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
         let rec_v2 = DurablePath { path: "k.md".into(), kind: DurableKind::Lww { version: 2 }, disk: [1; 32] };
         assert_eq!(record_token(topic).await, None);
@@ -2081,7 +2081,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn known_records_survive_a_write_to_another_path() {
         use riftpipe_core::sync::DurableKind;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let rec = |path: &str, version| DurablePath { path: path.into(), kind: DurableKind::Lww { version }, disk: [version as u8; 32] };
         let known = |path: &'static str, token: Option<String>| async move {
             match read_record_known(&topic, path, token.as_deref()).await {
@@ -2138,7 +2138,7 @@ mod tests {
     /// restore re-reads that frame instead of framing it again.
     #[wasm_bindgen_test]
     async fn restore_syncer_frames_raw_wal_lines() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         write_path_in(&topic, "v.wal", b"x\n").await.unwrap();
         let s = restore_syncer(topic, "w1".into()).await;
         assert_eq!(s.wal_entries("v.wal").len(), 1);
@@ -2155,7 +2155,7 @@ mod tests {
     /// OLD file against the NEW record and author a revert of the merge).
     #[wasm_bindgen_test]
     async fn record_never_lands_before_its_merged_file() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "tickets/deep/nested/card.md";
         write_path_in(&topic, path, b"# old\n").await.unwrap();
         let mut s = Syncer::new("m1");
@@ -2179,7 +2179,7 @@ mod tests {
     /// history cleanly instead of reading a half-written pair.
     #[wasm_bindgen_test]
     async fn restore_waits_for_in_flight_writes() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let mut s1 = Syncer::new("w1");
         s1.local_text("a.md", "# merged\n");
         queue_merged_file(topic, "a.md".into(), b"# merged\n".to_vec(), || {});
@@ -2193,7 +2193,7 @@ mod tests {
     /// or mid-write wins on disk — the file ends as what its record says.
     #[wasm_bindgen_test]
     async fn local_write_wins_over_a_pending_merged_file() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         set_active_board(topic);
         queue_merged_file(topic, "x.toml".into(), b"merged".to_vec(), || {});
         write_path("x.toml", b"local").await.unwrap();
@@ -2210,7 +2210,7 @@ mod tests {
     /// and refuses absent files, directories, dot-paths and escaping paths.
     #[wasm_bindgen_test]
     async fn remove_path_prunes_empty_dirs_and_refuses_dot_paths() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         set_active_board(topic);
         write_path("tickets/t1/card.md", b"# t1\n").await.unwrap();
         write_path("tickets/t1/comments/c.md", b"hi\n").await.unwrap();
@@ -2244,7 +2244,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_stale_pair_projection_preserves_new_checkout() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let path = "card.md";
         with_recovery_lock(topic, move |lock| async move {
             write_text_path_checked(&topic, path, "old").await?;
@@ -2261,7 +2261,7 @@ mod tests {
     /// A queued removal and its tombstone record land in order: file gone, then record.
     #[wasm_bindgen_test]
     async fn queued_remove_lands_before_its_record() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         write_path_in(&topic, "a.md", b"# doomed\n").await.unwrap();
         let rec = deleted_record("a.md");
         queue_removed_file(topic, "a.md".into(), || {});
@@ -2275,7 +2275,7 @@ mod tests {
     /// live record: a `Deleted` record next to a present file would restore as a re-creation.
     #[wasm_bindgen_test]
     async fn failed_remove_keeps_the_live_record() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         write_path_in(&topic, "a.md", b"# doomed\n").await.unwrap();
         let mut s = Syncer::new("k1");
         s.local_text("a.md", "# doomed\n");
@@ -2302,7 +2302,7 @@ mod tests {
     /// record: an absent path or a live record is not deleted.
     #[wasm_bindgen_test]
     async fn is_deleted_only_for_a_tombstone() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         set_active_board(topic);
         assert!(!record_is_deleted("a.md").await, "absent (still arriving, or never existed)");
         let mut s = Syncer::new("t1");
@@ -2319,7 +2319,7 @@ mod tests {
     /// `queue_record_removal` deletes a path's record.
     #[wasm_bindgen_test]
     async fn record_removal_deletes_the_record() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let mut s = Syncer::new("r1");
         s.local_text("a.md", "# a\n");
         queue_record(topic, &s.durable("a.md").unwrap());
@@ -2336,7 +2336,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn restore_tombstones_files_deleted_while_closed() {
         use riftpipe_core::sync::{DurableKind, SyncMsg};
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         let mut s1 = Syncer::new("o1");
         s1.local_text("gone.md", "# gone\n");
         s1.local_text("kept.md", "# kept\n");
@@ -2363,7 +2363,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn restore_recreates_a_path_whose_file_is_back() {
         use riftpipe_core::sync::DurableKind;
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         queue_record(topic, &deleted_record("gone.md"));
         flush_records().await;
         assert!(restore_syncer(topic, "b1".into()).await.is_tombstoned("gone.md"));

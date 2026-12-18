@@ -15,8 +15,8 @@
 
 use std::collections::BTreeMap;
 
-use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
-use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
+use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
+use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::sync::{DurableKind, HelloCmp, MeshAssembler, MeshMsg, SyncMsg, Syncer};
 use riftpipe_core::EgWalkerText;
 
@@ -940,7 +940,7 @@ fn wal_catch_up_larger_than_the_queue_converges() {
 /// smaller encoding), with the frames built on top in the same order.
 #[test]
 fn lossy_wal_equivocation_converges_on_the_winner() {
-    use riftpipe_core::wal::Frame;
+    use riftpipe_core::file_types::wal::Frame;
     let mut max_ticks = 0;
     for seed in 1..=10 {
         let mut sim = Sim::new(seed, 0.30, true).with_queues(16 * 1024, 4 * 1024);

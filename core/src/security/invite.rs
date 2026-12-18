@@ -25,9 +25,9 @@
 //!     requester also reads the expiry from its link and doesn't ask after it.
 //!   * Owner devices keep requests in an [`InviteInbox`], which rate-limits and expires them.
 
-use crate::identity::{verify, DeviceId, DeviceKey};
-use crate::keywrap::ClientEncKey;
-use crate::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
+use crate::security::identity::{verify, DeviceId, DeviceKey};
+use crate::security::keywrap::ClientEncKey;
+use crate::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
@@ -682,7 +682,7 @@ mod tests {
     }
 
     fn topic() -> [u8; 32] {
-        crate::crypto::topic_from_secret(&crate::crypto::generate_secret())
+        crate::security::crypto::topic_from_secret(&crate::security::crypto::generate_secret())
     }
 
     #[test]
@@ -703,7 +703,7 @@ mod tests {
         assert_ne!(other.key, link.key, "random per invite");
         assert_ne!(other.id(), link.id());
         assert_ne!(link.channel_secret(), other.channel_secret());
-        assert_ne!(crate::crypto::topic_from_secret(&link.channel_secret()), t, "the channel isn't the board");
+        assert_ne!(crate::security::crypto::topic_from_secret(&link.channel_secret()), t, "the channel isn't the board");
         assert!(!link.expired(link.expires_ms - 1) && link.expired(link.expires_ms));
     }
 

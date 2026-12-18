@@ -25,13 +25,13 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 
-use riftpipe_core::epoch::{
+use riftpipe_core::security::epoch::{
     board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochAnnounce, EpochBook, Ingested,
     OpenError, Writer,
 };
-use riftpipe_core::identity::{BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
-use riftpipe_core::onboard::JoinRequest;
-use riftpipe_core::recovery::{
+use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
+use riftpipe_core::security::onboard::JoinRequest;
+use riftpipe_core::sync::recovery::{
     valid_text_path, DraftTextInput, Lookup, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextDraft, VisibleBase,
 };
 use riftpipe_core::sync::{
@@ -444,12 +444,12 @@ impl TreePeer {
         self.claimed_hint = restricted;
         self.epochs = Some(EpochBook::new(&key));
         self.my_request = Some(JoinRequest::create(&key, "cli"));
-        self.syncer.set_agent(riftpipe_core::provenance::device_agent(&key.id(), rand::random::<u64>()));
+        self.syncer.set_agent(riftpipe_core::security::provenance::device_agent(&key.id(), rand::random::<u64>()));
         self.identity = Some(key);
     }
 
     /// How this peer gates reads/writes: the general-access dial (see
-    /// `riftpipe_core::epoch::board_mode`).
+    /// `riftpipe_core::security::epoch::board_mode`).
     pub fn mode(&self) -> AccessMode {
         let mode = board_mode(&self.trust, self.claimed_hint);
         if !self.server_auth_caught_up
@@ -1115,7 +1115,7 @@ impl TreePeer {
                 let (swarm_keys, swarm) = replies
                     .into_iter()
                     .filter_map(|r| {
-                        let key = riftpipe_core::outqueue::coalesce_key(&r);
+                        let key = riftpipe_core::sync::outqueue::coalesce_key(&r);
                         self.sign_mesh(r).map(|m| (key, m))
                     })
                     .unzip();
@@ -1141,7 +1141,7 @@ impl TreePeer {
             .apply_and_persist(inner, dir)
             .into_iter()
             .filter_map(|r| {
-                let key = riftpipe_core::outqueue::coalesce_key(&r);
+                let key = riftpipe_core::sync::outqueue::coalesce_key(&r);
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
@@ -1868,7 +1868,7 @@ impl TreePeer {
                 eprintln!(
                     "[tree] {rel}: dropped {} line(s) over {} bytes",
                     obs.rejected,
-                    riftpipe_core::wal::WAL_MAX_PAYLOAD
+                    riftpipe_core::file_types::wal::WAL_MAX_PAYLOAD
                 );
             }
             if obs.junk > 0 {
@@ -3484,7 +3484,7 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    use riftpipe_core::identity::DeviceKey;
+    use riftpipe_core::security::identity::DeviceKey;
     use riftpipe_core::sync::DurableKind;
     use tokio::time::{sleep, timeout};
 
@@ -3541,7 +3541,7 @@ mod tests {
     /// Founder (seed 1) of a restricted board with Members seed 2 and seed 3,
     /// both joined and wrapped into epoch 1.
     fn restricted_board(tag: &str) -> (TreePeer, PathBuf, TreePeer, PathBuf, TreePeer, PathBuf) {
-        use riftpipe_core::identity::Role;
+        use riftpipe_core::security::identity::Role;
         let founder_key = DeviceKey::from_seed(&[1u8; 32]);
         let (df, dm, dc) = (dir(&format!("{tag}-f")), dir(&format!("{tag}-m")), dir(&format!("{tag}-c")));
         let mut founder = restricted_peer(1);
@@ -4326,11 +4326,11 @@ mod tests {
                 }
             }
         }
-        riftpipe_core::image::encode_rgba(128, 128, &px)
+        riftpipe_core::file_types::binary::image::encode_rgba(128, 128, &px)
     }
 
     fn pixel_at(path: &Path, x: u32, y: u32) -> [u8; 4] {
-        let img = riftpipe_core::image::decode_rgba(&std::fs::read(path).unwrap()).expect("a decodable PNG");
+        let img = riftpipe_core::file_types::binary::image::decode_rgba(&std::fs::read(path).unwrap()).expect("a decodable PNG");
         let i = ((y * img.w + x) * 4) as usize;
         [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
     }
@@ -4425,11 +4425,11 @@ mod tests {
         assert!(keys.contains(&Some("lww:x.toml".into())), "the LWW reply is keyed: {keys:?}");
         assert!(keys.contains(&None), "a text delta stays unkeyed: {keys:?}");
 
-        let mut q = riftpipe_core::outqueue::OutQueue::new();
+        let mut q = riftpipe_core::sync::outqueue::OutQueue::new();
         for _ in 0..3 {
             let out = a.authorize_and_apply(b.sign_mesh(b.hello()).unwrap(), &da);
             for (key, m) in out.keyed_swarm() {
-                q.push(riftpipe_core::outqueue::Scope::Swarm, key, &m);
+                q.push(riftpipe_core::sync::outqueue::Scope::Swarm, key, &m);
             }
         }
         assert_eq!(q.coalesced(), 2, "three identical LWW replies leave one queued");
@@ -4474,7 +4474,7 @@ mod tests {
 
     #[test]
     fn open_peer_ignores_sealed_content() {
-        use riftpipe_core::epoch::SealedMsg;
+        use riftpipe_core::security::epoch::SealedMsg;
         let d = dir("open-sealed");
         let mut peer = TreePeer::new();
         let out = peer.authorize_and_apply(MeshMsg::Sealed(SealedMsg { seq: 1, id: [0; 8], body: vec![1] }), &d);
@@ -4971,7 +4971,7 @@ mod tests {
     const ROW_P: &str = "tickets/r1/row.toml";
 
     /// The fields of the `SyncMsg::Record` for `path` in `msgs`.
-    fn record_fields(msgs: &[SyncMsg], path: &str) -> Vec<(String, riftpipe_core::record::Field)> {
+    fn record_fields(msgs: &[SyncMsg], path: &str) -> Vec<(String, riftpipe_core::file_types::record::Field)> {
         msgs.iter()
             .find_map(|m| match m {
                 SyncMsg::Record { path: p, fields } if p == path => Some(fields.clone()),
@@ -5067,7 +5067,7 @@ mod tests {
         let mut p3 = TreePeer::new();
         p3.seed(&d);
         let s3 = record_fields(&p3.full_state(), ROW_P);
-        let version = |fields: &[(String, riftpipe_core::record::Field)], k: &str| {
+        let version = |fields: &[(String, riftpipe_core::file_types::record::Field)], k: &str| {
             fields.iter().find(|(key, _)| key == k).map(|(_, f)| f.version).unwrap()
         };
         assert_eq!(version(&s3, "b"), version(&s1, "b"), "the untouched field keeps its stamp");
@@ -5621,9 +5621,9 @@ mod tests {
             })
             .expect("epoch 1's announce");
         let w = a.wraps.iter().find(|w| w.device == me).expect("the founder is wrapped in");
-        let k = riftpipe_core::keywrap::open_epoch(
+        let k = riftpipe_core::security::keywrap::open_epoch(
             std::slice::from_ref(&w.wrapped),
-            &riftpipe_core::keywrap::ClientEncKey::from_seed(&[1u8; 32]),
+            &riftpipe_core::security::keywrap::ClientEncKey::from_seed(&[1u8; 32]),
         )
         .unwrap();
         assert!(!bytes.windows(32).any(|w| w == k), "the raw epoch key is never written");
@@ -6229,7 +6229,7 @@ mod tests {
             panic!("expected WalFrames")
         };
         let w = &frames[0].writer;
-        let tag = riftpipe_core::provenance::device_tag(&DeviceKey::from_seed(&[5; 32]).id());
+        let tag = riftpipe_core::security::provenance::device_tag(&DeviceKey::from_seed(&[5; 32]).id());
         assert!(w.starts_with(&tag), "{w}");
         assert_eq!(w.len(), 34, "{w}");
     }
@@ -6565,7 +6565,7 @@ mod tests {
     fn recovery_native_detached_text_retains_resync_budget() {
         let d = dir("detached-resync-budget");
         let mut peer = TreePeer::new();
-        let mut remote = riftpipe_core::text::EgWalkerText::new("remote");
+        let mut remote = riftpipe_core::file_types::text::EgWalkerText::new("remote");
         remote.edit_to("one\n");
         let ancestor = remote.version();
         remote.edit_to("one\ntwo\n");
@@ -6658,10 +6658,10 @@ mod tests {
         record
     }
 
-    fn assert_text_record(dir: &Path, undo: &[riftpipe_core::recovery::OpSpan]) -> String {
+    fn assert_text_record(dir: &Path, undo: &[riftpipe_core::sync::recovery::OpSpan]) -> String {
         let record = disk_text_record(dir);
         let DurableKind::Text { ops } = record.kind else { panic!("expected live text") };
-        let mut doc = riftpipe_core::text::EgWalkerText::new("proof");
+        let mut doc = riftpipe_core::file_types::text::EgWalkerText::new("proof");
         assert!(doc.merge(&ops));
         assert!(doc.contains_op_spans(undo), "the record must retain the original undo IDs");
         let text = std::fs::read_to_string(dir.join("card.md")).unwrap();
@@ -7353,7 +7353,7 @@ mod tests {
     fn server_auth_holdback_refuses_link_editor_fallback() {
         let founder = DeviceKey::from_seed(&[0x11; 32]);
         let server = DeviceKey::from_seed(&[0x22; 32]);
-        let board = riftpipe_core::crypto::BoardSecret::Legacy([0x33; 32]);
+        let board = riftpipe_core::security::crypto::BoardSecret::Legacy([0x33; 32]);
         let binding = BoardBinding::from_secret(&board);
 
         let mut peer = TreePeer::new();
@@ -7443,7 +7443,7 @@ mod tests {
         let founder_key = DeviceKey::from_seed(&[0x41; 32]);
         let server_key = DeviceKey::from_seed(&[0x42; 32]);
         let intruder_key = DeviceKey::from_seed(&[0x43; 32]);
-        let board = riftpipe_core::crypto::BoardSecret::Legacy([0x44; 32]);
+        let board = riftpipe_core::security::crypto::BoardSecret::Legacy([0x44; 32]);
         let topic = board.topic();
         let binding = BoardBinding::from_secret(&board);
 
@@ -7481,7 +7481,7 @@ mod tests {
         let founder_key = DeviceKey::from_seed(&[0x51; 32]);
         let server_key = DeviceKey::from_seed(&[0x52; 32]);
         let joiner_key = DeviceKey::from_seed(&[0x53; 32]);
-        let board = riftpipe_core::crypto::BoardSecret::Legacy([0x54; 32]);
+        let board = riftpipe_core::security::crypto::BoardSecret::Legacy([0x54; 32]);
         let binding = BoardBinding::from_secret(&board);
 
         let mut peer1 = TreePeer::new();

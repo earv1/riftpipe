@@ -16,9 +16,9 @@ use riftpipe::net::rendezvous::{board_key, open_packet, DiscoveryConfig, Discove
 use riftpipe::sync::mesh::{load_or_create_host, load_peer_book, JoinOpts, MeshConn};
 use riftpipe::sync::status::read_sync_status;
 use riftpipe::sync::tree::TreePeer;
-use riftpipe_core::reconnect::PeerBook;
-use riftpipe_core::crypto::{topic_from_secret, BoardSecret};
-use riftpipe_core::identity::BoardBinding;
+use riftpipe_core::network::reconnect::PeerBook;
+use riftpipe_core::security::crypto::{topic_from_secret, BoardSecret};
+use riftpipe_core::security::identity::BoardBinding;
 
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -38,7 +38,7 @@ async fn native_peers_converge_over_gossip_mesh() {
     // cipher, so both peers must hold the same one — exactly what the share
     // ticket carries. Peer A = host role (no bootstrap); B joins with the same
     // secret + A's address.
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     // Acquire a relay home + direct addresses so the addr is dialable, like the
     // browser's wait_for_addr / networking.rs's online() preamble.
@@ -182,11 +182,11 @@ fn push_file(dir: &std::path::Path, rel: &str, bytes: &[u8]) -> (
 /// write is accepted and lands on the founder's disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restricted_mesh_accepts_an_authorized_writer() {
-    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::security::identity::{DeviceKey, Role};
 
     let df = dir("ra-founder");
     let db = dir("ra-member");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
 
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
@@ -239,11 +239,11 @@ async fn restricted_mesh_accepts_an_authorized_writer() {
 /// them, and the founder would reject them as unauthorized anyway).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restricted_mesh_rejects_an_unauthorized_writer() {
-    use riftpipe_core::identity::DeviceKey;
+    use riftpipe_core::security::identity::DeviceKey;
 
     let df = dir("rr-founder");
     let dc = dir("rr-outsider");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
 
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
@@ -316,9 +316,9 @@ async fn wait_for(paths: &[PathBuf], what: &str) {
 /// C — still connected, still holding epoch 1 — decrypts none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restricted_mesh_revoked_device_loses_read_after_rotation() {
-    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::security::identity::{DeviceKey, Role};
     let (df, db, dc) = (dir("rv-founder"), dir("rv-member"), dir("rv-revoked"));
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[62u8; 32]).id();
@@ -385,17 +385,17 @@ async fn restricted_mesh_revoked_device_loses_read_after_rotation() {
 }
 
 /// CLI request-to-join, END-TO-END over the real mesh: a keyless `--restricted`
-/// joiner broadcasts a signed [`riftpipe_core::onboard::JoinRequest`], the founder's
+/// joiner broadcasts a signed [`riftpipe_core::security::onboard::JoinRequest`], the founder's
 /// inbox and `.riftpipe-auth.json` snapshot surface it, `riftpipe approve <dir>
 /// <id>` (the control-file path exercised by the CLI's `approve` verb) grants it,
 /// and the joiner reads the founder's content and gets wrapped into the epoch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restricted_mesh_request_then_approve_via_control_file() {
-    use riftpipe_core::identity::DeviceKey;
-    use riftpipe_core::onboard::JoinRequest;
+    use riftpipe_core::security::identity::DeviceKey;
+    use riftpipe_core::security::onboard::JoinRequest;
 
     let (df, dj) = (dir("rq-founder"), dir("rq-joiner"));
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
@@ -820,13 +820,13 @@ fn wait_until(what: &str, every: Duration, mut ok: impl FnMut() -> bool) {
 }
 
 /// The device key a CLI peer persisted in `<dir>/.device` (a hex seed).
-fn device_of(dir: &std::path::Path) -> riftpipe_core::identity::DeviceKey {
+fn device_of(dir: &std::path::Path) -> riftpipe_core::security::identity::DeviceKey {
     let hex = std::fs::read_to_string(dir.join(".device")).unwrap();
     let mut seed = [0u8; 32];
     for (i, b) in seed.iter_mut().enumerate() {
         *b = u8::from_str_radix(&hex.trim()[i * 2..i * 2 + 2], 16).unwrap();
     }
-    riftpipe_core::identity::DeviceKey::from_seed(&seed)
+    riftpipe_core::security::identity::DeviceKey::from_seed(&seed)
 }
 
 const POLL: Duration = Duration::from_millis(100);
@@ -837,7 +837,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// exit, so the state on disk is what was saved when the revoke happened.
 #[test]
 fn restricted_cli_host_restart_resumes_and_keeps_a_live_revoke() {
-    use riftpipe_core::identity::DeviceKey;
+    use riftpipe_core::security::identity::DeviceKey;
 
     let d = dir("restricted-resume");
     let x = hex(&DeviceKey::from_seed(&[77u8; 32]).id());
@@ -940,7 +940,7 @@ fn restricted_cli_host_killed_before_its_mesh_loop_still_resumes() {
 #[test]
 fn restricted_cli_joiner_restores_and_replaces_a_corrupt_state() {
     use riftpipe::sync::auth_store::{auth_path, load, Loaded};
-    use riftpipe_core::identity::DeviceKey;
+    use riftpipe_core::security::identity::DeviceKey;
 
     let (dh, dj) = (dir("rj-host"), dir("rj-joiner"));
     let seed = [88u8; 32];
@@ -1014,7 +1014,7 @@ fn restricted_cli_joiner_restores_and_replaces_a_corrupt_state() {
 async fn mesh_lww_burst_converges_without_a_settle_write() {
     let da = dir("burst-host");
     let db = dir("burst-joiner");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
 
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
@@ -1104,7 +1104,7 @@ async fn mesh_deletes_reach_live_and_restarted_peers() {
     std::fs::write(da.join("keep.md"), "# keep\n").unwrap();
     std::fs::write(da.join("gone-offline.md"), "# gone offline\n").unwrap();
 
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
@@ -1244,7 +1244,7 @@ async fn mesh_wal_appends_converge_and_catch_up_a_restarted_peer() {
     std::fs::write(db.join("log.wal"), "b1\n").unwrap();
     let logs = |roots: &[&PathBuf]| roots.iter().map(|r| r.join("log.wal")).collect::<Vec<_>>();
 
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
 
@@ -1327,7 +1327,7 @@ async fn mesh_lost_delete_is_repaired_by_anti_entropy() {
     let db = dir("lost-del-joiner");
     std::fs::write(da.join("doomed.md"), "# doomed\n").unwrap();
     std::fs::write(da.join("keep.md"), "# keep\n").unwrap();
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
 
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
@@ -1418,10 +1418,10 @@ async fn wait_listed(relay: &LocalPkarrRelay, secret: &[u8; 32], id: iroh::Endpo
 /// control file, and from then on its writes land.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn viewer_mesh_link_holders_read_only_members_write() {
-    use riftpipe_core::epoch::AccessMode;
-    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::security::epoch::AccessMode;
+    use riftpipe_core::security::identity::{DeviceKey, Role};
     let (df, db, dl, dx) = (dir("vw-founder"), dir("vw-member"), dir("vw-link"), dir("vw-x"));
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[82u8; 32]).id();
@@ -1504,9 +1504,9 @@ async fn viewer_mesh_link_holders_read_only_members_write() {
 /// again; Restricted → Editor lets it write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn access_dial_transitions_gain_then_lose_link_read() {
-    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::security::identity::{DeviceKey, Role};
     let (df, db, dl) = (dir("ad-founder"), dir("ad-member"), dir("ad-link"));
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[85u8; 32]).id();
@@ -1576,10 +1576,10 @@ async fn access_dial_transitions_gain_then_lose_link_read() {
 /// Restricted, which rotates again and blinds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn viewer_mesh_revoked_member_loses_write_then_read() {
-    use riftpipe_core::epoch::AccessMode;
-    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::security::epoch::AccessMode;
+    use riftpipe_core::security::identity::{DeviceKey, Role};
     let (df, db, dc) = (dir("vr-founder"), dir("vr-member"), dir("vr-revoked"));
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let host_addr = dialable_addr(&host).await;
     let b_id = DeviceKey::from_seed(&[87u8; 32]).id();
@@ -1678,14 +1678,14 @@ async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
     let cfg = dht_discovery(&relay);
     let dh = dir("rv-host");
     let dj = dir("rv-joiner");
-    let secret = riftpipe_core::crypto::generate_secret();
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
 
     let host = MeshConn::join_with(JoinOpts {
         board: BoardSecret::Legacy(secret),
         bootstrap: None,
         secret_key: None,
-        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        peers: riftpipe_core::network::reconnect::PeerBook::new(topic),
         discovery: cfg.clone(),
         relay_only: false,
         allowed_relays: Vec::new(),
@@ -1705,7 +1705,7 @@ async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
         board: BoardSecret::Legacy(secret),
         bootstrap: None,
         secret_key: None,
-        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        peers: riftpipe_core::network::reconnect::PeerBook::new(topic),
         discovery: cfg,
         relay_only: false,
         allowed_relays: Vec::new(),
@@ -1738,14 +1738,14 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
     let dh = dir("rvg-host");
     let dj1 = dir("rvg-j1");
     let dj2 = dir("rvg-j2");
-    let secret = riftpipe_core::crypto::generate_secret();
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
 
     let host = MeshConn::join_with(JoinOpts {
         board: BoardSecret::Legacy(secret),
         bootstrap: None,
         secret_key: None,
-        peers: riftpipe_core::reconnect::PeerBook::new(topic),
+        peers: riftpipe_core::network::reconnect::PeerBook::new(topic),
         discovery: cfg.clone(),
         relay_only: false,
         allowed_relays: Vec::new(),
@@ -1832,7 +1832,7 @@ async fn record_peer(secret: [u8; 32], cfg: &DiscoveryConfig, relays: iroh::Rela
     let endpoint = b.bind().await.expect("bind");
     let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
     let router = iroh::protocol::Router::builder(endpoint.clone()).accept(iroh_gossip::ALPN, gossip.clone()).spawn();
-    let topic = iroh_gossip::TopicId::from_bytes(riftpipe_core::crypto::topic_from_secret(&secret));
+    let topic = iroh_gossip::TopicId::from_bytes(riftpipe_core::security::crypto::topic_from_secret(&secret));
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await.expect("subscribe").split();
     let rendezvous = riftpipe::net::rendezvous::Rendezvous::spawn(endpoint.clone(), lookup, sender, secret, cfg)
         .expect("board record task");
@@ -1851,7 +1851,7 @@ async fn rendezvous_joiner_on_another_network_connects_soon_after_the_host_start
     let cfg = dht_discovery(&pkarr);
     let (relay_map, relay_url, _relay_server) = iroh::test_utils::run_relay_server().await.expect("local iroh relay");
     let relay_config = relay_map.get(&relay_url).expect("the relay's config");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
 
     let started = std::time::Instant::now();
     let host = record_peer(secret, &cfg, iroh::RelayMap::empty(), false).await;
@@ -1895,7 +1895,7 @@ async fn rendezvous_relay_address_unblocks_pending_lan_dial() {
     let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").unwrap();
     let cfg = dht_discovery(&pkarr);
     let (relay_map, relay_url, _relay_server) = iroh::test_utils::run_relay_server().await.expect("local iroh relay");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let host = riftpipe::net::rendezvous::endpoint_builder(&cfg)
         .relay_mode(iroh::RelayMode::Custom(relay_map.clone()))
         .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
@@ -2032,7 +2032,7 @@ async fn late_relay_completes_the_original_quic_dial() {
         .await
         .unwrap();
     let backends = relay_backends(&joiner, &[pkarr.url().into()]);
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let lan = host.lan_addr();
     publish_once(&backends, &secret, &lan)
         .await
@@ -2111,7 +2111,7 @@ async fn both_mode_redial_refreshes_dns_while_a_board_backend_is_still_timing_ou
         .await
         .unwrap();
     let gossip = iroh_gossip::Gossip::builder().spawn(joiner.clone());
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let (sender, _receiver) = gossip.subscribe(riftpipe::sync::mesh::topic_of(&BoardSecret::Legacy(secret)), vec![]).await.unwrap().split();
     let _rendezvous = Rendezvous::spawn(joiner.clone(), board.clone(), sender, secret, &cfg).expect("both-mode board task");
 
@@ -2315,8 +2315,8 @@ async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
     let dh = dir("rejoin-id-host");
     let dj = dir("rejoin-id-joiner");
     std::fs::write(dh.join("a.md"), "# a\n").unwrap();
-    let secret = riftpipe_core::crypto::generate_secret();
-    let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
     let host = MeshConn::join(BoardSecret::Legacy(secret), None).await.expect("host join");
     let addr = dialable_addr(&host).await;
     let (tx_h, mut rx_h) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -2376,7 +2376,7 @@ async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
 async fn creator_bound_stray_claim_rejected_on_third_peer() {
     use riftpipe::sync::auth_store::{auth_path, load, Loaded};
     use riftpipe::sync::tree::AuthRestore;
-    use riftpipe_core::identity::{DeviceKey, Role};
+    use riftpipe_core::security::identity::{DeviceKey, Role};
     use riftpipe_core::sync::MeshMsg;
 
     let (da, dc) = (dir("cb-stray-a"), dir("cb-stray-c"));
@@ -2480,7 +2480,7 @@ async fn creator_bound_stray_claim_rejected_on_third_peer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creator_bound_delegated_claim_accepted_and_persisted_on_open_host() {
     use riftpipe::sync::auth_store::{auth_path, load, Loaded};
-    use riftpipe_core::identity::{ClaimDelegation, DeviceKey, TrustLog};
+    use riftpipe_core::security::identity::{ClaimDelegation, DeviceKey, TrustLog};
 
     let (da, db, dc) = (dir("cb-del-a"), dir("cb-del-b"), dir("cb-del-c"));
     let ticket_file = PathBuf::from(format!("{}.ticket", da.display()));
@@ -2581,7 +2581,7 @@ async fn creator_bound_delegated_claim_accepted_and_persisted_on_open_host() {
 /// raises `auth_mark` in `.riftpipe-host.v2`, and ensures peer C rejects B's later delegated claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creator_bound_claim_force_cancels_unused_delegation() {
-    use riftpipe_core::identity::{ClaimDelegation, DeviceKey};
+    use riftpipe_core::security::identity::{ClaimDelegation, DeviceKey};
     use riftpipe_core::sync::MeshMsg;
 
     let (da, dc) = (dir("cb-force-a"), dir("cb-force-c"));
@@ -2688,9 +2688,9 @@ async fn v7_peer_interops_on_legacy_board_and_skips_v8_frames() {
     use futures_util::StreamExt;
     use riftpipe::net::mesh_address_lookup::MeshAddressLookup;
     use riftpipe::sync::mesh::{topic_of, write_host, HostFile};
-    use riftpipe_core::epoch::AccessMode;
-    use riftpipe_core::identity::{DeviceKey, Role, TrustLog};
-    use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
+    use riftpipe_core::security::epoch::AccessMode;
+    use riftpipe_core::security::identity::{DeviceKey, Role, TrustLog};
+    use riftpipe_core::security::passkey::{PasskeyAssertion, PasskeyCredential};
     use riftpipe_core::sync::{MeshMsg, SyncMsg, VersionMonitor, PROTOCOL_VERSION};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2723,13 +2723,13 @@ async fn v7_peer_interops_on_legacy_board_and_skips_v8_frames() {
         #[allow(dead_code)]
         Trust(LegacyV7TrustEntry),
         #[allow(dead_code)]
-        SignedSync(riftpipe_core::identity::SignedWrite),
+        SignedSync(riftpipe_core::security::identity::SignedWrite),
         #[allow(dead_code)]
-        Request(riftpipe_core::onboard::JoinRequest),
+        Request(riftpipe_core::security::onboard::JoinRequest),
         #[allow(dead_code)]
-        Epoch(riftpipe_core::epoch::EpochAnnounce),
+        Epoch(riftpipe_core::security::epoch::EpochAnnounce),
         #[allow(dead_code)]
-        Sealed(riftpipe_core::epoch::SealedMsg),
+        Sealed(riftpipe_core::security::epoch::SealedMsg),
         #[allow(dead_code)]
         AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
         #[allow(dead_code)]
@@ -2738,7 +2738,7 @@ async fn v7_peer_interops_on_legacy_board_and_skips_v8_frames() {
 
     let (da, db) = (dir("v7-v8-a"), dir("v7-v8-b"));
 
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let board = BoardSecret::Legacy(secret);
     let topic = board.topic();
     let binding = BoardBinding::from_secret(&board);

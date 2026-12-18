@@ -5,7 +5,7 @@
 //!   net/      networking: the Link abstraction + mock, iroh transport, WebRTC,
 //!             capability negotiation, secure pairing (ticket + auth)
 //!   crdt/     the meat: the eg-walker text document (re-export of
-//!             riftpipe_core::text, diamond-types)
+//!             riftpipe_core::file_types::text, diamond-types)
 //!   sync/     reconciliation: the editor --pipe protocol (+ version-vector
 //!             reconciliation), the file-mirror loop, the tree-sync driver
 //!             (any file tree over the shared core protocol), plus the

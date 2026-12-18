@@ -15,7 +15,7 @@ use riftpipe::net::rendezvous::{publish_once, resolve_once, Backend};
 #[ignore = "real network: BitTorrent DHT"]
 async fn direct_dht_round_trips_a_board_record() {
     let ep = Endpoint::builder(presets::Minimal).bind().await.expect("bind");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     // `start` blocks on bootstrap DNS lookups: keep it off the async workers.
     let start = || async { tokio::task::spawn_blocking(DirectDht::start).await.unwrap().expect("DHT starts") };
     let publisher = [Backend::Dht(start().await)];

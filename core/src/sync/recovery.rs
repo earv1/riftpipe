@@ -45,10 +45,10 @@ use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
-use crate::provenance::{agent_tag, device_tag};
+use crate::security::identity::{entry_id, valid_signed_revoke, DeviceId, TrustEntry, TrustLog};
+use crate::security::provenance::{agent_tag, device_tag};
 use crate::sync::{deletable_path, is_text_path, DurableKind, DurablePath, SyncMsg, Syncer};
-use crate::text::EgWalkerText;
+use crate::file_types::text::EgWalkerText;
 
 pub const RECOVERY_MAGIC: &str = "riftpipe-recovery-v2";
 pub type IntentId = [u8; 16];
@@ -127,7 +127,7 @@ pub enum VisibleBase {
 /// The recovery core owns this candidate; adapters can only inspect it.
 ///
 /// ```compile_fail
-/// use riftpipe_core::{recovery::Projection, sync::DurablePath};
+/// use riftpipe_core::{sync::recovery::Projection, sync::DurablePath};
 ///
 /// fn substitute(value: &mut Projection, record: DurablePath) {
 ///     value.candidate = record;
@@ -135,7 +135,7 @@ pub enum VisibleBase {
 /// ```
 ///
 /// ```compile_fail
-/// use riftpipe_core::recovery::Projection;
+/// use riftpipe_core::sync::recovery::Projection;
 /// fn bypass_journal(bytes: &[u8]) -> Projection {
 ///     postcard::from_bytes(bytes).unwrap()
 /// }
@@ -195,7 +195,7 @@ impl ProjectionPhase {
 /// The recovery core owns this candidate; adapters can only inspect it.
 ///
 /// ```compile_fail
-/// use riftpipe_core::{recovery::TextIntent, sync::DurablePath};
+/// use riftpipe_core::{sync::recovery::TextIntent, sync::DurablePath};
 ///
 /// fn substitute(value: &mut TextIntent, record: DurablePath) {
 ///     value.initial = record;
@@ -203,7 +203,7 @@ impl ProjectionPhase {
 /// ```
 ///
 /// ```compile_fail
-/// use riftpipe_core::recovery::TextIntent;
+/// use riftpipe_core::sync::recovery::TextIntent;
 /// fn bypass_journal(bytes: &[u8]) -> TextIntent {
 ///     postcard::from_bytes(bytes).unwrap()
 /// }
@@ -1157,8 +1157,8 @@ impl RebirthCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::DeviceKey;
-    use crate::provenance::device_agent;
+    use crate::security::identity::DeviceKey;
+    use crate::security::provenance::device_agent;
     use crate::sync::{fingerprint, Syncer};
 
     const PATH: &str = "card.md";
@@ -1537,12 +1537,12 @@ mod tests {
 
     #[test]
     fn recovery_revoke_replay_after_grant() {
-        use crate::identity::Role;
+        use crate::security::identity::Role;
 
         let admin = DeviceKey::from_seed(&[1; 32]);
         let member = DeviceKey::from_seed(&[3; 32]).id();
         let mut trust = TrustLog::new();
-        trust.set_board(crate::identity::BoardBinding::legacy(TOPIC));
+        trust.set_board(crate::security::identity::BoardBinding::legacy(TOPIC));
         assert!(trust.apply(admin.genesis()));
         assert!(trust.apply(admin.grant(member, Role::Member, [0; 16])));
         let revoke =
@@ -1645,8 +1645,8 @@ mod tests {
 #[cfg(test)]
 mod planning_tests {
     use super::*;
-    use crate::identity::DeviceKey;
-    use crate::provenance::device_agent;
+    use crate::security::identity::DeviceKey;
+    use crate::security::provenance::device_agent;
 
     const PATH: &str = "card.md";
     const OLD: &str = "hello world\n";
