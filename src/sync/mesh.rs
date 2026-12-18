@@ -159,7 +159,7 @@ fn invalid_data(msg: impl Into<String>) -> std::io::Error {
 /// Fails closed (`Err(InvalidData)`) on any existing unparseable host file; returns `Ok(None)` only when absent.
 pub fn read_host(dir: &Path) -> std::io::Result<Option<HostFile>> {
     let v2_path = dir.join(HOST_FILE_V2);
-    if let Some(bytes) = crate::secrets::read_secret_file(&v2_path)? {
+    if let Some(bytes) = crate::security::secrets::read_secret_file(&v2_path)? {
         let (host, rem): (HostFile, &[u8]) = postcard::take_from_bytes(&bytes)
             .map_err(|e| invalid_data(format!("{}: invalid host file ({e})", v2_path.display())))?;
         if !rem.is_empty() || host.version != 2 {
@@ -168,7 +168,7 @@ pub fn read_host(dir: &Path) -> std::io::Result<Option<HostFile>> {
         return Ok(Some(host));
     }
     let v1_path = dir.join(HOST_FILE);
-    let Some(bytes) = crate::secrets::read_secret_file(&v1_path)? else {
+    let Some(bytes) = crate::security::secrets::read_secret_file(&v1_path)? else {
         return Ok(None);
     };
     let text = std::str::from_utf8(&bytes)
@@ -242,15 +242,15 @@ fn host_payload(host: &HostFile) -> std::io::Result<(PathBuf, Vec<u8>)> {
 
 pub fn write_host(dir: &Path, host: &HostFile) -> std::io::Result<()> {
     let (rel, bytes) = host_payload(host)?;
-    crate::secrets::write_secret_file(&dir.join(rel), &bytes, crate::secrets::is_sealed_dir(dir))
+    crate::security::secrets::write_secret_file(&dir.join(rel), &bytes, crate::security::secrets::is_sealed_dir(dir))
 }
 
 pub fn write_host_verified(dir: &Path, host: &HostFile) -> std::io::Result<()> {
     let (rel, bytes) = host_payload(host)?;
     let path = dir.join(rel);
-    let was_sealed = std::fs::read(&path).is_ok_and(|b| b.starts_with(crate::secrets::SEALED_PREFIX.as_bytes()));
-    let seal = was_sealed || crate::secrets::is_sealed_dir(dir);
-    crate::secrets::write_secret_file_verified(&path, &bytes, seal)
+    let was_sealed = std::fs::read(&path).is_ok_and(|b| b.starts_with(crate::security::secrets::SEALED_PREFIX.as_bytes()));
+    let seal = was_sealed || crate::security::secrets::is_sealed_dir(dir);
+    crate::security::secrets::write_secret_file_verified(&path, &bytes, seal)
 }
 
 /// The auth.state high-water mark recorded in `<dir>/.riftpipe-host[.v2]` (0 if none).
@@ -306,7 +306,7 @@ pub fn set_delegated(
 }
 
 fn read_creator_key(dir: &Path, creator: [u8; 32]) -> std::result::Result<riftpipe_core::security::identity::DeviceKey, String> {
-    let bytes = crate::secrets::read_secret_file(&dir.join(".device"))
+    let bytes = crate::security::secrets::read_secret_file(&dir.join(".device"))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{}: missing .device key", dir.display()))?;
     let seed = std::str::from_utf8(&bytes)
@@ -331,10 +331,10 @@ pub fn delegate_claim_dir(dir: &Path, target: [u8; 32], force: bool) -> std::res
     };
     let key = read_creator_key(dir, creator)?;
     let topic = host.board.topic();
-    let auth_p = crate::sync::auth_store::auth_path(dir, &topic);
+    let auth_p = crate::security::auth_store::auth_path(dir, &topic);
     if auth_p.exists() {
-        match crate::sync::auth_store::load(&auth_p, &topic, &key) {
-            crate::sync::auth_store::Loaded::Found(s) => {
+        match crate::security::auth_store::load(&auth_p, &topic, &key) {
+            crate::security::auth_store::Loaded::Found(s) => {
                 let mut log = riftpipe_core::security::identity::TrustLog::new();
                 log.set_board(BoardBinding::from_secret(&host.board));
                 for e in s.trust {
@@ -344,10 +344,10 @@ pub fn delegate_claim_dir(dir: &Path, target: [u8; 32], force: bool) -> std::res
                     return Err("board is already claimed".to_string());
                 }
             }
-            crate::sync::auth_store::Loaded::Corrupt(why) => {
+            crate::security::auth_store::Loaded::Corrupt(why) => {
                 return Err(format!("existing auth.state could not be loaded: {why}"));
             }
-            crate::sync::auth_store::Loaded::Absent => {}
+            crate::security::auth_store::Loaded::Absent => {}
         }
     }
     let delegation = match &host.delegated {
@@ -410,8 +410,8 @@ pub fn claim_dir(dir: &Path, force: bool) -> std::result::Result<bool, String> {
 /// fsynced after the rename (unix), so the new file survives a power loss.
 pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     // Unique temp (never a shared name, never pre-unlinked); removed on any failure.
-    let tmp = crate::secrets::unique_tmp_path(path);
-    crate::secrets::create_owner_only(&tmp, contents)?;
+    let tmp = crate::security::secrets::unique_tmp_path(path);
+    crate::security::secrets::create_owner_only(&tmp, contents)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -474,7 +474,7 @@ fn refuse(dir: &Path, why: &str) -> Result<()> {
 /// exists but can't be read (a sealed one that won't open) is an error, never
 /// minted over.
 pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::security::identity::DeviceKey> {
-    use crate::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
+    use crate::security::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
     use riftpipe_core::security::identity::DeviceKey;
     let path = dir.join(".device");
     if let Some(bytes) = read_secret_file(&path)? {
@@ -492,7 +492,7 @@ pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::secur
 /// (like `.device`). A dot-file, so it never syncs. A file that exists but can't be read (a
 /// sealed one that won't open) is an error, never minted over.
 pub fn load_or_create_endpoint_key(dir: &Path) -> std::io::Result<SecretKey> {
-    use crate::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
+    use crate::security::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
     let path = dir.join(ENDPOINT_KEY_FILE);
     if let Some(bytes) = read_secret_file(&path)? {
         if let Some(k) = std::str::from_utf8(&bytes).ok().and_then(|hex| parse_hex32(hex.trim())) {
@@ -1961,11 +1961,11 @@ mod tests {
             assert_eq!(p.founder(), p.device_id());
             found_restricted_host(&d, mode).unwrap(); // a founded board is left as is
 
-            std::fs::remove_file(crate::sync::auth_store::auth_path(&d, &board)).unwrap();
+            std::fs::remove_file(crate::security::auth_store::auth_path(&d, &board)).unwrap();
             let err = resume(&d).1.expect_err("a lost trust log is refused");
             assert!(err.to_string().contains("no persisted trust log"), "{err}");
             assert!(found_restricted_host(&d, mode).is_err(), "never re-founded");
-            assert!(!crate::sync::auth_store::auth_path(&d, &board).exists());
+            assert!(!crate::security::auth_store::auth_path(&d, &board).exists());
             std::fs::remove_dir_all(&d).ok();
         }
     }
@@ -1989,7 +1989,7 @@ mod tests {
         host.add_trust(f_key.grant(x, Role::Member, [1u8; 16]));
         let _ = host.startup();
         host.save_auth(&d);
-        let path = crate::sync::auth_store::auth_path(&d, &board);
+        let path = crate::security::auth_store::auth_path(&d, &board);
         let old = std::fs::read(&path).unwrap();
         assert_eq!(read_auth_mark(&d), 3, "genesis + grant + epoch 1");
         assert!(!host.revoke_device(x, &d).is_empty());
@@ -2061,7 +2061,7 @@ mod tests {
     /// won't open (another device master key) is an error, never minted over.
     #[test]
     fn a_sealed_dir_keeps_its_host_file_sealed_and_never_mints_over_it() {
-        use crate::secrets::{is_sealed_dir, reset_cache, seal_dir, SEALED_PREFIX};
+        use crate::security::secrets::{is_sealed_dir, reset_cache, seal_dir, SEALED_PREFIX};
         let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev: Vec<_> = ["RIFTPIPE_KEYSTORE", "RIFTPIPE_CONFIG_DIR"]
             .into_iter()
@@ -2116,7 +2116,7 @@ mod tests {
     /// minted over.
     #[test]
     fn a_joiners_endpoint_key_persists_per_dir_with_the_secrets_rules() {
-        use crate::secrets::{reset_cache, seal_dir, SEALED_PREFIX};
+        use crate::security::secrets::{reset_cache, seal_dir, SEALED_PREFIX};
         let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev: Vec<_> = ["RIFTPIPE_KEYSTORE", "RIFTPIPE_CONFIG_DIR"]
             .into_iter()

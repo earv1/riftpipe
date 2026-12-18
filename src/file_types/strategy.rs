@@ -95,13 +95,13 @@ impl Kind {
     /// Construct the live algorithm for this kind, bound to `name` (the resource
     /// path — used as the CRDT agent name / log id).
     pub fn build(self, name: &str) -> Box<dyn SyncStrategy> {
-        use super::algo;
+        use super::{binary, record, text, wal};
         match self {
-            Kind::TextCrdt => Box::new(algo::text_crdt::TextCrdtSyncer::new(name)),
-            Kind::RsyncFile => Box::new(algo::rsync::RsyncSyncer::new(name)),
-            Kind::WalDb => Box::new(algo::wal::WalDbSyncer::new(name)),
-            Kind::Image => Box::new(algo::image::ImageSyncer::new(name)),
-            Kind::LwwRecord => Box::new(algo::lww_record::LwwRecordSyncer::new(name)),
+            Kind::TextCrdt => Box::new(text::TextCrdtSyncer::new(name)),
+            Kind::RsyncFile => Box::new(binary::rsync::RsyncSyncer::new(name)),
+            Kind::WalDb => Box::new(wal::WalDbSyncer::new(name)),
+            Kind::Image => Box::new(binary::image::ImageSyncer::new(name)),
+            Kind::LwwRecord => Box::new(record::lww_record::LwwRecordSyncer::new(name)),
         }
     }
 

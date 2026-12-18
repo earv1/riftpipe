@@ -41,7 +41,8 @@ use riftpipe_core::sync::{
 };
 
 use crate::net::{anyerr, Result, Sink, Source};
-use crate::sync::{auth_store, recovery};
+use crate::security::auth_store;
+use crate::sync::recovery;
 use crate::sync::recovery::{Barrier, TextRecovery};
 use crate::sync::control::{clean_name, is_canonical_name, NAME_MAX_BYTES};
 

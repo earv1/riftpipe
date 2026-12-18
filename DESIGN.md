@@ -274,7 +274,7 @@ action-in/state-out seam (§5).
 - **`src/textpipe.rs`** — live collaborative text pipe (the eg-walker hero
   demo): file-as-view, diff-before-merge rounds (§3). `share`/`join` run it over
   iroh; verified end-to-end with two real processes editing & converging a file.
-- **`src/secure.rs`** — "connect anywhere securely". **Encryption is free** from
+- **`src/security/secure.rs`** — "connect anywhere securely". **Encryption is free** from
   iroh (QUIC/TLS 1.3, endpoints authenticated by ed25519 key = no MITM); relays +
   discovery give NAT-traversing reach by identity. This module adds
   **authorization**: a 256-bit secret capability in a compact base32 ticket +
@@ -593,7 +593,7 @@ behind one interface, selected at runtime. *Adapter* is the inner role each
 strategy plays when it wraps an existing library (the text strategy adapts
 diamond-types). The `Kind` enum + factory is a small **Abstract Factory**.
 
-The trait (`sync::strategy::SyncStrategy`) is kept to the **minimal, reconcile-centric**
+The trait (`file_types::strategy::SyncStrategy`) is kept to the **minimal, reconcile-centric**
 contract the network layer truly needs — *advertise what you have*
 (`state_vector`), *answer "what are you missing"* (`delta_since`), *merge an
 opaque delta* (`merge`), plus an eager push path (`observe`/`push_delta`) for
@@ -610,7 +610,7 @@ misconfigured manifest fails loudly, never silently corrupts.
 
 ### 17.2 rsync (IMPLEMENTED)
 
-Classic rsync over opaque byte buffers (`sync::algo::rsync`):
+Classic rsync over opaque byte buffers (`file_types::binary::rsync`):
 - **signatures** — split content into fixed blocks (`BLOCK = 1024`); per full
   block a rolling **weak** checksum (adler-style, advances one byte at a time)
   + a strong **blake3** hash. Advertised as the `state_vector`.
@@ -635,7 +635,7 @@ retries. (Correct, occasionally one round slower.)
 ### 17.5 Backings — file vs. in-memory (coexist)
 
 A `SyncStrategy` only sees `&[u8]`; *where those bytes live* is a separate seam
-(`sync::backing::Backing`): `FileBacking` (mirror a path, today's behavior) or
+(`file_types::backing::Backing`): `FileBacking` (mirror a path, today's behavior) or
 `MemoryBacking` (hold bytes in RAM, never touch disk). The two coexist — chosen
 per run (`--memory`) and per glob by a manifest rule's `backing = "memory" |
 "file"` (the first matching rule wins, as for `algo`; absent, the run's mode).

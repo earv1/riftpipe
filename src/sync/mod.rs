@@ -1,9 +1,8 @@
-//! Sync: the algorithm-agnostic seam plus the concrete paths.
+//! Sync: the concrete sync paths over the algorithm-agnostic seam. The seam itself —
+//! the `SyncStrategy` adapter, the per-file-type algorithms behind it, and the
+//! file/memory backings (§17, §17.5) — lives in `crate::file_types`; the restricted
+//! board's persisted auth state (`auth_store`) lives in `crate::security`.
 //!
-//!   strategy  the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, §17)
-//!   algo      concrete algorithms behind it (text CRDT, rsync, wal, lww-record, image)
-//!   auth_store persisted trust log + epoch announces of a restricted board (.riftpipe-sync/<board>/auth.state)
-//!   backing   where a resource's bytes live: file vs. in-memory (§17.5)
 //!   control   live admin commands (revoke/grant) for a running mesh peer, via <dir>/.riftpipe-control
 //!   status    <dir>/.riftpipe-sync.json: a mesh session's neighbors, last peer, held edits
 //!   manifest  riftpipe.toml: glob -> algorithm (§17)
@@ -17,29 +16,25 @@
 //!   mirror    the file-mirror loop (text, single-shot)
 //!
 //! `pipe`/`mirror` are the original text-only paths;
-//! `strategy`/`algo`/`backing`/`manifest`/`workspace`/`folder` are folder-wide,
+//! `manifest`/`workspace`/`folder` (over `file_types::{strategy, backing}`) are folder-wide,
 //! per-resource, multi-algorithm sync (DESIGN.md §17). `folder`, `tree`, and
 //! `mesh` all speak ONE wire protocol — postcard-encoded `core::sync::SyncMsg`
 //! (browser-compatible): tree/mesh use the text/LWW dialect (plus the strategy-channel
 //! variants for `.png` tile images, v7), folder the strategy-channel dialect
 //! (`StratAdvert`/`StratDelta`).
 
-pub mod algo;
-pub mod auth_store;
-pub mod backing;
 pub mod control;
 pub mod folder;
 pub mod manifest;
 pub mod mesh;
 pub mod mirror;
 pub mod pipe;
-mod recovery;
+pub(crate) mod recovery;
 pub mod status;
-pub mod strategy;
 pub mod tree;
 pub mod workspace;
 
-use crate::crdt::text::EgWalkerText;
+use crate::file_types::text::EgWalkerText;
 use crate::net::{Link, Result};
 
 /// The shared sync driver used by BOTH mock and real transports: broadcast our

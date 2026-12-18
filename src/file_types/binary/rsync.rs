@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::sync::strategy::{Kind, SyncStrategy};
+use crate::file_types::strategy::{Kind, SyncStrategy};
 
 /// Fixed block size. Small enough to dedup fine-grained edits, large enough to
 /// keep signature overhead sane.

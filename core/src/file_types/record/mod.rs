@@ -7,7 +7,7 @@
 //! larger blake3-16 value hash. A deleted key becomes a tombstone field
 //! (`value: None`) so deletes propagate instead of resurrecting.
 //!
-//! Folder mode's `lww-record` strategy (`src/sync/algo/lww_record.rs`) and
+//! Folder mode's `lww-record` strategy (`src/file_types/record/lww_record.rs`) and
 //! the tree record channel (`is_record_path`, `SyncMsg::Record`) both sit on
 //! top of this module: one parser, one canonical form, one merge rule. They
 //! differ only in how a field's new version is minted (`observe`'s `next`

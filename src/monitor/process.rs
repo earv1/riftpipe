@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::sync::backing::MemoryRegistry;
+use crate::file_types::backing::MemoryRegistry;
 
 /// Short content fingerprint (first 16 bytes of blake3, hex).
 fn short_hash(bytes: &[u8]) -> String {
@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn reflects_the_memory_registry() {
-        use crate::sync::backing::Backing;
+        use crate::file_types::backing::Backing;
         let reg = MemoryRegistry::new();
         let mut a = reg.backing("doc");
         a.store(b"in memory bytes");

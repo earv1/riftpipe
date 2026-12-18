@@ -85,26 +85,30 @@ the [riftboard repo](https://github.com/earv1/riftboard). See `docs/architecture
 src/:
 - `net/`   — link (Link trait + mock + counters), transport (iroh), webrtc
   (data-plane + upgrade + browser signaling client), negotiate (capability
-  ladder), secure (ticket + auth)
-- `crdt/`  — re-export shim over `riftpipe_core::file_types::text` (eg-walker document,
-  diamond-types): diff-to-ops, delta encode/merge, version vectors
+  ladder)
+- `file_types/` — the per-file-type sync algorithms behind the Strategy seam
+  - `strategy` — the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, DESIGN §17)
+  - `backing` — where bytes live: FileBacking vs MemoryBacking + MemoryRegistry (§17.5)
+  - `text/` — the text CRDT adapter; re-exports `riftpipe_core::file_types::text`'s
+    `EgWalkerText` (eg-walker document, diamond-types): diff-to-ops, delta
+    encode/merge, version vectors
+  - `binary/` — rsync (block diff) and image (PNG tile merge over
+    `riftpipe_core::file_types::binary::image`)
+  - `record/` — lww_record (per-key LWW) and rows: rows-as-documents read helpers
+    behind `riftpipe query` (scan `<table>/<id>/row.toml`, decode with `[[table]]`
+    hints, filter/sort/limit)
+  - `wal/` — the WAL db adapter (core primitive: `riftpipe_core::file_types::wal`)
+- `security/` — auth_store (a restricted board's persisted trust log + epochs),
+  secrets (device master key — OS keychain / `secret-tool` / 0600 file — and
+  `rpsealed1:` secret-file sealing for `boards`-managed dirs), secure (ticket + auth)
 - `sync/`  — sync_full (the shared full-state driver), pipe (the `--pipe`
   protocol: event-driven session, reconciliation, reconnection), mirror
   (file-mirror loop), folder (multiplexed reconnecting folder session), tree
   (the riftpipe_core::sync file-tree driver — wire-compatible with browser peers),
   mesh (the iroh-gossip mesh driver — joins browser share links)
-  - `strategy` — the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, DESIGN §17)
-  - `algo/`  — concrete algorithms: text_crdt, rsync, wal (real; wal's core
-    primitive is `riftpipe_core::file_types::wal`), lww_record (per-key LWW), image (PNG
-    tile merge over `riftpipe_core::file_types::binary::image`)
-  - `backing` — where bytes live: FileBacking vs MemoryBacking + MemoryRegistry (§17.5)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
 - `boards/` — local board list (`~/.config/riftpipe/boards.toml`), `riftpipe-board.toml`
   name helper, and `riftpipe boards` CLI + `boards run` multi-board runner
-- `secrets` — device master key (OS keychain / `secret-tool` / 0600 file)
-  and `rpsealed1:` secret-file sealing for `boards`-managed dirs
-- `rows`   — rows-as-documents read helpers behind `riftpipe query` (scan
-  `<table>/<id>/row.toml`, decode with `[[table]]` hints, filter/sort/limit)
 - `monitor/` — metrics (one-line status to a file for tmux; connection-kind detection), process (the in-memory `process` sidecar: size+hash for all RAM resources, §17.6)
 - `app/`   — generic runnables: host (static dir hosting + SSE change events —
   `riftpipe serve`, also consumable as a library) and signal (WebSocket
@@ -257,7 +261,7 @@ kanban board uses in the browser.
   synced name). Native `riftpipe boards host|join|list|link|remove|run|status`
   manages `~/.config/riftpipe/boards.toml` (0600) and syncs every listed board
   in one `boards run` process (one OS thread and tokio runtime per board).
-  Secrets at rest are sealed with a device master key: native `src/secrets.rs`
+  Secrets at rest are sealed with a device master key: native `src/security/secrets.rs`
   (macOS Keychain / `secret-tool` / `<config>/keys/master`, `rpsealed1:`
   XChaCha20-Poly1305) and browser `web/src/secrets.rs` (`riftpipe-secrets`
   IndexedDB encrypted under a non-extractable WebCrypto AES-GCM key, holding

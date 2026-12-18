@@ -1,5 +1,5 @@
 //! Where a resource's bytes live (DESIGN.md §17.5). The sync algorithm
-//! ([`SyncStrategy`](crate::sync::strategy::SyncStrategy)) only ever sees `&[u8]` — it doesn't
+//! ([`SyncStrategy`](crate::file_types::strategy::SyncStrategy)) only ever sees `&[u8]` — it doesn't
 //! care whether those bytes are mirrored to a file on disk or held purely in
 //! RAM. That choice is this seam:
 //!

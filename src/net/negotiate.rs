@@ -47,7 +47,7 @@ impl Transport {
     }
 }
 
-/// What a peer can attempt + a tie-breaker. Postcard-encoded like [`crate::net::secure::Ticket`].
+/// What a peer can attempt + a tie-breaker. Postcard-encoded like [`crate::security::secure::Ticket`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Caps {
     pub proto_version: u16,
@@ -121,7 +121,7 @@ pub fn negotiate(local: &Caps, remote: &Caps) -> Outcome {
 }
 
 /// Exchange `CAPS` over the link and return the negotiated outcome. Send-then-recv,
-/// same shape as [`crate::net::secure::authenticate`] — `send` is buffered, so both
+/// same shape as [`crate::security::secure::authenticate`] — `send` is buffered, so both
 /// sides may send first without deadlock.
 pub async fn exchange_caps(link: &mut dyn Link, local: &Caps) -> Result<Outcome> {
     let bytes = postcard::to_allocvec(local).map_err(anyerr)?;

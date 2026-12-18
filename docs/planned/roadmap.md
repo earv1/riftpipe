@@ -216,7 +216,7 @@ sense to do it, not strict priority.
 
 6. **`wal-db` — append-only WAL replication** — *done through browser peers.*
    Core (`core/src/wal.rs`: frames + deterministic Kahn linearizer) plus the
-   real `Kind::WalDb` adapter (`src/sync/algo/wal.rs`): u32-LE postcard-framed
+   real `Kind::WalDb` adapter (`src/file_types/wal/mod.rs`): u32-LE postcard-framed
    frames on disk (torn-tail tolerant), push = frames-since-last-push,
    reconcile via watermarks, merge rematerializes the linearized log.
    **Tree dialect (`.wal`)** — the state-vs-view split: a `*.wal` path on the tree
@@ -824,7 +824,7 @@ over riftpipe's wasm file API). What remains:
 19. **`lww-record` strategy (resolve the sqlite orphan)** — *done.* Per-key LWW
     merge for `key = value` structural files (the kanban legacy `meta.toml` case, now `row.toml` rows — item 7:
     concurrent edits to *different* fields both survive; whole-file LWW loses
-    one). Shipped as `Kind::LwwRecord` / `algo/lww_record.rs`: `(version,
+    one). Shipped as `Kind::LwwRecord` / `file_types/record/lww_record.rs`: `(version,
     value-hash)` stamps per key (rsync's LWW convention), tombstoned deletes,
     canonical sorted rematerialization. The orphaned `algo/sqlite.rs` was
     **deleted** (and rusqlite dropped): its per-cell LWW *model* is absorbed by
@@ -934,7 +934,7 @@ over riftpipe's wasm file API). What remains:
     **sketch** per card — per-writer stroke logs `tickets/<id>/canvas/<writer>.md`
     (text CRDT, Lamport-ordered fold, erase/restore tombstones, session undo,
     live in-progress strokes, PNG export, save to the card as a tile-merged
-    attachment). Tests: `core::image`, `core::sync` image tests, `algo::image`,
+    attachment). Tests: `core::image`, `core::sync` image tests, `file_types::binary::image`,
     folder/tree image tests, `tests/folder_image.rs`, `canvas.test.ts`, the
     browser link test; e2e `run-sketch.sh`, `run-image-merge.sh`. Limits: PNG
     only (JPEG/WebP stay whole-file), no APNG, ancillary chunks dropped, size
@@ -951,7 +951,7 @@ over riftpipe's wasm file API). What remains:
       `~/boards/<slug>/`). `riftpipe boards run` syncs every listed board in one
       process (one OS thread and current-thread tokio runtime per board,
       reporting status to `boards-run.json`).
-    - **Native key store (`src/secrets.rs`):** a device master key stored in
+    - **Native key store (`src/security/secrets.rs`):** a device master key stored in
       macOS Keychain (`/usr/bin/security`), freedesktop Secret Service
       (`secret-tool` when a session bus is present), or an owner-only file
       `<config>/keys/master` (containers / headless; overridable via

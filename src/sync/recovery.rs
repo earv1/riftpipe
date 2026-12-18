@@ -63,11 +63,11 @@ thread_local! {
     pub(super) static PRIVATE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent(path)?;
     ensure_dir(dir)?;
-    let tmp = crate::secrets::unique_tmp_path(path);
-    crate::secrets::create_owner_only(&tmp, bytes)?;
+    let tmp = crate::security::secrets::unique_tmp_path(path);
+    crate::security::secrets::create_owner_only(&tmp, bytes)?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);

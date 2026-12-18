@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
-use riftpipe::crdt::text::EgWalkerText;
+use riftpipe::file_types::text::EgWalkerText;
 use riftpipe::net::negotiate::negotiate_link;
-use riftpipe::net::secure::{authenticate, Ticket};
+use riftpipe::security::secure::{authenticate, Ticket};
 use riftpipe::net::transport::{accept_link, bind_accept, bind_connect, connect_link, local_addr};
 use riftpipe::net::{anyerr, Counters};
 use riftpipe::sync::folder::run_folder_reconnecting;
@@ -167,7 +167,7 @@ fn discovery_config(opts: &Opts) -> Result<riftpipe::net::rendezvous::DiscoveryC
 /// `[[table]]` hints in `<dir>/riftpipe.toml`. Read-only. Parses `args[2..]` itself (`parse`
 /// would take flag values as positionals).
 fn query_cmd(args: &[String]) {
-    use riftpipe::rows::{run_query, scan, Query};
+    use riftpipe::file_types::record::rows::{run_query, scan, Query};
     use riftpipe::sync::manifest::TableSpec;
     fn usage() -> ! {
         eprintln!("usage: riftpipe query <dir> <table> [--where field=value]... [--sort field] [--desc] [--limit n]");
@@ -190,7 +190,7 @@ fn query_cmd(args: &[String]) {
         }
     }
     let [dir, table] = pos.as_slice() else { usage() };
-    if !riftpipe::rows::is_confined_dir(table) {
+    if !riftpipe::file_types::record::rows::is_confined_dir(table) {
         eprintln!("[riftpipe] query: table {table:?} must be a relative name inside <dir> (not absolute, no '..' or leading '.')");
         std::process::exit(2);
     }
@@ -1009,7 +1009,7 @@ async fn connect_accept(
 /// The `<dir>.ticket` sidecar for scripts: owner-only, sealed when `dir` holds the
 /// `secrets::MARKER_FILE` (a board `riftpipe boards` manages). Best effort: the path if written.
 fn write_ticket_sidecar(dir: &std::path::Path, ticket: &str) -> Option<std::path::PathBuf> {
-    use riftpipe::secrets::{is_sealed_dir, write_secret_file};
+    use riftpipe::security::secrets::{is_sealed_dir, write_secret_file};
     let path = std::path::PathBuf::from(format!("{}.ticket", dir.display()));
     match write_secret_file(&path, ticket.as_bytes(), is_sealed_dir(dir)) {
         Ok(()) => Some(path),
@@ -1060,7 +1060,7 @@ fn prepare_managed_board(
     entry: &riftpipe::boards::list::BoardEntry,
     list_seal_error: Option<&str>,
 ) -> Result<Option<String>, String> {
-    use riftpipe::secrets::{seal_dir, unseal, SEALED_PREFIX};
+    use riftpipe::security::secrets::{seal_dir, unseal, SEALED_PREFIX};
     std::fs::create_dir_all(&entry.dir)
         .and_then(|()| seal_dir(&entry.dir))
         .map_err(|e| format!("sealing its secrets in {}: {e}", entry.dir.display()))?;
@@ -1084,7 +1084,7 @@ fn prepare_managed_board(
 async fn boards_run(args: &[String]) {
     use riftpipe::boards::cmd::{seal_list_links, write_run_status, BoardRunState, RunStatus, RUN_LOCK_FILE, RUN_STATUS_FILE};
     use riftpipe::boards::list::{config_dir, list_path, BoardList};
-    use riftpipe::secrets::SEALED_PREFIX;
+    use riftpipe::security::secrets::SEALED_PREFIX;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;

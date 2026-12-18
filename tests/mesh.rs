@@ -866,7 +866,7 @@ fn restricted_cli_host_restart_resumes_and_keeps_a_live_revoke() {
     });
 
     let h = load_or_create_host(&d, false).unwrap();
-    let p = riftpipe::sync::auth_store::auth_path(&d, &h.board.topic());
+    let p = riftpipe::security::auth_store::auth_path(&d, &h.board.topic());
     assert!(p.is_file(), "the host persisted its trust log + epochs");
     #[cfg(unix)]
     {
@@ -913,9 +913,9 @@ fn restricted_cli_host_killed_before_its_mesh_loop_still_resumes() {
 
     let h = load_or_create_host(&d, false).unwrap();
     let board = h.board.topic();
-    let p = riftpipe::sync::auth_store::auth_path(&d, &board);
-    match riftpipe::sync::auth_store::load(&p, &board, &device_of(&d)) {
-        riftpipe::sync::auth_store::Loaded::Found(s) => {
+    let p = riftpipe::security::auth_store::auth_path(&d, &board);
+    match riftpipe::security::auth_store::load(&p, &board, &device_of(&d)) {
+        riftpipe::security::auth_store::Loaded::Found(s) => {
             assert_eq!((s.trust.len(), s.epochs.len()), (1, 0), "the genesis, saved before going online")
         }
         other => panic!("no auth state after the first run: {other:?}"),
@@ -939,7 +939,7 @@ fn restricted_cli_host_killed_before_its_mesh_loop_still_resumes() {
 /// relearns from the board, and overwrites the bad file with its next save.
 #[test]
 fn restricted_cli_joiner_restores_and_replaces_a_corrupt_state() {
-    use riftpipe::sync::auth_store::{auth_path, load, Loaded};
+    use riftpipe::security::auth_store::{auth_path, load, Loaded};
     use riftpipe_core::security::identity::DeviceKey;
 
     let (dh, dj) = (dir("rj-host"), dir("rj-joiner"));
@@ -2374,7 +2374,7 @@ async fn a_rejoining_native_joiner_reuses_its_endpoint_id() {
 /// `BoundGenesis` or legacy `Genesis`), even when a third peer hears B BEFORE the real creator A.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creator_bound_stray_claim_rejected_on_third_peer() {
-    use riftpipe::sync::auth_store::{auth_path, load, Loaded};
+    use riftpipe::security::auth_store::{auth_path, load, Loaded};
     use riftpipe::sync::tree::AuthRestore;
     use riftpipe_core::security::identity::{DeviceKey, Role};
     use riftpipe_core::sync::MeshMsg;
@@ -2479,7 +2479,7 @@ async fn creator_bound_stray_claim_rejected_on_third_peer() {
 /// both third peer C and open host A accept B as founder, and A restores B on restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creator_bound_delegated_claim_accepted_and_persisted_on_open_host() {
-    use riftpipe::sync::auth_store::{auth_path, load, Loaded};
+    use riftpipe::security::auth_store::{auth_path, load, Loaded};
     use riftpipe_core::security::identity::{ClaimDelegation, DeviceKey, TrustLog};
 
     let (da, db, dc) = (dir("cb-del-a"), dir("cb-del-b"), dir("cb-del-c"));

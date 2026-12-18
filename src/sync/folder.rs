@@ -1,5 +1,5 @@
 //! Folder mode (DESIGN.md §17) — multiplex many resources over one link, each
-//! driven by its own [`SyncStrategy`](crate::sync::strategy::SyncStrategy). This is the
+//! driven by its own [`SyncStrategy`](crate::file_types::strategy::SyncStrategy). This is the
 //! `--pipe` reconnecting session generalized from one document to a whole
 //! [`Workspace`]: same link plumbing, same reconnect loop, but every frame is
 //! tagged with a **resource id** (the relative path) and local changes are
@@ -10,7 +10,7 @@
 //! Folder mode speaks the ONE shared wire protocol — postcard-encoded
 //! [`riftpipe_core::sync::SyncMsg`], same as the tree/mesh drivers — via its
 //! **strategy channel**:
-//!   * `StratDelta`               — a patch to [`merge`](crate::sync::strategy::SyncStrategy::merge).
+//!   * `StratDelta`               — a patch to [`merge`](crate::file_types::strategy::SyncStrategy::merge).
 //!   * `StratAdvert reply: true`  — an advertisement that *expects a reply*
 //!     (sent on connect, on a local change, and on the heartbeat).
 //!   * `StratAdvert reply: false` — an advertisement *in reply* (no further
@@ -94,12 +94,12 @@ use tokio::time::{interval, MissedTickBehavior};
 
 use riftpipe_core::sync::{SyncMsg, PROTOCOL_VERSION};
 
-use crate::net::secure::authenticate;
+use crate::security::secure::authenticate;
 use crate::net::negotiate::negotiate_session_halves;
 use crate::net::transport::{accept_link, connect_link};
 use crate::net::{Counters, Result, Sink, Source};
 use crate::sync::pipe::{Role, SessionOutcome};
-use crate::sync::strategy::Kind;
+use crate::file_types::strategy::Kind;
 use crate::sync::workspace::{Hash, Tombstone, Workspace, DELETION_IDS_CAP, SEEN_CAP};
 
 /// Re-advertise cadence — and the liveness beat: every heartbeat starts with a

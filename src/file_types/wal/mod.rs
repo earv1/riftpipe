@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 use riftpipe_core::file_types::wal::{Frame, Replica};
 
-use crate::sync::strategy::{Kind, SyncStrategy};
+use crate::file_types::strategy::{Kind, SyncStrategy};
 
 /// Decode a length-prefixed frame log. Stops (without erroring) at a truncated
 /// or undecodable tail, so a torn local append never poisons the whole file.

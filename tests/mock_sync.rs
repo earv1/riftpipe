@@ -4,7 +4,7 @@
 
 use riftpipe::net::{mock_pair, MockNet};
 use riftpipe::sync::sync_full;
-use riftpipe::crdt::text::EgWalkerText;
+use riftpipe::file_types::text::EgWalkerText;
 
 fn doc(name: &str, text: &str) -> EgWalkerText {
     let mut d = EgWalkerText::new(name);
