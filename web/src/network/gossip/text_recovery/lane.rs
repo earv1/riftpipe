@@ -3,7 +3,7 @@
 use super::*;
 use crate::network::gossip::auth::Accepted;
 use crate::network::gossip::loop_driver::{
-    auth_catchup, dispatch_mesh_event, mark_claimed_if_due, neighbor_up_catchup,
+    auth_catchup, dispatch_mesh_event, mark_claimed_if_due, neighbor_up_catchup, notify_auth_change,
 };
 use crate::network::gossip::store::{hex32, update_trust_locked, TrustAction};
 use crate::storage::opfs;
@@ -13,6 +13,12 @@ use riftpipe_core::sync::outqueue::Scope;
 use riftpipe_core::sync::{HelloCmp, MeshMsg, SyncMsg};
 use std::rc::Rc;
 use wasm_bindgen::JsValue;
+
+#[derive(Default)]
+struct ProcessOutcome {
+    notify: Vec<Delivery>,
+    auth_changed: bool,
+}
 
 impl MeshText {
     pub(super) async fn apply_locked(
@@ -257,7 +263,7 @@ impl MeshText {
         incoming: Option<MeshMsg>,
         direct: Option<[u8; 32]>,
         publish: Publish,
-        notify: &mut Vec<Delivery>,
+        out: &mut ProcessOutcome,
     ) -> Result<(bool, Vec<DirectHello>), JsValue> {
         let (ok, mut acc) = match action {
             Some(action) => {
@@ -277,8 +283,9 @@ impl MeshText {
         if let Some(incoming) = incoming {
             acc.merge(self.au.borrow_mut().accept(incoming));
         }
+        out.auth_changed |= acc.auth_changed;
         let t = perf::start();
-        let applied = self.apply_locked(lock, acc, direct, notify).await;
+        let applied = self.apply_locked(lock, acc, direct, &mut out.notify).await;
         perf::measure("mesh:apply", t);
         let comparisons = match applied {
             Ok(cmp) => cmp,
@@ -308,9 +315,12 @@ impl MeshText {
     }
 
     /// After a lock hold that processed requests: claim, deliver, and tell sibling tabs.
-    fn after_processed(&self, notify: Vec<Delivery>, changed: bool) {
+    fn after_processed(&self, notify: Vec<Delivery>, changed: bool, auth_changed: bool) {
         mark_claimed_if_due(&self.au, self.topic);
         self.notify(notify);
+        if auth_changed && self.session.strong_count() > 0 {
+            notify_auth_change();
+        }
         if changed {
             recovery::wake_siblings(self.topic);
         }
@@ -325,19 +335,19 @@ impl MeshText {
     ) -> Result<(bool, Vec<DirectHello>), JsValue> {
         let called = perf::start();
         let this = self.clone();
-        let (processed, notify, changed) = with_recovery_lock(self.topic, move |lock| async move {
+        let (processed, out, changed) = with_recovery_lock(self.topic, move |lock| async move {
             perf::measure("mesh:lock-wait", called);
-            let mut notify = Vec::new();
+            let mut out = ProcessOutcome::default();
             let prev = this.sy.borrow().generation();
             let processed = this
-                .process_locked(&lock, Some(action), incoming, direct, publish, &mut notify)
+                .process_locked(&lock, Some(action), incoming, direct, publish, &mut out)
                 .await?;
             let changed = this.sy.borrow().generation() != prev;
-            Ok((processed, notify, changed))
+            Ok((processed, out, changed))
         })
         .await?;
         perf::measure("mesh:process", called);
-        self.after_processed(notify, changed);
+        self.after_processed(out.notify, changed, out.auth_changed);
         Ok(processed)
     }
 
@@ -356,7 +366,7 @@ impl MeshText {
         let result = with_recovery_lock(self.topic, move |lock| async move {
             perf::measure("mesh:lock-wait", called);
             let held = js_sys::Date::now() as u64;
-            let mut notify = Vec::new();
+            let mut out = ProcessOutcome::default();
             let prev = this.sy.borrow().generation();
             let mut results = Vec::with_capacity(requests.len());
             let mut refreshed = false;
@@ -367,7 +377,14 @@ impl MeshText {
                     action => Some(action),
                 };
                 let processed = this
-                    .process_locked(&lock, action, request.incoming, request.direct, request.publish, &mut notify)
+                    .process_locked(
+                        &lock,
+                        action,
+                        request.incoming,
+                        request.direct,
+                        request.publish,
+                        &mut out,
+                    )
                     .await;
                 refreshed |= processed.is_ok();
                 results.push(processed.map(|(_, comparisons)| comparisons).map_err(|e| warn(&e)));
@@ -378,13 +395,13 @@ impl MeshText {
                 }
             }
             let changed = this.sy.borrow().generation() != prev;
-            Ok((results, requests.collect::<Vec<_>>(), notify, changed))
+            Ok((results, requests.collect::<Vec<_>>(), out, changed))
         })
         .await;
         perf::measure("mesh:process-batch", called);
         match result {
-            Ok((results, rest, notify, changed)) => {
-                self.after_processed(notify, changed);
+            Ok((results, rest, out, changed)) => {
+                self.after_processed(out.notify, changed, out.auth_changed);
                 (results, rest)
             }
             Err(e) => {
@@ -424,7 +441,7 @@ impl MeshText {
         let result = with_recovery_lock(self.topic, move |lock| async move {
             perf::measure("mesh:retry-lock-wait", called);
             if this.session.strong_count() == 0 {
-                return Ok((Vec::new(), false, true, true));
+                return Ok((Vec::new(), false, true, true, false));
             }
             if retry_fails(&this.topic) {
                 return Err(JsValue::from_str("retry failed (test)"));
@@ -439,6 +456,7 @@ impl MeshText {
                 &this.session,
             )
             .await?;
+            let auth_changed = acc.auth_changed;
             if let Err(e) = opfs::clear_recovery_record_temps(&this.topic).await {
                 warn(&e);
             }
@@ -476,14 +494,17 @@ impl MeshText {
                 Some(inventory) => hello_names_any(inventory, &remaining),
                 None => !remaining.is_empty(),
             };
-            Ok((notify, released || this.sy.borrow().generation() != prev, held, !remaining.is_empty()))
+            Ok((notify, released || this.sy.borrow().generation() != prev, held, !remaining.is_empty(), auth_changed))
         })
         .await;
         match result {
-            Ok((notify, changed, held, any_held)) => {
+            Ok((notify, changed, held, any_held, auth_changed)) => {
                 self.work.borrow_mut().note_retry_outcome(any_held);
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
+                if auth_changed && self.session.strong_count() > 0 {
+                    notify_auth_change();
+                }
                 if !held && !self.caught_up() && (changed || self.catch_up_held()) {
                     let inventory = self.catch_up_hello.borrow().clone();
                     if let Some(inventory) = inventory {

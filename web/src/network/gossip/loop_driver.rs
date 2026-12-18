@@ -369,8 +369,22 @@ pub(super) fn dispatch_mesh_event(event: &str, detail: &str) {
     }
 }
 
+/// Notify the page that auth, membership, or pending-request state reported by
+/// `authState()`, `boardMembers()`, or `pendingRequests()` changed (the
+/// `riftpipe:auth` counterpart to `riftpipe:invite`). Must only be called with
+/// no `GOSSIP` or `Auth` `RefCell` borrows held so listeners can read auth state
+/// synchronously.
+pub(super) fn notify_auth_change() {
+    if let Some(w) = web_sys::window() {
+        if let Ok(ev) = web_sys::Event::new("riftpipe:auth") {
+            let _ = w.dispatch_event(&ev);
+        }
+    }
+}
+
 pub(super) fn dispatch_auth_change(topic: &[u8; 32]) {
     dispatch_mesh_event("riftpipe:auth-change", &hex32(topic));
+    notify_auth_change();
 }
 
 impl GossipTreeSync {
@@ -662,7 +676,8 @@ impl GossipTreeSync {
                                     publish(&mut lane_results, Publish::AuthComplete);
                                 }
                                 MeshEffect::ClaimDelegation(d) => {
-                                    if ask_au.borrow_mut().ingest_gossip_delegation(d) {
+                                    let accepted = ask_au.borrow_mut().ingest_gossip_delegation(d);
+                                    if accepted {
                                         dispatch_auth_change(&topic);
                                     }
                                 }

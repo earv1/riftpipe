@@ -5,8 +5,8 @@ use super::auth::{
     SAVE_REVOKE_ERROR,
 };
 use super::loop_driver::{
-    dispatch_auth_change, dispatch_mesh_event, status_json, Out, StorageListener, WindowListener,
-    IDLE_STATUS,
+    dispatch_auth_change, dispatch_mesh_event, notify_auth_change, status_json, Out,
+    StorageListener, WindowListener, IDLE_STATUS,
 };
 use super::node::Node;
 use super::store::{hex32, persist_delegation, LateLease, TrustAction};
@@ -348,6 +348,7 @@ thread_local! {
 /// Install the active gossip sync (replacing any prior one).
 pub(crate) fn set_active(bs: GossipTreeSync) {
     GOSSIP.with(|c| *c.borrow_mut() = Some(bs));
+    notify_auth_change();
 }
 
 /// Tear down the active sync: its receive task stops and the topic is left. The
@@ -359,6 +360,7 @@ pub(crate) fn clear_active() {
         old.text.set_catch_up_held(false);
         drop(old);
         dispatch_mesh_event("riftpipe:mesh-status", IDLE_STATUS);
+        notify_auth_change();
     }
 }
 
@@ -536,7 +538,11 @@ pub(crate) fn active_members() -> String {
 
 /// Ask for write access on the active (locked) board.
 pub(crate) fn active_request_access(name: &str) -> bool {
-    GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.request_access(name)).unwrap_or(false))
+    let ok = GOSSIP.with(|c| c.borrow().as_ref().map(|bs| bs.request_access(name)).unwrap_or(false));
+    if ok {
+        notify_auth_change();
+    }
+    ok
 }
 
 /// May `device` (`None` = this device) answer invite requests on board `topic`
@@ -639,16 +645,19 @@ pub fn accept_claim_delegation(token: String) -> Result<bool, JsValue> {
         let mut a = bs.auth.borrow_mut();
         let creator = a.binding().creator?;
         if !a.locked() && d.delegate == a.my_id() && d.verify(&a.topic(), &creator) {
+            let changed = a.delegation().is_none();
             let topic = a.topic();
             persist_delegation(&topic, &d);
             a.set_delegation(Some(d));
-            Some(topic)
+            Some((topic, changed))
         } else {
             None
         }
     });
-    if let Some(topic) = accepted {
-        dispatch_auth_change(&topic);
+    if let Some((topic, changed)) = accepted {
+        if changed {
+            dispatch_auth_change(&topic);
+        }
         Ok(true)
     } else {
         Ok(false)

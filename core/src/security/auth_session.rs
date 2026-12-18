@@ -213,7 +213,7 @@ struct AuthViewKey {
     requests_hash: [u8; 32],
     inbox_overflow: bool,
     has_delegation: bool,
-    my_request_safety: Option<String>,
+    my_request: Option<(String, String)>,
 }
 
 /// Unified sans-I/O board authorization session.
@@ -294,6 +294,8 @@ impl AuthSession {
         let mut req_hasher = blake3::Hasher::new();
         for r in &self.requests {
             req_hasher.update(&r.request.device_id);
+            req_hasher.update(&(r.request.name.len() as u32).to_le_bytes());
+            req_hasher.update(r.request.name.as_bytes());
             req_hasher.update(r.safety.as_bytes());
         }
         AuthViewKey {
@@ -307,7 +309,7 @@ impl AuthSession {
             requests_hash: *req_hasher.finalize().as_bytes(),
             inbox_overflow: self.inbox_overflow,
             has_delegation: self.delegation.is_some(),
-            my_request_safety: self.my_request.as_ref().map(JoinRequest::safety_code),
+            my_request: self.my_request.as_ref().map(|r| (r.name.clone(), r.safety_code())),
         }
     }
 
@@ -2057,5 +2059,59 @@ mod tests {
         assert!(fx_claim.cleared_delegation);
         assert!(sess.delegation().is_none());
         assert_eq!(sess.founder(), Some(delegate.id()));
+    }
+
+    #[test]
+    fn auth_changed_tracks_trust_epoch_requests_and_ignores_noops() {
+        let b = board();
+        let mut owner = AuthSession::with_identity(key(1), b, AuthConfig::browser());
+        let mut peer = AuthSession::with_identity(key(2), b, AuthConfig::browser());
+
+        // Unrelated sync on an unlocked board does not set auth_changed.
+        assert!(!owner.accept(MeshMsg::Sync(sample_sync()), 100).auth_changed);
+
+        // Claim sets auth_changed; installing the same authoritative trust is a no-op.
+        let fx_claim = owner.claim(None).expect("owner claims");
+        assert!(fx_claim.auth_changed);
+        let entries = owner.trust_entries().to_vec();
+        let epochs = owner.epoch_announces().to_vec();
+        assert!(!owner.install_authoritative_trust(&entries, epochs.clone(), false).auth_changed);
+
+        // Peer installing authoritative genesis sets auth_changed; repeating it is a no-op.
+        assert!(peer.install_authoritative_trust(&entries, vec![], false).auth_changed);
+        assert!(!peer.install_authoritative_trust(&entries, vec![], false).auth_changed);
+
+        // Peer requests access (auth_changed); owner receives request (auth_changed).
+        let fx_ask = peer.request_access("Bob", 200).expect("peer requests");
+        assert!(fx_ask.auth_changed);
+        let req1 = match fx_ask.send.into_iter().next().unwrap().1 {
+            MeshMsg::Request(r) => r,
+            _ => panic!("expected request"),
+        };
+        assert!(owner.accept(MeshMsg::Request(req1.clone()), 201).auth_changed);
+        // Duplicate identical request is a no-op.
+        assert!(!owner.accept(MeshMsg::Request(req1), 202).auth_changed);
+        // Re-signed request with a new display name sets auth_changed.
+        let fx_ask2 = peer.request_access("Bobby", 203).expect("peer re-requests");
+        assert!(fx_ask2.auth_changed);
+        let req2 = fx_ask2.send.into_iter().next().unwrap().1;
+        assert!(owner.accept(req2, 204).auth_changed);
+        // Unrelated content on a locked board is a no-op.
+        assert!(!owner.accept(MeshMsg::Sync(sample_sync()), 205).auth_changed);
+
+        // Owner grants peer -> auth_changed on both; wrapped epoch -> auth_changed on peer; duplicate epoch -> no-op.
+        let fx_grant = owner.grant(key(2).id(), Role::Member, nonce(50)).expect("grant");
+        assert!(fx_grant.auth_changed);
+        let grant_entries = owner.trust_entries().to_vec();
+        let grant_epochs = owner.epoch_announces().to_vec();
+        assert!(peer.install_authoritative_trust(&grant_entries, vec![], false).auth_changed);
+        assert!(!peer.can_read());
+        assert!(peer.install_authoritative_trust(&grant_entries, grant_epochs.clone(), false).auth_changed);
+        assert!(peer.can_read());
+        assert!(!peer.install_authoritative_trust(&grant_entries, grant_epochs, false).auth_changed);
+
+        // InboxOverflow transitions false -> true once, then no-op.
+        assert!(peer.accept(sign_inbox_overflow(&key(1), &b.topic), 300).auth_changed);
+        assert!(!peer.accept(sign_inbox_overflow(&key(1), &b.topic), 301).auth_changed);
     }
 }
