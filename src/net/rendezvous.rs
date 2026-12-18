@@ -20,7 +20,7 @@
 //! started on a blocking thread so a slow bootstrap never stalls the mesh.
 //! Direct DHT is best-effort: keep using the relays while retrying sparse puts.
 
-use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,9 +34,10 @@ use tokio::time::{interval, MissedTickBehavior};
 use riftpipe_core::security::crypto::BoardSecret;
 pub use riftpipe_core::network::rendezvous::DiscoveryMode;
 use riftpipe_core::network::rendezvous::{
-    bep44_signable, fingerprint, open_txt_for, publish_seq_us, relays_or_default, seal_txt_for, signing_seed_for,
-    Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS,
-    TXT_NAME, VERIFY_DELAY_MS,
+    bep44_signable, merge_resolved_txt, open_txt_for, prepare_publish_txt, publish_seq_us, relays_or_default,
+    signing_seed_for, Entry, LocalAddr, LookupPurpose, PublishFailure, PublishPutOutcome, PublishSettled, Record,
+    RendezvousConfig, RendezvousEffect, RendezvousMachine, ResolvedRecord, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN,
+    RECORD_TTL_S, TICK_MS, TXT_NAME,
 };
 
 use super::dht::DirectDht;
@@ -205,25 +206,21 @@ pub fn relay_backends(ep: &Endpoint, urls: &[String]) -> Vec<Backend> {
 /// The union of the fresh entries ([`Record::retain_fresh`]) in every backend's
 /// record, plus the newest packet timestamp (µs) seen under the board key —
 /// sealed by us or not — which the next publish must beat.
-async fn resolve_with_seq_for(backends: &[Backend], board: &BoardSecret) -> (Record, Option<u64>) {
+async fn resolve_with_seq_for(backends: &[Backend], board: &BoardSecret) -> ResolvedRecord {
     let key = board_key_for(board).public();
     let now = now_ms();
-    let mut rec = Record::default();
-    let mut newest: Option<u64> = None;
+    let mut raw = Vec::new();
     for b in backends {
-        let Some(p) = b.get(key).await else { continue };
-        newest = newest.max(Some(p.timestamp().as_micros()));
-        if let Some(mut r) = open_packet_for(board, &p) {
-            r.retain_fresh(now);
-            rec.union(r);
+        if let Some(p) = b.get(key).await {
+            raw.push((p.timestamp().as_micros(), p.txt_records(TXT_NAME)));
         }
     }
-    (rec, newest)
+    merge_resolved_txt(board, raw.iter().map(|(ts, txt)| (*ts, txt.as_slice())), now)
 }
 
 /// The union of the fresh entries in every backend's record for `board` (empty if none has one).
 pub async fn resolve_once_for(backends: &[Backend], board: &BoardSecret) -> Record {
-    resolve_with_seq_for(backends, board).await.0
+    resolve_with_seq_for(backends, board).await.record
 }
 
 /// Legacy v1 wrapper around [`resolve_once_for`].
@@ -270,15 +267,20 @@ pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &Endpoint
 struct PublishOutcome {
     accepted: usize,
     listed: usize,
+    #[cfg(test)]
     retry_dht: bool,
 }
 
-async fn publish_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<PublishOutcome> {
-    let (mut rec, newest) = resolve_with_seq_for(backends, board).await;
-    let now = now_ms();
-    rec.upsert(entry_of(me, now), now);
-    let txt = seal_txt_for(board, &rec).map_err(anyerr)?;
-    let packet = sign_record_for(board, &txt, newest)?;
+async fn put_txt_for(
+    backends: &[Backend],
+    board: &BoardSecret,
+    txt: &[String],
+    newest_seen_us: Option<u64>,
+) -> PublishPutOutcome {
+    let packet = match sign_record_for(board, txt, newest_seen_us) {
+        Ok(p) => p,
+        Err(e) => return PublishPutOutcome::Failed(e.to_string()),
+    };
     let mut accepted = 0;
     let mut last_err = None;
     let mut retry_dht = false;
@@ -295,25 +297,150 @@ async fn publish_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAdd
         }
     }
     if accepted == 0 {
-        return Err(last_err.unwrap_or_else(|| anyerr("no backends")));
+        return PublishPutOutcome::Failed(
+            last_err.map(|e| e.to_string()).unwrap_or_else(|| "no backends".to_string()),
+        );
     }
-    Ok(PublishOutcome { accepted, listed: rec.entries.len(), retry_dht })
+    PublishPutOutcome::Accepted { accepted, retry_dht }
 }
 
+async fn publish_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<PublishOutcome> {
+    let resolved = resolve_with_seq_for(backends, board).await;
+    let now = now_ms();
+    let prepared = prepare_publish_txt(board, resolved, entry_of(me, now), now).map_err(anyerr)?;
+    match put_txt_for(backends, board, &prepared.txt, prepared.newest_seen_us).await {
+        PublishPutOutcome::Accepted { accepted, retry_dht } => {
+            let _ = retry_dht;
+            Ok(PublishOutcome {
+                accepted,
+                listed: prepared.listed,
+                #[cfg(test)]
+                retry_dht,
+            })
+        }
+        PublishPutOutcome::Failed(err) => Err(anyerr(err)),
+    }
+}
+
+#[cfg(test)]
 async fn publish_and_verify_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<PublishOutcome> {
     let out = publish_for(backends, board, me).await?;
-    tokio::time::sleep(Duration::from_millis(VERIFY_DELAY_MS)).await;
+    tokio::time::sleep(Duration::from_millis(riftpipe_core::network::rendezvous::VERIFY_DELAY_MS)).await;
     let rec = resolve_once_for(backends, board).await;
-    if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
+    if !rec.contains(me.id.as_bytes()) {
         return Err(anyerr("clobbered by a concurrent publish"));
     }
     Ok(out)
 }
 
-fn schedule_publish_result(sched: &mut PublishSchedule, now: u64, fp: Option<u64>, result: &Result<PublishOutcome>) {
+#[cfg(test)]
+fn schedule_publish_result(
+    sched: &mut riftpipe_core::network::rendezvous::PublishSchedule,
+    now: u64,
+    fp: Option<u64>,
+    result: &Result<PublishOutcome>,
+) {
     match result {
         Ok(out) if out.retry_dht => sched.on_partial_success(now, fp),
         _ => sched.on_result(now, fp, result.is_ok()),
+    }
+}
+
+fn local_addr_of(addr: &EndpointAddr) -> Option<LocalAddr> {
+    (!addr.addrs.is_empty()).then(|| LocalAddr {
+        addr: encode_addrs(addr.addrs.iter()),
+        has_relay: addr.addrs.iter().any(TransportAddr::is_relay),
+    })
+}
+
+async fn drive_effects(
+    machine: &mut RendezvousMachine,
+    initial: Vec<RendezvousEffect>,
+    backends: &[Backend],
+    lookup: &MeshAddressLookup,
+    sender: &GossipSender,
+    relay_updates: &mut Option<Box<dyn Send>>,
+) {
+    let mut queue = VecDeque::from(initial);
+    while let Some(effect) = queue.pop_front() {
+        match effect {
+            RendezvousEffect::LookupTxt { purpose } => {
+                let resolved = resolve_with_seq_for(backends, machine.board()).await;
+                let next = match purpose {
+                    LookupPurpose::Resolve => machine.on_resolve_complete(
+                        resolved,
+                        |e| addr_of(e).map(|a| a.relay_urls().next().is_some()),
+                        now_ms(),
+                    ),
+                    LookupPurpose::PrePublish => machine.on_pre_publish_lookup_complete(resolved, now_ms()),
+                    LookupPurpose::VerifyPublish => machine.on_verify_lookup_complete(resolved, now_ms()),
+                };
+                queue.extend(next);
+            }
+            RendezvousEffect::PublishTxt { txt, newest_seen_us, .. } => {
+                let outcome = put_txt_for(backends, machine.board(), &txt, newest_seen_us).await;
+                queue.extend(machine.on_publish_put_complete(outcome, now_ms()));
+            }
+            RendezvousEffect::ScheduleTick { delay_ms } => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                queue.extend(machine.on_scheduled_tick(now_ms()));
+            }
+            RendezvousEffect::SetRelayUpdates(active) => {
+                if active {
+                    relay_updates.get_or_insert_with(|| Box::new(lookup.start_relay_updates()));
+                } else {
+                    *relay_updates = None;
+                }
+            }
+            RendezvousEffect::SeedPeers(entries) => {
+                let ids: Vec<_> = entries
+                    .iter()
+                    .filter_map(addr_of)
+                    .map(|addr| {
+                        let id = addr.id;
+                        lookup.add_endpoint_addr(addr);
+                        id
+                    })
+                    .collect();
+                // Deliver any relay from the final resolve before ending the phase.
+                if matches!(queue.front(), Some(RendezvousEffect::SetRelayUpdates(false))) {
+                    queue.pop_front();
+                    *relay_updates = None;
+                }
+                if !ids.is_empty() {
+                    eprintln!("[rendezvous] found {} peer(s) in the board record", ids.len());
+                    if let Err(e) = sender.join_peers(ids).await {
+                        eprintln!("[rendezvous] join_peers failed: {e}");
+                    }
+                }
+            }
+            RendezvousEffect::PublishSettled(settled) => match settled {
+                PublishSettled::Ok { accepted, listed, retry_dht, retry_in_ms, should_log } => {
+                    if retry_dht {
+                        eprintln!(
+                            "[rendezvous] BitTorrent DHT publish not sufficiently replicated — retrying in {}s",
+                            retry_in_ms / 1000
+                        );
+                    }
+                    if should_log {
+                        eprintln!(
+                            "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{} backend(s)",
+                            backends.len()
+                        );
+                    }
+                }
+                PublishSettled::Failed { reason, retry_in_ms, should_log } => {
+                    if should_log {
+                        let msg = match reason {
+                            PublishFailure::RecordTooLarge => "record too large".to_string(),
+                            PublishFailure::Transport(e) => e,
+                            PublishFailure::Clobbered => "clobbered by a concurrent publish".to_string(),
+                        };
+                        eprintln!("[rendezvous] publish failed: {msg} — retrying in {}s", retry_in_ms / 1000);
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -382,7 +509,8 @@ impl Rendezvous {
         mut backends: Vec<Backend>,
         start_dht: bool,
     ) -> Rendezvous {
-        let mut relay_updates = (!backends.is_empty()).then(|| lookup.start_relay_updates());
+        let mut relay_updates: Option<Box<dyn Send>> =
+            (!backends.is_empty()).then(|| Box::new(lookup.start_relay_updates()) as Box<dyn Send>);
         let (want, mut want_rx) = unbounded_channel::<()>();
         let _ = want.send(());
         let rewant = want.clone();
@@ -402,10 +530,11 @@ impl Rendezvous {
         });
         let task = tokio::spawn(async move {
             let me = endpoint.id();
-            let mut sched = PublishSchedule::new(now_ms(), rand::random::<u64>()).with_retry_jitter();
-            let mut gate = ResolveGate::new();
-            let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
-            let mut last: Option<(bool, usize)> = None;
+            let mut machine = RendezvousMachine::new(
+                RendezvousConfig::native_board(board, *me.as_bytes()),
+                now_ms(),
+                rand::random::<u64>(),
+            );
             let mut tick = interval(Duration::from_millis(TICK_MS));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
@@ -420,42 +549,18 @@ impl Rendezvous {
                         }
                         while want_rx.try_recv().is_ok() {}
                         // Nothing to ask yet (the DHT is still starting): it re-wants when up.
-                        if backends.is_empty() || !gate.allow(now_ms()) {
+                        if backends.is_empty() {
                             continue;
                         }
-                        let rec = resolve_once_for(&backends, &board).await;
-                        let addrs: Vec<_> = rec.entries.iter()
-                            .filter(|e| e.id != *me.as_bytes())
-                            .filter_map(addr_of)
-                            .collect();
-                        let new = addrs.iter().filter(|addr| known.insert(*addr.id.as_bytes())).count();
-                        gate.on_found(now_ms(), new);
-                        gate.on_record_dialable(addrs.iter().any(|addr| addr.relay_urls().next().is_some()));
-                        if gate.has_quick_retry() {
-                            relay_updates.get_or_insert_with(|| lookup.start_relay_updates());
-                        }
-                        let ids: Vec<_> = addrs.into_iter().map(|addr| {
-                            let id = addr.id;
-                            lookup.add_endpoint_addr(addr);
-                            id
-                        }).collect();
-                        // Deliver any relay from the final resolve before ending the phase.
-                        if !gate.has_quick_retry() {
-                            relay_updates = None;
-                        }
-                        if !ids.is_empty() {
-                            eprintln!("[rendezvous] found {} peer(s) in the board record", ids.len());
-                            if let Err(e) = sender.join_peers(ids).await {
-                                eprintln!("[rendezvous] join_peers failed: {e}");
-                            }
-                        }
+                        let fx = machine.on_want_peers(now_ms());
+                        drive_effects(&mut machine, fx, &backends, &lookup, &sender, &mut relay_updates).await;
                     }
                     dht = async { dht_start.as_mut().expect("guarded").await }, if dht_start.is_some() => {
                         dht_start = None;
                         match dht {
                             Some(dht) => {
                                 if backends.is_empty() {
-                                    relay_updates = Some(lookup.start_relay_updates());
+                                    relay_updates = Some(Box::new(lookup.start_relay_updates()));
                                 }
                                 backends.push(Backend::Dht(dht));
                                 eprintln!("[rendezvous] BitTorrent DHT ready (client-only)");
@@ -474,44 +579,8 @@ impl Rendezvous {
                         if backends.is_empty() {
                             continue;
                         }
-                        if gate.retry_due(now_ms()) {
-                            let _ = rewant.send(());
-                        }
-                        let addr = endpoint.addr();
-                        sched.on_relay(now_ms(), addr.addrs.iter().any(TransportAddr::is_relay));
-                        let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
-                        if !sched.due(now_ms(), fp) {
-                            continue;
-                        }
-                        let result = publish_and_verify_for(&backends, &board, &addr).await;
-                        let now = now_ms();
-                        schedule_publish_result(&mut sched, now, fp, &result);
-                        match result {
-                            Ok(PublishOutcome { accepted, listed, retry_dht }) => {
-                                if retry_dht {
-                                    eprintln!(
-                                        "[rendezvous] BitTorrent DHT publish not sufficiently replicated — retrying in {}s",
-                                        sched.retry_in_ms(now) / 1000
-                                    );
-                                }
-                                if last != Some((true, listed)) {
-                                    eprintln!(
-                                        "[rendezvous] published board record ({listed} peer(s) listed) to {accepted}/{} backend(s)",
-                                        backends.len()
-                                    );
-                                }
-                                last = Some((true, listed));
-                            }
-                            Err(e) => {
-                                if !matches!(last, Some((false, _))) {
-                                    eprintln!(
-                                        "[rendezvous] publish failed: {e} — retrying in {}s",
-                                        sched.retry_in_ms(now) / 1000
-                                    );
-                                }
-                                last = Some((false, 0));
-                            }
-                        }
+                        let fx = machine.on_tick(now_ms(), local_addr_of(&endpoint.addr()));
+                        drive_effects(&mut machine, fx, &backends, &lookup, &sender, &mut relay_updates).await;
                     }
                 }
             }
@@ -534,8 +603,10 @@ mod tests {
     use futures_util::{FutureExt, StreamExt};
     use iroh::address_lookup::AddressLookup;
     use iroh::endpoint::presets;
-    use riftpipe_core::network::rendezvous::{ENTRY_MAX_AGE_MS, PUBLISH_EVERY_MS, PUBLISH_MIN_GAP_MS, PUBLISH_RETRY_MIN_MS};
-    use riftpipe_core::network::rendezvous::seal_txt;
+    use riftpipe_core::network::rendezvous::{
+        seal_txt, PublishSchedule, ENTRY_MAX_AGE_MS, PUBLISH_EVERY_MS, PUBLISH_MIN_GAP_MS, PUBLISH_RETRY_MIN_MS,
+        VERIFY_DELAY_MS,
+    };
     use tokio::{net::UdpSocket, task::JoinSet};
 
     use crate::net::pkarr_relay::LocalPkarrRelay;
