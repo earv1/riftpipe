@@ -1,23 +1,18 @@
 //! File types riftpipe syncs, each behind the [`SyncStrategy`](strategy::SyncStrategy)
-//! adapter (DESIGN.md §17). The manifest decides which one a given resource gets.
+//! adapter (DESIGN.md §17). Pure strategy implementations, manifest matching, and
+//! row parsing live in [`riftpipe_core::file_types`]; this module re-exports them
+//! and adds OS/CLI adapters:
 //!
-//!   strategy    the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, §17)
+//!   strategy    re-exports `SyncStrategy` + `Kind`, plus native CLI `build`
 //!   backing     where a resource's bytes live: file vs. in-memory (§17.5)
-//!   text        eg-walker text CRDT (diamond-types)         — IMPLEMENTED
-//!               (adapter over riftpipe_core::file_types::text; re-exports `EgWalkerText`)
+//!   text        re-exports `EgWalkerText` + `TextCrdtSyncer` from `riftpipe-core`
 //!   binary/
-//!     rsync     rolling-checksum block diff for files       — IMPLEMENTED
-//!     image     per-tile LWW PNG tile merge                 — IMPLEMENTED
-//!               (adapter over the riftpipe_core::file_types::binary::image primitive)
+//!     rsync     re-exports rsync block diff + `RsyncSyncer` from `riftpipe-core`
+//!     image     thin stderr-warning wrapper over `riftpipe-core`'s `ImageSyncer`
 //!   record/
-//!     lww_record per-key LWW for `key = value` files        — IMPLEMENTED
-//!               (absorbs the model of the former `sqlite.rs` per-cell LWW
-//!               engine; that orphaned module was deleted — see lww_record docs)
-//!     rows      rows-as-documents read helpers (`riftpipe query`): scan
-//!               `<table>/<id>/row.toml`, decode with `[[table]]` hints
-//!   wal         append-only write-ahead-log db replication  — IMPLEMENTED
-//!               (adapter over the riftpipe_core::file_types::wal primitive)
-
+//!     lww_record re-exports `LwwRecordSyncer` from `riftpipe-core`
+//!     rows      thin `std::fs` `scan` + JSON adapter over `riftpipe-core`'s pure `rows`
+//!   wal         re-exports `WalDbSyncer` from `riftpipe-core`
 pub mod backing;
 pub mod binary;
 pub mod record;

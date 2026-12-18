@@ -139,7 +139,7 @@ fn load_manifest(opts: &Opts, dir: &str) -> riftpipe::net::Result<Manifest> {
         .clone()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(dir).join("riftpipe.toml"));
-    Manifest::load_or_default(&path).map_err(anyerr)
+    riftpipe::sync::manifest::load_or_default(&path).map_err(anyerr)
 }
 
 /// `connect`'s discovery settings from `--discovery` / `--pkarr-relay`.
@@ -195,7 +195,7 @@ fn query_cmd(args: &[String]) {
         std::process::exit(2);
     }
     let root = std::path::Path::new(dir);
-    let manifest = Manifest::load_or_default(&root.join("riftpipe.toml")).unwrap_or_else(|e| {
+    let manifest = riftpipe::sync::manifest::load_or_default(&root.join("riftpipe.toml")).unwrap_or_else(|e| {
         eprintln!("[riftpipe] query: {e}");
         std::process::exit(1);
     });

@@ -566,6 +566,276 @@ struct LateCell {
     keep: bool,
 }
 
+/// Text CRDT strategy adapter onto [`EgWalkerText`].
+///
+/// The mapping is 1:1 with `sync::pipe`/`sync::mirror`:
+///   observe      -> diff a new local snapshot into the CRDT (§3 diff-to-ops)
+///   push_delta   -> encode ops since the watermark, advance it
+///   state_vector -> the portable `(agent, seq)` version vector (JSON array wire format)
+///   delta_since  -> the ops a peer is missing, given their vector
+///   merge        -> fold remote ops, hand back the new materialized text
+pub struct TextCrdtSyncer {
+    doc: EgWalkerText,
+    /// Version of everything already shipped to the peer.
+    last_sent: Vec<usize>,
+    /// Last content we read from / wrote to the backing, so a real local edit is
+    /// told apart from an echo of what we just materialized.
+    last_known: String,
+}
+
+impl TextCrdtSyncer {
+    pub fn new(name: &str) -> Self {
+        let doc = EgWalkerText::new(name);
+        let last_sent = doc.version();
+        Self {
+            doc,
+            last_sent,
+            last_known: String::new(),
+        }
+    }
+}
+
+impl crate::file_types::strategy::SyncStrategy for TextCrdtSyncer {
+    fn kind(&self) -> crate::file_types::strategy::Kind {
+        crate::file_types::strategy::Kind::TextCrdt
+    }
+
+    fn observe(&mut self, current: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(current);
+        if text.as_ref() == self.last_known {
+            return false;
+        }
+        let before = self.doc.version();
+        self.doc.edit_to(&text); // §3 diff-to-ops
+        self.last_known = text.into_owned();
+        self.doc.version() != before
+    }
+
+    fn push_delta(&mut self) -> Option<Vec<u8>> {
+        let delta = self.doc.encode_delta(&self.last_sent);
+        self.last_sent = self.doc.version();
+        Some(delta)
+    }
+
+    fn state_vector(&self) -> Vec<u8> {
+        encode_version_vector_json(&self.doc.version_vector())
+    }
+
+    fn delta_since(&self, theirs: &[u8]) -> Option<Vec<u8>> {
+        let theirs = decode_version_vector_json(theirs)?;
+        self.doc.ops_since(&theirs)
+    }
+
+    fn merge(&mut self, delta: &[u8]) -> Option<Vec<u8>> {
+        let before = self.doc.content();
+        let _ = self.doc.merge(delta);
+        // Advancing the watermark past merged ops keeps us from echoing them back.
+        self.last_sent = self.doc.version();
+        let after = self.doc.content();
+        if after != before {
+            self.last_known = after.clone();
+            Some(after.into_bytes())
+        } else {
+            None
+        }
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        *blake3::hash(self.doc.content().as_bytes()).as_bytes()
+    }
+}
+
+fn push_json_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\x08' => out.extend_from_slice(b"\\b"),
+            '\x0c' => out.extend_from_slice(b"\\f"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            c if (c as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let b = c as u8;
+                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+/// Wire-compatible JSON serialization for `Vec<(String, usize)>` (matches `serde_json::to_vec`
+/// without pulling `serde_json` into `riftpipe-core`).
+fn encode_version_vector_json(vv: &[(String, usize)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'[');
+    for (i, (agent, seq)) in vv.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'[');
+        push_json_str(&mut out, agent);
+        out.push(b',');
+        out.extend_from_slice(seq.to_string().as_bytes());
+        out.push(b']');
+    }
+    out.push(b']');
+    out
+}
+
+/// Parse a JSON-encoded `Vec<(String, usize)>` (RFC 8259 subset for `[[agent, seq], ...]`).
+fn decode_version_vector_json(bytes: &[u8]) -> Option<Vec<(String, usize)>> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let mut cur = JsonCursor { s: s.as_bytes(), pos: 0 };
+    cur.skip_ws();
+    cur.expect(b'[')?;
+    cur.skip_ws();
+    let mut out = Vec::new();
+    if cur.peek() == Some(b']') {
+        cur.pos += 1;
+    } else {
+        loop {
+            cur.skip_ws();
+            cur.expect(b'[')?;
+            cur.skip_ws();
+            let agent = cur.parse_string()?;
+            cur.skip_ws();
+            cur.expect(b',')?;
+            cur.skip_ws();
+            let seq = cur.parse_usize()?;
+            cur.skip_ws();
+            cur.expect(b']')?;
+            out.push((agent, seq));
+            cur.skip_ws();
+            match cur.peek()? {
+                b',' => cur.pos += 1,
+                b']' => {
+                    cur.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    cur.skip_ws();
+    (cur.pos == cur.s.len()).then_some(out)
+}
+
+struct JsonCursor<'a> {
+    s: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, b: u8) -> Option<()> {
+        if self.peek() == Some(b) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.s.get(self.pos..self.pos + 4)?;
+        let hex = std::str::from_utf8(slice).ok()?;
+        let val = u16::from_str_radix(hex, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.s.len() {
+            let b = self.s[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek()?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u1 = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&u1) {
+                                self.expect(b'\\')?;
+                                self.expect(b'u')?;
+                                let u2 = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return None;
+                                }
+                                let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                out.push(char::from_u32(cp)?);
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(u1 as u32)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    let rest = std::str::from_utf8(&self.s[self.pos..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_usize(&mut self) -> Option<usize> {
+        let start = self.pos;
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        std::str::from_utf8(&self.s[start..self.pos]).ok()?.parse().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1203,72 @@ mod tests {
         assert_eq!(ends.len(), 1);
         assert_eq!(ends.get(&ca).copied(), Some(cd.next_seq(&ca)));
         assert_eq!(a.next_seq("nope"), 0);
+    }
+
+    #[test]
+    fn text_syncer_concurrent_text_converges_through_the_adapter() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = TextCrdtSyncer::new("a");
+        let mut b = TextCrdtSyncer::new("b");
+
+        assert!(a.observe(b"cat"));
+        assert!(b.observe(b"dog"));
+        let da = a.push_delta().unwrap();
+        let db = b.push_delta().unwrap();
+
+        a.merge(&db);
+        b.merge(&da);
+
+        let ca = a.doc.content();
+        let cb = b.doc.content();
+        assert_eq!(ca, cb, "diverged: {ca:?} vs {cb:?}");
+        assert!(ca.contains("cat") && ca.contains("dog"), "lost an edit: {ca:?}");
+    }
+
+    #[test]
+    fn text_syncer_fingerprint_tracks_content() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = TextCrdtSyncer::new("a");
+        let mut b = TextCrdtSyncer::new("b");
+        a.observe(b"hi");
+        let da = a.push_delta().unwrap();
+        b.merge(&da);
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        a.observe(b"hi!");
+        assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn text_syncer_reconcile_recovers_a_missed_push() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = TextCrdtSyncer::new("a");
+        let mut b = TextCrdtSyncer::new("b");
+        a.observe(b"one ");
+        let _d1 = a.push_delta();
+        a.observe(b"one two");
+        let _d2 = a.push_delta();
+
+        let missing = a.delta_since(&b.state_vector()).expect("A has ops B lacks");
+        let merged = b.merge(&missing).expect("B materializes new content");
+        assert_eq!(String::from_utf8(merged).unwrap(), "one two");
+
+        assert!(a.delta_since(&b.state_vector()).is_none());
+    }
+
+    #[test]
+    fn version_vector_json_round_trips_escapes_and_whitespace() {
+        let vv = vec![
+            ("a\"b\\c\n\t\x01".to_string(), 0usize),
+            ("日本語🚀".to_string(), 42usize),
+        ];
+        let enc = encode_version_vector_json(&vv);
+        assert_eq!(decode_version_vector_json(&enc), Some(vv));
+        assert_eq!(
+            decode_version_vector_json(br#" [ [ "hi\u0020\uD83D\uDE80" , 7 ] ] "#),
+            Some(vec![("hi 🚀".to_string(), 7)])
+        );
+        assert_eq!(decode_version_vector_json(b"[]"), Some(vec![]));
+        assert_eq!(decode_version_vector_json(b"not json"), None);
+        assert_eq!(decode_version_vector_json(b"[[\"a\",01]]"), None);
     }
 }

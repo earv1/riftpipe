@@ -942,6 +942,63 @@ impl TileImage {
     }
 }
 
+pub struct ImageSyncer {
+    img: TileImage,
+    /// The file on disk is currently not a decodable PNG: it isn't synced, and merges don't
+    /// overwrite it until a decodable version is observed again.
+    undecodable: bool,
+}
+
+impl ImageSyncer {
+    pub fn new(_name: &str) -> Self {
+        Self { img: TileImage::new(), undecodable: false }
+    }
+
+    /// Whether the most recently observed non-empty snapshot failed PNG decoding.
+    /// Callers with a stderr/log channel use transitions of this flag to warn once.
+    pub fn is_undecodable(&self) -> bool {
+        self.undecodable
+    }
+}
+
+impl crate::file_types::strategy::SyncStrategy for ImageSyncer {
+    fn kind(&self) -> crate::file_types::strategy::Kind {
+        crate::file_types::strategy::Kind::Image
+    }
+
+    fn observe(&mut self, current: &[u8]) -> bool {
+        let obs = self.img.observe_detailed(current);
+        self.undecodable = obs.undecodable && !current.is_empty();
+        obs.changed
+    }
+
+    fn push_delta(&mut self) -> Option<Vec<u8>> {
+        self.img.take_push()
+    }
+
+    fn state_vector(&self) -> Vec<u8> {
+        self.img.sv()
+    }
+
+    fn delta_since(&self, theirs: &[u8]) -> Option<Vec<u8>> {
+        self.img.delta_since(theirs)
+    }
+
+    /// Merged bytes to write only when the pixels changed, the image is complete (a partial
+    /// patch never writes a picture with holes) and the file on disk isn't an undecodable one
+    /// the user saved (kept until they save a decodable PNG again).
+    fn merge(&mut self, delta: &[u8]) -> Option<Vec<u8>> {
+        let before = self.img.fingerprint();
+        let merged = self.img.merge(delta);
+        (merged && self.img.fingerprint() != before && self.img.is_complete() && !self.undecodable)
+            .then(|| self.img.materialize())
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.img.fingerprint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,5 +1663,102 @@ mod tests {
         assert!(a.observe(&encode_rgba(64, 64, &solid(64, 64, BLUE).px)), "a real edit");
         assert!(a.observe(&base_png), "back to white is now a real edit too");
         assert_eq!(px(&a.pixels().unwrap(), 0, 0), WHITE);
+    }
+
+    #[test]
+    fn image_syncer_two_syncers_merge_different_tiles() {
+        use crate::file_types::strategy::SyncStrategy;
+        fn reconcile(a: &mut ImageSyncer, b: &mut ImageSyncer) {
+            for _ in 0..2 {
+                if let Some(d) = a.delta_since(&b.state_vector()) {
+                    b.merge(&d);
+                }
+                if let Some(d) = b.delta_since(&a.state_vector()) {
+                    a.merge(&d);
+                }
+            }
+        }
+        fn solid_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+            let r = solid(w, h, c);
+            encode_rgba(r.w, r.h, &r.px)
+        }
+        fn solid_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u32, u32, u32), c: [u8; 4]) -> Vec<u8> {
+            let mut r = solid(w, h, base);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = (((y * w) + x) * 4) as usize;
+                    r.px[idx..idx + 4].copy_from_slice(&c);
+                }
+            }
+            encode_rgba(r.w, r.h, &r.px)
+        }
+        let mut a = ImageSyncer::new("pic.png");
+        let mut b = ImageSyncer::new("pic.png");
+        let base = solid_png(128, 128, WHITE);
+        a.observe(&base);
+        b.observe(&base);
+        reconcile(&mut a, &mut b);
+
+        a.observe(&solid_with_tile(128, 128, WHITE, (0, 0, 64, 64), RED));
+        b.observe(&solid_with_tile(128, 128, WHITE, (64, 64, 128, 128), BLUE));
+        reconcile(&mut a, &mut b);
+
+        assert_eq!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn image_syncer_merge_returns_bytes_only_when_pixels_change() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = ImageSyncer::new("pic.png");
+        let mut b = ImageSyncer::new("pic.png");
+        let base = solid(64, 64, [1, 2, 3, 255]);
+        a.observe(&encode_rgba(base.w, base.h, &base.px));
+        let d = a.push_delta().expect("dirty tile to push");
+        assert!(b.merge(&d).is_some());
+        assert!(b.merge(&d).is_none(), "duplicate delta is a no-op");
+    }
+
+    #[test]
+    fn image_syncer_undecodable_input_is_skipped() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = ImageSyncer::new("pic.png");
+        assert!(!a.observe(b"not a png"));
+        assert!(a.is_undecodable());
+        assert!(TileImage::parse_sv(&a.state_vector()).is_some());
+    }
+
+    #[test]
+    fn image_syncer_merges_never_overwrite_an_undecodable_file() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = ImageSyncer::new("pic.png");
+        let mut b = ImageSyncer::new("pic.png");
+        let white = solid(64, 64, WHITE);
+        let base = encode_rgba(white.w, white.h, &white.px);
+        a.observe(&base);
+        b.merge(&a.push_delta().unwrap());
+        assert!(!b.observe(b"GIF89a"));
+        assert!(b.is_undecodable());
+        let red = solid(64, 64, RED);
+        a.observe(&encode_rgba(red.w, red.h, &red.px));
+        assert!(b.merge(&a.push_delta().unwrap()).is_none(), "the undecodable file is kept");
+        assert_eq!(b.fingerprint(), a.fingerprint(), "the state still merged");
+        b.observe(&base);
+        assert!(!b.is_undecodable());
+        let blue = solid(64, 64, BLUE);
+        a.observe(&encode_rgba(blue.w, blue.h, &blue.px));
+        assert!(b.merge(&a.push_delta().unwrap()).is_some(), "writes resume");
+    }
+
+    #[test]
+    fn image_syncer_kind_and_fingerprint_match_core() {
+        use crate::file_types::strategy::{Kind, SyncStrategy};
+        let a = ImageSyncer::new("x.png");
+        assert_eq!(a.kind(), Kind::Image);
+        assert_eq!(a.fingerprint(), TileImage::new().fingerprint());
+        assert_eq!(a.fingerprint(), *blake3::hash(b"").as_bytes());
+
+        let b = ImageSyncer::new("x.png");
+        assert_eq!(a.state_vector(), b.state_vector());
+        assert_eq!(a.fingerprint(), b.fingerprint());
     }
 }
