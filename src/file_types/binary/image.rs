@@ -10,7 +10,7 @@
 
 use riftpipe_core::file_types::binary::image::TileImage;
 
-use crate::sync::strategy::{Kind, SyncStrategy};
+use crate::file_types::strategy::{Kind, SyncStrategy};
 
 pub struct ImageSyncer {
     name: String,

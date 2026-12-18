@@ -139,7 +139,7 @@ error (browser). To delete state, append a frame your reducer understands.
 ## Status
 
 - [x] `core::wal` — `Frame`, `Wal`, `Replica`, `linearize()` (`core/src/wal.rs`).
-- [x] Missing-frame catch-up — in folder mode, per-writer watermarks (`src/sync/algo/wal.rs`).
+- [x] Missing-frame catch-up — in folder mode, per-writer watermarks (`src/file_types/wal/mod.rs`).
 - [x] A folder-mode resource kind (`Kind::WalDb`, `algo = "wal-db"` in `riftpipe.toml`).
 - [x] A `core::sync` resource kind, so browser (tree/mesh) peers speak WAL — the tree
   dialect `.wal` (`SyncMsg::WalFrames`, `Syncer::{local_wal, wal_observe}`).

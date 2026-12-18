@@ -16,7 +16,7 @@ way."* The honest finding below is that **almost nothing implements our exact
 pattern** (leaderless, P2P-over-iroh, no central server). Most "sync databases"
 are hub-and-spoke. So the realistic question is narrower: which DB gives us a
 *merge engine* or a *storage substrate* we can bolt onto the existing
-[`SyncStrategy`](../../src/sync/strategy.rs) seam, and which are just hype for our case.
+[`SyncStrategy`](../../src/file_types/strategy.rs) seam, and which are just hype for our case.
 
 **The headline, though, isn't "which database" — see §2.** Because riftpipe apps
 only ever have *one local writer* per replica, DB concurrency/locking is a
@@ -127,7 +127,7 @@ now called "rows."
   - *Shape B, per row* = **id-keyed blobs** (JSON/postcard) + our existing
     per-row resolution: whole-document LWW now (rsync-style), or per-field LWW
     via the shipped `lww-record` strategy (folder mode,
-    `src/sync/algo/lww_record.rs`; the browser tree sync still carries
+    `src/file_types/record/lww_record.rs`; the browser tree sync still carries
     `meta.toml` whole-file LWW).
 - **Storage & query are orthogonal and later.** Hold the id-keyed documents in
   redb (or just files, as the kanban does); add a query layer (GlueSQL over the
@@ -394,7 +394,7 @@ SpacetimeDB (model + license). These stay on the watch-list, not the build-list.
   (now-confirmed) staleness.
 - DESIGN.md §17 — the `Syncer` seam, backings, and the planned `wal-db`/`image`
   kinds these directions would extend.
-- [`../../src/sync/strategy.rs`](../../src/sync/strategy.rs) — the trait every
+- [`../../src/file_types/strategy.rs`](../../src/file_types/strategy.rs) — the trait every
   candidate must map onto.
 
 ## Sources (verified June 2026)

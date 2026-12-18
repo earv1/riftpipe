@@ -10,7 +10,7 @@ use crate::boards::list::{
     BoardList, Role,
 };
 use crate::boards::meta::{clean_name, read_name, write_board_md_if_absent, write_name_if_absent};
-use crate::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
+use crate::security::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
 use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE, HOST_FILE_V2};
 use crate::sync::status::{read_sync_status, SyncStatus};
 

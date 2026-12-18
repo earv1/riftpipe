@@ -560,7 +560,7 @@ fn a_plain_connect_dir_resumes_the_same_board_plain_then_sealed() {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
     }
-    assert_eq!(riftpipe::secrets::read_secret_file(&dir.join(".riftpipe-host")).unwrap().unwrap(), host_fixture.as_bytes());
+    assert_eq!(riftpipe::security::secrets::read_secret_file(&dir.join(".riftpipe-host")).unwrap().unwrap(), host_fixture.as_bytes());
     assert!(host_resumes(&dir, false));
     let h2 = load_or_create_host(&dir, false).unwrap();
     assert_eq!((h2.sk, h2.board), (sk.to_bytes(), BoardSecret::Legacy(secret)), "same board after sealing");

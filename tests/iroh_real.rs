@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use riftpipe::sync::sync_full;
-use riftpipe::crdt::text::EgWalkerText;
+use riftpipe::file_types::text::EgWalkerText;
 use riftpipe::net::transport::{accept_link, bind_accept, bind_connect, connect_link, local_addr};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

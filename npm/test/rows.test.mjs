@@ -11,7 +11,7 @@ import {
   serializeRow,
 } from "../dist/rows.js";
 
-/** Shared with `src/rows.rs` — keep byte-identical. */
+/** Shared with `src/file_types/record/rows.rs` — keep byte-identical. */
 const FIXTURE = 'done = false\nn = -3\nnote = "line1\\nline2 \\"q\\" \\\\ end"\nratio = 0.5\nslug = bare-word\n';
 
 /** A plain-object copy (parseRow returns a prototype-less record). */

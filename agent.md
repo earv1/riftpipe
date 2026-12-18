@@ -17,6 +17,14 @@
 - **DB rows as documents.** Future DB sync = each row an id-keyed document
   with per-row conflict resolution; one local writer, so locking is moot —
   the kanban file-per-entity pattern generalized.
+- **Domain folder placement.** `core/`, `src/`, and `web/` organize by domain
+  (`file_types/` with per-type folders, `security/`, `network/`/`net/`, `sync/`,
+  `storage/`). New code goes in the matching domain folder; platform-independent
+  protocol/policy logic belongs in `core/`, not duplicated across `src/` and `web/`.
+- **Consumer duplication litmus test** (owner, 2026-12-18): duplicated logic
+  between the `riftpipe` CLI and `riftboard` is an indicator that a shared
+  primitive is missing from `riftpipe` (`core/`) — add the primitive to `core/`
+  rather than copying it into both consumers.
 
 ## Repo practicalities
 

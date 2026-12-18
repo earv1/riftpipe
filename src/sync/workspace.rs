@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::sync::backing::{Backing, FileBacking, MemoryRegistry};
+use crate::file_types::backing::{Backing, FileBacking, MemoryRegistry};
 use crate::sync::manifest::{BackingChoice, Manifest};
-use crate::sync::strategy::{Kind, SyncStrategy};
+use crate::file_types::strategy::{Kind, SyncStrategy};
 
 /// Recent fingerprints a resource / tombstone remembers (oldest first).
 pub const SEEN_CAP: usize = 8;

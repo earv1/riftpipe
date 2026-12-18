@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use riftpipe::net::negotiate::{exchange_caps, Caps, Transport};
-use riftpipe::net::secure::authenticate;
+use riftpipe::security::secure::authenticate;
 use riftpipe::net::transport::{accept_link, bind_accept, bind_connect, connect_link, local_addr};
 use riftpipe::net::Counters;
 use riftpipe::net::negotiate::negotiate_session_halves;

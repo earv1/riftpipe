@@ -55,7 +55,7 @@ const WAKE_KEY_V2_CONTEXT: &str = "riftpipe board wake key v2";
 const HEAD_KEY_V1_CONTEXT: &str = "riftpipe board head key v1";
 const HEAD_KEY_V2_CONTEXT: &str = "riftpipe board head key v2";
 /// Context for sealing this device's secret files at rest under its master key
-/// (`riftpipe::secrets`), so the master key never doubles as any mesh key.
+/// (`riftpipe::security::secrets`), so the master key never doubles as any mesh key.
 pub const LOCAL_SECRETS_CONTEXT: &str = "riftpipe local secrets v1";
 
 /// A fresh random board secret. The caller persists it (a host, so the topic is

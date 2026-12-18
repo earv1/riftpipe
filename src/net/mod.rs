@@ -12,7 +12,6 @@ pub mod mesh_address_lookup;
 pub mod negotiate;
 pub mod pkarr_relay;
 pub mod rendezvous;
-pub mod secure;
 pub mod transport;
 pub mod webrtc;
 

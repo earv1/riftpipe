@@ -28,9 +28,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 
-use crate::crdt::text::EgWalkerText;
+use crate::file_types::text::EgWalkerText;
 use crate::net::negotiate::negotiate_session_halves;
-use crate::net::secure::authenticate;
+use crate::security::secure::authenticate;
 use crate::net::transport::{accept_link, connect_link};
 use crate::net::{Counters, Result, Sink, Source};
 

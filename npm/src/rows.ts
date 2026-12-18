@@ -8,7 +8,7 @@
 // over any injected file API — the browser's wasm file exports, or a Node
 // `fs` wrapper — so browser apps import `riftpipe/rows` (never the root entry,
 // which pulls in Node modules). Its value codec and query order mirror the
-// native `riftpipe query` (`src/rows.rs`).
+// native `riftpipe query` (`src/file_types/record/rows.rs`).
 
 /** The file operations a {@link Table} needs. `isDeleted` (a tombstone, not merely absent)
  *  enables {@link Table.leftovers}; `isFile` lets binary files (whose text `read` is `null`)

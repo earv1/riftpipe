@@ -31,7 +31,7 @@
 
 use serde::Deserialize;
 
-use crate::sync::strategy::Kind;
+use crate::file_types::strategy::Kind;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {

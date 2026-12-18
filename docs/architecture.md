@@ -20,15 +20,18 @@ riftpipe/
                         share · join · connect · serve · signal · query · boards
     boards/             local board list (`boards.toml`), `riftpipe-board.toml`
                         name helper, `riftpipe boards` verbs + `boards run`
-    secrets.rs          device master key (OS keychain / `secret-tool` / 0600
-                        file) and `rpsealed1:` secret-file sealing
+    security/           auth_store (restricted board's trust log + epochs),
+                        secrets (device master key in the OS keychain /
+                        `secret-tool` / 0600 file, `rpsealed1:` sealing),
+                        secure (pairing: ticket + auth)
     net/                transport: Link + Sink/Source seams, iroh QUIC, WebRTC,
-                        negotiate (caps ladder + NegotiatedSession/Link), secure
-    crdt/               re-export shim over riftpipe_core::file_types::text
-    sync/               every sync driver: --pipe, mirror, folder, tree
-      strategy.rs       the SyncStrategy trait + Kind (folder mode's Strategy seam)
-      algo/             text_crdt, rsync, wal, lww_record, image (real)
-    rows.rs             rows-as-documents read helpers (`riftpipe query`)
+                        negotiate (caps ladder + NegotiatedSession/Link)
+    file_types/         strategy.rs (the SyncStrategy trait + Kind, folder mode's
+                        Strategy seam), backing.rs, and the algorithms: text/
+                        (eg-walker, re-exports riftpipe_core::file_types::text),
+                        binary/ (rsync, image), record/ (lww_record, rows —
+                        `riftpipe query` read helpers), wal/
+    sync/               every sync driver: --pipe, mirror, folder, tree, mesh
     monitor/            metrics + in-memory `process` sidecar
     app/                generic runnables: host (static + SSE), signal relay
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,
@@ -66,18 +69,22 @@ flowchart LR
 ## Native layers (src/)
 
 Strictly one-directional; each layer only sees the seam below it. The `monitor/`
-sidecars (byte counters, in-memory resource report) and the `crdt/` shim are
-omitted — they hang off these layers without affecting the shape.
+sidecars (byte counters, in-memory resource report) and `security/` (pairing,
+persisted auth state, secrets at rest) are omitted — they hang off these layers
+without affecting the shape.
 
 ```mermaid
 flowchart TB
     APP["app/ — generic runnables<br/>host (static dir + SSE change events, `serve`) · signal relay"]
-    SYNC["sync/ — every sync driver<br/>pipe (--pipe) · folder (multi-algo) · tree (core protocol, `connect`) · mirror<br/>strategy: SyncStrategy + Kind → algo/ (text_crdt, rsync, …)"]
-    NET["net/ — transport only<br/>Link + Sink/Source traits · iroh QUIC · WebRTC · negotiate · secure"]
+    SYNC["sync/ — every sync driver<br/>pipe (--pipe) · folder (multi-algo) · tree (core protocol, `connect`) · mirror<br/>uses file_types/"]
+    FT["file_types/ — strategy: SyncStrategy + Kind → text, binary (rsync, image), record, wal · backing"]
+    NET["net/ — transport only<br/>Link + Sink/Source traits · iroh QUIC · WebRTC · negotiate"]
     CORE["riftpipe-core"]
     APP --> SYNC
+    SYNC --> FT
     SYNC --> NET
     SYNC --> CORE
+    FT --> CORE
 ```
 
 Why the seams hold:
@@ -366,7 +373,7 @@ and a key store that seals board and device secrets at rest:
 - **Native:** `riftpipe boards` (`src/boards/`) manages
   `~/.config/riftpipe/boards.toml` (0600) and syncs every listed board in one
   `riftpipe boards run` process (one OS thread per board). Secrets in
-  `boards`-managed dirs are sealed at rest (`rpsealed1:`, `src/secrets.rs`)
+  `boards`-managed dirs are sealed at rest (`rpsealed1:`, `src/security/secrets.rs`)
   under a device master key in the OS keychain, `secret-tool`, or
   `<config>/keys/master`.
 
@@ -379,7 +386,7 @@ Diagram generated from [`likec4/riftboard.likec4`](../likec4/riftboard.likec4):
 Fixed in the July 2026 restructure + review series:
 
 - ~~Two unrelated types named `Syncer`~~ — folder mode's trait is now
-  `SyncStrategy` (`sync/strategy.rs`); `Syncer` unambiguously means the
+  `SyncStrategy` (`file_types/strategy.rs`); `Syncer` unambiguously means the
   `riftpipe_core::sync` protocol.
 - ~~`sync` knew concrete transports~~ — the `Sink`/`Source` halves traits and
   `negotiate_session_halves` moved into `net`; drivers are transport-blind. The

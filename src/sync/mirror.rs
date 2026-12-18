@@ -9,7 +9,7 @@
 //! sequence merge — unlike the lockstep action-log game, this is the hero use.
 
 use crate::net::{Link, Result};
-use crate::crdt::text::EgWalkerText;
+use crate::file_types::text::EgWalkerText;
 
 pub struct TextPeer {
     doc: EgWalkerText,

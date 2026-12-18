@@ -10,8 +10,9 @@
 //!   delta_since  -> the ops a peer is missing, given their vector
 //!   merge        -> fold remote ops, hand back the new materialized text
 
-use crate::crdt::text::EgWalkerText;
-use crate::sync::strategy::{Kind, SyncStrategy};
+pub use riftpipe_core::file_types::text::EgWalkerText;
+
+use crate::file_types::strategy::{Kind, SyncStrategy};
 
 pub struct TextCrdtSyncer {
     doc: EgWalkerText,

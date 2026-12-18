@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use riftpipe_core::file_types::record::{self, Field, Fields};
 
-use crate::sync::strategy::{Kind, SyncStrategy};
+use crate::file_types::strategy::{Kind, SyncStrategy};
 
 /// Advertisement on the wire (`state_vector`): every key's LWW stamp.
 #[derive(Serialize, Deserialize, Default)]
