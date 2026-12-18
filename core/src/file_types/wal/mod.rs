@@ -349,6 +349,120 @@ pub fn parse_lines(text: &str) -> ParsedLog {
     out
 }
 
+/// Decode a length-prefixed frame log (`u32`-LE length + postcard [`Frame`]).
+/// Stops (without erroring) at a truncated or undecodable tail, so a torn local
+/// append never poisons the whole file.
+fn decode_log(bytes: &[u8]) -> Vec<Frame> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while rest.len() >= 4 {
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let Some(body) = rest.get(4..4 + len) else {
+            break; // torn tail: length says more than the file holds
+        };
+        match postcard::from_bytes::<Frame>(body) {
+            Ok(f) => out.push(f),
+            Err(_) => break,
+        }
+        rest = &rest[4 + len..];
+    }
+    out
+}
+
+/// Encode frames as the on-disk log: `u32`-LE length + postcard, per frame.
+fn encode_log(frames: &[&Frame]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for f in frames {
+        let body = postcard::to_allocvec(f).unwrap_or_default();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+/// Write-ahead-log database sync strategy adapter onto [`Replica`] / [`Frame`].
+///
+/// The on-disk encoding is a sequence of `u32`-LE length-prefixed postcard
+/// [`Frame`]s; a truncated or garbled tail is tolerated without error.
+pub struct WalDbSyncer {
+    replica: Replica,
+    /// Per-writer watermarks of everything already shipped via `push_delta`.
+    last_pushed: BTreeMap<String, u64>,
+    /// Last bytes read from / written to the backing, so re-observing our own
+    /// materialized write-back short-circuits without re-decoding.
+    last_known: Vec<u8>,
+}
+
+impl WalDbSyncer {
+    pub fn new(_name: &str) -> Self {
+        Self {
+            replica: Replica::new(),
+            last_pushed: BTreeMap::new(),
+            last_known: Vec::new(),
+        }
+    }
+}
+
+impl crate::file_types::strategy::SyncStrategy for WalDbSyncer {
+    fn kind(&self) -> crate::file_types::strategy::Kind {
+        crate::file_types::strategy::Kind::WalDb
+    }
+
+    fn observe(&mut self, current: &[u8]) -> bool {
+        if current == self.last_known.as_slice() {
+            return false;
+        }
+        self.last_known = current.to_vec();
+        let mut changed = false;
+        for frame in decode_log(current) {
+            changed |= self.replica.add(frame);
+        }
+        changed
+    }
+
+    fn push_delta(&mut self) -> Option<Vec<u8>> {
+        let missing = self.replica.missing_for(&self.last_pushed);
+        if missing.is_empty() {
+            return None;
+        }
+        let delta = postcard::to_allocvec(&missing).ok()?;
+        self.last_pushed = self.replica.watermarks();
+        Some(delta)
+    }
+
+    fn state_vector(&self) -> Vec<u8> {
+        postcard::to_allocvec(&self.replica.watermarks()).unwrap_or_default()
+    }
+
+    fn delta_since(&self, theirs: &[u8]) -> Option<Vec<u8>> {
+        let theirs: BTreeMap<String, u64> = postcard::from_bytes(theirs).ok()?;
+        let missing = self.replica.missing_for(&theirs);
+        if missing.is_empty() {
+            return None;
+        }
+        postcard::to_allocvec(&missing).ok()
+    }
+
+    fn merge(&mut self, delta: &[u8]) -> Option<Vec<u8>> {
+        let frames: Vec<Frame> = postcard::from_bytes(delta).ok()?;
+        let mut changed = false;
+        for f in frames {
+            changed |= self.replica.add(f);
+        }
+        if !changed {
+            return None;
+        }
+        self.last_pushed = self.replica.watermarks();
+        let bytes = encode_log(&self.replica.linearize());
+        self.last_known = bytes.clone();
+        Some(bytes)
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        *blake3::hash(&encode_log(&self.replica.linearize())).as_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +679,122 @@ mod tests {
         assert!(!valid_frame(&frame("a", 3, &[("a", 3)], b"x")), "self-dep");
         assert!(!valid_frame(&frame("a", u32::MAX as u64 + 1, &[], b"x")), "seq over u32");
         assert!(valid_frame(&frame("a", 3, &[("a", 2)], b"x")));
+    }
+
+    fn append_local(wal: &mut Replica, log: &mut Vec<u8>, writer: &str, payload: &[u8]) {
+        let frame = wal.append(writer, payload.to_vec());
+        log.extend_from_slice(&encode_log(&[&frame]));
+    }
+
+    fn ids(log: &[u8]) -> Vec<(String, u64)> {
+        decode_log(log).iter().map(|f| f.id()).collect()
+    }
+
+    #[test]
+    fn wal_syncer_concurrent_appends_converge_on_one_linearized_log() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = WalDbSyncer::new("a");
+        let mut b = WalDbSyncer::new("b");
+
+        let (mut wa, mut la) = (Replica::new(), Vec::new());
+        let (mut wb, mut lb) = (Replica::new(), Vec::new());
+        append_local(&mut wa, &mut la, "a", b"a1");
+        append_local(&mut wa, &mut la, "a", b"a2");
+        append_local(&mut wb, &mut lb, "b", b"b1");
+        assert!(a.observe(&la), "new local frames change A's state");
+        assert!(b.observe(&lb), "new local frames change B's state");
+
+        let for_b = a.delta_since(&b.state_vector()).expect("B lacks A's frames");
+        let mb = b.merge(&for_b).expect("B materializes the merged log");
+        let for_a = b.delta_since(&a.state_vector()).expect("A lacks B's frames");
+        let ma = a.merge(&for_a).expect("A materializes the merged log");
+
+        assert_eq!(ids(&ma), ids(&mb), "replicas diverged");
+        assert_eq!(ma, mb, "materialized bytes differ");
+        assert_eq!(ids(&ma).len(), 3, "a frame went missing");
+        let ord = ids(&ma);
+        let pos = |w: &str, s: u64| ord.iter().position(|x| *x == (w.to_string(), s)).unwrap();
+        assert!(pos("a", 0) < pos("a", 1), "a1 must precede a2");
+    }
+
+    #[test]
+    fn wal_syncer_fresh_joiner_gets_the_whole_log() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = WalDbSyncer::new("a");
+        let (mut wa, mut la) = (Replica::new(), Vec::new());
+        append_local(&mut wa, &mut la, "a", b"one");
+        append_local(&mut wa, &mut la, "a", b"two");
+        a.observe(&la);
+
+        let mut joiner = WalDbSyncer::new("j");
+        assert!(!joiner.observe(b""), "an empty file is not a change");
+
+        let delta = a.delta_since(&joiner.state_vector()).expect("joiner lacks everything");
+        let log = joiner.merge(&delta).expect("joiner materializes the log");
+        assert_eq!(ids(&log), vec![("a".to_string(), 0), ("a".to_string(), 1)]);
+        assert!(!joiner.observe(&log));
+    }
+
+    #[test]
+    fn wal_syncer_no_op_reconcile_sends_nothing() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = WalDbSyncer::new("a");
+        let mut b = WalDbSyncer::new("b");
+        let (mut wa, mut la) = (Replica::new(), Vec::new());
+        append_local(&mut wa, &mut la, "a", b"x");
+        a.observe(&la);
+
+        let delta = a.delta_since(&b.state_vector()).unwrap();
+        assert!(b.merge(&delta).is_some());
+
+        assert!(a.delta_since(&b.state_vector()).is_none(), "B is caught up");
+        assert!(b.delta_since(&a.state_vector()).is_none(), "A is caught up");
+        assert!(b.merge(&delta).is_none(), "replayed delta changes nothing");
+    }
+
+    #[test]
+    fn wal_syncer_push_delta_advances_the_watermark() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = WalDbSyncer::new("a");
+        let mut b = WalDbSyncer::new("b");
+        let (mut wa, mut la) = (Replica::new(), Vec::new());
+
+        assert!(a.push_delta().is_none(), "nothing to push yet");
+        append_local(&mut wa, &mut la, "a", b"first");
+        a.observe(&la);
+        let push = a.push_delta().expect("new frame to push");
+        assert!(a.push_delta().is_none(), "watermark advanced — no re-push");
+
+        let log = b.merge(&push).expect("push lands on B");
+        assert_eq!(ids(&log), vec![("a".to_string(), 0)]);
+        assert!(b.push_delta().is_none(), "merged frames aren't echoed back");
+    }
+
+    #[test]
+    fn wal_syncer_torn_tail_is_tolerated() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut wa = Replica::new();
+        let mut la = Vec::new();
+        append_local(&mut wa, &mut la, "a", b"good");
+        la.extend_from_slice(&99u32.to_le_bytes());
+        la.extend_from_slice(b"junk");
+
+        let mut a = WalDbSyncer::new("a");
+        assert!(a.observe(&la), "the intact frame is ingested");
+        let wm = a.replica.watermarks();
+        assert_eq!(wm.get("a"), Some(&0));
+    }
+
+    #[test]
+    fn wal_syncer_fingerprint_matches_after_merge() {
+        use crate::file_types::strategy::SyncStrategy;
+        let mut a = WalDbSyncer::new("a");
+        let mut b = WalDbSyncer::new("b");
+        let (mut wa, mut la) = (Replica::new(), Vec::new());
+        append_local(&mut wa, &mut la, "a", b"one");
+        a.observe(&la);
+        let push = a.push_delta().expect("new frame to push");
+        b.merge(&push).expect("push lands on B");
+        assert_eq!(a.fingerprint(), b.fingerprint());
     }
 }

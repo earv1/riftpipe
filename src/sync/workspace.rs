@@ -318,7 +318,7 @@ impl Workspace {
     /// A fresh (empty) strategy for `rel` per the manifest; `None` if unimplemented.
     pub fn fresh_strategy(&self, rel: &str) -> Option<Box<dyn SyncStrategy>> {
         let k = self.manifest.kind_for(rel);
-        k.is_implemented().then(|| k.build(rel))
+        k.is_implemented().then(|| crate::file_types::strategy::build(k, rel))
     }
 
     /// Local delete observed: drop the resource, mint a tombstone (the
@@ -439,7 +439,7 @@ impl Workspace {
             eprintln!("[riftpipe] skipping {rel}: {kind:?} not implemented yet");
             return;
         }
-        let strategy = kind.build(rel);
+        let strategy = crate::file_types::strategy::build(kind, rel);
         let backing = self.make_backing(rel);
         // A creation of a tombstoned path is a local re-creation: it
         // overrides every deletion the tombstone stands for, and the earlier

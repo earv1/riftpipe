@@ -5,9 +5,11 @@
 //! CLI (`riftpipe`) and the browser crate (`riftpipe-web`) share one document model.
 //!
 //! Module map:
-//! - [`file_types`] — the synced file types: [`file_types::text`] (eg-walker text CRDT),
-//!   [`file_types::binary`] ([`file_types::binary::image`], tiled images),
-//!   [`file_types::record`] (per-field LWW records) and [`file_types::wal`] (append-only WAL frames).
+//! - [`file_types`] — the synced file types, [`file_types::strategy`] trait/factory,
+//!   [`file_types::manifest`] glob dispatch & table hints, [`file_types::text`] (eg-walker text CRDT),
+//!   [`file_types::binary`] ([`file_types::binary::rsync`], [`file_types::binary::image`]),
+//!   [`file_types::record`] (per-field LWW records & [`file_types::record::rows`]) and
+//!   [`file_types::wal`] (append-only WAL frames).
 //! - [`security`] — [`security::crypto`], [`security::epoch`], [`security::identity`],
 //!   [`security::invite`], [`security::keywrap`], [`security::onboard`], [`security::passkey`],
 //!   [`security::provenance`] and [`security::ticket`].

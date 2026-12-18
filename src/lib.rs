@@ -4,11 +4,10 @@
 //! Module map (by domain, mirroring `core/`):
 //!   net/        networking: the Link abstraction + mock, iroh transport, WebRTC,
 //!               capability negotiation, rendezvous discovery
-//!   file_types/ the per-file-type sync algorithms behind the pluggable
-//!               multi-algorithm seam (strategy + backing — DESIGN.md §17):
-//!               text/ (eg-walker CRDT, re-exports riftpipe_core::file_types::text),
-//!               binary/ (rsync, image), record/ (lww_record, rows — the
-//!               `riftpipe query` read helpers), wal/
+//!   file_types/ OS/CLI wrappers and re-exports over `riftpipe_core::file_types`
+//!               (strategy + backing — DESIGN.md §17):
+//!               text/, binary/ (rsync, stderr-logging image), record/
+//!               (lww_record, `std::fs` + JSON rows for `riftpipe query`), wal/
 //!   security/   auth_store (a restricted board's persisted trust log + epochs),
 //!               secrets (the device master key in the OS key store and files
 //!               sealed with it, `rpsealed1:`), secure (pairing: ticket + auth)

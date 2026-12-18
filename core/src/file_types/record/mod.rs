@@ -7,12 +7,17 @@
 //! larger blake3-16 value hash. A deleted key becomes a tombstone field
 //! (`value: None`) so deletes propagate instead of resurrecting.
 //!
-//! Folder mode's `lww-record` strategy (`src/file_types/record/lww_record.rs`) and
+//! Folder mode's `lww-record` strategy ([`lww_record`]) and
 //! the tree record channel (`is_record_path`, `SyncMsg::Record`) both sit on
 //! top of this module: one parser, one canonical form, one merge rule. They
 //! differ only in how a field's new version is minted (`observe`'s `next`
 //! callback): folder mode keeps a `cur + 1` counter, the tree channel stamps
 //! `now.max(cur + 1)` milliseconds.
+//!
+//! Pure `row.toml` decoding and query filtering/sorting live in [`rows`].
+
+pub mod lww_record;
+pub mod rows;
 
 use std::collections::BTreeMap;
 

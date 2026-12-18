@@ -5,6 +5,13 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Wasm-compatible core of riftpipe: the eg-walker text CRDT, image tile, record and WAL merge engines + delta encoding (no transport)"
 
+[features]
+default = []
+# Pure-Rust TOML manifest parsing (`file_types::manifest::Manifest::parse`).
+# Off by default so `riftpipe-web` doesn't compile `toml` into the wasm bundle
+# until needed; native `riftpipe` enables it.
+manifest = ["dep:toml"]
+
 # Pure-Rust, target-agnostic: this is the one piece of riftpipe that compiles for
 # BOTH native and wasm32. The native crate and the browser (wasm) crate both depend
 # on it, so the document model + wire encoding have a single source of truth.
@@ -35,6 +42,8 @@ sha2 = { version = "0.11", default-features = false }
 data-encoding = "2"
 # Image tile merge (`image`): pure-Rust PNG codec, wasm-clean.
 png = "0.18"
+# Optional TOML parser for `file_types::manifest::Manifest::parse` (`manifest` feature).
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"], optional = true }
 
 # On wasm32, diamond-types' transitive `getrandom` (0.2) needs a browser entropy
 # source — enable its `js` backend. Native targets are unaffected.
