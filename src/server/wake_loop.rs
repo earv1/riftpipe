@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,12 +37,11 @@ use riftpipe_core::sync::{
 };
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
-use crate::net::rendezvous::DiscoveryConfig;
 use crate::server::bundle::{
     BoardBundleV1, BoardMetaV1, BundleError, EnrolledBoard, FORMAT_V1,
 };
 use crate::server::http::{
-    current_time_ms, default_allowed_relays, AdmittedWake, ServerState, WakeDispatchError,
+    current_time_ms, AdmittedWake, ServerState, WakeDispatchError,
     WakeSessionManager, MAX_CALLERS_PER_BOARD, MAX_CONCURRENT_SESSIONS,
 };
 use crate::server::storage::StorageError;
@@ -76,33 +75,23 @@ impl ServerNode {
         allowed_relays: &[Url],
     ) -> Result<Self, String> {
         let lookup = MeshAddressLookup::default();
-        let iroh_net = crate::net::transport::IrohNet::from_env();
-        let defaults = default_allowed_relays();
-        let custom_relays = !allowed_relays.is_empty() && allowed_relays != defaults.as_slice();
 
-        let mut builder = if custom_relays && iroh_net.pkarr.is_none() {
-            let map: RelayMap = allowed_relays
-                .iter()
-                .cloned()
-                .map(|u| RelayConfig::new(RelayUrl::from(u), None))
-                .collect();
-            Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .relay_mode(RelayMode::Custom(map))
-                .transport_config(crate::net::transport::mesh_quic_config())
-        } else {
-            let mut b = crate::net::rendezvous::endpoint_builder(&DiscoveryConfig::default());
-            if custom_relays {
-                let map: RelayMap = allowed_relays
-                    .iter()
-                    .cloned()
-                    .map(|u| RelayConfig::new(RelayUrl::from(u), None))
-                    .collect();
-                b = b.relay_mode(RelayMode::Custom(map));
-            }
-            b
-        };
+        // Security: the server's endpoint must never fall back to `presets::N0` or a
+        // `PkarrResolver` (n0 DNS / pkarr address lookup). Either would let a caller's
+        // `EndpointId` resolve to an attacker-controlled `relay_url`, bypassing
+        // `sanitize_peer_addr`'s `ALLOWED_RELAYS` check (SSRF). Always bind with
+        // `presets::Minimal`, a `RelayMode::Custom` built only from `allowed_relays`,
+        // and the caller-supplied `MeshAddressLookup` as the sole address lookup.
+        let map: RelayMap = allowed_relays
+            .iter()
+            .cloned()
+            .map(|u| RelayConfig::new(RelayUrl::from(u), None))
+            .collect();
+        let builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .transport_config(crate::net::transport::mesh_quic_config());
 
-        builder = builder
+        let builder = builder
             .address_lookup(lookup.clone())
             .portmapper_config(PortmapperConfig::Disabled)
             .clear_ip_transports()
@@ -186,6 +175,13 @@ struct ActiveSession {
     attach_tx: mpsc::UnboundedSender<AttachCaller>,
     cancel_tx: watch::Sender<CancelKind>,
     done: watch::Receiver<bool>,
+    /// Set once `drive_wake_topic` has picked its `ExitReason` and stopped
+    /// reading `attach_tx`, before it flushes/commits. Guards the TOCTOU
+    /// between `is_active`/`load_or_cached_meta` and `attach_or_start`: a
+    /// caller that lands here while the old session is closing must not
+    /// attach to a channel nobody drains, nor race its `commit_state` with a
+    /// freshly started session over the old, now-stale `meta`/`meta_etag`.
+    closing: Arc<AtomicBool>,
 }
 
 struct AlwaysOnBoardHandle {
@@ -409,6 +405,13 @@ impl WakeCoordinator {
 
         let mut guard = self.sessions.lock().await;
         if let Some(existing) = guard.get(&wake.topic) {
+            // The session has picked its `ExitReason` and stopped reading `attach_tx`
+            // (about to flush/commit). Reject rather than attach to a channel nobody
+            // drains or let a freshly started session race its commit over stale
+            // `meta`/`meta_etag`; the caller retries once this one is gone from `guard`.
+            if existing.closing.load(Ordering::Acquire) {
+                return Err(WakeDispatchError::SessionClosing);
+            }
             if existing.callers.load(Ordering::Acquire) >= MAX_CALLERS_PER_BOARD {
                 return Err(WakeDispatchError::TooManyCallers);
             }
@@ -434,6 +437,7 @@ impl WakeCoordinator {
         let callers = Arc::new(AtomicUsize::new(1));
         let caller_guard = CallerGuard(callers.clone());
         let (done_tx, done_rx) = watch::channel(false);
+        let closing = Arc::new(AtomicBool::new(false));
 
         let topic = wake.topic;
         guard.insert(
@@ -444,6 +448,7 @@ impl WakeCoordinator {
                 attach_tx,
                 cancel_tx,
                 done: done_rx,
+                closing: closing.clone(),
             },
         );
         drop(guard);
@@ -453,7 +458,7 @@ impl WakeCoordinator {
         tokio::spawn(async move {
             coord
                 .clone()
-                .run_wake_session(wake, status_tx, attach_rx, cancel_rx, shutdown_rx)
+                .run_wake_session(wake, status_tx, attach_rx, cancel_rx, shutdown_rx, closing)
                 .await;
             {
                 let mut map = coord.sessions.lock().await;
@@ -472,6 +477,7 @@ impl WakeCoordinator {
         mut attach_rx: mpsc::UnboundedReceiver<AttachCaller>,
         mut cancel_rx: watch::Receiver<CancelKind>,
         mut shutdown_rx: watch::Receiver<bool>,
+        closing: Arc<AtomicBool>,
     ) {
         let topic = wake.topic;
         let fp_hex = topic_fingerprint(&topic);
@@ -548,6 +554,7 @@ impl WakeCoordinator {
                 &mut attach_rx,
                 &mut cancel_rx,
                 &mut shutdown_rx,
+                &closing,
             )
             .await;
 
@@ -580,6 +587,7 @@ impl WakeCoordinator {
         attach_rx: &mut mpsc::UnboundedReceiver<AttachCaller>,
         cancel_rx: &mut watch::Receiver<CancelKind>,
         shutdown_rx: &mut watch::Receiver<bool>,
+        closing: &Arc<AtomicBool>,
     ) -> Result<String, String> {
         let topic = wake.topic;
         let head_hex_default = head_id_hex(board);
@@ -994,6 +1002,12 @@ impl WakeCoordinator {
                 }
             }
         };
+
+        // Stop accepting attaches/skip-cooldown races the instant the exit path is
+        // chosen: `attach_rx` is no longer polled past this point, and `commit_state`
+        // below is about to persist `meta`/`bundle`, so a concurrently admitted wake
+        // must not attach here or start a second session against the pre-commit meta.
+        closing.store(true, Ordering::Release);
 
         // If administratively removed, abort immediately without persisting back to storage.
         if exit_reason == ExitReason::BoardRemoved {

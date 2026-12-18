@@ -288,6 +288,12 @@ pub struct AdmittedWake {
 pub enum WakeDispatchError {
     TooManySessions,
     TooManyCallers,
+    /// The existing session for this topic has started its exit/commit sequence
+    /// (`ActiveSession::closing`) and is no longer reading `attach_tx`. Reject
+    /// rather than attach to a channel nobody drains, or race its in-flight
+    /// `commit_state` with a brand-new session over stale `meta`/`meta_etag`
+    /// (TOCTOU between `is_active`/`load_or_cached_meta` and `attach_or_start`).
+    SessionClosing,
     Internal(String),
 }
 
@@ -974,7 +980,8 @@ async fn handle_wake(
         }
     }
 
-    // 3. Verify cryptographic proof, then record in replay cache (fails closed at 4096 cap).
+    // 3. Verify cryptographic proof (the nonce is recorded in the replay cache only
+    //    after step 4 authorization succeeds, below).
     let verified_device: Option<DeviceId> = match req.auth {
         WakeAuthJson::Device { device_id, sig } => {
             let Some(dev_id) = decode_hex_array::<32>(&device_id) else {
@@ -1021,13 +1028,6 @@ async fn handle_wake(
         }
     };
 
-    {
-        let mut cache = state.replay_cache.lock().expect("replay_cache mutex");
-        if !cache.insert(topic, nonce, now_secs) {
-            return wake_unauthorized();
-        }
-    }
-
     // 4. Load/read cached `meta/<topic_hex>.rpm` (re-verifying `trust` on cold load) and
     //    enforce pre-seed gate + post-seed authorization.
     let (meta, meta_etag) = match state.load_or_cached_meta(&enrolled.board).await {
@@ -1056,6 +1056,17 @@ async fn handle_wake(
         }
     } else if let Some(dev_id) = verified_device {
         if !trust.is_authorized(&dev_id) {
+            return wake_unauthorized();
+        }
+    }
+
+    // Only record the nonce in the replay cache once step 4 authorization has
+    // succeeded, so an unauthorized caller (e.g. a revoked device replaying an
+    // enrolled topic) cannot burn slots in the fail-closed cache and DoS /wake
+    // for legitimately authorized callers.
+    {
+        let mut cache = state.replay_cache.lock().expect("replay_cache mutex");
+        if !cache.insert(topic, nonce, now_secs) {
             return wake_unauthorized();
         }
     }
@@ -1131,7 +1142,11 @@ async fn handle_wake(
 
     let body = match sessions.attach_or_start(admitted).await {
         Ok(body) => body,
-        Err(WakeDispatchError::TooManySessions | WakeDispatchError::TooManyCallers) => {
+        Err(
+            WakeDispatchError::TooManySessions
+            | WakeDispatchError::TooManyCallers
+            | WakeDispatchError::SessionClosing,
+        ) => {
             return wake_rate_limited(RETRY_AFTER_CONCURRENCY_SECS);
         }
         Err(WakeDispatchError::Internal(_)) => {
