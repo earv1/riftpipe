@@ -326,12 +326,12 @@ fn run_syncs_every_board() {
         .spawn()
         .unwrap();
 
-    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let status_path = cfg.join(riftpipe::boards::run::RUN_STATUS_FILE);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
         if let Ok(text) = std::fs::read_to_string(&status_path) {
-            if let Ok(st) = serde_json::from_str::<riftpipe::boards::cmd::RunStatus>(&text) {
+            if let Ok(st) = serde_json::from_str::<riftpipe::boards::run::RunStatus>(&text) {
                 let a_ok = st.boards.get("a").map(|b| b.state.as_str()) == Some("running");
                 let b_ok = st.boards.get("b").map(|b| b.state.as_str()) == Some("running");
                 if a_ok
@@ -385,7 +385,7 @@ fn alive_follows_the_boards_run_lock() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let status_path = cfg.join(riftpipe::boards::run::RUN_STATUS_FILE);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !status_path.is_file() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -604,7 +604,7 @@ fn a_plaintext_join_link_still_works_and_gets_sealed(cfg: &Path, root: &Path) {
     assert_eq!(code, Some(0), "stderr: {err}");
     assert_eq!(out.trim(), ticket);
 
-    let sealed = riftpipe::boards::cmd::seal_list_links(&list_path).unwrap();
+    let sealed = riftpipe::boards::list::seal_list_links(&list_path).unwrap();
     let text = std::fs::read_to_string(&list_path).unwrap();
     assert_no_plaintext_ticket(&text, &ticket);
     assert!(!cfg.join("boards.toml.sealed-tmp").exists());
@@ -623,7 +623,7 @@ fn a_plaintext_join_link_still_works_and_gets_sealed(cfg: &Path, root: &Path) {
     assert_eq!(code, Some(1));
     assert!(err.contains("already on this device as “old”"), "stderr: {err}");
 
-    riftpipe::boards::cmd::seal_list_links(&list_path).unwrap();
+    riftpipe::boards::list::seal_list_links(&list_path).unwrap();
     assert_eq!(std::fs::read_to_string(&list_path).unwrap(), text, "a second run changes nothing");
 }
 
@@ -651,12 +651,12 @@ fn run_refuses_a_sealed_host_file_that_wont_open() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let status_path = cfg.join(riftpipe::boards::run::RUN_STATUS_FILE);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut seen = None;
     while std::time::Instant::now() < deadline {
         if let Ok(text) = std::fs::read_to_string(&status_path) {
-            if let Ok(st) = serde_json::from_str::<riftpipe::boards::cmd::RunStatus>(&text) {
+            if let Ok(st) = serde_json::from_str::<riftpipe::boards::run::RunStatus>(&text) {
                 if let Some(b) = st.boards.get("lost").filter(|b| b.state == "retrying") {
                     seen = b.error.clone();
                     break;
@@ -948,10 +948,10 @@ fn a_new_restricted_board_starts_under_boards_run_and_approves_a_joiner() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     };
-    let status_path = cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE);
+    let status_path = cfg.join(riftpipe::boards::run::RUN_STATUS_FILE);
     let state_of = |slug: &str| {
         let text = std::fs::read_to_string(&status_path).ok()?;
-        let st = serde_json::from_str::<riftpipe::boards::cmd::RunStatus>(&text).ok()?;
+        let st = serde_json::from_str::<riftpipe::boards::run::RunStatus>(&text).ok()?;
         st.boards.get(slug).cloned()
     };
     wait("x and e host (tickets written, status running)", &mut || {
@@ -1045,7 +1045,7 @@ fn sigterm_leaves_each_boards_sync_file_stopped() {
     let s = read_sync_status(&a).expect("a's sync file");
     assert_eq!((s.state.as_str(), s.peers), ("stopped", 0), "{run_log}");
     assert!(!riftpipe::sync::control::peer_running(&a), "the lock went with the process");
-    assert!(!cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE).exists(), "boards-run.json removed");
+    assert!(!cfg.join(riftpipe::boards::run::RUN_STATUS_FILE).exists(), "boards-run.json removed");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1068,7 +1068,7 @@ fn status_shows_each_boards_link() {
     let run = format!(
         r#"{{"pid":1,"ts":{now},"boards":{{"a":{{"state":"running","since":{now},"error":null}},"b":{{"state":"running","since":{now},"error":null}},"c":{{"state":"running","since":{now},"error":null}},"d":{{"state":"running","since":{now},"error":null}}}}}}"#
     );
-    std::fs::write(cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE), run).unwrap();
+    std::fs::write(cfg.join(riftpipe::boards::run::RUN_STATUS_FILE), run).unwrap();
     let a = SyncStatus {
         version: 1,
         pid: 1,
@@ -1181,7 +1181,7 @@ fn status_json_reports_each_boards_topic_and_health() {
     let run = format!(
         r#"{{"pid":7,"ts":{now},"boards":{{"a":{{"state":"running","since":{now},"error":null}},"b":{{"state":"retrying","since":{now},"error":"dial failed"}}}}}}"#
     );
-    std::fs::write(cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE), run).unwrap();
+    std::fs::write(cfg.join(riftpipe::boards::run::RUN_STATUS_FILE), run).unwrap();
     let (out, err, code) = boards(&cfg, &root, &["status", "--json", "b"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();

@@ -8,7 +8,7 @@
 
 ```
 riftpipe/
-  Cargo.toml            root package (native binary) + workspace [core], exclude [web]
+  Cargo.toml            root library package (`riftpipe`) + workspace [core, cli], exclude [web]
   core/                 riftpipe-core — pure, wasm-safe, the single source of truth
     src/file_types/     text (eg-walker CRDT), binary/image, record (LWW), wal
     src/security/       crypto, epoch, identity, invite, keywrap, onboard,
@@ -16,10 +16,9 @@ riftpipe/
     src/network/        reconnect, rendezvous, wake
     src/sync/           the tree sync protocol + antientropy, head, outqueue,
                         recovery
-  src/                  the native `riftpipe` binary (lib + main) — generic verbs only:
-                        share · join · connect · serve · signal · query · boards
+  src/                  the native `riftpipe` library crate (transport, storage, drivers):
     boards/             local board list (`boards.toml`), `riftpipe-board.toml`
-                        name helper, `riftpipe boards` verbs + `boards run`
+                        name helper, `boards run` state + status report primitives
     security/           auth_store (restricted board's trust log + epochs),
                         secrets (device master key in the OS keychain /
                         `secret-tool` / 0600 file, `rpsealed1:` sealing),
@@ -33,7 +32,13 @@ riftpipe/
                         `riftpipe query` read helpers), wal/
     sync/               every sync driver: --pipe, mirror, folder, tree, mesh
     monitor/            metrics + in-memory `process` sidecar
+    server/             on-demand board server: storage adapter, encrypted bundles, wake loop
     app/                generic runnables: host (static + SSE), signal relay
+  cli/                  `riftpipe-cli` — thin binary crate (`riftpipe`) over public `riftpipe`
+                        and `riftpipe-core` APIs; generic verbs only:
+                        share · join · connect · serve · signal · query · boards · server
+    src/                CLI entrypoint + `riftpipe boards` arg parsing/formatting
+    tests/              CLI-binary integration tests (`CARGO_BIN_EXE_riftpipe`)
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,
                         own lockfile): links, gossip mesh, OPFS, tree sync,
                         auth, sealed IndexedDB (`secrets.rs`), the file API
@@ -42,7 +47,7 @@ riftpipe/
   # passthrough linking riftpipe-web into one in-page bundle; no kanban Rust, no server), lives
   # in its own repo: https://github.com/earv1/riftboard
   nvim/                 Neovim bridge (session-local lua)
-  tests/                native integration tests (mock, real iroh, full stack)
+  tests/                native library integration tests (mock, real iroh, full stack)
   deploy/               fly.io signaling server (legacy/fallback transport)
   docs/                 this file, deploy guide, planned/ (proposals & decisions)
 ```
@@ -59,10 +64,12 @@ flowchart LR
     ED["editors & scripts<br/>(stdio JSON)"] --> CLI
     UI["SolidJS board UI + board.ts<br/>(static bundle — no server;<br/>board domain in TypeScript)"] --> APP
     APP["kanban-wasm (wasm)<br/>riftboard's wasm/ (github.com/earv1/riftboard) — thin passthrough,<br/>links riftpipe-web into one bundle"] --> WEB
-    CLI["riftpipe (native)<br/>src/ — generic verbs, iroh/WebRTC,<br/>folder & tree sync, host/signal"]
-    WEB["riftpipe-web (wasm)<br/>web/ — file API, OPFS, iroh relay,<br/>gossip mesh, per-file tree sync, event log"]
-    CLI <-. "iroh QUIC · WebRTC" .-> WEB
+    CLI["riftpipe-cli (binary)<br/>cli/ — thin CLI verbs & formatting<br/>over public riftpipe APIs"] --> LIB
     CLI --> CORE
+    LIB["riftpipe (native lib)<br/>src/ — iroh/WebRTC, folder & tree sync,<br/>boards state, server, host/signal"]
+    WEB["riftpipe-web (wasm)<br/>web/ — file API, OPFS, iroh relay,<br/>gossip mesh, per-file tree sync, event log"]
+    LIB <-. "iroh QUIC · WebRTC" .-> WEB
+    LIB --> CORE
     WEB --> CORE
     CORE["riftpipe-core (pure)<br/>eg-walker CRDT · sync protocol ·<br/>WAL frames · crypto/identity/keywrap"]
 ```

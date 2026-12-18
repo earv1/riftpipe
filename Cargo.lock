@@ -3699,6 +3699,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "riftpipe-cli"
+version = "0.1.17"
+dependencies = [
+ "data-encoding",
+ "iroh",
+ "iroh-relay",
+ "postcard",
+ "rand 0.10.4",
+ "reqwest",
+ "riftpipe",
+ "riftpipe-core",
+ "serde_json",
+ "tiny_http",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "riftpipe-core"
 version = "0.1.17"
 dependencies = [

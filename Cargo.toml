@@ -61,10 +61,6 @@ iroh-relay = { version = "1.5.0", features = ["server"] }
 # `test-util` = paused virtual time for deterministic timeout tests.
 tokio = { version = "1.52.3", features = ["test-util"] }
 
-[[bin]]
-name = "riftpipe"
-path = "src/main.rs"
-
 # Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
 # smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).
 [profile.dev]
@@ -80,5 +76,6 @@ debug = "line-tables-only"
 # different target and is verified separately via `web/test-headless.sh` (headless
 # Chrome). Excluded so it never enters the native build/test.
 [workspace]
-members = ["core"]
+members = ["core", "cli"]
+default-members = [".", "core", "cli"]
 exclude = ["web"]
