@@ -41,6 +41,7 @@ toml = "1.2"
 # Parsing --pkarr-relay URLs for net::rendezvous.
 url = "2"
 webrtc = "0.21.3"
+zeroize = { version = "1.9", features = ["derive"] }
 zstd = "0.13"
 # Real integrations to wire next — kept out of the scaffold so it builds offline.
 # See DESIGN.md §11 (stack):

@@ -22,6 +22,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
 use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -356,7 +357,7 @@ impl Storage for LocalDirStorage {
 }
 
 /// Configuration for [`S3Storage`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct S3Config {
     pub endpoint: String,
     pub bucket: String,
@@ -367,6 +368,35 @@ pub struct S3Config {
     pub head_bucket: Option<String>,
     pub prefix: Option<String>,
 }
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field("path_style", &self.path_style)
+            .field("head_bucket", &self.head_bucket)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
+impl Zeroize for S3Config {
+    fn zeroize(&mut self) {
+        self.secret_access_key.zeroize();
+    }
+}
+
+impl Drop for S3Config {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for S3Config {}
 
 impl S3Config {
     /// Load S3 configuration from environment variables.
@@ -408,17 +438,77 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn validate_bucket(name: &str, label: &str) -> Result<(), StorageError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains('?')
+        || name.contains('#')
+        || name.contains('@')
+        || name.contains(':')
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(StorageError::Io(format!("invalid {label}: {name:?}")));
+    }
+    Ok(())
+}
+
+fn validate_prefix(prefix: &str) -> Result<(), StorageError> {
+    if prefix.is_empty()
+        || prefix.starts_with('/')
+        || prefix.ends_with('/')
+        || prefix.contains('\\')
+        || prefix.contains('\0')
+    {
+        return Err(StorageError::Io(format!("invalid S3_PREFIX: {prefix:?}")));
+    }
+    for seg in prefix.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.chars().any(char::is_control)
+        {
+            return Err(StorageError::Io(format!(
+                "invalid S3_PREFIX segment: {prefix:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// S3-compatible object storage backend signed with pure-Rust AWS SigV4.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct S3Storage {
     client: reqwest::Client,
     config: S3Config,
     endpoint_url: Url,
 }
 
+impl fmt::Debug for S3Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Storage")
+            .field("config", &self.config)
+            .field("endpoint_url", &self.endpoint_url.as_str())
+            .finish()
+    }
+}
+
 impl S3Storage {
     /// Construct an [`S3Storage`] client from [`S3Config`].
     pub fn new(config: S3Config) -> Result<Self, StorageError> {
+        validate_bucket(&config.bucket, "S3_BUCKET")?;
+        if let Some(ref head_bucket) = config.head_bucket {
+            validate_bucket(head_bucket, "HEAD_S3_BUCKET")?;
+        }
+        if let Some(ref prefix) = config.prefix {
+            validate_prefix(prefix)?;
+        }
         let endpoint_url = Url::parse(&config.endpoint)
             .map_err(|e| StorageError::Io(format!("invalid S3_ENDPOINT: {e}")))?;
         if !matches!(endpoint_url.scheme(), "http" | "https") {
@@ -480,13 +570,19 @@ impl S3Storage {
         };
 
         let base_path = self.endpoint_url.path().trim_end_matches('/');
-        let raw_path = if self.config.path_style {
-            format!("{base_path}/{bucket}/{object_key}")
+        let encoded_key = aws_uri_encode(object_key, false);
+        let canonical_uri = if self.config.path_style {
+            let encoded_bucket = aws_uri_encode(bucket, true);
+            format!("{base_path}/{encoded_bucket}/{encoded_key}")
         } else {
-            format!("{base_path}/{object_key}")
+            format!("{base_path}/{encoded_key}")
         };
-        let canonical_uri = aws_uri_encode(&raw_path, false);
-        let url = format!("{}://{}{}", self.endpoint_url.scheme(), host_header, canonical_uri);
+        let url = format!(
+            "{}://{}{}",
+            self.endpoint_url.scheme(),
+            host_header,
+            canonical_uri
+        );
         (url, host_header, canonical_uri)
     }
 
@@ -547,8 +643,15 @@ impl S3Storage {
             headers.insert(name, val);
         }
 
+        let attach_body = method == reqwest::Method::PUT || !body.is_empty();
+        if method == reqwest::Method::PUT {
+            headers.insert(
+                reqwest::header::CONTENT_LENGTH,
+                HeaderValue::from(body.len()),
+            );
+        }
         let mut req = self.client.request(method, &url).headers(headers);
-        if !body.is_empty() {
+        if attach_body {
             req = req.body(body);
         }
         req.send()
@@ -631,7 +734,10 @@ impl Storage for S3Storage {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(StorageError::NotFound);
         }
-        if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        if matches!(
+            status,
+            reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT
+        ) {
             return Err(StorageError::PreconditionFailed);
         }
         if !status.is_success() {
@@ -649,7 +755,10 @@ impl Storage for S3Storage {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(StorageError::NotFound);
         }
-        if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        if matches!(
+            status,
+            reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT
+        ) {
             return Err(StorageError::PreconditionFailed);
         }
         if !status.is_success() {
@@ -834,12 +943,12 @@ fn sign_sigv4(
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_request}");
 
-    let k_secret = format!("AWS4{secret_key}");
-    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = HEXLOWER.encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let k_secret = Zeroizing::new(format!("AWS4{secret_key}"));
+    let k_date = Zeroizing::new(hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes()));
+    let k_region = Zeroizing::new(hmac_sha256(k_date.as_ref(), region.as_bytes()));
+    let k_service = Zeroizing::new(hmac_sha256(k_region.as_ref(), service.as_bytes()));
+    let k_signing = Zeroizing::new(hmac_sha256(k_service.as_ref(), b"aws4_request"));
+    let signature = HEXLOWER.encode(&hmac_sha256(k_signing.as_ref(), string_to_sign.as_bytes()));
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
@@ -1061,5 +1170,196 @@ mod tests {
         assert_eq!(k2, "env1/heads/0123");
         let (u2, _, _) = s3.build_request_parts(b2, &k2);
         assert_eq!(u2, "http://127.0.0.1:9000/riftpipe-heads/env1/heads/0123");
+    }
+    #[test]
+    fn s3_config_and_storage_debug_redacts_secret_and_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<S3Config>();
+
+        let secret = "super-secret-s3-key-do-not-log";
+        let mut cfg = S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            bucket: "riftpipe-private".into(),
+            region: "us-east-1".into(),
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: secret.into(),
+            path_style: true,
+            head_bucket: None,
+            prefix: None,
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(cfg_dbg.contains("[REDACTED]"), "S3Config Debug must redact secret");
+        assert!(
+            !cfg_dbg.contains(secret),
+            "S3Config Debug must not leak secret_access_key"
+        );
+
+        let s3 = S3Storage::new(cfg.clone()).unwrap();
+        let s3_dbg = format!("{s3:?}");
+        assert!(s3_dbg.contains("[REDACTED]"), "S3Storage Debug must redact secret");
+        assert!(
+            !s3_dbg.contains(secret),
+            "S3Storage Debug must not leak secret_access_key"
+        );
+
+        cfg.zeroize();
+        assert!(cfg.secret_access_key.is_empty());
+    }
+
+    #[test]
+    fn s3_storage_validates_bucket_and_prefix_and_preserves_encoded_base_path() {
+        let base_cfg = || S3Config {
+            endpoint: "http://127.0.0.1:9000/s3%20proxy/".into(),
+            bucket: "riftpipe-private".into(),
+            region: "us-east-1".into(),
+            access_key_id: "minioadmin".into(),
+            secret_access_key: "minioadmin".into(),
+            path_style: true,
+            head_bucket: Some("riftpipe-heads".into()),
+            prefix: Some("env1/prod".into()),
+        };
+
+        for bad_bucket in ["", "a/b", "..", "../evil", "a..b", ".hidden", "bkt.", "a?b", "a@b", "a:80"] {
+            let mut cfg = base_cfg();
+            cfg.bucket = bad_bucket.into();
+            assert!(
+                matches!(S3Storage::new(cfg), Err(StorageError::Io(_))),
+                "expected invalid bucket rejection for {bad_bucket:?}"
+            );
+
+            let mut cfg = base_cfg();
+            cfg.head_bucket = Some(bad_bucket.into());
+            assert!(
+                matches!(S3Storage::new(cfg), Err(StorageError::Io(_))),
+                "expected invalid head_bucket rejection for {bad_bucket:?}"
+            );
+        }
+
+        for bad_prefix in ["", "/leading", "trailing/", "a//b", ".", "..", "a/../b", "a/./b", "a\\b", "a\0b"] {
+            let mut cfg = base_cfg();
+            cfg.prefix = Some(bad_prefix.into());
+            assert!(
+                matches!(S3Storage::new(cfg), Err(StorageError::Io(_))),
+                "expected invalid prefix rejection for {bad_prefix:?}"
+            );
+        }
+
+        let s3 = S3Storage::new(base_cfg()).unwrap();
+        let (url, host, uri) = s3.build_request_parts("riftpipe-private", "env1/prod/my file.rpb");
+        assert_eq!(host, "127.0.0.1:9000");
+        assert_eq!(
+            uri,
+            "/s3%20proxy/riftpipe-private/env1/prod/my%20file.rpb",
+            "endpoint base_path must not be double-encoded"
+        );
+        assert_eq!(
+            url,
+            "http://127.0.0.1:9000/s3%20proxy/riftpipe-private/env1/prod/my%20file.rpb"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_storage_maps_409_conflict_and_attaches_empty_put_body() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let port = listener.local_addr().unwrap().port();
+        let seen_empty_put_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_empty_put_headers);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept connection");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut header_lines = Vec::new();
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    header_lines.push(trimmed.to_string());
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                }
+
+                let has_cond = header_lines.iter().any(|h| {
+                    let lower = h.to_ascii_lowercase();
+                    lower.starts_with("if-match:") || lower.starts_with("if-none-match:")
+                });
+                if has_cond {
+                    let resp = concat!(
+                        "HTTP/1.1 409 Conflict\r\n",
+                        "Content-Length: 26\r\n",
+                        "Connection: close\r\n",
+                        "\r\n",
+                        "ConditionalRequestConflict"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    *seen_bg.lock().unwrap() = header_lines;
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "ETag: \"empty-etag\"\r\n",
+                        "Content-Length: 0\r\n",
+                        "Connection: close\r\n",
+                        "\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let cfg = S3Config {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            bucket: "test-bucket".into(),
+            region: "us-east-1".into(),
+            access_key_id: "testkey".into(),
+            secret_access_key: "testsecret".into(),
+            path_style: true,
+            head_bucket: None,
+            prefix: None,
+        };
+        let s3 = S3Storage::new(cfg).unwrap();
+
+        assert_eq!(
+            s3.put_if_match("meta/abc.rpm", b"v1".to_vec(), "\"etag0\"").await,
+            Err(StorageError::PreconditionFailed)
+        );
+        assert_eq!(
+            s3.put_if_absent("server/identity.enc", b"v1".to_vec()).await,
+            Err(StorageError::PreconditionFailed)
+        );
+        let etag = s3
+            .put_public(
+                "heads/empty",
+                Vec::new(),
+                "application/octet-stream",
+                "no-store",
+            )
+            .await
+            .expect("empty PUT succeeds");
+        assert_eq!(etag, "\"empty-etag\"");
+
+        handle.join().unwrap();
+        let headers = seen_empty_put_headers.lock().unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("content-length: 0")),
+            "empty PUT must send Content-Length: 0 on the wire, got headers: {headers:?}"
+        );
     }
 }

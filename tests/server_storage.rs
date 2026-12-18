@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use riftpipe::server::bundle::{
     bundle_key, head_key, load_or_create_identity, meta_key, BoardBundleV1, BoardMetaV1,
     BoardStore, BundleError, StorageCrypto, FORMAT_V1, IDENTITY_KEY, MAX_BUNDLE_COMPRESSED,
-    MAX_META_DECODED,
+    MAX_IDENTITY_COMPRESSED, MAX_META_COMPRESSED, MAX_META_DECODED,
 };
 use riftpipe::server::storage::{LocalDirStorage, S3Config, S3Storage, Storage};
 use riftpipe_core::crypto::BoardSecret;
@@ -131,7 +131,12 @@ async fn run_full_storage_suite(storage: Arc<dyn Storage>, label: &str) {
     let board_b = BoardSecret::Legacy([0x22; 32]);
     let meta_a = empty_meta(&board_a, 1, Vec::new(), false);
     let sealed_a = crypto
-        .seal(&meta_key(&board_a.topic()), &meta_a, MAX_META_DECODED)
+        .seal(
+            &meta_key(&board_a.topic()),
+            &meta_a,
+            MAX_META_DECODED,
+            MAX_META_COMPRESSED,
+        )
         .expect("seal meta_a");
     let wrong_crypto = StorageCrypto::new([0x99; 32], None);
     assert!(
@@ -172,7 +177,7 @@ async fn run_full_storage_suite(storage: Arc<dyn Storage>, label: &str) {
         .await
         .expect("read identity raw");
     let resealed_id = rotated_crypto
-        .seal(IDENTITY_KEY, &id_via_prev, 64 * 1024)
+        .seal(IDENTITY_KEY, &id_via_prev, 64 * 1024, MAX_IDENTITY_COMPRESSED)
         .expect("reseal under new primary");
     storage
         .put_if_match(IDENTITY_KEY, resealed_id, &identity_obj.etag)
@@ -323,6 +328,7 @@ async fn run_full_storage_suite(storage: Arc<dyn Storage>, label: &str) {
             &bkey,
             &stale_bundle,
             riftpipe::server::bundle::MAX_BUNDLE_DECODED,
+            MAX_BUNDLE_COMPRESSED,
         )
         .expect("seal stale bundle");
     storage

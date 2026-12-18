@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use data_encoding::{BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use riftpipe_core::crypto::BoardSecret;
 use riftpipe_core::epoch::{board_mode, epoch_id, EpochAnnounce, EpochBook};
@@ -113,6 +114,22 @@ impl fmt::Debug for StorageCrypto {
             .finish()
     }
 }
+impl Zeroize for StorageCrypto {
+    fn zeroize(&mut self) {
+        self.primary.zeroize();
+        if let Some(prev) = &mut self.prev {
+            prev.zeroize();
+        }
+    }
+}
+
+impl Drop for StorageCrypto {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for StorageCrypto {}
 
 impl StorageCrypto {
     pub fn new(primary: [u8; 32], prev: Option<[u8; 32]>) -> Self {
@@ -122,12 +139,15 @@ impl StorageCrypto {
     /// Load mandatory `SERVER_STORAGE_KEY` and optional `SERVER_STORAGE_KEY_PREV`
     /// from process environment variables. Fails closed if missing or malformed.
     pub fn from_env() -> Result<Self, String> {
-        let raw_primary = std::env::var("SERVER_STORAGE_KEY")
-            .map_err(|_| "SERVER_STORAGE_KEY is required".to_string())?;
+        let raw_primary = Zeroizing::new(
+            std::env::var("SERVER_STORAGE_KEY")
+                .map_err(|_| "SERVER_STORAGE_KEY is required".to_string())?,
+        );
         let primary = parse_key_32(&raw_primary, "SERVER_STORAGE_KEY")?;
 
         let prev = match std::env::var("SERVER_STORAGE_KEY_PREV") {
             Ok(raw) if !raw.trim().is_empty() => {
+                let raw = Zeroizing::new(raw);
                 Some(parse_key_32(&raw, "SERVER_STORAGE_KEY_PREV")?)
             }
             Ok(_) => {
@@ -140,10 +160,10 @@ impl StorageCrypto {
         Ok(Self { primary, prev })
     }
 
-    fn object_key(root: &[u8; 32], object_name: &str) -> [u8; 32] {
+    fn object_key(root: &[u8; 32], object_name: &str) -> Zeroizing<[u8; 32]> {
         let input = postcard::to_allocvec(&(SUBKEY_CONTEXT, object_name))
             .expect("postcard encode object key input");
-        *blake3::keyed_hash(root, &input).as_bytes()
+        Zeroizing::new(*blake3::keyed_hash(root, &input).as_bytes())
     }
 
     fn aad(object_name: &str) -> Vec<u8> {
@@ -153,28 +173,43 @@ impl StorageCrypto {
         out
     }
 
-    /// Encode with `postcard`, compress with `zstd` level 3, and AEAD-seal under `RPB1`.
+    /// Encode with `postcard`, compress with `zstd` level 3, and AEAD-seal under `RPB1`,
+    /// enforcing both `max_decoded` (uncompressed postcard) and `max_compressed` (sealed `RPB1`).
     pub fn seal<T: Serialize>(
         &self,
         object_name: &str,
         body: &T,
         max_decoded: usize,
+        max_compressed: usize,
     ) -> Result<Vec<u8>, BundleError> {
-        let raw = postcard::to_allocvec(body).map_err(|e| BundleError::Codec(e.to_string()))?;
+        let raw = Zeroizing::new(
+            postcard::to_allocvec(body).map_err(|e| BundleError::Codec(e.to_string()))?,
+        );
         if raw.len() > max_decoded {
             return Err(BundleError::TooLarge);
         }
-        let compressed =
-            zstd::bulk::compress(&raw, 3).map_err(|e| BundleError::Codec(e.to_string()))?;
+        let compressed = Zeroizing::new(
+            zstd::bulk::compress(&raw, 3).map_err(|e| BundleError::Codec(e.to_string()))?,
+        );
+        let expected_len = RPB1_MAGIC
+            .len()
+            .saturating_add(NONCE_LEN)
+            .saturating_add(compressed.len())
+            .saturating_add(TAG_LEN);
+        if expected_len > max_compressed {
+            return Err(BundleError::TooLarge);
+        }
 
         let subkey = Self::object_key(&self.primary, object_name);
         let nonce: [u8; NONCE_LEN] = rand::random();
         let aad = Self::aad(object_name);
-        let ct = XChaCha20Poly1305::new(&Key::from(subkey))
+        let cipher = XChaCha20Poly1305::new_from_slice(subkey.as_ref())
+            .map_err(|_| BundleError::Crypto("invalid AEAD subkey".to_string()))?;
+        let ct = cipher
             .encrypt(
                 &XNonce::from(nonce),
                 Payload {
-                    msg: &compressed,
+                    msg: compressed.as_slice(),
                     aad: &aad,
                 },
             )
@@ -184,6 +219,9 @@ impl StorageCrypto {
         out.extend_from_slice(RPB1_MAGIC);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
+        if out.len() > max_compressed {
+            return Err(BundleError::TooLarge);
+        }
         Ok(out)
     }
 
@@ -207,20 +245,21 @@ impl StorageCrypto {
         let ct = &framed[RPB1_MAGIC.len() + NONCE_LEN..];
         let aad = Self::aad(object_name);
 
-        let compressed = self
-            .decrypt_with_root(&self.primary, object_name, &nonce, ct, &aad)
-            .or_else(|primary_err| {
-                if let Some(prev) = &self.prev {
-                    self.decrypt_with_root(prev, object_name, &nonce, ct, &aad)
-                } else {
-                    Err(primary_err)
-                }
-            })?;
+        let compressed = Zeroizing::new(
+            self.decrypt_with_root(&self.primary, object_name, &nonce, ct, &aad)
+                .or_else(|primary_err| {
+                    if let Some(prev) = &self.prev {
+                        self.decrypt_with_root(prev, object_name, &nonce, ct, &aad)
+                    } else {
+                        Err(primary_err)
+                    }
+                })?,
+        );
 
         let decoder = zstd::stream::read::Decoder::new(compressed.as_slice())
             .map_err(|e| BundleError::Codec(e.to_string()))?;
         let mut limited = decoder.take((max_decoded as u64).saturating_add(1));
-        let mut decoded = Vec::new();
+        let mut decoded = Zeroizing::new(Vec::new());
         limited
             .read_to_end(&mut decoded)
             .map_err(|e| BundleError::Codec(e.to_string()))?;
@@ -240,7 +279,9 @@ impl StorageCrypto {
         aad: &[u8],
     ) -> Result<Vec<u8>, BundleError> {
         let subkey = Self::object_key(root, object_name);
-        XChaCha20Poly1305::new(&Key::from(subkey))
+        let cipher = XChaCha20Poly1305::new_from_slice(subkey.as_ref())
+            .map_err(|_| BundleError::Crypto("invalid AEAD subkey".to_string()))?;
+        cipher
             .decrypt(nonce, Payload { msg: ct, aad })
             .map_err(|_| BundleError::Crypto("AEAD authentication failed".to_string()))
     }
@@ -251,31 +292,60 @@ fn parse_key_32(raw: &str, name: &str) -> Result<[u8; 32], String> {
     if trimmed.is_empty() {
         return Err(format!("{name} must not be empty"));
     }
-    let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        HEXLOWER_PERMISSIVE
-            .decode(trimmed.as_bytes())
-            .map_err(|e| format!("{name} invalid hex: {e}"))?
-    } else if let Ok(bytes) = BASE64URL_NOPAD.decode(trimmed.as_bytes()) {
-        bytes
-    } else if let Ok(bytes) = BASE64URL.decode(trimmed.as_bytes()) {
-        bytes
-    } else {
-        return Err(format!(
-            "{name} must be 32 bytes encoded as 64-char hex or base64url"
-        ));
-    };
+    let decoded = Zeroizing::new(
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            HEXLOWER_PERMISSIVE
+                .decode(trimmed.as_bytes())
+                .map_err(|e| format!("{name} invalid hex: {e}"))?
+        } else if let Ok(bytes) = BASE64URL_NOPAD.decode(trimmed.as_bytes()) {
+            bytes
+        } else if let Ok(bytes) = BASE64URL.decode(trimmed.as_bytes()) {
+            bytes
+        } else {
+            return Err(format!(
+                "{name} must be 32 bytes encoded as 64-char hex or base64url"
+            ));
+        },
+    );
     <[u8; 32]>::try_from(decoded.as_slice())
         .map_err(|_| format!("{name} must decode to exactly 32 bytes"))
 }
 
 /// Persistent cryptographic identity of the server (`server/identity.enc`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerIdentityV1 {
     pub format: u32,
     pub device_seed: [u8; 32],
     pub endpoint_seed: [u8; 32],
     pub enc_seed: [u8; 32],
 }
+
+impl fmt::Debug for ServerIdentityV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerIdentityV1")
+            .field("format", &self.format)
+            .field("device_seed", &"[REDACTED]")
+            .field("endpoint_seed", &"[REDACTED]")
+            .field("enc_seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Zeroize for ServerIdentityV1 {
+    fn zeroize(&mut self) {
+        self.device_seed.zeroize();
+        self.endpoint_seed.zeroize();
+        self.enc_seed.zeroize();
+    }
+}
+
+impl Drop for ServerIdentityV1 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ServerIdentityV1 {}
 
 impl ServerIdentityV1 {
     pub fn generate() -> Self {
@@ -307,18 +377,65 @@ impl ServerIdentityV1 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn zeroize_board_secret(board: &mut BoardSecret) {
+    match board {
+        BoardSecret::Legacy(secret) => secret.zeroize(),
+        BoardSecret::CreatorBound { nonce, creator } => {
+            nonce.zeroize();
+            creator.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrolledBoard {
     pub board: BoardSecret,
     pub host_addr: Vec<u8>,
     pub enrolled_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for EnrolledBoard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrolledBoard")
+            .field("topic", &HEXLOWER.encode(&self.board.topic()))
+            .field("board", &"[REDACTED]")
+            .field("host_addr_len", &self.host_addr.len())
+            .field("enrolled_ms", &self.enrolled_ms)
+            .finish()
+    }
+}
+
+impl Zeroize for EnrolledBoard {
+    fn zeroize(&mut self) {
+        zeroize_board_secret(&mut self.board);
+    }
+}
+
+impl Drop for EnrolledBoard {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for EnrolledBoard {}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardRegistryV1 {
     pub format: u32,
     pub boards: BTreeMap<[u8; 32], EnrolledBoard>,
 }
+
+impl fmt::Debug for BoardRegistryV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoardRegistryV1")
+            .field("format", &self.format)
+            .field("board_count", &self.boards.len())
+            .field("boards", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ZeroizeOnDrop for BoardRegistryV1 {}
 
 impl Default for BoardRegistryV1 {
     fn default() -> Self {
@@ -343,7 +460,7 @@ pub struct BoardMetaV1 {
     pub trust: Vec<TrustEntry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BoardBundleV1 {
     pub format: u32,
     pub topic: [u8; 32],
@@ -360,6 +477,40 @@ pub struct BoardBundleV1 {
     pub peers: Vec<u8>,
 }
 
+impl fmt::Debug for BoardBundleV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoardBundleV1")
+            .field("format", &self.format)
+            .field("topic", &HEXLOWER.encode(&self.topic))
+            .field("bundle_gen", &self.bundle_gen)
+            .field("board", &"[REDACTED]")
+            .field("claimed", &self.claimed)
+            .field("auth_caught_up", &self.auth_caught_up)
+            .field("inbox_overflow", &self.inbox_overflow)
+            .field("durable_paths_len", &self.durable_paths.len())
+            .field("files_len", &self.files.len())
+            .field("trust_len", &self.trust.len())
+            .field("epochs_len", &self.epochs.len())
+            .field("pending_requests_len", &self.pending_requests.len())
+            .field("peers_len", &self.peers.len())
+            .finish()
+    }
+}
+
+impl Zeroize for BoardBundleV1 {
+    fn zeroize(&mut self) {
+        zeroize_board_secret(&mut self.board);
+    }
+}
+
+impl Drop for BoardBundleV1 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BoardBundleV1 {}
+
 /// Load `server/identity.enc`, or atomically create it on first boot with
 /// `If-None-Match: *` (re-GETting the winner's object on `PreconditionFailed`).
 pub async fn load_or_create_identity(
@@ -375,7 +526,12 @@ pub async fn load_or_create_identity(
         }
         Err(StorageError::NotFound) => {
             let id = ServerIdentityV1::generate();
-            let sealed = crypto.seal(IDENTITY_KEY, &id, MAX_IDENTITY_DECODED)?;
+            let sealed = crypto.seal(
+                IDENTITY_KEY,
+                &id,
+                MAX_IDENTITY_DECODED,
+                MAX_IDENTITY_COMPRESSED,
+            )?;
             match storage.put_if_absent(IDENTITY_KEY, sealed).await {
                 Ok(etag) => Ok((id, etag)),
                 Err(StorageError::PreconditionFailed) => {
@@ -779,7 +935,7 @@ impl BoardStore {
         let obj = self.storage.get(&mkey, MAX_META_COMPRESSED).await?;
         let meta: BoardMetaV1 = self.crypto.open(&mkey, &obj.bytes, MAX_META_DECODED)?;
         self.validate_meta(board, &meta)?;
-        self.raise_watermark(&topic, meta.meta_gen, 0);
+        self.raise_watermark(&topic, meta.meta_gen, meta.min_bundle_gen);
         Ok((meta, obj.etag))
     }
 
@@ -796,11 +952,17 @@ impl BoardStore {
                 "board meta topic mismatch".to_string(),
             ));
         }
-        let (high_meta, _) = self.watermark(&topic);
+        let (high_meta, high_bundle) = self.watermark(&topic);
         if meta.meta_gen < high_meta {
             return Err(BundleError::Rollback(format!(
                 "meta_gen {} < high-water mark {}",
                 meta.meta_gen, high_meta
+            )));
+        }
+        if meta.min_bundle_gen < high_bundle {
+            return Err(BundleError::Rollback(format!(
+                "min_bundle_gen {} < high-water mark {}",
+                meta.min_bundle_gen, high_bundle
             )));
         }
         verify_trust_log(board, &meta.trust, self.allow_dev_urls)
@@ -904,6 +1066,12 @@ impl BoardStore {
                 meta.meta_gen, high_meta
             )));
         }
+        if meta.min_bundle_gen < high_bundle {
+            return Err(BundleError::Rollback(format!(
+                "min_bundle_gen {} < high-water mark {}",
+                meta.min_bundle_gen, high_bundle
+            )));
+        }
 
         let mut current_meta = meta;
         let mut current_meta_etag = meta_etag;
@@ -917,7 +1085,12 @@ impl BoardStore {
                     .checked_add(1)
                     .ok_or_else(|| BundleError::Invalid("meta_gen overflow".to_string()))?;
                 let _ = verify_trust_log(board, &next_meta.trust, self.allow_dev_urls)?;
-                let sealed_meta = self.crypto.seal(&mkey, &next_meta, MAX_META_DECODED)?;
+                let sealed_meta = self.crypto.seal(
+                    &mkey,
+                    &next_meta,
+                    MAX_META_DECODED,
+                    MAX_META_COMPRESSED,
+                )?;
 
                 let put_res = match &current_meta_etag {
                     Some(etag) => self.storage.put_if_match(&mkey, sealed_meta, etag).await,
@@ -925,7 +1098,7 @@ impl BoardStore {
                 };
                 match put_res {
                     Ok(new_meta_etag) => {
-                        self.raise_watermark(&topic, next_meta.meta_gen, 0);
+                        self.raise_watermark(&topic, next_meta.meta_gen, next_meta.min_bundle_gen);
                         return Ok(CommitResult {
                             meta: next_meta,
                             meta_etag: new_meta_etag,
@@ -980,18 +1153,26 @@ impl BoardStore {
                 .bundle_gen
                 .checked_add(1)
                 .ok_or_else(|| BundleError::Invalid("bundle_gen overflow".to_string()))?;
+            next_bundle.claimed |= current_meta.claimed;
+            next_bundle.auth_caught_up |= current_meta.auth_caught_up;
+            next_bundle.trust = union_trust(&current_meta.trust, &next_bundle.trust);
 
-            let bundle_trust = verify_trust_log(board, &next_bundle.trust, self.allow_dev_urls)?;
+            let unified_trust =
+                verify_trust_log(board, &next_bundle.trust, self.allow_dev_urls)?;
+            verify_epochs_with_enc(&next_bundle.epochs, &enc_key)?;
             let (sanitized_reqs, _) =
-                sanitize_pending_requests(&next_bundle.pending_requests, &bundle_trust, now_ms);
+                sanitize_pending_requests(&next_bundle.pending_requests, &unified_trust, now_ms);
             next_bundle.pending_requests = sanitized_reqs;
             if next_bundle.pending_requests.is_empty() {
                 next_bundle.inbox_overflow = false;
             }
 
-            let sealed_bundle = self
-                .crypto
-                .seal(&bkey, &next_bundle, MAX_BUNDLE_DECODED)?;
+            let sealed_bundle = self.crypto.seal(
+                &bkey,
+                &next_bundle,
+                MAX_BUNDLE_DECODED,
+                MAX_BUNDLE_COMPRESSED,
+            )?;
             let bundle_put = match &current_bundle_etag {
                 Some(etag) => self.storage.put_if_match(&bkey, sealed_bundle, etag).await,
                 None => self.storage.put_if_absent(&bkey, sealed_bundle).await,
@@ -1029,11 +1210,16 @@ impl BoardStore {
                 .checked_add(1)
                 .ok_or_else(|| BundleError::Invalid("meta_gen overflow".to_string()))?;
             next_meta.min_bundle_gen = next_meta.min_bundle_gen.max(next_bundle.bundle_gen);
-            next_meta.claimed |= next_bundle.claimed;
-            next_meta.auth_caught_up |= next_bundle.auth_caught_up;
-            next_meta.trust = union_trust(&next_meta.trust, &next_bundle.trust);
+            next_meta.claimed = next_bundle.claimed;
+            next_meta.auth_caught_up = next_bundle.auth_caught_up;
+            next_meta.trust = next_bundle.trust.clone();
 
-            let sealed_meta = self.crypto.seal(&mkey, &next_meta, MAX_META_DECODED)?;
+            let sealed_meta = self.crypto.seal(
+                &mkey,
+                &next_meta,
+                MAX_META_DECODED,
+                MAX_META_COMPRESSED,
+            )?;
             let meta_put = match &current_meta_etag {
                 Some(etag) => self.storage.put_if_match(&mkey, sealed_meta, etag).await,
                 None => self.storage.put_if_absent(&mkey, sealed_meta).await,
@@ -1041,16 +1227,26 @@ impl BoardStore {
             let new_meta_etag = match meta_put {
                 Ok(etag) => etag,
                 Err(StorageError::PreconditionFailed) => {
-                    // Step 1 already wrote `next_bundle` to storage; preserve its
-                    // edits and generation while merging any concurrent remote updates.
-                    self.raise_watermark(&topic, 0, next_bundle.bundle_gen);
                     if attempt == MAX_COMMIT_RETRIES {
+                        self.raise_watermark(&topic, 0, next_bundle.bundle_gen);
                         return Err(BundleError::Conflict(
                             "meta commit exhausted If-Match retries".to_string(),
                         ));
                     }
-                    let (remote_meta, remote_meta_etag) = self.load_meta(board).await?;
+                    let (remote_meta, remote_meta_etag) = match self.load_meta(board).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.raise_watermark(&topic, 0, next_bundle.bundle_gen);
+                            return Err(e);
+                        }
+                    };
+                    // Step 1 already wrote `next_bundle` to storage; record its generation floor
+                    // after validating `remote_meta` (which may predate our Step 2) and preserve
+                    // its edits while merging any concurrent remote updates.
+                    self.raise_watermark(&topic, 0, next_bundle.bundle_gen);
                     current_meta = merge_metas(&current_meta, &remote_meta);
+                    current_meta.min_bundle_gen =
+                        current_meta.min_bundle_gen.max(next_bundle.bundle_gen);
                     current_meta_etag = Some(remote_meta_etag);
                     match self
                         .load_bundle_at(board, &current_meta, &enc_key, now_ms)
@@ -1078,17 +1274,16 @@ impl BoardStore {
             // so a transient head-write failure never permits a lower generation.
             self.raise_watermark(&topic, next_meta.meta_gen, next_bundle.bundle_gen);
 
-            let trust = verify_trust_log(board, &next_bundle.trust, self.allow_dev_urls)?;
             let mut epoch_book = EpochBook::new(device_key);
             for announce in &next_bundle.epochs {
-                let _ = epoch_book.ingest(announce.clone(), &trust);
+                let _ = epoch_book.ingest(announce.clone(), &unified_trust);
             }
-            let _ = epoch_book.retry_pending(&trust);
+            let _ = epoch_book.retry_pending(&unified_trust);
             let syncer = restore_syncer(&next_bundle.durable_paths, &next_bundle.files, now_ms);
 
-            let mode = board_mode(&trust, next_bundle.claimed);
-            let ad = head::auth_digest(board, &trust, &epoch_book);
-            let epoch = if mode.seals_content() && epoch_book.can_seal(&trust) {
+            let mode = board_mode(&unified_trust, next_meta.claimed);
+            let ad = head::auth_digest(board, &unified_trust, &epoch_book);
+            let epoch = if mode.seals_content() && epoch_book.can_seal(&unified_trust) {
                 epoch_book
                     .latest_held()
                     .and_then(|(_, eid)| epoch_book.epoch_key(eid).map(|ek| (eid, ek)))
@@ -1146,7 +1341,12 @@ mod tests {
 
         let id = ServerIdentityV1::generate();
         let sealed = crypto
-            .seal(IDENTITY_KEY, &id, MAX_IDENTITY_DECODED)
+            .seal(
+                IDENTITY_KEY,
+                &id,
+                MAX_IDENTITY_DECODED,
+                MAX_IDENTITY_COMPRESSED,
+            )
             .expect("seal");
         assert_eq!(&sealed[..4], RPB1_MAGIC);
 
@@ -1171,7 +1371,12 @@ mod tests {
 
         let id = ServerIdentityV1::generate();
         let sealed_old = old_crypto
-            .seal(IDENTITY_KEY, &id, MAX_IDENTITY_DECODED)
+            .seal(
+                IDENTITY_KEY,
+                &id,
+                MAX_IDENTITY_DECODED,
+                MAX_IDENTITY_COMPRESSED,
+            )
             .expect("seal old");
 
         let opened: ServerIdentityV1 = rotated_crypto
@@ -1180,7 +1385,12 @@ mod tests {
         assert_eq!(opened, id);
 
         let resealed = rotated_crypto
-            .seal(IDENTITY_KEY, &opened, MAX_IDENTITY_DECODED)
+            .seal(
+                IDENTITY_KEY,
+                &opened,
+                MAX_IDENTITY_DECODED,
+                MAX_IDENTITY_COMPRESSED,
+            )
             .expect("reseal under primary");
         let reopened: ServerIdentityV1 = new_only_crypto
             .open(IDENTITY_KEY, &resealed, MAX_IDENTITY_DECODED)
@@ -1207,7 +1417,7 @@ mod tests {
         let key_b = meta_key(&[0xbb; 32]);
 
         let sealed = crypto
-            .seal(&key_a, &meta, MAX_META_DECODED)
+            .seal(&key_a, &meta, MAX_META_DECODED, MAX_META_COMPRESSED)
             .expect("seal A");
         let err = crypto
             .open::<BoardMetaV1>(&key_b, &sealed, MAX_META_DECODED)
@@ -1222,7 +1432,7 @@ mod tests {
         // then open with a small max_decoded cap.
         let payload = vec![0u8; 256 * 1024];
         let sealed = crypto
-            .seal("meta/test.rpm", &payload, 512 * 1024)
+            .seal("meta/test.rpm", &payload, 512 * 1024, MAX_META_COMPRESSED)
             .expect("seal");
         assert!(sealed.len() < 1024, "zstd should compress zeros tightly");
 
@@ -1466,7 +1676,14 @@ mod tests {
         // Cold pod detects rollback when bundle_gen < meta.min_bundle_gen.
         let bkey = bundle_key(&board.topic());
         let stale_bundle = empty_bundle(&board, 1, Vec::new(), false);
-        let stale_bytes = crypto.seal(&bkey, &stale_bundle, MAX_BUNDLE_DECODED).unwrap();
+        let stale_bytes = crypto
+            .seal(
+                &bkey,
+                &stale_bundle,
+                MAX_BUNDLE_DECODED,
+                MAX_BUNDLE_COMPRESSED,
+            )
+            .unwrap();
         let cur_bundle_obj = storage.get(&bkey, MAX_BUNDLE_COMPRESSED).await.unwrap();
         storage
             .put_if_match(&bkey, stale_bytes, &cur_bundle_obj.etag)
@@ -1484,7 +1701,9 @@ mod tests {
         // Warm pod detects rollback when meta_gen drops below its high-water mark.
         let mkey = meta_key(&board.topic());
         let stale_meta = empty_meta(&board, 1, Vec::new(), false);
-        let stale_meta_bytes = crypto.seal(&mkey, &stale_meta, MAX_META_DECODED).unwrap();
+        let stale_meta_bytes = crypto
+            .seal(&mkey, &stale_meta, MAX_META_DECODED, MAX_META_COMPRESSED)
+            .unwrap();
         let cur_meta_obj = storage.get(&mkey, MAX_META_COMPRESSED).await.unwrap();
         storage
             .put_if_match(&mkey, stale_meta_bytes, &cur_meta_obj.etag)
@@ -1633,6 +1852,441 @@ mod tests {
             )
             .is_some(),
             "admin opens rotated Restricted head state_box"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_bearing_bundle_types_redact_debug_and_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<StorageCrypto>();
+        assert_zeroize_on_drop::<ServerIdentityV1>();
+        assert_zeroize_on_drop::<EnrolledBoard>();
+        assert_zeroize_on_drop::<BoardRegistryV1>();
+        assert_zeroize_on_drop::<BoardBundleV1>();
+
+        let mut crypto = StorageCrypto::new([0x5a; 32], Some([0xa5; 32]));
+        let crypto_dbg = format!("{crypto:?}");
+        assert!(crypto_dbg.contains("[REDACTED]"));
+        assert!(!crypto_dbg.contains("90, 90") && !crypto_dbg.contains("165, 165"));
+        crypto.zeroize();
+        assert_eq!(crypto.primary, [0u8; 32]);
+        assert_eq!(crypto.prev, Some([0u8; 32]));
+
+        let mut id = ServerIdentityV1 {
+            format: FORMAT_V1,
+            device_seed: [0x12; 32],
+            endpoint_seed: [0x34; 32],
+            enc_seed: [0x56; 32],
+        };
+        let id_dbg = format!("{id:?}");
+        assert!(id_dbg.contains("[REDACTED]"));
+        assert!(
+            !id_dbg.contains("18, 18") && !id_dbg.contains("52, 52") && !id_dbg.contains("86, 86"),
+            "ServerIdentityV1 Debug leaked seed bytes: {id_dbg}"
+        );
+        id.zeroize();
+        assert_eq!(id.device_seed, [0u8; 32]);
+        assert_eq!(id.endpoint_seed, [0u8; 32]);
+        assert_eq!(id.enc_seed, [0u8; 32]);
+
+        let board = BoardSecret::Legacy([0x7b; 32]);
+        let mut enrolled = EnrolledBoard {
+            board,
+            host_addr: vec![1, 2, 3],
+            enrolled_ms: 42,
+        };
+        let enrolled_dbg = format!("{enrolled:?}");
+        assert!(enrolled_dbg.contains("[REDACTED]"));
+        assert!(
+            !enrolled_dbg.contains("123, 123"),
+            "EnrolledBoard Debug leaked BoardSecret: {enrolled_dbg}"
+        );
+
+        let mut registry = BoardRegistryV1::default();
+        registry.boards.insert(board.topic(), enrolled.clone());
+        let reg_dbg = format!("{registry:?}");
+        assert!(reg_dbg.contains("[REDACTED]"));
+        assert!(
+            !reg_dbg.contains("123, 123"),
+            "BoardRegistryV1 Debug leaked BoardSecret: {reg_dbg}"
+        );
+
+        enrolled.zeroize();
+        assert_eq!(enrolled.board, BoardSecret::Legacy([0u8; 32]));
+
+        let mut bundle = empty_bundle(&board, 1, Vec::new(), false);
+        let bundle_dbg = format!("{bundle:?}");
+        assert!(bundle_dbg.contains("[REDACTED]"));
+        assert!(
+            !bundle_dbg.contains("123, 123"),
+            "BoardBundleV1 Debug leaked BoardSecret: {bundle_dbg}"
+        );
+        bundle.zeroize();
+        assert_eq!(bundle.board, BoardSecret::Legacy([0u8; 32]));
+    }
+
+    #[test]
+    fn rpb1_seal_enforces_max_compressed_limit() {
+        let crypto = StorageCrypto::new([0x77; 32], None);
+        // Generate incompressible pseudo-random bytes so compressed size stays large.
+        let mut payload = vec![0u8; 2048];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in &mut payload {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (x >> 32) as u8;
+        }
+
+        // Fits in max_decoded (4096) but exceeds max_compressed (512).
+        let err = crypto
+            .seal("meta/oversized.rpm", &payload, 4096, 512)
+            .unwrap_err();
+        assert!(
+            matches!(err, BundleError::TooLarge),
+            "expected TooLarge when sealed RPB1 exceeds max_compressed, got {err:?}"
+        );
+
+        // Succeeds once max_compressed accommodates the framed ciphertext.
+        let sealed = crypto
+            .seal("meta/oversized.rpm", &payload, 4096, 4096)
+            .expect("seal succeeds within max_compressed");
+        assert!(sealed.len() <= 4096);
+    }
+
+    #[tokio::test]
+    async fn warm_pod_tracks_and_enforces_min_bundle_gen_watermark_on_meta() {
+        let dir = test_dir("min-bundle-gen-watermark");
+        let storage = Arc::new(LocalDirStorage::new(&dir).unwrap());
+        let crypto = StorageCrypto::new([0xcd; 32], None);
+        let writer = BoardStore::new(storage.clone(), crypto.clone());
+        let warm_pod = BoardStore::new(storage.clone(), crypto.clone());
+
+        let board = BoardSecret::Legacy([0x66; 32]);
+        let server_key = DeviceKey::from_seed(&[9; 32]);
+
+        let c1 = writer
+            .commit_state(
+                &board,
+                &server_key,
+                empty_meta(&board, 0, Vec::new(), false),
+                None,
+                Some((empty_bundle(&board, 0, Vec::new(), false), None)),
+                true,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let c2 = writer
+            .commit_state(
+                &board,
+                &server_key,
+                c1.meta,
+                Some(c1.meta_etag),
+                Some((c1.bundle.unwrap(), c1.bundle_etag)),
+                true,
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2.meta.meta_gen, 2);
+        assert_eq!(c2.meta.min_bundle_gen, 2);
+
+        // Warm pod loads ONLY meta (not bundle) — must still record high_bundle = 2.
+        let (loaded_meta, loaded_etag) = warm_pod.load_meta(&board).await.unwrap();
+        assert_eq!(loaded_meta.min_bundle_gen, 2);
+
+        // Plant a meta object with higher meta_gen (3) but rolled-back min_bundle_gen (1).
+        let mkey = meta_key(&board.topic());
+        let mut rolled_back_meta = empty_meta(&board, 3, Vec::new(), false);
+        rolled_back_meta.min_bundle_gen = 1;
+        let rolled_back_bytes = crypto
+            .seal(
+                &mkey,
+                &rolled_back_meta,
+                MAX_META_DECODED,
+                MAX_META_COMPRESSED,
+            )
+            .unwrap();
+        storage
+            .put_if_match(&mkey, rolled_back_bytes, &loaded_etag)
+            .await
+            .unwrap();
+
+        let err = warm_pod.load_meta(&board).await.unwrap_err();
+        assert!(
+            matches!(err, BundleError::Rollback(_)),
+            "load_meta must reject min_bundle_gen < high_bundle, got {err:?}"
+        );
+
+        let err = warm_pod
+            .commit_state(
+                &board,
+                &server_key,
+                rolled_back_meta,
+                Some(loaded_etag),
+                None,
+                false,
+                3_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BundleError::Rollback(_)),
+            "commit_state must reject min_bundle_gen < high_bundle, got {err:?}"
+        );
+
+        // Also verify !state_changed commit_state raises high_bundle to next_meta.min_bundle_gen.
+        let meta_only_pod = BoardStore::new(storage.clone(), crypto.clone());
+        let mut restored_meta = empty_meta(&board, 4, Vec::new(), false);
+        restored_meta.min_bundle_gen = 2;
+        let cur_obj = storage.get(&mkey, MAX_META_COMPRESSED).await.unwrap();
+        let meta_only_res = meta_only_pod
+            .commit_state(
+                &board,
+                &server_key,
+                restored_meta,
+                Some(cur_obj.etag),
+                None,
+                false,
+                4_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_only_res.meta.min_bundle_gen, 2);
+        let mut lower_min = empty_meta(&board, 6, Vec::new(), false);
+        lower_min.min_bundle_gen = 1;
+        let err = meta_only_pod
+            .commit_state(
+                &board,
+                &server_key,
+                lower_min,
+                Some(meta_only_res.meta_etag),
+                None,
+                false,
+                5_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BundleError::Rollback(_)),
+            "!state_changed commit_state must raise high_bundle watermark, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn commit_state_rejects_invalid_epoch_announce_before_step_1() {
+        let dir = test_dir("invalid-epoch-pre-step1");
+        let storage = Arc::new(LocalDirStorage::new(&dir).unwrap());
+        let crypto = StorageCrypto::new([0xde; 32], None);
+        let store = BoardStore::new(storage.clone(), crypto);
+
+        let board = BoardSecret::Legacy([0x77; 32]);
+        let admin = DeviceKey::from_seed(&[1; 32]);
+        let server_key = DeviceKey::from_seed(&[2; 32]);
+
+        let mut trust_log = TrustLog::new();
+        trust_log.set_board(BoardBinding::from_secret(&board));
+        let trust_entries = vec![
+            admin.genesis(),
+            admin.set_access(
+                riftpipe_core::epoch::AccessMode::Restricted,
+                1,
+                [0x01; 16],
+            ),
+            admin.grant(server_key.id(), riftpipe_core::identity::Role::Member, [0x02; 16]),
+        ];
+        for e in &trust_entries {
+            assert!(trust_log.apply(e.clone()));
+        }
+
+        let mut admin_epochs = EpochBook::new(&admin);
+        assert!(admin_epochs.learn_request(&JoinRequest::create(&server_key, "server")));
+        let m1 = admin_epochs.maintain(&admin, &trust_log);
+        let mut bad_announces = m1.announces;
+        assert!(!bad_announces.is_empty());
+        // Corrupt the announce signature so verify_epochs_with_enc rejects it.
+        bad_announces[0].sig[0] ^= 0xff;
+
+        let mut bad_bundle = empty_bundle(&board, 0, trust_entries.clone(), true);
+        bad_bundle.epochs = bad_announces;
+
+        let err = store
+            .commit_state(
+                &board,
+                &server_key,
+                empty_meta(&board, 0, trust_entries, true),
+                None,
+                Some((bad_bundle, None)),
+                true,
+                1_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BundleError::Invalid(_)),
+            "expected Invalid for tampered EpochAnnounce, got {err:?}"
+        );
+
+        // Nothing should have been written to storage (Step 1 never ran).
+        assert!(matches!(
+            storage.get(&bundle_key(&board.topic()), MAX_BUNDLE_COMPRESSED).await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage.get(&meta_key(&board.topic()), MAX_META_COMPRESSED).await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage.get(&head_key(&board), 1024).await,
+            Err(StorageError::NotFound)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn commit_state_preserves_meta_claimed_and_trust_across_concurrent_commits() {
+        let dir = test_dir("concurrent-claimed-trust");
+        let storage = Arc::new(LocalDirStorage::new(&dir).unwrap());
+        let crypto = StorageCrypto::new([0xef; 32], None);
+        let store_a = BoardStore::new(storage.clone(), crypto.clone());
+        let store_b = BoardStore::new(storage.clone(), crypto.clone());
+
+        let board = BoardSecret::Legacy([0x88; 32]);
+        let admin = DeviceKey::from_seed(&[1; 32]);
+        let server_key = DeviceKey::from_seed(&[2; 32]);
+        let enc_key = ClientEncKey::from_seed(&server_key.seed());
+
+        // Seed unclaimed board (meta_gen=1, bundle_gen=1, claimed=false, trust=[]).
+        let mut seed_sync = Syncer::new("seed");
+        seed_sync.local_text("board.md", "v0\n").unwrap();
+        let mut seed_bundle = empty_bundle(&board, 0, Vec::new(), false);
+        seed_bundle.durable_paths = seed_sync.all_durable();
+        seed_bundle.files = seed_sync.materialize_files();
+
+        let seed = store_a
+            .commit_state(
+                &board,
+                &server_key,
+                empty_meta(&board, 0, Vec::new(), false),
+                None,
+                Some((seed_bundle, None)),
+                true,
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert!(!seed.meta.claimed);
+
+        // Writer A concurrently claims the board and restricts access via a meta-only commit.
+        let mut trust_log = TrustLog::new();
+        trust_log.set_board(BoardBinding::from_secret(&board));
+        let trust_entries = vec![
+            admin.genesis(),
+            admin.set_access(
+                riftpipe_core::epoch::AccessMode::Restricted,
+                1,
+                [0x01; 16],
+            ),
+            admin.grant(server_key.id(), riftpipe_core::identity::Role::Member, [0x02; 16]),
+        ];
+        for e in &trust_entries {
+            assert!(trust_log.apply(e.clone()));
+        }
+        let mut claim_meta = seed.meta.clone();
+        claim_meta.claimed = true;
+        claim_meta.auth_caught_up = true;
+        claim_meta.trust = trust_entries.clone();
+
+        let claimed_res = store_a
+            .commit_state(
+                &board,
+                &server_key,
+                claim_meta,
+                Some(seed.meta_etag.clone()),
+                None,
+                false,
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert!(claimed_res.meta.claimed);
+        assert_eq!(claimed_res.meta.trust.len(), trust_entries.len());
+
+        // Writer B starts from the stale unclaimed seed snapshot and writes a file edit.
+        // Step 1 succeeds against stale bundle_etag; Step 2 hits PreconditionFailed,
+        // reloads claimed_res.meta, and retries — it must propagate claimed/trust into
+        // next_bundle before Step 1 and seal Step 3 head under Restricted mode.
+        let mut edit_bundle = seed.bundle.unwrap();
+        let mut edit_sync = restore_syncer(&edit_bundle.durable_paths, &edit_bundle.files, 2_500);
+        edit_sync.local_text("note.md", "concurrent\n").unwrap();
+        edit_bundle.durable_paths = edit_sync.all_durable();
+        edit_bundle.files = edit_sync.materialize_files();
+        assert!(!edit_bundle.claimed);
+        assert!(edit_bundle.trust.is_empty());
+
+        let merged_res = store_b
+            .commit_state(
+                &board,
+                &server_key,
+                seed.meta,
+                Some(seed.meta_etag),
+                Some((edit_bundle, seed.bundle_etag)),
+                true,
+                3_000,
+            )
+            .await
+            .unwrap();
+
+        assert!(merged_res.meta.claimed, "meta must retain claimed=true");
+        assert!(
+            merged_res.meta.auth_caught_up,
+            "meta must retain auth_caught_up=true"
+        );
+        assert_eq!(merged_res.meta.trust.len(), trust_entries.len());
+
+        let final_bundle = merged_res.bundle.expect("merged bundle present");
+        assert!(final_bundle.claimed, "bundle must retain claimed=true");
+        assert!(
+            final_bundle.auth_caught_up,
+            "bundle must retain auth_caught_up=true"
+        );
+        assert_eq!(final_bundle.trust.len(), trust_entries.len());
+
+        // Cold pod reloads both meta and bundle and sees claimed=true and full trust.
+        let cold = BoardStore::new(storage.clone(), crypto);
+        let (reloaded_meta, _) = cold.load_meta(&board).await.unwrap();
+        let (reloaded_bundle, _) = cold.load_bundle(&board, &reloaded_meta, &enc_key).await.unwrap();
+        assert!(reloaded_meta.claimed && reloaded_bundle.claimed);
+        assert_eq!(reloaded_bundle.trust.len(), trust_entries.len());
+
+        // Step 3 head MUST NOT leak state_box under BoardSecret (mode is Restricted,
+        // no epoch key held yet so state_box is sealed with random noise / non-BoardSecret).
+        let head_obj = storage.get(&head_key(&board), 1024).await.unwrap();
+        let outer = head::open_head_outer(&board, &head_obj.bytes).unwrap();
+        let outsider_epochs = EpochBook::new(&DeviceKey::from_seed(&[99; 32]));
+        assert!(
+            head::open_head_state(
+                &board,
+                riftpipe_core::epoch::AccessMode::LinkEditor,
+                &outer,
+                &outsider_epochs,
+            )
+            .is_none(),
+            "Restricted head must not be decryptable as LinkEditor under BoardSecret"
+        );
+        assert!(
+            head::open_head_state(
+                &board,
+                riftpipe_core::epoch::AccessMode::Restricted,
+                &outer,
+                &outsider_epochs,
+            )
+            .is_none(),
+            "outsider must not decrypt Restricted head state_box"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
