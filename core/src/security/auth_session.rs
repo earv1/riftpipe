@@ -159,6 +159,9 @@ pub struct AuthEffects {
     pub read_only_sync: Vec<(SyncMsg, Option<DeviceId>)>,
     /// Durable auth state (`trust_entries` or `epoch_announces`) changed and should be saved.
     pub persist_auth: bool,
+    /// Accepted epoch announces changed and should be persisted (used by platforms like the
+    /// browser that persist epochs separately from the authoritative trust ledger).
+    pub persist_epochs: bool,
     /// User-visible auth state changed (membership, access mode, epoch readability, pending
     /// requests, inbox overflow, delegation, or own request). Drives `riftpipe:auth` events.
     pub auth_changed: bool,
@@ -182,6 +185,7 @@ impl AuthEffects {
         self.admitted_sync.extend(other.admitted_sync);
         self.read_only_sync.extend(other.read_only_sync);
         self.persist_auth |= other.persist_auth;
+        self.persist_epochs |= other.persist_epochs;
         self.auth_changed |= other.auth_changed;
         self.writes_unheld |= other.writes_unheld;
         self.claimed_marked |= other.claimed_marked;
@@ -783,6 +787,7 @@ impl AuthSession {
                         for_restricted: true,
                     });
                     effects.persist_auth = true;
+                    effects.persist_epochs = true;
                     effects.push_swarm(MeshMsg::Epoch(a));
                 }
             }
@@ -862,6 +867,7 @@ impl AuthSession {
         }
         if !m.announces.is_empty() {
             effects.persist_auth = true;
+            effects.persist_epochs = true;
         }
         for a in m.announces {
             effects.push_swarm(MeshMsg::Epoch(a));
@@ -883,6 +889,7 @@ impl AuthSession {
     fn followups_inner(&mut self, ing: Ingested, was_held: bool) -> AuthEffects {
         let mut effects = AuthEffects {
             persist_auth: ing.changed,
+            persist_epochs: ing.changed,
             ..Default::default()
         };
         if let Some(seq) = ing.unheld {
@@ -899,10 +906,10 @@ impl AuthSession {
                 seq: self.epoch_held().unwrap_or(0),
             });
         }
+        effects.merge(self.maintain_inner());
         if ing.held.is_some() || (was_held && !self.writes_held()) {
             effects.writes_unheld = true;
         }
-        effects.merge(self.maintain_inner());
         effects
     }
 
@@ -1373,6 +1380,7 @@ impl AuthSession {
                         for_restricted: true,
                     });
                     effects.persist_auth = true;
+                    effects.persist_epochs = true;
                     effects.push_swarm(MeshMsg::Epoch(a));
                 }
             }
@@ -1762,6 +1770,7 @@ mod tests {
         let claim_fx = founder.claim(None).expect("founder claims");
         assert!(claim_fx.auth_changed);
         assert!(claim_fx.persist_auth);
+        assert!(claim_fx.persist_epochs);
         assert!(claim_fx.claimed_marked);
         assert_eq!(founder.mode(), AccessMode::Restricted);
         assert_eq!(founder.epoch_held(), Some(1));
@@ -1775,9 +1784,11 @@ mod tests {
         let fx_genesis = member.accept(msgs.next().unwrap(), 1_000);
         assert!(fx_genesis.auth_changed);
         assert!(fx_genesis.persist_auth);
+        assert!(!fx_genesis.persist_epochs);
         let fx_epoch = member.accept(msgs.next().unwrap(), 1_000);
         assert!(!fx_epoch.auth_changed);
         assert!(fx_epoch.persist_auth);
+        assert!(fx_epoch.persist_epochs);
         assert!(member.locked());
         assert!(!member.me_authorized());
         assert!(!member.can_read());
@@ -1828,6 +1839,7 @@ mod tests {
         let rev_fx = founder.revoke(m_key.id(), nonce(2)).expect("revoke");
         assert!(rev_fx.auth_changed);
         assert!(rev_fx.persist_auth);
+        assert!(rev_fx.persist_epochs);
         assert_eq!(founder.epoch_held(), Some(2));
         for (_, msg) in rev_fx.send {
             let _ = member.accept(msg, 5_000);

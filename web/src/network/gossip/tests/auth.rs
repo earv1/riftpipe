@@ -31,7 +31,7 @@ fn claim_persists_per_board() {
 
     let a2 = Auth::load(DeviceKey::from_seed(&[31; 32]), BoardBinding::legacy(topic_a));
     assert!(a2.locked() && a2.is_author(), "board A is still claimed after board B persisted");
-    assert!(a2.can_read() && a2.epochs.latest_held_seq() == Some(1), "A re-opens its epoch key");
+    assert!(a2.can_read() && a2.epochs().latest_held_seq() == Some(1), "A re-opens its epoch key");
 
     // Legacy log: left alone on a foreign board; on our own hosted board,
     // dropped if someone else founded it (it could lock us out of our own
@@ -83,7 +83,7 @@ fn claimed_hint_holds_writes_until_the_trust_log_arrives() {
     assert!(owner.take_claim_to_mark(), "a fresh claim is marked once");
     assert!(!owner.take_claim_to_mark());
     deliver(&acc, &mut fresh);
-    assert_eq!(fresh.trust.founder(), Some(owner.my_id()), "the real log takes over");
+    assert_eq!(fresh.trust().founder(), Some(owner.my_id()), "the real log takes over");
     assert!(!fresh.take_claim_to_mark(), "already marked (the hint came from the marker)");
 }
 
@@ -105,7 +105,7 @@ fn sibling_tab_claim_arrives_via_storage() {
     let acc = early.sync_from_storage(&tk, &store.get_item(&tk).unwrap().unwrap());
     assert!(early.locked() && early.is_author(), "the sibling's claim arrived");
     assert!(acc.send.is_empty(), "no duplicate epoch minted: the sibling's was taken first");
-    assert_eq!(early.epochs.announces().len(), claimer.epochs.announces().len());
+    assert_eq!(early.epochs().announces().len(), claimer.epochs().announces().len());
     assert!(matches!(early.sign(lww("b")), Some(MeshMsg::Sealed(_))), "sealed from now on");
     let again = early.sync_from_storage(&ek, &store.get_item(&ek).unwrap().unwrap());
     assert!(again.send.is_empty() && again.apply.is_empty(), "the epochs event is idempotent");
@@ -128,11 +128,11 @@ fn two_tabs_persist_the_union() {
     tab2.make_grant([54; 32]).unwrap(); // must not roll the revoke back
 
     let reloaded = Auth::load(DeviceKey::from_seed(&[51; 32]), BoardBinding::legacy(topic));
-    assert!(reloaded.trust.is_revoked(&x), "tab 1's revoke survived tab 2's later write");
-    assert!(reloaded.trust.is_authorized(&y) && reloaded.trust.is_authorized(&[54; 32]));
+    assert!(reloaded.trust().is_revoked(&x), "tab 1's revoke survived tab 2's later write");
+    assert!(reloaded.trust().is_authorized(&y) && reloaded.trust().is_authorized(&[54; 32]));
 
     let stored = load_epochs(&topic);
-    for a in tab1.epochs.announces().iter().chain(tab2.epochs.announces()) {
+    for a in tab1.epochs().announces().iter().chain(tab2.epochs().announces()) {
         assert!(stored.iter().any(|s| s.sig == a.sig), "every tab's announce is persisted");
     }
 }
@@ -184,15 +184,15 @@ async fn a_stray_claim_heard_first_splits_a_third_device() {
     let b_claim = b.lock_as_author().expect("B claims before it has heard A's claim");
     deliver(&b_claim, &mut a);
     deliver(&a_claim, &mut b);
-    assert_eq!(a.trust.founder(), Some(a.my_id()), "A ignores B's genesis");
-    assert_eq!(b.trust.founder(), Some(b.my_id()), "B ignores A's: it forked itself off");
+    assert_eq!(a.trust().founder(), Some(a.my_id()), "A ignores B's genesis");
+    assert_eq!(b.trust().founder(), Some(b.my_id()), "B ignores A's: it forked itself off");
 
     let session = Rc::new(());
     let (c_seed, c_binding) = ([113; 32], BoardBinding::legacy(generate_secret()));
     let c = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&c_seed), c_binding, false).await.unwrap()));
     hear(c_binding, &c, &session, &b_claim).await;
     hear(c_binding, &c, &session, &a_claim).await;
-    assert_eq!(c.borrow().trust.founder(), Some(b.my_id()), "C follows the claim it heard first: B's");
+    assert_eq!(c.borrow().trust().founder(), Some(b.my_id()), "C follows the claim it heard first: B's");
 
     let ask = c.borrow_mut().request_access("").expect("C asks to edit");
     a.accept(dup(&ask));
@@ -203,7 +203,7 @@ async fn a_stray_claim_heard_first_splits_a_third_device() {
     let owners_write = a.sign(lww("owner")).expect("A writes");
     assert!(c.borrow_mut().accept(owners_write).apply.is_empty(), "A's content never opens on C");
     let reloaded = Auth::load_authoritative(DeviceKey::from_seed(&c_seed), c_binding, true).await.unwrap();
-    assert_eq!(reloaded.trust.founder(), Some(b.my_id()), "a reload keeps the split");
+    assert_eq!(reloaded.trust().founder(), Some(b.my_id()), "a reload keeps the split");
 
     b.accept(ask);
     let strays = b.make_grant(c_id).expect("the stray claimer approves C");
@@ -214,7 +214,7 @@ async fn a_stray_claim_heard_first_splits_a_third_device() {
     let d = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&d_seed), d_binding, false).await.unwrap()));
     hear(d_binding, &d, &session, &a_claim).await;
     hear(d_binding, &d, &session, &b_claim).await;
-    assert_eq!(d.borrow().trust.founder(), Some(a.my_id()), "D heard A's claim first and stays on A's board");
+    assert_eq!(d.borrow().trust().founder(), Some(a.my_id()), "D heard A's claim first and stays on A's board");
     a.accept(d.borrow_mut().request_access("").expect("D asks to edit"));
     let d_id = d.borrow().my_id();
     hear(d_binding, &d, &session, &a.make_grant(d_id).expect("the owner approves D")).await;
@@ -266,11 +266,11 @@ fn switch_to_restricted_rotates_and_blinds_link_holders() {
     deliver(&v, &mut b);
     deliver(&v, &mut m);
     assert!(b.can_read(), "viewer: the link-holder reads");
-    let before = a.epochs.latest_held_seq().unwrap();
+    let before = a.epochs().latest_held_seq().unwrap();
 
     let r = a.set_access(AccessMode::Restricted).expect("back to restricted");
     assert!(r.send.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "entering restricted rotates");
-    assert_eq!(a.epochs.latest_held_seq(), Some(before + 1));
+    assert_eq!(a.epochs().latest_held_seq(), Some(before + 1));
     deliver(&r, &mut b);
     deliver(&r, &mut m);
     assert!(!b.can_read() && m.can_read());
@@ -343,7 +343,7 @@ fn waiting_access_entries_are_not_resent() {
     assert_eq!(a.mode(), AccessMode::Restricted);
     assert!(!a.catchup().iter().any(|x| matches!(x, MeshMsg::Trust(TrustEntry::Access { .. }))));
     let reloaded = Auth::load(DeviceKey::from_seed(&[104; 32]), BoardBinding::legacy(a.topic()));
-    assert!(!reloaded.entries.iter().any(|x| matches!(x, TrustEntry::Access { .. })), "not persisted");
+    assert!(!reloaded.entries().iter().any(|x| matches!(x, TrustEntry::Access { .. })), "not persisted");
 }
 
 /// A sibling tab's dial change arrives through its `storage` event: this tab
@@ -375,14 +375,14 @@ fn a_named_request_reaches_the_inbox_with_the_requesters_safety_code() {
     assert!(b.locked() && !b.authorized());
 
     a.accept(b.request_access("  Chrome on macOS\u{202E} ").expect("b asks"));
-    let mine = b.my_request.clone().expect("b remembers its request");
+    let mine = b.my_request().cloned().expect("b remembers its request");
     assert_eq!(mine.name, "Chrome on macOS?", "signed with the cleaned name");
     assert_eq!(a.pending().len(), 1);
     assert_eq!((a.pending()[0].name.as_str(), a.pending()[0].safety_code()), (mine.name.as_str(), mine.safety_code()));
 
     a.accept(b.request_access("Bob's laptop").expect("b asks again"));
     assert_eq!(a.pending().len(), 1, "one entry per device");
-    assert_eq!(a.pending()[0].safety_code(), b.my_request.as_ref().unwrap().safety_code(), "the newer request wins");
+    assert_eq!(a.pending()[0].safety_code(), b.my_request().unwrap().safety_code(), "the newer request wins");
 
     let c = DeviceKey::from_seed(&[108; 32]);
     a.accept(MeshMsg::Request(JoinRequest::create(&c, "Carol ")));
@@ -403,11 +403,11 @@ fn an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(mode: Acce
     }
     assert_eq!(b.mode(), mode);
     let _lost = b.request_access("Bob").expect("b asks while the owner is away");
-    let safety = b.my_request.as_ref().unwrap().safety_code();
+    let safety = b.my_request().unwrap().safety_code();
 
     let mut a = Auth::load(DeviceKey::from_seed(&[seeds.0; 32]), BoardBinding::legacy(topic_a));
     assert!(a.is_author() && a.pending().is_empty(), "the reloaded owner has heard no ask");
-    b.ask_schedule.on_sent(0); // the ask went out long before the owner came back
+    b.ask_schedule_mut().on_sent(0); // the ask went out long before the owner came back
     let mut asks = 0;
     for m in a.catchup() {
         for s in b.accept(m).send {
@@ -421,7 +421,7 @@ fn an_ask_made_while_the_owner_was_away_reaches_it_when_it_comes_back(mode: Acce
 
     deliver(&a.make_grant(b.my_id()).expect("owner approves b"), &mut b);
     assert!(b.authorized() && b.can_read() && b.can_write(), "b is in");
-    assert!(b.my_request.is_none() && b.pending_ask().is_none(), "nothing left to ask");
+    assert!(b.my_request().is_none() && b.pending_ask().is_none(), "nothing left to ask");
     assert!(load_ask(&topic_b).is_none(), "the persisted ask is dropped once granted");
 }
 
@@ -446,7 +446,7 @@ fn a_pending_ask_repeats_and_survives_a_reload() {
     deliver(&a.lock_as_author().expect("unclaimed board locks"), &mut b);
     assert!(b.ask_due(u64::MAX).is_none(), "nothing asked, nothing repeated");
     a.accept(b.request_access("Bob").expect("b asks"));
-    let safety = b.my_request.as_ref().unwrap().safety_code();
+    let safety = b.my_request().unwrap().safety_code();
 
     let now = js_sys::Date::now() as u64;
     assert!(b.ask_due(now).is_none(), "just asked");
@@ -459,16 +459,16 @@ fn a_pending_ask_repeats_and_survives_a_reload() {
 
     let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(topic_b));
     assert!(b.locked() && !b.authorized());
-    let mine = b.my_request.as_ref().expect("the reloaded requester is still waiting");
+    let mine = b.my_request().expect("the reloaded requester is still waiting");
     assert_eq!(mine.safety_code(), safety, "same safety code after the reload");
     assert!(b.ask_due(js_sys::Date::now() as u64 + 5_000).is_some(), "and keeps asking");
     let elsewhere = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(riftpipe_core::security::crypto::generate_secret()));
-    assert!(elsewhere.my_request.is_none(), "an ask is per board");
+    assert!(elsewhere.my_request().is_none(), "an ask is per board");
 
     deliver(&a.make_grant(b.my_id()).expect("owner approves b"), &mut b);
-    assert!(b.authorized() && b.my_request.is_none());
+    assert!(b.authorized() && b.my_request().is_none());
     let mut b = Auth::load(DeviceKey::from_seed(&[126; 32]), BoardBinding::legacy(topic_b));
-    assert!(b.my_request.is_none() && b.ask_due(u64::MAX).is_none(), "granted: no ask after a reload");
+    assert!(b.my_request().is_none() && b.ask_due(u64::MAX).is_none(), "granted: no ask after a reload");
 }
 
 /// A wrapped member whose auth catch-up got lost keeps asking: the owner
@@ -481,7 +481,7 @@ fn a_wrapped_members_repeated_request_draws_the_auth_state_again() {
     let mut b = Auth::load(DeviceKey::from_seed(&[74; 32]), BoardBinding::legacy(topic()));
     a.accept(MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new())));
     a.make_grant(b.my_id()).expect("owner grants b");
-    assert_eq!(b.epochs.latest_held_seq(), None, "b never got the grant nor the wrap");
+    assert_eq!(b.epochs().latest_held_seq(), None, "b never got the grant nor the wrap");
 
     let ask = || MeshMsg::Request(JoinRequest::create(&DeviceKey::from_seed(&[74; 32]), String::new()));
     let again = a.accept(ask());
@@ -489,7 +489,7 @@ fn a_wrapped_members_repeated_request_draws_the_auth_state_again() {
     assert!(again.send.iter().any(|m| matches!(m, MeshMsg::Epoch(_))), "current epoch re-sent");
     deliver(&again, &mut b);
     assert!(b.locked() && b.can_read(), "b knows the board is claimed and reads again");
-    assert_eq!(b.epochs.latest_held_seq(), Some(1));
+    assert_eq!(b.epochs().latest_held_seq(), Some(1));
     assert!(a.accept(ask()).send.is_empty(), "rate-limited: nothing within the window");
 }
 
@@ -501,7 +501,7 @@ fn claimed_board_seals_and_revoke_rotates() {
     let topic = riftpipe_core::security::crypto::generate_secret;
     let mut a = Auth::load(DeviceKey::from_seed(&[11; 32]), BoardBinding::legacy(topic()));
     let acc = a.lock_as_author().expect("unclaimed board locks");
-    assert_eq!(a.epochs.latest_held_seq(), Some(1), "claiming mints epoch 1");
+    assert_eq!(a.epochs().latest_held_seq(), Some(1), "claiming mints epoch 1");
 
     let mut b = Auth::load(DeviceKey::from_seed(&[12; 32]), BoardBinding::legacy(topic()));
     let mut c = Auth::load(DeviceKey::from_seed(&[13; 32]), BoardBinding::legacy(topic()));
@@ -510,7 +510,7 @@ fn claimed_board_seals_and_revoke_rotates() {
     deliver(&acc, &mut b);
     deliver(&acc, &mut c);
     assert!(b.locked() && !b.can_read(), "an un-approved device can't read a claimed board");
-    assert_eq!(b.epochs.latest_known_seq(), Some(1), "b learned epoch 1 from the wire");
+    assert_eq!(b.epochs().latest_known_seq(), Some(1), "b learned epoch 1 from the wire");
     let early = a.sign(SyncMsg::Lww { path: "early".into(), version: 1, bytes: b"0".to_vec() }).expect("owner seals");
     assert!(b.accept(dup(&early)).apply.is_empty(), "un-approved b can't open sealed content");
 
@@ -538,7 +538,7 @@ fn claimed_board_seals_and_revoke_rotates() {
     deliver(&r, &mut c);
     assert!(!c.can_read(), "the removed device lost read");
     assert!(b.can_read(), "the remaining member still reads");
-    assert_eq!(a.epochs.latest_held_seq(), Some(2), "removal rotated the epoch");
+    assert_eq!(a.epochs().latest_held_seq(), Some(2), "removal rotated the epoch");
 
     let s2 = a.sign(lww("y", b"2")).expect("owner seals under the new epoch");
     assert_eq!(b.accept(dup(&s2)).apply.len(), 1, "remaining member opens new content");
@@ -574,7 +574,7 @@ fn claimed_board_gates_deletes() {
     assert!(matches!(s, MeshMsg::Sealed(_)), "a claimed-board delete is sealed");
     assert!(matches!(a.accept(dup(&s)).apply.as_slice(), [SyncMsg::Delete { .. }]), "an approved device's delete lands");
     assert!(d.sign(del()).is_none(), "an ungranted device can't seal a delete");
-    let unsealed = MeshMsg::SignedSync(b.identity.sign_write(postcard::to_allocvec(&del()).unwrap()));
+    let unsealed = MeshMsg::SignedSync(b.identity().sign_write(postcard::to_allocvec(&del()).unwrap()));
     assert!(a.accept(unsealed).apply.is_empty(), "an unsealed delete on a claimed board is dropped");
 
     let _ = a.make_revoke(c_id).expect("owner removes c"); // not delivered to c
@@ -650,14 +650,14 @@ fn passkey_claim_then_link_a_second_device() {
     for m in &link.send {
         wrap.merge(a.accept(dup(m)));
     }
-    assert_eq!(a.trust.role(&b.my_id()), Some(Role::Admin), "the owner verified the passkey offline");
+    assert_eq!(a.trust().role(&b.my_id()), Some(Role::Admin), "the owner verified the passkey offline");
     deliver(&wrap, &mut b);
     assert!(b.can_read(), "the owner wrapped the linked device into the epoch");
     assert_eq!(b.accept(dup(&early)).apply.len(), 1, "it opens content sealed before it linked");
 
     deliver(&claim, &mut c);
     c.accept(dup(&link.send[0]));
-    assert!(c.trust.is_authorized(&b.my_id()) && !c.authorized(), "c verifies b's link; it authorizes b, not c");
+    assert!(c.trust().is_authorized(&b.my_id()) && !c.authorized(), "c verifies b's link; it authorizes b, not c");
 }
 
 /// One browser founds two boards with its one passkey: a link made for board 1
@@ -676,8 +676,8 @@ fn a_passkey_link_is_scoped_to_its_board() {
     let link = phone.link_by_passkey(cred.id.clone(), nonce, soft_assert(&sk, "localhost", &challenge)).expect("linked");
     owner_1.accept(dup(&link.send[0]));
     owner_2.accept(dup(&link.send[0]));
-    assert!(owner_1.trust.is_authorized(&phone.my_id()), "linked on board 1");
-    assert!(!owner_2.trust.is_authorized(&phone.my_id()), "but not on board 2");
+    assert!(owner_1.trust().is_authorized(&phone.my_id()), "linked on board 1");
+    assert!(!owner_2.trust().is_authorized(&phone.my_id()), "but not on board 2");
 }
 
 /// A passkey whose registrant was removed can't link anyone, so it's no longer
@@ -691,7 +691,7 @@ fn a_removed_registrants_passkey_is_not_offered() {
     let claim = a.lock_as_author().expect("unclaimed board locks");
     deliver(&claim, &mut b);
     deliver(&claim, &mut c);
-    let admin_b = a.identity.grant(b.my_id(), Role::Admin, Auth::fresh_nonce());
+    let admin_b = a.identity().grant(b.my_id(), Role::Admin, Auth::fresh_nonce());
     a.add_trust(admin_b.clone());
     b.add_trust(admin_b.clone());
     c.add_trust(admin_b);
@@ -731,13 +731,13 @@ fn a_removed_devices_passkey_link_resent_with_the_other_s_is_ignored() {
     let link = b.link_by_passkey(cred.id.clone(), nonce, soft_assert(&sk, "localhost", &challenge)).expect("linked");
     let MeshMsg::Trust(entry) = dup(&link.send[0]) else { panic!("the link goes first") };
     a.accept(MeshMsg::Trust(entry.clone()));
-    assert!(a.trust.is_authorized(&b.my_id()));
+    assert!(a.trust().is_authorized(&b.my_id()));
     a.make_revoke(b.my_id()).expect("owner removes b");
-    let stored = a.entries.len();
+    let stored = a.entries().len();
 
     let TrustEntry::PasskeyLink { device, cred_id, nonce, assertion } = entry else { panic!("a passkey link") };
     let resent = TrustEntry::PasskeyLink { device, cred_id, nonce, assertion: with_other_s(&assertion) };
     a.accept(MeshMsg::Trust(resent));
-    assert!(!a.trust.is_authorized(&b.my_id()), "the removed device stays removed");
-    assert_eq!(a.entries.len(), stored, "the re-signed copy isn't stored or re-sent");
+    assert!(!a.trust().is_authorized(&b.my_id()), "the removed device stays removed");
+    assert_eq!(a.entries().len(), stored, "the re-signed copy isn't stored or re-sent");
 }

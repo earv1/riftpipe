@@ -7,9 +7,14 @@ use crate::sync::recovery::RecoveryLock;
 #[cfg(test)]
 use crate::sync::recovery::with_recovery_lock;
 use riftpipe_core::network::reconnect::PeerBook;
+use riftpipe_core::security::auth_session::{
+    evaluate_trust_action, ordered_auth as core_ordered_auth, AuthConfig, AuthSession,
+    TrustAction as CoreTrustAction, TrustDraftInput,
+};
+use riftpipe_core::security::auth_store::{announce_id, trust_id, union_by};
 use riftpipe_core::security::epoch::{AccessMode, EpochAnnounce};
 use riftpipe_core::security::identity::{
-    BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog,
+    BoardBinding, ClaimDelegation, DeviceKey, TrustEntry, TrustLog,
 };
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::security::passkey::{PasskeyAssertion, PasskeyCredential};
@@ -59,15 +64,9 @@ impl InstalledTrust {
 }
 
 pub(super) fn ordered_auth(binding: BoardBinding, seed: [u8; 32], entries: &[TrustEntry]) -> Result<Auth, JsValue> {
-    let mut a = Auth::new(DeviceKey::from_seed(&seed), binding);
-    for e in entries {
-        let n = a.entries.len();
-        a.add_trust(e.clone());
-        if a.entries.len() != n + 1 || !a.trust.holds(e) {
-            return Err(storage_error("invalid authoritative trust entry order"));
-        }
-    }
-    Ok(a)
+    let session = core_ordered_auth(binding, DeviceKey::from_seed(&seed), entries)
+        .map_err(|e| storage_error(&e))?;
+    Ok(Auth::from_session(session))
 }
 
 /// Finish an already accepted revoke before doing anything with a newer trust entry.
@@ -79,20 +78,22 @@ pub(super) async fn load_trust_locked(lock: &RecoveryLock, binding: BoardBinding
     };
     if state.accepted_trust().is_none() {
         // Seed once from supported localStorage trust; the v1 text journal is not migrated.
-        let mut a = Auth::new(DeviceKey::from_seed(&[0; 32]), binding);
+        let mut a = AuthSession::with_identity(DeviceKey::from_seed(&[0; 32]), binding, AuthConfig::browser());
         for e in load_trust_entries(&binding, &device, false) { a.add_trust(e); }
+        let seeded = a.trust_entries().to_vec();
         state = lock.update(device, move |s| {
-            s.set_accepted_trust(a.entries).map_err(storage_error)?;
+            s.set_accepted_trust(seeded).map_err(storage_error)?;
             Ok(s.clone())
         }).await?;
     }
     if let Some(intent) = state.prepared_revoke() {
         let intent = intent.clone();
         state = lock.update(device, move |s| {
-            let mut a = ordered_auth(binding, [0; 32], s.accepted_trust().expect("initialized trust"))?;
+            let mut a = core_ordered_auth(binding, DeviceKey::from_seed(&[0; 32]), s.accepted_trust().expect("initialized trust"))
+                .map_err(|e| storage_error(&e))?;
             a.add_trust(intent.entry.clone());
-            if !a.trust.holds(&intent.entry) { return Err(storage_error("prepared revoke not authorized")); }
-            s.set_accepted_trust(a.entries).map_err(storage_error)?;
+            if !a.trust().holds(&intent.entry) { return Err(storage_error("prepared revoke not authorized")); }
+            s.set_accepted_trust(a.trust_entries().to_vec()).map_err(storage_error)?;
             s.finish_revoke(intent.id).map_err(storage_error)?;
             Ok(s.clone())
         }).await?;
@@ -119,7 +120,7 @@ pub(super) async fn update_trust_locked(
 ) -> Result<(bool, Accepted), JsValue> {
     let (seed, device, claimed, pending, delegation) = {
         let a = au.borrow();
-        (a.identity.seed(), a.my_id(), a.claimed_hint, a.deferred_trust.clone(), a.delegation.clone())
+        (a.identity().seed(), a.my_id(), a.claimed_hint(), a.deferred_trust.clone(), a.delegation().cloned())
     };
     if matches!(action, TrustAction::Refresh) {
         // Read in the lock, so every write committed before it (a sibling tab's, a bare prepared
@@ -143,24 +144,20 @@ pub(super) async fn update_trust_locked(
     let mut state = load_trust_locked(lock, binding, device).await?;
     if session.strong_count() == 0 { return Ok((false, Accepted::default())); }
     let entries = state.accepted_trust().expect("initialized trust");
-    let mut draft = ordered_auth(binding, seed, entries)?;
-    draft.claimed_hint = claimed;
-    draft.delegation = delegation;
-    let n = entries.len();
     let mut ok = false;
     let mut rotate = false;
     let mut deferred = pending;
     let mut sent: Vec<_> = entries.iter().filter(|e| {
-        matches!(e, TrustEntry::Revoke { by, .. } if by == &device) && !au.borrow().trust.holds(e)
+        matches!(e, TrustEntry::Revoke { by, .. } if by == &device) && !au.borrow().trust().holds(e)
     }).cloned().map(MeshMsg::Trust).collect();
-    let mut proposed = Vec::new();
     if let TrustAction::Revoke(target) = action {
-        if let Some(entry) = draft.prepare_revoke(target).filter(|_| draft.trust.is_authorized(&target)) {
+        let draft = ordered_auth(binding, seed, entries)?;
+        if let Some(entry) = draft.prepare_revoke(target).filter(|_| draft.trust().is_authorized(&target)) {
             let intent = RevokeIntent::new(entry.clone(), sy.borrow().snapshot_revoked(target));
             let id = intent.id;
             if let Err(e) = lock.update(device, move |s| {
                 let authoritative = ordered_auth(binding, seed, s.accepted_trust().expect("initialized trust"))?;
-                s.prepare_revoke(intent, &authoritative.trust).map_err(storage_error)
+                s.prepare_revoke(intent, authoritative.trust()).map_err(storage_error)
             }).await {
                 // A committed but ambiguously acknowledged prepare still uses the same signed entry.
                 if !matches!(lock.load(device).await, Lookup::Found(s) if s.prepared_revoke().is_some_and(|r| r.id == id)) {
@@ -172,52 +169,42 @@ pub(super) async fn update_trust_locked(
             ok = true;
         }
     } else {
-        match action {
-            TrustAction::Claim if !draft.locked() => proposed.push(draft.make_genesis()),
-            TrustAction::Grant(target) if draft.is_admin() => proposed.push(draft.identity.grant(target, Role::Member, Auth::fresh_nonce())),
-            TrustAction::Access(mode) if draft.is_admin() && draft.mode() != mode => {
-                if let Some(clock) = draft.trust.next_access_clock() {
-                    rotate = mode == AccessMode::Restricted && draft.mode() != AccessMode::Restricted;
-                    proposed.push(draft.identity.set_access(mode, clock, Auth::fresh_nonce()));
-                }
-            }
-            TrustAction::ClaimPasskey(cred) => {
-                if !draft.locked() {
-                    let genesis = draft.make_genesis();
-                    draft.add_trust(genesis.clone());
-                    proposed.push(genesis);
-                }
-                if draft.is_admin() && !draft.trust.passkeys().iter().any(|(c, _)| c.id == cred.id) {
-                    proposed.push(draft.identity.register_passkey(cred, Role::Admin, Auth::fresh_nonce()));
-                }
-            }
+        let core_action = match action {
+            TrustAction::Refresh => CoreTrustAction::Refresh,
+            TrustAction::Receive(e) => CoreTrustAction::Receive(e),
+            TrustAction::Claim => CoreTrustAction::Claim { delegation: None },
+            TrustAction::Grant(target) => CoreTrustAction::Grant(target),
+            TrustAction::Access(mode) => CoreTrustAction::SetAccess(mode),
+            TrustAction::ClaimPasskey(cred) => CoreTrustAction::ClaimWithPasskey(cred),
             TrustAction::LinkPasskey { cred_id, nonce, assertion } => {
-                proposed.push(TrustEntry::PasskeyLink { device, cred_id, nonce, assertion });
+                CoreTrustAction::LinkByPasskey { cred_id, nonce, assertion }
             }
-            TrustAction::Receive(entry) => {
-                let id = trust_entry_id(&entry);
-                if !draft.trust.holds(&entry) && !deferred.iter().any(|e| trust_entry_id(e) == id) {
-                    if deferred.len() >= 256 { deferred.remove(0); }
-                    deferred.push(entry);
-                }
-            }
-            _ => {}
-        }
-        for e in deferred.iter().chain(&proposed) { draft.add_trust(e.clone()); }
-        deferred.retain(|e| !draft.trust.holds(e));
-        ok = proposed.last().is_some_and(|e| draft.trust.holds(e));
-        sent.extend(proposed.into_iter().filter(|e| draft.trust.holds(e)).map(MeshMsg::Trust));
-        if draft.entries.len() != n {
+            TrustAction::Revoke(_) => unreachable!(),
+        };
+        let outcome = evaluate_trust_action(TrustDraftInput {
+            binding,
+            identity: DeviceKey::from_seed(&seed),
+            accepted_entries: entries,
+            claimed_hint: claimed,
+            delegation,
+            deferred,
+            action: core_action,
+            nonces: [Auth::fresh_nonce(), Auth::fresh_nonce()],
+        })
+        .map_err(|e| storage_error(&e))?;
+        deferred = outcome.deferred;
+        ok = outcome.ok;
+        rotate = outcome.rotate;
+        sent.extend(outcome.proposed_sent);
+        if outcome.changed {
+            let new_entries = outcome.entries;
+            let regranted = outcome.regranted_devices;
             state = lock.update(device, move |s| {
                 // A newly accepted grant is the only authority to clear this exact cut.
-                for entry in &draft.entries[n..] {
-                    let target = match entry {
-                        TrustEntry::Grant { device, .. } | TrustEntry::PasskeyLink { device, .. } => device,
-                        _ => continue,
-                    };
+                for target in &regranted {
                     if let Some(id) = s.cuts().get(target).map(|c| c.revoke_id) { s.drop_cut(target, id); }
                 }
-                s.set_accepted_trust(draft.entries).map_err(storage_error)?;
+                s.set_accepted_trust(new_entries).map_err(storage_error)?;
                 Ok(s.clone())
             }).await?;
             store_hex_postcard(&trust_store_key(&binding.topic), &state.accepted_trust().expect("initialized trust"));
@@ -520,16 +507,9 @@ pub(super) fn clear_delegation(topic: &[u8; 32]) {
 }
 
 /// Content address of a trust entry (dedups the persisted union).
+#[cfg(test)]
 pub(super) fn trust_entry_id(e: &TrustEntry) -> [u8; 32] {
-    *blake3::hash(&postcard::to_allocvec(e).unwrap_or_default()).as_bytes()
-}
-
-/// `stored` plus every item of `ours` not already in it (by `id`) — the
-/// persisted sets are content-addressed, so a union never loses anything.
-pub(super) fn union_by<T: Clone>(mut stored: Vec<T>, ours: &[T], id: impl Fn(&T) -> [u8; 32]) -> Vec<T> {
-    let have: std::collections::HashSet<[u8; 32]> = stored.iter().map(&id).collect();
-    stored.extend(ours.iter().filter(|e| !have.contains(&id(e))).cloned());
-    stored
+    trust_id(e)
 }
 
 /// Persist the trust log for `topic` so a claimed board — and its author +
@@ -538,7 +518,7 @@ pub(super) fn union_by<T: Clone>(mut stored: Vec<T>, ours: &[T], id: impl Fn(&T)
 pub(super) fn persist_trust_entries(topic: &[u8; 32], entries: &[TrustEntry]) {
     let key = trust_store_key(topic);
     let stored = load_hex_postcard::<Vec<TrustEntry>>(&key).unwrap_or_default();
-    store_hex_postcard(&key, &union_by(stored, entries, trust_entry_id));
+    store_hex_postcard(&key, &union_by(stored, entries, trust_id));
 }
 
 /// The trust log persisted for `topic`. Else a one-time look at the legacy
@@ -598,7 +578,7 @@ pub(crate) fn legacy_trust_founder() -> Option<Option<[u8; 32]>> {
 pub(super) fn persist_epochs(topic: &[u8; 32], announces: &[EpochAnnounce]) {
     let key = epoch_store_key(topic);
     let stored = load_hex_postcard::<Vec<EpochAnnounce>>(&key).unwrap_or_default();
-    store_hex_postcard(&key, &union_by(stored, announces, |a| *blake3::hash(&a.sig).as_bytes()));
+    store_hex_postcard(&key, &union_by(stored, announces, announce_id));
 }
 
 /// The epoch announces persisted for `topic`.

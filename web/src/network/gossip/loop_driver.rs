@@ -959,8 +959,8 @@ pub(super) fn auth_catchup(au: &Auth, my_id: [u8; 32], auth_complete: bool) -> V
     let auth_scope = if au.locked() { Scope::Swarm } else { Scope::Neighbors };
     let mut out: Vec<(Scope, MeshMsg)> = au.catchup().into_iter().map(|m| (auth_scope, m)).collect();
     // A board known to be claimed whose genesis we lack (`claimed_hint`) would read as unclaimed.
-    if auth_complete && (au.trust.founder().is_some() || !au.locked()) {
-        out.push((Scope::Swarm, MeshMsg::AuthComplete { id: my_id, founder: au.trust.founder() }));
+    if auth_complete && (au.trust().founder().is_some() || !au.locked()) {
+        out.push((Scope::Swarm, MeshMsg::AuthComplete { id: my_id, founder: au.trust().founder() }));
     }
     out
 }

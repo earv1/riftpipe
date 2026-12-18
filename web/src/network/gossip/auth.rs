@@ -1,8 +1,11 @@
 //! Board trust/epoch/access/passkey authorization state machine (`Auth`) for browser mesh sessions.
+//!
+//! Wraps [`riftpipe_core::security::auth_session::AuthSession`] with browser persistence
+//! (`localStorage` + `RecoveryLock`) and console diagnostics.
 
 use super::store::{
     clear_delegation, forget_ask, load_ask, load_delegation, load_epochs, load_trust_locked,
-    ordered_auth, persist_ask, persist_delegation, persist_epochs, trust_entry_id, InstalledTrust,
+    ordered_auth, persist_ask, persist_delegation, persist_epochs, InstalledTrust,
 };
 #[cfg(test)]
 use super::store::{
@@ -10,20 +13,19 @@ use super::store::{
     trust_store_key,
 };
 use crate::sync::recovery::with_recovery_lock;
-use riftpipe_core::security::epoch::{
-    board_mode, AccessMode, AccessResend, Admit, AuthResend, EpochBook, Ingested, Writer,
-};
+use riftpipe_core::security::auth_session::{AuthConfig, AuthEffects, AuthNotice, AuthSession};
+#[cfg(test)]
+use riftpipe_core::security::auth_store::AuthState;
+use riftpipe_core::security::epoch::{AccessMode, EpochBook};
 #[cfg(test)]
 use riftpipe_core::security::epoch::EpochAnnounce;
 use riftpipe_core::security::identity::{
-    passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog,
+    BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog,
 };
-use riftpipe_core::security::onboard::{
-    clean_name, is_canonical_name, AskReannounce, JoinRequest,
-};
-use riftpipe_core::security::passkey::PasskeyCredential;
+use riftpipe_core::security::onboard::JoinRequest;
 #[cfg(test)]
 use riftpipe_core::security::passkey::PasskeyAssertion;
+use riftpipe_core::security::passkey::PasskeyCredential;
 use riftpipe_core::sync::recovery::RecoveryState;
 use riftpipe_core::sync::{MeshMsg, SyncMsg};
 use wasm_bindgen::JsValue;
@@ -64,41 +66,7 @@ impl Accepted {
 /// board, so a claimed board stays claimed (and readable) across reloads. See
 /// `docs/security/`.
 pub struct Auth {
-    pub(super) identity: DeviceKey,
-    /// The board's trust-root binding — gossip topic (`H(secret)`) and, for v2
-    /// boards, the creating device — scopes the persisted trust log and epochs
-    /// to this board and decides which genesis entry this peer may sign.
-    pub(super) binding: BoardBinding,
-    /// A creator-signed `ClaimDelegation` for this device, cached across reloads
-    /// until this board has a founder (`install_trust`/`add_trust` clear it).
-    pub(super) delegation: Option<ClaimDelegation>,
-    pub(super) trust: TrustLog,
-    pub(super) entries: Vec<TrustEntry>,
-    pub(super) seen: std::collections::HashSet<[u8; 32]>,
-    /// Epoch keys this device can open, and (as owner) whom to wrap next.
-    pub(super) epochs: EpochBook,
-    /// Access requests received from would-be writers (owner side), deduped by
-    /// requesting device id — the "someone asked" inbox the UI renders.
-    pub(super) requests: Vec<JoinRequest>,
-    /// Our own outstanding access request (viewer side), re-announced (see
-    /// `ask_schedule`) so a late-arriving owner still sees it. Persisted per board
-    /// (`ASK_STORE_PREFIX`); cleared once granted.
-    pub(super) my_request: Option<JoinRequest>,
-    /// When to re-announce `my_request`.
-    pub(super) ask_schedule: AskReannounce,
-    /// This board is known to be claimed (an OPFS marker next to its files)
-    /// even if the trust log hasn't arrived — e.g. localStorage was cleared but
-    /// OPFS kept. Treated as claimed: nothing goes out in plaintext and the
-    /// Claim button can't race the real founder.
-    pub(super) claimed_hint: bool,
-    /// The OPFS claimed-marker is (being) written for this board.
-    pub(super) claim_marked: bool,
-    /// Admin: when to re-send our auth state to a wrapped member that still asks.
-    pub(super) auth_resend: AuthResend,
-    /// When to re-send the winning `Access` entry to a member writing in another mode's format.
-    pub(super) access_resend: AccessResend,
-    /// The mode last acted on (see note_mode_change).
-    pub(super) last_mode: AccessMode,
+    session: AuthSession,
     pub(super) deferred_trust: Vec<TrustEntry>,
     /// What this Auth's trust was last installed from (`install_trust`): a trust refresh that
     /// finds the same in the ledger and localStorage has nothing to install.
@@ -112,25 +80,12 @@ pub struct Auth {
 
 impl Auth {
     pub(super) fn new(identity: DeviceKey, binding: BoardBinding) -> Self {
-        let epochs = EpochBook::new(&identity);
-        let mut trust = TrustLog::new();
-        trust.set_board(binding);
+        Self::from_session(AuthSession::with_identity(identity, binding, AuthConfig::browser()))
+    }
+
+    pub(super) fn from_session(session: AuthSession) -> Self {
         Auth {
-            identity,
-            binding,
-            delegation: None,
-            trust,
-            entries: Vec::new(),
-            seen: Default::default(),
-            epochs,
-            requests: Vec::new(),
-            my_request: None,
-            ask_schedule: AskReannounce::default(),
-            claimed_hint: false,
-            claim_marked: false,
-            auth_resend: AuthResend::new(),
-            access_resend: AccessResend::new(),
-            last_mode: AccessMode::LinkEditor,
+            session,
             deferred_trust: Vec::new(),
             installed: None,
             #[cfg(test)]
@@ -140,24 +95,127 @@ impl Auth {
         }
     }
 
+    fn now_ms() -> u64 {
+        js_sys::Date::now() as u64
+    }
+
+    pub(super) fn identity(&self) -> &DeviceKey {
+        self.session.identity().expect("browser Auth always has an identity")
+    }
+
+    pub(super) fn binding(&self) -> BoardBinding {
+        self.session.binding().expect("browser Auth always has a board binding")
+    }
+
     /// This board's gossip topic (`binding.topic`).
     pub(super) fn topic(&self) -> [u8; 32] {
-        self.binding.topic
+        self.binding().topic
+    }
+
+    pub(super) fn trust(&self) -> &TrustLog {
+        self.session.trust()
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> &[TrustEntry] {
+        self.session.trust_entries()
+    }
+
+    pub(super) fn epochs(&self) -> &EpochBook {
+        self.session.epochs().expect("browser Auth always has an EpochBook")
+    }
+
+    pub(super) fn delegation(&self) -> Option<&ClaimDelegation> {
+        self.session.delegation()
+    }
+
+    pub(super) fn set_delegation(&mut self, delegation: Option<ClaimDelegation>) {
+        self.session.set_delegation(delegation);
+    }
+
+    pub(super) fn my_request(&self) -> Option<&JoinRequest> {
+        self.session.my_request()
+    }
+
+    pub(super) fn claimed_hint(&self) -> bool {
+        self.session.claimed_hint()
+    }
+
+    #[cfg(test)]
+    pub(super) fn writes_held(&self) -> bool {
+        self.session.writes_held()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ask_schedule_mut(&mut self) -> &mut riftpipe_core::security::onboard::AskReannounce {
+        self.session.ask_schedule_mut()
+    }
+
+    fn apply_effects(&mut self, effects: AuthEffects) -> Accepted {
+        #[cfg(test)]
+        if self.legacy_test_storage && effects.persist_auth {
+            persist_trust_entries(&self.topic(), self.session.trust_entries());
+        }
+        if effects.persist_epochs {
+            persist_epochs(&self.topic(), self.session.epoch_announces());
+        }
+        if effects.cleared_ask {
+            forget_ask(&self.topic());
+        }
+        if effects.cleared_delegation {
+            clear_delegation(&self.topic());
+        }
+        for notice in effects.notices {
+            match notice {
+                AuthNotice::ModeChanged(m) => {
+                    web_sys::console::info_1(
+                        &format!("[access] board access is now {} ({})", m.as_str(), m.describe()).into(),
+                    );
+                }
+                AuthNotice::EpochRotated { seq, wraps, for_restricted } => {
+                    if for_restricted {
+                        web_sys::console::info_1(
+                            &format!("[epoch] rotated to epoch {seq} for the switch to restricted").into(),
+                        );
+                    } else {
+                        web_sys::console::info_1(
+                            &format!("[epoch] rotated to epoch {seq} — {wraps} device(s) wrapped in").into(),
+                        );
+                    }
+                }
+                AuthNotice::EpochUnheld { seq } => {
+                    web_sys::console::info_1(
+                        &format!(
+                            "[epoch] no key for epoch {seq} — this device is not wrapped in (revoked, or not yet approved)"
+                        )
+                        .into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Accepted {
+            apply: effects.admitted_sync.into_iter().map(|(m, _)| m).collect(),
+            read_only: effects.read_only_sync.into_iter().map(|(m, _)| m).collect(),
+            send: effects.send.into_iter().map(|(_, m)| m).collect(),
+            send_full_state: effects.writes_unheld,
+        }
     }
 
     #[cfg(test)]
     pub fn load(identity: DeviceKey, binding: BoardBinding) -> Self {
         let mut a = Self::new(identity, binding);
         a.legacy_test_storage = true;
-        for e in load_trust_entries(&binding, &a.identity.id(), true) {
+        for e in load_trust_entries(&binding, &a.my_id(), true) {
             a.add_trust(e);
         }
-        for an in load_epochs(&binding.topic) {
-            a.epochs.ingest(an, &a.trust);
-        }
-        a.last_mode = a.mode();
+        a.session.restore_state(AuthState {
+            trust: Vec::new(),
+            epochs: load_epochs(&binding.topic),
+        });
         // Anything this produces is in the book and goes out with the catch-up.
-        let _ = a.maintain();
+        let fx = a.session.startup();
+        let _ = a.apply_effects(fx);
         a.restore_ask();
         a
     }
@@ -165,93 +223,41 @@ impl Auth {
     /// Ingest a trust entry (idempotent), remember it for neighbor catch-up, and
     /// persist. The wire/load is the source; we persist our own converged view.
     pub fn add_trust(&mut self, e: TrustEntry) {
-        // An equivalent of an entry already applied (a passkey link re-sent with the
-        // other valid ECDSA signature) is nothing new: don't store or re-send it.
-        if self.trust.holds(&e) {
-            return;
-        }
-        // Only applied entries are stored, persisted and re-sent: one still waiting for
-        // its signer stays in the (capped) trust-log buffer until it applies.
-        if self.trust.apply(e.clone()) {
-            self.store_entry(e);
-        }
-        for d in self.trust.take_newly_applied() {
-            self.store_entry(d);
-        }
-        #[cfg(test)]
-        if self.legacy_test_storage {
-            persist_trust_entries(&self.topic(), &self.entries);
-        }
-        // A grant may have resolved pending asks: drop any request whose device
-        // is now authorized, and clear our own once we're in.
-        let trust = &self.trust;
-        self.requests.retain(|r| !trust.is_authorized(&r.device_id));
-        if self.my_request.is_some() && self.trust.is_authorized(&self.my_id()) {
-            self.my_request = None;
-            self.ask_schedule.clear();
-            forget_ask(&self.topic());
-        }
-        if self.trust.founder().is_some() {
-            self.delegation = None;
+        let (_, effects) = self.session.add_trust_with_effects(e);
+        if self.session.founder().is_some() {
             clear_delegation(&self.topic());
         }
+        let _ = self.apply_effects(effects);
     }
 
     pub(super) fn ingest_gossip_delegation(&mut self, d: ClaimDelegation) -> bool {
-        let Some(creator) = self.binding.creator else { return false };
-        if !self.locked()
-            && d.delegate == self.my_id()
-            && self.delegation.is_none()
-            && d.verify(&self.topic(), &creator)
-        {
-            persist_delegation(&self.topic(), &d);
-            self.delegation = Some(d);
+        let effects = self.session.ingest_gossip_delegation(d);
+        if effects.auth_changed {
+            if let Some(stored) = self.session.delegation() {
+                persist_delegation(&self.topic(), stored);
+            }
             true
         } else {
             false
         }
     }
 
-    /// Remember an applied trust entry for catch-up (deduped); `true` if new.
-    pub(super) fn store_entry(&mut self, e: TrustEntry) -> bool {
-        let fresh = self.seen.insert(trust_entry_id(&e));
-        if fresh {
-            self.entries.push(e);
-        }
-        fresh
-    }
-
-    /// Repair for a member that missed an `Access` entry (see `AccessResend`): `gm` is
-    /// content an authorized peer sent in another mode's format than ours. Re-sends our
-    /// winning entry.
-    pub(super) fn access_repair(&mut self, gm: &MeshMsg, acc: &mut Accepted) {
-        let MeshMsg::SignedSync(sw) = gm else { return };
-        let Some(author) = sw.author_verified() else { return };
-        let me = Some(self.my_id());
-        if let Some(entry) = self.access_resend.due(&author, me, &self.trust, js_sys::Date::now() as u64) {
-            acc.send.push(MeshMsg::Trust(entry));
-        }
-    }
-
     /// A board is locked once it has an author (genesis) — or once we know it
     /// was claimed even before its trust log arrives ([`Self::set_claimed_hint`]).
     pub(super) fn locked(&self) -> bool {
-        self.trust.founder().is_some() || self.claimed_hint
+        self.session.locked()
     }
 
     /// The board's OPFS marker says it is claimed: treat it as claimed until the
     /// trust log arrives (restricted, holding no key: nothing goes out unsealed).
     pub fn set_claimed_hint(&mut self) {
-        self.claimed_hint = true;
-        self.claim_marked = true;
+        let _ = self.session.mark_claimed_hint();
     }
 
     /// `true` once, when the board first has a founder and the OPFS claimed
     /// marker hasn't been written yet — the driver writes it.
     pub(super) fn take_claim_to_mark(&mut self) -> bool {
-        let due = self.trust.founder().is_some() && !self.claim_marked;
-        self.claim_marked |= due;
-        due
+        self.session.take_claim_to_mark()
     }
 
     /// How this board gates reads and writes — the **only** place the browser
@@ -259,70 +265,44 @@ impl Auth {
     /// Admin-signed general-access setting, defaulting to `Restricted` (see
     /// `core::epoch::board_mode`).
     pub(super) fn mode(&self) -> AccessMode {
-        board_mode(&self.trust, self.claimed_hint)
+        self.session.mode()
     }
 
     /// Can we read new content? Always on an open or Viewer board; on a restricted
     /// one only while we hold the latest epoch key.
     pub(super) fn can_read(&self) -> bool {
-        !self.mode().seals_content() || self.epochs.holds_latest()
-    }
-
-    /// A link-holder on an Anyone-with-link Viewer board that isn't a member.
-    pub(super) fn view_only(&self) -> bool {
-        self.mode() == AccessMode::LinkViewer && !self.authorized()
+        self.session.can_read()
     }
 
     /// May this device's edits go out (UI: `canWrite`)?
     pub(super) fn can_write(&self) -> bool {
-        self.mode() == AccessMode::LinkEditor || self.authorized()
+        self.session.can_write()
     }
 
-    /// The dial moved: log it, and — unless view-only — ask for our full state wrapped for the
-    /// new mode, so newly admitted readers catch up and peers that missed the switch are repaired.
-    pub(super) fn note_mode_change(&mut self, acc: &mut Accepted) {
-        let m = self.mode();
-        if m == self.last_mode {
-            return;
-        }
-        self.last_mode = m;
-        web_sys::console::info_1(&format!("[access] board access is now {} ({})", m.as_str(), m.describe()).into());
-        if !self.view_only() {
-            acc.send_full_state = true;
-        }
+    /// View-only (Anyone with link: Viewer, and not an authorized member):
+    /// reads stay live, local edits are never sent.
+    pub(super) fn view_only(&self) -> bool {
+        self.session.view_only()
     }
 
     pub(super) fn my_id(&self) -> [u8; 32] {
-        self.identity.id()
-    }
-    pub(super) fn authorized(&self) -> bool {
-        self.trust.is_authorized(&self.my_id())
-    }
-    pub(super) fn is_author(&self) -> bool {
-        self.trust.founder() == Some(self.my_id())
-    }
-    pub(super) fn is_admin(&self) -> bool {
-        self.trust.role(&self.my_id()) == Some(Role::Admin)
-    }
-    pub(crate) fn can_claim(&self) -> bool {
-        !self.locked()
-            && match self.binding.creator {
-                None => true,
-                Some(c) => self.my_id() == c || self.delegation.is_some(),
-            }
+        self.identity().id()
     }
 
-    pub(super) fn make_genesis(&self) -> TrustEntry {
-        if self.binding.creator.is_some() {
-            let delegation = if self.binding.creator == Some(self.my_id()) {
-                None
-            } else {
-                self.delegation.clone()
-            };
-            self.identity.bound_genesis(&self.topic(), delegation)
-        } else {
-            self.identity.genesis()
-        }
+    pub(super) fn authorized(&self) -> bool {
+        self.session.me_authorized()
+    }
+
+    pub(super) fn is_author(&self) -> bool {
+        self.session.is_author()
+    }
+
+    pub(super) fn is_admin(&self) -> bool {
+        self.session.is_admin()
+    }
+
+    pub(crate) fn can_claim(&self) -> bool {
+        self.session.can_claim()
     }
 
     pub(super) fn fresh_nonce() -> [u8; 16] {
@@ -335,48 +315,29 @@ impl Auth {
     /// Returns the genesis + epoch announce to broadcast.
     #[cfg(test)]
     pub(super) fn lock_as_author(&mut self) -> Option<Accepted> {
-        if self.locked() {
-            return None;
-        }
-        let g = self.make_genesis();
-        self.add_trust(g.clone());
-        self.last_mode = self.mode();
-        let mut acc = self.maintain();
-        acc.send.insert(0, MeshMsg::Trust(g));
-        Some(acc)
+        let effects = self.session.claim(None)?;
+        Some(self.apply_effects(effects))
     }
 
     /// Grant `device` Member access (we must be an Admin) and wrap it into the
     /// current epoch if we know its encryption key. Returns what to broadcast.
     #[cfg(test)]
     pub(super) fn make_grant(&mut self, device: [u8; 32]) -> Option<Accepted> {
-        if !self.is_admin() {
-            return None;
-        }
-        let e = self.identity.grant(device, Role::Member, Self::fresh_nonce());
-        self.add_trust(e.clone());
-        let mut acc = self.maintain();
-        acc.send.insert(0, MeshMsg::Trust(e));
-        Some(acc)
+        let effects = self.session.grant(device, Role::Member, Self::fresh_nonce())?;
+        Some(self.apply_effects(effects))
     }
 
     /// Remove `device` (we must be an Admin; never the founder, never ourselves):
     /// a signed revoke, then a rotation to a new epoch it isn't wrapped into, so it
     /// can't read anything new. Returns what to broadcast.
     pub(super) fn prepare_revoke(&self, device: [u8; 32]) -> Option<TrustEntry> {
-        if !self.is_admin() || self.trust.founder() == Some(device) || device == self.my_id() {
-            return None;
-        }
-        Some(self.identity.revoke(device, Self::fresh_nonce()))
+        self.session.prepare_revoke(device, Self::fresh_nonce())
     }
 
     #[cfg(test)]
     pub(super) fn make_revoke(&mut self, device: [u8; 32]) -> Option<Accepted> {
-        let e = self.prepare_revoke(device)?;
-        self.add_trust(e.clone());
-        let mut acc = self.maintain();
-        acc.send.insert(0, MeshMsg::Trust(e));
-        Some(acc)
+        let effects = self.session.revoke(device, Self::fresh_nonce())?;
+        Some(self.apply_effects(effects))
     }
 
     /// Move the general-access dial to `mode` (we must be an Admin of a claimed board): a
@@ -384,37 +345,8 @@ impl Auth {
     /// `None` if we can't, or it's already `mode`.
     #[cfg(test)]
     pub(super) fn set_access(&mut self, mode: AccessMode) -> Option<Accepted> {
-        if !self.is_admin() || self.mode() == mode {
-            return None;
-        }
-        let old = self.mode();
-        let clock = self.trust.next_access_clock()?;
-        let e = self.identity.set_access(mode, clock, Self::fresh_nonce());
-        self.add_trust(e.clone());
-        let mut acc = Accepted { send: vec![MeshMsg::Trust(e)], ..Default::default() };
-        if old != AccessMode::Restricted && mode == AccessMode::Restricted {
-            if let Some(a) = self.epochs.rotate(&self.identity, &self.trust) {
-                web_sys::console::info_1(&format!("[epoch] rotated to epoch {} for the switch to restricted", a.seq).into());
-                persist_epochs(&self.topic(), self.epochs.announces());
-                acc.send.push(MeshMsg::Epoch(a));
-            }
-        }
-        acc.merge(self.maintain());
-        self.note_mode_change(&mut acc);
-        Some(acc)
-    }
-
-    /// Register `cred` as a board passkey conferring Admin (we must be an Admin): a
-    /// device of ours presenting an assertion from it later joins with no approve click.
-    /// `None` if we can't, or it's already registered.
-    #[cfg(test)]
-    pub(super) fn register_passkey(&mut self, cred: PasskeyCredential) -> Option<Accepted> {
-        if !self.is_admin() || self.trust.passkeys().iter().any(|(c, _)| c.id == cred.id) {
-            return None;
-        }
-        let e = self.identity.register_passkey(cred, Role::Admin, Self::fresh_nonce());
-        self.add_trust(e.clone());
-        Some(Accepted { send: vec![MeshMsg::Trust(e)], ..Default::default() })
+        let effects = self.session.set_access(mode, Self::fresh_nonce())?;
+        Some(self.apply_effects(effects))
     }
 
     /// "Claim with passkey": claim the board if unclaimed, then register `cred`.
@@ -422,63 +354,28 @@ impl Auth {
     /// (the claim itself must still go out).
     #[cfg(test)]
     pub(super) fn claim_with_passkey(&mut self, cred: PasskeyCredential) -> (bool, Accepted) {
-        let mut acc = Accepted::default();
-        if !self.locked() {
-            if let Some(l) = self.lock_as_author() {
-                acc.merge(l);
-            }
-        }
-        let reg = self.register_passkey(cred);
-        let ok = reg.is_some();
-        acc.merge(reg.unwrap_or_default());
-        (ok, acc)
+        let (ok, effects) = self.session.claim_with_passkey(cred, Self::fresh_nonce());
+        (ok, self.apply_effects(effects))
     }
 
     /// Registered passkeys that can link a device from relying party `rp_id`: their
     /// registrant is still an Admin, and a credential asserts only on its own RP id.
     pub(super) fn passkeys_for(&self, rp_id: &str) -> Vec<PasskeyCredential> {
-        self.trust.linking_passkeys().into_iter().filter(|c| c.rp_id == rp_id).collect()
+        self.session.passkeys_for(rp_id)
     }
 
     /// What a passkey-link ceremony needs: `(challenge, nonce, credentials to allow)`.
     /// `None` if there's nothing to link: no genesis yet, already authorized, or no
     /// passkey registered for `rp_id`.
     pub(super) fn passkey_link_ask(&self, rp_id: &str) -> Option<([u8; 32], [u8; 16], Vec<PasskeyCredential>)> {
-        let founder = self.trust.founder()?;
-        if self.authorized() {
-            return None;
-        }
-        let creds = self.passkeys_for(rp_id);
-        if creds.is_empty() {
-            return None;
-        }
-        let nonce = Self::fresh_nonce();
-        Some((passkey_link_challenge(&self.topic(), &founder, &self.my_id(), &nonce), nonce, creds))
+        self.session.passkey_link_ask(rp_id, Self::fresh_nonce())
     }
 
-    /// Join with a passkey assertion (from the ceremony `passkey_link_ask` set up). It
-    /// is verified locally first, so an assertion that doesn't verify is neither
-    /// stored nor sent. One that verifies but doesn't authorize us yet (its
-    /// registrant isn't an Admin in our log) is kept in the log — it applies if that
-    /// changes — but not sent. On success: the `PasskeyLink` entry, then our read
-    /// request (so an online Admin wraps us into the current epoch). `None` unless
-    /// it authorized us.
+    /// Join with a passkey assertion (from the ceremony `passkey_link_ask` set up).
     #[cfg(test)]
     pub(super) fn link_by_passkey(&mut self, cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion) -> Option<Accepted> {
-        let founder = self.trust.founder()?;
-        let (cred, _) = self.trust.passkeys().into_iter().find(|(c, _)| c.id == cred_id)?;
-        if !cred.verify(&assertion, &passkey_link_challenge(&self.topic(), &founder, &self.my_id(), &nonce)) {
-            return None;
-        }
-        let e = TrustEntry::PasskeyLink { device: self.my_id(), cred_id, nonce, assertion };
-        self.add_trust(e.clone());
-        if !self.authorized() {
-            return None;
-        }
-        let mut acc = self.maintain();
-        acc.send.insert(0, MeshMsg::Trust(e));
-        acc.send.extend(self.read_request());
-        Some(acc)
+        let effects = self.session.link_by_passkey(cred_id, nonce, assertion)?;
+        Some(self.apply_effects(effects))
     }
 
     /// Wrap an outgoing write: a `SignedSync` when the mode requires signed writes,
@@ -487,111 +384,62 @@ impl Auth {
     /// stays in the syncer and goes out with our full state once we're wrapped in),
     /// and for anything but a read request while view-only.
     pub(super) fn sign(&self, msg: SyncMsg) -> Option<MeshMsg> {
-        if self.view_only() && !msg.is_read_request() {
-            return None;
-        }
-        let mode = self.mode();
-        let signed = if mode.requires_signed_writes() {
-            let payload = postcard::to_allocvec(&msg).unwrap_or_default();
-            MeshMsg::SignedSync(self.identity.sign_write(payload))
-        } else {
-            MeshMsg::Sync(msg)
-        };
-        if mode.seals_content() {
-            self.epochs.seal(&signed, &self.trust)
-        } else {
-            Some(signed)
-        }
+        self.session.sign_mesh(msg)
     }
 
     /// Ask to become a writer on a locked board: build a join request signed with
-    /// display name `name` (cleaned to the canonical form every peer accepts, see
-    /// `is_canonical_name`), remember it for re-announce, and return it to
-    /// broadcast. `None` when there's nothing to ask (open board, or we're
-    /// already authorized).
+    /// display name `name`, remember it for re-announce, and return it to broadcast.
+    /// `None` when there's nothing to ask (open board, or we're already authorized).
     pub(super) fn request_access(&mut self, name: &str) -> Option<MeshMsg> {
-        if !self.locked() || self.authorized() {
-            return None;
+        let effects = self.session.request_access(name, Self::now_ms())?;
+        if let Some(req) = self.session.my_request() {
+            persist_ask(&self.topic(), req);
         }
-        let req = JoinRequest::create(&self.identity, clean_name(name));
-        persist_ask(&self.topic(), &req);
-        self.my_request = Some(req.clone());
-        self.ask_schedule.on_sent(js_sys::Date::now() as u64);
-        Some(MeshMsg::Request(req))
+        let acc = self.apply_effects(effects);
+        acc.send.into_iter().next()
     }
 
     /// Our ask while it still stands: on a claimed board we're not authorized on.
+    #[cfg(test)]
     pub(super) fn pending_ask(&self) -> Option<MeshMsg> {
-        if !self.locked() || self.authorized() {
-            return None;
-        }
-        self.my_request.clone().map(MeshMsg::Request)
+        self.session.pending_ask()
     }
 
     /// The backed-off re-announce of our pending ask, if it's due at `now` (the driver's tick):
     /// gossip is ephemeral, so an ask made while no Admin was listening is otherwise lost.
     pub(super) fn ask_due(&mut self, now: u64) -> Option<MeshMsg> {
-        let ask = self.pending_ask()?;
-        self.ask_schedule.due(now).then_some(ask)
+        self.session.ask_due(now)
     }
 
-    /// An Admin's trust / epoch state just reached us (it came online, e.g. reloaded, and
-    /// flooded its catch-up): re-send our pending ask now. iroh-gossip raises NeighborUp only
-    /// on the side that sees the new peer, so this is how a requester learns of an owner who
-    /// came back.
+    /// An Admin's trust / epoch state just reached us: re-send our pending ask now.
     pub(super) fn ask_nudge(&mut self) -> Option<MeshMsg> {
-        let ask = self.pending_ask()?;
-        self.ask_schedule.nudge(js_sys::Date::now() as u64).then_some(ask)
+        self.session.ask_nudge(Self::now_ms())
     }
 
     /// Reload: pick our persisted ask on this board back up — still waiting, same safety
     /// code — unless we've been granted since (then it's dropped).
     pub(super) fn restore_ask(&mut self) {
         let Some(req) = load_ask(&self.topic()) else { return };
-        if req.device_id != self.my_id() || !req.verify() || self.authorized() {
+        if !self.session.restore_ask(req, Self::now_ms()) {
             forget_ask(&self.topic());
-            return;
         }
-        self.my_request = Some(req);
-        self.ask_schedule.on_sent(js_sys::Date::now() as u64);
     }
 
     /// Our signed join request while we're approved but can't read or write yet (a
     /// gated mode, not holding the latest epoch key) — broadcast to the whole swarm
     /// so an Admin (maybe not a direct neighbor) learns our encryption key and wraps us in.
     pub(super) fn read_request(&self) -> Option<MeshMsg> {
-        (self.mode() != AccessMode::LinkEditor && self.authorized() && !self.epochs.holds_latest())
-            .then(|| MeshMsg::Request(JoinRequest::create(&self.identity, String::new())))
-    }
-
-    /// Record an incoming access request: an authentic one with a canonical name
-    /// (`is_canonical_name`: the safety code hashes the signed name, so the name
-    /// shown must be exactly that) teaches the epoch book the device's encryption
-    /// key (owner side: whom to wrap); it joins the inbox if the device isn't
-    /// already authorized. One entry per device: a re-signed request (new name)
-    /// replaces the older one, so the inbox shows the code the requester shows.
-    pub(super) fn ingest_request(&mut self, req: JoinRequest) {
-        if !req.verify() || !is_canonical_name(&req.name) {
-            return;
-        }
-        self.epochs.learn_request(&req);
-        if self.trust.is_authorized(&req.device_id) {
-            return;
-        }
-        match self.requests.iter_mut().find(|r| r.device_id == req.device_id) {
-            Some(old) => *old = req,
-            None => self.requests.push(req),
-        }
+        self.session.read_request()
     }
 
     /// Pending asks awaiting our approval (only meaningful when we can grant).
-    pub(super) fn pending(&self) -> &[JoinRequest] {
-        &self.requests
+    pub(super) fn pending(&self) -> Vec<&JoinRequest> {
+        self.session.pending_requests().iter().map(|p| &p.request).collect()
     }
 
     /// Authorized devices with their roles, sorted by id.
     pub(super) fn members(&self) -> Vec<([u8; 32], Role)> {
-        self.trust.devices()
+        self.session.members()
     }
 
     /// The messages to catch a neighbor up (gossip is ephemeral): every trust
@@ -599,107 +447,7 @@ impl Auth {
     /// are known Admins), plus our own outstanding ask so a late-arriving owner
     /// sees it.
     pub(super) fn catchup(&self) -> Vec<MeshMsg> {
-        let mut out: Vec<MeshMsg> = self.entries.iter().cloned().map(MeshMsg::Trust).collect();
-        out.extend(self.epochs.announces().iter().cloned().map(MeshMsg::Epoch));
-        if !self.authorized() {
-            if let Some(req) = &self.my_request {
-                out.push(MeshMsg::Request(req.clone()));
-            }
-        }
-        out
-    }
-
-    /// Classify content (already opened if it arrived sealed) through the write gate
-    /// (`AccessMode::admit`): into `acc.apply`, into `acc.read_only`, or dropped. A
-    /// signed write whose signature doesn't verify is dropped.
-    pub(super) fn admit_into(&self, gm: MeshMsg, acc: &mut Accepted) {
-        let (msg, writer) = match gm {
-            MeshMsg::Sync(s) => (s, Writer::Unsigned),
-            MeshMsg::SignedSync(sw) => {
-                let Some(author) = sw.author_verified() else { return };
-                let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) })
-            }
-            _ => return,
-        };
-        match self.mode().admit(&msg, writer) {
-            Admit::Apply => acc.apply.push(msg),
-            Admit::ReadOnly => acc.read_only.push(msg),
-            Admit::Drop => {}
-        }
-    }
-
-    /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
-    /// still asks gets our trust log and the latest epoch's announces again.
-    pub(super) fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
-        let now = js_sys::Date::now() as u64;
-        if !self.auth_resend.due(&requester, &self.my_id(), &self.trust, &self.epochs, now) {
-            return Vec::new();
-        }
-        let trust = self.entries.iter().cloned().map(MeshMsg::Trust);
-        trust.chain(self.epochs.latest_announces().into_iter().map(MeshMsg::Epoch)).collect()
-    }
-
-    /// Admin housekeeping on a claimed board, any access mode (see
-    /// `EpochBook::maintain`): the founder mints epoch 1, an epoch still wrapping a
-    /// revoked device is rotated away, newly authorized devices are wrapped in (then
-    /// our full state goes out so they catch up). Empty on an open board or for non-admins.
-    pub(super) fn maintain(&mut self) -> Accepted {
-        let mut acc = Accepted::default();
-        if self.trust.founder().is_none() {
-            return acc;
-        }
-        let m = self.epochs.maintain(&self.identity, &self.trust);
-        if let Some((seq, n)) = m.rotated {
-            web_sys::console::info_1(&format!("[epoch] rotated to epoch {seq} — {n} device(s) wrapped in").into());
-        }
-        if !m.announces.is_empty() {
-            persist_epochs(&self.topic(), self.epochs.announces());
-        }
-        acc.send = m.announces.into_iter().map(MeshMsg::Epoch).collect();
-        acc.send_full_state = m.added > 0;
-        acc
-    }
-
-    /// Are our writes held back right now (restricted, and `EpochBook::can_seal`
-    /// says no: no key, the epoch we hold isn't the latest, or it still wraps a
-    /// revoked device — or view-only on a Viewer board)?
-    pub(super) fn writes_held(&self) -> bool {
-        (self.mode().seals_content() && !self.epochs.can_seal(&self.trust)) || self.view_only()
-    }
-
-    /// A hold that lifted without a new key (e.g. the revoked device was
-    /// re-granted before the rotation reached us): send the held writes too.
-    pub(super) fn release_if_unheld(&self, was_held: bool, acc: &mut Accepted) {
-        if was_held && !self.writes_held() {
-            acc.send_full_state = true;
-        }
-    }
-
-    /// Act on what accepting announce(s) changed: persist, apply content parked
-    /// for a newly-held key, broadcast our full state on any newly-held key (it
-    /// carries edits held back while keyless or while our latest epoch still
-    /// wrapped a revoked device), then run Admin maintenance.
-    pub(super) fn followups(&mut self, ing: Ingested) -> Accepted {
-        if ing.changed {
-            persist_epochs(&self.topic(), self.epochs.announces());
-        }
-        if let Some(seq) = ing.unheld {
-            web_sys::console::info_1(
-                &format!("[epoch] no key for epoch {seq} — this device is not wrapped in (revoked, or not yet approved)").into(),
-            );
-        }
-        let mut acc = Accepted {
-            // A newly-held epoch releases writes held back: edits made while
-            // keyless, or between a revoke and its rotation (`EpochBook::seal`).
-            send_full_state: ing.held.is_some(),
-            ..Default::default()
-        };
-        for m in ing.released {
-            self.admit_into(m, &mut acc);
-        }
-        acc.merge(self.maintain());
-        acc
+        self.session.auth_catchup(true)
     }
 
     /// Auth-aware receive for every data message (`Trust` / `Request` / `Epoch` /
@@ -707,66 +455,17 @@ impl Auth {
     /// return it to apply. On a restricted board reads are epoch-gated: only
     /// `Sealed` content is accepted, and only if we hold its epoch key.
     pub(super) fn accept(&mut self, gm: MeshMsg) -> Accepted {
-        match gm {
-            #[cfg(test)]
-            MeshMsg::Trust(e) => {
-                let (was_authorized, was_held) = (self.authorized(), self.writes_held());
-                self.add_trust(e);
-                let ing = self.epochs.retry_pending(&self.trust);
-                let mut acc = self.followups(ing);
-                acc.send.extend(self.ask_nudge());
-                self.release_if_unheld(was_held, &mut acc);
-                // Just approved but keyless: announce ourselves so an Admin wraps us in.
-                if !was_authorized {
-                    acc.send.extend(self.read_request());
-                }
-                self.note_mode_change(&mut acc);
-                acc
-            }
-            MeshMsg::Request(req) => {
-                let requester = req.verify().then_some(req.device_id);
-                self.ingest_request(req);
-                let mut acc = self.maintain();
-                if let Some(requester) = requester {
-                    acc.send.extend(self.auth_resend(requester));
-                }
-                acc
-            }
-            MeshMsg::Epoch(a) => {
-                let ing = self.epochs.ingest(a, &self.trust);
-                let mut acc = self.followups(ing);
-                acc.send.extend(self.ask_nudge());
-                acc
-            }
-            // Sealed content opens in any mode once claimed, so writes sealed before
-            // a switch away from Restricted still land.
-            MeshMsg::Sealed(s) => {
-                let mut acc = Accepted::default();
-                if self.locked() {
-                    if let Ok(inner) = self.epochs.open(s) {
-                        // Sealed on a board we think is open: its author missed the switch.
-                        if !self.mode().seals_content() {
-                            self.access_repair(&inner, &mut acc);
-                        }
-                        self.admit_into(inner, &mut acc);
-                    }
-                }
-                acc
-            }
-            // Restricted: content travels sealed only — an unsealed write is dropped. If an
-            // authorized member sent it, it missed the switch to Restricted and is leaking
-            // unsealed content to link-holders: re-send it the board's access setting.
-            gm @ (MeshMsg::Sync(_) | MeshMsg::SignedSync(_)) => {
-                let mut acc = Accepted::default();
-                if self.mode().seals_content() {
-                    self.access_repair(&gm, &mut acc);
-                } else {
-                    self.admit_into(gm, &mut acc);
-                }
-                acc
-            }
-            _ => Accepted::default(),
+        // Production trust mutations must flow through `RecoveryLock` (`update_trust_locked`),
+        // never mutating `Auth` directly from `accept()`.
+        #[cfg(not(test))]
+        if matches!(gm, MeshMsg::Trust(_)) {
+            return Accepted::default();
         }
+        let effects = self.session.accept(gm, Self::now_ms());
+        if self.session.founder().is_some() {
+            clear_delegation(&self.topic());
+        }
+        self.apply_effects(effects)
     }
 }
 
@@ -779,25 +478,16 @@ impl Auth {
     pub(super) fn sync_from_storage(&mut self, key: &str, value: &str) -> Accepted {
         let mut acc = Accepted::default();
         if key == trust_store_key(&self.topic()) {
-            let (was_authorized, was_held) = (self.authorized(), self.writes_held());
-            for e in decode_hex_postcard::<Vec<TrustEntry>>(value).unwrap_or_default() {
-                if !self.seen.contains(&trust_entry_id(&e)) {
-                    self.add_trust(e);
-                }
-            }
+            let entries = decode_hex_postcard::<Vec<TrustEntry>>(value).unwrap_or_default();
             // The sibling stored its epochs right after its trust change: take
             // them before maintenance, or this tab (same device — so also the
             // founder) would mint a duplicate epoch of its own.
-            let mut ing = self.epochs.retry_pending(&self.trust);
-            for a in load_epochs(&self.topic()) {
-                ing.absorb(self.epochs.ingest(a, &self.trust));
+            let stored_epochs = load_epochs(&self.topic());
+            let effects = self.session.install_authoritative_trust(&entries, stored_epochs, false);
+            if self.session.founder().is_some() {
+                clear_delegation(&self.topic());
             }
-            acc = self.followups(ing);
-            self.release_if_unheld(was_held, &mut acc);
-            if !was_authorized {
-                acc.send.extend(self.read_request());
-            }
-            self.note_mode_change(&mut acc);
+            acc = self.apply_effects(effects);
         } else if key == epoch_store_key(&self.topic()) {
             for a in decode_hex_postcard::<Vec<EpochAnnounce>>(value).unwrap_or_default() {
                 acc.merge(self.accept(MeshMsg::Epoch(a)));
@@ -825,10 +515,10 @@ impl Auth {
             let mut a = Self::new(identity, binding);
             if claimed { a.set_claimed_hint(); }
             let state = load_trust_locked(&lock, binding, a.my_id()).await?;
-            ordered_auth(binding, a.identity.seed(), state.accepted_trust().expect("initialized trust"))?;
+            ordered_auth(binding, a.identity().seed(), state.accepted_trust().expect("initialized trust"))?;
             a.install_trust(&state, Vec::new(), false);
             if !a.locked() {
-                a.delegation = load_delegation(&binding, &a.my_id());
+                a.set_delegation(load_delegation(&binding, &a.my_id()));
             }
             a.restore_ask();
             Ok(a)
@@ -843,29 +533,14 @@ impl Auth {
         {
             self.installs += 1;
         }
-        let (was_authorized, was_held) = (self.authorized(), self.writes_held());
-        // The ledger is append-only: iterating in accepted order preserves access and re-grants.
-        for e in state.accepted_trust().expect("initialized trust") {
-            if !self.trust.holds(e) { self.add_trust(e.clone()); }
-        }
-        if self.trust.founder().is_some() {
-            self.delegation = None;
+        let entries = state.accepted_trust().expect("initialized trust");
+        self.deferred_trust = deferred;
+        let stored_epochs = load_epochs(&self.topic());
+        let effects = self.session.install_authoritative_trust(entries, stored_epochs, rotate);
+        if self.session.founder().is_some() {
             clear_delegation(&self.topic());
         }
-        self.deferred_trust = deferred;
-        let mut ing = self.epochs.retry_pending(&self.trust);
-        for an in load_epochs(&self.topic()) { ing.absorb(self.epochs.ingest(an, &self.trust)); }
-        let mut acc = Accepted::default();
-        if rotate && self.mode() == AccessMode::Restricted {
-            if let Some(a) = self.epochs.rotate(&self.identity, &self.trust) {
-                persist_epochs(&self.topic(), self.epochs.announces());
-                acc.send.push(MeshMsg::Epoch(a));
-            }
-        }
-        acc.merge(self.followups(ing));
-        self.release_if_unheld(was_held, &mut acc);
-        if !was_authorized && self.authorized() { acc.send.extend(self.read_request()); }
-        self.note_mode_change(&mut acc);
+        let acc = self.apply_effects(effects);
         // Read last: epochs this install stored itself are already in this Auth's book.
         self.installed = Some(InstalledTrust::read(&self.topic(), state));
         acc
