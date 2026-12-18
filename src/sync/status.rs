@@ -5,37 +5,15 @@
 //! session ends (`state = "stopped"`, from `Drop`, before the lock goes); never on a timer. It stays
 //! after the session, so a reader can still say when `dir` last synced. Whether its writer still runs
 //! is `control::peer_running(dir)`, not this file: a killed peer leaves its last snapshot behind.
+//!
+//! The snapshot and its state machine are core's `sync::status` ([`SyncStatus`], [`SyncModel`]);
+//! this module owns the file, its lock and its writes.
 
 use std::path::{Path, PathBuf};
 
-use riftpipe_core::network::reconnect::link_state;
-use serde::{Deserialize, Serialize};
+pub use riftpipe_core::sync::status::{SyncModel, SyncStatus, SYNC_FILE_VERSION};
 
 pub const SYNC_FILE: &str = ".riftpipe-sync.json";
-pub const SYNC_FILE_VERSION: u32 = 1;
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncStatus {
-    pub version: u32,
-    /// The writing process.
-    pub pid: u32,
-    /// "waiting" (no neighbor yet this session) | "connected" | "reconnecting" (lost every
-    /// neighbor after having one) | "stopped" (the session ended).
-    pub state: String,
-    /// When `state` last changed (unix seconds).
-    pub since: u64,
-    /// Direct gossip neighbors now.
-    pub peers: usize,
-    /// When `peers` last went from 0 to ≥ 1 (unix seconds); `None` while `peers == 0`.
-    pub connected_since: Option<u64>,
-    /// The last moment this dir had a neighbor (unix seconds): when the last one left, or the
-    /// session ended while connected. Carried over from the previous session. `None` = never.
-    pub last_peer_at: Option<u64>,
-    /// Why local edits don't reach anyone even with a neighbor (`TreePeer::write_block`):
-    /// "view-only" | "not-approved" | "no-key"; `None` when they go out.
-    pub blocked: Option<String>,
-}
 
 /// `dir`'s [`SYNC_FILE`], parsed; `None` when it's missing or unreadable.
 pub fn read_sync_status(dir: &Path) -> Option<SyncStatus> {
@@ -49,85 +27,43 @@ pub struct SyncTracker {
     dir: PathBuf,
     /// `dir`'s peer lock; `None` when another peer holds it, and then nothing is written.
     lock: Option<std::fs::File>,
-    status: SyncStatus,
-    ever: bool,
+    model: SyncModel,
     last_written: Vec<u8>,
     warned: bool,
 }
 
 impl SyncTracker {
-    /// A new session on `dir` at `now`. `last_peer_at` starts as the newest of: the previous
-    /// session's file (its `last_peer_at`, or its `connected_since` if it still said `peers > 0`,
-    /// i.e. it was killed while connected) and `book_last_seen` (the PeerBook's newest seen time,
-    /// 0 = none). `lock` is `dir`'s peer lock, held until the tracker is dropped; without it
-    /// (another peer runs on `dir`) [`save`](Self::save) writes nothing. Nothing is written until
-    /// [`save`](Self::save).
+    /// A new session on `dir` at `now` ([`SyncModel::start`] over `dir`'s previous file). `lock` is
+    /// `dir`'s peer lock, held until the tracker is dropped; without it (another peer runs on
+    /// `dir`) [`save`](Self::save) writes nothing. Nothing is written until [`save`](Self::save).
     pub fn start(dir: &Path, lock: Option<std::fs::File>, now: u64, book_last_seen: u64, blocked: Option<&str>) -> Self {
-        let prev = read_sync_status(dir).and_then(|s| {
-            let killed_while_connected = s.connected_since.filter(|_| s.peers > 0);
-            s.last_peer_at.max(killed_while_connected)
-        });
-        let book = (book_last_seen > 0).then_some(book_last_seen);
+        let prev = read_sync_status(dir);
         SyncTracker {
             dir: dir.to_path_buf(),
             lock,
-            status: SyncStatus {
-                version: SYNC_FILE_VERSION,
-                pid: std::process::id(),
-                state: "waiting".to_string(),
-                since: now,
-                peers: 0,
-                connected_since: None,
-                last_peer_at: prev.max(book),
-                blocked: blocked.map(str::to_string),
-            },
-            ever: false,
+            model: SyncModel::start(std::process::id(), now, prev.as_ref(), book_last_seen, blocked),
             last_written: Vec::new(),
             warned: false,
         }
     }
 
     pub fn status(&self) -> &SyncStatus {
-        &self.status
+        self.model.status()
     }
 
     /// The session now has `n` direct neighbors.
     pub fn on_neighbors(&mut self, n: usize, now: u64) {
-        let was = self.status.peers;
-        if n > 0 {
-            self.ever = true;
-        }
-        if was == 0 && n > 0 {
-            self.status.connected_since = Some(now);
-        }
-        if was > 0 && n == 0 {
-            self.status.connected_since = None;
-            self.status.last_peer_at = Some(now);
-        }
-        self.status.peers = n;
-        self.set_state(link_state(n, self.ever, true).as_str(), now);
+        self.model.on_neighbors(n, now);
     }
 
     /// Why local edits are held now (`TreePeer::write_block`), or `None`.
     pub fn set_blocked(&mut self, blocked: Option<&str>) {
-        self.status.blocked = blocked.map(str::to_string);
+        self.model.set_blocked(blocked);
     }
 
     /// The session ended at `now`.
     pub fn end(&mut self, now: u64) {
-        if self.status.peers > 0 {
-            self.status.last_peer_at = Some(now);
-        }
-        self.status.peers = 0;
-        self.status.connected_since = None;
-        self.set_state("stopped", now);
-    }
-
-    fn set_state(&mut self, state: &str, now: u64) {
-        if self.status.state != state {
-            self.status.state = state.to_string();
-            self.status.since = now;
-        }
+        self.model.end(now);
     }
 
     /// Write [`SYNC_FILE`] (`.tmp` + rename) when the status differs from the last write and this
@@ -137,7 +73,7 @@ impl SyncTracker {
         if self.lock.is_none() {
             return false;
         }
-        let bytes = serde_json::to_vec_pretty(&self.status).unwrap_or_default();
+        let bytes = serde_json::to_vec_pretty(self.model.status()).unwrap_or_default();
         if bytes == self.last_written {
             return false;
         }

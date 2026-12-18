@@ -1,38 +1,11 @@
 //! `riftpipe-board.toml`: a board's synced name, at its tree root (LWW like any non-.md file).
+//! The pure rules (file name, name cleaning, render/parse) live in core's `sync::board_meta`;
+//! this module reads and writes the file.
 
 use std::io::Write;
 use std::path::Path;
 
-pub const BOARD_FILE: &str = "riftpipe-board.toml";
-pub const MAX_NAME: usize = 80;
-
-/// Trim, collapse whitespace runs to one space; Err on empty or > MAX_NAME chars.
-pub fn clean_name(raw: &str) -> Result<String, String> {
-    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.is_empty() {
-        return Err("a board needs a name".to_string());
-    }
-    if cleaned.chars().count() > MAX_NAME {
-        return Err(format!("a board name has at most {MAX_NAME} characters"));
-    }
-    Ok(cleaned)
-}
-
-/// `name = "<toml basic string>"\n` (use `toml::Value::String(name).to_string()` for the quoting).
-pub fn render(name: &str) -> String {
-    format!("name = {}\n", toml::Value::String(name.to_string()))
-}
-
-/// The `name` string of a TOML text; None when unparseable, missing, not a string, or blank.
-pub fn parse(text: &str) -> Option<String> {
-    let table = text.parse::<toml::Table>().ok()?;
-    let name = table.get("name")?.as_str()?;
-    if name.trim().is_empty() {
-        None
-    } else {
-        Some(name.to_string())
-    }
-}
+pub use riftpipe_core::sync::board_meta::{clean_name, parse, render, BOARD_FILE, MAX_NAME};
 
 /// `parse` of `<dir>/riftpipe-board.toml`, None if absent.
 pub fn read_name(dir: &Path) -> Option<String> {
@@ -72,36 +45,6 @@ fn write_if_absent(path: &Path, text: &str) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn render_parse_round_trip() {
-        for name in ["riftpipe", r#"Client "X""#, r"a\b"] {
-            let rendered = render(name);
-            assert_eq!(parse(&rendered).as_deref(), Some(name), "rendered: {rendered}");
-        }
-    }
-
-    #[test]
-    fn parse_ts_format_with_comment() {
-        assert_eq!(parse(r#"name = "B" # c"#).as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn parse_invalid_or_blank_returns_none() {
-        assert_eq!(parse(""), None);
-        assert_eq!(parse("name = 3"), None);
-        assert_eq!(parse(r#"name = "   ""#), None);
-        assert_eq!(parse("other = \"x\""), None);
-        assert_eq!(parse("not valid toml = ["), None);
-    }
-
-    #[test]
-    fn clean_name_trims_and_validates() {
-        assert_eq!(clean_name("  My   Board\n").unwrap(), "My Board");
-        assert!(clean_name("   \n\t ").is_err());
-        assert!(clean_name(&"a".repeat(MAX_NAME)).is_ok());
-        assert!(clean_name(&"a".repeat(MAX_NAME + 1)).is_err());
-    }
 
     #[test]
     fn write_name_if_absent_writes_once() {

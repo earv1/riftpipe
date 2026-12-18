@@ -1105,6 +1105,104 @@ fn status_shows_each_boards_link() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// `boards status --json [<slug>]`: every listed board's topic, fingerprint, link and sync health
+/// — with or without `boards run` — and `<slug>` keeps one board, in plain output too.
+#[test]
+fn status_json_reports_each_boards_topic_and_health() {
+    use riftpipe::sync::status::{SyncStatus, SYNC_FILE};
+    let base = temp_dir("status-json");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    for slug in ["a", "b"] {
+        let (_, err, code) = boards(&cfg, &root, &["host", slug]);
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+    let (_, err, code) = boards(&cfg, &root, &["host", "c", "--name", "Client  C"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let topic = format!("0123abcd{}", "e".repeat(56));
+    std::fs::create_dir_all(root.join("a/.riftpipe-sync").join(&topic)).unwrap();
+    let a = SyncStatus {
+        version: 1,
+        pid: 1,
+        state: "connected".into(),
+        since: now,
+        peers: 2,
+        connected_since: Some(now - 30),
+        last_peer_at: None,
+        blocked: None,
+    };
+    std::fs::write(root.join("a").join(SYNC_FILE), serde_json::to_vec(&a).unwrap()).unwrap();
+    let _a_lock = riftpipe::sync::control::lock_peer(&root.join("a")).unwrap();
+
+    // No boards-run.json: plain status says so, --json still reports every board.
+    let (_, err, code) = boards(&cfg, &root, &["status"]);
+    assert_eq!((code, err.trim()), (Some(1), "riftpipe boards run isn't running here"));
+    let (out, err, code) = boards(&cfg, &root, &["status", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["boards", "now", "run", "version"]);
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["run"], serde_json::json!({ "alive": false, "pid": null, "ts": null }));
+    let boards_json = v["boards"].as_array().unwrap();
+    let slugs: Vec<&str> = boards_json.iter().map(|b| b["slug"].as_str().unwrap()).collect();
+    assert_eq!(slugs, ["a", "b", "c"]);
+
+    let ba = &boards_json[0];
+    let mut keys: Vec<&str> = ba.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["dir", "fingerprint", "health", "name", "peerRunning", "role", "run", "slug", "sync", "topic"]
+    );
+    assert_eq!(ba["dir"], root.join("a").to_str().unwrap());
+    assert_eq!(ba["role"], "host");
+    assert_eq!(ba["topic"], topic.as_str());
+    assert_eq!(ba["fingerprint"], "0123abcd");
+    assert_eq!(ba["peerRunning"], true);
+    assert_eq!(ba["sync"]["connectedSince"], now - 30);
+    assert_eq!(ba["run"], serde_json::Value::Null);
+    assert_eq!(ba["health"]["state"], "synced");
+    assert_eq!(ba["health"]["ok"], true);
+    assert_eq!(ba["health"]["peers"], 2);
+    assert_eq!(ba["health"]["why"], serde_json::Value::Null);
+
+    let bb = &boards_json[1];
+    assert_eq!((bb["topic"].is_null(), bb["fingerprint"].is_null(), bb["sync"].is_null()), (true, true, true));
+    assert_eq!((&bb["peerRunning"], &bb["health"]["state"], &bb["health"]["ok"]), (&serde_json::json!(false), &serde_json::json!("stopped"), &serde_json::json!(false)));
+    assert!(bb["health"]["why"].as_str().unwrap().starts_with("riftpipe boards run isn't running here"), "{bb}");
+    assert_eq!(boards_json[2]["name"], "Client C", "the synced name");
+
+    // A run that retries b: its entry and why; `<slug>` keeps b only.
+    let run = format!(
+        r#"{{"pid":7,"ts":{now},"boards":{{"a":{{"state":"running","since":{now},"error":null}},"b":{{"state":"retrying","since":{now},"error":"dial failed"}}}}}}"#
+    );
+    std::fs::write(cfg.join(riftpipe::boards::cmd::RUN_STATUS_FILE), run).unwrap();
+    let (out, err, code) = boards(&cfg, &root, &["status", "--json", "b"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&v["run"]["alive"], &v["run"]["pid"]), (&serde_json::json!(false), &serde_json::json!(7)));
+    let only = v["boards"].as_array().unwrap();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0]["run"]["state"], "retrying");
+    assert_eq!(only[0]["run"]["error"], "dial failed");
+
+    let (out, err, code) = boards(&cfg, &root, &["status", "a"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.lines().any(|l| l.starts_with("a ") && l.contains("— connected to 2 peers")), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("b ")), "{out}");
+
+    let (_, err, code) = boards(&cfg, &root, &["status", "--json", "nope"]);
+    assert_eq!((code, err.trim()), (Some(1), "no board “nope” on this device"));
+    let (_, _, code) = boards(&cfg, &root, &["status", "a", "b"]);
+    assert_eq!(code, Some(2));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn legacy_v1_host_file_and_link_unchanged() {
     use riftpipe::sync::mesh::{

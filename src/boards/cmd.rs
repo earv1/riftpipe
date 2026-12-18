@@ -13,6 +13,8 @@ use crate::boards::meta::{clean_name, read_name, write_board_md_if_absent, write
 use crate::security::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
 use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE, HOST_FILE_V2};
 use crate::sync::status::{read_sync_status, SyncStatus};
+use riftpipe_core::sync::board_meta::{records_topic, topic_fingerprint, topic_hex};
+use riftpipe_core::sync::status::{link_summary, sync_health, RunBoard, SyncHealth, SyncHealthInputs};
 
 pub const RUN_STATUS_FILE: &str = "boards-run.json";
 /// Locked by `boards run` for its whole life (`control::hold_lock`), next to [`RUN_STATUS_FILE`]:
@@ -86,7 +88,7 @@ fn allowed_flags(verb: &str) -> &'static [&'static str] {
         "join" => &["--as", "--dir", "--restricted", "--request-name", "--link-file"],
         "remove" => &[],
         "link" => &["--web"],
-        "status" => &[],
+        "status" => &["--json"],
         "alive" => &[],
         "reset-auth-mark" => &[],
         "delegate-claim" => &["--force"],
@@ -158,7 +160,8 @@ fn print_usage() {
     eprintln!("  remove <slug>                                         remove a board from this device's list");
     eprintln!("  link <slug> [--web <origin>]                          print a board's ticket or web link");
     eprintln!("  run                                                   keep every board on the list in sync");
-    eprintln!("  status                                                show running board sync status");
+    eprintln!("  status [--json] [<slug>]                              show running board sync status; --json: each listed");
+    eprintln!("                                                        board's topic, link and sync health");
     eprintln!("  alive [<dir|slug>]                                    exit 0 iff `boards run` (or the peer on <dir>) is");
     eprintln!("                                                        running; silent, for liveness probes");
     eprintln!("  reset-auth-mark <slug>                                drop a stopped host's auth mark, to resume a restored");
@@ -711,48 +714,176 @@ fn cmd_link(flags: Flags, pos: Vec<String>) -> i32 {
     0
 }
 
+/// `boards status --json`'s answer: `boards run`'s liveness and every listed board's report.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusReport {
+    /// This report's format; 1.
+    pub version: u32,
+    /// Unix seconds when it was made.
+    pub now: u64,
+    pub run: RunReport,
+    pub boards: Vec<BoardStatusReport>,
+}
+
+/// `boards run` as `boards status --json` sees it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReport {
+    /// A process holds [`RUN_LOCK_FILE`].
+    pub alive: bool,
+    /// From [`RUN_STATUS_FILE`]; `None` without one (a stale file keeps its dead pid).
+    pub pid: Option<u32>,
+    /// When [`RUN_STATUS_FILE`] last changed (unix seconds).
+    pub ts: Option<u64>,
+}
+
+/// One listed board in `boards status --json`. Reads files and locks only: no network, no secret.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardStatusReport {
+    pub slug: String,
+    /// Its synced `riftpipe-board.toml` name, else the list's cached one.
+    pub name: Option<String>,
+    pub dir: PathBuf,
+    pub role: Role,
+    /// 64 lowercase hex, from the dir's records (`board_meta::records_topic`); `None` before its
+    /// first sync here.
+    pub topic: Option<String>,
+    /// The topic's first 8 hex chars (`board_meta::topic_fingerprint`).
+    pub fingerprint: Option<String>,
+    /// A process holds the dir's peer lock.
+    pub peer_running: bool,
+    pub health: SyncHealth,
+    /// The dir's `.riftpipe-sync.json`, as written.
+    pub sync: Option<SyncStatus>,
+    /// Its entry in [`RUN_STATUS_FILE`].
+    pub run: Option<BoardRunState>,
+}
+
+/// The topic of the board synced at `dir`, from its records dir's entry names.
+fn dir_topic(dir: &Path) -> Option<[u8; 32]> {
+    let names: Vec<String> = std::fs::read_dir(dir.join(crate::sync::tree::SYNC_DIR))
+        .ok()?
+        .filter_map(|e| {
+            let e = e.ok()?;
+            e.file_type().ok()?.is_dir().then(|| e.file_name().into_string().ok())?
+        })
+        .collect();
+    records_topic(names.iter().map(String::as_str))
+}
+
+fn board_status_report(entry: &BoardEntry, run_alive: bool, run: Option<&RunStatus>, now: u64) -> BoardStatusReport {
+    let dir = &entry.dir;
+    let sync = read_sync_status(dir);
+    let peer_running = crate::sync::control::peer_running(dir);
+    let run_board = run.and_then(|r| r.boards.get(&entry.slug)).cloned();
+    let health = sync_health(&SyncHealthInputs {
+        board: &entry.slug,
+        listed: true,
+        peer_running,
+        file: sync.as_ref(),
+        run_alive,
+        run_board: run_board.as_ref().map(|b| RunBoard { state: &b.state, error: b.error.as_deref() }),
+        now,
+    });
+    let topic = dir_topic(dir);
+    BoardStatusReport {
+        slug: entry.slug.clone(),
+        name: read_name(dir).or_else(|| entry.name.clone()),
+        dir: dir.clone(),
+        role: entry.role,
+        topic: topic.as_ref().map(topic_hex),
+        fingerprint: topic.as_ref().map(topic_fingerprint),
+        peer_running,
+        health,
+        sync,
+        run: run_board,
+    }
+}
+
+fn read_run_status(path: &Path) -> Result<RunStatus, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "riftpipe boards run isn't running here".to_string()
+        } else {
+            format!("[riftpipe] boards: {e}")
+        }
+    })?;
+    serde_json::from_str(&text).map_err(|e| format!("[riftpipe] boards: {e}"))
+}
+
+/// `status [--json] [<slug>]`. Plain: `boards run`'s boards from [`RUN_STATUS_FILE`], each with
+/// its link; `--json`: a [`StatusReport`] of every listed board, whether or not `boards run` runs.
+/// A `<slug>` keeps that board only.
 fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
-    let _ = flags;
-    if !pos.is_empty() {
-        print_usage();
-        return 2;
+    let only = match pos.as_slice() {
+        [] => None,
+        [slug] => Some(slug.as_str()),
+        _ => {
+            print_usage();
+            return 2;
+        }
+    };
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) if only.is_some() || flags.json => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+        Err(_) => BoardList::new(),
+    };
+    if let Some(slug) = only {
+        if list.get(slug).is_none() {
+            eprintln!("no board “{slug}” on this device");
+            return 1;
+        }
     }
     let path = config_dir().join(RUN_STATUS_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("riftpipe boards run isn't running here");
-            return 1;
-        }
-        Err(e) => {
-            eprintln!("[riftpipe] boards: {e}");
-            return 1;
-        }
-    };
-    let status: RunStatus = match serde_json::from_str(&text) {
+    let run_alive = crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE));
+    let now = crate::sync::control::unix_now_secs();
+    if flags.json {
+        let run = read_run_status(&path).ok();
+        let report = StatusReport {
+            version: 1,
+            now,
+            run: RunReport { alive: run_alive, pid: run.as_ref().map(|r| r.pid), ts: run.as_ref().map(|r| r.ts) },
+            boards: list
+                .boards
+                .iter()
+                .filter(|e| only.is_none_or(|s| e.slug == s))
+                .map(|e| board_status_report(e, run_alive, run.as_ref(), now))
+                .collect(),
+        };
+        return match serde_json::to_string_pretty(&report) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("[riftpipe] boards: {e}");
+                1
+            }
+        };
+    }
+    let status = match read_run_status(&path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[riftpipe] boards: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     println!("boards run pid {}, last change {}s ago", status.pid, now.saturating_sub(status.ts));
-    if !crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE)) {
+    if !run_alive {
         eprintln!("stale — boards run isn't running (pid {} exited)", status.pid);
     }
     // Each listed board's link, from its dir's `.riftpipe-sync.json` (none when it has no file) and
     // whether a peer still holds the dir's lock.
-    let dirs: BTreeMap<String, PathBuf> = BoardList::load(&list_path())
-        .map(|l| l.boards.into_iter().map(|e| (e.slug, e.dir)).collect())
-        .unwrap_or_default();
-    for (slug, b) in &status.boards {
+    let dirs: BTreeMap<&str, &Path> = list.boards.iter().map(|e| (e.slug.as_str(), e.dir.as_path())).collect();
+    for (slug, b) in status.boards.iter().filter(|(s, _)| only.is_none_or(|o| s.as_str() == o)) {
         let since_ago = now.saturating_sub(b.since);
         let link = dirs
-            .get(slug)
+            .get(slug.as_str())
             .and_then(|d| Some((read_sync_status(d)?, crate::sync::control::peer_running(d))))
             .map(|(s, running)| format!(" — {}", link_summary(&s, running, now)))
             .unwrap_or_default();
@@ -762,32 +893,6 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
         }
     }
     0
-}
-
-/// One board's link as `boards status` prints it, from its `.riftpipe-sync.json` (`sync::status`)
-/// and whether its peer still runs (`running`: it holds the dir's peer lock). A killed peer's file
-/// may still say connected; it had a peer until at least `connected_since` then.
-pub fn link_summary(s: &SyncStatus, running: bool, now: u64) -> String {
-    if !running {
-        let last = s.last_peer_at.max(s.connected_since.filter(|_| s.peers > 0));
-        return match last {
-            Some(t) => format!("not running, last synced {}s ago", now.saturating_sub(t)),
-            None => "not running, never synced".to_string(),
-        };
-    }
-    let mut out = if s.peers > 0 {
-        let since = s.connected_since.map(|t| format!(" for {}s", now.saturating_sub(t))).unwrap_or_default();
-        format!("connected to {} peer{}{since}", s.peers, if s.peers == 1 { "" } else { "s" })
-    } else {
-        match s.last_peer_at {
-            Some(t) => format!("no peer connected, last synced {}s ago", now.saturating_sub(t)),
-            None => "no peer connected, never synced".to_string(),
-        }
-    };
-    if let Some(b) = &s.blocked {
-        out.push_str(&format!("; local edits held ({b})"));
-    }
-    out
 }
 
 /// `alive [<dir|slug>]`: exit 0 iff a live process holds the lock — `boards run`'s
@@ -1040,7 +1145,7 @@ mod tests {
             ("list", "--dir"),
             ("remove", "--dir"),
             ("link", "--name"),
-            ("status", "--json"),
+            ("status", "--dir"),
             ("reset-auth-mark", "--dir"),
         ] {
             match parse_flags(&s(&[flag, "val"]), verb) {
@@ -1075,30 +1180,6 @@ mod tests {
         assert_eq!((on_disk.ts, on_disk.pid, on_disk.boards["a"].since), (110, std::process::id(), 103));
         assert!(!dir.join(format!("{RUN_STATUS_FILE}.tmp")).exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn link_summary_says_peers_or_last_sync_and_held_edits() {
-        let s = SyncStatus {
-            version: 1,
-            pid: 1,
-            state: "connected".into(),
-            since: 100,
-            peers: 1,
-            connected_since: Some(100),
-            last_peer_at: None,
-            blocked: None,
-        };
-        assert_eq!(link_summary(&s, true, 130), "connected to 1 peer for 30s");
-        assert_eq!(link_summary(&s, false, 130), "not running, last synced 30s ago", "killed while connected");
-        let s = SyncStatus { peers: 3, ..s };
-        assert_eq!(link_summary(&s, true, 130), "connected to 3 peers for 30s");
-        let s = SyncStatus { state: "reconnecting".into(), peers: 0, connected_since: None, last_peer_at: Some(70), ..s };
-        assert_eq!(link_summary(&s, true, 130), "no peer connected, last synced 60s ago");
-        assert_eq!(link_summary(&s, false, 130), "not running, last synced 60s ago");
-        let s = SyncStatus { last_peer_at: None, blocked: Some("not-approved".into()), ..s };
-        assert_eq!(link_summary(&s, true, 130), "no peer connected, never synced; local edits held (not-approved)");
-        assert_eq!(link_summary(&s, false, 130), "not running, never synced");
     }
 
     /// A peer holding the dir's lock is running, with or without a state file; a state file

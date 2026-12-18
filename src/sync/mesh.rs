@@ -100,7 +100,7 @@ pub fn decode_ticket(s: &str) -> Option<DecodedMeshTicket> {
 
 /// A short, loggable name for the board: the first 4 bytes of its topic as hex.
 pub fn board_fingerprint(board: &BoardSecret) -> String {
-    board.topic()[..4].iter().map(|b| format!("{b:02x}")).collect()
+    riftpipe_core::sync::board_meta::topic_fingerprint(&board.topic())
 }
 
 /// `<dir>/.riftpipe-host`: line 1 = iroh secret key hex, line 2 = board secret hex, optional
