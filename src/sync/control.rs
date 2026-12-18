@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use riftpipe_core::epoch::AccessMode;
+use riftpipe_core::security::epoch::AccessMode;
 use std::path::{Path, PathBuf};
 
 pub const CONTROL_FILE: &str = ".riftpipe-control";
@@ -87,7 +87,7 @@ pub enum Command {
     /// Move the general-access dial (`access <restricted|viewer|editor>`).
     Access(AccessMode),
     /// Creator-signed delegation to broadcast for claiming (`delegate-claim <d1.…>`).
-    DelegateClaim(riftpipe_core::identity::ClaimDelegation),
+    DelegateClaim(riftpipe_core::security::identity::ClaimDelegation),
     /// Creator claims the board itself (`claim` or `claim-force`).
     Claim { force: bool },
 }
@@ -125,7 +125,7 @@ pub fn parse_line(line: &str) -> Option<Command> {
         return AccessMode::parse(arg).map(Command::Access);
     }
     if verb == "delegate-claim" {
-        return riftpipe_core::identity::ClaimDelegation::decode_token(arg).map(Command::DelegateClaim);
+        return riftpipe_core::security::identity::ClaimDelegation::decode_token(arg).map(Command::DelegateClaim);
     }
     let id = hex32(arg)?;
     match verb {
@@ -185,7 +185,7 @@ impl Control {
 }
 
 // The join-request name rules live in core (the browser lib signs with them too).
-pub use riftpipe_core::onboard::{clean_name, is_canonical_name, NAME_MAX_BYTES, NAME_MAX_CHARS};
+pub use riftpipe_core::security::onboard::{clean_name, is_canonical_name, NAME_MAX_BYTES, NAME_MAX_CHARS};
 
 /// Drop whitespace and `-` and lowercase — so a safety code or device id typed
 /// by hand (with spaces, dashes, or mixed case) still compares equal.
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn parse_line_accepts_delegate_claim_and_claim() {
-        use riftpipe_core::identity::{ClaimDelegation, DeviceKey};
+        use riftpipe_core::security::identity::{ClaimDelegation, DeviceKey};
         let k = DeviceKey::from_seed(&[9u8; 32]);
         let d: ClaimDelegation = k.delegate_claim(&[1u8; 32], k.id(), [2u8; 16]);
         let tok = d.encode_token();

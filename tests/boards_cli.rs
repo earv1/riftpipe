@@ -6,8 +6,8 @@ use std::process::Command;
 use riftpipe::boards::list::fallback_slug;
 use riftpipe::boards::meta::read_name;
 use riftpipe::sync::mesh::encode_ticket;
-use riftpipe_core::crypto::topic_from_secret;
-use riftpipe_core::crypto::BoardSecret;
+use riftpipe_core::security::crypto::topic_from_secret;
+use riftpipe_core::security::crypto::BoardSecret;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("riftpipe-boards-cli-{}-{tag}", std::process::id()));
@@ -533,7 +533,7 @@ fn a_plain_connect_dir_resumes_the_same_board_plain_then_sealed() {
     std::fs::write(dir.join(".device"), &device_seed).unwrap();
     std::fs::write(&sidecar, &ticket).unwrap();
     let expected_device =
-        riftpipe_core::identity::DeviceKey::from_seed(&[0x33; 32]).id().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        riftpipe_core::security::identity::DeviceKey::from_seed(&[0x33; 32]).id().iter().map(|b| format!("{b:02x}")).collect::<String>();
 
     // After the upgrade, plain connect (no marker): same board, files untouched, no master key.
     assert!(host_resumes(&dir, false));
@@ -1112,8 +1112,8 @@ fn legacy_v1_host_file_and_link_unchanged() {
         read_host, set_delegated, HOST_FILE, HOST_FILE_V2,
     };
     use riftpipe::sync::tree::TreePeer;
-    use riftpipe_core::crypto::BoardSecret;
-    use riftpipe_core::identity::{BoardBinding, DeviceKey};
+    use riftpipe_core::security::crypto::BoardSecret;
+    use riftpipe_core::security::identity::{BoardBinding, DeviceKey};
 
     let base = temp_dir("legacy-v1");
     let dv1 = base.join("v1");

@@ -1,4 +1,4 @@
-//! Expiring invite links for the browser (`riftpipe_core::invite`,
+//! Expiring invite links for the browser (`riftpipe_core::security::invite`,
 //! `docs/planned/invite-links.md`).
 //!
 //! **Owner side.** While a board is open ([`listen`], started by `irohConnect`, stopped
@@ -24,8 +24,8 @@ use std::rc::Rc;
 
 use futures_util::{FutureExt, StreamExt};
 use iroh_gossip::{Event, GossipSender};
-use riftpipe_core::crypto::{BoardSecret, MeshCipher};
-use riftpipe_core::invite::{
+use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
+use riftpipe_core::security::invite::{
     board_id_of, record_path, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
     InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Offered, Verdict, INVITES_DIR, INVITE_TTL_MS,
 };
@@ -629,7 +629,7 @@ pub async fn request_invite(link: String, name: String) -> Result<String, JsValu
     let secret = invite.channel_secret();
     let mesh = node.join_channel(secret, false).await.map_err(|e| JsValue::from_str(&e))?;
     let cipher = Rc::new(MeshCipher::from_secret(&secret));
-    let nonce: [u8; 16] = riftpipe_core::crypto::generate_secret()[..16].try_into().expect("16 bytes");
+    let nonce: [u8; 16] = riftpipe_core::security::crypto::generate_secret()[..16].try_into().expect("16 bytes");
     let ask = InviteAsk::new(crate::tree_sync::load_or_create_device(), &name, invite, nonce, now_ms());
     let safety = ask.safety_code();
     send(&mesh.sender, &cipher, &ask.message());
@@ -774,8 +774,8 @@ mod tests {
     /// switch mid-activation never writes another board's invite file.
     #[wasm_bindgen_test]
     async fn save_record_declines_once_the_board_changed() {
-        let a: [u8; 32] = riftpipe_core::crypto::generate_secret();
-        let b: [u8; 32] = riftpipe_core::crypto::generate_secret();
+        let a: [u8; 32] = riftpipe_core::security::crypto::generate_secret();
+        let b: [u8; 32] = riftpipe_core::security::crypto::generate_secret();
         let board_a = board_id_of(&a);
         crate::opfs::set_active_board(a);
         let me = crate::tree_sync::load_or_create_device();

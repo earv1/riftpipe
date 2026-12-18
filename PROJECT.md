@@ -86,7 +86,7 @@ src/:
 - `net/`   — link (Link trait + mock + counters), transport (iroh), webrtc
   (data-plane + upgrade + browser signaling client), negotiate (capability
   ladder), secure (ticket + auth)
-- `crdt/`  — re-export shim over `riftpipe_core::text` (eg-walker document,
+- `crdt/`  — re-export shim over `riftpipe_core::file_types::text` (eg-walker document,
   diamond-types): diff-to-ops, delta encode/merge, version vectors
 - `sync/`  — sync_full (the shared full-state driver), pipe (the `--pipe`
   protocol: event-driven session, reconciliation, reconnection), mirror
@@ -95,8 +95,8 @@ src/:
   mesh (the iroh-gossip mesh driver — joins browser share links)
   - `strategy` — the `SyncStrategy` adapter trait + `Kind` (the Strategy seam, DESIGN §17)
   - `algo/`  — concrete algorithms: text_crdt, rsync, wal (real; wal's core
-    primitive is `riftpipe_core::wal`), lww_record (per-key LWW), image (PNG
-    tile merge over `riftpipe_core::image`)
+    primitive is `riftpipe_core::file_types::wal`), lww_record (per-key LWW), image (PNG
+    tile merge over `riftpipe_core::file_types::binary::image`)
   - `backing` — where bytes live: FileBacking vs MemoryBacking + MemoryRegistry (§17.5)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
 - `boards/` — local board list (`~/.config/riftpipe/boards.toml`), `riftpipe-board.toml`
@@ -246,7 +246,7 @@ kanban board uses in the browser.
   `onMessage`. Details: DESIGN §15, roadmap item 22.
 
 - **Images + kanban sketch** (branch `image-canvas`, `PROTOCOL_VERSION` 7):
-  `core::image::TileImage` (PNG → 64×64 per-tile LWW, canonical re-encode);
+  `core::file_types::binary::image::TileImage` (PNG → 64×64 per-tile LWW, canonical re-encode);
   folder `algo = "image"`; boards carry `.png` as tile images on the strategy
   channel (`DurableKind::Image`); binary-safe browser file API
   (`readFileBytes`/`writeFileBytes`); kanban attachments + a collaborative

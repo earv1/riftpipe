@@ -29,15 +29,15 @@ use riftpipe::server::bundle::{
 use riftpipe::server::storage::LocalDirStorage;
 use riftpipe::sync::mesh::{JoinOpts, MeshConn};
 use riftpipe::sync::tree::{TreePeer, REQUEST_INBOX_CAP};
-use riftpipe_core::crypto::BoardSecret;
-use riftpipe_core::epoch::{AccessMode, EpochBook};
-use riftpipe_core::head::{head_id_hex, open_head_outer, open_head_state, HEAD_BLOB_LEN};
-use riftpipe_core::identity::{BoardBinding, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
-use riftpipe_core::onboard::JoinRequest;
-use riftpipe_core::reconnect::PeerBook;
+use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::security::epoch::{AccessMode, EpochBook};
+use riftpipe_core::sync::head::{head_id_hex, open_head_outer, open_head_state, HEAD_BLOB_LEN};
+use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
+use riftpipe_core::security::onboard::JoinRequest;
+use riftpipe_core::network::reconnect::PeerBook;
 use riftpipe_core::sync::{Change, Syncer, PROTOCOL_VERSION};
-use riftpipe_core::ticket;
-use riftpipe_core::wake::{mac_wake_link, sign_wake_device, WakeAuth, WakeReason};
+use riftpipe_core::security::ticket;
+use riftpipe_core::network::wake::{mac_wake_link, sign_wake_device, WakeAuth, WakeReason};
 
 const TEST_ADMIN_TOKEN: &str = "server-wake-integration-admin-token-0123456789abcdef";
 const TEST_STORAGE_KEY: [u8; 32] = [0x5a; 32];

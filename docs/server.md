@@ -93,7 +93,7 @@ To skip unneeded wakes, the server writes a small public head object directly to
 
 ### Key Derivation & Wire Format
 
-From `hk = board_secret.head_key()` (`core/src/crypto.rs`, `v1`/`v2` separated):
+From `hk = board_secret.head_key()` (`core/src/security/crypto.rs`, `v1`/`v2` separated):
 - **Object name (`head_id`):** `blake3::derive_key("riftpipe head object name v1", &hk)` → 64 lowercase hex chars at `{head_base_url}/{head_id_hex}`.
 - **Outer auth keys (BoardSecret-derived, readable by `Admit::Pending` joiners):**
   - `head_auth_mac_key = blake3::derive_key("riftpipe head auth digest key v1", &hk)`
@@ -230,7 +230,7 @@ TrustEntry::Server {
 
 ### Link Server Hint (`TicketV2` TLV tag `1`)
 
-Uses `EXT_SERVER_HINT: u8 = 1` already reserved in `core/src/ticket.rs`:
+Uses `EXT_SERVER_HINT: u8 = 1` already reserved in `core/src/security/ticket.rs`:
 ```rust
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ServerHint {

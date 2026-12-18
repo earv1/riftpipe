@@ -4,7 +4,7 @@
 //! `generation`, the current neighbor ids, and feed back what they hear. No I/O,
 //! no clock, deterministic given the seed.
 
-use crate::outqueue::Scope;
+use crate::sync::outqueue::Scope;
 use crate::sync::HelloCmp;
 
 pub const AE_IMIN_MS: u64 = 2_000;

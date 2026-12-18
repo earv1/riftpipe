@@ -144,7 +144,7 @@ fn load_manifest(opts: &Opts, dir: &str) -> riftpipe::net::Result<Manifest> {
 
 /// `connect`'s discovery settings from `--discovery` / `--pkarr-relay`.
 fn discovery_config(opts: &Opts) -> Result<riftpipe::net::rendezvous::DiscoveryConfig, String> {
-    use riftpipe_core::rendezvous::{parse_relays, DiscoveryMode};
+    use riftpipe_core::network::rendezvous::{parse_relays, DiscoveryMode};
     let v = opts.discovery.as_deref().unwrap_or("");
     let mode = DiscoveryMode::parse(v).ok_or_else(|| format!("unknown --discovery {v} (expected n0|dht|both)"))?;
     let pkarr_relays = if opts.pkarr_relays.is_empty() {
@@ -388,7 +388,7 @@ async fn main() {
                         std::process::exit(1);
                     }
                 },
-                Some(m) if riftpipe_core::epoch::AccessMode::parse(m).is_some() => {
+                Some(m) if riftpipe_core::security::epoch::AccessMode::parse(m).is_some() => {
                     let state = riftpipe::sync::control::read_state(&path);
                     if state.as_ref().and_then(|s| s.get("role")).and_then(|r| r.as_str()) != Some("admin") {
                         eprintln!("[riftpipe] warning: the peer on {} isn't a running Admin — it will ignore this", path.display());
@@ -775,7 +775,7 @@ async fn connect_dial(
         let (watcher, mut rx) = riftpipe::sync::tree::watch(&dir);
         let mut peer = riftpipe::sync::tree::TreePeer::new();
         peer.lock_mesh_tree(&dir)?;
-        let binding = riftpipe_core::identity::BoardBinding::from_secret(&decoded.board);
+        let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&decoded.board);
         apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, binding)?;
         eprintln!(
             "[riftpipe] joining sealed board {} (host {}); syncing {}",
@@ -786,7 +786,7 @@ async fn connect_dial(
         return riftpipe::sync::mesh::join_and_run_with(decoded.board, decoded.addr, discovery, &dir, &mut peer, &mut rx, watcher.is_none())
             .await;
     }
-    if riftpipe_core::ticket::is_prefixed_link(target) {
+    if riftpipe_core::security::ticket::is_prefixed_link(target) {
         return Err(riftpipe::net::anyerr("invalid or unsupported board ticket (t2./inv1.)"));
     }
     // Connection-id path (WebRTC via signaling). There's no iroh Endpoint here,
@@ -840,7 +840,7 @@ fn apply_auth(
     dir: &std::path::Path,
     opts: &Opts,
     role: AuthRole,
-    binding: riftpipe_core::identity::BoardBinding,
+    binding: riftpipe_core::security::identity::BoardBinding,
 ) -> riftpipe::net::Result<()> {
     use riftpipe::sync::tree::{AuthRestore, StartupGrant};
     peer.set_board(binding);
@@ -848,7 +848,7 @@ fn apply_auth(
     let access = match opts.access.as_deref() {
         None => None,
         Some(s) => Some(
-            riftpipe_core::epoch::AccessMode::parse(s)
+            riftpipe_core::security::epoch::AccessMode::parse(s)
                 .ok_or_else(|| anyerr(format!("--access must be restricted, viewer or editor (got {s:?})")))?,
         ),
     };
@@ -967,7 +967,7 @@ async fn connect_accept(
     // a different one.
     let resuming = mesh::host_resumes(&dir, opts.new_board);
     let host = mesh::load_or_create_host(&dir, opts.new_board)?;
-    let binding = riftpipe_core::identity::BoardBinding::from_secret(&host.board);
+    let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&host.board);
     apply_auth(&mut peer, &dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
     let (watcher, mut rx) = tree::watch(&dir);
 

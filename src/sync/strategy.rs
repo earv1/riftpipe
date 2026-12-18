@@ -81,7 +81,7 @@ pub enum Kind {
     /// rsync-style rolling-checksum block diff for opaque/binary files.
     RsyncFile,
     /// append-only write-ahead-log replication for databases; deterministic
-    /// frame linearization via `riftpipe_core::wal`. Implemented.
+    /// frame linearization via `riftpipe_core::file_types::wal`. Implemented.
     WalDb,
     /// codec-aware PNG tile merge (64×64 LWW tiles, DESIGN.md §17.4). Implemented.
     Image,

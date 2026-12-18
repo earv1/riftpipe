@@ -59,7 +59,7 @@ fn solid_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
     for _ in 0..(w as usize * h as usize) {
         px.extend_from_slice(&c);
     }
-    riftpipe_core::image::encode_rgba(w, h, &px)
+    riftpipe_core::file_types::binary::image::encode_rgba(w, h, &px)
 }
 
 /// A solid-color `w × h` PNG with the rectangle `[x0,x1) × [y0,y1)` filled `c`.
@@ -74,7 +74,7 @@ fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u3
             px[idx..idx + 4].copy_from_slice(&c);
         }
     }
-    riftpipe_core::image::encode_rgba(w, h, &px)
+    riftpipe_core::file_types::binary::image::encode_rgba(w, h, &px)
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -106,7 +106,7 @@ fn cli_folder_merges_png_tile_edits_from_both_sides() {
     wait_until("B receives the base image", Duration::from_millis(200), || {
         std::fs::read(b.join("pic.png"))
             .ok()
-            .and_then(|bytes| riftpipe_core::image::decode_rgba(&bytes))
+            .and_then(|bytes| riftpipe_core::file_types::binary::image::decode_rgba(&bytes))
             .is_some_and(|img| img.w == 128 && img.h == 128)
     });
     std::thread::sleep(Duration::from_secs(1));
@@ -130,7 +130,7 @@ fn cli_folder_merges_png_tile_edits_from_both_sides() {
     cont(&join);
 
     let converged = |path: &PathBuf| {
-        std::fs::read(path).ok().and_then(|bytes| riftpipe_core::image::decode_rgba(&bytes)).is_some_and(|img| {
+        std::fs::read(path).ok().and_then(|bytes| riftpipe_core::file_types::binary::image::decode_rgba(&bytes)).is_some_and(|img| {
             let px = |x: u32, y: u32| -> [u8; 4] {
                 let idx = (((y * img.w) + x) * 4) as usize;
                 [img.px[idx], img.px[idx + 1], img.px[idx + 2], img.px[idx + 3]]

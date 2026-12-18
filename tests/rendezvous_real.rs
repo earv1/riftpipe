@@ -1,5 +1,5 @@
 //! REAL-NETWORK check of the default public pkarr relays
-//! (`riftpipe_core::rendezvous::DEFAULT_PKARR_RELAYS`): publish a board record to
+//! (`riftpipe_core::network::rendezvous::DEFAULT_PKARR_RELAYS`): publish a board record to
 //! each relay alone, then resolve it back. Ignored by default — the default test
 //! suite never depends on public infrastructure. Run with
 //! `cargo test --test rendezvous_real -- --ignored --nocapture`.
@@ -9,13 +9,13 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::Endpoint;
 use riftpipe::net::rendezvous::{publish_once, relay_backends, resolve_once};
-use riftpipe_core::rendezvous::DEFAULT_PKARR_RELAYS;
+use riftpipe_core::network::rendezvous::DEFAULT_PKARR_RELAYS;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real network: public pkarr relays"]
 async fn public_relays_round_trip_a_board_record() {
     let ep = Endpoint::builder(presets::Minimal).bind().await.expect("bind");
-    let secret = riftpipe_core::crypto::generate_secret();
+    let secret = riftpipe_core::security::crypto::generate_secret();
     let mut ok = 0;
     for url in DEFAULT_PKARR_RELAYS {
         let backends = relay_backends(&ep, &[url.to_string()]);

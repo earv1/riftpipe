@@ -18,13 +18,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use riftpipe_core::crypto::BoardSecret;
-use riftpipe_core::epoch::{board_mode, epoch_id, EpochAnnounce, EpochBook};
-use riftpipe_core::head;
-use riftpipe_core::identity::{BoardBinding, DeviceId, DeviceKey, TrustEntry, TrustLog};
-use riftpipe_core::keywrap::{open_epoch, ClientEncKey};
-use riftpipe_core::onboard::{is_canonical_name, JoinRequest};
-use riftpipe_core::reconnect::{PeerBook, PEER_BOOK_CAP};
+use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::security::epoch::{board_mode, epoch_id, EpochAnnounce, EpochBook};
+use riftpipe_core::sync::head;
+use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey, TrustEntry, TrustLog};
+use riftpipe_core::security::keywrap::{open_epoch, ClientEncKey};
+use riftpipe_core::security::onboard::{is_canonical_name, JoinRequest};
+use riftpipe_core::network::reconnect::{PeerBook, PEER_BOOK_CAP};
 use riftpipe_core::sync::{is_wal_path, DurableKind, DurablePath, SyncMsg, Syncer};
 
 use crate::server::storage::{Storage, StorageError};
@@ -1738,12 +1738,12 @@ mod tests {
         let mut trust_entries = vec![
             admin.genesis(),
             admin.set_access(
-                riftpipe_core::epoch::AccessMode::Restricted,
+                riftpipe_core::security::epoch::AccessMode::Restricted,
                 1,
                 [0x01; 16],
             ),
-            admin.grant(member.id(), riftpipe_core::identity::Role::Member, [0x02; 16]),
-            admin.grant(server_key.id(), riftpipe_core::identity::Role::Member, [0x03; 16]),
+            admin.grant(member.id(), riftpipe_core::security::identity::Role::Member, [0x02; 16]),
+            admin.grant(server_key.id(), riftpipe_core::security::identity::Role::Member, [0x03; 16]),
         ];
         for e in &trust_entries {
             assert!(trust_log.apply(e.clone()));
@@ -1801,7 +1801,7 @@ mod tests {
         }
         let opened1 = head::open_head_state(
             &board,
-            riftpipe_core::epoch::AccessMode::Restricted,
+            riftpipe_core::security::epoch::AccessMode::Restricted,
             &outer1,
             &member_epochs,
         )
@@ -1842,7 +1842,7 @@ mod tests {
         assert!(
             head::open_head_state(
                 &board,
-                riftpipe_core::epoch::AccessMode::Restricted,
+                riftpipe_core::security::epoch::AccessMode::Restricted,
                 &outer2,
                 &member_epochs,
             )
@@ -1852,7 +1852,7 @@ mod tests {
         assert!(
             head::open_head_state(
                 &board,
-                riftpipe_core::epoch::AccessMode::Restricted,
+                riftpipe_core::security::epoch::AccessMode::Restricted,
                 &outer2,
                 &admin_epochs,
             )
@@ -2098,11 +2098,11 @@ mod tests {
         let trust_entries = vec![
             admin.genesis(),
             admin.set_access(
-                riftpipe_core::epoch::AccessMode::Restricted,
+                riftpipe_core::security::epoch::AccessMode::Restricted,
                 1,
                 [0x01; 16],
             ),
-            admin.grant(server_key.id(), riftpipe_core::identity::Role::Member, [0x02; 16]),
+            admin.grant(server_key.id(), riftpipe_core::security::identity::Role::Member, [0x02; 16]),
         ];
         for e in &trust_entries {
             assert!(trust_log.apply(e.clone()));
@@ -2193,11 +2193,11 @@ mod tests {
         let trust_entries = vec![
             admin.genesis(),
             admin.set_access(
-                riftpipe_core::epoch::AccessMode::Restricted,
+                riftpipe_core::security::epoch::AccessMode::Restricted,
                 1,
                 [0x01; 16],
             ),
-            admin.grant(server_key.id(), riftpipe_core::identity::Role::Member, [0x02; 16]),
+            admin.grant(server_key.id(), riftpipe_core::security::identity::Role::Member, [0x02; 16]),
         ];
         for e in &trust_entries {
             assert!(trust_log.apply(e.clone()));
@@ -2277,7 +2277,7 @@ mod tests {
         assert!(
             head::open_head_state(
                 &board,
-                riftpipe_core::epoch::AccessMode::LinkEditor,
+                riftpipe_core::security::epoch::AccessMode::LinkEditor,
                 &outer,
                 &outsider_epochs,
             )
@@ -2287,7 +2287,7 @@ mod tests {
         assert!(
             head::open_head_state(
                 &board,
-                riftpipe_core::epoch::AccessMode::Restricted,
+                riftpipe_core::security::epoch::AccessMode::Restricted,
                 &outer,
                 &outsider_epochs,
             )

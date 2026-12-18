@@ -762,7 +762,7 @@ mod tests {
     /// skipped, never overwritten.
     #[wasm_bindgen_test]
     async fn write_segment_skips_segments_the_listing_missed() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         let (s1, s2) = (segment_path("", "dev", 1), segment_path("", "dev", 2));
         crate::opfs::write_path_in(&topic, &s1, b"moved\n").await.unwrap();
@@ -782,17 +782,17 @@ mod tests {
     #[wasm_bindgen_test]
     async fn rotation_never_archives_over_a_segment_the_syncer_holds() {
         use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
-        let secret = riftpipe_core::crypto::generate_secret();
-        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let secret = riftpipe_core::security::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
         clear_active();
         crate::opfs::set_active_board(topic);
         let dev = device_hex();
         let full = format!("{}\n", "x".repeat(SEGMENT_MAX_BYTES - 10));
         crate::opfs::write_path_in(&topic, &log_path("", &dev), full.as_bytes()).await.unwrap();
-        let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::security::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
         let device = crate::tree_sync::load_or_create_device();
-        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::identity::BoardBinding::legacy(topic))));
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::security::identity::BoardBinding::legacy(topic))));
         let s1 = segment_path("", &dev, 1);
         let moved = "{\"kind\":\"mesh.merge\",\"path\":\"riftpipe/board.md\"}\n";
         crate::tree_sync::push(&s1, moved.as_bytes()); // held by the Syncer, not in OPFS
@@ -827,7 +827,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn append_in_writes_the_dirs_log_and_read_events_stamps_scope() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         append("auth.test", serde_json::json!({})).await;
         append_in("alpha", "card.create", serde_json::json!({ "id": "tk_a" })).await;
@@ -846,7 +846,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn merge_logs_go_to_the_owning_dirs_log() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         append_in("alpha", "x", serde_json::json!({})).await; // creates alpha/events/
         log_merge("alpha/tickets/t/card.md");
@@ -863,7 +863,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn two_dirty_logs_both_push() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         append("a", serde_json::json!({})).await;
         append_in("alpha", "b", serde_json::json!({})).await;
@@ -924,8 +924,8 @@ mod tests {
     #[wasm_bindgen_test]
     async fn push_unsynced_pushes_event_lines_the_session_lacks() {
         use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
-        let secret = riftpipe_core::crypto::generate_secret();
-        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let secret = riftpipe_core::security::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
         clear_active();
         crate::opfs::set_active_board(topic);
         append("card.create", serde_json::json!({ "id": "tk_unsynced" })).await;
@@ -936,10 +936,10 @@ mod tests {
         let text = crate::opfs::read_path(&path).await.expect("the line is on disk");
         let apath = log_path("alpha", &device_hex());
         let atext = crate::opfs::read_path(&apath).await.expect("the dir's line is on disk");
-        let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
+        let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::security::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
         let device = crate::tree_sync::load_or_create_device();
-        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::identity::BoardBinding::legacy(topic))));
+        set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::security::identity::BoardBinding::legacy(topic))));
         assert_eq!(try_held_disk(topic, &path), Some(None), "the new session's Syncer lacks the log");
         push_unsynced(topic).await;
         let held = try_held_disk(topic, &path);
@@ -966,7 +966,7 @@ mod tests {
     /// `host-reload.mjs`). A timer that wakes before its plan is due must still push.
     #[wasm_bindgen_test]
     async fn flush_timer_woken_before_due_still_pushes() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         FLUSH.with(|f| *f.borrow_mut() = None);
         let path = "events/early-wake.jsonl".to_string();
@@ -1003,7 +1003,7 @@ mod tests {
     /// A burst of remote deletes (a card's files) is logged as ONE `mesh.delete` event.
     #[wasm_bindgen_test]
     async fn remote_delete_burst_logs_one_event() {
-        let topic = riftpipe_core::crypto::generate_secret();
+        let topic = riftpipe_core::security::crypto::generate_secret();
         crate::opfs::set_active_board(topic);
         let seen = std::rc::Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = seen.clone();

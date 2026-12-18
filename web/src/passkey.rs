@@ -1,11 +1,11 @@
 //! The browser WebAuthn ceremony for passkey device-linking — thin glue over
-//! `navigator.credentials`; all verification lives in `riftpipe_core::passkey`
+//! `navigator.credentials`; all verification lives in `riftpipe_core::security::passkey`
 //! plus the trust log, offline, on every peer. The RP ID is the page hostname
 //! (Pages: `<user>.github.io`, shared by every project site on that host;
 //! tests: `localhost`). WebAuthn rejects IP-address origins such as
 //! `127.0.0.1`. There's no server.
 
-use riftpipe_core::passkey::{PasskeyAssertion, PasskeyCredential};
+use riftpipe_core::security::passkey::{PasskeyAssertion, PasskeyCredential};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -99,7 +99,7 @@ async fn passkey_for_claim(rp_id: &str) -> Option<PasskeyCredential> {
             return Some(c);
         }
     }
-    let s = riftpipe_core::crypto::generate_secret();
+    let s = riftpipe_core::security::crypto::generate_secret();
     let name = format!(
         "riftpipe · {}",
         crate::tree_sync::load_or_create_device().id()[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()

@@ -661,7 +661,7 @@ something else reads it.
 
 ### 17.4 image (IMPLEMENTED)
 
-Codec-aware tile merge for **PNG** (`core::image`, used by folder mode's
+Codec-aware tile merge for **PNG** (`core::file_types::binary::image`, used by folder mode's
 `algo = "image"` and by the tree/mesh dialect for every `.png`). Text CRDT ops
 are the wrong granularity for pixels, and whole-file LWW loses one side of two
 concurrent edits to different parts of a picture.
@@ -937,7 +937,7 @@ resolution — the kanban file-per-entity pattern generalized (roadmap item 7).
   record path to the record model — so drivers (native `TreePeer`, browser
   `tree_sync::push`, `opfs::prime_all`) need no branch and every peer agrees by
   construction, like `is_text_path` / `is_wal_path`.
-- **The model** is `riftpipe_core::record`, shared with folder mode's `lww-record`
+- **The model** is `riftpipe_core::file_types::record`, shared with folder mode's `lww-record`
   strategy (one parser, one canonical form): each field is a `(version, value-hash)`
   register — higher version wins, a tie breaks on the larger blake3-16 value hash; a
   deleted field is a tombstone field (`value: None`). On merge the file is rewritten

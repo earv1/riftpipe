@@ -18,10 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::MeshCipher;
-use crate::identity::{verify, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
-use crate::keywrap::{generate_epoch, open_epoch, wrap_epoch, ClientEncKey, EncPublic, EpochKey, WrappedEpoch};
-use crate::onboard::JoinRequest;
+use crate::security::crypto::MeshCipher;
+use crate::security::identity::{verify, DeviceId, DeviceKey, Role, TrustEntry, TrustLog};
+use crate::security::keywrap::{generate_epoch, open_epoch, wrap_epoch, ClientEncKey, EncPublic, EpochKey, WrappedEpoch};
+use crate::security::onboard::JoinRequest;
 use crate::sync::{MeshMsg, SyncMsg};
 
 /// 8-byte public fingerprint of an epoch key (identifies it without revealing it).
@@ -559,7 +559,7 @@ mod tests {
         let m = DeviceKey::from_seed(&[2; 32]);
         let stranger = DeviceKey::from_seed(&[3; 32]);
         let mut trust = TrustLog::new();
-        trust.set_board(crate::identity::BoardBinding::legacy([0; 32]));
+        trust.set_board(crate::security::identity::BoardBinding::legacy([0; 32]));
         trust.apply(f.genesis());
         trust.apply(f.grant(m.id(), Role::Member, [1; 16]));
         let mut r = AccessResend::new();
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn board_mode_follows_genesis_and_setting() {
-        use crate::identity::TrustLog;
+        use crate::security::identity::TrustLog;
         let founder = DeviceKey::from_seed(&[1; 32]);
 
         let empty = TrustLog::new();
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(board_mode(&empty, true), AccessMode::Restricted);
 
         let mut t = TrustLog::new();
-        t.set_board(crate::identity::BoardBinding::legacy([0; 32]));
+        t.set_board(crate::security::identity::BoardBinding::legacy([0; 32]));
         assert!(t.apply(founder.genesis()));
         assert_eq!(board_mode(&t, false), AccessMode::Restricted);
 
@@ -675,7 +675,7 @@ mod tests {
 
     // ---- EpochBook ----
 
-    use crate::identity::TrustEntry;
+    use crate::security::identity::TrustEntry;
     use crate::sync::SyncMsg;
 
     fn key(n: u8) -> DeviceKey {
@@ -684,7 +684,7 @@ mod tests {
 
     fn trust_of(entries: Vec<TrustEntry>) -> TrustLog {
         let mut t = TrustLog::new();
-        t.set_board(crate::identity::BoardBinding::legacy([0; 32]));
+        t.set_board(crate::security::identity::BoardBinding::legacy([0; 32]));
         for e in entries {
             assert!(t.apply(e));
         }
@@ -815,7 +815,7 @@ mod tests {
         fb.maintain(&f, &trust);
 
         let mut m_trust = TrustLog::new();
-        m_trust.set_board(crate::identity::BoardBinding::legacy([0; 32]));
+        m_trust.set_board(crate::security::identity::BoardBinding::legacy([0; 32]));
         let mut mb = EpochBook::new(&m);
         feed(&mut mb, fb.announces(), &m_trust);
         assert_eq!(mb.latest_known(), None, "signer not known as Admin yet");

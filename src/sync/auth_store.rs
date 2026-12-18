@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use riftpipe_core::epoch::EpochAnnounce;
-use riftpipe_core::identity::{DeviceKey, TrustEntry};
+use riftpipe_core::security::epoch::EpochAnnounce;
+use riftpipe_core::security::identity::{DeviceKey, TrustEntry};
 
 use crate::sync::recovery::write_private;
 use crate::sync::tree::SYNC_DIR;
@@ -157,7 +157,7 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riftpipe_core::identity::Role;
+    use riftpipe_core::security::identity::Role;
 
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("riftpipe-authstore-{}-{tag}", std::process::id()));

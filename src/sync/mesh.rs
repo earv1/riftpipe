@@ -59,11 +59,11 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 use url::Url;
 
-use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
-use riftpipe_core::crypto::{BoardSecret, MeshCipher};
-use riftpipe_core::identity::{BoardBinding, ClaimDelegation};
-use riftpipe_core::outqueue::{coalesce_key, OutQueue, Scope};
-use riftpipe_core::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
+use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
+use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
+use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
+use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
+use riftpipe_core::network::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
@@ -84,16 +84,16 @@ pub struct DecodedMeshTicket {
     pub exts: Vec<(u8, Vec<u8>)>,
 }
 
-/// Encode a mesh ticket via `riftpipe_core::ticket`. Legacy extension-free boards stay bare hex;
+/// Encode a mesh ticket via `riftpipe_core::security::ticket`. Legacy extension-free boards stay bare hex;
 /// creator-bound boards or tickets with extensions encode as `t2.<base64url>`.
 pub fn encode_ticket(board: &BoardSecret, addr: &EndpointAddr, exts: &[(u8, Vec<u8>)]) -> String {
     let host = postcard::to_allocvec(addr).unwrap_or_default();
-    riftpipe_core::ticket::encode(board, &host, exts).unwrap_or_default()
+    riftpipe_core::security::ticket::encode(board, &host, exts).unwrap_or_default()
 }
 
 /// Decode a mesh ticket (`t2.` or legacy v1 hex), rejecting trailing bytes on `EndpointAddr`.
 pub fn decode_ticket(s: &str) -> Option<DecodedMeshTicket> {
-    let t = riftpipe_core::ticket::decode(s).ok()?;
+    let t = riftpipe_core::security::ticket::decode(s).ok()?;
     let (addr, rem): (EndpointAddr, &[u8]) = postcard::take_from_bytes(&t.host).ok()?;
     rem.is_empty().then_some(DecodedMeshTicket { board: t.board, addr, exts: t.exts })
 }
@@ -287,7 +287,7 @@ pub fn drop_auth_mark(dir: &Path) -> std::io::Result<u64> {
 /// signing key, board secret, and auth high-water mark.
 pub fn set_delegated(
     dir: &Path,
-    delegation: Option<riftpipe_core::identity::ClaimDelegation>,
+    delegation: Option<riftpipe_core::security::identity::ClaimDelegation>,
 ) -> std::io::Result<()> {
     let mut host = read_host(dir)?.ok_or_else(|| {
         std::io::Error::new(
@@ -305,7 +305,7 @@ pub fn set_delegated(
     write_host_verified(dir, &host)
 }
 
-fn read_creator_key(dir: &Path, creator: [u8; 32]) -> std::result::Result<riftpipe_core::identity::DeviceKey, String> {
+fn read_creator_key(dir: &Path, creator: [u8; 32]) -> std::result::Result<riftpipe_core::security::identity::DeviceKey, String> {
     let bytes = crate::secrets::read_secret_file(&dir.join(".device"))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{}: missing .device key", dir.display()))?;
@@ -313,7 +313,7 @@ fn read_creator_key(dir: &Path, creator: [u8; 32]) -> std::result::Result<riftpi
         .ok()
         .and_then(|s| parse_hex32(s.trim()))
         .ok_or_else(|| format!("{}: invalid .device key", dir.display()))?;
-    let key = riftpipe_core::identity::DeviceKey::from_seed(&seed);
+    let key = riftpipe_core::security::identity::DeviceKey::from_seed(&seed);
     if key.id() != creator {
         return Err(format!("{}: .device key does not match board creator", dir.display()));
     }
@@ -335,7 +335,7 @@ pub fn delegate_claim_dir(dir: &Path, target: [u8; 32], force: bool) -> std::res
     if auth_p.exists() {
         match crate::sync::auth_store::load(&auth_p, &topic, &key) {
             crate::sync::auth_store::Loaded::Found(s) => {
-                let mut log = riftpipe_core::identity::TrustLog::new();
+                let mut log = riftpipe_core::security::identity::TrustLog::new();
                 log.set_board(BoardBinding::from_secret(&host.board));
                 for e in s.trust {
                     let _ = log.apply(e);
@@ -473,9 +473,9 @@ fn refuse(dir: &Path, why: &str) -> Result<()> {
 /// `hidden()` rule). The seed is secret: the file is owner-only. A file that
 /// exists but can't be read (a sealed one that won't open) is an error, never
 /// minted over.
-pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::identity::DeviceKey> {
+pub fn load_or_create_device(dir: &Path) -> std::io::Result<riftpipe_core::security::identity::DeviceKey> {
     use crate::secrets::{is_sealed_dir, read_secret_file, write_secret_file};
-    use riftpipe_core::identity::DeviceKey;
+    use riftpipe_core::security::identity::DeviceKey;
     let path = dir.join(".device");
     if let Some(bytes) = read_secret_file(&path)? {
         if let Some(seed) = std::str::from_utf8(&bytes).ok().and_then(|hex| parse_hex32(hex.trim())) {
@@ -511,7 +511,7 @@ pub fn load_or_create_endpoint_key(dir: &Path) -> std::io::Result<SecretKey> {
 /// is lost later is still refused ([`check_restricted_resume`]). Only for a freshly minted host
 /// file: an existing board without a trust log must stay refused. Errs unless the result
 /// passes the resume check.
-pub fn found_restricted_host(dir: &Path, access: riftpipe_core::epoch::AccessMode) -> Result<()> {
+pub fn found_restricted_host(dir: &Path, access: riftpipe_core::security::epoch::AccessMode) -> Result<()> {
     let host = read_host(dir)
         .map_err(anyerr)?
         .ok_or_else(|| anyerr(format!("{}/{HOST_FILE}: no host file", dir.display())))?;
@@ -1239,7 +1239,7 @@ pub async fn run(
     let mut pending_controls = VecDeque::new();
     let mut control_tick = interval(Duration::from_secs(1));
     control_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut active_delegation: Option<(riftpipe_core::identity::ClaimDelegation, std::time::Instant)> =
+    let mut active_delegation: Option<(riftpipe_core::security::identity::ClaimDelegation, std::time::Instant)> =
         if bootstrap.is_none() && peer.founder().is_none() {
             read_host(dir)
                 .ok()
@@ -1675,7 +1675,7 @@ mod tests {
         assert!(!state.exists());
 
         let mut peer = TreePeer::new();
-        peer.set_identity(riftpipe_core::identity::DeviceKey::from_seed(&[5; 32]), true);
+        peer.set_identity(riftpipe_core::security::identity::DeviceKey::from_seed(&[5; 32]), true);
         assert!(sync_state(&peer, &d, &mut last), "first snapshot");
         let first = std::fs::read_to_string(&state).unwrap();
         for _ in 0..100 {
@@ -1736,8 +1736,8 @@ mod tests {
     /// board has no trust entries to send.
     #[test]
     fn neighbor_up_auth_catchup_scope_follows_the_board() {
-        use riftpipe_core::epoch::AccessMode;
-        use riftpipe_core::identity::DeviceKey;
+        use riftpipe_core::security::epoch::AccessMode;
+        use riftpipe_core::security::identity::DeviceKey;
         let key = || DeviceKey::from_seed(&[3; 32]);
         let auth_scopes = |genesis: bool, viewer: bool| {
             let mut peer = TreePeer::new();
@@ -1773,7 +1773,7 @@ mod tests {
     /// whose auth log an unfinished revoke holds back.
     #[test]
     fn neighbor_up_auth_complete_only_from_a_host() {
-        use riftpipe_core::identity::DeviceKey;
+        use riftpipe_core::security::identity::DeviceKey;
         let key = DeviceKey::from_seed(&[4; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[4; 32]), true);
@@ -1806,7 +1806,7 @@ mod tests {
     /// whose auth log an unfinished revoke holds back answer nothing (tk_3956b458).
     #[test]
     fn auth_complete_request_answered_only_by_a_host() {
-        use riftpipe_core::identity::DeviceKey;
+        use riftpipe_core::security::identity::DeviceKey;
         let key = DeviceKey::from_seed(&[4; 32]);
         let mut peer = TreePeer::new();
         peer.set_identity(DeviceKey::from_seed(&[4; 32]), true);
@@ -1937,7 +1937,7 @@ mod tests {
     /// the resume is refused and founding again is refused too (the auth mark remembers it).
     #[test]
     fn a_founded_host_resumes_and_a_lost_trust_log_stays_refused() {
-        use riftpipe_core::epoch::AccessMode;
+        use riftpipe_core::security::epoch::AccessMode;
         for mode in [AccessMode::Restricted, AccessMode::LinkViewer, AccessMode::LinkEditor] {
             let d = dir(&format!("found-{}", mode.as_str()));
             let host = load_or_create_host(&d, false).unwrap();
@@ -1974,7 +1974,7 @@ mod tests {
     /// on resume: it holds fewer items than the mark the host recorded.
     #[test]
     fn an_older_auth_state_copy_is_refused_on_resume() {
-        use riftpipe_core::identity::{DeviceKey, Role};
+        use riftpipe_core::security::identity::{DeviceKey, Role};
         let d = dir("auth-rollback");
         let host_file = load_or_create_host(&d, false).unwrap();
         let binding = BoardBinding::from_secret(&host_file.board);
@@ -2319,7 +2319,7 @@ mod tests {
         let mut host = postcard::to_allocvec(&addr).unwrap();
         host.push(0x01);
         let bound = BoardSecret::CreatorBound { nonce: [0x11; 32], creator: [0x22; 32] };
-        let bad = riftpipe_core::ticket::encode(&bound, &host, &[]).unwrap();
+        let bad = riftpipe_core::security::ticket::encode(&bound, &host, &[]).unwrap();
         assert!(decode_ticket(&bad).is_none());
     }
 

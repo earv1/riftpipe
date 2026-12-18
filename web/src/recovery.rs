@@ -5,8 +5,8 @@ use std::{cell::RefCell, future::Future, rc::Rc};
 use futures_channel::oneshot;
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use riftpipe_core::{
-    identity::DeviceId,
-    recovery::{Lookup, RecoveryState, RECOVERY_MAGIC},
+    security::identity::DeviceId,
+    sync::recovery::{Lookup, RecoveryState, RECOVERY_MAGIC},
 };
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
@@ -887,8 +887,8 @@ impl RecoveryLock {
 
 use crate::opfs;
 use riftpipe_core::{
-    crypto::generate_secret,
-    recovery::{
+    security::crypto::generate_secret,
+    sync::recovery::{
         next_text_effect, record_proves_intent, stage_text, valid_text_path, DraftTextInput,
         ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck, ReadyFence,
         RebirthCounter, TextDraft, TextEffect, TextIntent, VisibleAck, VisibleBase,
@@ -2117,9 +2117,9 @@ mod tests {
     use super::*;
     use crate::opfs;
     use riftpipe_core::{
-        crypto::generate_secret,
-        identity::{DeviceKey, TrustLog},
-        recovery::{LateCut, RevokeIntent},
+        security::crypto::generate_secret,
+        security::identity::{DeviceKey, TrustLog},
+        sync::recovery::{LateCut, RevokeIntent},
     };
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -2662,7 +2662,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn recovery_web_two_revisions_reuse_undo() {
-        use riftpipe_core::{provenance::device_agent, sync::DurableKind, text::EgWalkerText};
+        use riftpipe_core::{security::provenance::device_agent, sync::DurableKind, file_types::text::EgWalkerText};
         for fault in [opfs::RecoveryIo::WriteRecord, opfs::RecoveryIo::WriteText] {
             let topic = generate_secret();
             let key = DeviceKey::generate();
@@ -3059,7 +3059,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn text_activity_bumps_atomically_on_plan_and_stage_and_rolls_back_on_abort() {
-        use riftpipe_core::provenance::device_agent;
+        use riftpipe_core::security::provenance::device_agent;
 
         let topic = generate_secret();
         let key = crate::tree_sync::load_or_create_device();
@@ -3465,7 +3465,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn unlocked_read_falls_back_on_interleaved_finish_followup_plan() {
-        use riftpipe_core::provenance::device_agent;
+        use riftpipe_core::security::provenance::device_agent;
 
         let topic = generate_secret();
         let key = crate::tree_sync::load_or_create_device();

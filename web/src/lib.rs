@@ -146,7 +146,7 @@ pub enum Signal {
 /// This is the "library an app can use": `import { RiftDoc } from 'riftpipe-web'`.
 #[wasm_bindgen]
 pub struct RiftDoc {
-    inner: riftpipe_core::text::EgWalkerText,
+    inner: riftpipe_core::file_types::text::EgWalkerText,
     last_sent: Vec<usize>,
 }
 
@@ -155,7 +155,7 @@ impl RiftDoc {
     /// Create a document for this agent (a stable per-peer id).
     #[wasm_bindgen(constructor)]
     pub fn new(agent: &str) -> RiftDoc {
-        let inner = riftpipe_core::text::EgWalkerText::new(agent);
+        let inner = riftpipe_core::file_types::text::EgWalkerText::new(agent);
         let last_sent = inner.version();
         RiftDoc { inner, last_sent }
     }
@@ -492,7 +492,7 @@ pub async fn webrtc_echo(ws_url: String, room: String, payload: String) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riftpipe_core::text::EgWalkerText;
+    use riftpipe_core::file_types::text::EgWalkerText;
     use wasm_bindgen_futures::JsFuture;
     use wasm_bindgen_test::*;
     use web_sys::RtcDataChannelEvent;
@@ -784,10 +784,10 @@ mod tests {
                     }
                 }
             }
-            riftpipe_core::image::encode_rgba(128, 128, &px)
+            riftpipe_core::file_types::binary::image::encode_rgba(128, 128, &px)
         };
         let pixel = |png: &[u8], x: u32, y: u32| -> Option<[u8; 4]> {
-            let img = riftpipe_core::image::decode_rgba(png)?;
+            let img = riftpipe_core::file_types::binary::image::decode_rgba(png)?;
             let i = ((y * img.w + x) * 4) as usize;
             Some([img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]])
         };

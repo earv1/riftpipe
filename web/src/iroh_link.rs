@@ -6,7 +6,7 @@
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
-use riftpipe_core::crypto::BoardSecret;
+use riftpipe_core::security::crypto::BoardSecret;
 
 /// ALPN for the browser tree-sync protocol.
 pub const ALPN: &[u8] = b"riftpipe/tree/0";
@@ -57,19 +57,19 @@ pub struct DecodedTicket {
     pub exts: Vec<(u8, Vec<u8>)>,
 }
 
-/// Encode a share ticket via `riftpipe_core::ticket`. Legacy extension-free boards stay
+/// Encode a share ticket via `riftpipe_core::security::ticket`. Legacy extension-free boards stay
 /// bare hex; creator-bound boards or tickets with extensions encode as `t2.<base64url>`.
 /// Byte-identical to the native `encode_ticket`, so a browser link opens on the CLI and
 /// vice versa.
 pub fn ticket_of(board: &BoardSecret, addr: &EndpointAddr, exts: &[(u8, Vec<u8>)]) -> String {
     let host = postcard::to_allocvec(addr).unwrap_or_default();
-    riftpipe_core::ticket::encode(board, &host, exts).unwrap_or_default()
+    riftpipe_core::security::ticket::encode(board, &host, exts).unwrap_or_default()
 }
 
 /// Decode a share ticket into its board, address, and extensions — the inverse of
 /// [`ticket_of`]. Rejects trailing bytes after the `EndpointAddr`.
 pub fn parse_ticket(ticket: &str) -> Result<DecodedTicket, String> {
-    let t = riftpipe_core::ticket::decode(ticket).map_err(|e| e.to_string())?;
+    let t = riftpipe_core::security::ticket::decode(ticket).map_err(|e| e.to_string())?;
     let (addr, rem): (EndpointAddr, &[u8]) =
         postcard::take_from_bytes(&t.host).map_err(|e| e.to_string())?;
     if !rem.is_empty() {

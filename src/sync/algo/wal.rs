@@ -1,6 +1,6 @@
 //! Write-ahead-log database sync (DESIGN.md §17.3) — IMPLEMENTED.
 //!
-//! The **adapter** onto [`riftpipe_core::wal`] (`docs/planned/wal-db.md`): the
+//! The **adapter** onto [`riftpipe_core::file_types::wal`] (`docs/planned/wal-db.md`): the
 //! resource is an **append-only** log of whole [`Frame`]s. Where text merges
 //! character-by-character, a WAL keeps each frame intact and the replicas agree
 //! on the frames' *order* — `core::wal::Replica::linearize()` folds the causal
@@ -28,7 +28,7 @@
 
 use std::collections::BTreeMap;
 
-use riftpipe_core::wal::{Frame, Replica};
+use riftpipe_core::file_types::wal::{Frame, Replica};
 
 use crate::sync::strategy::{Kind, SyncStrategy};
 

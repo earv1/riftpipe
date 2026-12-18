@@ -17,12 +17,12 @@ use riftpipe::server::bundle::{
     MAX_IDENTITY_COMPRESSED, MAX_META_COMPRESSED, MAX_META_DECODED,
 };
 use riftpipe::server::storage::{LocalDirStorage, S3Config, S3Storage, Storage};
-use riftpipe_core::crypto::BoardSecret;
-use riftpipe_core::epoch::{AccessMode, EpochBook};
-use riftpipe_core::head;
-use riftpipe_core::identity::{BoardBinding, DeviceKey, Role, TrustEntry, TrustLog};
-use riftpipe_core::keywrap::ClientEncKey;
-use riftpipe_core::onboard::JoinRequest;
+use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::security::epoch::{AccessMode, EpochBook};
+use riftpipe_core::sync::head;
+use riftpipe_core::security::identity::{BoardBinding, DeviceKey, Role, TrustEntry, TrustLog};
+use riftpipe_core::security::keywrap::ClientEncKey;
+use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::sync::{is_wal_path, DurableKind, DurablePath, Syncer};
 
 type HmacSha256 = Hmac<Sha256>;

@@ -1,5 +1,5 @@
 //! Browser driver for the board rendezvous record — the wasm twin of the native
-//! `net::rendezvous` (same names, same log lines). `riftpipe_core::rendezvous`
+//! `net::rendezvous` (same names, same log lines). `riftpipe_core::network::rendezvous`
 //! holds the record format, crypto and pacing policy.
 //!
 //! In `setDiscovery("dht" | "both", …)` mode every page peer resolves the board's
@@ -22,9 +22,9 @@ use iroh_dns::pkarr::{SignedPacket, Timestamp};
 use iroh_gossip::GossipSender;
 use wasm_bindgen::prelude::*;
 
-pub use riftpipe_core::rendezvous::DiscoveryMode;
-use riftpipe_core::crypto::BoardSecret;
-use riftpipe_core::rendezvous::{
+pub use riftpipe_core::network::rendezvous::DiscoveryMode;
+use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::network::rendezvous::{
     bep44_signable, fingerprint, open_txt_for, parse_relays, publish_seq_us, relays_or_default, resolve_reusable,
     seal_txt_for, signing_seed_for, Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS,
     MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
@@ -687,7 +687,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn rendezvous_packet_round_trips() {
-        let board = BoardSecret::Legacy(riftpipe_core::crypto::generate_secret());
+        let board = BoardSecret::Legacy(riftpipe_core::security::crypto::generate_secret());
         let me = EndpointAddr::from_parts(SecretKey::generate().public(), []);
         let mut rec = Record::default();
         rec.upsert(entry_of(&me, 42), 42);
@@ -703,7 +703,7 @@ mod tests {
     /// packet is still signed newer, and it verifies.
     #[wasm_bindgen_test]
     fn sign_record_outruns_a_fast_clock() {
-        let board = BoardSecret::Legacy(riftpipe_core::crypto::generate_secret());
+        let board = BoardSecret::Legacy(riftpipe_core::security::crypto::generate_secret());
         let txt = seal_txt_for(&board, &Record::default()).expect("seal");
         let ahead_us = (now_ms() + 3_600_000) * 1_000;
         let p = sign_record(&board, &txt, Some(ahead_us)).expect("sign");
@@ -719,7 +719,7 @@ mod tests {
     /// still keeps its doubling backoff.
     #[wasm_bindgen_test]
     fn invite_channel_record_speeds_up_then_backs_off_in_three_phases() {
-        use riftpipe_core::rendezvous::{
+        use riftpipe_core::network::rendezvous::{
             CHANNEL_RESOLVE_FAST_GAP_MS, CHANNEL_RESOLVE_FAST_WINDOW_MS, CHANNEL_RESOLVE_GAP_MS,
             CHANNEL_RESOLVE_LONG_GAP_MS, CHANNEL_RESOLVE_LONG_WAIT_MS, RESOLVE_UNDIALABLE_GAPS_MS,
         };

@@ -1,6 +1,6 @@
 //! Image sync (DESIGN.md §17.4) — IMPLEMENTED.
 //!
-//! Adapts `riftpipe_core::image::TileImage` (a 64×64 per-tile last-writer-wins
+//! Adapts `riftpipe_core::file_types::binary::image::TileImage` (a 64×64 per-tile last-writer-wins
 //! PNG merge; see its module docs for the model) to the [`SyncStrategy`] seam.
 //! PNG only: APNG and anything the codec can't decode within its size limits
 //! just doesn't sync — `observe` and `merge` both report no change, and a
@@ -8,7 +8,7 @@
 //! chunks (tEXt, iCCP, gAMA, pHYs) are dropped on every re-encode; this is a
 //! documented limit, not a bug. JPEG and WebP stay on whole-file rsync/LWW.
 
-use riftpipe_core::image::TileImage;
+use riftpipe_core::file_types::binary::image::TileImage;
 
 use crate::sync::strategy::{Kind, SyncStrategy};
 
@@ -96,7 +96,7 @@ mod tests {
         for _ in 0..(w as usize * h as usize) {
             px.extend_from_slice(&c);
         }
-        riftpipe_core::image::encode_rgba(w, h, &px)
+        riftpipe_core::file_types::binary::image::encode_rgba(w, h, &px)
     }
 
     fn solid_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u32, u32, u32), c: [u8; 4]) -> Vec<u8> {
@@ -110,7 +110,7 @@ mod tests {
                 px[idx..idx + 4].copy_from_slice(&c);
             }
         }
-        riftpipe_core::image::encode_rgba(w, h, &px)
+        riftpipe_core::file_types::binary::image::encode_rgba(w, h, &px)
     }
 
     /// Concurrent edits to different tiles both survive (mirrors the

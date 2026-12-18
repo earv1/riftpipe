@@ -224,7 +224,7 @@ impl EgWalkerText {
     }
 
     /// Portable IDs at an arbitrary local frontier produced by this document.
-    pub(crate) fn portable_frontier(&self, version: &[usize]) -> crate::recovery::Frontier {
+    pub(crate) fn portable_frontier(&self, version: &[usize]) -> crate::sync::recovery::Frontier {
         version
             .iter()
             .map(|&t| {
@@ -264,7 +264,7 @@ impl EgWalkerText {
     }
 
     /// Every ID in every half-open span must exist, including IDs between the endpoints.
-    pub fn contains_op_spans(&self, spans: &[crate::recovery::OpSpan]) -> bool {
+    pub fn contains_op_spans(&self, spans: &[crate::sync::recovery::OpSpan]) -> bool {
         let mappings = self.op_spans();
         spans.iter().all(|span| {
             span.valid()
@@ -274,8 +274,8 @@ impl EgWalkerText {
         })
     }
 
-    pub(crate) fn op_spans(&self) -> Vec<crate::recovery::OpSpan> {
-        use crate::recovery::OpSpan;
+    pub(crate) fn op_spans(&self) -> Vec<crate::sync::recovery::OpSpan> {
+        use crate::sync::recovery::OpSpan;
         let mut mapped: Vec<_> = self
             .oplog
             .iter_mappings()
@@ -404,12 +404,12 @@ impl EgWalkerText {
             .unwrap_or(0)
     }
 
-    /// Per agent whose [`crate::provenance::agent_tag`] is `tag`: the seq end of its ops here.
+    /// Per agent whose [`crate::security::provenance::agent_tag`] is `tag`: the seq end of its ops here.
     pub fn agent_seq_ends(&self, tag: &str) -> std::collections::BTreeMap<String, u64> {
         let mut out = std::collections::BTreeMap::new();
         for s in self.oplog.iter_mappings() {
             let name = self.oplog.get_agent_name(s.agent);
-            if crate::provenance::agent_tag(name) == Some(tag) {
+            if crate::security::provenance::agent_tag(name) == Some(tag) {
                 let e = out.entry(name.to_string()).or_insert(0u64);
                 *e = (*e).max(s.seq_range.end as u64);
             }
@@ -430,7 +430,7 @@ impl EgWalkerText {
         for s in self.oplog.iter_mappings() {
             let len = s.seq_range.end - s.seq_range.start;
             let name = self.oplog.get_agent_name(s.agent);
-            if crate::provenance::agent_tag(name) == Some(tag) {
+            if crate::security::provenance::agent_tag(name) == Some(tag) {
                 let from = held.and_then(|h| h.get(name)).copied().unwrap_or(0) as usize;
                 for k in 0..len {
                     if s.seq_range.start + k >= from {
@@ -805,9 +805,9 @@ mod tests {
         }
     }
 
-    fn revokee() -> (crate::identity::DeviceId, String) {
-        let c = crate::identity::DeviceKey::from_seed(&[3; 32]).id();
-        let ca = crate::provenance::device_agent(&c, 1);
+    fn revokee() -> (crate::security::identity::DeviceId, String) {
+        let c = crate::security::identity::DeviceKey::from_seed(&[3; 32]).id();
+        let ca = crate::security::provenance::device_agent(&c, 1);
         (c, ca)
     }
 
@@ -834,7 +834,7 @@ mod tests {
         let (a, _) = interleaved();
         let held = std::collections::BTreeMap::from([(ca.clone(), 2u64)]);
         let mut late = vec![false; a.op_count()];
-        assert!(a.flag_late(&crate::provenance::device_tag(&c), Some(&held), &mut late));
+        assert!(a.flag_late(&crate::security::provenance::device_tag(&c), Some(&held), &mut late));
         for (lv, &is_late) in late.iter().enumerate() {
             let r = a.oplog.local_to_remote_time(lv);
             assert_eq!(is_late, r.agent.as_str() == ca && r.seq >= 2, "lv {lv}");
@@ -857,7 +857,7 @@ mod tests {
     fn all_late(doc: &EgWalkerText) -> Vec<bool> {
         let (c, _) = revokee();
         let mut late = vec![false; doc.op_count()];
-        doc.flag_late(&crate::provenance::device_tag(&c), None, &mut late);
+        doc.flag_late(&crate::security::provenance::device_tag(&c), None, &mut late);
         late
     }
 
@@ -929,7 +929,7 @@ mod tests {
     fn agent_seq_ends_and_next_seq() {
         let (c, ca) = revokee();
         let (a, cd) = interleaved();
-        let ends = a.agent_seq_ends(&crate::provenance::device_tag(&c));
+        let ends = a.agent_seq_ends(&crate::security::provenance::device_tag(&c));
         assert_eq!(ends.len(), 1);
         assert_eq!(ends.get(&ca).copied(), Some(cd.next_seq(&ca)));
         assert_eq!(a.next_seq("nope"), 0);

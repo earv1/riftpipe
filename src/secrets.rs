@@ -12,7 +12,7 @@
 //! sealed value and a plaintext (pre-upgrade) one; writers seal when the board
 //! dir holds the [`MARKER_FILE`].
 
-use riftpipe_core::crypto::{generate_secret, MeshCipher, SECRET_LEN};
+use riftpipe_core::security::crypto::{generate_secret, MeshCipher, SECRET_LEN};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -75,7 +75,7 @@ fn secret_tool_path() -> Option<PathBuf> {
 static MASTER_KEY: Mutex<Option<[u8; SECRET_LEN]>> = Mutex::new(None);
 
 /// The device master key: read from the backend (service "riftpipe", account "master"), else
-/// minted (`riftpipe_core::crypto::generate_secret()`), stored, read back and compared (Err if the read-back differs).
+/// minted (`riftpipe_core::security::crypto::generate_secret()`), stored, read back and compared (Err if the read-back differs).
 /// Cached process-wide.
 pub fn master_key() -> io::Result<[u8; SECRET_LEN]> {
     let mut cached = MASTER_KEY.lock().unwrap_or_else(|e| e.into_inner());

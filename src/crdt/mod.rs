@@ -3,6 +3,6 @@
 //! encoding. Re-exported here so the rest of the native crate keeps using
 //! `crate::crdt::text::EgWalkerText` unchanged.
 
-pub use riftpipe_core::text;
+pub use riftpipe_core::file_types::text;
 
 pub use text::EgWalkerText;

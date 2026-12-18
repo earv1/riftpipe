@@ -10,8 +10,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{BoardSecret, SECRET_LEN};
-use crate::identity::validate_server_url;
+use crate::security::crypto::{BoardSecret, SECRET_LEN};
+use crate::security::identity::validate_server_url;
 
 pub const TICKET_V2_PREFIX: &str = "t2.";
 pub const MAX_TICKET_LEN: usize = 8 * 1024;

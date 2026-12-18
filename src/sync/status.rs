@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use riftpipe_core::reconnect::link_state;
+use riftpipe_core::network::reconnect::link_state;
 use serde::{Deserialize, Serialize};
 
 pub const SYNC_FILE: &str = ".riftpipe-sync.json";

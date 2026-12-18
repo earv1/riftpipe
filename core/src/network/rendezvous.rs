@@ -24,13 +24,13 @@
 //!     (native) and `web::rendezvous` (browser) for the I/O that drives this
 //!     module's pure policy and crypto.
 //!
-//! The record is sealed with [`crate::crypto::MeshCipher::from_rendezvous`]
+//! The record is sealed with [`crate::security::crypto::MeshCipher::from_rendezvous`]
 //! (a domain-separated AEAD key derived from the board secret, independent of
 //! the mesh-frame key and the gossip topic) and encoded into DNS-TXT-safe
 //! chunks ([`seal_txt`] / [`open_txt`]) so it can ride a pkarr record's `_rp`
 //! TXT strings or an equivalent BitTorrent-DHT mutable item.
 
-use crate::crypto::BoardSecret;
+use crate::security::crypto::BoardSecret;
 use serde::{Deserialize, Serialize};
 
 /// DNS TXT record name the sealed chunks live under.
@@ -614,7 +614,7 @@ pub fn resolve_reusable(resolved_at: u64, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::MeshCipher;
+    use crate::security::crypto::MeshCipher;
 
     #[test]
     fn signing_seed_is_deterministic_and_secret_dependent() {
@@ -622,7 +622,7 @@ mod tests {
         let s2 = [2u8; 32];
         assert_eq!(signing_seed(&s1), signing_seed(&s1), "deterministic");
         assert_ne!(signing_seed(&s1), signing_seed(&s2), "secret-dependent");
-        assert_ne!(signing_seed(&s1), crate::crypto::topic_from_secret(&s1), "differs from the topic");
+        assert_ne!(signing_seed(&s1), crate::security::crypto::topic_from_secret(&s1), "differs from the topic");
     }
 
     fn entry(id: u8, seen_ms: u64) -> Entry {

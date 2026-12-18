@@ -5,12 +5,12 @@
 //!   text_crdt   eg-walker text CRDT (diamond-types)         — IMPLEMENTED
 //!   rsync       rolling-checksum block diff for files       — IMPLEMENTED
 //!   wal         append-only write-ahead-log db replication  — IMPLEMENTED
-//!               (adapter over the riftpipe_core::wal primitive)
+//!               (adapter over the riftpipe_core::file_types::wal primitive)
 //!   lww_record  per-key LWW for `key = value` files         — IMPLEMENTED
 //!               (absorbs the model of the former `sqlite.rs` per-cell LWW
 //!               engine; that orphaned module was deleted — see lww_record docs)
 //!   image       per-tile LWW PNG tile merge                   — IMPLEMENTED
-//!               (adapter over the riftpipe_core::image primitive)
+//!               (adapter over the riftpipe_core::file_types::binary::image primitive)
 
 pub mod image;
 pub mod lww_record;

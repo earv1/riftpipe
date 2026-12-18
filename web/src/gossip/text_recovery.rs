@@ -1129,10 +1129,10 @@ mod tests {
     use crate::recovery::{stop_after, TextBarrier};
     use futures_util::StreamExt;
     use riftpipe_core::{
-        crypto::generate_secret,
-        epoch::AccessMode,
+        security::crypto::generate_secret,
+        security::epoch::AccessMode,
         sync::{DurableKind, MeshAssembler, Syncer},
-        text::EgWalkerText,
+        file_types::text::EgWalkerText,
     };
     use wasm_bindgen::JsCast;
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -1242,7 +1242,7 @@ mod tests {
         let device = key.id();
         let removed = DeviceKey::generate().id();
         let mut revoker = Syncer::new(device_gossip_agent(&key));
-        let mut author = Syncer::new(riftpipe_core::provenance::device_agent(&removed, 1));
+        let mut author = Syncer::new(riftpipe_core::security::provenance::device_agent(&removed, 1));
         let mut relay = Syncer::new("teammate");
         if first_card {
             relay.local_text(CARD, OLD).unwrap();
@@ -2278,7 +2278,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn recovery_web_review_board_switch_releases_compensator() {
         let secret = generate_secret();
-        let topic = riftpipe_core::crypto::topic_from_secret(&secret);
+        let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
         let (_, seed, cache, incoming) = fixture_on(topic, false, false).await;
         let key = DeviceKey::from_seed(&seed);
         let device = key.id();
@@ -2293,7 +2293,7 @@ mod tests {
         .await
         .unwrap();
         let node = Node::bind(SecretKey::generate()).await.unwrap();
-        let mesh = node.join(riftpipe_core::crypto::BoardSecret::Legacy(secret), None, &[]).await.unwrap();
+        let mesh = node.join(riftpipe_core::security::crypto::BoardSecret::Legacy(secret), None, &[]).await.unwrap();
         let (granted, held) = futures_channel::oneshot::channel();
         let name = format!("riftpipe-late-{}", hex32(&topic));
         LATE_LOCK_GRANTED.with(|hook| hook.replace(Some((name.clone(), granted))));
@@ -2666,7 +2666,7 @@ mod tests {
         assert_eq!(refused.unwrap_err().as_string().as_deref(), Some(CLAIM_SYNCING_ERROR));
         let cred = PasskeyCredential {
             id: vec![1; 16],
-            alg: riftpipe_core::passkey::ALG_EDDSA,
+            alg: riftpipe_core::security::passkey::ALG_EDDSA,
             public_key: vec![2; 32],
             rp_id: "localhost".into(),
         };

@@ -346,7 +346,7 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("{}", AddError::InvalidSlug(slug.clone()));
         return 2;
     }
-    let access = match flags.access.as_deref().map(|a| (a, riftpipe_core::epoch::AccessMode::parse(a))) {
+    let access = match flags.access.as_deref().map(|a| (a, riftpipe_core::security::epoch::AccessMode::parse(a))) {
         None => None,
         Some((_, Some(mode))) => Some(mode),
         Some((a, None)) => {

@@ -3,10 +3,10 @@
 //! A text op's diamond-types agent name is device-bound — `d<16 hex>.<16 hex>` (the first 8 bytes
 //! of the author's device id, then a random per-session u64) — so who wrote an op survives any
 //! relay. When an Admin revokes device C it snapshots, per text doc, the seq end of C's ops it
-//! holds ([`crate::recovery::LateCut`]); C's ops past that snapshot are "late" and the revoker
+//! holds ([`crate::sync::recovery::LateCut`]); C's ops past that snapshot are "late" and the revoker
 //! plans their compensation in a recoverable text intent. Honest-relay model: agent names aren't signed per op (SECURITY.md).
 
-use crate::identity::DeviceId;
+use crate::security::identity::DeviceId;
 
 /// `d` + 16 lowercase hex digits of `device[..8]` (17 chars): the agent-name prefix naming `device`.
 pub fn device_tag(device: &DeviceId) -> String {
@@ -38,7 +38,7 @@ pub fn agent_tag(agent: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::DeviceKey;
+    use crate::security::identity::DeviceKey;
 
     fn id(n: u8) -> DeviceId {
         DeviceKey::from_seed(&[n; 32]).id()
@@ -51,7 +51,7 @@ mod tests {
         assert_eq!(agent.len(), 34);
         assert!(agent.starts_with(&device_tag(&id)));
         assert!(agent.ends_with(".00000000deadbeef"));
-        assert!(crate::wal::valid_writer(&agent));
+        assert!(crate::file_types::wal::valid_writer(&agent));
     }
 
     #[test]

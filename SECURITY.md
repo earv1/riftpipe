@@ -120,7 +120,7 @@ and never even becomes a neighbor (verified: a one-byte-corrupted ticket never
 syncs). Sealing wraps each frame *after* chunking, so it composes with the 4 KiB
 chunk framing (a 12 KiB file syncs sealed + chunked, browser↔CLI).
 
-The lot lives in [`core/src/crypto.rs`](core/src/crypto.rs) so native
+The lot lives in [`core/src/security/crypto.rs`](core/src/security/crypto.rs) so native
 (`sync::mesh`) and browser (`web::gossip`) derive the identical topic + key and
 interoperate.
 

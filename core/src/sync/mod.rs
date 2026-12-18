@@ -12,17 +12,22 @@
 //! no re-touch needed. No I/O, no clock — callers persist the result, and their
 //! [`DurablePath`] records, and pass a millisecond `now` for LWW versions.
 
+pub mod antientropy;
+pub mod head;
+pub mod outqueue;
+pub mod recovery;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::image::{ImageSv, TileImage};
-use crate::record::{self, Field, Fields};
-use crate::recovery::{
-    self, ActiveCut, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase, TextDraft,
-    TextIntent, VisibleBase,
+use crate::file_types::binary::image::{ImageSv, TileImage};
+use crate::file_types::record::{self, Field, Fields};
+use crate::sync::recovery::{
+    ActiveCut, CutUpdate, DraftTextInput, IntentId, LateCut, OpSpan, PathCut, ProjectionPhase, TextDraft, TextIntent,
+    VisibleBase,
 };
-use crate::text::EgWalkerText;
+use crate::file_types::text::EgWalkerText;
 
 /// THE text-vs-LWW classification: `.md` files merge as text CRDTs, everything
 /// else as whole-file LWW. Single-sourced here because every peer must agree —
@@ -55,10 +60,10 @@ pub const WAL_BATCH_FRAMES: usize = 256;
 /// Approximate encoded bytes per outgoing [`SyncMsg::WalFrames`] batch.
 pub const WAL_BATCH_BYTES: usize = 64 * 1024;
 /// Approximate WAL bytes one `Hello` reply (or one `full_state`) carries, lowest seqs first —
-/// well under [`crate::outqueue::OUT_QUEUE_MAX_BYTES`], so a catch-up larger than the
+/// well under [`crate::sync::outqueue::OUT_QUEUE_MAX_BYTES`], so a catch-up larger than the
 /// outbound queue isn't shed down to its highest frames (which would wait forever on the shed
 /// ones); each anti-entropy round makes progress instead.
-pub const WAL_REPLY_MAX_BYTES: usize = crate::outqueue::OUT_QUEUE_MAX_BYTES / 16;
+pub const WAL_REPLY_MAX_BYTES: usize = crate::sync::outqueue::OUT_QUEUE_MAX_BYTES / 16;
 /// Receive cap: frames past this in one [`SyncMsg::WalFrames`] are dropped (a later
 /// `Hello` round re-asks for them).
 pub const WAL_MAX_FRAMES_PER_MSG: usize = 4096;
@@ -261,7 +266,7 @@ pub enum SyncMsg {
     /// log the recipient may lack — a live append, a `Hello` answer (frames past the asker's
     /// watermarks), or catch-up (`full_state`). Idempotent; receivers drop invalid frames
     /// (`wal::valid_frame`). APPENDED (wire index 10, v7): a v6 peer fails to decode it and skips it.
-    WalFrames { path: String, frames: Vec<crate::wal::Frame> },
+    WalFrames { path: String, frames: Vec<crate::file_types::wal::Frame> },
     /// A row's FULL per-field state (`record::Field` stamps, tombstoned fields included) for a
     /// record path ([`is_record_path`]); the receiver joins it per field. Always full, so a newer
     /// one supersedes a queued older one. APPENDED (wire index 11, v7): a peer without the record
@@ -352,26 +357,26 @@ pub enum MeshMsg {
     Version { id: [u8; 32], proto: u32 },
     /// A signed trust-log entry (device-linking auth) — broadcast so every peer
     /// converges on the authorized device set. Fed to
-    /// [`identity::TrustLog`](crate::identity::TrustLog). APPENDED: peers that
+    /// [`identity::TrustLog`](crate::security::identity::TrustLog). APPENDED: peers that
     /// predate auth skip it cleanly. `TrustEntry`'s own variants are append-only too
     /// (pinned in `wire_compat`).
-    Trust(crate::identity::TrustEntry),
+    Trust(crate::security::identity::TrustEntry),
     /// A **signed** tree write: the payload is a postcard-encoded [`SyncMsg`]
     /// signed by its author (device-linking auth). A driver enforcing signing
     /// verifies it against the trust log before applying; an open-mode peer that
     /// predates auth skips the unknown variant. APPENDED.
-    SignedSync(crate::identity::SignedWrite),
+    SignedSync(crate::security::identity::SignedWrite),
     /// A signed **request to join** a locked board, broadcast by a would-be
     /// writer (the Google-Docs "request access" flow). An admin peer collects it
     /// and — on approval — replies with a `Trust` grant. Self-authenticating via
     /// its signature; peers that predate it skip the unknown variant. APPENDED.
-    Request(crate::onboard::JoinRequest),
+    Request(crate::security::onboard::JoinRequest),
     /// An Admin-signed epoch announcement carrying wrapped epoch keys (restricted
     /// boards). APPENDED (v4): older peers skip it.
-    Epoch(crate::epoch::EpochAnnounce),
+    Epoch(crate::security::epoch::EpochAnnounce),
     /// Content (`Sync`/`SignedSync`) sealed under an epoch key — only devices
     /// wrapped into that epoch can open it. APPENDED (v4).
-    Sealed(crate::epoch::SealedMsg),
+    Sealed(crate::security::epoch::SealedMsg),
     /// "Peer `id` holds the board's full auth log, and its genesis names `founder`
     /// (`None`: unclaimed)": it hosts the board, or caught up with a peer that does.
     /// Sent right after the sender's auth catch-up (trust log + epoch announces) and
@@ -390,17 +395,17 @@ pub enum MeshMsg {
     AuthCompleteRequest,
     /// Creator's signed delegation allowing one target device to sign `BoundGenesis`
     /// on an unclaimed creator-bound board (protocol v8, APPENDED at index 11).
-    ClaimDelegation(crate::identity::ClaimDelegation),
+    ClaimDelegation(crate::security::identity::ClaimDelegation),
     /// Server-signed notification that the board's `JoinRequest` inbox overflowed (protocol v9, APPENDED at index 12).
-    InboxOverflow { by: crate::identity::DeviceId, sig: Vec<u8> },
+    InboxOverflow { by: crate::security::identity::DeviceId, sig: Vec<u8> },
 }
 
-fn inbox_overflow_msg(board: &[u8; 32], by: &crate::identity::DeviceId) -> Vec<u8> {
+fn inbox_overflow_msg(board: &[u8; 32], by: &crate::security::identity::DeviceId) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-inbox-overflow-v1", board, by)).expect("encode")
 }
 
 /// Sign a [`MeshMsg::InboxOverflow`] notice scoped to `board` (its gossip topic).
-pub fn sign_inbox_overflow(key: &crate::identity::DeviceKey, board: &[u8; 32]) -> MeshMsg {
+pub fn sign_inbox_overflow(key: &crate::security::identity::DeviceKey, board: &[u8; 32]) -> MeshMsg {
     let by = key.id();
     let sig = key.sign(&inbox_overflow_msg(board, &by)).to_vec();
     MeshMsg::InboxOverflow { by, sig }
@@ -409,11 +414,11 @@ pub fn sign_inbox_overflow(key: &crate::identity::DeviceKey, board: &[u8; 32]) -
 /// Verify a [`MeshMsg::InboxOverflow`] signature against `board` and current `trust` authorization.
 pub fn verify_inbox_overflow(
     board: &[u8; 32],
-    by: &crate::identity::DeviceId,
+    by: &crate::security::identity::DeviceId,
     sig: &[u8],
-    trust: &crate::identity::TrustLog,
+    trust: &crate::security::identity::TrustLog,
 ) -> bool {
-    trust.is_authorized(by) && crate::identity::verify(by, &inbox_overflow_msg(board, by), sig)
+    trust.is_authorized(by) && crate::security::identity::verify(by, &inbox_overflow_msg(board, by), sig)
 }
 
 /// The least time between two answers to one neighbor's `MeshMsg::AuthCompleteRequest`.
@@ -733,15 +738,15 @@ pub(crate) fn deletable_path(p: &str) -> bool {
 }
 
 /// A frame's approximate encoded size (budgeting only).
-fn wal_frame_bytes(f: &crate::wal::Frame) -> usize {
+fn wal_frame_bytes(f: &crate::file_types::wal::Frame) -> usize {
     f.writer.len() + f.payload.len() + f.deps.iter().map(|(w, _)| w.len() + 6).sum::<usize>() + 12
 }
 
 /// `frames` of `path` as `WalFrames` batches of at most `WAL_BATCH_FRAMES` frames and about
 /// `WAL_BATCH_BYTES` (none if empty).
-fn wal_batches(path: &str, frames: Vec<&crate::wal::Frame>) -> Vec<SyncMsg> {
+fn wal_batches(path: &str, frames: Vec<&crate::file_types::wal::Frame>) -> Vec<SyncMsg> {
     let mut out = Vec::new();
-    let mut batch: Vec<crate::wal::Frame> = Vec::new();
+    let mut batch: Vec<crate::file_types::wal::Frame> = Vec::new();
     let mut bytes = 0;
     for f in frames {
         let n = wal_frame_bytes(f);
@@ -760,7 +765,7 @@ fn wal_batches(path: &str, frames: Vec<&crate::wal::Frame>) -> Vec<SyncMsg> {
 
 /// The lowest-seq-first prefix of `frames` that fits `budget` (approximate bytes), which it
 /// spends; always at least one frame while any budget is left.
-fn wal_capped<'a>(mut frames: Vec<&'a crate::wal::Frame>, budget: &mut usize) -> Vec<&'a crate::wal::Frame> {
+fn wal_capped<'a>(mut frames: Vec<&'a crate::file_types::wal::Frame>, budget: &mut usize) -> Vec<&'a crate::file_types::wal::Frame> {
     frames.sort_by(|a, b| (a.seq, &a.writer).cmp(&(b.seq, &b.writer)));
     let mut out = Vec::new();
     for f in frames {
@@ -776,7 +781,7 @@ fn wal_capped<'a>(mut frames: Vec<&'a crate::wal::Frame>, budget: &mut usize) ->
 
 /// What a peer whose `Hello` entry for a log is `vv` lacks: every frame past its contiguous
 /// watermarks, plus our frames of each equivocated writer prefix ([`wal_equivocated`]).
-fn wal_reply<'a>(r: &'a crate::wal::Replica, vv: &Vv) -> Vec<&'a crate::wal::Frame> {
+fn wal_reply<'a>(r: &'a crate::file_types::wal::Replica, vv: &Vv) -> Vec<&'a crate::file_types::wal::Frame> {
     let mut out = r.missing_for(&wal_wm(vv));
     for (w, upto) in wal_equivocated(r, vv) {
         out.extend((0..=upto).filter_map(|s| r.get(&(w.clone(), s))));
@@ -799,7 +804,7 @@ fn names_wal_path(msg: &SyncMsg) -> bool {
 }
 
 /// In a `.wal` path's `Hello.versions` entry, `("#<writer>", h)` carries the writer's
-/// [`crate::wal::Replica::prefix_hash`] up to its watermark — `#` can't start a writer id.
+/// [`crate::file_types::wal::Replica::prefix_hash`] up to its watermark — `#` can't start a writer id.
 const WAL_DIGEST_HASH: char = '#';
 
 /// A `.wal` path's `Hello.versions` entry read back as per-writer watermarks.
@@ -817,7 +822,7 @@ fn wal_hashes(vv: &Vv) -> BTreeMap<String, u32> {
 /// The writers whose frames `0..=their watermark` we hold but whose prefix hash differs from
 /// theirs — an equivocation one side must repair (both re-send that prefix; the smaller
 /// encoding wins on receipt).
-fn wal_equivocated(r: &crate::wal::Replica, vv: &Vv) -> Vec<(String, u64)> {
+fn wal_equivocated(r: &crate::file_types::wal::Replica, vv: &Vv) -> Vec<(String, u64)> {
     let hashes = wal_hashes(vv);
     wal_wm(vv)
         .into_iter()
@@ -994,7 +999,7 @@ pub struct Syncer {
     /// deletes and re-creations.
     past: HashMap<String, Vec<PastTomb>>,
     /// Per `.wal` path: its frames.
-    wals: HashMap<String, crate::wal::Replica>,
+    wals: HashMap<String, crate::file_types::wal::Replica>,
     /// A view-only peer (it can't send its own docs) always adopts the remote doc on an
     /// origin conflict, so a doc it seeded locally can't win here and never reach anyone.
     defer_conflicts: bool,
@@ -1011,7 +1016,7 @@ pub struct Syncer {
 /// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
 #[derive(Default)]
 pub struct LocalImage {
-    /// The changed tiles to send, in patches of about [`crate::image::PATCH_BUDGET`] each.
+    /// The changed tiles to send, in patches of about [`crate::file_types::binary::image::PATCH_BUDGET`] each.
     pub msgs: Vec<SyncMsg>,
     /// The bytes aren't a decodable PNG within the caps: nothing was synced.
     pub undecodable: bool,
@@ -1057,8 +1062,8 @@ impl Syncer {
     }
     /// Snapshot the revoking session's exact view, including retained text tomb histories.
     /// Does not install a cut, change trust, or mutate the publishing Syncer.
-    pub fn snapshot_revoked(&self, device: crate::identity::DeviceId) -> LateCut {
-        let tag = crate::provenance::device_tag(&device);
+    pub fn snapshot_revoked(&self, device: crate::security::identity::DeviceId) -> LateCut {
+        let tag = crate::security::provenance::device_tag(&device);
         let tomb_docs = self.tombs.iter().filter_map(|(p, t)| t.doc.as_ref().map(|d| (p, d)));
         let paths = self
             .docs
@@ -1550,7 +1555,7 @@ impl Syncer {
         }
         for (path, r) in &self.wals {
             if !r.is_empty() {
-                out.push((path.clone(), crate::wal::encode_lines(&r.frames()).into_bytes()));
+                out.push((path.clone(), crate::file_types::wal::encode_lines(&r.frames()).into_bytes()));
             }
         }
         for (path, r) in &self.records {
@@ -2235,7 +2240,7 @@ impl Syncer {
         path: &str,
         visible: VisibleBase,
         input: DraftTextInput<'_>,
-        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        cuts: &BTreeMap<crate::security::identity::DeviceId, ActiveCut>,
         can_plan_undo: bool,
         id: IntentId,
         rebirths: &mut recovery::RebirthCounter,
@@ -2252,7 +2257,7 @@ impl Syncer {
         path: &str,
         visible: VisibleBase,
         input: DraftTextInput<'_>,
-        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        cuts: &BTreeMap<crate::security::identity::DeviceId, ActiveCut>,
         can_plan_undo: bool,
         id: IntentId,
         rebirths: &mut recovery::RebirthCounter,
@@ -2294,7 +2299,7 @@ impl Syncer {
         path: &str,
         mut visible: VisibleBase,
         input: DraftTextInput<'_>,
-        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
+        cuts: &BTreeMap<crate::security::identity::DeviceId, ActiveCut>,
         can_plan_undo: bool,
         id: IntentId,
         rebirths: &mut recovery::RebirthCounter,
@@ -2430,8 +2435,8 @@ impl Syncer {
     fn draft_compensation(
         &mut self,
         path: &str,
-        cuts: &BTreeMap<crate::identity::DeviceId, ActiveCut>,
-    ) -> Result<(Vec<OpSpan>, BTreeMap<crate::identity::DeviceId, CutUpdate>), &'static str> {
+        cuts: &BTreeMap<crate::security::identity::DeviceId, ActiveCut>,
+    ) -> Result<(Vec<OpSpan>, BTreeMap<crate::security::identity::DeviceId, CutUpdate>), &'static str> {
         let Some(doc) = self.docs.get_mut(path) else {
             return Ok(Default::default());
         };
@@ -2442,7 +2447,7 @@ impl Syncer {
         let mut late = vec![false; doc.op_count()];
         for (device, active) in cuts {
             let held = active.cut.paths.get(path).filter(|p| p.origin == origin);
-            let tag = crate::provenance::device_tag(device);
+            let tag = crate::security::provenance::device_tag(device);
             if doc.flag_late(&tag, held.map(|p| &p.ends), &mut late) {
                 updates.insert(
                     *device,
@@ -2689,7 +2694,7 @@ impl Syncer {
     /// This syncer's WAL writer id: the agent when it is a valid writer id, else a stable
     /// `w<hex>` derived from it.
     fn wal_writer(&self) -> String {
-        if crate::wal::valid_writer(&self.agent) {
+        if crate::file_types::wal::valid_writer(&self.agent) {
             return self.agent.clone();
         }
         let hex: String = blake3::hash(self.agent.as_bytes()).as_bytes().iter().map(|b| format!("{b:02x}")).collect();
@@ -2704,13 +2709,13 @@ impl Syncer {
         if !is_wal_path(path)
             || !deletable_path(path)
             || payloads.is_empty()
-            || !payloads.iter().all(|p| crate::wal::valid_payload(p.as_bytes()))
+            || !payloads.iter().all(|p| crate::file_types::wal::valid_payload(p.as_bytes()))
         {
             return None;
         }
         let writer = self.wal_writer();
         let next = self.wals.get(path).map_or(0, |r| r.next_seq(&writer));
-        if next + payloads.len() as u64 - 1 > crate::wal::WAL_MAX_SEQ {
+        if next + payloads.len() as u64 - 1 > crate::file_types::wal::WAL_MAX_SEQ {
             return None; // this writer's log is full: a new session writes under a new id
         }
         let r = self.wals.entry(path.to_string()).or_default();
@@ -2729,7 +2734,7 @@ impl Syncer {
             return WalObserved { msg: None, text: text.into(), rewrite: false, rejected: 0, junk: 0 };
         }
         let writer = self.wal_writer();
-        let parsed = crate::wal::parse_lines(text);
+        let parsed = crate::file_types::wal::parse_lines(text);
         let r = self.wals.entry(path.to_string()).or_default();
         let mut new = Vec::new();
         let mut rejected = 0;
@@ -2741,10 +2746,10 @@ impl Syncer {
             }
         }
         // Raw lines are framed in one batch (the frontier computed once, not per line).
-        let room = (crate::wal::WAL_MAX_SEQ + 1).saturating_sub(r.next_seq(&writer));
+        let room = (crate::file_types::wal::WAL_MAX_SEQ + 1).saturating_sub(r.next_seq(&writer));
         let mut payloads = Vec::new();
         for raw in parsed.raw {
-            if crate::wal::valid_payload(raw.as_bytes()) && (payloads.len() as u64) < room {
+            if crate::file_types::wal::valid_payload(raw.as_bytes()) && (payloads.len() as u64) < room {
                 payloads.push(raw.into_bytes());
             } else {
                 rejected += 1;
@@ -2753,7 +2758,7 @@ impl Syncer {
         if !payloads.is_empty() {
             new.extend(r.append_batch(&writer, payloads));
         }
-        let out = crate::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
+        let out = crate::file_types::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
         if r.is_empty() {
             self.wals.remove(path);
         }
@@ -2767,11 +2772,11 @@ impl Syncer {
     /// The `.wal` file text for `path` — every linearizable frame in agreed order — or `None`
     /// if we hold no frames for it.
     pub fn wal_text(&self, path: &str) -> Option<String> {
-        self.wals.get(path).map(|r| crate::wal::encode_lines(&r.linearize()))
+        self.wals.get(path).map(|r| crate::file_types::wal::encode_lines(&r.linearize()))
     }
 
     /// `path`'s linearizable frames in agreed order (what an app's view folds); empty if none.
-    pub fn wal_entries(&self, path: &str) -> Vec<crate::wal::Frame> {
+    pub fn wal_entries(&self, path: &str) -> Vec<crate::file_types::wal::Frame> {
         self.wals.get(path).map(|r| r.linearize().into_iter().cloned().collect()).unwrap_or_default()
     }
 
@@ -2785,16 +2790,16 @@ impl Syncer {
     /// Take in a peer's `WalFrames`: valid frames are merged (at most
     /// `WAL_MAX_FRAMES_PER_MSG`); the file is rewritten only when the agreed order changed
     /// (frames still waiting on a dep change nothing visible).
-    fn remote_wal(&mut self, path: String, mut frames: Vec<crate::wal::Frame>) -> Applied {
+    fn remote_wal(&mut self, path: String, mut frames: Vec<crate::file_types::wal::Frame>) -> Applied {
         if !is_wal_path(&path) || !deletable_path(&path) {
             return Applied::default();
         }
         frames.truncate(WAL_MAX_FRAMES_PER_MSG);
         let r = self.wals.entry(path.clone()).or_default();
-        let before = crate::wal::encode_lines(&r.linearize());
+        let before = crate::file_types::wal::encode_lines(&r.linearize());
         let mut changed = false;
         for f in frames {
-            if crate::wal::valid_frame(&f) {
+            if crate::file_types::wal::valid_frame(&f) {
                 changed |= r.add(f);
             }
         }
@@ -2805,7 +2810,7 @@ impl Syncer {
             return Applied::default();
         }
         self.generation += 1;
-        let after = crate::wal::encode_lines(&r.linearize());
+        let after = crate::file_types::wal::encode_lines(&r.linearize());
         if after == before {
             return Applied::default();
         }
@@ -2981,7 +2986,7 @@ impl Syncer {
             return Applied::default();
         }
         // A hostile huge version can't overflow a re-creation's clock (images cap there too).
-        let version = version.min(crate::image::MAX_VERSION);
+        let version = version.min(crate::file_types::binary::image::MAX_VERSION);
         if ids.len() > TREE_DELETION_IDS_CAP {
             ids.drain(..ids.len() - TREE_DELETION_IDS_CAP);
         }
@@ -3230,7 +3235,7 @@ impl Syncer {
         };
         if self.tombs.contains_key(&path) {
             // Re-assert the delete — once per advertised state per round.
-            let key = (path.clone(), crate::image::sv_key(sv));
+            let key = (path.clone(), crate::file_types::binary::image::sv_key(sv));
             return if self.image_answered.insert(key) { self.reassert(&path) } else { Applied::default() };
         }
         let own = self.images.get(&path);
@@ -3530,7 +3535,7 @@ mod wire_compat {
 
         let frames = SyncMsg::WalFrames {
             path: "log.wal".into(),
-            frames: vec![crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"x".to_vec() }],
+            frames: vec![crate::file_types::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"x".to_vec() }],
         };
         let bytes = postcard::to_allocvec(&frames).unwrap();
         assert!(
@@ -3569,7 +3574,7 @@ mod wire_compat {
             #[allow(dead_code)]
             Restore { path: String, ids: Vec<u64> },
             #[allow(dead_code)]
-            WalFrames { path: String, frames: Vec<crate::wal::Frame> },
+            WalFrames { path: String, frames: Vec<crate::file_types::wal::Frame> },
         }
 
         let rec = SyncMsg::Record {
@@ -3588,7 +3593,7 @@ mod wire_compat {
     /// `WalFrames` round-trips its path and frames.
     #[test]
     fn wal_frames_round_trip() {
-        let frame = crate::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
+        let frame = crate::file_types::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
         let msg = SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame.clone()] };
         let bytes = postcard::to_allocvec(&msg).unwrap();
         match postcard::from_bytes::<SyncMsg>(&bytes).unwrap() {
@@ -3603,7 +3608,7 @@ mod wire_compat {
     /// A WAL `Frame`'s postcard layout is wire format: field order and types are pinned.
     #[test]
     fn wal_frame_layout_is_pinned() {
-        let frame = crate::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
+        let frame = crate::file_types::wal::Frame { writer: "w".into(), seq: 1, deps: vec![("v".into(), 0)], payload: b"x".to_vec() };
         assert_eq!(
             postcard::to_allocvec(&frame).unwrap(),
             vec![0x01, 0x77, 0x01, 0x01, 0x01, 0x76, 0x00, 0x01, 0x78],
@@ -3650,7 +3655,7 @@ mod wire_compat {
     /// lets deployed browser tabs coexist with chunking peers, no reload.
     #[test]
     fn mesh_msg_indexes_pinned_and_legacy_peers_skip_chunks() {
-        use crate::identity::{DeviceKey, SignedWrite};
+        use crate::security::identity::{DeviceKey, SignedWrite};
         let k = DeviceKey::from_seed(&[5u8; 32]);
         let cases: Vec<(MeshMsg, u8)> = vec![
             (MeshMsg::Sync(SyncMsg::Resync { path: "p".into() }), 0),
@@ -3659,9 +3664,9 @@ mod wire_compat {
             (MeshMsg::Version { id: [0; 32], proto: 1 }, 3),
             (MeshMsg::Trust(k.genesis()), 4),
             (MeshMsg::SignedSync(SignedWrite { author: [0; 32], sig: vec![], payload: vec![] }), 5),
-            (MeshMsg::Request(crate::onboard::JoinRequest::create(&k, "x")), 6),
-            (MeshMsg::Epoch(crate::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
-            (MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
+            (MeshMsg::Request(crate::security::onboard::JoinRequest::create(&k, "x")), 6),
+            (MeshMsg::Epoch(crate::security::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
+            (MeshMsg::Sealed(crate::security::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
             (MeshMsg::AuthComplete { id: [0; 32], founder: None }, 9),
             (MeshMsg::AuthCompleteRequest, 10),
             (MeshMsg::ClaimDelegation(k.delegate_claim(&[1; 32], [2; 32], [3; 16])), 11),
@@ -3696,7 +3701,7 @@ mod wire_compat {
     /// `Epoch`/`Sealed` variants and skips them, rather than misdecoding.
     #[test]
     fn v3_peers_skip_epoch_and_sealed() {
-        use crate::identity::{DeviceKey, SignedWrite};
+        use crate::security::identity::{DeviceKey, SignedWrite};
         let k = DeviceKey::from_seed(&[6u8; 32]);
 
         /// The mesh wire enum exactly as v3 peers know it.
@@ -3711,15 +3716,15 @@ mod wire_compat {
             #[allow(dead_code)]
             Version { id: [u8; 32], proto: u32 },
             #[allow(dead_code)]
-            Trust(crate::identity::TrustEntry),
+            Trust(crate::security::identity::TrustEntry),
             #[allow(dead_code)]
             SignedSync(SignedWrite),
             #[allow(dead_code)]
-            Request(crate::onboard::JoinRequest),
+            Request(crate::security::onboard::JoinRequest),
         }
 
-        let epoch = MeshMsg::Epoch(crate::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![]));
-        let sealed = MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![1] });
+        let epoch = MeshMsg::Epoch(crate::security::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![]));
+        let sealed = MeshMsg::Sealed(crate::security::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![1] });
         for msg in [epoch, sealed] {
             let bytes = postcard::to_allocvec(&msg).unwrap();
             assert!(
@@ -3734,8 +3739,8 @@ mod wire_compat {
     /// about either — fails to decode (and thus skips) a `Trust` frame carrying one.
     #[test]
     fn trust_entry_indexes_pinned_and_v4_peers_skip_passkey_entries() {
-        use crate::identity::{DeviceKey, Role, TrustEntry};
-        use crate::passkey::{PasskeyAssertion, PasskeyCredential, ALG_ES256};
+        use crate::security::identity::{DeviceKey, Role, TrustEntry};
+        use crate::security::passkey::{PasskeyAssertion, PasskeyCredential, ALG_ES256};
         let k = DeviceKey::from_seed(&[7u8; 32]);
         let cred =
             PasskeyCredential { id: vec![1; 16], alg: ALG_ES256, public_key: vec![4; 65], rp_id: "localhost".into() };
@@ -3809,9 +3814,9 @@ mod wire_compat {
     /// `Trust` frame carrying one.
     #[test]
     fn access_entry_and_mode_indexes_pinned_and_v6_peers_skip_them() {
-        use crate::epoch::AccessMode;
-        use crate::identity::{DeviceKey, Role};
-        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+        use crate::security::epoch::AccessMode;
+        use crate::security::identity::{DeviceKey, Role};
+        use crate::security::passkey::{PasskeyAssertion, PasskeyCredential};
 
         assert_eq!(postcard::to_allocvec(&AccessMode::LinkEditor).unwrap(), vec![0]);
         assert_eq!(postcard::to_allocvec(&AccessMode::LinkViewer).unwrap(), vec![1]);
@@ -3853,7 +3858,7 @@ mod wire_compat {
     /// such a peer never answers.
     #[test]
     fn peers_before_auth_complete_skip_it() {
-        use crate::identity::{DeviceKey, SignedWrite};
+        use crate::security::identity::{DeviceKey, SignedWrite};
 
         /// The mesh wire enum exactly as peers before `AuthComplete` know it.
         #[derive(serde::Deserialize)]
@@ -3867,15 +3872,15 @@ mod wire_compat {
             #[allow(dead_code)]
             Version { id: [u8; 32], proto: u32 },
             #[allow(dead_code)]
-            Trust(crate::identity::TrustEntry),
+            Trust(crate::security::identity::TrustEntry),
             #[allow(dead_code)]
             SignedSync(SignedWrite),
             #[allow(dead_code)]
-            Request(crate::onboard::JoinRequest),
+            Request(crate::security::onboard::JoinRequest),
             #[allow(dead_code)]
-            Epoch(crate::epoch::EpochAnnounce),
+            Epoch(crate::security::epoch::EpochAnnounce),
             #[allow(dead_code)]
-            Sealed(crate::epoch::SealedMsg),
+            Sealed(crate::security::epoch::SealedMsg),
         }
 
         let k = DeviceKey::from_seed(&[8u8; 32]);
@@ -3897,9 +3902,9 @@ mod wire_compat {
     /// decoding all v7 frames on legacy boards.
     #[test]
     fn v8_bound_genesis_and_claim_delegation_pinned_and_v7_peers_skip_them() {
-        use crate::epoch::AccessMode;
-        use crate::identity::{DeviceKey, Role};
-        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+        use crate::security::epoch::AccessMode;
+        use crate::security::identity::{DeviceKey, Role};
+        use crate::security::passkey::{PasskeyAssertion, PasskeyCredential};
 
         let creator = DeviceKey::from_seed(&[9u8; 32]);
         let delegate = DeviceKey::from_seed(&[10u8; 32]);
@@ -3944,13 +3949,13 @@ mod wire_compat {
             #[allow(dead_code)]
             Trust(LegacyV7TrustEntry),
             #[allow(dead_code)]
-            SignedSync(crate::identity::SignedWrite),
+            SignedSync(crate::security::identity::SignedWrite),
             #[allow(dead_code)]
-            Request(crate::onboard::JoinRequest),
+            Request(crate::security::onboard::JoinRequest),
             #[allow(dead_code)]
-            Epoch(crate::epoch::EpochAnnounce),
+            Epoch(crate::security::epoch::EpochAnnounce),
             #[allow(dead_code)]
-            Sealed(crate::epoch::SealedMsg),
+            Sealed(crate::security::epoch::SealedMsg),
             #[allow(dead_code)]
             AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
             #[allow(dead_code)]
@@ -3976,7 +3981,7 @@ mod wire_compat {
     /// Pin all 13 `MeshMsg` variant indexes (0..=12, including v8 `ClaimDelegation` = 11 and v9 `InboxOverflow` = 12).
     #[test]
     fn mesh_msg_variant_indexes_are_pinned() {
-        use crate::identity::{DeviceKey, SignedWrite};
+        use crate::security::identity::{DeviceKey, SignedWrite};
         let k = DeviceKey::from_seed(&[5u8; 32]);
         let cases: Vec<(MeshMsg, u8)> = vec![
             (MeshMsg::Sync(SyncMsg::Resync { path: "p".into() }), 0),
@@ -3985,9 +3990,9 @@ mod wire_compat {
             (MeshMsg::Version { id: [0; 32], proto: 1 }, 3),
             (MeshMsg::Trust(k.genesis()), 4),
             (MeshMsg::SignedSync(SignedWrite { author: [0; 32], sig: vec![], payload: vec![] }), 5),
-            (MeshMsg::Request(crate::onboard::JoinRequest::create(&k, "x")), 6),
-            (MeshMsg::Epoch(crate::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
-            (MeshMsg::Sealed(crate::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
+            (MeshMsg::Request(crate::security::onboard::JoinRequest::create(&k, "x")), 6),
+            (MeshMsg::Epoch(crate::security::epoch::EpochAnnounce::create(&k, 1, [0; 8], vec![])), 7),
+            (MeshMsg::Sealed(crate::security::epoch::SealedMsg { seq: 1, id: [0; 8], body: vec![] }), 8),
             (MeshMsg::AuthComplete { id: [0; 32], founder: None }, 9),
             (MeshMsg::AuthCompleteRequest, 10),
             (MeshMsg::ClaimDelegation(k.delegate_claim(&[1; 32], [2; 32], [3; 16])), 11),
@@ -4002,9 +4007,9 @@ mod wire_compat {
     /// Pin all 8 `TrustEntry` variant indexes (0..=7, including v8 `BoundGenesis` = 6 and v9 `Server` = 7).
     #[test]
     fn trust_entry_variant_indexes_are_pinned() {
-        use crate::epoch::AccessMode;
-        use crate::identity::{DeviceKey, Role, ServerSpec, TrustEntry};
-        use crate::passkey::{PasskeyAssertion, PasskeyCredential, ALG_ES256};
+        use crate::security::epoch::AccessMode;
+        use crate::security::identity::{DeviceKey, Role, ServerSpec, TrustEntry};
+        use crate::security::passkey::{PasskeyAssertion, PasskeyCredential, ALG_ES256};
         let k = DeviceKey::from_seed(&[7u8; 32]);
         let cred = PasskeyCredential { id: vec![1; 16], alg: ALG_ES256, public_key: vec![4; 65], rp_id: "localhost".into() };
         let link = TrustEntry::PasskeyLink {
@@ -4043,9 +4048,9 @@ mod wire_compat {
     /// Prove a v8 decoder skips both cleanly while decoding v8 frames, and test `sign_inbox_overflow` / `verify_inbox_overflow`.
     #[test]
     fn v8_decoder_rejects_v9_variants_cleanly() {
-        use crate::epoch::AccessMode;
-        use crate::identity::{BoardBinding, ClaimDelegation, DeviceKey, Role, ServerSpec, TrustLog};
-        use crate::passkey::{PasskeyAssertion, PasskeyCredential};
+        use crate::security::epoch::AccessMode;
+        use crate::security::identity::{BoardBinding, ClaimDelegation, DeviceKey, Role, ServerSpec, TrustLog};
+        use crate::security::passkey::{PasskeyAssertion, PasskeyCredential};
 
         #[derive(serde::Deserialize)]
         enum LegacyV8TrustEntry {
@@ -4078,13 +4083,13 @@ mod wire_compat {
             #[allow(dead_code)]
             Trust(LegacyV8TrustEntry),
             #[allow(dead_code)]
-            SignedSync(crate::identity::SignedWrite),
+            SignedSync(crate::security::identity::SignedWrite),
             #[allow(dead_code)]
-            Request(crate::onboard::JoinRequest),
+            Request(crate::security::onboard::JoinRequest),
             #[allow(dead_code)]
-            Epoch(crate::epoch::EpochAnnounce),
+            Epoch(crate::security::epoch::EpochAnnounce),
             #[allow(dead_code)]
-            Sealed(crate::epoch::SealedMsg),
+            Sealed(crate::security::epoch::SealedMsg),
             #[allow(dead_code)]
             AuthComplete { id: [u8; 32], founder: Option<[u8; 32]> },
             #[allow(dead_code)]
@@ -4595,7 +4600,7 @@ mod tests {
 
     #[test]
     fn gapped_delta_triggers_resync_and_recovers() {
-        use crate::text::EgWalkerText;
+        use crate::file_types::text::EgWalkerText;
 
         // Craft a delta that skips an ancestor (as a lost message would): edit 2's
         // ops without edit 1. `src` (a full syncer) will answer the resync.
@@ -4640,7 +4645,7 @@ mod tests {
 
     #[test]
     fn corrupt_full_state_parks_after_bounded_retries() {
-        use crate::text::EgWalkerText;
+        use crate::file_types::text::EgWalkerText;
 
         // A delta stream that never merges (a corrupt full state behaves the
         // same: merge returns false every time).
@@ -4755,7 +4760,7 @@ mod tests {
 
     #[test]
     fn successful_resync_retry_never_parks() {
-        use crate::text::EgWalkerText;
+        use crate::file_types::text::EgWalkerText;
 
         // Same gapped-delta setup as `gapped_delta_triggers_resync_and_recovers`,
         // but the FIRST resync answer is "lost" and only the bounded retry's
@@ -6304,11 +6309,11 @@ mod tests {
                 }
             }
         }
-        crate::image::encode_rgba(w, h, &px)
+        crate::file_types::binary::image::encode_rgba(w, h, &px)
     }
 
     fn pixel(png: &[u8], x: u32, y: u32) -> [u8; 4] {
-        let img = crate::image::decode_rgba(png).expect("a decodable PNG");
+        let img = crate::file_types::binary::image::decode_rgba(png).expect("a decodable PNG");
         let i = ((y * img.w + x) * 4) as usize;
         [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
     }
@@ -6477,7 +6482,7 @@ mod tests {
             x ^= x << 5;
             *b = x as u8;
         }
-        crate::image::encode_rgba(w, h, &px)
+        crate::file_types::binary::image::encode_rgba(w, h, &px)
     }
 
     /// A peer grows the image to a size whose push spans several patches; only the first has
@@ -6530,7 +6535,7 @@ mod tests {
             version: u64::MAX,
         });
         assert!(b.is_tombstoned(IMG));
-        assert_eq!(b.tombs[IMG].t.version, crate::image::MAX_VERSION);
+        assert_eq!(b.tombs[IMG].t.version, crate::file_types::binary::image::MAX_VERSION);
     }
 
     /// Patches for a tombstone that never complete (an incomplete holder) are dropped after a
@@ -6674,7 +6679,7 @@ mod tests {
             x ^= x << 5;
             *b = x as u8;
         }
-        let big = crate::image::encode_rgba(1024, 1024, &px);
+        let big = crate::file_types::binary::image::encode_rgba(1024, 1024, &px);
         let mut a = Syncer::new("a");
         let out = a.local_image_outcome(IMG, &big);
         assert!(out.msgs.len() >= 4, "the first push is chunked too: {}", out.msgs.len());
@@ -6906,7 +6911,7 @@ mod wal_sync {
 
     #[test]
     fn equivocation_is_detected_and_repaired_by_hello() {
-        let frame = |payload: &[u8]| crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: payload.to_vec() };
+        let frame = |payload: &[u8]| crate::file_types::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: payload.to_vec() };
         let mut a = Syncer::new("a");
         let mut b = Syncer::new("b");
         a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![frame(b"a longer payload")] });
@@ -6928,7 +6933,7 @@ mod wal_sync {
     #[test]
     fn forged_future_frame_cant_freeze_our_appends() {
         let mut a = Syncer::new("a");
-        let forged = crate::wal::Frame { writer: "a".into(), seq: 7, deps: vec![], payload: b"forged".to_vec() };
+        let forged = crate::file_types::wal::Frame { writer: "a".into(), seq: 7, deps: vec![], payload: b"forged".to_vec() };
         a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![forged] });
         a.local_wal("log.wal", &["mine"]).unwrap();
         let entries = a.wal_entries("log.wal");
@@ -6969,7 +6974,7 @@ mod wal_sync {
     #[test]
     fn observe_rejects_oversized_raw_lines() {
         let mut a = Syncer::new("a");
-        let big = "x".repeat(crate::wal::WAL_MAX_PAYLOAD + 1) + "\n";
+        let big = "x".repeat(crate::file_types::wal::WAL_MAX_PAYLOAD + 1) + "\n";
         let obs = a.wal_observe("log.wal", &big);
         assert_eq!(obs.rejected, 1);
         assert!(obs.msg.is_none());
@@ -6988,7 +6993,7 @@ mod wal_sync {
         let Some(SyncMsg::WalFrames { frames, .. }) = spaced.local_wal("log.wal", &["x"]) else {
             panic!("expected WalFrames")
         };
-        assert!(crate::wal::valid_writer(&frames[0].writer));
+        assert!(crate::file_types::wal::valid_writer(&frames[0].writer));
     }
 
     #[test]
@@ -7033,8 +7038,8 @@ mod wal_sync {
     fn invalid_frames_are_dropped() {
         let mut a = Syncer::new("a");
         let bad = vec![
-            crate::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"a\nb".to_vec() },
-            crate::wal::Frame { writer: "a b".into(), seq: 0, deps: vec![], payload: b"x".to_vec() },
+            crate::file_types::wal::Frame { writer: "w".into(), seq: 0, deps: vec![], payload: b"a\nb".to_vec() },
+            crate::file_types::wal::Frame { writer: "a b".into(), seq: 0, deps: vec![], payload: b"x".to_vec() },
         ];
         let r = a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames: bad });
         assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
@@ -7044,8 +7049,8 @@ mod wal_sync {
     #[test]
     fn frames_past_the_per_message_cap_are_dropped() {
         let mut a = Syncer::new("a");
-        let frames: Vec<crate::wal::Frame> = (0..WAL_MAX_FRAMES_PER_MSG as u64 + 10)
-            .map(|seq| crate::wal::Frame { writer: "w".into(), seq, deps: vec![], payload: b"x".to_vec() })
+        let frames: Vec<crate::file_types::wal::Frame> = (0..WAL_MAX_FRAMES_PER_MSG as u64 + 10)
+            .map(|seq| crate::file_types::wal::Frame { writer: "w".into(), seq, deps: vec![], payload: b"x".to_vec() })
             .collect();
         a.receive(SyncMsg::WalFrames { path: "log.wal".into(), frames });
         assert_eq!(a.wal_entries("log.wal").len(), WAL_MAX_FRAMES_PER_MSG);
@@ -7580,9 +7585,9 @@ mod record_sync {
 #[cfg(test)]
 mod provenance_tests {
     use super::*;
-    use crate::identity::{DeviceId, DeviceKey, TrustLog};
-    use crate::provenance::device_agent;
-    use crate::recovery::{
+    use crate::security::identity::{DeviceId, DeviceKey, TrustLog};
+    use crate::security::provenance::device_agent;
+    use crate::sync::recovery::{
         Lookup, ProjectionWitness, ReadyAck, ReadyFence, RebirthCounter, RecoveryState, RevokeIntent, TextEffect,
         VisibleAck,
     };

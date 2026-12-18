@@ -679,7 +679,7 @@ mod tests {
         for _ in 0..(w as usize * h as usize) {
             px.extend_from_slice(&c);
         }
-        riftpipe_core::image::encode_rgba(w, h, &px)
+        riftpipe_core::file_types::binary::image::encode_rgba(w, h, &px)
     }
 
     /// A solid-color `w × h` PNG with the rectangle `[x0,x1) × [y0,y1)` filled `c`.
@@ -694,7 +694,7 @@ mod tests {
                 px[idx..idx + 4].copy_from_slice(&c);
             }
         }
-        riftpipe_core::image::encode_rgba(w, h, &px)
+        riftpipe_core::file_types::binary::image::encode_rgba(w, h, &px)
     }
 
     #[test]
@@ -1855,7 +1855,7 @@ mod tests {
 
         for root in [&ra, &rb] {
             let bytes = std::fs::read(root.join("pic.png")).unwrap();
-            let img = riftpipe_core::image::decode_rgba(&bytes).expect("valid PNG");
+            let img = riftpipe_core::file_types::binary::image::decode_rgba(&bytes).expect("valid PNG");
             let px = |x: u32, y: u32| -> [u8; 4] {
                 let idx = (((y * img.w) + x) * 4) as usize;
                 [img.px[idx], img.px[idx + 1], img.px[idx + 2], img.px[idx + 3]]
@@ -1921,12 +1921,12 @@ mod tests {
         let fb = collect_local(&mut b);
         let replies = deliver_all(&mut a, &fb);
         if let Ok(bytes) = std::fs::read(ra.join("pic.png")) {
-            assert!(riftpipe_core::image::decode_rgba(&bytes).is_some(), "a {}-byte, undecodable resurrection", bytes.len());
+            assert!(riftpipe_core::file_types::binary::image::decode_rgba(&bytes).is_some(), "a {}-byte, undecodable resurrection", bytes.len());
         }
         pump(&mut a, &mut b, replies, fa);
         for root in [&ra, &rb] {
             let bytes = std::fs::read(root.join("pic.png")).expect("the edit wins");
-            let img = riftpipe_core::image::decode_rgba(&bytes).expect("a whole PNG");
+            let img = riftpipe_core::file_types::binary::image::decode_rgba(&bytes).expect("a whole PNG");
             let px = |x: u32, y: u32| -> [u8; 4] {
                 let i = (((y * img.w) + x) * 4) as usize;
                 [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
