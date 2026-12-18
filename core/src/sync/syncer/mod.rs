@@ -1,0 +1,489 @@
+mod apply;
+mod hello;
+mod restore;
+mod tombstone;
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::file_types::binary::image::TileImage;
+use crate::file_types::record::{self, Fields};
+use crate::file_types::text::EgWalkerText;
+use crate::sync::recovery::{self, LateCut, PathCut};
+
+use super::paths::{deletable_path, is_record_path, is_wal_path};
+use super::tombstone::{PastTomb, Tomb};
+use super::wal_wire::WAL_MAX_FRAMES_PER_MSG;
+use super::wire::{Origin, SyncMsg, Vv};
+
+/// While awaiting a resync, re-ask only after this many further failed merges:
+/// the first failure is usually just the tail of the gapped-delta stream that
+/// triggered the request; a second means the full state itself didn't land.
+pub(in crate::sync) const RESYNC_FAILURES_PER_RETRY: u8 = 2;
+/// Total full-resync requests per path (1 initial + 2 retries) before parking.
+pub(in crate::sync) const MAX_RESYNC_REQUESTS: u8 = 3;
+
+/// Progress of one path's full-resync recovery (see [`Syncer::resync`]).
+#[derive(Clone, Copy)]
+pub(in crate::sync) struct ResyncState {
+    /// Resync requests sent so far for this path.
+    pub(in crate::sync) requests: u8,
+    /// Failed merges since the most recent request.
+    pub(super) failures: u8,
+}
+
+pub(super) struct DraftResync {
+    pub(super) pending: Option<ResyncState>,
+    pub(super) parked: bool,
+}
+
+
+/// A file-level effect of [`Syncer::receive`] for the driver to apply on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Write { path: String, bytes: Vec<u8> },
+    Remove { path: String },
+}
+
+/// What `receive` produced. Drivers apply `change` (write / delete the file), THEN rewrite `save`'s
+/// durable record from `durable(save)` — or delete that record when `durable` is `None`.
+pub type HeadWalEntry = (String, u64, u32);
+
+/// Canonical, deterministically sorted snapshot of a [`Syncer`]'s replicated state
+/// for computing the public head object's `state_digest`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeadStateInput {
+    pub docs: Vec<(String, Origin, Vv)>,
+    pub wals: Vec<(String, Vec<HeadWalEntry>)>,
+    pub lww: Vec<(String, u64, [u8; 32])>,
+    pub records: Vec<(String, u64)>,
+    pub images: Vec<(String, Vec<u8>)>,
+    pub tombs: Vec<(String, Vec<u64>, u64)>,
+}
+
+#[derive(Default)]
+pub struct Applied {
+    pub change: Option<Change>,
+    pub replies: Vec<SyncMsg>,
+    pub save: Option<String>,
+}
+
+/// What [`Syncer::wal_observe`] made of a `.wal` file's text.
+pub struct WalObserved {
+    /// The frames new to us (raw lines just framed, or frames copied in) — send it.
+    pub msg: Option<SyncMsg>,
+    /// The file as it should read: every frame in agreed order, then the unterminated tail.
+    pub text: String,
+    /// `text` differs from what was observed — the driver rewrites the file.
+    pub rewrite: bool,
+    /// Raw lines dropped as invalid payloads (over `WAL_MAX_PAYLOAD` bytes).
+    pub rejected: usize,
+    /// Malformed `@` lines dropped (e.g. an unescaped `echo '@mention' >> log.wal`).
+    pub junk: usize,
+}
+
+/// Per-file sync state for one peer. Author under a **unique** `agent` (a shared
+/// agent id would corrupt the CRDT).
+/// `.wal` paths: drivers route them to `local_wal` / `wal_observe`, never `local_text` /
+/// `local_lww`.
+pub struct Syncer {
+    pub(in crate::sync) agent: String,
+    pub(in crate::sync) docs: HashMap<String, EgWalkerText>,
+    /// Our best knowledge of what the peer already has, per text path — so we send
+    /// only deltas. Advanced optimistically on send and from the peer's reported vv.
+    pub(in crate::sync) peer_vv: HashMap<String, Vv>,
+    /// Paths mid-resync: we've asked the peer for a full resync and count failed
+    /// merges since, so a stream of un-appliable deltas can't storm — and a full
+    /// state that itself fails to merge (corrupt transport) gets a bounded number
+    /// of re-requests instead of looping forever. Cleared on the first success.
+    pub(in crate::sync) resync: HashMap<String, ResyncState>,
+    /// Paths that exhausted the resync retry budget — parked (quiet) until some
+    /// merge for them succeeds. Core does no I/O, so the breadcrumb is exposed
+    /// via [`Syncer::parked_paths`] for an I/O-owning driver to report.
+    pub(in crate::sync) parked: HashSet<String>,
+    /// Per structural path: the LWW `(version, bytes)` — bytes cached so a new mesh
+    /// neighbor can be caught up with them (`full_state`).
+    pub(in crate::sync) lww: HashMap<String, (u64, Vec<u8>)>,
+    /// Bumped whenever held state actually changes — drivers feed it to
+    /// `AntiEntropy::poll`.
+    pub(in crate::sync) generation: u64,
+    /// Per re-created path: the deletion ids it overrules (a `Delete` naming any is answered with
+    /// `Restore` + full state instead of being applied).
+    pub(in crate::sync) superseded: HashMap<String, Vec<u64>>,
+    /// Per deleted path: its tombstone (and, for text, the deleted doc).
+    pub(in crate::sync) tombs: HashMap<String, Tomb>,
+    /// Local re-creations so far — each re-created text doc is authored under
+    /// `"{agent}~{rebirths}"` so its op ids can't collide with the deleted doc's.
+    pub(in crate::sync) rebirths: u64,
+    /// Per path: the TEXT tombstones it was re-created after, newest last (capped). The latest
+    /// tombstone describes the latest doc only, so a peer that was away since an EARLIER round and
+    /// still holds that round's (different) doc can't be judged by it; a copy one of these covers
+    /// is answered with that round's own `Delete`, which the holder can judge. Kept across later
+    /// deletes and re-creations.
+    pub(in crate::sync) past: HashMap<String, Vec<PastTomb>>,
+    /// Per `.wal` path: its frames.
+    pub(in crate::sync) wals: HashMap<String, crate::file_types::wal::Replica>,
+    /// A view-only peer (it can't send its own docs) always adopts the remote doc on an
+    /// origin conflict, so a doc it seeded locally can't win here and never reach anyone.
+    pub(in crate::sync) defer_conflicts: bool,
+    /// Per image path ([`is_image_path`]): its tile image, synced on the strategy channel.
+    pub(in crate::sync) images: HashMap<String, TileImage>,
+    /// Image adverts already answered — `(path, digest of what was advertised)` — so the many
+    /// identical answers a swarm-wide `Hello` draws (one per holder) cost one reply here, not
+    /// one each. Cleared on every received `Hello` and on every image change.
+    pub(in crate::sync) image_answered: HashSet<(String, [u8; 16])>,
+    /// Per record path ([`is_record_path`]): its per-field LWW state.
+    pub(in crate::sync) records: HashMap<String, Fields>,
+}
+
+/// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
+#[derive(Default)]
+pub struct LocalImage {
+    /// The changed tiles to send, in patches of about [`crate::file_types::binary::image::PATCH_BUDGET`] each.
+    pub msgs: Vec<SyncMsg>,
+    /// The bytes aren't a decodable PNG within the caps: nothing was synced.
+    pub undecodable: bool,
+    /// The snapshot still carried tiles a peer's merge had already replaced (a stale copy):
+    /// those weren't taken as edits, and the driver should write these merged bytes back over
+    /// the file.
+    pub write_back: Option<Vec<u8>>,
+}
+
+
+impl Syncer {
+    pub fn new(agent: impl Into<String>) -> Self {
+        Syncer {
+            agent: agent.into(),
+            docs: HashMap::new(),
+            peer_vv: HashMap::new(),
+            resync: HashMap::new(),
+            parked: HashSet::new(),
+            lww: HashMap::new(),
+            generation: 0,
+            superseded: HashMap::new(),
+            tombs: HashMap::new(),
+            rebirths: 0,
+            past: HashMap::new(),
+            wals: HashMap::new(),
+            defer_conflicts: false,
+            images: HashMap::new(),
+            image_answered: HashSet::new(),
+            records: HashMap::new(),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Author future docs under `agent` (drivers: `provenance::device_agent`). Call before any doc
+    /// exists (before seeding/restoring); docs already held keep authoring under their own agent.
+    pub fn set_agent(&mut self, agent: impl Into<String>) {
+        self.agent = agent.into();
+    }
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+    /// Snapshot the revoking session's exact view, including retained text tomb histories.
+    /// Does not install a cut, change trust, or mutate the publishing Syncer.
+    pub fn snapshot_revoked(&self, device: crate::security::identity::DeviceId) -> LateCut {
+        let tag = crate::security::provenance::device_tag(&device);
+        let tomb_docs = self.tombs.iter().filter_map(|(p, t)| t.doc.as_ref().map(|d| (p, d)));
+        let paths = self
+            .docs
+            .iter()
+            .chain(tomb_docs)
+            .filter_map(|(path, doc)| {
+                if !recovery::valid_text_path(path) {
+                    return None;
+                }
+                let origin = recovery::portable_origin(doc)?;
+                let ends = doc.agent_seq_ends(&tag);
+                (!ends.is_empty()).then(|| (path.clone(), PathCut { origin, ends }))
+            })
+            .collect();
+        LateCut { device, paths }
+    }
+
+    pub(super) fn doc(&mut self, path: &str) -> &mut EgWalkerText {
+        let agent = &self.agent;
+        self.docs
+            .entry(path.to_string())
+            .or_insert_with(|| EgWalkerText::new(agent))
+    }
+
+    /// Merge an incoming vv into our record of what the peer has (per-agent max, so
+    /// an out-of-order or stale report never regresses what we know they hold).
+    pub(super) fn advance_peer_vv(&mut self, path: &str, incoming: &Vv) {
+        let slot = self.peer_vv.entry(path.to_string()).or_default();
+        for (agent, seq) in incoming {
+            match slot.iter_mut().find(|(a, _)| a == agent) {
+                Some(e) => e.1 = e.1.max(*seq),
+                None => slot.push((agent.clone(), *seq)),
+            }
+        }
+    }
+
+
+    /// Turn origin-conflict deferral on/off (drivers set it to "this device is view-only").
+    pub fn set_defer_conflicts(&mut self, on: bool) {
+        self.defer_conflicts = on;
+    }
+
+
+    /// Record a local text edit (snapshot diff-to-ops); returns a **delta** of the
+    /// new ops to send, or `None` if the peer already has everything.
+    /// Re-creating a tombstoned path starts a NEW doc (a fresh agent, so op ids can't collide with
+    /// the deleted doc's) that overrules the deletion(s).
+    pub fn local_text(&mut self, path: &str, content: &str) -> Option<SyncMsg> {
+        let reborn = self.untomb(path).is_some();
+        if reborn {
+            self.rebirths += 1;
+            let agent = format!("{}~{}", self.agent, self.rebirths);
+            self.docs.insert(path.to_string(), EgWalkerText::new(&agent));
+            self.peer_vv.remove(path);
+        }
+        let peer = self.peer_vv.get(path).cloned().unwrap_or_default();
+        let changed = {
+            let doc = self.doc(path);
+            let before = doc.version();
+            doc.edit_to(content);
+            doc.version() != before
+        };
+        if changed || reborn {
+            self.generation += 1;
+        }
+        let doc = self.docs.get(path).expect("doc() just ensured it");
+        let ops = doc.ops_since(&peer)?;
+        let vv = doc.version_vector();
+        let origin = doc.origin();
+        self.advance_peer_vv(path, &vv); // optimistic: assume they'll get our ops
+        Some(SyncMsg::TextDelta { path: path.to_string(), ops, vv, origin })
+    }
+
+
+    /// Paths whose full-resync retry budget is exhausted — parked until a merge
+    /// for them succeeds. Sorted for stable reporting. Core is no-I/O, so the
+    /// driver (which owns stderr/metrics) turns a newly-parked path into a
+    /// visible breadcrumb.
+    pub fn parked_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.parked.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Record a local structural write — whole-file LWW, or per field for record paths
+    /// ([`is_record_path`]); `now` is a millisecond clock. Re-creating a tombstoned path stamps a
+    /// version past the deleted one.
+    pub fn local_lww(&mut self, path: &str, bytes: Vec<u8>, now: u64) -> SyncMsg {
+        if is_record_path(path) {
+            return self.local_record(path, &bytes, now);
+        }
+        let floor = self.untomb(path).map(|t| t.t.version.saturating_add(1)).unwrap_or(0);
+        let entry = self.lww.entry(path.to_string()).or_insert((0, Vec::new()));
+        entry.0 = now.max(entry.0 + 1).max(floor);
+        entry.1 = bytes.clone();
+        self.generation += 1;
+        SyncMsg::Lww { path: path.to_string(), version: entry.0, bytes }
+    }
+
+    /// Record a local image write ([`is_image_path`]) and return its first patch (see
+    /// [`local_image_outcome`](Self::local_image_outcome), which drivers use: it also returns
+    /// the rest of a big push, undecodable input and the stale-copy write-back).
+    pub fn local_image(&mut self, path: &str, bytes: &[u8]) -> Option<SyncMsg> {
+        self.local_image_outcome(path, bytes).msgs.into_iter().next()
+    }
+
+    /// Record a local image write: observe the file's pixels and return the changed tiles as
+    /// `StratDelta` patches. Nothing is sent for a dot/escaping path, undecodable bytes (not a
+    /// PNG within the size caps — no state is created) or unchanged pixels. Re-creating a
+    /// tombstoned path starts a fresh image whose clock is past the deleted one's, so its
+    /// tiles beat every tile the deleted image held.
+    pub fn local_image_outcome(&mut self, path: &str, bytes: &[u8]) -> LocalImage {
+        let mut out = LocalImage::default();
+        if !deletable_path(path) {
+            return out;
+        }
+        if let Some(tomb) = self.tombs.get(path) {
+            let mut fresh = TileImage::new();
+            fresh.raise_clock(tomb.t.version);
+            let obs = fresh.observe_detailed(bytes);
+            out.undecodable = obs.undecodable;
+            if !obs.changed {
+                return out;
+            }
+            self.untomb(path);
+            self.images.insert(path.to_string(), fresh);
+        } else {
+            let e = self.images.entry(path.to_string()).or_default();
+            let obs = e.observe_detailed(bytes);
+            out.undecodable = obs.undecodable;
+            // Written back only as a whole picture (a grow whose tiles are still arriving waits).
+            if obs.stale && e.is_complete() {
+                out.write_back = Some(e.materialize());
+            }
+            if !obs.changed {
+                if e.is_blank() {
+                    self.images.remove(path);
+                }
+                return out;
+            }
+        }
+        self.generation += 1;
+        self.image_answered.clear();
+        let img = self.images.get_mut(path).expect("just inserted or observed");
+        out.msgs = img
+            .take_pushes()
+            .into_iter()
+            .map(|bytes| SyncMsg::StratDelta { path: path.to_string(), bytes })
+            .collect();
+        out
+    }
+
+    /// A local write of a record path: each changed field is stamped `now.max(cur + 1)` ms (and,
+    /// re-creating a deleted row, above the tombstone's version); returns the row's full state.
+    pub(super) fn local_record(&mut self, path: &str, bytes: &[u8], now: u64) -> SyncMsg {
+        let floor = self.untomb(path).map(|t| t.t.version.saturating_add(1));
+        let reborn = floor.is_some();
+        if reborn {
+            self.records.insert(path.to_string(), Fields::new());
+        }
+        let floor = floor.unwrap_or(0);
+        let new = !self.records.contains_key(path);
+        let rec = self.records.entry(path.to_string()).or_default();
+        let changed = !record::observe(rec, bytes, |cur| now.max(cur + 1).max(floor)).is_empty();
+        if changed || new || reborn {
+            self.generation += 1;
+        }
+        SyncMsg::Record { path: path.to_string(), fields: record::to_vec(rec) }
+    }
+
+
+    /// This syncer's WAL writer id: the agent when it is a valid writer id, else a stable
+    /// `w<hex>` derived from it.
+    fn wal_writer(&self) -> String {
+        if crate::file_types::wal::valid_writer(&self.agent) {
+            return self.agent.clone();
+        }
+        let hex: String = blake3::hash(self.agent.as_bytes()).as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("w{}", &hex[..16])
+    }
+
+    /// Record local appends to the `.wal` log `path`, one frame per payload in order; returns
+    /// the `WalFrames` to send. `None` for a non-`.wal` or dot path, no payloads, any payload
+    /// that isn't a valid tree-dialect payload (`wal::valid_payload`), or appends that would take
+    /// this writer past `wal::WAL_MAX_SEQ`.
+    pub fn local_wal(&mut self, path: &str, payloads: &[&str]) -> Option<SyncMsg> {
+        if !is_wal_path(path)
+            || !deletable_path(path)
+            || payloads.is_empty()
+            || !payloads.iter().all(|p| crate::file_types::wal::valid_payload(p.as_bytes()))
+        {
+            return None;
+        }
+        let writer = self.wal_writer();
+        let next = self.wals.get(path).map_or(0, |r| r.next_seq(&writer));
+        if next + payloads.len() as u64 - 1 > crate::file_types::wal::WAL_MAX_SEQ {
+            return None; // this writer's log is full: a new session writes under a new id
+        }
+        let r = self.wals.entry(path.to_string()).or_default();
+        let frames = r.append_batch(&writer, payloads.iter().map(|p| p.as_bytes().to_vec()).collect());
+        self.generation += 1;
+        Some(SyncMsg::WalFrames { path: path.to_string(), frames })
+    }
+
+    /// Observe a `.wal` file's text (a local write — "snapshot is the interface"): frames we
+    /// lack are taken in (a held frame is never replaced from the file), raw lines become
+    /// local appends, and the file's rebuilt text (all frames in agreed order + the
+    /// unterminated tail) is returned for the driver to write
+    /// back when `rewrite`. A non-`.wal` or dot path is observed as-is (nothing changes).
+    pub fn wal_observe(&mut self, path: &str, text: &str) -> WalObserved {
+        if !is_wal_path(path) || !deletable_path(path) {
+            return WalObserved { msg: None, text: text.into(), rewrite: false, rejected: 0, junk: 0 };
+        }
+        let writer = self.wal_writer();
+        let parsed = crate::file_types::wal::parse_lines(text);
+        let r = self.wals.entry(path.to_string()).or_default();
+        let mut new = Vec::new();
+        let mut rejected = 0;
+        // A frame line we already hold is never replaced from the file: a local snapshot only
+        // ever adds (an edited `@` line can't rewrite history, even with a smaller encoding).
+        for f in parsed.frames {
+            if !r.contains(&f.id()) && r.add(f.clone()) {
+                new.push(f);
+            }
+        }
+        // Raw lines are framed in one batch (the frontier computed once, not per line).
+        let room = (crate::file_types::wal::WAL_MAX_SEQ + 1).saturating_sub(r.next_seq(&writer));
+        let mut payloads = Vec::new();
+        for raw in parsed.raw {
+            if crate::file_types::wal::valid_payload(raw.as_bytes()) && (payloads.len() as u64) < room {
+                payloads.push(raw.into_bytes());
+            } else {
+                rejected += 1;
+            }
+        }
+        if !payloads.is_empty() {
+            new.extend(r.append_batch(&writer, payloads));
+        }
+        let out = crate::file_types::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
+        if r.is_empty() {
+            self.wals.remove(path);
+        }
+        if !new.is_empty() {
+            self.generation += 1;
+        }
+        let msg = (!new.is_empty()).then(|| SyncMsg::WalFrames { path: path.to_string(), frames: new });
+        WalObserved { msg, rewrite: out != text, text: out, rejected, junk: parsed.junk }
+    }
+
+    /// The `.wal` file text for `path` — every linearizable frame in agreed order — or `None`
+    /// if we hold no frames for it.
+    pub fn wal_text(&self, path: &str) -> Option<String> {
+        self.wals.get(path).map(|r| crate::file_types::wal::encode_lines(&r.linearize()))
+    }
+
+    /// `path`'s linearizable frames in agreed order (what an app's view folds); empty if none.
+    pub fn wal_entries(&self, path: &str) -> Vec<crate::file_types::wal::Frame> {
+        self.wals.get(path).map(|r| r.linearize().into_iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Every `.wal` path we hold frames for, sorted.
+    pub fn wal_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.wals.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Take in a peer's `WalFrames`: valid frames are merged (at most
+    /// `WAL_MAX_FRAMES_PER_MSG`); the file is rewritten only when the agreed order changed
+    /// (frames still waiting on a dep change nothing visible).
+    pub(super) fn remote_wal(&mut self, path: String, mut frames: Vec<crate::file_types::wal::Frame>) -> Applied {
+        if !is_wal_path(&path) || !deletable_path(&path) {
+            return Applied::default();
+        }
+        frames.truncate(WAL_MAX_FRAMES_PER_MSG);
+        let r = self.wals.entry(path.clone()).or_default();
+        let before = crate::file_types::wal::encode_lines(&r.linearize());
+        let mut changed = false;
+        for f in frames {
+            if crate::file_types::wal::valid_frame(&f) {
+                changed |= r.add(f);
+            }
+        }
+        if !changed {
+            if r.is_empty() {
+                self.wals.remove(&path);
+            }
+            return Applied::default();
+        }
+        self.generation += 1;
+        let after = crate::file_types::wal::encode_lines(&r.linearize());
+        if after == before {
+            return Applied::default();
+        }
+        Applied { change: Some(Change::Write { path, bytes: after.into_bytes() }), replies: vec![], save: None }
+    }
+
+}
