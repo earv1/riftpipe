@@ -445,7 +445,7 @@ async fn recovery_web_failed_path_leaves_the_sweep() {
     inject_recovery_io(topic, CARD, RecoveryIo::ReadText);
     tab.lane.clone().retry(RetryReason::IdleSweep).await;
     assert!(!tab.drain().iter().any(contains_card), "the path's read failed");
-    assert!(tab.lane.work.borrow().sweep.is_none(), "the failed path still leaves the sweep");
+    assert!(tab.lane.work.borrow().sweep().is_none(), "the failed path still leaves the sweep");
 }
 
 /// A sweep retries a batch of paths per retry; the pending ticks carry it on until it has retried every path, so a

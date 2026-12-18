@@ -32,13 +32,7 @@ impl MeshText {
         for msg in acc.apply {
             // A wrong channel or noncanonical alias may not mutate a text
             // path through the ordinary file/record queue.
-            if !msg.is_read_request()
-                && msg.path().is_some_and(opfs::addresses_text)
-                && mutation_path(&msg).is_none()
-            {
-                continue;
-            }
-            if matches!(&msg, SyncMsg::TextDelta { path, .. } if !is_text_path(path)) {
+            if is_disallowed_text_channel(&msg, opfs::addresses_text) {
                 continue;
             }
             if let Some(path) = mutation_path(&msg).map(str::to_owned) {
@@ -344,7 +338,7 @@ impl MeshText {
     }
 
     /// The receive loop's requests in order, in one lock hold with one trust refresh, until the
-    /// hold has lasted [`LANE_HOLD_BUDGET_MS`] or an app read in this tab is waiting for the lock
+    /// hold has lasted [`riftpipe_core::sync::recovery::LANE_HOLD_BUDGET_MS`] or an app read in this tab is waiting for the lock
     /// (at least one request runs). Each result is the Hello
     /// comparisons its message produced, or `Err` where it was dropped; the requests not reached
     /// come back unprocessed, in order.
@@ -357,7 +351,7 @@ impl MeshText {
         let this = self.clone();
         let result = with_recovery_lock(self.topic, move |lock| async move {
             perf::measure("mesh:lock-wait", called);
-            let held = js_sys::Date::now();
+            let held = js_sys::Date::now() as u64;
             let mut notify = Vec::new();
             let prev = this.sy.borrow().generation();
             let mut results = Vec::with_capacity(requests.len());
@@ -373,7 +367,7 @@ impl MeshText {
                     .await;
                 refreshed |= processed.is_ok();
                 results.push(processed.map(|(_, comparisons)| comparisons).map_err(|e| warn(&e)));
-                if js_sys::Date::now() - held >= LANE_HOLD_BUDGET_MS
+                if lane_hold_exceeded(held, js_sys::Date::now() as u64)
                     || recovery::app_read_waiting(&this.topic)
                 {
                     break;
@@ -400,7 +394,7 @@ impl MeshText {
         let t = perf::start();
         let changed = self.clone().retry_untimed(reason).await;
         perf::measure("mesh:retry", t);
-        perf::measure(reason.measure(), t);
+        perf::measure(reason.metric_name(), t);
         changed
     }
 
@@ -408,10 +402,7 @@ impl MeshText {
         if self.session.strong_count() == 0 {
             return false;
         }
-        if reason.sweeps() {
-            self.work.borrow_mut().sweep = Some(Sweep::Unlisted);
-        }
-        let list = matches!(self.work.borrow().sweep, Some(Sweep::Unlisted));
+        let list = self.work.borrow_mut().begin_retry(reason);
         // Directory discovery is a hint. Neither a partial listing nor a failed
         // read there decides whether a known record or file is missing. Only a sweep's first retry lists.
         let discovered = if list {
@@ -450,51 +441,30 @@ impl MeshText {
             let prev = this.sy.borrow().generation();
             let mut notify = Vec::new();
             this.apply_locked(&lock, acc, None, &mut notify).await?;
-            let mut paths = this.blocked_locked(&lock).await?;
-            let blocked = paths.clone();
+            let blocked = this.blocked_locked(&lock).await?;
             // A pending tick retries only the blocked paths and the journal's intents (`blocked_locked`),
             // so a commit in this tab no longer rescans every clean path; a sweep (startup, wakes, the
             // idle sweep) checks them all, over as many retries as its batches take.
             if list {
                 let mut left = discovered;
                 left.extend(this.cached_text_paths());
-                this.work.borrow_mut().sweep = Some(Sweep::Left(left));
+                this.work.borrow_mut().seed_sweep(left);
             }
-            if let Some(Sweep::Left(left)) = &this.work.borrow().sweep {
-                paths.extend(left.iter().cloned());
-            }
-            const BATCH: usize = 8;
-            let cursor = this.work.borrow().cursor.clone();
-            let after = |p: &&String| cursor.as_ref().is_none_or(|c| *p > c);
-            for path in paths
-                .iter()
-                .filter(after)
-                .chain(paths.iter().filter(|p| !after(p)))
-                .take(BATCH)
-            {
+            let batch = this.work.borrow().next_batch(&blocked, RETRY_BATCH_SIZE);
+            for path in &batch {
                 if let Err(e) = this
                     .path_locked(&lock, path, TextInput::Retry, &mut notify)
                     .await
                 {
                     warn(&e);
                 }
-                let mut work = this.work.borrow_mut();
-                work.cursor = Some(path.clone());
-                if let Some(Sweep::Left(left)) = &mut work.sweep {
-                    left.remove(path);
-                }
-                drop(work);
+                this.work.borrow_mut().note_attempted(path);
                 // The cursor resumes from here next round; a waiting app read goes first.
                 if recovery::app_read_waiting(&this.topic) {
                     break;
                 }
             }
-            {
-                let mut work = this.work.borrow_mut();
-                if matches!(&work.sweep, Some(Sweep::Left(left)) if left.is_empty()) {
-                    work.sweep = None;
-                }
-            }
+            this.work.borrow_mut().finish_sweep_if_empty();
             let remaining = this.blocked_locked(&lock).await?;
             let released = blocked.difference(&remaining).next().is_some();
             // Host catch-up waits only for held paths the host's inventory names.
@@ -507,7 +477,7 @@ impl MeshText {
         .await;
         match result {
             Ok((notify, changed, held, any_held)) => {
-                self.held_after_retry.set(any_held);
+                self.work.borrow_mut().note_retry_outcome(any_held);
                 mark_claimed_if_due(&self.au, self.topic);
                 self.notify(notify);
                 if !held && !self.caught_up() && (changed || self.catch_up_held()) {
@@ -526,7 +496,7 @@ impl MeshText {
             Err(e) => {
                 warn(&e);
                 // Unknown: try again on the next tick rather than at the idle sweep.
-                self.held_after_retry.set(true);
+                self.work.borrow_mut().note_retry_failed();
                 false
             }
         }

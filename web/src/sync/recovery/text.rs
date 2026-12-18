@@ -4,12 +4,15 @@ use riftpipe_core::{
     security::{crypto::generate_secret, identity::DeviceId},
     sync::{
         recovery::{
-            next_text_effect, record_proves_intent, stage_text, valid_text_path, DraftTextInput,
-            Lookup, ProducerBase, Projection, ProjectionPhase, ProjectionWitness, ReadyAck,
-            ReadyFence, RebirthCounter, RecoveryState, TextDraft, TextEffect, TextIntent,
-            VisibleAck, VisibleBase,
+            analyze_checkout, classify_ready_witness, decide_observation, decide_producer_fence,
+            evaluate_finish_checkout, is_standalone_restore, next_text_effect,
+            plan_finish_reconciliation, plan_text_draft, record_proves_intent, stage_text,
+            valid_text_path, DraftTextInput, FinishReconciliation, Lookup, ObserveDecision,
+            ProducerBase, ProducerFenceDecision, Projection, ProjectionPhase, ProjectionWitness,
+            ReadyAck, ReadyFence, RebirthCounter, RecoveryState, TextDraft, TextEffect, TextIntent,
+            VisibleAck, VisibleBase, WitnessClass, MAX_RESUME_STEPS,
         },
-        Change, DurableKind, DurablePath, SyncMsg, Syncer,
+        Change, DurablePath, SyncMsg, Syncer,
     },
 };
 use wasm_bindgen::JsValue;
@@ -67,11 +70,6 @@ pub(super) fn observed_text(observed: Lookup<String>) -> Result<Option<String>, 
     }
 }
 
-fn standalone_restore(record: &DurablePath) -> bool {
-    // The executor only uses this after core validated the record or journal.
-    matches!(&record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())
-}
-
 pub(super) fn checked_record(record: Lookup<DurablePath>) -> Result<Option<DurablePath>, JsValue> {
     match record {
         Lookup::Found(record) => Ok(Some(record)),
@@ -118,7 +116,7 @@ impl RecoveryLock {
         let state = self.load_or_new(device).await?;
         if let Some(intent) = state.text_intents().get(path) {
             let local = matches!(input, TextInput::Save(_) | TextInput::Remove);
-            if local && !standalone_restore(intent.initial()) {
+            if local && !is_standalone_restore(intent.initial()) {
                 let base = self.fence_producer(device, path, intent).await?;
                 return match input {
                     TextInput::Save(text) => {
@@ -170,50 +168,60 @@ impl RecoveryLock {
         if let Some(record) = &record {
             scratch.import_committed_text(record).map_err(error)?;
         }
-        let mut base = scratch.committed_text_base(path);
-        if record.as_ref().is_none_or(standalone_restore) && observed.as_deref() == Some("") {
-            base = VisibleBase::EmptyUntracked;
-        }
-        let projected = match scratch.current_path_write(path).change {
-            Some(Change::Write { bytes, .. }) => {
-                Some(String::from_utf8(bytes).map_err(|e| error(&e.to_string()))?)
+        let obs = analyze_checkout(&scratch, path, record.as_ref(), observed.as_deref())
+            .map_err(|e| error(&e))?;
+        let incoming_restore = matches!(
+            input,
+            TextInput::Admitted {
+                message: SyncMsg::Restore { .. },
+                ..
             }
-            _ if base == VisibleBase::EmptyUntracked => Some(String::new()),
-            _ => None,
-        };
-        // A detached scan imports offline saves before a new peer delta can choose a base.
-        // An empty file beside a tomb is not an admissible save. Restore can still
-        // resolve the tomb without projecting; its Finish will reobserve the file.
-        let restore_over_empty_tomb = observed.as_deref() == Some("")
-            && scratch.is_tombstoned(path)
-            && matches!(
-                input,
-                TextInput::Admitted {
-                    message: SyncMsg::Restore { .. },
-                    ..
-                }
-            );
-        let plan = if observed != projected && !restore_over_empty_tomb {
-            let draft = match &observed {
-                Some(s) => DraftTextInput::SavedSnapshot(s),
-                None => DraftTextInput::SavedDelete,
-            };
-            self.plan_text(
-                device,
-                writer,
-                path,
-                &mut scratch,
-                record.as_ref(),
-                base.clone(),
-                draft,
-                &state,
-                lease,
-                None,
-                rebirths,
-            )
-            .await?
-        } else {
-            None
+        );
+        let plan = match decide_observation(
+            observed.as_deref(),
+            &obs,
+            incoming_restore,
+            false,
+            false,
+            false,
+        ) {
+            ObserveDecision::DraftSavedSnapshot => {
+                let text = observed.as_deref().expect("snapshot requires observed file");
+                self.plan_text(
+                    device,
+                    writer,
+                    path,
+                    &mut scratch,
+                    record.as_ref(),
+                    obs.base.clone(),
+                    DraftTextInput::SavedSnapshot(text),
+                    &state,
+                    lease,
+                    None,
+                    rebirths,
+                )
+                .await?
+            }
+            ObserveDecision::DraftSavedDelete => {
+                self.plan_text(
+                    device,
+                    writer,
+                    path,
+                    &mut scratch,
+                    record.as_ref(),
+                    obs.base.clone(),
+                    DraftTextInput::SavedDelete,
+                    &state,
+                    lease,
+                    None,
+                    rebirths,
+                )
+                .await?
+            }
+            ObserveDecision::EmptyOverTomb | ObserveDecision::Clean | ObserveDecision::StartupScan => None,
+            ObserveDecision::AwaitingConfirmedRemoval => {
+                unreachable!("browser does not require two-step removal confirmation")
+            }
         };
         if let Some(mut outcome) = plan {
             match input {
@@ -253,7 +261,7 @@ impl RecoveryLock {
                 path,
                 &mut scratch,
                 record.as_ref(),
-                base,
+                obs.base,
                 draft,
                 &state,
                 lease,
@@ -281,31 +289,20 @@ impl RecoveryLock {
         resync_cache: Option<Rc<RefCell<Syncer>>>,
         rebirths: &SessionRebirths,
     ) -> Result<Option<TextOutcome>, JsValue> {
-        let planned = if let Some(cache) = &resync_cache {
-            let cache = cache.borrow();
-            if scratch.durable(path) == cache.durable(path) {
-                scratch.copy_text_resync(path, &cache);
-            }
-            scratch.draft_text_with_resync(
-                path,
-                base,
-                draft,
-                state.cuts(),
-                lease,
-                new_id(),
-                &mut rebirths.borrow_mut(),
-            )
-        } else {
-            scratch.draft_text(
-                path,
-                base,
-                draft,
-                state.cuts(),
-                lease,
-                new_id(),
-                &mut rebirths.borrow_mut(),
-            )
-        };
+        let cache_guard = resync_cache.as_ref().map(|c| c.borrow());
+        let planned = plan_text_draft(
+            scratch,
+            path,
+            base,
+            draft,
+            state.cuts(),
+            lease,
+            new_id(),
+            &mut rebirths.borrow_mut(),
+            cache_guard.is_some(),
+            cache_guard.as_deref(),
+        );
+        drop(cache_guard);
         match planned.map_err(|e| error(&e))? {
             TextDraft::Planned(intent) => {
                 self.update(device, move |s| s.plan(*intent).map_err(error))
@@ -352,43 +349,33 @@ impl RecoveryLock {
         intent: &TextIntent,
     ) -> Result<VisibleBase, JsValue> {
         let record = checked_record(opfs::read_record_checked(&self.topic, path).await)?;
-        match intent.phase() {
-            ProjectionPhase::Planned { previous } => Ok(previous
-                .as_ref()
-                .map_or(intent.initial_visible(), |p| p.before())
-                .clone()),
-            ProjectionPhase::Staged(p) => Ok(p.before().clone()),
-            ProjectionPhase::Visible(p) => {
-                if !record
-                    .as_ref()
-                    .is_some_and(|rec| record_proves_intent(rec, intent, p))
-                {
-                    return Err(error("installed record failed producer verification"));
-                }
-                Ok(p.after().clone())
-            }
-            ProjectionPhase::Ready { projection: p, .. } => {
-                let record =
-                    record.ok_or_else(|| error("Ready record missing during producer fence"))?;
-                let id = intent.id();
-                let rev = p.id();
+        match decide_producer_fence(intent, record.as_ref()) {
+            ProducerFenceDecision::Resolved(base) => Ok(base),
+            ProducerFenceDecision::Unproven(msg) => Err(error(msg)),
+            ProducerFenceDecision::NormalizeReady {
+                id,
+                revision,
+                before,
+                after,
+            } => {
+                let record = record.expect("NormalizeReady requires canonical record");
                 for _ in 0..2 {
                     let observed = opfs::read_text_path_checked(&self.topic, path).await;
                     let (path_owned, record) = (path.to_owned(), record.clone());
                     let base = self
                         .update(device, move |s| {
-                            s.normalize_for_producer(&path_owned, id, rev, &record, &observed)
+                            s.normalize_for_producer(&path_owned, id, revision, &record, &observed)
                                 .map_err(|e| error(&e))
                         })
                         .await?;
                     match base {
                         ProducerBase::Before => {
                             checkpoint(self.topic, path, TextBarrier::ProducerFence)?;
-                            return Ok(p.before().clone());
+                            return Ok(before);
                         }
                         ProducerBase::After => {
                             checkpoint(self.topic, path, TextBarrier::ProducerFence)?;
-                            return Ok(p.after().clone());
+                            return Ok(after);
                         }
                         ProducerBase::IncompleteCreate => {
                             opfs::remove_text_path_checked(&self.topic, path).await?;
@@ -456,7 +443,7 @@ impl RecoveryLock {
         // recovery lock keeps every other tab from writing a record until this hold ends, and the only
         // record write here is `WriteRecord`, which carries the record it wrote.
         let mut carried = record_read;
-        for _ in 0..16 {
+        for _ in 0..MAX_RESUME_STEPS {
             let step = crate::perf::start();
             let state = self.load_or_new(device).await?;
             let Some(intent) = state.text_intents().get(path) else {
@@ -590,29 +577,14 @@ impl RecoveryLock {
                 }
                 TextEffect::Finish => {
                     let p = projection()?;
-                    let (notify, observe_again) =
-                        if !matches!(intent.phase(), ProjectionPhase::Visible(_)) {
-                            // No checkout was installed. Observe it only after committing and
-                            // importing the metadata so the save has the correct causal base.
-                            (None, true)
-                        } else {
-                            let installed =
-                                intent.checkout(p.after(), p.candidate()).map_err(error)?;
-                            let current = observed_text(
-                                opfs::read_text_path_checked(&self.topic, path).await,
-                            )?;
-                            let observe_again = current != installed;
-                            let notify = match installed {
-                                Some(text) => Change::Write {
-                                    path: path_owned.clone(),
-                                    bytes: text.into_bytes(),
-                                },
-                                None => Change::Remove {
-                                    path: path_owned.clone(),
-                                },
-                            };
-                            (Some(notify), observe_again)
-                        };
+                    let current = if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+                        observed_text(opfs::read_text_path_checked(&self.topic, path).await)?
+                    } else {
+                        None
+                    };
+                    let finish = evaluate_finish_checkout(path, intent, p, current.as_deref())
+                        .map_err(error)?;
+                    let (notify, observe_again) = (finish.notify, finish.observe_again);
                     let rev = p.id();
                     let record = found()?;
                     let writer = writer.to_owned();
@@ -624,28 +596,25 @@ impl RecoveryLock {
                             // Check cuts after crediting the exact redo. Keep the path reserved
                             // across crashes by committing a follow-up in the same IDB update.
                             if let Some(lease) = redo_lease.filter(|_| !s.cuts().is_empty()) {
-                                let mut committed = Syncer::new(writer);
-                                committed.import_committed_text(&record).map_err(error)?;
-                                let draft = committed
-                                    .draft_text(
-                                        &path_owned,
-                                        committed.committed_text_base(&path_owned),
-                                        // StartupScan only plans compensation; it never allocates a rebirth.
-                                        DraftTextInput::StartupScan,
-                                        s.cuts(),
-                                        true,
-                                        new_id(),
-                                        &mut rebirths.borrow_mut(),
-                                    )
-                                    .map_err(|e| error(&e))?;
-                                if let TextDraft::Planned(next) = draft {
-                                    if !lease {
-                                        // No put: retain the old intent and cuts together until
-                                        // a lease holder can reconcile in the same transaction.
+                                match plan_finish_reconciliation(
+                                    &s,
+                                    &path_owned,
+                                    &writer,
+                                    &record,
+                                    lease,
+                                    new_id(),
+                                    &mut rebirths.borrow_mut(),
+                                )
+                                .map_err(|e| error(&e))?
+                                {
+                                    FinishReconciliation::Complete => {}
+                                    FinishReconciliation::AwaitingCompensator => {
                                         return Ok((None, None));
                                     }
-                                    s.plan(*next).map_err(error)?;
-                                    return Ok((Some(s), Some((record, true))));
+                                    FinishReconciliation::Reconcile(next) => {
+                                        s.plan(*next).map_err(error)?;
+                                        return Ok((Some(s), Some((record, true))));
+                                    }
                                 }
                             }
                             Ok((Some(s), Some((record, false))))
@@ -681,15 +650,11 @@ impl RecoveryLock {
         intent: &TextIntent,
         p: &Projection,
     ) -> Result<ProjectionWitness, JsValue> {
-        let observed = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
-        let before = intent.checkout(p.before(), p.candidate()).map_err(error)?;
-        let after = intent.checkout(p.after(), p.candidate()).map_err(error)?;
-        if observed == after {
-            Ok(ProjectionWitness::Installed)
-        } else if observed == before || (before.is_none() && observed.as_deref() == Some("")) {
-            Ok(ProjectionWitness::NotInstalled)
-        } else {
-            Err(error("file matches neither recovery checkout"))
+        let observed = opfs::read_text_path_checked(&self.topic, path).await;
+        match classify_ready_witness(intent, p, &observed).map_err(|e| error(&e))? {
+            WitnessClass::Installed => Ok(ProjectionWitness::Installed),
+            WitnessClass::NotInstalled => Ok(ProjectionWitness::NotInstalled),
+            WitnessClass::Diverged => Err(error("file matches neither recovery checkout")),
         }
     }
 }

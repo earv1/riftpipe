@@ -3,7 +3,7 @@ use std::{cell::RefCell, future::Future, rc::Rc};
 use riftpipe_core::{
     security::identity::DeviceId,
     sync::recovery::{
-        record_proves_intent, valid_text_path, Lookup, ProjectionPhase, RecoveryState,
+        needs_fenced_record_check, resolve_fenced_visible_text, valid_text_path, RecoveryState,
     },
 };
 use wasm_bindgen::{JsCast, JsValue};
@@ -41,32 +41,11 @@ impl RecoveryLock {
         path: &str,
     ) -> Result<Option<String>, JsValue> {
         let raw = observed_text(opfs::read_text_path_checked(&self.topic, path).await)?;
-        let Some(intent) = state.text_intents().get(path) else {
-            return Ok(raw);
-        };
-        let ProjectionPhase::Ready {
-            projection,
-            native_parent: None,
-        } = intent.phase()
-        else {
-            return Ok(raw);
-        };
-        let before = intent
-            .checkout(projection.before(), projection.candidate())
-            .map_err(error)?;
-        let after = intent
-            .checkout(projection.after(), projection.candidate())
-            .map_err(error)?;
-        let record = opfs::read_record_checked(&self.topic, path).await;
-        if matches!(record, Lookup::Found(ref r) if record_proves_intent(r, intent, projection))
-            && raw == after
-        {
+        if !needs_fenced_record_check(state, path) {
             return Ok(raw);
         }
-        // With unresolved Ready, an empty handle may be a failed first create.
-        // The journal's prior checkout is safe to show even if the record cannot
-        // currently witness the install; it is not permission to write.
-        Ok(before)
+        let record = opfs::read_record_checked(&self.topic, path).await;
+        resolve_fenced_visible_text(state, path, raw, Some(&record)).map_err(error)
     }
 
     pub(crate) async fn require_unreserved_text(

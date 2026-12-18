@@ -345,12 +345,15 @@ pub fn plan_text_draft(
     can_plan_undo: bool,
     id: IntentId,
     rebirths: &mut RebirthCounter,
+    with_resync: bool,
     resync_source: Option<&Syncer>,
 ) -> Result<TextDraft, String> {
     if let Some(source) = resync_source {
         if scratch.durable(path) == source.durable(path) {
             scratch.copy_text_resync(path, source);
         }
+    }
+    if with_resync {
         scratch.draft_text_with_resync(path, base, input, cuts, can_plan_undo, id, rebirths)
     } else {
         scratch.draft_text(path, base, input, cuts, can_plan_undo, id, rebirths)
