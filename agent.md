@@ -25,6 +25,13 @@
   between the `riftpipe` CLI and `riftboard` is an indicator that a shared
   primitive is missing from `riftpipe` (`core/`) — add the primitive to `core/`
   rather than copying it into both consumers.
+- **Thin CLI layer (`cli/`).** `cli/` (`riftpipe-cli` → the `riftpipe` binary)
+  owns only CLI argument parsing, stdio/terminal formatting, signal handling,
+  and process wiring. It depends only on the public `riftpipe` and
+  `riftpipe-core` APIs (zero `pub(crate)` backdoors, no protocol/sync/storage
+  logic in `cli/`). Reusable native state/helpers belong in `src/` (`riftpipe`),
+  and platform-independent protocol/policy logic belongs in `core/`
+  (`riftpipe-core`).
 
 ## Repo practicalities
 

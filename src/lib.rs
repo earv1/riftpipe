@@ -15,7 +15,7 @@
 //!               reconciliation), the file-mirror loop, the tree-sync driver
 //!               (any file tree over the shared core protocol), the folder
 //!               workspace + manifest
-//!   boards/     the local board list and `riftpipe boards` commands
+//!   boards/     the local board list, board metadata, and boards-run status primitives
 //!   monitor/    observability helpers: metrics + the in-memory `process` file
 //!   server/     on-demand board server: storage adapter, encrypted bundles, wake loop
 //!   app/        runnable servers on top of the plumbing: generic HTTP hosting

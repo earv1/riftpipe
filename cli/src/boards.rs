@@ -3,64 +3,21 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-use crate::boards::list::{
+use riftpipe::boards::list::{
     boards_root, config_dir, fallback_slug, is_valid_slug, list_path, AddError, BoardEntry,
-    BoardList, Role,
+    BoardList, BoardListLock, Role,
 };
-use crate::boards::meta::{clean_name, read_name, write_board_md_if_absent, write_name_if_absent};
-use crate::security::secrets::{read_secret_file, seal, seal_dir, unseal, SEALED_PREFIX};
-use crate::sync::mesh::{decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE, HOST_FILE_V2};
-use crate::sync::status::{read_sync_status, SyncStatus};
-use riftpipe_core::sync::board_meta::{records_topic, topic_fingerprint, topic_hex};
-use riftpipe_core::sync::status::{link_summary, sync_health, RunBoard, SyncHealth, SyncHealthInputs};
-
-pub const RUN_STATUS_FILE: &str = "boards-run.json";
-/// Locked by `boards run` for its whole life (`control::hold_lock`), next to [`RUN_STATUS_FILE`]:
-/// the single-instance guard, and how `boards status` tells a live run from a leftover file.
-pub const RUN_LOCK_FILE: &str = "boards-run.lock";
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct BoardRunState {
-    pub state: String, // "running" | "retrying"
-    pub since: u64,
-    pub error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-pub struct RunStatus {
-    pub pid: u32,
-    /// When the status last changed (unix seconds).
-    pub ts: u64,
-    pub boards: BTreeMap<String, BoardRunState>,
-}
-
-/// Write `status` to `path` (`.tmp` + rename), stamped with `pid` and `ts = now_secs`, but only
-/// when it differs from `last_written` (the previous write's unstamped bytes): an idle
-/// `boards run` writes nothing. Returns whether it wrote.
-pub fn write_run_status(
-    path: &Path,
-    status: &mut RunStatus,
-    last_written: &mut Vec<u8>,
-    now_secs: u64,
-) -> std::io::Result<bool> {
-    status.pid = std::process::id();
-    status.ts = 0;
-    let unstamped = serde_json::to_vec(&*status).map_err(std::io::Error::other)?;
-    if unstamped == *last_written {
-        return Ok(false);
-    }
-    status.ts = now_secs;
-    let bytes = serde_json::to_vec_pretty(&*status).map_err(std::io::Error::other)?;
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp = PathBuf::from(tmp_os);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    *last_written = unstamped;
-    Ok(true)
-}
+use riftpipe::boards::meta::{clean_name, read_name, write_board_md_if_absent, write_name_if_absent};
+use riftpipe::boards::run::{
+    board_status_report, read_run_status, RunReport, StatusReport, RUN_LOCK_FILE, RUN_STATUS_FILE,
+};
+use riftpipe::security::secrets::{read_secret_file, seal, seal_dir, unseal};
+use riftpipe::sync::mesh::{
+    decode_ticket, found_restricted_host, host_resumes, load_or_create_host, HOST_FILE,
+    HOST_FILE_V2,
+};
+use riftpipe::sync::status::read_sync_status;
+use riftpipe_core::sync::status::link_summary;
 
 #[derive(Default)]
 struct Flags {
@@ -187,107 +144,6 @@ fn resolve_target_dir(dir_flag: Option<String>, slug: &str) -> Result<PathBuf, S
             .map_err(|e| format!("cannot resolve current directory: {e}"))?
     };
     Ok(strip_trailing_slashes(abs))
-}
-
-/// An OS advisory lock (`flock`) on `boards.toml.lock`. The kernel drops it when the holder
-/// dies, so a lock file left behind by a crashed process never blocks anyone. The file itself
-/// is never deleted (deleting it would let two holders lock different inodes).
-struct BoardListLock {
-    _file: std::fs::File,
-}
-
-impl BoardListLock {
-    fn acquire(list_path: &Path) -> std::io::Result<Self> {
-        Self::acquire_with_timeout(list_path, std::time::Duration::from_secs(5))
-    }
-
-    fn acquire_with_timeout(
-        list_path: &Path,
-        timeout: std::time::Duration,
-    ) -> std::io::Result<Self> {
-        if let Some(parent) = list_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        let mut os = list_path.as_os_str().to_os_string();
-        os.push(".lock");
-        let lock_path = PathBuf::from(os);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&lock_path)?;
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("timed out waiting for lock {}", lock_path.display()),
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(e),
-            }
-        }
-    }
-}
-
-/// `boards run`: seal every plaintext `link` (a join from before sealing) in the list at
-/// `path`, under the list lock. The sealed list goes to `<path>.sealed-tmp` first; it is
-/// reloaded, each link unsealed and compared, and only then renamed over the plaintext.
-/// Returns the list as it now is on disk.
-pub fn seal_list_links(path: &Path) -> std::io::Result<BoardList> {
-    let _lock = BoardListLock::acquire(path)?;
-    let list = BoardList::load(path)?;
-    let is_plain = |link: &Option<String>| link.as_deref().is_some_and(|l| !l.starts_with(SEALED_PREFIX));
-    if !list.boards.iter().any(|b| is_plain(&b.link)) {
-        return Ok(list);
-    }
-    let mut sealed = list.clone();
-    for entry in &mut sealed.boards {
-        if let Some(link) = entry.link.as_mut().filter(|l| !l.starts_with(SEALED_PREFIX)) {
-            *link = seal(link.as_bytes())?;
-        }
-    }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".sealed-tmp");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let verified = sealed.save(&tmp).and_then(|()| {
-        let back = BoardList::load(&tmp)?;
-        let same = back == sealed
-            && back.boards.len() == list.boards.len()
-            && back.boards.iter().zip(&list.boards).all(|(b, orig)| match (&b.link, &orig.link) {
-                (Some(s), Some(o)) if is_plain(&orig.link) => {
-                    s.starts_with(SEALED_PREFIX) && unseal(s).is_ok_and(|plain| plain == o.as_bytes())
-                }
-                (s, o) => s == o,
-            });
-        if same {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(format!(
-                "{}: the sealed copy didn't read back to the original — left the links in plaintext",
-                path.display()
-            )))
-        }
-    });
-    if let Err(e) = verified.and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(sealed)
 }
 
 fn role_str(role: Role) -> &'static str {
@@ -492,13 +348,17 @@ impl LinkSource {
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    let n = stdin.lock().read_line(&mut line).map_err(|e| format!("reading the link from stdin: {e}"))?;
+                    let n = stdin
+                        .lock()
+                        .read_line(&mut line)
+                        .map_err(|e| format!("reading the link from stdin: {e}"))?;
                     if n == 0 || !line.trim().is_empty() {
                         break line;
                     }
                 }
             }
-            LinkSource::File(f) => std::fs::read_to_string(&f).map_err(|e| format!("reading the link from {f}: {e}"))?,
+            LinkSource::File(f) => std::fs::read_to_string(&f)
+                .map_err(|e| format!("reading the link from {f}: {e}"))?,
             LinkSource::Arg(link) => {
                 eprintln!(
                     "[riftpipe] boards: note — a link given as an argument shows in ps and shell history; \
@@ -714,103 +574,14 @@ fn cmd_link(flags: Flags, pos: Vec<String>) -> i32 {
     0
 }
 
-/// `boards status --json`'s answer: `boards run`'s liveness and every listed board's report.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatusReport {
-    /// This report's format; 1.
-    pub version: u32,
-    /// Unix seconds when it was made.
-    pub now: u64,
-    pub run: RunReport,
-    pub boards: Vec<BoardStatusReport>,
-}
-
-/// `boards run` as `boards status --json` sees it.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RunReport {
-    /// A process holds [`RUN_LOCK_FILE`].
-    pub alive: bool,
-    /// From [`RUN_STATUS_FILE`]; `None` without one (a stale file keeps its dead pid).
-    pub pid: Option<u32>,
-    /// When [`RUN_STATUS_FILE`] last changed (unix seconds).
-    pub ts: Option<u64>,
-}
-
-/// One listed board in `boards status --json`. Reads files and locks only: no network, no secret.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardStatusReport {
-    pub slug: String,
-    /// Its synced `riftpipe-board.toml` name, else the list's cached one.
-    pub name: Option<String>,
-    pub dir: PathBuf,
-    pub role: Role,
-    /// 64 lowercase hex, from the dir's records (`board_meta::records_topic`); `None` before its
-    /// first sync here.
-    pub topic: Option<String>,
-    /// The topic's first 8 hex chars (`board_meta::topic_fingerprint`).
-    pub fingerprint: Option<String>,
-    /// A process holds the dir's peer lock.
-    pub peer_running: bool,
-    pub health: SyncHealth,
-    /// The dir's `.riftpipe-sync.json`, as written.
-    pub sync: Option<SyncStatus>,
-    /// Its entry in [`RUN_STATUS_FILE`].
-    pub run: Option<BoardRunState>,
-}
-
-/// The topic of the board synced at `dir`, from its records dir's entry names.
-fn dir_topic(dir: &Path) -> Option<[u8; 32]> {
-    let names: Vec<String> = std::fs::read_dir(dir.join(crate::sync::tree::SYNC_DIR))
-        .ok()?
-        .filter_map(|e| {
-            let e = e.ok()?;
-            e.file_type().ok()?.is_dir().then(|| e.file_name().into_string().ok())?
-        })
-        .collect();
-    records_topic(names.iter().map(String::as_str))
-}
-
-fn board_status_report(entry: &BoardEntry, run_alive: bool, run: Option<&RunStatus>, now: u64) -> BoardStatusReport {
-    let dir = &entry.dir;
-    let sync = read_sync_status(dir);
-    let peer_running = crate::sync::control::peer_running(dir);
-    let run_board = run.and_then(|r| r.boards.get(&entry.slug)).cloned();
-    let health = sync_health(&SyncHealthInputs {
-        board: &entry.slug,
-        listed: true,
-        peer_running,
-        file: sync.as_ref(),
-        run_alive,
-        run_board: run_board.as_ref().map(|b| RunBoard { state: &b.state, error: b.error.as_deref() }),
-        now,
-    });
-    let topic = dir_topic(dir);
-    BoardStatusReport {
-        slug: entry.slug.clone(),
-        name: read_name(dir).or_else(|| entry.name.clone()),
-        dir: dir.clone(),
-        role: entry.role,
-        topic: topic.as_ref().map(topic_hex),
-        fingerprint: topic.as_ref().map(topic_fingerprint),
-        peer_running,
-        health,
-        sync,
-        run: run_board,
-    }
-}
-
-fn read_run_status(path: &Path) -> Result<RunStatus, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+fn read_run_status_msg(path: &Path) -> Result<riftpipe::boards::run::RunStatus, String> {
+    read_run_status(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "riftpipe boards run isn't running here".to_string()
         } else {
             format!("[riftpipe] boards: {e}")
         }
-    })?;
-    serde_json::from_str(&text).map_err(|e| format!("[riftpipe] boards: {e}"))
+    })
 }
 
 /// `status [--json] [<slug>]`. Plain: `boards run`'s boards from [`RUN_STATUS_FILE`], each with
@@ -840,14 +611,18 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
         }
     }
     let path = config_dir().join(RUN_STATUS_FILE);
-    let run_alive = crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE));
-    let now = crate::sync::control::unix_now_secs();
+    let run_alive = riftpipe::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE));
+    let now = riftpipe::sync::control::unix_now_secs();
     if flags.json {
         let run = read_run_status(&path).ok();
         let report = StatusReport {
             version: 1,
             now,
-            run: RunReport { alive: run_alive, pid: run.as_ref().map(|r| r.pid), ts: run.as_ref().map(|r| r.ts) },
+            run: RunReport {
+                alive: run_alive,
+                pid: run.as_ref().map(|r| r.pid),
+                ts: run.as_ref().map(|r| r.ts),
+            },
             boards: list
                 .boards
                 .iter()
@@ -866,7 +641,7 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
             }
         };
     }
-    let status = match read_run_status(&path) {
+    let status = match read_run_status_msg(&path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -884,7 +659,7 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
         let since_ago = now.saturating_sub(b.since);
         let link = dirs
             .get(slug.as_str())
-            .and_then(|d| Some((read_sync_status(d)?, crate::sync::control::peer_running(d))))
+            .and_then(|d| Some((read_sync_status(d)?, riftpipe::sync::control::peer_running(d))))
             .map(|(s, running)| format!(" — {}", link_summary(&s, running, now)))
             .unwrap_or_default();
         match &b.error {
@@ -902,8 +677,8 @@ fn cmd_status(flags: Flags, pos: Vec<String>) -> i32 {
 /// any process sharing the filesystem, e.g. a sidecar container on the same volume.
 fn cmd_alive(pos: Vec<String>) -> i32 {
     let alive = match pos.as_slice() {
-        [] => crate::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE)),
-        [dir] => crate::sync::control::peer_running(&crate::boards::list::resolve_dir(dir)),
+        [] => riftpipe::sync::control::lock_held(&config_dir().join(RUN_LOCK_FILE)),
+        [dir] => riftpipe::sync::control::peer_running(&riftpipe::boards::list::resolve_dir(dir)),
         _ => {
             print_usage();
             return 2;
@@ -915,7 +690,7 @@ fn cmd_alive(pos: Vec<String>) -> i32 {
 /// Why `dir`'s peer counts as running: it holds `dir`'s `control::PEER_LOCK_FILE` for its whole
 /// session. A state file with no holder is a dead peer's leftover (a crash, or a restored backup).
 fn running_peer(dir: &Path) -> Option<String> {
-    use crate::sync::control::{peer_running, read_state, PEER_LOCK_FILE};
+    use riftpipe::sync::control::{peer_running, read_state, PEER_LOCK_FILE};
     if !peer_running(dir) {
         return None;
     }
@@ -957,7 +732,7 @@ fn cmd_reset_auth_mark(flags: Flags, pos: Vec<String>) -> i32 {
         );
         return 1;
     }
-    match crate::sync::mesh::drop_auth_mark(&entry.dir) {
+    match riftpipe::sync::mesh::drop_auth_mark(&entry.dir) {
         Ok(0) => {
             println!("no auth mark in {} — nothing to remove", host_file.display());
             0
@@ -976,6 +751,7 @@ fn cmd_reset_auth_mark(flags: Flags, pos: Vec<String>) -> i32 {
         }
     }
 }
+
 fn parse_device_id(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -1016,7 +792,7 @@ fn cmd_delegate_claim(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("“{slug}” is a joined board — only the host creator can delegate claims");
         return 1;
     }
-    match crate::sync::mesh::delegate_claim_dir(&entry.dir, target, flags.force) {
+    match riftpipe::sync::mesh::delegate_claim_dir(&entry.dir, target, flags.force) {
         Ok(token) => {
             println!("{token}");
             0
@@ -1038,7 +814,7 @@ fn cmd_claim(flags: Flags, pos: Vec<String>) -> i32 {
         eprintln!("“{slug}” is a joined board — only the host creator can claim");
         return 1;
     }
-    match crate::sync::mesh::claim_dir(&entry.dir, flags.force) {
+    match riftpipe::sync::mesh::claim_dir(&entry.dir, flags.force) {
         Ok(true) => {
             println!("queued claim for “{slug}”");
             0
@@ -1054,14 +830,25 @@ fn cmd_claim(flags: Flags, pos: Vec<String>) -> i32 {
     }
 }
 
-
 /// Dispatch `riftpipe boards <verb> …` (`args[0]` = binary, `args[1]` = "boards").
 pub fn run(args: &[String]) -> i32 {
     let Some(verb) = args.get(2).map(String::as_str) else {
         print_usage();
         return 2;
     };
-    if !matches!(verb, "list" | "host" | "join" | "remove" | "link" | "status" | "alive" | "reset-auth-mark" | "delegate-claim" | "claim") {
+    if !matches!(
+        verb,
+        "list"
+            | "host"
+            | "join"
+            | "remove"
+            | "link"
+            | "status"
+            | "alive"
+            | "reset-auth-mark"
+            | "delegate-claim"
+            | "claim"
+    ) {
         print_usage();
         return 2;
     }
@@ -1158,35 +945,11 @@ mod tests {
         }
     }
 
-    /// `boards-run.json` is rewritten only when a board's state changes, not on every tick.
-    #[test]
-    fn write_run_status_writes_only_on_change() {
-        let dir = std::env::temp_dir().join(format!("riftpipe-run-status-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(RUN_STATUS_FILE);
-        let mut status = RunStatus::default();
-        let mut last = Vec::new();
-        assert!(write_run_status(&path, &mut status, &mut last, 100).unwrap(), "first write");
-        assert!(!write_run_status(&path, &mut status, &mut last, 105).unwrap(), "same state, later tick");
-        let read = |p: &Path| serde_json::from_str::<RunStatus>(&std::fs::read_to_string(p).unwrap()).unwrap();
-        assert_eq!(read(&path).ts, 100);
-
-        let running = BoardRunState { state: "running".into(), since: 103, error: None };
-        status.boards.insert("a".into(), running);
-        assert!(write_run_status(&path, &mut status, &mut last, 110).unwrap(), "a board started");
-        assert!(!write_run_status(&path, &mut status, &mut last, 115).unwrap());
-        let on_disk = read(&path);
-        assert_eq!((on_disk.ts, on_disk.pid, on_disk.boards["a"].since), (110, std::process::id(), 103));
-        assert!(!dir.join(format!("{RUN_STATUS_FILE}.tmp")).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A peer holding the dir's lock is running, with or without a state file; a state file
     /// with no holder isn't.
     #[test]
     fn running_peer_follows_the_peer_lock() {
-        use crate::sync::control::{lock_peer, STATE_FILE};
+        use riftpipe::sync::control::{lock_peer, STATE_FILE};
         let dir = std::env::temp_dir().join(format!("riftpipe-running-peer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1200,46 +963,6 @@ mod tests {
         assert!(running_peer(&dir).is_some(), "an open board's peer writes no state file");
         drop(held);
         assert_eq!(running_peer(&dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn board_list_lock_blocks_and_releases() {
-        let dir = std::env::temp_dir().join(format!("riftpipe-lock-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let lp = dir.join("boards.toml");
-
-        let guard = BoardListLock::acquire(&lp).unwrap();
-        assert!(dir.join("boards.toml.lock").exists());
-
-        // Second acquire times out while held
-        let err = BoardListLock::acquire_with_timeout(
-            &lp,
-            std::time::Duration::from_millis(60),
-        )
-        .err()
-        .expect("should time out while lock held");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-
-        drop(guard);
-        assert!(dir.join("boards.toml.lock").exists(), "the lock file is never deleted");
-
-        // Re-acquire succeeds after drop
-        let _guard2 = BoardListLock::acquire(&lp).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_stale_lock_file_from_a_crashed_holder_does_not_block() {
-        let dir = std::env::temp_dir().join(format!("riftpipe-lock-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let lp = dir.join("boards.toml");
-        // What a SIGKILLed holder leaves: the file exists, nobody holds the lock.
-        std::fs::write(dir.join("boards.toml.lock"), "12345\n").unwrap();
-        let _guard =
-            BoardListLock::acquire_with_timeout(&lp, std::time::Duration::from_millis(200))
-                .expect("a leftover lock file must not block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

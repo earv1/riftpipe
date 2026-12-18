@@ -3,6 +3,9 @@
 //! browser peer over WebRTC; `serve` static-hosts a folder with live change
 //! events; `signal` and `webrtc-echo` back the browser stack.
 
+mod boards;
+
+
 use std::sync::Arc;
 
 use riftpipe::file_types::text::EgWalkerText;
@@ -565,7 +568,7 @@ async fn main() {
         }
         "query" => query_cmd(&args),
         "boards" if args.get(2).map(String::as_str) == Some("run") => boards_run(&args).await,
-        "boards" => std::process::exit(riftpipe::boards::cmd::run(&args)),
+        "boards" => std::process::exit(boards::run(&args)),
         "server" => cmd_server(&args).await,
         _ => {
             eprintln!("riftpipe — collaborative pipe");
@@ -1082,8 +1085,8 @@ fn prepare_managed_board(
 }
 
 async fn boards_run(args: &[String]) {
-    use riftpipe::boards::cmd::{seal_list_links, write_run_status, BoardRunState, RunStatus, RUN_LOCK_FILE, RUN_STATUS_FILE};
-    use riftpipe::boards::list::{config_dir, list_path, BoardList};
+    use riftpipe::boards::list::{config_dir, list_path, seal_list_links, BoardList};
+    use riftpipe::boards::run::{write_run_status, BoardRunState, RunStatus, RUN_LOCK_FILE, RUN_STATUS_FILE};
     use riftpipe::security::secrets::SEALED_PREFIX;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1288,9 +1291,9 @@ fn board_thread(
     entry: riftpipe::boards::list::BoardEntry,
     mut opts: Opts,
     mut stop: tokio::sync::oneshot::Receiver<()>,
-    status: Arc<std::sync::Mutex<riftpipe::boards::cmd::RunStatus>>,
+    status: Arc<std::sync::Mutex<riftpipe::boards::run::RunStatus>>,
 ) {
-    use riftpipe::boards::cmd::BoardRunState;
+    use riftpipe::boards::run::BoardRunState;
     use riftpipe::boards::list::Role;
     use std::time::Duration;
 

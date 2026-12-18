@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use crate::security::secrets::{seal, unseal, SEALED_PREFIX};
 
 pub use riftpipe_core::sync::board_meta::{fallback_slug, is_valid_slug, slugify, MAX_SLUG};
 
@@ -243,6 +244,108 @@ impl BoardList {
     }
 }
 
+/// An OS advisory lock (`flock`) on `boards.toml.lock`. The kernel drops it when the holder
+/// dies, so a lock file left behind by a crashed process never blocks anyone. The file itself
+/// is never deleted (deleting it would let two holders lock different inodes).
+pub struct BoardListLock {
+    _file: std::fs::File,
+}
+
+impl BoardListLock {
+    pub fn acquire(list_path: &Path) -> std::io::Result<Self> {
+        Self::acquire_with_timeout(list_path, std::time::Duration::from_secs(5))
+    }
+
+    pub fn acquire_with_timeout(
+        list_path: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        if let Some(parent) = list_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let mut os = list_path.as_os_str().to_os_string();
+        os.push(".lock");
+        let lock_path = PathBuf::from(os);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("timed out waiting for lock {}", lock_path.display()),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Seal every plaintext `link` (a join from before sealing) in the list at `path`, under the
+/// list lock. The sealed list goes to `<path>.sealed-tmp` first; it is reloaded, each link
+/// unsealed and compared, and only then renamed over the plaintext. Returns the list as it now
+/// is on disk.
+pub fn seal_list_links(path: &Path) -> std::io::Result<BoardList> {
+    let _lock = BoardListLock::acquire(path)?;
+    let list = BoardList::load(path)?;
+    let is_plain = |link: &Option<String>| link.as_deref().is_some_and(|l| !l.starts_with(SEALED_PREFIX));
+    if !list.boards.iter().any(|b| is_plain(&b.link)) {
+        return Ok(list);
+    }
+    let mut sealed = list.clone();
+    for entry in &mut sealed.boards {
+        if let Some(link) = entry.link.as_mut().filter(|l| !l.starts_with(SEALED_PREFIX)) {
+            *link = seal(link.as_bytes())?;
+        }
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".sealed-tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let verified = sealed.save(&tmp).and_then(|()| {
+        let back = BoardList::load(&tmp)?;
+        let same = back == sealed
+            && back.boards.len() == list.boards.len()
+            && back.boards.iter().zip(&list.boards).all(|(b, orig)| match (&b.link, &orig.link) {
+                (Some(s), Some(o)) if is_plain(&orig.link) => {
+                    s.starts_with(SEALED_PREFIX) && unseal(s).is_ok_and(|plain| plain == o.as_bytes())
+                }
+                (s, o) => s == o,
+            });
+        if same {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{}: the sealed copy didn't read back to the original — left the links in plaintext",
+                path.display()
+            )))
+        }
+    });
+    if let Err(e) = verified.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(sealed)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +527,43 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&existing);
+    }
+
+    #[test]
+    fn board_list_lock_blocks_and_releases() {
+        let dir = temp_dir("lock-test");
+        let lp = dir.join("boards.toml");
+
+        let guard = BoardListLock::acquire(&lp).unwrap();
+        assert!(dir.join("boards.toml.lock").exists());
+
+        // Second acquire times out while held
+        let err = BoardListLock::acquire_with_timeout(
+            &lp,
+            std::time::Duration::from_millis(60),
+        )
+        .err()
+        .expect("should time out while lock held");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(guard);
+        assert!(dir.join("boards.toml.lock").exists(), "the lock file is never deleted");
+
+        // Re-acquire succeeds after drop
+        let _guard2 = BoardListLock::acquire(&lp).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_lock_file_from_a_crashed_holder_does_not_block() {
+        let dir = temp_dir("lock-stale");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("boards.toml");
+        // What a SIGKILLed holder leaves: the file exists, nobody holds the lock.
+        std::fs::write(dir.join("boards.toml.lock"), "12345\n").unwrap();
+        let _guard =
+            BoardListLock::acquire_with_timeout(&lp, std::time::Duration::from_millis(200))
+                .expect("a leftover lock file must not block");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

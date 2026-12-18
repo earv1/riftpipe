@@ -1,6 +1,7 @@
 //! Headless-Neovim bridge tests (`nvim/test/`). Each test skips — passes with a
 //! note — when `nvim` isn't on PATH. The e2e is `#[ignore]`d (two nvims + real
 //! loopback iroh, ~1 min): `cargo test --test nvim_bridge -- --include-ignored`.
+use std::path::Path;
 use std::process::Command;
 
 fn nvim_available() -> bool {
@@ -9,7 +10,10 @@ fn nvim_available() -> bool {
 
 fn run_lua(script: &str, riftpipe_bin: Option<&str>) {
     let mut cmd = Command::new("nvim");
-    cmd.args(["--headless", "-u", "NONE", "-l", script]).current_dir(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("cli crate lives under workspace root");
+    cmd.args(["--headless", "-u", "NONE", "-l", script]).current_dir(repo_root);
     if let Some(bin) = riftpipe_bin {
         cmd.env("RIFTPIPE_BIN", bin);
     }
