@@ -943,6 +943,7 @@ async fn connect_accept(
         secret_key: Some(host.secret_key()),
         peers,
         discovery,
+        relay_only: false,
     })
     .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;

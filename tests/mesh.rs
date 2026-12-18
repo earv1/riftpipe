@@ -558,6 +558,7 @@ async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
         secret_key: Some(sk.clone()),
         peers: load_peer_book(&dh, topic),
         discovery: discovery.clone(),
+        relay_only: false,
     })
     .await
     .expect("host join");
@@ -616,6 +617,7 @@ async fn host_restart_resyncs_gap_edits(tag: &str, discovery: DiscoveryConfig) {
         secret_key: Some(sk2),
         peers: load_peer_book(&dh, topic),
         discovery,
+        relay_only: false,
     })
     .await
     .expect("host restart join");
@@ -729,6 +731,7 @@ async fn mesh_host_crash_restart_resyncs_gap_edits() {
         secret_key: Some(sk),
         peers: load_peer_book(&dh, topic),
         discovery: no_discovery(),
+        relay_only: false,
     })
     .await
     .expect("host restart join");
@@ -1681,6 +1684,7 @@ async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
         secret_key: None,
         peers: riftpipe_core::reconnect::PeerBook::new(topic),
         discovery: cfg.clone(),
+        relay_only: false,
     })
     .await
     .expect("host join");
@@ -1699,6 +1703,7 @@ async fn mesh_rendezvous_joiner_finds_host_without_bootstrap() {
         secret_key: None,
         peers: riftpipe_core::reconnect::PeerBook::new(topic),
         discovery: cfg,
+        relay_only: false,
     })
     .await
     .expect("joiner join");
@@ -1737,6 +1742,7 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
         secret_key: None,
         peers: riftpipe_core::reconnect::PeerBook::new(topic),
         discovery: cfg.clone(),
+        relay_only: false,
     })
     .await
     .expect("host join");
@@ -1759,6 +1765,7 @@ async fn mesh_rendezvous_finds_a_peer_when_the_ticket_host_is_gone() {
         secret_key: None,
         peers: load_peer_book(&dj1, topic),
         discovery: cfg.clone(),
+        relay_only: false,
     })
     .await
     .expect("j1 join");
