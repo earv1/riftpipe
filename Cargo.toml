@@ -7,6 +7,7 @@ description = "A Unix-like terminal construct for live, peer-to-peer collaborati
 
 [dependencies]
 async-trait = "0.1.89"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 blake3 = "1.8.5"
 bytes = "1.12.0"
 chacha20poly1305 = "0.11"
@@ -35,7 +36,7 @@ serde_json = "1.0.150"
 sha2 = "0.11"
 similar = "3.1.1"
 tiny_http = "0.12.0"
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-util", "rt", "signal", "sync", "time"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-util", "net", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 toml = "1.2"
 # Parsing --pkarr-relay URLs for net::rendezvous.

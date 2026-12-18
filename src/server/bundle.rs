@@ -599,7 +599,7 @@ fn union_announces(base: &[EpochAnnounce], extra: &[EpochAnnounce]) -> Vec<Epoch
     out
 }
 
-fn verify_trust_log(
+pub(crate) fn verify_trust_log(
     board: &BoardSecret,
     entries: &[TrustEntry],
     allow_dev_urls: bool,
@@ -925,6 +925,12 @@ impl BoardStore {
         let entry = guard.entry(*topic).or_insert((0, 0));
         entry.0 = entry.0.max(meta_gen);
         entry.1 = entry.1.max(bundle_gen);
+    }
+
+    /// Remove a board's in-process monotonic watermark after administrative unenrollment.
+    pub fn clear_watermark(&self, topic: &[u8; 32]) {
+        let mut guard = self.watermarks.lock().expect("watermark mutex");
+        guard.remove(topic);
     }
 
     /// Load and validate `meta/<topic_hex>.rpm`, checking monotonic watermarks and
