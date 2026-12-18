@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub use riftpipe_core::sync::board_meta::{fallback_slug, is_valid_slug, slugify, MAX_SLUG};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -70,7 +72,6 @@ impl std::fmt::Display for AddError {
 impl std::error::Error for AddError {}
 
 pub const LIST_FILE: &str = "boards.toml";
-pub const MAX_SLUG: usize = 40;
 
 const LIST_HEADER: &str =
     "# riftpipe board list — this device only, never synced. Managed by `riftpipe boards`.\n";
@@ -106,45 +107,6 @@ pub fn boards_root() -> PathBuf {
 
 pub fn list_path() -> PathBuf {
     config_dir().join(LIST_FILE)
-}
-
-/// ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$ and at most MAX_SLUG chars (the web app's rule).
-pub fn is_valid_slug(s: &str) -> bool {
-    if s.is_empty() || s.len() > MAX_SLUG {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
-        return false;
-    }
-    bytes.iter().all(|&b| is_alnum(b) || b == b'-')
-}
-
-/// ASCII-lowercase; every run of non-[a-z0-9] chars → one '-'; trim '-'; cut to MAX_SLUG; trim '-'.
-pub fn slugify(name: &str) -> String {
-    let mut out = String::with_capacity(name.len().min(MAX_SLUG));
-    let mut prev_dash = true; // suppresses leading dashes
-    for b in name.to_ascii_lowercase().bytes() {
-        if b.is_ascii_lowercase() || b.is_ascii_digit() {
-            out.push(b as char);
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    let cut = &trimmed[..trimmed.len().min(MAX_SLUG)];
-    cut.trim_matches('-').to_string()
-}
-
-/// The default slug for a link that carries none: `board-<first 8 hex chars of topic>`.
-pub fn fallback_slug(topic: &[u8; 32]) -> String {
-    format!(
-        "board-{:02x}{:02x}{:02x}{:02x}",
-        topic[0], topic[1], topic[2], topic[3]
-    )
 }
 
 /// A `<dir|slug>` argument: an existing directory as given; else the dir of the list entry `slug`;
@@ -436,25 +398,6 @@ mod tests {
         assert!(list.get("alpha").is_some());
         assert_eq!(list.remove("alpha").unwrap().slug, "alpha");
         assert!(list.get("alpha").is_none());
-    }
-
-    #[test]
-    fn slug_helpers() {
-        assert_eq!(slugify("Client X!"), "client-x");
-        assert_eq!(slugify("---"), "");
-        assert_eq!(slugify(&format!("{}--b", "a".repeat(39))), "a".repeat(39));
-
-        assert!(is_valid_slug("a"));
-        assert!(is_valid_slug("client-x"));
-        assert!(is_valid_slug(&"a".repeat(40)));
-        assert!(!is_valid_slug(""));
-        assert!(!is_valid_slug("-a"));
-        assert!(!is_valid_slug("a-"));
-        assert!(!is_valid_slug("A"));
-        assert!(!is_valid_slug("a_b"));
-        assert!(!is_valid_slug(&"a".repeat(41)));
-
-        assert_eq!(fallback_slug(&[0xab; 32]), "board-abababab");
     }
 
     #[test]

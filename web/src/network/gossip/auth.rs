@@ -116,6 +116,10 @@ impl Auth {
         self.session.trust()
     }
 
+    pub(super) fn session(&self) -> &AuthSession {
+        &self.session
+    }
+
     #[cfg(test)]
     pub(super) fn entries(&self) -> &[TrustEntry] {
         self.session.trust_entries()
@@ -425,13 +429,6 @@ impl Auth {
         }
     }
 
-    /// Our signed join request while we're approved but can't read or write yet (a
-    /// gated mode, not holding the latest epoch key) — broadcast to the whole swarm
-    /// so an Admin (maybe not a direct neighbor) learns our encryption key and wraps us in.
-    pub(super) fn read_request(&self) -> Option<MeshMsg> {
-        self.session.read_request()
-    }
-
     /// Pending asks awaiting our approval (only meaningful when we can grant).
     pub(super) fn pending(&self) -> Vec<&JoinRequest> {
         self.session.pending_requests().iter().map(|p| &p.request).collect()
@@ -446,6 +443,7 @@ impl Auth {
     /// entry, then every accepted epoch announce (trust first, so their signers
     /// are known Admins), plus our own outstanding ask so a late-arriving owner
     /// sees it.
+    #[cfg(test)]
     pub(super) fn catchup(&self) -> Vec<MeshMsg> {
         self.session.auth_catchup(true)
     }

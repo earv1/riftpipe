@@ -7,7 +7,8 @@ description = "Wasm-compatible core of riftpipe: the eg-walker text CRDT, image 
 
 [features]
 default = []
-# Pure-Rust TOML manifest parsing (`file_types::manifest::Manifest::parse`).
+# Pure-Rust TOML manifest parsing (`file_types::manifest::Manifest::parse`) and
+# `riftpipe-board.toml` render/parse (`sync::board_meta`).
 # Off by default so `riftpipe-web` doesn't compile `toml` into the wasm bundle
 # until needed; native `riftpipe` enables it.
 manifest = ["dep:toml"]
@@ -42,8 +43,8 @@ sha2 = { version = "0.11", default-features = false }
 data-encoding = "2"
 # Image tile merge (`image`): pure-Rust PNG codec, wasm-clean.
 png = "0.18"
-# Optional TOML parser for `file_types::manifest::Manifest::parse` (`manifest` feature).
-toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"], optional = true }
+# Optional TOML parser/writer for `file_types::manifest` and `sync::board_meta` (`manifest` feature).
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "display", "serde"], optional = true }
 
 # On wasm32, diamond-types' transitive `getrandom` (0.2) needs a browser entropy
 # source — enable its `js` backend. Native targets are unaffected.

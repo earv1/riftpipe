@@ -210,6 +210,20 @@ impl TreePeer {
         self.syncer.generation()
     }
 
+    /// Shared core auth state machine (for `riftpipe_core::sync::session` catch-up helpers).
+    pub(crate) fn auth_session(&self) -> &AuthSession {
+        &self.auth
+    }
+
+    /// Shared core tree syncer (for `riftpipe_core::sync::session` catch-up helpers).
+    pub(crate) fn syncer(&self) -> &Syncer {
+        &self.syncer
+    }
+
+    /// Whether `path` is currently held back from publication by text recovery.
+    pub(crate) fn blocks_path(&self, path: &str) -> bool {
+        self.text.blocks(path)
+    }
     /// Where this tree's durable records live under `dir`.
     pub(super) fn records_dir(&self, dir: &Path) -> PathBuf {
         match self.auth.topic() {

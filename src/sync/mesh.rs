@@ -46,7 +46,7 @@
 //! outbound drain task. The push-decision and persist logic are the shared
 //! `TreePeer` methods, so link-sync and mesh-sync can't drift.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,12 +59,13 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 use url::Url;
 
-use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
+use riftpipe_core::sync::antientropy::AE_TICK_MS;
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
 use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
 use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
-use riftpipe_core::network::reconnect::{link_state, rejoin_targets, LinkState, PeerBook, Rejoin, REJOIN_LONELY_HOST_MAX_MS};
-use riftpipe_core::sync::{MeshAssembler, MeshMsg, PeerVersion, VersionMonitor, PROTOCOL_VERSION};
+use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
+use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
+use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::net::rendezvous::{self, DiscoveryConfig, Rendezvous};
@@ -100,7 +101,7 @@ pub fn decode_ticket(s: &str) -> Option<DecodedMeshTicket> {
 
 /// A short, loggable name for the board: the first 4 bytes of its topic as hex.
 pub fn board_fingerprint(board: &BoardSecret) -> String {
-    board.topic()[..4].iter().map(|b| format!("{b:02x}")).collect()
+    riftpipe_core::sync::board_meta::topic_fingerprint(&board.topic())
 }
 
 /// `<dir>/.riftpipe-host`: line 1 = iroh secret key hex, line 2 = board secret hex, optional
@@ -1084,11 +1085,19 @@ where
     }))
 }
 
-/// The rejoin schedule for a session: a joiner re-dials its host (bootstrap) every
+/// Optional reconnect backoff cap: a joiner re-dials its host (bootstrap) every
 /// ≤16 s, so a host restart is healed quickly from the joiner side; a host with nobody
 /// connected backs off to [`REJOIN_LONELY_HOST_MAX_MS`], since its joiners dial it.
-fn rejoin_policy(has_bootstrap: bool) -> Rejoin {
-    if has_bootstrap { Rejoin::new() } else { Rejoin::with_max(REJOIN_LONELY_HOST_MAX_MS) }
+fn rejoin_max_ms(has_bootstrap: bool) -> Option<u64> {
+    (!has_bootstrap).then_some(REJOIN_LONELY_HOST_MAX_MS)
+}
+
+#[cfg(test)]
+fn rejoin_policy(has_bootstrap: bool) -> riftpipe_core::network::reconnect::Rejoin {
+    match rejoin_max_ms(has_bootstrap) {
+        Some(max) => riftpipe_core::network::reconnect::Rejoin::with_max(max),
+        None => riftpipe_core::network::reconnect::Rejoin::new(),
+    }
 }
 
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
@@ -1111,7 +1120,7 @@ pub async fn run(
         my_id,
         bootstrap,
         cipher,
-        peers: mut book,
+        peers: book,
         binding,
         blackout,
         rendezvous,
@@ -1126,10 +1135,6 @@ pub async fn run(
     peer.set_board(binding);
     peer.recover_auth(dir)?;
     let my_id_bytes = *my_id.as_bytes();
-    // The gossiped routing map `id -> [neighbors]` (kept for parity with the
-    // browser's debug map; phase 2 will surface it). Our own entry is sourced
-    // from `receiver.neighbors()` — the library's authoritative set.
-    let mut routing: BTreeMap<[u8; 32], Vec<[u8; 32]>> = BTreeMap::new();
 
     let mut rescan = interval(Duration::from_secs(2));
     rescan.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1178,42 +1183,34 @@ pub async fn run(
     sync.set_blocked(peer.write_block());
     sync.save();
 
-    // Backoff re-dial of the bootstrap + remembered peers on total neighbor
-    // loss, and the `[mesh] status=...` breadcrumb the npm wrapper/CLI prints.
-    let mut rejoin = rejoin_policy(bootstrap.is_some());
+    // Sans-I/O gossip session state machine: owns Rejoin, PeerBook, AntiEntropy,
+    // MeshAssembler, VersionMonitor, AuthCompleteAnswers, and routing/neighbor sets.
     let peer_max_age = peer_max_age_s();
-    let mut ever = false;
-    let mut last_status: Option<(LinkState, usize)> = None;
+    let t0 = std::time::Instant::now();
+    let clock_ms = move || t0.elapsed().as_millis() as u64;
+    let mut session = MeshSession::new(
+        MeshSessionConfig {
+            my_id: my_id_bytes,
+            bootstrap: bootstrap.map(|b| *b.as_bytes()),
+            seed: rand::random::<u64>(),
+            now_ms: clock_ms(),
+            online: true,
+            rejoin_max_ms: rejoin_max_ms(bootstrap.is_some()),
+        },
+        book,
+    );
+    let (init_state, init_peers) = session.status();
+    eprintln!("[mesh] status={} peers={init_peers}", init_state.as_str());
+
     let mut rejoin_tick = interval(Duration::from_secs(1));
     rejoin_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    fn report_status(last: &mut Option<(LinkState, usize)>, n: usize, ever: bool) {
-        let s = link_state(n, ever, true);
-        if *last != Some((s, n)) {
-            eprintln!("[mesh] status={} peers={n}", s.as_str());
-            *last = Some((s, n));
-        }
-    }
-    rejoin.on_neighbors(0, now_ms());
-    report_status(&mut last_status, 0, false);
-
-    // Reassembles incoming chunk frames into whole messages.
-    let mut assembler = MeshAssembler::new();
-
-    // Anti-entropy: when to send our `Hello` digest to direct neighbors (see
-    // `core::antientropy`). Losses we can see (gossip `Lagged`, an evicted
-    // partial message, a shed queued message) force a round.
-    let ae_t0 = std::time::Instant::now();
-    let ae_now = move || ae_t0.elapsed().as_millis() as u64;
-    let mut ae = AntiEntropy::new(ae_now(), rand::random::<u64>());
     let mut ae_tick = interval(Duration::from_millis(AE_TICK_MS));
     ae_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let (mut seen_evictions, mut seen_shed) = (0u64, 0u64);
-    let mut last_lag_log: Option<std::time::Instant> = None;
-    let mut auth_complete_answers = riftpipe_core::sync::AuthCompleteAnswers::default();
-    // Flags peers whose announced protocol version differs (or who never
-    // announce — pre-versioning peers). One stable stderr line per peer, so
-    // scripts (and the npm wrapper) can parse it.
-    let mut versions = VersionMonitor::new();
+    // A quiet mesh may only ever see ONE presence from a pre-versioning peer —
+    // this tick fires the grace-expiry path.
+    let mut version_tick = interval(Duration::from_secs(5));
+    version_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
     fn report_mismatch(p: &PeerVersion) {
         let hex: String = p.id.iter().map(|b| format!("{b:02x}")).collect();
         eprintln!(
@@ -1222,16 +1219,6 @@ pub async fn run(
             p.proto,
         );
     }
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-    // A quiet mesh may only ever see ONE presence from a pre-versioning peer —
-    // this tick fires the grace-expiry path.
-    let mut version_tick = interval(Duration::from_secs(5));
-    version_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // Live admin commands (`riftpipe revoke|grant <dir> <id>`), polled from the
     // control dotfile once a second.
@@ -1267,9 +1254,9 @@ pub async fn run(
             _ = &mut shutdown => {
                 eprintln!("[mesh] shutting down");
                 let seen_now = crate::sync::control::unix_now_secs();
-                let touched = receiver.neighbors().fold(false, |t, n| book.touch(*n.as_bytes(), seen_now) | t);
-                if touched {
-                    save_peer_book(dir, &book);
+                let list: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                if session.touch_neighbors(&list, seen_now) {
+                    save_peer_book(dir, session.book());
                 }
                 if !out.flush(SHUTDOWN_FLUSH).await {
                     eprintln!("[mesh] shutdown: queued messages not all sent within {SHUTDOWN_FLUSH:?}");
@@ -1329,8 +1316,10 @@ pub async fn run(
             }
             // Grace expiry for announcement-less (pre-versioning) peers.
             _ = version_tick.tick() => {
-                for p in versions.tick(now_ms()) {
-                    report_mismatch(&p);
+                for eff in session.handle(MeshInput::VersionTick { now_ms: clock_ms() }) {
+                    if let MeshEffect::ProtocolMismatch(p) = eff {
+                        report_mismatch(&p);
+                    }
                 }
             }
             // A keyless restricted peer re-announces so an Admin who comes online
@@ -1397,55 +1386,60 @@ pub async fn run(
                 sync.set_blocked(peer.write_block());
                 sync.save();
             }
-            // Total neighbor loss: re-dial the bootstrap + remembered peers with
-            // backoff. iroh-gossip's own maintenance pass also re-Joins a topic's
-            // last ≤8 join contacts about once a minute, but it can't learn ids from
-            // the book after a restart. `on_online` isn't wired here — there's no
-            // native "online" event, so the tick alone drives it.
+            // Total neighbor loss: re-dial the bootstrap + remembered peers with backoff.
             _ = rejoin_tick.tick() => {
-                let now = now_ms();
-                if rejoin.due(now) {
-                    prune_peer_book(dir, &mut book, crate::sync::control::unix_now_secs(), peer_max_age);
-                    if let Some(r) = &rendezvous {
-                        r.want_peers();
-                    }
-                    seed_lookup(&lookup, &book, my_id_bytes, relay_only, &allowed_relays);
-                    let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
-                        .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
-                    if !targets.is_empty() {
-                        let next_s = rejoin.next_at().map_or(0, |t| t.saturating_sub(now) / 1000);
-                        eprintln!("[mesh] no neighbors — re-joining {} peer(s); next try in {next_s}s", targets.len());
-                        if let Err(e) = sender.join_peers(targets).await {
-                            eprintln!("[mesh] re-join failed: {e}");
+                let now = clock_ms();
+                for eff in session.handle(MeshInput::RejoinTick {
+                    now_ms: now,
+                    unix_now_secs: crate::sync::control::unix_now_secs(),
+                    peer_max_age_secs: peer_max_age,
+                }) {
+                    match eff {
+                        MeshEffect::PersistPeerBook => save_peer_book(dir, session.book()),
+                        MeshEffect::Rejoin { targets, next_at_ms } => {
+                            if let Some(r) = &rendezvous {
+                                r.want_peers();
+                            }
+                            seed_lookup(&lookup, session.book(), my_id_bytes, relay_only, &allowed_relays);
+                            let targets: Vec<EndpointId> = targets
+                                .iter()
+                                .filter_map(|b| EndpointId::from_bytes(b).ok())
+                                .collect();
+                            if !targets.is_empty() {
+                                let next_s = next_at_ms.map_or(0, |t| t.saturating_sub(now) / 1000);
+                                eprintln!("[mesh] no neighbors — re-joining {} peer(s); next try in {next_s}s", targets.len());
+                                if let Err(e) = sender.join_peers(targets).await {
+                                    eprintln!("[mesh] re-join failed: {e}");
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
-            // Anti-entropy: note losses, then maybe send our Hello digest to
-            // direct neighbors (they reply with what we lack, or pull back).
+            // Anti-entropy: note losses, then maybe send our Hello digest to direct neighbors.
             _ = ae_tick.tick() => {
-                let now = ae_now();
-                let ev = assembler.evictions();
-                if ev != seen_evictions {
-                    eprintln!("[mesh] dropped {} partial message(s) — anti-entropy will repair", ev - seen_evictions);
-                    seen_evictions = ev;
-                    ae.on_loss(now);
-                }
                 let shed = out.q.lock().unwrap().shed();
-                if shed != seen_shed {
-                    eprintln!(
-                        "[mesh] outbound queue over budget — shed {} message(s); anti-entropy will repair",
-                        shed - seen_shed
-                    );
-                    seen_shed = shed;
-                    ae.on_loss(now);
-                }
                 let neighbors: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
-                // Neighbors-only, or swarm-wide once a neighbor stayed silent (see
-                // `AE_ESCALATE_AFTER`).
-                if let Some(scope) = ae.poll(now, peer.generation(), &neighbors) {
-                    if let Some(mm) = peer.sign_mesh(peer.hello()) {
-                        out.push(scope, None, &mm);
+                for eff in session.handle(MeshInput::AeTick {
+                    now_ms: clock_ms(),
+                    generation: peer.generation(),
+                    neighbors,
+                    external_shed: Some(shed),
+                }) {
+                    match eff {
+                        MeshEffect::LogAssemblerEvicted { count } => {
+                            eprintln!("[mesh] dropped {count} partial message(s) — anti-entropy will repair");
+                        }
+                        MeshEffect::LogOutboundShed { count } => {
+                            eprintln!("[mesh] outbound queue over budget — shed {count} message(s); anti-entropy will repair");
+                        }
+                        MeshEffect::PublishHello { scope } => {
+                            if let Some(mm) = peer.sign_mesh(peer.hello()) {
+                                out.push(scope, None, &mm);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1464,133 +1458,128 @@ pub async fn run(
                             continue;
                         }
                         let from = *m.delivered_from.as_bytes();
-                        // Open the sealed frame (an outsider's or a corrupt frame
-                        // won't decrypt — drop it). Then plain frames pass through
-                        // and chunk frames buffer until whole.
                         let Some(plain) = cipher.open(&m.content) else { continue };
-                        let Some(gm) = assembler.feed(&plain) else { continue };
-                        match gm {
-                            MeshMsg::Presence { id, neighbors } => {
-                                if id != my_id_bytes {
-                                    if let Some(p) = versions.on_presence(id, now_ms()) {
-                                        report_mismatch(&p);
-                                    }
-                                    if book.note_at(id, my_id_bytes, crate::sync::control::unix_now_secs()) {
-                                        save_peer_book(dir, &book);
-                                        rejoin.on_book_change(now_ms());
-                                    }
-                                }
-                                routing.insert(id, neighbors);
-                            }
-                            MeshMsg::Version { id, proto } => {
-                                if id != my_id_bytes {
-                                    if let Some(p) = versions.on_version(id, proto) {
-                                        report_mismatch(&p);
-                                    }
-                                }
-                            }
-                            // feed() never yields a Chunk (it refuses nesting).
-                            MeshMsg::Chunk { .. } => {}
-                            // Only a link-joined browser acts on it (its claim wait).
-                            MeshMsg::AuthComplete { .. } => {}
-                            // ClaimDelegation broadcasts are acted on by link-joined browsers; native joiners ignore them.
-                            MeshMsg::ClaimDelegation(_) => {}
-                            // A waiting browser lost our AuthComplete: say it again, as to a new neighbor.
-                            MeshMsg::AuthCompleteRequest => {
-                                if m.scope.is_direct() && auth_complete_answers.due(from, now_ms()) {
+                        let can_answer = bootstrap.is_none()
+                            && !peer.auth_recovery_blocked()
+                            && peer.is_auth_caught_up();
+                        let effects = session.handle(MeshInput::Frame {
+                            from,
+                            direct: m.scope.is_direct(),
+                            plain,
+                            now_ms: clock_ms(),
+                            unix_now_secs: crate::sync::control::unix_now_secs(),
+                            can_answer_auth_complete: can_answer,
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::ProtocolMismatch(p) => report_mismatch(&p),
+                                MeshEffect::PersistPeerBook => save_peer_book(dir, session.book()),
+                                MeshEffect::AnswerAuthComplete { .. } => {
                                     for (scope, key, msg) in auth_complete_answer(peer, my_id_bytes, bootstrap.is_none()) {
                                         out.push(scope, key, &msg);
                                     }
                                 }
-                            }
-                            // Sync / SignedSync / Trust / Request / Epoch / Sealed —
-                            // auth-aware apply (`authorize_and_apply` opens sealed
-                            // content, enforces signing, verifies, persists, prints
-                            // SYNCED:{path}, and runs epoch housekeeping). Replies
-                            // come back already wrapped for the wire.
-                            other => {
-                                let auth_msg =
-                                    matches!(other, MeshMsg::Trust(_) | MeshMsg::Request(_) | MeshMsg::Epoch(_));
-                                let ob = peer.authorize_and_apply(other, dir);
-                                // A trust/request/epoch change shows in
-                                // `.riftpipe-auth.json` right away (no-op when the
-                                // snapshot didn't change), not on the next tick.
-                                if auth_msg {
-                                    sync_state(peer, dir, &mut last_state);
-                                    sync.set_blocked(peer.write_block());
-                                    sync.save();
+                                MeshEffect::DeliverMessage { from, direct, msg, .. } => {
+                                    let auth_msg = matches!(
+                                        msg,
+                                        MeshMsg::Trust(_) | MeshMsg::Request(_) | MeshMsg::Epoch(_)
+                                    );
+                                    let ob = peer.authorize_and_apply(msg, dir);
+                                    if auth_msg {
+                                        sync_state(peer, dir, &mut last_state);
+                                        sync.set_blocked(peer.write_block());
+                                        sync.save();
+                                    }
+                                    if peer.founder().is_some() {
+                                        active_delegation = None;
+                                    }
+                                    if let (Some(cmp), true) = (ob.hello, direct) {
+                                        let _ = session.handle(MeshInput::HelloObserved {
+                                            from,
+                                            cmp,
+                                            now_ms: clock_ms(),
+                                        });
+                                    }
+                                    for (key, r) in ob.keyed_swarm() {
+                                        out.push(Scope::Swarm, key, &r);
+                                    }
                                 }
-                                if peer.founder().is_some() {
-                                    active_delegation = None;
-                                }
-                                // Only a Hello straight from its sender says how that
-                                // neighbor compares to us: a relayed (swarm) one names
-                                // the relayer in `delivered_from`.
-                                if let (Some(c), true) = (ob.hello, m.scope.is_direct()) {
-                                    ae.on_hello(ae_now(), from, c);
-                                }
-                                for (key, r) in ob.keyed_swarm() {
-                                    out.push(Scope::Swarm, key, &r);
-                                }
+                                _ => {}
                             }
                         }
                     }
                     Event::NeighborUp(id) => {
                         eprintln!("[mesh] neighbor up: {id}");
-                        for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, bootstrap.is_none()) {
-                            out.push(scope, key, &m);
-                        }
-                        if peer.founder().is_some() {
-                            active_delegation = None;
-                        } else if bootstrap.is_none() {
-                            if let Some((d, since)) = &active_delegation {
-                                if since.elapsed() < Duration::from_secs(86_400) {
-                                    out.push(Scope::Swarm, None, &MeshMsg::ClaimDelegation(d.clone()));
-                                }
-                            }
-                        }
-                        ae.on_neighbor_up(ae_now(), *id.as_bytes());
                         let list: Vec<[u8; 32]> =
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
-                        routing.insert(my_id_bytes, list.clone());
-                        out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
-                        let noted = book.note_at(*id.as_bytes(), my_id_bytes, crate::sync::control::unix_now_secs());
-                        if note_addr(&endpoint, &mut book, id).await || noted {
-                            save_peer_book(dir, &book);
+                        let mut book_dirty = false;
+                        for eff in session.handle(MeshInput::NeighborUp {
+                            peer: *id.as_bytes(),
+                            neighbors: list,
+                            now_ms: clock_ms(),
+                            unix_now_secs: crate::sync::control::unix_now_secs(),
+                        }) {
+                            match eff {
+                                MeshEffect::PublishNeighborCatchup { .. } => {
+                                    for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, bootstrap.is_none()) {
+                                        out.push(scope, key, &m);
+                                    }
+                                    if peer.founder().is_some() {
+                                        active_delegation = None;
+                                    } else if bootstrap.is_none() {
+                                        if let Some((d, since)) = &active_delegation {
+                                            if since.elapsed() < Duration::from_secs(86_400) {
+                                                out.push(Scope::Swarm, None, &MeshMsg::ClaimDelegation(d.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                                MeshEffect::Send { scope, key, msg } => out.push(scope, key, &msg),
+                                MeshEffect::PersistPeerBook => book_dirty = true,
+                                MeshEffect::LinkStatusChanged { state, peers } => {
+                                    eprintln!("[mesh] status={} peers={peers}", state.as_str());
+                                }
+                                _ => {}
+                            }
                         }
-                        if noted {
-                            rejoin.on_book_change(now_ms());
+                        if note_addr(&endpoint, session.book_mut(), id).await || book_dirty {
+                            save_peer_book(dir, session.book());
                         }
-                        ever = true;
-                        rejoin.on_neighbors(list.len(), now_ms());
-                        report_status(&mut last_status, list.len(), ever);
-                        sync.on_neighbors(list.len(), crate::sync::control::unix_now_secs());
+                        sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         sync.save();
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
-                        // Its last-seen time is now (the book prunes by it), and its address
-                        // what the connection last used.
-                        let touched = book.touch(*id.as_bytes(), crate::sync::control::unix_now_secs());
-                        if note_addr(&endpoint, &mut book, id).await || touched {
-                            save_peer_book(dir, &book);
-                        }
                         let list: Vec<[u8; 32]> =
                             receiver.neighbors().map(|n| *n.as_bytes()).collect();
-                        routing.insert(my_id_bytes, list.clone());
-                        out.swarm(&MeshMsg::Version { id: my_id_bytes, proto: PROTOCOL_VERSION });
-                        out.swarm(&MeshMsg::Presence { id: my_id_bytes, neighbors: list.clone() });
-                        rejoin.on_neighbors(list.len(), now_ms());
-                        report_status(&mut last_status, list.len(), ever);
-                        sync.on_neighbors(list.len(), crate::sync::control::unix_now_secs());
+                        let mut book_dirty = false;
+                        for eff in session.handle(MeshInput::NeighborDown {
+                            peer: *id.as_bytes(),
+                            neighbors: list,
+                            now_ms: clock_ms(),
+                            unix_now_secs: crate::sync::control::unix_now_secs(),
+                        }) {
+                            match eff {
+                                MeshEffect::Send { scope, key, msg } => out.push(scope, key, &msg),
+                                MeshEffect::PersistPeerBook => book_dirty = true,
+                                MeshEffect::LinkStatusChanged { state, peers } => {
+                                    eprintln!("[mesh] status={} peers={peers}", state.as_str());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if note_addr(&endpoint, session.book_mut(), id).await || book_dirty {
+                            save_peer_book(dir, session.book());
+                        }
+                        sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         sync.save();
                     }
                     Event::Lagged => {
-                        if last_lag_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
-                            eprintln!("[mesh] receiver lagged — gossip dropped messages; anti-entropy will repair");
-                            last_lag_log = Some(std::time::Instant::now());
+                        for eff in session.handle(MeshInput::Lagged { now_ms: clock_ms() }) {
+                            if matches!(eff, MeshEffect::LogLagged) {
+                                eprintln!("[mesh] receiver lagged — gossip dropped messages; anti-entropy will repair");
+                            }
                         }
-                        ae.on_loss(ae_now());
                     }
                     // `Event` is non_exhaustive; a future variant carries nothing we act on.
                     _ => {}
@@ -1600,62 +1589,45 @@ pub async fn run(
     }
 }
 
-/// What we send when a neighbor comes up, in send order, each with its scope and
-/// outbound-queue coalescing key:
-/// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
-///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
-///   peer";
-/// - the trust log and epoch announces (swarm on a claimed board, any access mode),
-///   then our whole tree (neighbors): gossip is ephemeral, so a new
-///   neighbor learns the authorized set, the access setting, any wrapped keys and the
-///   content from us. A lost content catch-up is repaired by the Hello below and by
-///   anti-entropy; nothing repairs lost auth state on its own (an Admin's `AuthResend`
-///   only answers a member that keeps asking), so on a claimed board it goes
-///   swarm-wide like the Hello (an open board has no trust entries);
-/// - when this session `hosts` the board (`share`, not `join`) and its auth log went out
-///   (not held by an unfinished revoke): `AuthComplete` (swarm), telling a link-joined
-///   browser it may count our `Hello` before it claims;
-/// - our read request while restricted and keyless (swarm): the Admin who can wrap
-///   us may not be a direct neighbor;
-/// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
-///   made while we were down. iroh-gossip emits NeighborUp only on the side that
-///   sees a new active peer, and a neighbors-only Hello reaches only
-///   plumtree-eager peers: after a restart both ends of an edge can hold each
-///   other lazy, and the Hello would never arrive (see
-///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
+/// What we send when a neighbor comes up, in send order (delegates to
+/// [`core_session::neighbor_up_catchup`]).
 pub(crate) fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
-    out.extend(auth_catchup(peer, my_id, hosts));
-    out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
-    out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
-    for msg in peer.full_state() {
-        let key = coalesce_key(&msg);
-        out.extend(peer.sign_mesh(msg).map(|m| (Scope::Neighbors, key, m)));
-    }
-    out
+    core_session::neighbor_up_catchup(
+        peer.auth_session(),
+        peer.syncer(),
+        my_id,
+        false,
+        hosts && peer.is_auth_caught_up(),
+        peer.auth_recovery_blocked(),
+        true,
+        |path| peer.blocks_path(path),
+    )
 }
 
 /// The trust log and epoch announces (swarm on a claimed board), then, when this session
 /// `hosts` the board and its auth log went out, `AuthComplete` (swarm).
 pub(crate) fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
-    let mut out: Vec<_> = peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)).collect();
-    if hosts && !peer.auth_recovery_blocked() && peer.is_auth_caught_up() {
-        out.push((Scope::Swarm, None, MeshMsg::AuthComplete { id: my_id, founder: peer.founder() }));
-    }
-    out
+    core_session::auth_catchup(
+        peer.auth_session(),
+        my_id,
+        false,
+        hosts && peer.is_auth_caught_up(),
+        peer.auth_recovery_blocked(),
+    )
 }
 
 /// Our answer to a neighbor's `MeshMsg::AuthCompleteRequest`: the auth catch-up with
-/// `AuthComplete`, then a `Hello` (swarm), in `neighbor_up_catchup`'s order. Nothing when
-/// we wouldn't send `AuthComplete` (a `join` session, or an unfinished revoke).
+/// `AuthComplete`, then a `Hello` (swarm), in `neighbor_up_catchup`'s order.
 pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    if !hosts || peer.auth_recovery_blocked() || !peer.is_auth_caught_up() {
-        return Vec::new();
-    }
-    let mut out = auth_catchup(peer, my_id, hosts);
-    out.extend(peer.sign_mesh(peer.hello()).map(|h| (Scope::Swarm, None, h)));
-    out
+    core_session::auth_complete_answer(
+        peer.auth_session(),
+        peer.syncer(),
+        my_id,
+        false,
+        hosts && peer.is_auth_caught_up(),
+        peer.auth_recovery_blocked(),
+        |path| peer.blocks_path(path),
+    )
 }
 
 #[cfg(test)]
@@ -2177,7 +2149,7 @@ mod tests {
     /// host with nobody connected backs off to 5 min.
     #[test]
     fn rejoin_policy_backs_off_only_a_lonely_host() {
-        let gaps = |mut r: Rejoin| {
+        let gaps = |mut r: riftpipe_core::network::reconnect::Rejoin| {
             r.on_neighbors(0, 0);
             let mut last = 0;
             let mut max_gap = 0;

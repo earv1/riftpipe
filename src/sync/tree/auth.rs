@@ -359,6 +359,7 @@ impl TreePeer {
     /// The auth state to catch a new neighbor up (gossip is ephemeral, so a late
     /// joiner must be re-sent it): every trust entry, then every accepted epoch
     /// announce — trust first, so the announces' signers are known Admins.
+    #[cfg(test)]
     pub(crate) fn auth_catchup(&self) -> Vec<MeshMsg> {
         if self.recovery_auth_blocked {
             return Vec::new();

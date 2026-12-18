@@ -143,14 +143,18 @@ impl MeshText {
     /// Hello, as in our catch-up for a new neighbor. Nothing unless we would send `AuthComplete` (we
     /// hold the board's full auth log, and the genesis if the board is known to be claimed).
     fn answer_auth_complete_request(&self, blocked: &impl Fn(&str) -> bool) {
-        let answer = auth_catchup(&self.au.borrow(), self.my_id, self.holds_full_auth_log());
-        if !answer.iter().any(|(_, m)| matches!(m, MeshMsg::AuthComplete { .. })) {
-            return;
+        let answer = riftpipe_core::sync::session::auth_complete_answer(
+            self.au.borrow().session(),
+            &self.sy.borrow(),
+            self.my_id,
+            true,
+            self.holds_full_auth_log(),
+            false,
+            blocked,
+        );
+        for (scope, key, message) in answer {
+            self.out.push(scope, key, &message);
         }
-        for (scope, message) in answer {
-            self.out.push(scope, None, &message);
-        }
-        self.sign(Scope::Swarm, self.sy.borrow().hello(), blocked);
     }
 
     /// The founder our trust log names (`None`: no genesis applied yet).
