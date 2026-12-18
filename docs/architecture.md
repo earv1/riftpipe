@@ -277,7 +277,7 @@ days. The native book also keeps each direct neighbor's last-known address (rela
 + up to 3 IPs) and seeds the endpoint's address lookup from it on start and on
 each re-dial: a restarted host binds a new port, so its joiners' memory of it is
 stale, but it reaches them at their remembered addresses without n0 DNS. Policy (backoff, peer book, link state) lives in `core::reconnect`;
-both drivers (`src/sync/mesh.rs`, `web/src/gossip.rs`) apply it.
+both drivers (`src/sync/mesh.rs`, `web/src/network/gossip/mod.rs`) apply it.
 
 **Anti-entropy.** Between reconnects, any broadcast gossip drops is repaired
 by periodic `Hello`s to direct neighbors (`core::antientropy`: jittered, 2 s
@@ -318,7 +318,7 @@ How a peer finds the board's other peers, beyond the ticket's host address and
 gossip's own address exchange inside a swarm: `connect --discovery n0|dht|both`
 (browser `setDiscovery`). Record format, crypto and pacing live in
 `core::rendezvous`; the drivers are `src/net/rendezvous.rs` (native, + the
-BitTorrent-DHT backend in `src/net/dht.rs`) and `web/src/rendezvous.rs`.
+BitTorrent-DHT backend in `src/net/dht.rs`) and `web/src/network/rendezvous.rs`.
 
 | Mode | Endpoint | n0 DNS | Board record |
 |---|---|---|---|
@@ -365,7 +365,7 @@ Each board is its own riftpipe tree (with `riftpipe-board.toml` holding the
 synced name at the root). Every device keeps a local, never-synced board list
 and a key store that seals board and device secrets at rest:
 
-- **Browser:** `riftpipe-secrets` (IndexedDB, `web/src/secrets.rs`) encrypts the
+- **Browser:** `riftpipe-secrets` (IndexedDB, `web/src/security/secrets.rs`) encrypts the
   board list and device/iroh/board secrets under a non-extractable WebCrypto
   AES-GCM key; OPFS holds each board under `.boards/<topic>/`. One tab runs one
   live gossip session at a time (the switcher reconnects); the All view reads
@@ -418,9 +418,9 @@ deployed peers (old peers skip unknown variants; guarded by `wire_compat`
 tests in `core::sync`).
 
 Since the protocol + security series (`docs/planned/roadmap.md` §Security):
-the browser bundle is a generic **file library** (`web/src/file.rs`:
+the browser bundle is a generic **file library** (`web/src/storage/file.rs`:
 `readFile`/`writeFile`/`listDir`, per-path `riftpipe:file-changed` events)
-plus a synced per-device **event log** (`web/src/events.rs`: `logEvent`/
+plus a synced per-device **event log** (`web/src/storage/events.rs`: `logEvent`/
 `readEvents`, `events/<device-id>.jsonl`, `riftpipe:event`); `kanban-wasm`
 carries no Rust of its own. Mesh frames are AEAD-sealed under the ticket
 secret (with `t2.` creator-bound tickets deriving separate `v2` topic/AEAD/rendezvous

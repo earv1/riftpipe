@@ -885,7 +885,7 @@ impl RecoveryLock {
     }
 }
 
-use crate::opfs;
+use crate::storage::opfs;
 use riftpipe_core::{
     security::crypto::generate_secret,
     sync::recovery::{
@@ -1865,7 +1865,7 @@ where
     F1: Future<Output = ()>,
     F2: Future<Output = ()>,
 {
-    let device = crate::tree_sync::load_or_create_device().id();
+    let device = crate::sync::tree_sync::load_or_create_device().id();
     let mut saw_in_flight = false;
     if let Ok(ref l) = locks {
         let t = crate::perf::start();
@@ -2115,7 +2115,7 @@ fn fail_next_write(_topic: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opfs;
+    use crate::storage::opfs;
     use riftpipe_core::{
         security::crypto::generate_secret,
         security::identity::{DeviceKey, TrustLog},
@@ -3062,7 +3062,7 @@ mod tests {
         use riftpipe_core::security::provenance::device_agent;
 
         let topic = generate_secret();
-        let key = crate::tree_sync::load_or_create_device();
+        let key = crate::sync::tree_sync::load_or_create_device();
         let device = key.id();
         let removed = DeviceKey::generate().id();
         let writer = device_agent(&device, 1);
@@ -3316,9 +3316,9 @@ mod tests {
     #[wasm_bindgen_test]
     async fn unlocked_read_falls_back_on_interleaved_plan_project_rollback_clear() {
         let topic = generate_secret();
-        let key = crate::tree_sync::load_or_create_device();
+        let key = crate::sync::tree_sync::load_or_create_device();
         let device = key.id();
-        let writer = crate::gossip::device_gossip_agent(&key);
+        let writer = crate::network::gossip::device_gossip_agent(&key);
         let before_rec = seed_clean_card(topic, device, CARD, "before\n").await;
         let initial_state = with_recovery_lock(topic, move |lock| async move {
             lock.load_or_new(device).await
@@ -3393,9 +3393,9 @@ mod tests {
     #[wasm_bindgen_test]
     async fn unlocked_read_falls_back_on_interleaved_ring_with_unchanged_token() {
         let topic = generate_secret();
-        let key = crate::tree_sync::load_or_create_device();
+        let key = crate::sync::tree_sync::load_or_create_device();
         let device = key.id();
-        let writer = crate::gossip::device_gossip_agent(&key);
+        let writer = crate::network::gossip::device_gossip_agent(&key);
         let before_rec = seed_clean_card(topic, device, CARD, "before\n").await;
         let (initial_state, saved_token) = with_recovery_lock(topic, move |lock| async move {
             Ok((lock.load_or_new(device).await?, lock.record_token().await?.unwrap()))
@@ -3468,7 +3468,7 @@ mod tests {
         use riftpipe_core::security::provenance::device_agent;
 
         let topic = generate_secret();
-        let key = crate::tree_sync::load_or_create_device();
+        let key = crate::sync::tree_sync::load_or_create_device();
         let device = key.id();
         let removed = DeviceKey::generate().id();
         let writer = device_agent(&device, 1);
@@ -3565,7 +3565,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn unlocked_read_skips_recovery_lock_when_clean_and_reuses_idb_connection() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         seed_clean_card(topic, device, CARD, "clean\n").await;
 
         let frame = Function::new_no_args(
@@ -3609,9 +3609,9 @@ mod tests {
     #[wasm_bindgen_test]
     async fn unlocked_read_accepts_unrelated_path_plan_and_falls_back_on_ring_gap() {
         let topic = generate_secret();
-        let key = crate::tree_sync::load_or_create_device();
+        let key = crate::sync::tree_sync::load_or_create_device();
         let device = key.id();
-        let writer = crate::gossip::device_gossip_agent(&key);
+        let writer = crate::network::gossip::device_gossip_agent(&key);
         seed_clean_card(topic, device, CARD, "clean\n").await;
 
         let r1_ran = Rc::new(RefCell::new(false));
@@ -3684,7 +3684,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn unlocked_read_falls_back_on_empty_file_not_readable_missing_ledger_corrupt_activity_and_alias() {
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
 
         // (a) 0-byte file falls back to lock and returns Some("").
         let t_empty = generate_secret();
@@ -3755,7 +3755,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn unlocked_read_heals_stale_in_flight_marker_after_crash() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         seed_clean_card(topic, device, CARD, "clean\n").await;
         let stale = TextActivity {
             seq: 1,
@@ -3785,9 +3785,9 @@ mod tests {
     #[wasm_bindgen_test]
     async fn writer_untracked_empty_create_and_remove_forces_lock_fallback() {
         let topic = generate_secret();
-        let key = crate::tree_sync::load_or_create_device();
+        let key = crate::sync::tree_sync::load_or_create_device();
         let device = key.id();
-        let writer = crate::gossip::device_gossip_agent(&key);
+        let writer = crate::network::gossip::device_gossip_agent(&key);
         with_recovery_lock(topic, move |lock| async move { lock.update(device, |_| Ok(())).await })
             .await
             .unwrap();
@@ -3866,7 +3866,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn writer_install_pair_text_forces_lock_fallback() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         seed_clean_card(topic, device, CARD, "before\n").await;
 
         assert_direct_writer_fallback(topic, CARD, Some("pair\n"), true, move || async move {
@@ -3887,7 +3887,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn writer_restore_quarantined_text_forces_lock_fallback() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         let q_path = "qwriter/card.md";
         opfs::set_active_board(topic);
         with_recovery_lock(topic, move |lock| async move { lock.update(device, |_| Ok(())).await })
@@ -3910,7 +3910,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn writer_adopt_legacy_root_text_forces_lock_fallback() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         let legacy_path = "lwriter/card.md";
         with_recovery_lock(topic, move |lock| async move { lock.update(device, |_| Ok(())).await })
             .await
@@ -3928,7 +3928,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn writer_drain_writes_text_forces_lock_fallback() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         seed_clean_card(topic, device, CARD, "v1\n").await;
 
         let mut s_v2 = Syncer::new("drain-v2");
@@ -3958,7 +3958,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn older_build_tab_forces_lock_for_app_reads_and_resumes_when_closed() {
         let topic = generate_secret();
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         seed_clean_card(topic, device, CARD, "clean\n").await;
 
         // (a) An iframe holding only riftpipe-late-<hex> triggers older_build_present == true.

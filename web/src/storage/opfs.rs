@@ -12,7 +12,7 @@
 
 use std::{cell::{Cell, RefCell}, collections::BTreeSet};
 
-use crate::recovery::{with_recovery_lock, SessionRebirths, TextInput, TextOutcome};
+use crate::sync::recovery::{with_recovery_lock, SessionRebirths, TextInput, TextOutcome};
 
 use riftpipe_core::sync::recovery::{valid_text_path, Lookup};
 use riftpipe_core::sync::{is_text_path, is_wal_path, DurablePath, Restored, Syncer};
@@ -56,7 +56,7 @@ pub(crate) fn set_active_board(topic: [u8; 32]) {
 
 pub(crate) fn active_board_activation() -> BoardActivation {
     ACTIVE_BOARD.with(Cell::get).unwrap_or_else(|| BoardActivation {
-        topic: crate::tree_sync::page_board_topic(),
+        topic: crate::sync::tree_sync::page_board_topic(),
         generation: 0,
     })
 }
@@ -295,7 +295,7 @@ fn lookup_result<T>(result: Result<Option<T>, JsValue>) -> Lookup<T> {
     match result {
         Ok(Some(value)) => Lookup::Found(value),
         Ok(None) => Lookup::Missing,
-        Err(error) => Lookup::Unreadable(crate::recovery::describe_error(&error)),
+        Err(error) => Lookup::Unreadable(crate::sync::recovery::describe_error(&error)),
     }
 }
 
@@ -398,7 +398,7 @@ async fn read_text_path_unmeasured(topic: &[u8; 32], path: &str) -> Lookup<Strin
 }
 
 /// The text records this tab last read or wrote, per board, as of the board's text-record token
-/// `token` (kept in the recovery store, see [`crate::recovery::bump_record_token`]). Every text-record
+/// `token` (kept in the recovery store, see [`crate::sync::recovery::bump_record_token`]). Every text-record
 /// write or removal by this build sets a fresh token before and after it, under the board's
 /// cross-tab recovery lock, so the records stay trustworthy while the token is unchanged. Older
 /// builds don't set the token: a sibling wake or the 30 s sweep forgets the records instead.
@@ -429,7 +429,7 @@ fn with_known_records<T>(topic: &[u8; 32], token: &str, f: impl FnOnce(&mut Know
 /// trusting its known records across the write even if this tab dies before it finishes. This tab
 /// keeps its own except `path`'s. A failure here fails the write.
 async fn record_write_starts(topic: &[u8; 32], path: &str) -> Result<(), JsValue> {
-    match crate::recovery::bump_record_token(topic).await {
+    match crate::sync::recovery::bump_record_token(topic).await {
         Ok(change) => {
             rekey_known_records(topic, &change, path, None);
             Ok(())
@@ -444,7 +444,7 @@ async fn record_write_starts(topic: &[u8; 32], path: &str) -> Result<(), JsValue
 /// After a text-record write or removal: another fresh token, with `written` as `path`'s known
 /// record (`None`: not known).
 async fn record_write_ends(topic: &[u8; 32], path: &str, written: Option<&DurablePath>) {
-    match crate::recovery::bump_record_token(topic).await {
+    match crate::sync::recovery::bump_record_token(topic).await {
         Ok(change) => rekey_known_records(topic, &change, path, written),
         // The token already changed before the write, so other tabs forgot theirs.
         Err(e) => {
@@ -459,7 +459,7 @@ async fn record_write_ends(topic: &[u8; 32], path: &str, written: Option<&Durabl
 /// was written since they were read, and this write touched only `path`.
 fn rekey_known_records(
     topic: &[u8; 32],
-    change: &crate::recovery::RecordTokenChange,
+    change: &crate::sync::recovery::RecordTokenChange,
     path: &str,
     written: Option<&DurablePath>,
 ) {
@@ -873,7 +873,7 @@ pub(crate) async fn prime_pair_nontext(topic: [u8; 32]) {
     let Ok(root) = board_root(&topic).await else { return };
     for (path, bytes) in tree_files(root).await {
         if active_board() != topic { break; }
-        if !is_text_path(&path) { crate::tree_sync::push(&path, &bytes); }
+        if !is_text_path(&path) { crate::sync::tree_sync::push(&path, &bytes); }
     }
 }
 
@@ -954,7 +954,7 @@ pub(crate) fn queue_merged_file(topic: [u8; 32], path: String, bytes: Vec<u8>, a
 
 /// Install a pair projection under the board operation lock.
 pub(crate) async fn install_pair_text(
-    lock: &crate::recovery::RecoveryLock,
+    lock: &crate::sync::recovery::RecoveryLock,
     topic: [u8; 32],
     change: &riftpipe_core::sync::Change,
     before: &Lookup<String>,
@@ -1009,7 +1009,7 @@ pub(crate) fn land_local_image(topic: [u8; 32], path: &str, decodable: bool, wri
     note_image_decodable(topic, path, decodable);
     if let Some(merged) = write_back {
         let p = path.to_string();
-        queue_merged_file(topic, p.clone(), merged, move || crate::tree_sync::dispatch_file_changed(&p));
+        queue_merged_file(topic, p.clone(), merged, move || crate::sync::tree_sync::dispatch_file_changed(&p));
     }
 }
 
@@ -1101,7 +1101,7 @@ async fn drain_writes() {
         if addresses_text(&path) {
             // Legacy record maintenance must not touch a mesh intent. Inbound
             // text commits in the pair or mesh receive lane, not this queue.
-            let device = crate::tree_sync::load_or_create_device().id();
+            let device = crate::sync::tree_sync::load_or_create_device().id();
             let text_path = path.clone();
             let (file_op, record_op, after) = (w.file, w.record, w.after);
             let has_file_op = file_op.is_some();
@@ -1396,7 +1396,7 @@ pub(crate) async fn restore_syncer_with_rebirths(
         }
     }
     writes_settled(topic, None).await;
-    let device = crate::tree_sync::load_or_create_device().id();
+    let device = crate::sync::tree_sync::load_or_create_device().id();
     let pending = with_recovery_lock(topic, move |lock| async move {
         let state = lock.load_or_new(device).await?;
         clear_recovery_record_temps(&topic).await?;
@@ -1417,7 +1417,7 @@ pub(crate) async fn restore_syncer_with_rebirths(
 pub(crate) async fn restore_text_path(
     topic: [u8; 32], syncer: &mut Syncer, path: String, rebirths: &SessionRebirths,
 ) {
-    let device = crate::tree_sync::load_or_create_device().id();
+    let device = crate::sync::tree_sync::load_or_create_device().id();
     let writer = syncer.agent().to_owned();
     let rebirths = rebirths.clone();
     let outcome = with_recovery_lock(topic, move |lock| async move {
@@ -1429,7 +1429,7 @@ pub(crate) async fn restore_text_path(
                 web_sys::console::warn_1(&JsValue::from_str(e));
             }
         }
-        Ok(TextOutcome::AwaitingCompensator) => crate::recovery::wake_siblings(topic),
+        Ok(TextOutcome::AwaitingCompensator) => crate::sync::recovery::wake_siblings(topic),
         Ok(TextOutcome::Blocked(e)) => web_sys::console::warn_1(&e.into()),
         Ok(TextOutcome::NoChange { record: None, .. }) => {}
         Err(e) => web_sys::console::warn_1(&e),
@@ -1554,7 +1554,7 @@ pub async fn quarantine_files() -> Vec<String> {
 /// content is never overwritten), or the page no longer addresses `topic` (it
 /// switched boards since the caller captured it). Dirs the move empties inside
 /// the quarantine are pruned; the quarantine dir itself stays. Storage only:
-/// the caller ([`crate::file::restore_quarantine`]) pushes the file to peers.
+/// the caller ([`crate::storage::file::restore_quarantine`]) pushes the file to peers.
 pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<String>, JsValue> {
     if path.split('/').any(|p| p.starts_with('.')) {
         return Ok(None);
@@ -1564,7 +1564,7 @@ pub async fn restore_quarantined(topic: &[u8; 32], path: &str) -> Result<Option<
     writes_settled(*topic, Some(path)).await;
     if addresses_text(path) {
         let (topic, path) = (*topic, path.to_owned());
-        let device = crate::tree_sync::load_or_create_device().id();
+        let device = crate::sync::tree_sync::load_or_create_device().id();
         return with_recovery_lock(topic, move |lock| async move {
             if active_board() != topic { return Ok(None); }
             lock.require_unreserved_text(device, &path).await?;
@@ -1609,7 +1609,7 @@ async fn move_entries(src: &FileSystemDirectoryHandle, names: Vec<String>, dest:
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             if let Some(text) = read_text(&dir, &name).await {
                 let result = if let (Some(topic), true) = (board, addresses_text(&path)) {
-                    let device = crate::tree_sync::load_or_create_device().id();
+                    let device = crate::sync::tree_sync::load_or_create_device().id();
                     with_recovery_lock(topic, move |lock| async move {
                         lock.require_unreserved_text(device, &path).await?;
                         lock.with_direct_text_write(&path, write_text_path_checked(&topic, &path, &text))
@@ -1935,13 +1935,13 @@ mod tests {
         write_path_under(&q, "qmid/b.md", b"# B").await.unwrap();
         set_active_board(c);
         wasm_bindgen_futures::spawn_local(async move { set_active_board(d) }); // runs at the first await
-        let restored = crate::file::restore_quarantine(vec!["qmid/a.md".to_string(), "qmid/b.md".to_string()]).await.unwrap();
+        let restored = crate::storage::file::restore_quarantine(vec!["qmid/a.md".to_string(), "qmid/b.md".to_string()]).await.unwrap();
         assert!(restored.is_empty(), "stopped at the switch, got {restored:?}");
         assert!(tree_files(board_root(&d).await.unwrap()).await.is_empty(), "nothing landed in the new board");
         let left = quarantine_files().await;
         assert!(left.contains(&"qmid/a.md".to_string()) && left.contains(&"qmid/b.md".to_string()), "both still quarantined");
         set_active_board(c);
-        let restored = crate::file::restore_quarantine(vec!["qmid/a.md".to_string(), "qmid/b.md".to_string()]).await.unwrap();
+        let restored = crate::storage::file::restore_quarantine(vec!["qmid/a.md".to_string(), "qmid/b.md".to_string()]).await.unwrap();
         assert_eq!(restored.len(), 2, "back on the captured board, both restore");
     }
 
@@ -2039,7 +2039,7 @@ mod tests {
 
     /// The board's record token as a recovery-lock hold reads it.
     async fn record_token(topic: [u8; 32]) -> Option<String> {
-        crate::recovery::with_recovery_lock(topic, move |lock| async move { lock.record_token().await })
+        crate::sync::recovery::with_recovery_lock(topic, move |lock| async move { lock.record_token().await })
             .await
             .unwrap()
     }
@@ -2061,7 +2061,7 @@ mod tests {
         assert!(matches!(read_record_known(&topic, "k.md", first.as_deref()).await, Lookup::Found(r) if r == rec_v1), "no new token yet");
         assert!(matches!(read_record_known(&topic, "k.md", None).await, Lookup::Found(r) if r == rec_v2), "no token reads OPFS");
         // A sibling of this build bumps the token around its write.
-        crate::recovery::bump_record_token(&topic).await.unwrap();
+        crate::sync::recovery::bump_record_token(&topic).await.unwrap();
         let second = record_token(topic).await;
         assert_ne!(first, second);
         assert!(matches!(read_record_known(&topic, "k.md", second.as_deref()).await, Lookup::Found(r) if r == rec_v2));
@@ -2109,7 +2109,7 @@ mod tests {
         assert_eq!(known("c.md", token).await, rec("c.md", 3), "the failed path is reread from OPFS");
 
         // Another tab's write (its token bumps) and then this tab's: nothing carries over.
-        crate::recovery::bump_record_token(&topic).await.unwrap();
+        crate::sync::recovery::bump_record_token(&topic).await.unwrap();
         write_record_checked(&topic, &rec("c.md", 2)).await.unwrap();
         let token = record_token(topic).await;
         assert_eq!(known("a.md", token.clone()).await, rec("a.md", 2), "reread from OPFS");
@@ -2313,7 +2313,7 @@ mod tests {
         queue_record(topic, &deleted_record("a.md"));
         flush_records().await;
         assert!(record_is_deleted("a.md").await, "tombstoned");
-        assert!(crate::file::is_deleted("a.md".into()).await, "no live session: the record decides");
+        assert!(crate::storage::file::is_deleted("a.md".into()).await, "no live session: the record decides");
     }
 
     /// `queue_record_removal` deletes a path's record.

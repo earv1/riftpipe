@@ -94,7 +94,7 @@ pub fn passkey_supported() -> bool {
 /// This browser's passkey for `rp_id`: the one already created and stored, or
 /// a freshly created one (one platform prompt).
 async fn passkey_for_claim(rp_id: &str) -> Option<PasskeyCredential> {
-    if let Some(c) = crate::gossip::load_hex_postcard::<PasskeyCredential>(PASSKEY_STORE_KEY) {
+    if let Some(c) = crate::network::gossip::load_hex_postcard::<PasskeyCredential>(PASSKEY_STORE_KEY) {
         if c.rp_id == rp_id {
             return Some(c);
         }
@@ -102,7 +102,7 @@ async fn passkey_for_claim(rp_id: &str) -> Option<PasskeyCredential> {
     let s = riftpipe_core::security::crypto::generate_secret();
     let name = format!(
         "riftpipe · {}",
-        crate::tree_sync::load_or_create_device().id()[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        crate::sync::tree_sync::load_or_create_device().id()[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     let obj = ceremony(rp_create(rp_id, &s[..16], &name, &s[16..])).await?;
     let alg = js_sys::Reflect::get(&obj, &"alg".into()).ok()?.as_f64()? as i32;
@@ -113,7 +113,7 @@ async fn passkey_for_claim(rp_id: &str) -> Option<PasskeyCredential> {
         );
         return None;
     };
-    crate::gossip::store_hex_postcard(PASSKEY_STORE_KEY, &cred);
+    crate::network::gossip::store_hex_postcard(PASSKEY_STORE_KEY, &cred);
     Some(cred)
 }
 
@@ -128,17 +128,17 @@ pub async fn claim_with_passkey() -> Result<bool, JsValue> {
     if !rp_supported() {
         return Ok(false);
     }
-    if !crate::gossip::active_claim_ready()? {
+    if !crate::network::gossip::active_claim_ready()? {
         return Ok(false);
     }
     let rp_id = hostname();
-    let session = crate::gossip::active_session();
+    let session = crate::network::gossip::active_session();
     let Some(cred) = passkey_for_claim(&rp_id).await else {
         return Ok(false);
     };
-    let ok = crate::gossip::active_claim_with_passkey(session, cred).await?;
+    let ok = crate::network::gossip::active_claim_with_passkey(session, cred).await?;
     if ok {
-        crate::events::log("auth.passkey.register", serde_json::json!({ "rpId": rp_id }));
+        crate::storage::events::log("auth.passkey.register", serde_json::json!({ "rpId": rp_id }));
     }
     Ok(ok)
 }
@@ -154,8 +154,8 @@ pub async fn link_with_passkey() -> Result<bool, JsValue> {
         return Ok(false);
     }
     let rp_id = hostname();
-    let session = crate::gossip::active_session();
-    let Some((challenge, nonce, creds)) = crate::gossip::active_passkey_link_ask(&rp_id) else {
+    let session = crate::network::gossip::active_session();
+    let Some((challenge, nonce, creds)) = crate::network::gossip::active_passkey_link_ask(&rp_id) else {
         return Ok(false);
     };
     let ids = js_sys::Array::new();
@@ -174,13 +174,13 @@ pub async fn link_with_passkey() -> Result<bool, JsValue> {
         return Ok(false);
     };
     let assertion = PasskeyAssertion { authenticator_data, client_data_json, signature };
-    let ok = crate::gossip::active_link_by_passkey(session, id.clone(), nonce, assertion).await?;
+    let ok = crate::network::gossip::active_link_by_passkey(session, id.clone(), nonce, assertion).await?;
     if ok {
         if let Some(cred) = creds.into_iter().find(|c| c.id == id) {
-            crate::gossip::store_hex_postcard(PASSKEY_STORE_KEY, &cred);
+            crate::network::gossip::store_hex_postcard(PASSKEY_STORE_KEY, &cred);
         }
-        let device = crate::tree_sync::load_or_create_device().id().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        crate::events::log("auth.passkey.link", serde_json::json!({ "device": device }));
+        let device = crate::sync::tree_sync::load_or_create_device().id().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        crate::storage::events::log("auth.passkey.link", serde_json::json!({ "device": device }));
     }
     Ok(ok)
 }

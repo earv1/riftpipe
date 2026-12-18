@@ -7,6 +7,7 @@
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use riftpipe_core::security::crypto::BoardSecret;
+use wasm_bindgen::prelude::*;
 
 /// ALPN for the browser tree-sync protocol.
 pub const ALPN: &[u8] = b"riftpipe/tree/0";
@@ -163,4 +164,15 @@ impl IrohSource {
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         read_framed(&mut self.recv).await
     }
+}
+
+/// SPIKE: bind an iroh endpoint in the browser (relay-only via n0) and return its
+/// node id. Proves iroh compiles + runs in wasm before wiring it as a `Link`.
+#[wasm_bindgen(js_name = irohNodeId)]
+pub async fn iroh_node_id() -> Result<String, JsValue> {
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+        .bind()
+        .await
+        .map_err(|e| JsValue::from_str(&format!("iroh bind: {e}")))?;
+    Ok(ep.id().to_string())
 }

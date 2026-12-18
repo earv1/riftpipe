@@ -335,7 +335,7 @@ impl HelloCmp {
 /// presence, so peers can build a routing map for debugging.
 ///
 /// This is the single wire type for the mesh: both the native transport
-/// (`src/sync/mesh.rs`) and the browser (`web/src/gossip.rs`) use it directly.
+/// (`src/sync/mesh.rs`) and the browser (`web/src/network/gossip/mod.rs`) use it directly.
 /// WIRE COMPAT: postcard encodes by variant index, so variant order and field
 /// shapes are load-bearing — deployed browsers already speak this layout.
 #[derive(Serialize, Deserialize)]

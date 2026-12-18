@@ -52,7 +52,7 @@ use wasm_bindgen::prelude::*;
 
 /// This device's stable id (hex) — the same signing identity that authors writes.
 fn device_hex() -> String {
-    crate::tree_sync::load_or_create_device().id().iter().map(|b| format!("{b:02x}")).collect()
+    crate::sync::tree_sync::load_or_create_device().id().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The event-log directory of log dir `dir`: the tree-level `events` for `""`, else `<dir>/events`.
@@ -265,7 +265,7 @@ pub(crate) fn flush_wake(plan: &mut Option<FlushPlan>, armed_due_ms: f64, now_ms
 /// the page has switched boards since — another board's log must never reach
 /// this board's mesh.
 async fn push_pending(force: bool) {
-    let board = crate::opfs::active_board();
+    let board = crate::storage::opfs::active_board();
     let now = js_sys::Date::now();
     let segs = RECENT_SEGMENTS.with(|r| {
         let mut r = r.borrow_mut();
@@ -273,8 +273,8 @@ async fn push_pending(force: bool) {
         due_repushes(&mut r, now, SEGMENT_REPUSH_WINDOW_MS, SEGMENT_REPUSH_MIN_GAP_MS)
     });
     for seg in &segs {
-        if let Some(bytes) = crate::opfs::read_path(seg).await {
-            crate::tree_sync::push(seg, bytes.as_bytes());
+        if let Some(bytes) = crate::storage::opfs::read_path(seg).await {
+            crate::sync::tree_sync::push(seg, bytes.as_bytes());
         }
     }
     let force = force || !segs.is_empty();
@@ -290,7 +290,7 @@ async fn push_pending(force: bool) {
             .collect()
     });
     for (path, content) in due {
-        crate::tree_sync::push(&path, content.as_bytes());
+        crate::sync::tree_sync::push(&path, content.as_bytes());
     }
 }
 
@@ -434,7 +434,7 @@ async fn resolve_log_dir(d: LogDir) -> Option<String> {
     match d {
         LogDir::At(s) => valid_log_dir(&s).then_some(s),
         LogDir::ForPath(p) => Some(match path_log_dir(&p) {
-            Some(head) if !crate::opfs::list_path(&events_dir(head)).await.is_empty() => head.to_string(),
+            Some(head) if !crate::storage::opfs::list_path(&events_dir(head)).await.is_empty() => head.to_string(),
             _ => String::new(),
         }),
     }
@@ -492,23 +492,23 @@ async fn write_one(dir: LogDir, kind: &str, data: serde_json::Value) {
     let line = event_line(&ts, &device, kind, data);
     let path = log_path(&dir, &device);
 
-    let board = crate::opfs::active_board();
-    let current = crate::opfs::read_path(&path).await.unwrap_or_default();
+    let board = crate::storage::opfs::active_board();
+    let current = crate::storage::opfs::read_path(&path).await.unwrap_or_default();
     let planned = plan_append(&current, &line, SEGMENT_MAX_BYTES);
     let now = js_sys::Date::now();
     if let Some(archive) = planned.archive {
-        let names = crate::opfs::list_path(&events_dir(dir.as_str())).await;
+        let names = crate::storage::opfs::list_path(&events_dir(dir.as_str())).await;
         let Some(seg) = write_segment(board, &dir, &device, &names, &archive).await else { return };
         // A segment goes out at once (the restarted active file must not land
         // first and shrink a peer's copy), then once more after the re-push gap.
-        crate::tree_sync::push(&seg, archive.as_bytes());
+        crate::sync::tree_sync::push(&seg, archive.as_bytes());
         RECENT_SEGMENTS.with(|r| r.borrow_mut().push(RecentSegment { board, path: seg, rotated_ms: now, pushed_ms: now }));
         wasm_bindgen_futures::spawn_local(async {
             gloo_timers::future::TimeoutFuture::new(SEGMENT_REPUSH_MIN_GAP_MS as u32 + 50).await;
             push_pending(true).await;
         });
     }
-    if crate::opfs::write_path(&path, planned.active.as_bytes()).await.is_ok() {
+    if crate::storage::opfs::write_path(&path, planned.active.as_bytes()).await.is_ok() {
         ACTIVE.with(|a| {
             let mut a = a.borrow_mut();
             a.retain(|l| l.board == board && l.path != path);
@@ -523,9 +523,9 @@ async fn write_one(dir: LogDir, kind: &str, data: serde_json::Value) {
 /// of it queued for OPFS, or a record (live or tombstone) in the board's mesh Syncer, which holds a
 /// peer's file before it lands.
 fn segment_held(topic: [u8; 32], path: &str) -> bool {
-    crate::opfs::write_queued(topic, path)
-        || matches!(crate::gossip::try_held_disk(topic, path), Some(Some(_)))
-        || crate::gossip::try_is_tombstoned(topic, path) == Some(true)
+    crate::storage::opfs::write_queued(topic, path)
+        || matches!(crate::network::gossip::try_held_disk(topic, path), Some(Some(_)))
+        || crate::network::gossip::try_is_tombstoned(topic, path) == Some(true)
 }
 
 /// Write `archive` as `device`'s segment in log dir `dir` on board `topic`, at the first number
@@ -538,41 +538,41 @@ async fn write_segment(topic: [u8; 32], dir: &str, device: &str, names: &[String
         let seg = segment_path(dir, device, seq);
         // Held is checked again after the OPFS await: the Syncer holds a merge from the moment it
         // arrives, so one that arrives during the await is caught there.
-        if segment_held(topic, &seg) || crate::opfs::path_is_file_in(&topic, &seg).await || segment_held(topic, &seg) {
+        if segment_held(topic, &seg) || crate::storage::opfs::path_is_file_in(&topic, &seg).await || segment_held(topic, &seg) {
             continue;
         }
-        return crate::opfs::write_path_in(&topic, &seg, archive.as_bytes()).await.ok().map(|_| seg);
+        return crate::storage::opfs::write_path_in(&topic, &seg, archive.as_bytes()).await.ok().map(|_| seg);
     }
     None
 }
 
 /// Push this device's event files — in every log dir — on board `topic` whose OPFS content the live mesh Syncer doesn't
 /// hold. A batched push that fires while no session for the board is up goes nowhere: e.g. a line
-/// appended while connecting, after [`crate::opfs::restore_syncer`] read the tree. Runs on the
+/// appended while connecting, after [`crate::storage::opfs::restore_syncer`] read the tree. Runs on the
 /// writer queue, so no append is mid-write and each file read is its newest content.
 async fn push_unsynced_files(topic: [u8; 32]) {
     let prefix = format!("{}.", device_hex());
-    let Ok(root) = crate::opfs::board_root(&topic).await else { return };
+    let Ok(root) = crate::storage::opfs::board_root(&topic).await else { return };
     let mut dirs = vec![String::new()];
-    dirs.extend(crate::opfs::list(&root).await.into_iter().filter(|n| !n.is_empty() && valid_log_dir(n)));
+    dirs.extend(crate::storage::opfs::list(&root).await.into_iter().filter(|n| !n.is_empty() && valid_log_dir(n)));
     for d in dirs {
-        let Ok(base) = (if d.is_empty() { Ok(root.clone()) } else { crate::opfs::subdir(&root, &d, false).await }) else {
+        let Ok(base) = (if d.is_empty() { Ok(root.clone()) } else { crate::storage::opfs::subdir(&root, &d, false).await }) else {
             continue;
         };
-        let Ok(dir) = crate::opfs::subdir(&base, "events", false).await else { continue };
-        for name in crate::opfs::list(&dir).await {
+        let Ok(dir) = crate::storage::opfs::subdir(&base, "events", false).await else { continue };
+        for name in crate::storage::opfs::list(&dir).await {
             if !(name.starts_with(&prefix) && name.ends_with(".jsonl")) {
                 continue;
             }
             let path = format!("{}/{name}", events_dir(&d));
-            crate::opfs::writes_settled(topic, Some(&path)).await;
-            let Some(text) = crate::opfs::read_text(&dir, &name).await else { continue };
+            crate::storage::opfs::writes_settled(topic, Some(&path)).await;
+            let Some(text) = crate::storage::opfs::read_text(&dir, &name).await else { continue };
             let disk = *blake3::hash(text.as_bytes()).as_bytes();
-            match crate::gossip::try_held_disk(topic, &path) {
+            match crate::network::gossip::try_held_disk(topic, &path) {
                 None => return, // the session ended, or the page switched boards
                 Some(held) if held == Some(disk) => {}
                 Some(_) => {
-                    crate::tree_sync::push(&path, text.as_bytes());
+                    crate::sync::tree_sync::push(&path, text.as_bytes());
                 }
             }
         }
@@ -650,8 +650,8 @@ pub(crate) fn parse_event_lines(text: &str) -> Vec<serde_json::Value> {
 /// The log dirs present here: `""` (tree-level) plus every top-level dir with an `events/`.
 async fn log_dirs() -> Vec<String> {
     let mut out = vec![String::new()];
-    for name in crate::opfs::list_path("").await {
-        if !name.is_empty() && valid_log_dir(&name) && !crate::opfs::list_path(&events_dir(&name)).await.is_empty() {
+    for name in crate::storage::opfs::list_path("").await {
+        if !name.is_empty() && valid_log_dir(&name) && !crate::storage::opfs::list_path(&events_dir(&name)).await.is_empty() {
             out.push(name);
         }
     }
@@ -671,11 +671,11 @@ pub async fn read_events(dir: Option<String>) -> String {
     let mut events: Vec<serde_json::Value> = Vec::new();
     for d in dirs {
         let base = events_dir(&d);
-        for fname in crate::opfs::list_path(&base).await {
+        for fname in crate::storage::opfs::list_path(&base).await {
             if !fname.ends_with(".jsonl") {
                 continue;
             }
-            let text = crate::opfs::read_path(&format!("{base}/{fname}")).await.unwrap_or_default();
+            let text = crate::storage::opfs::read_path(&format!("{base}/{fname}")).await.unwrap_or_default();
             for mut v in parse_event_lines(&text) {
                 if let Some(m) = v.as_object_mut() {
                     m.insert("scope".into(), serde_json::json!(d));
@@ -763,16 +763,16 @@ mod tests {
     #[wasm_bindgen_test]
     async fn write_segment_skips_segments_the_listing_missed() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         let (s1, s2) = (segment_path("", "dev", 1), segment_path("", "dev", 2));
-        crate::opfs::write_path_in(&topic, &s1, b"moved\n").await.unwrap();
-        crate::opfs::queue_merged_file(topic, s2.clone(), b"merged\n".to_vec(), || {});
+        crate::storage::opfs::write_path_in(&topic, &s1, b"moved\n").await.unwrap();
+        crate::storage::opfs::queue_merged_file(topic, s2.clone(), b"merged\n".to_vec(), || {});
         let seg = write_segment(topic, "", "dev", &[], "archive\n").await;
         assert_eq!(seg.as_deref(), Some("events/dev.000003.jsonl"));
-        crate::opfs::writes_settled(topic, None).await;
-        assert_eq!(crate::opfs::read_path(&s1).await.as_deref(), Some("moved\n"));
-        assert_eq!(crate::opfs::read_path(&s2).await.as_deref(), Some("merged\n"));
-        assert_eq!(crate::opfs::read_path("events/dev.000003.jsonl").await.as_deref(), Some("archive\n"));
+        crate::storage::opfs::writes_settled(topic, None).await;
+        assert_eq!(crate::storage::opfs::read_path(&s1).await.as_deref(), Some("moved\n"));
+        assert_eq!(crate::storage::opfs::read_path(&s2).await.as_deref(), Some("merged\n"));
+        assert_eq!(crate::storage::opfs::read_path("events/dev.000003.jsonl").await.as_deref(), Some("archive\n"));
     }
 
     /// tk_eae61782: a flatten moved this device's `000001` segment into `events/` just before this
@@ -781,28 +781,28 @@ mod tests {
     /// by the mesh Syncer but hasn't landed in OPFS: the rotation must take `000002`.
     #[wasm_bindgen_test]
     async fn rotation_never_archives_over_a_segment_the_syncer_holds() {
-        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
+        use crate::network::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
         let secret = riftpipe_core::security::crypto::generate_secret();
         let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
         clear_active();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         let dev = device_hex();
         let full = format!("{}\n", "x".repeat(SEGMENT_MAX_BYTES - 10));
-        crate::opfs::write_path_in(&topic, &log_path("", &dev), full.as_bytes()).await.unwrap();
+        crate::storage::opfs::write_path_in(&topic, &log_path("", &dev), full.as_bytes()).await.unwrap();
         let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::security::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
-        let device = crate::tree_sync::load_or_create_device();
+        let device = crate::sync::tree_sync::load_or_create_device();
         set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::security::identity::BoardBinding::legacy(topic))));
         let s1 = segment_path("", &dev, 1);
         let moved = "{\"kind\":\"mesh.merge\",\"path\":\"riftpipe/board.md\"}\n";
-        crate::tree_sync::push(&s1, moved.as_bytes()); // held by the Syncer, not in OPFS
+        crate::sync::tree_sync::push(&s1, moved.as_bytes()); // held by the Syncer, not in OPFS
         append("mesh.merge", serde_json::json!({ "path": "tickets/t/card.md" })).await;
         let held = try_held_disk(topic, &s1);
         clear_active();
         assert_eq!(held, Some(Some(*blake3::hash(moved.as_bytes()).as_bytes())), "the moved segment is untouched");
-        assert_eq!(crate::opfs::read_path(&s1).await, None, "nothing was archived at 000001");
-        assert_eq!(crate::opfs::read_path(&segment_path("", &dev, 2)).await.as_deref(), Some(full.as_str()));
-        assert!(crate::opfs::read_path(&log_path("", &dev)).await.unwrap().contains("tickets/t/card.md"));
+        assert_eq!(crate::storage::opfs::read_path(&s1).await, None, "nothing was archived at 000001");
+        assert_eq!(crate::storage::opfs::read_path(&segment_path("", &dev, 2)).await.as_deref(), Some(full.as_str()));
+        assert!(crate::storage::opfs::read_path(&log_path("", &dev)).await.unwrap().contains("tickets/t/card.md"));
     }
 
     #[wasm_bindgen_test]
@@ -828,12 +828,12 @@ mod tests {
     #[wasm_bindgen_test]
     async fn append_in_writes_the_dirs_log_and_read_events_stamps_scope() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         append("auth.test", serde_json::json!({})).await;
         append_in("alpha", "card.create", serde_json::json!({ "id": "tk_a" })).await;
         append_in("../x", "card.create", serde_json::json!({ "id": "tk_bad" })).await; // dropped
         let dev = device_hex();
-        assert!(crate::opfs::read_path(&log_path("alpha", &dev)).await.unwrap().contains("tk_a"));
+        assert!(crate::storage::opfs::read_path(&log_path("alpha", &dev)).await.unwrap().contains("tk_a"));
         let alpha: Vec<serde_json::Value> = serde_json::from_str(&read_events(Some("alpha".into())).await).unwrap();
         assert_eq!(alpha.len(), 1);
         assert_eq!(alpha[0]["scope"], "alpha");
@@ -847,7 +847,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn merge_logs_go_to_the_owning_dirs_log() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         append_in("alpha", "x", serde_json::json!({})).await; // creates alpha/events/
         log_merge("alpha/tickets/t/card.md");
         log_merge("beta/tickets/t/card.md");
@@ -864,7 +864,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn two_dirty_logs_both_push() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         append("a", serde_json::json!({})).await;
         append_in("alpha", "b", serde_json::json!({})).await;
         assert_eq!(ACTIVE.with(|a| a.borrow().iter().filter(|l| l.dirty).count()), 2);
@@ -923,22 +923,22 @@ mod tests {
     /// restore read the tree) reaches the Syncer once a session for its board starts.
     #[wasm_bindgen_test]
     async fn push_unsynced_pushes_event_lines_the_session_lacks() {
-        use crate::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
+        use crate::network::gossip::{clear_active, gossip_agent, set_active, try_held_disk, Auth, GossipTreeSync, Mesh};
         let secret = riftpipe_core::security::crypto::generate_secret();
         let topic = riftpipe_core::security::crypto::topic_from_secret(&secret);
         clear_active();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         append("card.create", serde_json::json!({ "id": "tk_unsynced" })).await;
         append_in("alpha", "card.create", serde_json::json!({ "id": "tk_unsynced_a" })).await;
         // Its push fires with no session up and goes nowhere.
         gloo_timers::future::TimeoutFuture::new(EVENT_PUSH_DEBOUNCE_MS as u32 + 300).await;
         let path = log_path("", &device_hex());
-        let text = crate::opfs::read_path(&path).await.expect("the line is on disk");
+        let text = crate::storage::opfs::read_path(&path).await.expect("the line is on disk");
         let apath = log_path("alpha", &device_hex());
-        let atext = crate::opfs::read_path(&apath).await.expect("the dir's line is on disk");
+        let atext = crate::storage::opfs::read_path(&apath).await.expect("the dir's line is on disk");
         let mesh = Mesh::join(iroh::SecretKey::generate(), riftpipe_core::security::crypto::BoardSecret::Legacy(secret), None).await.expect("mesh");
         let syncer = riftpipe_core::sync::Syncer::new(gossip_agent());
-        let device = crate::tree_sync::load_or_create_device();
+        let device = crate::sync::tree_sync::load_or_create_device();
         set_active(GossipTreeSync::new(mesh, syncer, std::rc::Rc::new(|_| {}), Auth::load(device, riftpipe_core::security::identity::BoardBinding::legacy(topic))));
         assert_eq!(try_held_disk(topic, &path), Some(None), "the new session's Syncer lacks the log");
         push_unsynced(topic).await;
@@ -967,7 +967,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn flush_timer_woken_before_due_still_pushes() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         FLUSH.with(|f| *f.borrow_mut() = None);
         let path = "events/early-wake.jsonl".to_string();
         ACTIVE.with(|a| *a.borrow_mut() = vec![ActiveLog { board: topic, path, content: "x\n".into(), dirty: true }]);
@@ -1004,7 +1004,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn remote_delete_burst_logs_one_event() {
         let topic = riftpipe_core::security::crypto::generate_secret();
-        crate::opfs::set_active_board(topic);
+        crate::storage::opfs::set_active_board(topic);
         let seen = std::rc::Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = seen.clone();
         let cb = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {

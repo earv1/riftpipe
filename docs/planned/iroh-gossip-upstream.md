@@ -5,7 +5,7 @@ Originally written against `iroh-gossip` 0.101.0 (`src/net.rs`,
 (see [Status in 0.103.0](#status-in-01030)). The workaround for problem 1
 (`core::reconnect::SwapRejoin`) was removed after the upgrade; the one for
 problem 2 lives in the mesh drivers' scopes (`src/sync/tree.rs` `Outbound`,
-`neighbor_up_catchup` in `src/sync/mesh.rs` and `web/src/gossip.rs`,
+`neighbor_up_catchup` in `src/sync/mesh.rs` and `web/src/network/gossip/mod.rs`,
 `core::antientropy::AE_ESCALATE_AFTER`).
 
 ## Status in 0.103.0
@@ -90,7 +90,7 @@ guess, not a traced cause. The lazy-lazy edge can form on 0.101 too.
 
 ### What to do with the workarounds
 
-- `SwapRejoin`: removed (core, `src/sync/mesh.rs`, `web/src/gossip.rs`, and the
+- `SwapRejoin`: removed (core, `src/sync/mesh.rs`, `web/src/network/gossip/mod.rs`, and the
   `GossipAccept` wrappers that only fed it). Problem 1 is fixed upstream, and
   the workaround could not fire any more. With it disabled, `run-reconnect.sh`
   (host reload) and `run-cli-host-restart.sh` passed 9/10 and 5/5 (the one failure, a host-reload event log that did not converge in 60 s, is unrelated: the re-Join it would have sent is dropped as "already a neighbor"; with `SwapRejoin` still in, run-reconnect.sh passed 5/5).
