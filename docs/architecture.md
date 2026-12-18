@@ -52,6 +52,7 @@ riftpipe/
 Everything that merges, resolves conflicts, or defines a wire format lives once,
 in `riftpipe-core` (no I/O, no clock, no transport — compiles native and wasm).
 The two platform crates only add transport + storage; the UIs only render.
+See [`docs/core-boundary.md`](core-boundary.md) for the exact sans-I/O boundary audit and extraction roadmap.
 
 ```mermaid
 flowchart LR
