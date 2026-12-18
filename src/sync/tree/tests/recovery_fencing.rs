@@ -111,7 +111,7 @@ fn recovery_native_revoke_keeps_publication_after_auth_refresh_failure() {
     assert!(out.iter().any(|m| matches!(m, MeshMsg::Trust(TrustEntry::Revoke { sig, .. }) if *blake3::hash(sig).as_bytes() == id)), "retry must publish the durable revoke");
     assert!(out.iter().any(|m| matches!(m, MeshMsg::Epoch(a) if a.seq == 2)), "retry must rotate the epoch");
     for msg in out { member.authorize_and_apply(msg, &dm); }
-    assert!(member.trust.is_revoked(&removed));
+    assert!(member.auth.trust().is_revoked(&removed));
     assert_eq!(member.epoch_held(), Some(2));
     assert!(founder.retry_revokes(&df).is_empty());
     for dir in [&df, &dm, &dc] { std::fs::remove_dir_all(dir).unwrap(); }

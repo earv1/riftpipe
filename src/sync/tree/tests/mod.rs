@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
 use riftpipe_core::security::epoch::AccessMode;
-use riftpipe_core::security::identity::{BoardBinding, DeviceKey, Role};
+use riftpipe_core::security::identity::{BoardBinding, DeviceKey, Role, TrustEntry};
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::sync::recovery::{Lookup, VisibleBase};
 use riftpipe_core::sync::{

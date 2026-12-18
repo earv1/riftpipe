@@ -53,7 +53,7 @@ async fn a_joined_session_claims_only_once_caught_up_with_the_host() {
     let owner = DeviceKey::generate();
     heard.lane.clone().process(TrustAction::Receive(owner.genesis()), None, None, Publish::None).await.unwrap();
     assert!(!lane_trust(heard.lane.clone(), TrustAction::Claim).await.unwrap(), "a claimed board: no claim, no error");
-    assert_eq!(heard.lane.au.borrow().trust.founder(), Some(owner.id()));
+    assert_eq!(heard.lane.au.borrow().trust().founder(), Some(owner.id()));
 }
 
 /// What `tab` has queued to send, decoded (any kind of message).

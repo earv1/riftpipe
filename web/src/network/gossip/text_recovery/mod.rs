@@ -436,7 +436,7 @@ impl MeshText {
                 if this.session.strong_count() == 0 {
                     return Err(storage_error("board session closed"));
                 }
-                let binding = this.au.borrow().binding;
+                let binding = this.au.borrow().binding();
                 let (_, acc) = update_trust_locked(
                     &lock,
                     binding,

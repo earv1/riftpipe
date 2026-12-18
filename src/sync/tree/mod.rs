@@ -31,9 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use riftpipe_core::security::epoch::{AccessMode, AccessResend, AuthResend, EpochBook};
-use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey, TrustEntry, TrustLog};
-use riftpipe_core::security::onboard::JoinRequest;
+use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
+use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::RebirthCounter;
 use riftpipe_core::sync::{HelloCmp, MeshMsg, Syncer};
 
@@ -121,31 +120,10 @@ pub struct TreePeer {
     /// files read by rescans.
     stat_checks: u64,
     scanned_files: u64,
-    // --- device-linking auth (protocol v3) ---
-    /// This device's signing identity. `None` = open mode (writes unsigned).
-    identity: Option<DeviceKey>,
-    /// The board's authorized device set, built from replicated trust entries.
-    trust: TrustLog,
-    /// Trust entries we hold, kept to catch a new neighbor up (gossip is
-    /// ephemeral, so a late joiner must be re-sent the log).
-    trust_entries: Vec<TrustEntry>,
-    /// Entry ids already stored (blake3 of the postcard), so replays don't grow
-    /// `trust_entries`.
-    trust_seen: HashSet<[u8; 32]>,
-    /// Started with --restricted/--access: treat the board as claimed before its trust log
-    /// arrives (nothing goes out unsealed).
-    claimed_hint: bool,
-    /// The mode last acted on (see note_mode_change).
-    last_mode: AccessMode,
+    // --- board auth, trust log, epochs, join-request inbox (unified core session) ---
+    auth: AuthSession,
     /// A view-only local edit was held once already (warned).
     warned_view_only: bool,
-    // --- epoch-sealed content (protocol v4, restricted boards) ---
-    /// Epoch keys, announces, and wrap targets. `Some` iff an identity is set.
-    epochs: Option<EpochBook>,
-    /// Our signed join request — the binding from device id to wrap-target key that
-    /// an Admin needs to wrap us into the current epoch, plus our display name
-    /// (`--name`, default `"cli"`). `Some` iff an identity is set.
-    my_request: Option<JoinRequest>,
     /// Epochs already reported as "dropped content (no key)", so the breadcrumb
     /// fires once per epoch.
     no_key_reported: HashSet<u64>,
@@ -155,29 +133,10 @@ pub struct TreePeer {
     warned_keyless: bool,
     /// Epochs already reported as "not the current sealable epoch — writes held".
     stale_epoch_reported: HashSet<u64>,
-    /// Verified requests from devices that aren't authorized, one per device —
-    /// the `riftpipe requests` list. Cleared per device when it's granted.
-    requests: Vec<PendingRequest>,
     /// The request list hit [`REQUEST_INBOX_CAP`] once already (warned).
     warned_inbox_full: bool,
-    /// A new device's request was dropped because the list was full (sticky for
-    /// the session). The dropped request is invisible here, so its safety code
-    /// could be matched by one ground for an entry that IS listed: the state file
-    /// reports it as `inboxOverflow` and `riftpipe approve` then refuses codes.
-    inbox_overflow: bool,
     /// A join request with a non-canonical name was dropped once already (warned).
     warned_bad_name: bool,
-    /// Timestamp (ms since epoch) when each pending request was first received.
-    request_received_ms: HashMap<[u8; 32], u64>,
-    /// Server-mode pre-seed flag: `true` for normal clients; while `false` on a server
-    /// pod, suppress outgoing `AuthComplete` and refuse fallback to `LinkEditor` on a
-    /// claimed board until `TrustLog` has synced from an authoritative peer.
-    server_auth_caught_up: bool,
-    /// The mesh board (topic) this tree syncs, scoping its durable records — so
-    /// a dir reused for another board never restores (and ships) the old
-    /// board's history. `None` = link sync.
-    board: Option<[u8; 32]>,
-    binding: Option<BoardBinding>,
     /// (trust entries, epoch announces) counts last persisted to auth.state — skip unchanged saves.
     auth_saved: (usize, usize),
     /// The last auth.state save failed (reported once; retried on every `save_auth`).
@@ -185,10 +144,6 @@ pub struct TreePeer {
     /// Host only: every auth.state save also raises the high-water mark in
     /// `<dir>/.riftpipe-host` (see [`track_auth_mark`](Self::track_auth_mark)).
     auth_mark: bool,
-    /// Admin: when to re-send our auth state to a wrapped member that still asks.
-    auth_resend: AuthResend,
-    /// When to re-send the winning `Access` entry to a member writing in another mode's format.
-    access_resend: AccessResend,
     /// Image paths whose file on disk is currently not a decodable PNG (an APNG, an oversize
     /// image, a renamed JPEG, …): not synced, and merged images are NOT written over them
     /// until a decodable version is saved again. Warned once per transition.
@@ -223,32 +178,17 @@ impl TreePeer {
             safety_scan: safety_scan_interval(),
             stat_checks: 0,
             scanned_files: 0,
-            identity: None,
-            trust: TrustLog::new(),
-            trust_entries: Vec::new(),
-            trust_seen: HashSet::new(),
-            claimed_hint: false,
-            last_mode: AccessMode::LinkEditor,
+            auth: AuthSession::new(AuthConfig::native()),
             warned_view_only: false,
-            epochs: None,
-            my_request: None,
             no_key_reported: HashSet::new(),
             warned_restricted: false,
             warned_keyless: false,
             stale_epoch_reported: HashSet::new(),
-            requests: Vec::new(),
             warned_inbox_full: false,
-            inbox_overflow: false,
             warned_bad_name: false,
-            request_received_ms: HashMap::new(),
-            server_auth_caught_up: true,
-            board: None,
-            binding: None,
             auth_saved: (0, 0),
             auth_save_failing: false,
             auth_mark: false,
-            auth_resend: AuthResend::new(),
-            access_resend: AccessResend::new(),
             undecodable: HashSet::new(),
             mesh_lock: None,
             recovery_auth_blocked: false,
@@ -262,7 +202,7 @@ impl TreePeer {
 
     /// Allow dev/loopback server URLs in `TrustEntry::Server` (for hermetic tests).
     pub fn set_allow_dev_urls(&mut self, allow: bool) {
-        self.trust.set_allow_dev_urls(allow);
+        self.auth.set_allow_dev_urls(allow);
     }
 
     /// Monotonic counter bumped on every `Syncer` state mutation (for wake settle quiet detection).
@@ -272,7 +212,7 @@ impl TreePeer {
 
     /// Where this tree's durable records live under `dir`.
     pub(super) fn records_dir(&self, dir: &Path) -> PathBuf {
-        match &self.board {
+        match self.auth.topic() {
             Some(t) => dir.join(SYNC_DIR).join(t.iter().map(|b| format!("{b:02x}")).collect::<String>()),
             None => dir.join(SYNC_DIR),
         }

@@ -269,7 +269,7 @@ fn recovery_native_revoke_crash() {
         assert!(founder.revoke_device(removed, &df).is_empty());
         assert!(founder.auth_catchup().is_empty());
         assert!(founder.sign_mesh(founder.hello()).is_none());
-        assert!(founder.trust.is_authorized(&removed), "live trust was not touched");
+        assert!(founder.auth.trust().is_authorized(&removed), "live trust was not touched");
         let entry = founder.load_recovery(&df).unwrap().prepared_revoke().unwrap().clone();
         assert_eq!(entry.cut, cut);
         let auth_id = auth_store::trust_id(&entry.entry);
@@ -310,7 +310,7 @@ fn an_auth_write_failure_retries_the_prepared_revoke_before_sending() {
     founder.revoke_stop = Some(RevokeStop::AuthWrite);
     assert!(founder.revoke_device(c_id, &df).is_empty(), "nothing goes out");
     assert!(founder.members().iter().any(|(d, _)| *d == c_id), "the revoke wasn't applied");
-    assert!(!founder.trust.is_revoked(&c_id));
+    assert!(!founder.auth.trust().is_revoked(&c_id));
     assert_eq!(founder.epoch_held(), Some(1), "no rotation");
     assert_eq!(stored_trust(&df), before, "the file is unchanged");
 
@@ -320,7 +320,7 @@ fn an_auth_write_failure_retries_the_prepared_revoke_before_sending() {
     let mut f2 = restricted_peer(1);
     f2.set_board(BoardBinding::legacy(BOARD));
     assert!(matches!(f2.restore_auth(&df), AuthRestore::Restored { .. }));
-    assert!(f2.trust.is_revoked(&c_id), "the revoke is on disk");
+    assert!(f2.auth.trust().is_revoked(&c_id), "the revoke is on disk");
     assert_eq!(f2.epoch_known(), Some(2), "and so is the rotation");
     for d in [&df, &dm, &dc] {
         std::fs::remove_dir_all(d).ok();
@@ -357,13 +357,13 @@ fn a_regranted_device_restores_as_authorized() {
     founder.grant_device(x, &d);
     founder.revoke_device(x, &d);
     founder.grant_device(x, &d);
-    assert!(founder.trust.is_authorized(&x));
+    assert!(founder.auth.trust().is_authorized(&x));
 
     let mut f2 = restricted_peer(1);
     f2.set_board(BoardBinding::legacy(BOARD));
     assert!(matches!(f2.restore_auth(&d), AuthRestore::Restored { trust: 4, .. }));
-    assert!(f2.trust.is_authorized(&x));
-    assert!(!f2.trust.is_revoked(&x));
+    assert!(f2.auth.trust().is_authorized(&x));
+    assert!(!f2.auth.trust().is_revoked(&x));
     assert_eq!(f2.grant_at_startup(x), StartupGrant::AlreadyAuthorized);
     std::fs::remove_dir_all(&d).ok();
 }
@@ -384,7 +384,7 @@ fn a_restored_epoch_that_still_wraps_a_revoked_device_rotates_at_startup() {
     f2.set_board(BoardBinding::legacy(BOARD));
     assert!(matches!(f2.restore_auth(&df), AuthRestore::Restored { .. }));
     assert_eq!(f2.epoch_held(), Some(1), "epoch 1 restored, still wrapping the revoked device");
-    assert!(f2.trust.is_revoked(&c_id));
+    assert!(f2.auth.trust().is_revoked(&c_id));
     let out = f2.startup();
     let rotated = out
         .iter()

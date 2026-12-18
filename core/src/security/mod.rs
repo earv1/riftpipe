@@ -2,6 +2,8 @@
 //! trust log ([`identity`]), invites and onboarding ([`invite`], [`onboard`], [`ticket`]),
 //! key wrapping ([`keywrap`]), passkeys ([`passkey`]) and edit provenance ([`provenance`]).
 
+pub mod auth_session;
+pub mod auth_store;
 pub mod crypto;
 pub mod epoch;
 pub mod identity;

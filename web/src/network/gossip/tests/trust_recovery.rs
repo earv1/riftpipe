@@ -69,34 +69,34 @@ async fn recovery_web_refresh_installs_only_a_changed_ledger() {
     assert_eq!(refresh(&tab).await, (false, 0), "nothing changed since the load");
 
     sibling_writes(binding, seed, |state, sibling| {
-        sibling.add_trust(sibling.identity.genesis());
-        state.set_accepted_trust(sibling.entries.clone()).unwrap();
+        sibling.add_trust(sibling.identity().genesis());
+        state.set_accepted_trust(sibling.entries().to_vec()).unwrap();
     })
     .await;
     assert!(refresh(&tab).await.0, "the sibling's claim");
-    assert!(tab.borrow().trust.founder().is_some());
+    assert!(tab.borrow().trust().founder().is_some());
     // Now an admin of a claimed board, that refresh started this tab's first epoch and stored it:
     // already in this Auth, so the next refresh has nothing to install.
     assert_eq!(refresh(&tab).await, (false, 0), "this tab's own new epoch");
 
     sibling_writes(binding, seed, move |state, sibling| {
-        sibling.add_trust(sibling.identity.grant(target, Role::Member, Auth::fresh_nonce()));
-        state.set_accepted_trust(sibling.entries.clone()).unwrap();
+        sibling.add_trust(sibling.identity().grant(target, Role::Member, Auth::fresh_nonce()));
+        state.set_accepted_trust(sibling.entries().to_vec()).unwrap();
     })
     .await;
     assert!(refresh(&tab).await.0, "the sibling's grant");
-    assert!(tab.borrow().trust.is_authorized(&target));
+    assert!(tab.borrow().trust().is_authorized(&target));
     assert_eq!(refresh(&tab).await, (false, 0));
 
     // The sibling prepares a revoke and dies before finishing it.
     let cut = sy.borrow().snapshot_revoked(target);
     sibling_writes(binding, seed, move |state, sibling| {
         let intent = RevokeIntent::new(sibling.prepare_revoke(target).unwrap(), cut);
-        state.prepare_revoke(intent, &sibling.trust).unwrap();
+        state.prepare_revoke(intent, sibling.trust()).unwrap();
     })
     .await;
     assert!(refresh(&tab).await.0, "the sibling's prepared revoke");
-    assert!(tab.borrow().trust.is_revoked(&target));
+    assert!(tab.borrow().trust().is_revoked(&target));
     with_recovery_lock(topic, move |lock| async move {
         let Lookup::Found(s) = lock.load(device).await else { panic!("no ledger") };
         assert!(s.prepared_revoke().is_none(), "the refresh finished it");
@@ -109,9 +109,9 @@ async fn recovery_web_refresh_installs_only_a_changed_ledger() {
     // Another session in this tab grants: the ledger alone carries it.
     let other = Rc::new(RefCell::new(load().await.unwrap()));
     assert!(trust_action(binding, other, sy.clone(), Rc::downgrade(&session), TrustAction::Grant(other_target)).await.unwrap().0);
-    assert!(!tab.borrow().trust.is_authorized(&other_target));
+    assert!(!tab.borrow().trust().is_authorized(&other_target));
     assert!(refresh(&tab).await.0, "the other session's grant");
-    assert!(tab.borrow().trust.is_authorized(&other_target));
+    assert!(tab.borrow().trust().is_authorized(&other_target));
     assert_eq!(refresh(&tab).await, (false, 0));
 
     // The same ledger with changed stored epochs installs again.
@@ -145,12 +145,12 @@ async fn recovery_web_revoke_crash() {
         assert!(trust_action(binding, signer.clone(), sy.clone(), Rc::downgrade(&session), action).await.unwrap().0);
     }
     let old_mirror = local_storage().unwrap().get_item(&trust_store_key(&topic)).unwrap().unwrap();
-    let old_epochs = signer.borrow().epochs.announces().len();
+    let old_epochs = signer.borrow().epochs().announces().len();
     crate::sync::recovery::abort_next_write(topic);
     let refused = trust_action(binding, signer.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Revoke(target)).await;
     assert!(matches!(refused, Err(e) if e.as_string().as_deref() == Some(SAVE_REVOKE_ERROR)));
-    assert!(signer.borrow().trust.is_authorized(&target));
-    assert_eq!(signer.borrow().epochs.announces().len(), old_epochs, "refused revoke cannot rotate or dispatch");
+    assert!(signer.borrow().trust().is_authorized(&target));
+    assert_eq!(signer.borrow().epochs().announces().len(), old_epochs, "refused revoke cannot rotate or dispatch");
 
     let intent = RevokeIntent::new(signer.borrow().prepare_revoke(target).unwrap(), original_cut.clone());
     let exact = trust_entry_id(&intent.entry);
@@ -158,7 +158,7 @@ async fn recovery_web_revoke_crash() {
     with_recovery_lock(topic, move |lock| async move {
         lock.update(device, move |s| {
             let authoritative = ordered_auth(binding, seed, s.accepted_trust().unwrap())?;
-            s.prepare_revoke(intent, &authoritative.trust).map_err(storage_error)
+            s.prepare_revoke(intent, authoritative.trust()).map_err(storage_error)
         }).await
     }).await.unwrap(); // stop after prepare, before the mirror and dispatch
     drop((session, signer));
@@ -172,13 +172,13 @@ async fn recovery_web_revoke_crash() {
         Ok(())
     }).await.unwrap(); // stop again after updating the mirror, before any dispatch
     let waiting = Rc::new(RefCell::new(Auth::load_authoritative(DeviceKey::from_seed(&seed), binding, true).await.unwrap()));
-    assert!(waiting.borrow().trust.is_revoked(&target));
+    assert!(waiting.borrow().trust().is_revoked(&target));
     let session = Rc::new(());
     assert!(trust_action(binding, waiting.clone(), sy.clone(), Rc::downgrade(&session), TrustAction::Grant(target)).await.unwrap().0);
     // A lagged storage notice carries no authority over the ordered IDB log.
     local_storage().unwrap().set_item(&trust_store_key(&topic), &old_mirror).unwrap();
     trust_action(binding, waiting.clone(), sy, Rc::downgrade(&session), TrustAction::Refresh).await.unwrap();
-    assert!(waiting.borrow().trust.is_authorized(&target));
+    assert!(waiting.borrow().trust().is_authorized(&target));
     with_recovery_lock(topic, move |lock| async move {
         let Lookup::Found(s) = lock.load(device).await else { panic!("missing board") };
         assert!(!s.cuts().contains_key(&target));
@@ -216,16 +216,16 @@ async fn creator_bound_stray_claim_rejected_on_third_device() {
         Auth::load_authoritative(c_key, binding, false).await.unwrap(),
     ));
     hear(binding, &c, &session, &stray).await;
-    assert!(c.borrow().trust.founder().is_none(), "stray claims from non-creator are rejected");
-    assert!(c.borrow().entries.is_empty());
+    assert!(c.borrow().trust().founder().is_none(), "stray claims from non-creator are rejected");
+    assert!(c.borrow().entries().is_empty());
 
     hear(binding, &c, &session, &creator_claim).await;
-    assert_eq!(c.borrow().trust.founder(), Some(a_key.id()));
+    assert_eq!(c.borrow().trust().founder(), Some(a_key.id()));
 
     let reloaded = Auth::load_authoritative(DeviceKey::from_seed(&[133; 32]), binding, true)
         .await
         .unwrap();
-    assert_eq!(reloaded.trust.founder(), Some(a_key.id()));
+    assert_eq!(reloaded.trust().founder(), Some(a_key.id()));
 }
 
 #[wasm_bindgen_test]
@@ -246,7 +246,7 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
         .unwrap();
     let wrong_delegate = a_key.delegate_claim(&binding.topic, x_key.id(), [1; 16]);
     assert!(!b.ingest_gossip_delegation(wrong_delegate));
-    assert!(b.delegation.is_none());
+    assert!(b.delegation().is_none());
     assert!(local_storage()
         .unwrap()
         .get_item(&delegation_store_key(&binding.topic))
@@ -256,7 +256,7 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
     let mut bad_sig = a_key.delegate_claim(&binding.topic, b_key.id(), [1; 16]);
     bad_sig.sig[0] ^= 0xff;
     assert!(!b.ingest_gossip_delegation(bad_sig));
-    assert!(b.delegation.is_none());
+    assert!(b.delegation().is_none());
     assert!(local_storage()
         .unwrap()
         .get_item(&delegation_store_key(&binding.topic))
@@ -269,13 +269,13 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
     b_claimed.add_trust(a_key.bound_genesis(&binding.topic, None));
     let d1 = a_key.delegate_claim(&binding.topic, b_key.id(), [2; 16]);
     assert!(!b_claimed.ingest_gossip_delegation(d1.clone()));
-    assert!(b_claimed.delegation.is_none());
+    assert!(b_claimed.delegation().is_none());
 
     assert!(b.ingest_gossip_delegation(d1.clone()));
-    assert_eq!(b.delegation.as_ref(), Some(&d1));
+    assert_eq!(b.delegation(), Some(&d1));
     let d2 = a_key.delegate_claim(&binding.topic, b_key.id(), [3; 16]);
     assert!(!b.ingest_gossip_delegation(d2));
-    assert_eq!(b.delegation.as_ref(), Some(&d1));
+    assert_eq!(b.delegation(), Some(&d1));
     assert_eq!(load_delegation(&binding, &b_key.id()), Some(d1.clone()));
 
     // Positive path: offline active session + d1. token + catch-up bypass + claim + third device.
@@ -324,7 +324,7 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
             .await
             .unwrap(),
     ));
-    assert_eq!(b_rc.borrow().delegation.as_ref(), Some(&d1));
+    assert_eq!(b_rc.borrow().delegation(), Some(&d1));
     let (wake, _) = futures_channel::mpsc::unbounded();
     let text = MeshText::new(
         binding.topic,
@@ -355,7 +355,7 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
             ..
         }) if *founder == b_key.id() && *got_d == d1
     )));
-    assert!(b_rc.borrow().delegation.is_none());
+    assert!(b_rc.borrow().delegation().is_none());
     assert!(local_storage()
         .unwrap()
         .get_item(&delegation_store_key(&binding.topic))
@@ -363,11 +363,11 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
         .is_none());
 
     let mut c = Auth::new(c_key, binding);
-    assert!(c.trust.founder().is_none());
+    assert!(c.trust().founder().is_none());
     for m in &acc.send {
         c.accept(dup(m));
     }
-    assert_eq!(c.trust.founder(), Some(b_key.id()));
+    assert_eq!(c.trust().founder(), Some(b_key.id()));
 
     clear_active();
 }
@@ -440,11 +440,11 @@ async fn creator_bound_passkey_claim_roles() {
         let guard = c.borrow();
         let bs = guard.as_ref().unwrap();
         let a = bs.auth.borrow();
-        assert!(a.entries.iter().any(|e| matches!(
+        assert!(a.entries().iter().any(|e| matches!(
             e,
             TrustEntry::BoundGenesis { founder, delegation: None, .. } if *founder == a_key.id()
         )));
-        assert!(a.entries.iter().any(|e| matches!(
+        assert!(a.entries().iter().any(|e| matches!(
             e,
             TrustEntry::Passkey { cred, .. } if *cred == cred_b
         )));
@@ -467,12 +467,12 @@ async fn creator_bound_passkey_claim_roles() {
         let guard = c.borrow();
         let bs = guard.as_ref().unwrap();
         let a = bs.auth.borrow();
-        assert!(a.entries.iter().any(|e| matches!(
+        assert!(a.entries().iter().any(|e| matches!(
             e,
             TrustEntry::BoundGenesis { founder, delegation: Some(d), .. }
                 if *founder == b_key.id() && *d == delegation
         )));
-        assert!(a.entries.iter().any(|e| matches!(
+        assert!(a.entries().iter().any(|e| matches!(
             e,
             TrustEntry::Passkey { cred, .. } if *cred == cred_c
         )));

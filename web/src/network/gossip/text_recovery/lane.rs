@@ -119,7 +119,7 @@ impl MeshText {
         if a.locked() {
             return false;
         }
-        if a.binding.creator.is_some() && a.can_claim() {
+        if a.binding().creator.is_some() && a.can_claim() {
             return false; // creator or verified delegate bypasses catch-up wait
         }
         self.joined && !self.caught_up()
@@ -127,7 +127,7 @@ impl MeshText {
 
     pub(in crate::network::gossip) fn claim_creator_blocked(&self) -> bool {
         let a = self.au.borrow();
-        !a.locked() && a.binding.creator.is_some() && !a.can_claim()
+        !a.locked() && a.binding().creator.is_some() && !a.can_claim()
     }
 
     /// This session holds the board's full auth log: it hosts the board, or it caught up with a
@@ -161,7 +161,7 @@ impl MeshText {
 
     /// The founder our trust log names (`None`: no genesis applied yet).
     pub(in crate::network::gossip) fn founder(&self) -> Option<[u8; 32]> {
-        self.au.borrow().trust.founder()
+        self.au.borrow().trust().founder()
     }
 
     pub(in crate::network::gossip) fn catch_up_held(&self) -> bool {
@@ -264,7 +264,7 @@ impl MeshText {
         let (ok, mut acc) = match action {
             Some(action) => {
                 let t = perf::start();
-                let binding = self.au.borrow().binding;
+                let binding = self.au.borrow().binding();
                 let updated =
                     update_trust_locked(lock, binding, &self.au, &self.sy, action, &self.session)
                         .await?;
@@ -434,7 +434,7 @@ impl MeshText {
             if retry_fails(&this.topic) {
                 return Err(JsValue::from_str("retry failed (test)"));
             }
-            let binding = this.au.borrow().binding;
+            let binding = this.au.borrow().binding();
             let (_, acc) = update_trust_locked(
                 &lock,
                 binding,

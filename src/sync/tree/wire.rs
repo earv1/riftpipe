@@ -5,60 +5,35 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
 
-use riftpipe_core::security::epoch::{Admit, OpenError, Writer};
+use riftpipe_core::security::auth_session::AuthEffects;
+use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::valid_text_path;
-use riftpipe_core::sync::{verify_inbox_overflow, MeshMsg, SyncMsg};
+use riftpipe_core::sync::{MeshMsg, SyncMsg};
 
 use crate::net::{Result, Sink, Source};
 
-use super::auth::role_str;
-use super::fs_watch::{prepare_dir, scan_files, watch, DELETE_CHECK};
+use super::fs_watch::{now_ms, prepare_dir, scan_files, watch, DELETE_CHECK};
 use super::{Outbound, TreePeer};
 
 impl TreePeer {
-    /// Accept one content message (`Sync` / `SignedSync`, already opened if it
-    /// arrived sealed) through the write gate (`AccessMode::admit`): a signed write
-    /// whose signature doesn't verify is dropped; `Apply` applies + persists it;
-    /// `ReadOnly` (a link-holder's read request on a Viewer board) is answered without
-    /// trusting what it claims to hold; anything else is dropped. Returns replies
-    /// already wrapped for the wire.
-    pub(super) fn apply_content(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
-        let (inner, writer, author) = match msg {
-            MeshMsg::Sync(s) => (s, Writer::Unsigned, None),
-            MeshMsg::SignedSync(sw) => {
-                let Some(author) = sw.author_verified() else { return Outbound::default() };
-                let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return Outbound::default() };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) }, Some(author))
-            }
-            _ => return Outbound::default(),
+    /// Answer one read-only message from an unauthorized link viewer without
+    /// trusting what it claims to hold; replies wrapped for the wire.
+    fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>) -> Outbound {
+        let Some(inner) = self.publishable(inner) else { return Outbound::default() };
+        let view_only = self.view_only();
+        let hello = self.syncer.compare_hello(&inner).and_then(|c| c.from_reader(view_only));
+        let replies = match &inner {
+            SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
+            _ => self.syncer.receive_untrusted_read(inner).replies,
         };
-        let defer = self.view_only();
-        self.syncer.set_defer_conflicts(defer);
-        match self.mode().admit(&inner, writer) {
-            Admit::Drop => Outbound::default(),
-            Admit::ReadOnly => {
-                let Some(inner) = self.publishable(inner) else { return Outbound::default() };
-                let view_only = self.view_only();
-                let hello = self.syncer.compare_hello(&inner).and_then(|c| c.from_reader(view_only));
-                let replies = match &inner {
-                    SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
-                    _ => self.syncer.receive_untrusted_read(inner).replies,
-                };
-                let (swarm_keys, swarm) = replies
-                    .into_iter()
-                    .filter_map(|r| {
-                        let key = riftpipe_core::sync::outqueue::coalesce_key(&r);
-                        self.sign_mesh(r).map(|m| (key, m))
-                    })
-                    .unzip();
-                Outbound { swarm, swarm_keys, hello, author }
-            }
-            Admit::Apply => {
-                let mut ob = self.apply_admitted(inner, dir);
-                ob.author = author;
-                ob
-            }
-        }
+        let (swarm_keys, swarm) = replies
+            .into_iter()
+            .filter_map(|r| {
+                let key = riftpipe_core::sync::outqueue::coalesce_key(&r);
+                self.sign_mesh(r).map(|m| (key, m))
+            })
+            .unzip();
+        Outbound { swarm, swarm_keys, hello, author }
     }
 
     /// Apply + persist one admitted content message; replies wrapped for the wire.
@@ -80,6 +55,53 @@ impl TreePeer {
         Outbound { swarm, swarm_keys, hello, author: None }
     }
 
+    /// Execute pure [`AuthEffects`] produced by [`AuthSession`]: emit notices,
+    /// apply any admitted/read-only content, collect outbound swarm messages, and
+    /// broadcast full state when `writes_unheld` fires.
+    pub(super) fn apply_auth_effects(&mut self, effects: AuthEffects, dir: &Path, is_content: bool) -> Outbound {
+        self.report_notices(&effects.notices, Some(dir));
+        let has_content = !effects.admitted_sync.is_empty() || !effects.read_only_sync.is_empty();
+        if is_content || has_content {
+            let defer = self.view_only();
+            self.syncer.set_defer_conflicts(defer);
+        }
+        if is_content {
+            let mut out = Outbound::default();
+            for (inner, author) in effects.admitted_sync {
+                let ob = self.apply_admitted(inner, dir);
+                out.swarm.extend(ob.swarm);
+                out.swarm_keys.extend(ob.swarm_keys);
+                if ob.hello.is_some() {
+                    out.hello = ob.hello;
+                }
+                out.author = author;
+            }
+            for (inner, author) in effects.read_only_sync {
+                let ob = self.apply_read_only(inner, author);
+                out.swarm.extend(ob.swarm);
+                out.swarm_keys.extend(ob.swarm_keys);
+                if ob.hello.is_some() {
+                    out.hello = ob.hello;
+                }
+                out.author = ob.author;
+            }
+            out.swarm.extend(effects.send.into_iter().map(|(_, m)| m));
+            return out;
+        }
+        let mut swarm = Vec::new();
+        for (inner, _author) in effects.admitted_sync {
+            swarm.extend(self.apply_admitted(inner, dir).swarm);
+        }
+        for (inner, author) in effects.read_only_sync {
+            swarm.extend(self.apply_read_only(inner, author).swarm);
+        }
+        swarm.extend(effects.send.into_iter().map(|(_, m)| m));
+        if effects.writes_unheld {
+            swarm.extend(self.sealed_full_state());
+        }
+        Outbound::swarm(swarm)
+    }
+
     /// Auth-aware receive for every mesh message the driver doesn't handle itself
     /// (`Trust` / `Epoch` / `Request` / `Sealed` / `Sync` / `SignedSync`). On a
     /// restricted board, reads are epoch-gated: only `Sealed` content is accepted,
@@ -97,80 +119,9 @@ impl TreePeer {
 
     /// [`authorize_and_apply`](Self::authorize_and_apply) without the persist step.
     fn route(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
-        match msg {
-            MeshMsg::Trust(e) => {
-                let (was_authorized, was_held) = (self.me_authorized(), self.writes_held());
-                self.add_trust(e);
-                let mut out = self.after_trust_change(dir, was_held);
-                // Just approved but keyless: announce ourselves so an Admin wraps us in
-                // (mirrors the browser's `accept(Trust)`).
-                if !was_authorized && self.me_authorized() {
-                    let role = self.device_id().and_then(|id| self.trust.role(&id)).map_or("member", role_str);
-                    eprintln!("[auth] this device is authorized ({role})");
-                    out.extend(self.read_request());
-                }
-                Outbound::swarm(out)
-            }
-            MeshMsg::Epoch(a) => {
-                let was_held = self.writes_held();
-                let Some(book) = self.epochs.as_mut() else { return Outbound::default() };
-                let ing = book.ingest(a, &self.trust);
-                Outbound::swarm(self.epoch_followups(ing, dir, was_held))
-            }
-            MeshMsg::Request(req) => {
-                let requester = req.verify().then_some(req.device_id);
-                self.ingest_request(req, dir);
-                let mut out = self.maintenance();
-                if let Some(requester) = requester {
-                    out.extend(self.auth_resend(requester));
-                }
-                Outbound::swarm(out)
-            }
-            MeshMsg::Sealed(s) => {
-                // Sealed content opens in any mode, so writes sealed before a switch
-                // away from Restricted still land.
-                let Some(book) = self.epochs.as_mut() else {
-                    if !self.warned_restricted {
-                        self.warned_restricted = true;
-                        eprintln!("[epoch] this board is restricted — rejoin with --restricted to request access");
-                    }
-                    return Outbound::default();
-                };
-                match book.open(s) {
-                    Ok(inner) => {
-                        // Sealed content on a board we think is open: its author missed
-                        // the switch away from Restricted (or we missed one back to it).
-                        let repair = if self.mode().seals_content() { Vec::new() } else { self.access_repair(&inner) };
-                        let mut out = self.apply_content(inner, dir);
-                        out.swarm.extend(repair);
-                        out
-                    }
-                    Err(OpenError::NoKey { seq }) => {
-                        if self.no_key_reported.insert(seq) {
-                            eprintln!("[epoch] dropped content sealed under epoch {seq} (no key)");
-                        }
-                        Outbound::default()
-                    }
-                    Err(OpenError::Invalid) => Outbound::default(),
-                }
-            }
-            // Restricted: content travels sealed only — an unsealed write is dropped. If an
-            // authorized member sent it, it missed the switch to Restricted and is leaking
-            // unsealed content to link-holders: re-send it the board's access setting.
-            MeshMsg::Sync(_) | MeshMsg::SignedSync(_) if self.mode().seals_content() => {
-                Outbound::swarm(self.access_repair(&msg))
-            }
-            MeshMsg::Sync(_) | MeshMsg::SignedSync(_) => self.apply_content(msg, dir),
-            MeshMsg::InboxOverflow { by, sig } => {
-                if let Some(board_topic) = self.board {
-                    if verify_inbox_overflow(&board_topic, &by, &sig, &self.trust) {
-                        self.inbox_overflow = true;
-                    }
-                }
-                Outbound::default()
-            }
-            _ => Outbound::default(), // Presence/Version/Chunk not routed here
-        }
+        let is_content = matches!(msg, MeshMsg::Sealed(_) | MeshMsg::Sync(_) | MeshMsg::SignedSync(_));
+        let effects = self.auth.accept(msg, now_ms());
+        self.apply_auth_effects(effects, dir, is_content)
     }
 
     /// The whole tree as self-contained messages — how a mesh driver catches a

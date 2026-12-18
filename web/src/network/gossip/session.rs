@@ -238,7 +238,7 @@ impl GossipTreeSync {
     /// (`role` is `"admin"` or `"member"`) — the owner's members list.
     pub fn members(&self) -> String {
         let a = self.auth.borrow();
-        let founder = a.trust.founder();
+        let founder = a.trust().founder();
         let me = a.my_id();
         let items: Vec<serde_json::Value> = a
             .members()
@@ -274,19 +274,19 @@ impl GossipTreeSync {
             "device": hex32(&a.my_id()),
             "authorized": a.authorized(),
             "isAuthor": a.is_author(),
-            "author": a.trust.founder().map(|f| hex32(&f)).unwrap_or_default(),
-            "requested": a.my_request.is_some(),
-            "myRequest": a.my_request.as_ref().map(|r| serde_json::json!({ "name": r.name, "safety": r.safety_code() })),
+            "author": a.trust().founder().map(|f| hex32(&f)).unwrap_or_default(),
+            "requested": a.my_request().is_some(),
+            "myRequest": a.my_request().map(|r| serde_json::json!({ "name": r.name, "safety": r.safety_code() })),
             "canRead": a.can_read(),
             "canWrite": a.can_write(),
             "access": a.mode().as_str(),
-            "epoch": a.epochs.latest_held_seq().unwrap_or(0),
+            "epoch": a.epochs().latest_held_seq().unwrap_or(0),
             "isAdmin": a.is_admin(),
             "passkeys": a.passkeys_for(&host).len(),
             "passkeyHere": !a.passkeys_for(&host).is_empty(),
             "canClaim": a.can_claim(),
-            "creator": a.binding.creator.map(|c| hex32(&c)).unwrap_or_default(),
-            "delegated": a.delegation.is_some(),
+            "creator": a.binding().creator.map(|c| hex32(&c)).unwrap_or_default(),
+            "delegated": a.delegation().is_some(),
         })
         .to_string()
     }
@@ -507,7 +507,7 @@ pub(crate) fn active_claim_ready() -> Result<bool, JsValue> {
         };
         let (locked, is_admin, creator_blocked) = {
             let a = bs.auth.borrow();
-            (a.locked(), a.is_admin(), a.binding.creator.is_some() && !a.can_claim())
+            (a.locked(), a.is_admin(), a.binding().creator.is_some() && !a.can_claim())
         };
         if locked {
             return Ok(is_admin);
@@ -552,7 +552,7 @@ pub(crate) fn active_may_answer_invite(topic: [u8; 32], device: Option<[u8; 32]>
         c.borrow().as_ref().filter(|bs| bs.topic == topic).is_some_and(|bs| {
             let a = bs.auth.borrow();
             let device = device.unwrap_or_else(|| a.my_id());
-            !a.locked() || a.trust.role(&device) == Some(Role::Admin)
+            !a.locked() || a.trust().role(&device) == Some(Role::Admin)
         })
     })
 }
@@ -566,8 +566,8 @@ pub(crate) fn active_honors_invite(topic: [u8; 32], maker: [u8; 32], revoker: Op
         c.borrow().as_ref().filter(|bs| bs.topic == topic).is_some_and(|bs| {
             let a = bs.auth.borrow();
             let open = !a.locked();
-            let made = open || a.mode() == AccessMode::LinkEditor || a.trust.is_authorized(&maker);
-            let revoked_ok = revoker.is_none_or(|r| open || r == maker || a.trust.role(&r) == Some(Role::Admin));
+            let made = open || a.mode() == AccessMode::LinkEditor || a.trust().is_authorized(&maker);
+            let revoked_ok = revoker.is_none_or(|r| open || r == maker || a.trust().role(&r) == Some(Role::Admin));
             made && revoked_ok
         })
     })
@@ -642,11 +642,11 @@ pub fn accept_claim_delegation(token: String) -> Result<bool, JsValue> {
         let guard = c.borrow();
         let bs = guard.as_ref()?;
         let mut a = bs.auth.borrow_mut();
-        let creator = a.binding.creator?;
+        let creator = a.binding().creator?;
         if !a.locked() && d.delegate == a.my_id() && d.verify(&a.topic(), &creator) {
             let topic = a.topic();
             persist_delegation(&topic, &d);
-            a.delegation = Some(d);
+            a.set_delegation(Some(d));
             Some(topic)
         } else {
             None
