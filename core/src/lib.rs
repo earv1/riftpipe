@@ -12,8 +12,8 @@
 //!   [`security::invite`], [`security::keywrap`], [`security::onboard`], [`security::passkey`],
 //!   [`security::provenance`] and [`security::ticket`].
 //! - [`network`] — [`network::reconnect`], [`network::rendezvous`] and [`network::wake`].
-//! - [`sync`] — the tree sync protocol itself, plus [`sync::antientropy`], [`sync::head`],
-//!   [`sync::outqueue`] and [`sync::recovery`].
+//! - [`sync`] — the tree sync protocol itself, plus [`sync::antientropy`], [`sync::events`],
+//!   [`sync::head`], [`sync::outqueue`] and [`sync::recovery`].
 
 pub mod file_types;
 pub mod network;
