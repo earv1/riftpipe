@@ -6,6 +6,23 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-18
+
+### Added
+- On-demand board server foundation (protocol v9, cards 1–4):
+  - `core` server primitives (`wake`, `head`, `ServerHint`, `InboxOverflow`, `AuthComplete`).
+  - Encrypted-at-rest storage adapter, bundle snapshot/restore, and public head object (`src/server/`).
+  - `riftpipe server [--always-on]` subcommand, HTTP control plane (`/healthz`, `/info`, `/admin/boards`, `/wake`), multi-board streaming wake coordinator, and `SIGTERM` flush.
+- `riftpipe boards status [--json] [<slug>]` exposing per-board `topic`, `fingerprint`, and `SyncHealth` JSON so external consumers stop probing internal dot-files.
+- Browser `riftpipe:auth` window event fired whenever `authState()`, `boardMembers()`, or `pendingRequests()` changes (local or remote), letting web apps drop auth polling (`tk_31ba100a`).
+
+### Changed
+- **Architecture & thin-layer refactor (`tk_95be7eb4`)**:
+  - Organized `core/src/`, `src/`, and `web/src/` into domain folders (`file_types/`, `security/`, `network/`, `sync/`, `storage/`) and split the four largest monolith files into focused submodules.
+  - Moved shared sans-I/O logic out of `src/` and `web/` into `riftpipe-core`: event-log format/rotation (`core/src/sync/events.rs`), file-type strategies/`rsync`/`Manifest`/typed `rows` (`core/src/file_types/`), invite & rendezvous state machines, unified `AuthSession` + `auth_store` MAC codec, `RecoveryCoordinator`/`RetryQueue`/witness rules, and sans-I/O `MeshSession` + `board_meta`/`status`.
+  - Extracted the `riftpipe` CLI binary into a thin workspace member crate (`cli/`, package `riftpipe-cli`) depending strictly on public `riftpipe` and `riftpipe-core` APIs.
+- Bumped `PROTOCOL_VERSION` from 8 to 9.
+
 ## [0.1.17] - 2026-12-17
 
 ### Added

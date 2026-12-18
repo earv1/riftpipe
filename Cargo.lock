@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe-cli"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "data-encoding",
  "iroh",
@@ -3718,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "blake3",
  "chacha20poly1305",
