@@ -617,6 +617,56 @@ impl TreePeer {
         self.last_mode = self.mode();
     }
 
+    /// Materialize the currently restored `Syncer` state (durable records and checkout files)
+    /// into a fresh scratch directory `dir` so text recovery (`hydrate_text`, `text_observation`)
+    /// and non-text merge paths observe the committed state already loaded in memory.
+    pub fn materialize_bundle_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        let records = self.records_dir(dir);
+        for rec in self.syncer.all_durable() {
+            let path = rec.path.as_str();
+            if escapes(path) || hidden(path) {
+                continue;
+            }
+            if is_text_path(path) {
+                if !valid_text_path(path) {
+                    continue;
+                }
+                let encoded = postcard::to_allocvec(&rec)
+                    .map_err(|e| recovery::storage_error(format!("encode durable record: {e}")))?;
+                recovery::write_private(&record_path(&records, path), &encoded)?;
+                match self.syncer.current_path_write(path).change {
+                    Some(Change::Write { bytes, .. }) => {
+                        let full = recovery::tree_path(dir, path)?;
+                        if let Some(parent) = full.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&full, &bytes)?;
+                        self.note_installed(path, std::str::from_utf8(&bytes).ok());
+                    }
+                    _ => {
+                        self.note_installed(path, None);
+                    }
+                }
+            } else if !is_wal_path(path) {
+                let encoded = postcard::to_allocvec(&rec)
+                    .map_err(|e| recovery::storage_error(format!("encode durable record: {e}")))?;
+                recovery::write_private(&record_path(&records, path), &encoded)?;
+            }
+        }
+        for (path, bytes) in self.syncer.materialize_files() {
+            if escapes(&path) || hidden(&path) || is_text_path(&path) {
+                continue;
+            }
+            let full = dir.join(&path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&full, &bytes)?;
+            self.seen.insert(path, *blake3::hash(&bytes).as_bytes());
+        }
+        Ok(())
+    }
+
     /// Seq of the latest epoch this peer has seen announced (held or not).
     pub fn epoch_known(&self) -> Option<u64> {
         self.epochs.as_ref()?.latest_known_seq()
@@ -7334,7 +7384,7 @@ mod tests {
 
         let req = |seed: u8| {
             let k = DeviceKey::from_seed(&[seed; 32]);
-            JoinRequest::create(&k, &format!("dev{seed}"))
+            JoinRequest::create(&k, format!("dev{seed}"))
         };
 
         // Caller 1 gets 1 deposit; a second distinct device from caller 1 is rejected.
@@ -7360,7 +7410,7 @@ mod tests {
             seed[1] = (i >> 8) as u8;
             let k = DeviceKey::from_seed(&seed);
             peer.ingest_request_limited(
-                JoinRequest::create(&k, &format!("u{i}")),
+                JoinRequest::create(&k, format!("u{i}")),
                 [i as u8; 32],
                 &d,
                 &mut c,
@@ -7472,6 +7522,15 @@ mod tests {
         assert_eq!(peer2.pending_requests()[0].request.device_id, joiner_key.id());
         assert!(peer2.is_auth_caught_up());
         assert_eq!(peer2.export_bundle_state().durable_paths.len(), 1);
+        // Materializing into a fresh scratch dir lets subsequent TextDeltas apply cleanly
+        // without tripping text recovery ("committed text record disappeared").
+        let d2 = dir("bundle-roundtrip-scratch");
+        peer2.materialize_bundle_dir(&d2).unwrap();
+        assert_eq!(std::fs::read_to_string(d2.join("note.md")).unwrap(), "hello\n");
+        peer2.apply_and_persist(remote.local_text("note.md", "hello world\n").unwrap(), &d2);
+        assert!(peer2.text.blocked.is_empty(), "restored text path must not be blocked");
+        assert_eq!(std::fs::read_to_string(d2.join("note.md")).unwrap(), "hello world\n");
+        std::fs::remove_dir_all(&d2).ok();
         std::fs::remove_dir_all(&d).ok();
     }
 }

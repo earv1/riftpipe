@@ -283,7 +283,7 @@ fn looks_numeric_or_hex_label(label: &str) -> bool {
         || label
             .strip_prefix("0x")
             .or_else(|| label.strip_prefix("0X"))
-            .map_or(false, |h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Validate a server wake or head base URL with strict SSRF defenses.
@@ -395,7 +395,7 @@ pub struct ServerSpec {
 impl ServerSpec {
     pub fn validate_urls(&self, allow_dev: bool) -> bool {
         validate_server_url(&self.wake_url, allow_dev)
-            && self.head_base_url.as_deref().map_or(true, |u| validate_server_url(u, allow_dev))
+            && self.head_base_url.as_deref().is_none_or(|u| validate_server_url(u, allow_dev))
     }
 }
 /// A board's trust-root binding: its gossip topic and, for v2 boards, the creating device.

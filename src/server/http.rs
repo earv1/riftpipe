@@ -682,7 +682,7 @@ async fn handle_enroll_board(
     if !already_enrolled {
         let now_ms = current_time_ms();
         let enrolled = EnrolledBoard {
-            board: board.clone(),
+            board,
             host_addr: decoded.host,
             enrolled_ms: now_ms,
         };

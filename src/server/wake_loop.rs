@@ -475,7 +475,7 @@ impl WakeCoordinator {
     ) {
         let topic = wake.topic;
         let fp_hex = topic_fingerprint(&topic);
-        let board = wake.enrolled.board.clone();
+        let board = wake.enrolled.board;
         let head_hex_default = head_id_hex(&board);
 
         let scratch = match ScratchDir::create(&topic) {
@@ -513,6 +513,11 @@ impl WakeCoordinator {
             self.state.identity().device_key(),
             self.state.config().allow_dev_urls,
         );
+        if let Err(e) = peer.materialize_bundle_dir(scratch.path()) {
+            eprintln!("[server] board {fp_hex}: materialize bundle dir failed: {e}");
+            let _ = status_tx.send(format_terminal_line("timeout", &head_hex_default, false));
+            return;
+        }
         let mut book = PeerBook::decode(topic, &bundle.peers);
         let initial_fp = StateFingerprint::of(&peer);
         let mut last_fp = initial_fp.clone();
@@ -858,7 +863,7 @@ impl WakeCoordinator {
                                 MeshMsg::Version { .. }
                                 | MeshMsg::AuthComplete { .. }
                                 | MeshMsg::ClaimDelegation(_) => {}
-                                MeshMsg::AuthCompleteRequest { .. } => {
+                                MeshMsg::AuthCompleteRequest => {
                                     if is_direct
                                         && auth_complete_answers.due(from, current_time_ms())
                                     {
@@ -1060,7 +1065,7 @@ impl WakeCoordinator {
             let snap = peer.export_bundle_state();
             bundle.format = FORMAT_V1;
             bundle.topic = topic;
-            bundle.board = board.clone();
+            bundle.board = *board;
             bundle.claimed = next_meta.claimed;
             bundle.auth_caught_up = next_meta.auth_caught_up;
             bundle.inbox_overflow = snap.inbox_overflow;
@@ -1226,7 +1231,7 @@ impl WakeCoordinator {
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let fp_hex = topic_fingerprint(&topic);
-        let board = enrolled.board.clone();
+        let board = enrolled.board;
         let (mut meta, mut meta_etag) = match self.state.load_or_cached_meta(&board).await {
             Ok(pair) => pair,
             Err(e) => {
@@ -1257,6 +1262,10 @@ impl WakeCoordinator {
             self.state.identity().device_key(),
             self.state.config().allow_dev_urls,
         );
+        if let Err(e) = peer.materialize_bundle_dir(scratch.path()) {
+            eprintln!("[server] always-on board {fp_hex}: materialize bundle dir failed: {e}");
+            return;
+        }
         let mut book = PeerBook::decode(topic, &bundle.peers);
         let mut committed_fp = StateFingerprint::of(&peer);
         let mut last_fp = committed_fp.clone();
@@ -1584,7 +1593,7 @@ impl WakeCoordinator {
                                 MeshMsg::Version { .. }
                                 | MeshMsg::AuthComplete { .. }
                                 | MeshMsg::ClaimDelegation(_) => {}
-                                MeshMsg::AuthCompleteRequest { .. } => {
+                                MeshMsg::AuthCompleteRequest => {
                                     if is_direct
                                         && auth_complete_answers.due(from, current_time_ms())
                                     {
@@ -1813,7 +1822,7 @@ fn snapshot_peer_into_bundle(
     let snap = peer.export_bundle_state();
     bundle.format = FORMAT_V1;
     bundle.topic = topic;
-    bundle.board = board.clone();
+    bundle.board = *board;
     bundle.claimed = next_meta.claimed;
     bundle.auth_caught_up = next_meta.auth_caught_up;
     bundle.inbox_overflow = snap.inbox_overflow;
@@ -1958,7 +1967,7 @@ pub(crate) async fn load_board_bundle(
                     format: FORMAT_V1,
                     topic: board.topic(),
                     bundle_gen: 0,
-                    board: board.clone(),
+                    board: *board,
                     claimed: meta.claimed,
                     auth_caught_up: meta.auth_caught_up,
                     inbox_overflow: false,
@@ -2377,7 +2386,7 @@ mod tests {
         let _ = admin_peer.authorize_and_apply(MeshMsg::Request(srv_req), &admin_dir);
         let _ = admin_peer.startup();
         std::fs::write(admin_dir.join("notes.md"), "hello from admin\n").unwrap();
-        let _ = admin_peer.seed(&admin_dir);
+        admin_peer.seed(&admin_dir);
         admin_peer.save_auth(&admin_dir);
 
         enroll_claimed_board(&client, &base, &board, &[genesis, grant_server]).await;
@@ -2450,7 +2459,7 @@ mod tests {
                                     MeshMsg::Presence { .. }
                                     | MeshMsg::Version { .. }
                                     | MeshMsg::AuthComplete { .. }
-                                    | MeshMsg::AuthCompleteRequest { .. }
+                                    | MeshMsg::AuthCompleteRequest
                                     | MeshMsg::ClaimDelegation(_) => {}
                                     other => {
                                         let ob = admin_peer.authorize_and_apply(other, &admin_dir_task);
