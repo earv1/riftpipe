@@ -13,6 +13,7 @@
 //! [`DurablePath`] records, and pass a millisecond `now` for LWW versions.
 
 pub mod antientropy;
+pub mod events;
 pub mod head;
 pub mod outqueue;
 pub mod recovery;
