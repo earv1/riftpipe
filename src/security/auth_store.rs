@@ -7,97 +7,19 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
+pub use riftpipe_core::security::auth_store::{
+    AUTH_FILE, AuthState, Loaded, announce_id, decode, encode, merge_auth_state, trust_id, union_by,
+};
 use riftpipe_core::security::epoch::EpochAnnounce;
 use riftpipe_core::security::identity::{DeviceKey, TrustEntry};
 
 use crate::sync::recovery::write_private;
 use crate::sync::tree::SYNC_DIR;
 
-pub const AUTH_FILE: &str = "auth.state";
-const FORMAT: u32 = 1;
-const MAC_CONTEXT: &str = "riftpipe auth-state mac v1";
-const MAC_LEN: usize = 32;
-
-#[derive(Serialize, Deserialize)]
-struct Body {
-    format: u32,
-    board: [u8; 32],
-    device: [u8; 32],
-    trust: Vec<TrustEntry>,
-    epochs: Vec<EpochAnnounce>,
-}
-
-/// What a restricted peer persists for one board.
-#[derive(Clone, Debug, Default)]
-pub struct AuthState {
-    pub trust: Vec<TrustEntry>,
-    pub epochs: Vec<EpochAnnounce>,
-}
-
-#[derive(Debug)]
-pub enum Loaded {
-    Absent,
-    Found(AuthState),
-    Corrupt(String),
-}
-
 /// `<dir>/.riftpipe-sync/<lowercase hex board>/auth.state`.
 pub fn auth_path(dir: &Path, board: &[u8; 32]) -> PathBuf {
     let hex: String = board.iter().map(|b| format!("{b:02x}")).collect();
     dir.join(SYNC_DIR).join(hex).join(AUTH_FILE)
-}
-
-/// Content-addressed dedup id for a trust entry — the same as the browser's
-/// `trust_entry_id` and `TreePeer::trust_seen`.
-pub fn trust_id(e: &TrustEntry) -> [u8; 32] {
-    *blake3::hash(&postcard::to_allocvec(e).unwrap_or_default()).as_bytes()
-}
-
-/// Content-addressed dedup id for an epoch announce.
-pub fn announce_id(a: &EpochAnnounce) -> [u8; 32] {
-    *blake3::hash(&a.sig).as_bytes()
-}
-
-fn mac_key(key: &DeviceKey) -> [u8; 32] {
-    blake3::derive_key(MAC_CONTEXT, &key.seed())
-}
-
-fn encode(board: &[u8; 32], key: &DeviceKey, s: &AuthState) -> Vec<u8> {
-    let body = Body {
-        format: FORMAT,
-        board: *board,
-        device: key.id(),
-        trust: s.trust.clone(),
-        epochs: s.epochs.clone(),
-    };
-    let mut out = postcard::to_allocvec(&body).expect("encode");
-    let tag = blake3::keyed_hash(&mac_key(key), &out);
-    out.extend_from_slice(tag.as_bytes());
-    out
-}
-
-fn decode(bytes: &[u8], board: &[u8; 32], key: &DeviceKey) -> Result<AuthState, String> {
-    if bytes.len() < MAC_LEN {
-        return Err("truncated".to_string());
-    }
-    let (body, tag) = bytes.split_at(bytes.len() - MAC_LEN);
-    let tag: [u8; MAC_LEN] = tag.try_into().expect("exact length");
-    if blake3::keyed_hash(&mac_key(key), body) != tag {
-        return Err("integrity check failed (corrupt, edited, or written for a different .device)".to_string());
-    }
-    let b: Body = postcard::from_bytes(body).map_err(|e| format!("undecodable: {e}"))?;
-    if b.format != FORMAT {
-        return Err(format!("unsupported format {}", b.format));
-    }
-    if b.board != *board {
-        return Err("written for another board".to_string());
-    }
-    if b.device != key.id() {
-        return Err("written for another device".to_string());
-    }
-    Ok(AuthState { trust: b.trust, epochs: b.epochs })
 }
 
 /// Load `path`'s persisted auth state for `board`/`key`. `Absent` if there's no
@@ -123,14 +45,6 @@ pub fn load(path: &Path, board: &[u8; 32], key: &DeviceKey) -> Loaded {
     }
 }
 
-/// `stored` plus every item of `ours` not already in it (by `id`) — the
-/// persisted sets are content-addressed, so a union never loses anything.
-fn union_by<T: Clone>(mut stored: Vec<T>, ours: &[T], id: impl Fn(&T) -> [u8; 32]) -> Vec<T> {
-    let have: std::collections::HashSet<[u8; 32]> = stored.iter().map(&id).collect();
-    stored.extend(ours.iter().filter(|e| !have.contains(&id(e))).cloned());
-    stored
-}
-
 /// Read-union-write: the valid stored file (a corrupt one is replaced) unioned
 /// with `trust`/`epochs`, then written owner-only, atomically. Returns how many
 /// items (trust entries + announces) the file now holds — it never shrinks, which
@@ -146,10 +60,7 @@ pub fn save(
         Loaded::Found(s) => s,
         Loaded::Absent | Loaded::Corrupt(_) => AuthState::default(),
     };
-    let merged = AuthState {
-        trust: union_by(stored.trust, trust, trust_id),
-        epochs: union_by(stored.epochs, epochs, announce_id),
-    };
+    let merged = merge_auth_state(stored, trust, epochs);
     write_private(path, &encode(board, key, &merged))?;
     Ok((merged.trust.len() + merged.epochs.len()) as u64)
 }
