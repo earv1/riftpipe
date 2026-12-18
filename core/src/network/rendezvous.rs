@@ -30,6 +30,8 @@
 //! chunks ([`seal_txt`] / [`open_txt`]) so it can ride a pkarr record's `_rp`
 //! TXT strings or an equivalent BitTorrent-DHT mutable item.
 
+use std::collections::BTreeSet;
+
 use crate::security::crypto::BoardSecret;
 use serde::{Deserialize, Serialize};
 
@@ -189,6 +191,11 @@ impl Record {
         self.entries.sort_by(|a, b| b.seen_ms.cmp(&a.seen_ms).then(a.id.cmp(&b.id)));
         self.entries.insert(0, me);
         self.entries.truncate(MAX_ENTRIES);
+    }
+
+    /// Whether `id` is listed in this record.
+    pub fn contains(&self, id: &[u8; 32]) -> bool {
+        self.entries.iter().any(|e| e.id == *id)
     }
 
     /// Every entry's id except `me`.
@@ -609,6 +616,583 @@ impl ResolveGate {
 /// as fresh.
 pub fn resolve_reusable(resolved_at: u64, now: u64) -> bool {
     now.saturating_sub(resolved_at) <= PUBLISH_REUSES_RESOLVE_MS
+}
+
+/// Which rendezvous record a [`RendezvousMachine`] drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    Board,
+    InviteChannel,
+}
+
+impl RecordKind {
+    /// How log lines name the record.
+    pub fn label(self) -> &'static str {
+        match self {
+            RecordKind::Board => "board record",
+            RecordKind::InviteChannel => "invite channel record",
+        }
+    }
+
+    /// What paces the record's resolves.
+    pub fn gate(self) -> ResolveGate {
+        match self {
+            RecordKind::Board => ResolveGate::new(),
+            RecordKind::InviteChannel => ResolveGate::channel(),
+        }
+    }
+}
+
+/// Result of resolving one or more signed TXT packets for a record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedRecord {
+    pub record: Record,
+    /// Newest packet timestamp (µs) seen under the board key — sealed by us or not —
+    /// which the next publish must beat via [`publish_seq_us`].
+    pub newest_us: Option<u64>,
+}
+
+/// Merge raw `(timestamp_us, txt_strings)` observations from backends into a single fresh
+/// [`ResolvedRecord`] at `now_ms`.
+pub fn merge_resolved_txt<'a>(
+    board: &BoardSecret,
+    packets: impl IntoIterator<Item = (u64, &'a [String])>,
+    now_ms: u64,
+) -> ResolvedRecord {
+    let mut record = Record::default();
+    let mut newest_us: Option<u64> = None;
+    for (ts_us, txt) in packets {
+        newest_us = newest_us.max(Some(ts_us));
+        if let Some(mut r) = open_txt_for(board, txt) {
+            r.retain_fresh(now_ms);
+            record.union(r);
+        }
+    }
+    ResolvedRecord { record, newest_us }
+}
+
+/// Prepared sealed TXT record ready to be signed and published by a platform adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedPublish {
+    pub txt: Vec<String>,
+    pub newest_seen_us: Option<u64>,
+    pub listed: usize,
+}
+
+/// Merge `self_entry` into `resolved` at `now_ms` and seal it into TXT chunks.
+pub fn prepare_publish_txt(
+    board: &BoardSecret,
+    mut resolved: ResolvedRecord,
+    self_entry: Entry,
+    now_ms: u64,
+) -> Result<PreparedPublish, RecordTooLarge> {
+    resolved.record.upsert(self_entry, now_ms);
+    let listed = resolved.record.entries.len();
+    let txt = seal_txt_for(board, &resolved.record)?;
+    Ok(PreparedPublish { txt, newest_seen_us: resolved.newest_us, listed })
+}
+
+/// Encoded snapshot of this device's current transport addresses for rendezvous publishing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAddr {
+    /// Opaque encoded transport addresses (the bytes stored in [`Entry::addr`]).
+    pub addr: Vec<u8>,
+    /// Whether this address includes a relay URL (dialable across networks).
+    pub has_relay: bool,
+}
+
+impl LocalAddr {
+    pub fn fingerprint(&self) -> u64 {
+        fingerprint(&self.addr)
+    }
+}
+
+/// Policy configuration for [`RendezvousMachine`].
+#[derive(Clone, Debug)]
+pub struct RendezvousConfig {
+    pub board: BoardSecret,
+    pub self_id: [u8; 32],
+    pub kind: RecordKind,
+    pub publish: bool,
+    pub retry_jitter: bool,
+    /// Reuse a recent resolve (within [`PUBLISH_REUSES_RESOLVE_MS`]) when publishing instead of
+    /// issuing a fresh pre-publish lookup.
+    pub reuse_recent_resolve: bool,
+    /// Trigger quick retries ([`RESOLVE_UNDIALABLE_GAPS_MS`]) when a resolve finds no peer with a
+    /// relay URL.
+    pub quick_retry_undialable: bool,
+}
+
+impl RendezvousConfig {
+    /// Native board rendezvous: publishes with retry jitter, always pre-reads before publishing,
+    /// and runs quick undialable retries for relay updates.
+    pub fn native_board(board: BoardSecret, self_id: [u8; 32]) -> Self {
+        Self {
+            board,
+            self_id,
+            kind: RecordKind::Board,
+            publish: true,
+            retry_jitter: true,
+            reuse_recent_resolve: false,
+            quick_retry_undialable: true,
+        }
+    }
+
+    /// Browser board rendezvous: publishes without retry jitter, reuses fresh resolves.
+    pub fn web_board(board: BoardSecret, self_id: [u8; 32]) -> Self {
+        Self {
+            board,
+            self_id,
+            kind: RecordKind::Board,
+            publish: true,
+            retry_jitter: false,
+            reuse_recent_resolve: true,
+            quick_retry_undialable: false,
+        }
+    }
+
+    /// Browser invite-channel rendezvous: owner (`publish: true`) publishes immediately before
+    /// resolving; requester (`publish: false`) only resolves, using [`ResolveGate::channel`] with
+    /// quick undialable retries.
+    pub fn web_channel(board: BoardSecret, self_id: [u8; 32], publish: bool) -> Self {
+        Self {
+            board,
+            self_id,
+            kind: RecordKind::InviteChannel,
+            publish,
+            retry_jitter: false,
+            reuse_recent_resolve: true,
+            quick_retry_undialable: true,
+        }
+    }
+}
+
+/// Why [`RendezvousMachine`] issued a [`RendezvousEffect::LookupTxt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupPurpose {
+    /// Discover peers to seed into address lookup and gossip.
+    Resolve,
+    /// Read current record entries before merging self and publishing.
+    PrePublish,
+    /// Re-read the record after [`VERIFY_DELAY_MS`] to confirm our publish wasn't clobbered.
+    VerifyPublish,
+}
+
+/// Result of putting a signed TXT packet to the configured backends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishPutOutcome {
+    /// At least one backend accepted the packet. `retry_dht` requests backoff retry when direct
+    /// DHT replication was insufficient.
+    Accepted { accepted: usize, retry_dht: bool },
+    /// No backend accepted the packet.
+    Failed(String),
+}
+
+/// Why a publish attempt failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishFailure {
+    RecordTooLarge,
+    Transport(String),
+    Clobbered,
+}
+
+/// Final outcome of a publish-and-verify cycle for shell logging/telemetry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishSettled {
+    Ok {
+        accepted: usize,
+        listed: usize,
+        retry_dht: bool,
+        retry_in_ms: u64,
+        /// `true` when the outcome/listed-count changed since the last logged publish.
+        should_log: bool,
+    },
+    Failed {
+        reason: PublishFailure,
+        retry_in_ms: u64,
+        /// `true` when the previous publish was not already a failure.
+        should_log: bool,
+    },
+}
+
+/// Side effects emitted by [`RendezvousMachine`] for a platform shell to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RendezvousEffect {
+    /// Resolve the board record's signed TXT packets from all backends, then pass the merged
+    /// [`ResolvedRecord`] to [`RendezvousMachine::on_resolve_complete`],
+    /// [`RendezvousMachine::on_pre_publish_lookup_complete`], or
+    /// [`RendezvousMachine::on_verify_lookup_complete`] according to `purpose`.
+    LookupTxt { purpose: LookupPurpose },
+    /// Sign `txt` under the board key (beating `newest_seen_us` via [`publish_seq_us`]) and PUT it
+    /// to all backends, then pass the result to [`RendezvousMachine::on_publish_put_complete`].
+    PublishTxt {
+        txt: Vec<String>,
+        newest_seen_us: Option<u64>,
+        listed: usize,
+        /// Age (ms) of a reused resolve when [`RendezvousConfig::reuse_recent_resolve`] skipped
+        /// the pre-publish lookup.
+        reused_resolve_ms: Option<u64>,
+    },
+    /// Seed peer entries returned by a resolve into the endpoint's address lookup and gossip.
+    SeedPeers(Vec<Entry>),
+    /// Control whether the address lookup should keep pending peer watches open for relay updates.
+    SetRelayUpdates(bool),
+    /// Schedule a one-shot timer for `delay_ms` (e.g. [`VERIFY_DELAY_MS`]) and call
+    /// [`RendezvousMachine::on_scheduled_tick`] when it fires.
+    ScheduleTick { delay_ms: u64 },
+    /// Report the settled outcome of a publish-and-verify attempt.
+    PublishSettled(PublishSettled),
+}
+
+#[derive(Clone, Debug)]
+enum RendezvousPhase {
+    Idle,
+    Resolving {
+        started_ms: u64,
+    },
+    PublishingLookup {
+        local: LocalAddr,
+    },
+    PublishingPut {
+        fp: u64,
+        listed: usize,
+    },
+    VerifyWait {
+        fp: u64,
+        listed: usize,
+        accepted: usize,
+        retry_dht: bool,
+        verify_at_ms: u64,
+    },
+    VerifyingLookup {
+        fp: u64,
+        listed: usize,
+        accepted: usize,
+        retry_dht: bool,
+    },
+}
+
+/// Sans-I/O rendezvous state machine: drives resolve gating, quick undialable retries,
+/// resolve → merge → publish → verify → backoff scheduling, and peer seeding without owning any
+/// network, timer, or crypto signing-packet I/O.
+#[derive(Debug)]
+pub struct RendezvousMachine {
+    config: RendezvousConfig,
+    sched: PublishSchedule,
+    gate: ResolveGate,
+    known: BTreeSet<[u8; 32]>,
+    last_resolve: Option<(u64, ResolvedRecord)>,
+    last_publish_log: Option<(bool, usize)>,
+    publish_first: bool,
+    want_pending: bool,
+    phase: RendezvousPhase,
+}
+
+impl RendezvousMachine {
+    pub fn new(config: RendezvousConfig, now_ms: u64, rng_seed: u64) -> Self {
+        let mut sched = PublishSchedule::new(now_ms, rng_seed);
+        if config.retry_jitter {
+            sched = sched.with_retry_jitter();
+        }
+        let gate = config.kind.gate();
+        let publish_first = config.kind == RecordKind::InviteChannel && config.publish;
+        Self {
+            config,
+            sched,
+            gate,
+            known: BTreeSet::new(),
+            last_resolve: None,
+            last_publish_log: None,
+            publish_first,
+            want_pending: true,
+            phase: RendezvousPhase::Idle,
+        }
+    }
+
+    pub fn board(&self) -> &BoardSecret {
+        &self.config.board
+    }
+
+    pub fn kind(&self) -> RecordKind {
+        self.config.kind
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, RendezvousPhase::Idle)
+    }
+
+    pub fn has_quick_retry(&self) -> bool {
+        self.gate.has_quick_retry()
+    }
+
+    pub fn retry_in_ms(&self, now_ms: u64) -> u64 {
+        self.sched.retry_in_ms(now_ms)
+    }
+
+    /// Kick off the initial operation once backends are available: an invite-channel owner with a
+    /// local address publishes first (leaving the initial resolve queued right after); everyone
+    /// else resolves first.
+    pub fn on_start(&mut self, now_ms: u64, local: Option<LocalAddr>) -> Vec<RendezvousEffect> {
+        if !self.is_idle() {
+            return Vec::new();
+        }
+        if self.publish_first {
+            self.publish_first = false;
+            if let Some(fx) = self.try_start_publish(now_ms, local) {
+                return fx;
+            }
+        }
+        self.want_pending = false;
+        self.try_start_resolve(now_ms)
+    }
+
+    /// Caller wants peers (e.g. mesh lost all neighbours, or invite requester has no peers).
+    pub fn on_want_peers(&mut self, now_ms: u64) -> Vec<RendezvousEffect> {
+        if !self.is_idle() {
+            self.want_pending = true;
+            return Vec::new();
+        }
+        self.want_pending = false;
+        self.try_start_resolve(now_ms)
+    }
+
+    /// Periodic driver tick ([`TICK_MS`]): advances a synthetic verify deadline if reached, runs
+    /// due quick resolves, and starts a publish when [`PublishSchedule::due`] is satisfied.
+    pub fn on_tick(&mut self, now_ms: u64, local: Option<LocalAddr>) -> Vec<RendezvousEffect> {
+        if self.config.publish {
+            self.sched.on_relay(now_ms, local.as_ref().is_some_and(|a| a.has_relay));
+        }
+        match self.phase {
+            RendezvousPhase::VerifyWait { verify_at_ms, .. } if now_ms >= verify_at_ms => {
+                return self.enter_verifying_lookup();
+            }
+            RendezvousPhase::Idle => {}
+            _ => return Vec::new(),
+        }
+        if self.gate.retry_due(now_ms) {
+            self.want_pending = true;
+        }
+        if self.config.publish {
+            if let Some(fx) = self.try_start_publish(now_ms, local) {
+                return fx;
+            }
+        }
+        if self.want_pending {
+            self.want_pending = false;
+            let fx = self.try_start_resolve(now_ms);
+            if !fx.is_empty() {
+                return fx;
+            }
+        }
+        Vec::new()
+    }
+
+    /// The one-shot timer requested by [`RendezvousEffect::ScheduleTick`] fired.
+    pub fn on_scheduled_tick(&mut self, _now_ms: u64) -> Vec<RendezvousEffect> {
+        if matches!(self.phase, RendezvousPhase::VerifyWait { .. }) {
+            self.enter_verifying_lookup()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Feed the result of [`LookupPurpose::Resolve`]. `classify_peer` inspects each non-self
+    /// [`Entry`] and returns `Some(has_relay)` if its transport address decoded validly, or `None`
+    /// if malformed.
+    pub fn on_resolve_complete(
+        &mut self,
+        resolved: ResolvedRecord,
+        mut classify_peer: impl FnMut(&Entry) -> Option<bool>,
+        now_ms: u64,
+    ) -> Vec<RendezvousEffect> {
+        let RendezvousPhase::Resolving { started_ms } = self.phase else {
+            return Vec::new();
+        };
+        self.phase = RendezvousPhase::Idle;
+        let mut seed = Vec::new();
+        let mut new_peers = 0usize;
+        let mut dialable = false;
+        for entry in resolved.record.entries.iter().filter(|e| e.id != self.config.self_id) {
+            if let Some(has_relay) = classify_peer(entry) {
+                dialable |= has_relay;
+                if self.known.insert(entry.id) {
+                    new_peers += 1;
+                }
+                seed.push(entry.clone());
+            }
+        }
+        self.gate.on_found(now_ms, new_peers);
+        if self.config.quick_retry_undialable {
+            self.gate.on_record_dialable(dialable);
+        }
+        if self.config.reuse_recent_resolve {
+            self.last_resolve = Some((started_ms, resolved));
+        }
+        let mut effects = Vec::new();
+        let keep_relay_updates = self.gate.has_quick_retry();
+        if keep_relay_updates {
+            effects.push(RendezvousEffect::SetRelayUpdates(true));
+        }
+        if !seed.is_empty() {
+            effects.push(RendezvousEffect::SeedPeers(seed));
+        }
+        if !keep_relay_updates {
+            effects.push(RendezvousEffect::SetRelayUpdates(false));
+        }
+        effects
+    }
+
+    /// Feed the result of [`LookupPurpose::PrePublish`].
+    pub fn on_pre_publish_lookup_complete(
+        &mut self,
+        resolved: ResolvedRecord,
+        now_ms: u64,
+    ) -> Vec<RendezvousEffect> {
+        let phase = std::mem::replace(&mut self.phase, RendezvousPhase::Idle);
+        let RendezvousPhase::PublishingLookup { local } = phase else {
+            self.phase = phase;
+            return Vec::new();
+        };
+        self.build_publish_effects(resolved, local, None, now_ms)
+    }
+
+    /// Feed the result of [`RendezvousEffect::PublishTxt`].
+    pub fn on_publish_put_complete(
+        &mut self,
+        outcome: PublishPutOutcome,
+        now_ms: u64,
+    ) -> Vec<RendezvousEffect> {
+        let phase = std::mem::replace(&mut self.phase, RendezvousPhase::Idle);
+        let RendezvousPhase::PublishingPut { fp, listed } = phase else {
+            self.phase = phase;
+            return Vec::new();
+        };
+        match outcome {
+            PublishPutOutcome::Accepted { accepted, retry_dht } => {
+                self.phase = RendezvousPhase::VerifyWait {
+                    fp,
+                    listed,
+                    accepted,
+                    retry_dht,
+                    verify_at_ms: now_ms.saturating_add(VERIFY_DELAY_MS),
+                };
+                vec![RendezvousEffect::ScheduleTick { delay_ms: VERIFY_DELAY_MS }]
+            }
+            PublishPutOutcome::Failed(err) => {
+                self.finish_publish_failure(fp, PublishFailure::Transport(err), now_ms)
+            }
+        }
+    }
+
+    /// Feed the result of [`LookupPurpose::VerifyPublish`].
+    pub fn on_verify_lookup_complete(
+        &mut self,
+        resolved: ResolvedRecord,
+        now_ms: u64,
+    ) -> Vec<RendezvousEffect> {
+        let phase = std::mem::replace(&mut self.phase, RendezvousPhase::Idle);
+        let RendezvousPhase::VerifyingLookup { fp, listed, accepted, retry_dht } = phase else {
+            self.phase = phase;
+            return Vec::new();
+        };
+        if !resolved.record.contains(&self.config.self_id) {
+            return self.finish_publish_failure(fp, PublishFailure::Clobbered, now_ms);
+        }
+        if retry_dht {
+            self.sched.on_partial_success(now_ms, Some(fp));
+        } else {
+            self.sched.on_result(now_ms, Some(fp), true);
+        }
+        let should_log = self.last_publish_log != Some((true, listed));
+        self.last_publish_log = Some((true, listed));
+        let mut effects = vec![RendezvousEffect::PublishSettled(PublishSettled::Ok {
+            accepted,
+            listed,
+            retry_dht,
+            retry_in_ms: self.sched.retry_in_ms(now_ms),
+            should_log,
+        })];
+        self.drain_pending_want(now_ms, &mut effects);
+        effects
+    }
+
+    fn try_start_resolve(&mut self, now_ms: u64) -> Vec<RendezvousEffect> {
+        if !self.gate.allow(now_ms) {
+            return Vec::new();
+        }
+        self.phase = RendezvousPhase::Resolving { started_ms: now_ms };
+        vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve }]
+    }
+
+    fn try_start_publish(&mut self, now_ms: u64, local: Option<LocalAddr>) -> Option<Vec<RendezvousEffect>> {
+        let local = local?;
+        self.sched.on_relay(now_ms, local.has_relay);
+        let fp = local.fingerprint();
+        if !self.sched.due(now_ms, Some(fp)) {
+            return None;
+        }
+        if self.config.reuse_recent_resolve {
+            if let Some((at, resolved)) = self.last_resolve.take().filter(|(at, _)| resolve_reusable(*at, now_ms)) {
+                let age_ms = now_ms.saturating_sub(at);
+                return Some(self.build_publish_effects(resolved, local, Some(age_ms), now_ms));
+            }
+        }
+        self.phase = RendezvousPhase::PublishingLookup { local };
+        Some(vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }])
+    }
+
+    fn build_publish_effects(
+        &mut self,
+        resolved: ResolvedRecord,
+        local: LocalAddr,
+        reused_resolve_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Vec<RendezvousEffect> {
+        let fp = local.fingerprint();
+        let self_entry = Entry { id: self.config.self_id, addr: local.addr, seen_ms: now_ms };
+        match prepare_publish_txt(&self.config.board, resolved, self_entry, now_ms) {
+            Ok(PreparedPublish { txt, newest_seen_us, listed }) => {
+                self.phase = RendezvousPhase::PublishingPut { fp, listed };
+                vec![RendezvousEffect::PublishTxt { txt, newest_seen_us, listed, reused_resolve_ms }]
+            }
+            Err(RecordTooLarge) => self.finish_publish_failure(fp, PublishFailure::RecordTooLarge, now_ms),
+        }
+    }
+
+    fn enter_verifying_lookup(&mut self) -> Vec<RendezvousEffect> {
+        let phase = std::mem::replace(&mut self.phase, RendezvousPhase::Idle);
+        let RendezvousPhase::VerifyWait { fp, listed, accepted, retry_dht, .. } = phase else {
+            self.phase = phase;
+            return Vec::new();
+        };
+        self.phase = RendezvousPhase::VerifyingLookup { fp, listed, accepted, retry_dht };
+        vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::VerifyPublish }]
+    }
+
+    fn finish_publish_failure(
+        &mut self,
+        fp: u64,
+        reason: PublishFailure,
+        now_ms: u64,
+    ) -> Vec<RendezvousEffect> {
+        self.sched.on_result(now_ms, Some(fp), false);
+        let should_log = !matches!(self.last_publish_log, Some((false, _)));
+        self.last_publish_log = Some((false, 0));
+        let mut effects = vec![RendezvousEffect::PublishSettled(PublishSettled::Failed {
+            reason,
+            retry_in_ms: self.sched.retry_in_ms(now_ms),
+            should_log,
+        })];
+        self.drain_pending_want(now_ms, &mut effects);
+        effects
+    }
+
+    fn drain_pending_want(&mut self, now_ms: u64, effects: &mut Vec<RendezvousEffect>) {
+        if self.want_pending {
+            self.want_pending = false;
+            effects.extend(self.try_start_resolve(now_ms));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1064,5 +1648,294 @@ mod tests {
         assert!(open_txt_for(&BoardSecret::Legacy(base), &txt).is_none());
         assert!(open_txt(&base, &txt).is_none());
         assert!(open_txt_for(&BoardSecret::CreatorBound { nonce, creator: [0x55u8; 32] }, &txt).is_none());
+    }
+
+    #[test]
+    fn merge_resolved_txt_and_prepare_publish_txt_round_trip() {
+        let board = BoardSecret::Legacy([0x11; 32]);
+        let now = ENTRY_MAX_AGE_MS + 50_000;
+        let peer_a = Entry { id: [0xA; 32], addr: vec![1, 2], seen_ms: now - 1_000 };
+        let peer_b = Entry { id: [0xB; 32], addr: vec![3, 4], seen_ms: now - 500 };
+        let stale = Entry { id: [0xC; 32], addr: vec![5], seen_ms: 0 };
+        let txt_1 = seal_txt_for(&board, &Record { entries: vec![peer_a.clone(), stale] }).unwrap();
+        let txt_2 = seal_txt_for(&board, &Record { entries: vec![peer_b.clone()] }).unwrap();
+        let garbage = vec!["0not-valid".to_string()];
+
+        let merged = merge_resolved_txt(
+            &board,
+            [(100, txt_1.as_slice()), (500, garbage.as_slice()), (200, txt_2.as_slice())],
+            now,
+        );
+        // Unreadable packet's higher timestamp is still tracked so publishes beat it.
+        assert_eq!(merged.newest_us, Some(500));
+        assert!(merged.record.contains(&peer_a.id));
+        assert!(merged.record.contains(&peer_b.id));
+        assert!(!merged.record.contains(&[0xC; 32]), "stale entry dropped");
+
+        let me = Entry { id: [0x1; 32], addr: vec![9, 9], seen_ms: now };
+        let prepared = prepare_publish_txt(&board, merged, me.clone(), now).unwrap();
+        assert_eq!(prepared.newest_seen_us, Some(500));
+        assert_eq!(prepared.listed, 3);
+        let opened = open_txt_for(&board, &prepared.txt).unwrap();
+        assert_eq!(opened.entries[0], me);
+        assert!(opened.contains(&peer_a.id));
+        assert!(opened.contains(&peer_b.id));
+    }
+
+    #[test]
+    fn rendezvous_machine_resolves_before_publishing_then_verifies_and_backs_off() {
+        let board = BoardSecret::Legacy([0x22; 32]);
+        let me = [0x01; 32];
+        let peer = Entry { id: [0x02; 32], addr: vec![10, 20], seen_ms: 10_000 };
+        let mut m = RendezvousMachine::new(RendezvousConfig::native_board(board, me), 10_000, 7);
+
+        // Start resolves first even when local address is already known.
+        let lan = LocalAddr { addr: vec![1, 2, 3], has_relay: false };
+        assert_eq!(m.on_start(10_000, Some(lan.clone())), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve }]);
+        assert!(!m.is_idle());
+
+        let fx = m.on_resolve_complete(
+            ResolvedRecord { record: Record { entries: vec![peer.clone()] }, newest_us: Some(42) },
+            |_| Some(true),
+            10_050,
+        );
+        assert_eq!(fx, vec![RendezvousEffect::SeedPeers(vec![peer.clone()]), RendezvousEffect::SetRelayUpdates(false)]);
+        assert!(m.is_idle());
+        assert!(!m.has_quick_retry());
+
+        // First tick starts pre-publish lookup (native doesn't reuse resolves).
+        assert_eq!(m.on_tick(10_100, Some(lan.clone())), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }]);
+        let fx = m.on_pre_publish_lookup_complete(
+            ResolvedRecord { record: Record { entries: vec![peer.clone()] }, newest_us: Some(42) },
+            10_200,
+        );
+        let (txt, listed) = match fx.as_slice() {
+            [RendezvousEffect::PublishTxt { txt, newest_seen_us: Some(42), listed: 2, reused_resolve_ms: None }] => {
+                (txt.clone(), 2usize)
+            }
+            other => panic!("unexpected publish effects: {other:?}"),
+        };
+        let sealed_rec = open_txt_for(&board, &txt).unwrap();
+        assert_eq!(sealed_rec.entries[0].id, me);
+        assert_eq!(sealed_rec.entries.len(), listed);
+
+        // Put succeeds -> schedules verify after VERIFY_DELAY_MS.
+        assert_eq!(
+            m.on_publish_put_complete(PublishPutOutcome::Accepted { accepted: 1, retry_dht: false }, 10_300),
+            vec![RendezvousEffect::ScheduleTick { delay_ms: VERIFY_DELAY_MS }],
+        );
+        // Ticks before VERIFY_DELAY_MS do nothing.
+        assert!(m.on_tick(10_300 + VERIFY_DELAY_MS - 1, Some(lan.clone())).is_empty());
+        // Tick at deadline triggers VerifyPublish lookup.
+        assert_eq!(
+            m.on_tick(10_300 + VERIFY_DELAY_MS, Some(lan.clone())),
+            vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::VerifyPublish }],
+        );
+        let fx = m.on_verify_lookup_complete(ResolvedRecord { record: sealed_rec, newest_us: Some(100) }, 13_400);
+        assert!(matches!(
+            fx.as_slice(),
+            [RendezvousEffect::PublishSettled(PublishSettled::Ok {
+                accepted: 1,
+                listed: 2,
+                retry_dht: false,
+                should_log: true,
+                ..
+            })]
+        ));
+        assert!(m.is_idle());
+        // Not due again immediately with same LAN address.
+        assert!(m.on_tick(14_000, Some(lan)).is_empty());
+
+        // First relay arrival republishes immediately without waiting PUBLISH_MIN_GAP_MS.
+        let relayed = LocalAddr { addr: vec![1, 2, 3, 4], has_relay: true };
+        assert_eq!(
+            m.on_tick(14_500, Some(relayed)),
+            vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }],
+        );
+    }
+
+    #[test]
+    fn rendezvous_machine_retries_with_backoff_on_clobber_partial_dht_and_put_failure() {
+        let board = BoardSecret::Legacy([0x33; 32]);
+        let me = [0x01; 32];
+        let mut cfg = RendezvousConfig::native_board(board, me);
+        cfg.retry_jitter = false;
+        let mut m = RendezvousMachine::new(cfg, 0, 1);
+        let addr = LocalAddr { addr: vec![7, 8], has_relay: true };
+
+        // Complete initial resolve with a dialable peer so quick retries don't trigger during backoff checks.
+        let _ = m.on_start(0, Some(addr.clone()));
+        let dialable_peer = Entry { id: [0x02; 32], addr: vec![9], seen_ms: 0 };
+        let _ = m.on_resolve_complete(
+            ResolvedRecord { record: Record { entries: vec![dialable_peer] }, newest_us: Some(1) },
+            |_| Some(true),
+            10,
+        );
+
+        // 1. Clobbered during verify -> failure with PUBLISH_RETRY_MIN_MS backoff.
+        assert_eq!(m.on_tick(20, Some(addr.clone())), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }]);
+        let _ = m.on_pre_publish_lookup_complete(ResolvedRecord::default(), 30);
+        assert_eq!(
+            m.on_publish_put_complete(PublishPutOutcome::Accepted { accepted: 1, retry_dht: false }, 40),
+            vec![RendezvousEffect::ScheduleTick { delay_ms: VERIFY_DELAY_MS }],
+        );
+        assert_eq!(m.on_scheduled_tick(40 + VERIFY_DELAY_MS), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::VerifyPublish }]);
+        let fx = m.on_verify_lookup_complete(ResolvedRecord::default(), 3_100);
+        assert_eq!(
+            fx,
+            vec![RendezvousEffect::PublishSettled(PublishSettled::Failed {
+                reason: PublishFailure::Clobbered,
+                retry_in_ms: PUBLISH_RETRY_MIN_MS,
+                should_log: true,
+            })],
+        );
+        assert!(m.on_tick(3_100 + PUBLISH_RETRY_MIN_MS - 1, Some(addr.clone())).is_empty());
+
+        // 2. Transport put failure -> doubles backoff, suppresses duplicate failure log.
+        let t2 = 3_100 + PUBLISH_RETRY_MIN_MS;
+        assert_eq!(m.on_tick(t2, Some(addr.clone())), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }]);
+        let _ = m.on_pre_publish_lookup_complete(ResolvedRecord::default(), t2 + 10);
+        let fx = m.on_publish_put_complete(PublishPutOutcome::Failed("relay down".into()), t2 + 20);
+        assert_eq!(
+            fx,
+            vec![RendezvousEffect::PublishSettled(PublishSettled::Failed {
+                reason: PublishFailure::Transport("relay down".into()),
+                retry_in_ms: PUBLISH_RETRY_MIN_MS * 2,
+                should_log: false,
+            })],
+        );
+
+        // 3. Partial DHT success (verified on relay, under-replicated on DHT) -> Ok + retry backoff.
+        let t3 = t2 + 20 + PUBLISH_RETRY_MIN_MS * 2;
+        assert_eq!(m.on_tick(t3, Some(addr.clone())), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }]);
+        let _ = m.on_pre_publish_lookup_complete(ResolvedRecord::default(), t3 + 10);
+        let _ = m.on_publish_put_complete(PublishPutOutcome::Accepted { accepted: 2, retry_dht: true }, t3 + 20);
+        let _ = m.on_scheduled_tick(t3 + 20 + VERIFY_DELAY_MS);
+        let verified = ResolvedRecord {
+            record: Record { entries: vec![Entry { id: me, addr: addr.addr.clone(), seen_ms: t3 + 10 }] },
+            newest_us: Some(1),
+        };
+        let fx = m.on_verify_lookup_complete(verified, t3 + 3_050);
+        assert_eq!(
+            fx,
+            vec![RendezvousEffect::PublishSettled(PublishSettled::Ok {
+                accepted: 2,
+                listed: 1,
+                retry_dht: true,
+                retry_in_ms: PUBLISH_RETRY_MIN_MS * 4,
+                should_log: true,
+            })],
+        );
+    }
+
+    #[test]
+    fn rendezvous_machine_invite_channel_publishes_first_and_reuses_recent_resolve() {
+        let board = BoardSecret::Legacy([0x44; 32]);
+        let me = [0x01; 32];
+        let mut m = RendezvousMachine::new(RendezvousConfig::web_channel(board, me, true), 1_000, 9);
+        let addr = LocalAddr { addr: vec![1, 2], has_relay: true };
+
+        // Owner publishes immediately before resolving.
+        assert_eq!(m.on_start(1_000, Some(addr.clone())), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }]);
+        let _ = m.on_pre_publish_lookup_complete(ResolvedRecord::default(), 1_050);
+        let _ = m.on_publish_put_complete(PublishPutOutcome::Accepted { accepted: 1, retry_dht: false }, 1_100);
+        let _ = m.on_scheduled_tick(1_100 + VERIFY_DELAY_MS);
+        let verified = ResolvedRecord {
+            record: Record { entries: vec![Entry { id: me, addr: addr.addr.clone(), seen_ms: 1_050 }] },
+            newest_us: Some(50),
+        };
+        // Once the first publish finishes, the queued initial resolve runs right away.
+        let fx = m.on_verify_lookup_complete(verified, 4_200);
+        assert_eq!(fx.len(), 2);
+        assert!(matches!(fx[0], RendezvousEffect::PublishSettled(PublishSettled::Ok { .. })));
+        assert_eq!(fx[1], RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve });
+
+        // Resolve completes at t=4_300 with a peer, cached for reuse.
+        let peer = Entry { id: [0x09; 32], addr: vec![9], seen_ms: 4_200 };
+        let _ = m.on_resolve_complete(
+            ResolvedRecord { record: Record { entries: vec![peer] }, newest_us: Some(77) },
+            |_| Some(true),
+            4_300,
+        );
+
+        // Now test resolve reuse on web board: resolve at t=10_000, then address arrives at t=13_000.
+        let mut wb = RendezvousMachine::new(RendezvousConfig::web_board(board, me), 10_000, 3);
+        assert_eq!(wb.on_start(10_000, None), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve }]);
+        let _ = wb.on_resolve_complete(
+            ResolvedRecord { record: Record::default(), newest_us: Some(99) },
+            |_| Some(true),
+            10_500,
+        );
+        // Publish at t=13_200 reuses the resolve started at t=10_000 (3_200 ms old <= PUBLISH_REUSES_RESOLVE_MS).
+        let fx = wb.on_tick(13_200, Some(addr));
+        assert!(matches!(
+            fx.as_slice(),
+            [RendezvousEffect::PublishTxt { newest_seen_us: Some(99), listed: 1, reused_resolve_ms: Some(3_200), .. }]
+        ));
+    }
+
+    #[test]
+    fn rendezvous_machine_tracks_quick_retries_and_relay_updates_lifecycle() {
+        let board = BoardSecret::Legacy([0x55; 32]);
+        let me = [0x01; 32];
+        let peer_lan = Entry { id: [0x02; 32], addr: vec![1], seen_ms: 10_000 };
+        let peer_relay = Entry { id: [0x02; 32], addr: vec![1, 2], seen_ms: 20_000 };
+        let mut m = RendezvousMachine::new(RendezvousConfig::native_board(board, me), 10_000, 5);
+
+        // Initial resolve returns a LAN-only peer -> keeps relay updates active and schedules 2s quick retry.
+        assert_eq!(m.on_start(10_000, None), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve }]);
+        let fx = m.on_resolve_complete(
+            ResolvedRecord { record: Record { entries: vec![peer_lan.clone()] }, newest_us: Some(1) },
+            |_| Some(false),
+            10_000,
+        );
+        assert_eq!(fx, vec![RendezvousEffect::SetRelayUpdates(true), RendezvousEffect::SeedPeers(vec![peer_lan])]);
+        assert!(m.has_quick_retry());
+
+        // Not due before 2s; due at +2s.
+        assert!(m.on_tick(11_999, None).is_empty());
+        assert_eq!(m.on_tick(12_000, None), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve }]);
+
+        // Quick resolve returns a relayed peer -> seeds peer first, then closes relay updates.
+        let fx = m.on_resolve_complete(
+            ResolvedRecord { record: Record { entries: vec![peer_relay.clone()] }, newest_us: Some(2) },
+            |_| Some(true),
+            12_100,
+        );
+        assert_eq!(fx, vec![RendezvousEffect::SeedPeers(vec![peer_relay]), RendezvousEffect::SetRelayUpdates(false)]);
+        assert!(!m.has_quick_retry());
+    }
+
+    #[test]
+    fn rendezvous_machine_publishes_on_tick_even_when_slow_resolve_made_quick_retry_due() {
+        let board = BoardSecret::Legacy([0x66; 32]);
+        let me = [0x01; 32];
+        let local = LocalAddr { addr: vec![1, 2, 3], has_relay: false };
+        let mut m = RendezvousMachine::new(RendezvousConfig::native_board(board, me), 0, 7);
+
+        // Resolve #1 starts at t=0 and takes 10 s (e.g. a timing-out backend). Because `last_at` is 0,
+        // the 2 s quick retry is already due when resolve #1 completes at t=10_000.
+        assert_eq!(m.on_want_peers(0), vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve }]);
+        let fx = m.on_resolve_complete(ResolvedRecord::default(), |_| Some(false), 10_000);
+        assert_eq!(fx, vec![RendezvousEffect::SetRelayUpdates(true)]);
+        assert!(m.has_quick_retry());
+
+        // The first tick at t=10_000 must still start the due publish rather than starving it behind quick retries.
+        assert_eq!(
+            m.on_tick(10_000, Some(local.clone())),
+            vec![RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish }],
+        );
+        let _ = m.on_pre_publish_lookup_complete(ResolvedRecord::default(), 20_000);
+        let _ = m.on_publish_put_complete(PublishPutOutcome::Accepted { accepted: 1, retry_dht: false }, 30_000);
+        let _ = m.on_scheduled_tick(30_000 + VERIFY_DELAY_MS);
+        let verified = ResolvedRecord {
+            record: Record { entries: vec![Entry { id: me, addr: local.addr, seen_ms: 20_000 }] },
+            newest_us: Some(42),
+        };
+        // Once the publish settles, the queued quick resolve runs immediately.
+        let fx = m.on_verify_lookup_complete(verified, 43_000);
+        assert_eq!(fx.len(), 2);
+        assert!(matches!(fx[0], RendezvousEffect::PublishSettled(PublishSettled::Ok { accepted: 1, listed: 1, .. })));
+        assert_eq!(fx[1], RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve });
     }
 }

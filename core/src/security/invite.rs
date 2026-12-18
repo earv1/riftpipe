@@ -25,6 +25,8 @@
 //!     requester also reads the expiry from its link and doesn't ask after it.
 //!   * Owner devices keep requests in an [`InviteInbox`], which rate-limits and expires them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::security::identity::{verify, DeviceId, DeviceKey};
 use crate::security::keywrap::ClientEncKey;
 use crate::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
@@ -81,6 +83,16 @@ pub const RATE_WINDOW_MS: u64 = 60_000;
 /// How long an owner device re-sends its answer to a request that is asked again (the
 /// first answer may have been lost: gossip is ephemeral).
 pub const ANSWER_KEEP_MS: u64 = 600_000;
+/// How often the requester side checks whether a re-send is due, and the owner side
+/// drops expired requests.
+pub const TICK_MS: u64 = 1_000;
+/// How often the owner side re-reads the board's invite records (a peer may have made or
+/// revoked one).
+pub const RECORDS_EVERY_MS: u64 = 5_000;
+/// How often an owner device deletes the board's long-expired invite records ([`InviteRecord::prunable`]).
+pub const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
+/// Most records one prune pass deletes.
+pub const PRUNE_MAX: usize = 100;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -669,6 +681,517 @@ impl InviteInbox {
     }
 }
 
+/// Whether a filename inside [`INVITES_DIR`] is an invite record file.
+pub fn is_record_filename(name: &str) -> bool {
+    name.ends_with(".rec")
+}
+
+/// Decode and verify an invite record loaded from `INVITES_DIR/{name}` for `board`,
+/// checking `honors(maker, revoker)` against the board's trust state.
+pub fn decode_honored_record(
+    name: &str,
+    text: &str,
+    board: &BoardId,
+    honors: impl FnOnce(DeviceId, Option<DeviceId>) -> bool,
+) -> Option<InviteRecord> {
+    if !is_record_filename(name) {
+        return None;
+    }
+    let rec = InviteRecord::decode(text)?;
+    let revoker = rec.revoked.as_ref().map(|r| r.by);
+    let expected = format!("{INVITES_DIR}/{name}");
+    if rec.verify(board) && honors(rec.by, revoker) && record_path(&rec.link.id()) == expected {
+        Some(rec)
+    } else {
+        None
+    }
+}
+
+/// Whether `text` is a decodable invite record for `board` that is [`prunable`](InviteRecord::prunable) at `now_ms`.
+pub fn is_prunable_record(text: &str, board: &BoardId, now_ms: u64) -> bool {
+    InviteRecord::decode(text).is_some_and(|rec| rec.link.board == *board && rec.prunable(now_ms))
+}
+
+/// Select up to [`PRUNE_MAX`] record paths from `(name_or_path, text)` entries that belong to
+/// `board` and are [`prunable`](InviteRecord::prunable) at `now_ms`.
+pub fn prune_records<'a, I>(files: I, board: &BoardId, now_ms: u64) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut out = Vec::new();
+    for (path, text) in files {
+        if out.len() >= PRUNE_MAX {
+            break;
+        }
+        if !is_record_filename(path) {
+            continue;
+        }
+        if is_prunable_record(text, board, now_ms) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+/// Channels to join and leave so the host sits on every non-expired invite record
+/// (including revoked ones, so requests on them are answered [`Verdict::Revoked`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelDiff {
+    pub join: Vec<InviteLink>,
+    pub leave: Vec<InviteId>,
+}
+
+/// Compute which invite channels to join and leave given `records` and currently `active` channels at `now_ms`.
+pub fn diff_channels(
+    records: &BTreeMap<InviteId, InviteRecord>,
+    active: &BTreeSet<InviteId>,
+    now_ms: u64,
+) -> ChannelDiff {
+    let mut wanted: BTreeMap<InviteId, InviteLink> = BTreeMap::new();
+    for (id, rec) in records {
+        if !rec.link.expired(now_ms) {
+            wanted.insert(*id, rec.link);
+        }
+    }
+    let leave: Vec<InviteId> = active.iter().filter(|id| !wanted.contains_key(*id)).copied().collect();
+    let join: Vec<InviteLink> = wanted
+        .into_iter()
+        .filter(|(id, _)| !active.contains(id))
+        .map(|(_, link)| link)
+        .collect();
+    ChannelDiff { join, leave }
+}
+
+/// Why an invite link cannot be activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivateError {
+    WrongBoard,
+    Revoked,
+    Expired,
+}
+
+impl ActivateError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActivateError::WrongBoard => "that invite is for another board",
+            ActivateError::Revoked => "that invite was revoked",
+            ActivateError::Expired => "that invite has expired",
+        }
+    }
+}
+
+/// Outcome of pre-checking whether an invite link needs to be written to storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivateCheck {
+    /// Already recorded and live: resolve at once without rewriting.
+    AlreadyLive,
+    /// Not known live yet: check storage / write a fresh record.
+    NeedsWrite,
+}
+
+/// Validate an existing on-disk invite record read during activation (e.g. written by another tab).
+/// Returns `Ok(ActivateCheck::AlreadyLive)` if it is already honored and live, `Err(...)` if it is
+/// honored and revoked/expired, or `Ok(ActivateCheck::NeedsWrite)` if undecodable or unhonored.
+pub fn check_existing_record(
+    text: &str,
+    id: &InviteId,
+    board: &BoardId,
+    honors: impl FnOnce(DeviceId, Option<DeviceId>) -> bool,
+    now_ms: u64,
+) -> Result<ActivateCheck, ActivateError> {
+    let Some(rec) = InviteRecord::decode(text) else {
+        return Ok(ActivateCheck::NeedsWrite);
+    };
+    let revoker = rec.revoked.as_ref().map(|r| r.by);
+    if rec.link.id() == *id && rec.verify(board) && honors(rec.by, revoker) {
+        match rec.status(now_ms) {
+            InviteStatus::Live => Ok(ActivateCheck::AlreadyLive),
+            InviteStatus::Revoked => Err(ActivateError::Revoked),
+            InviteStatus::Expired => Err(ActivateError::Expired),
+        }
+    } else {
+        Ok(ActivateCheck::NeedsWrite)
+    }
+}
+
+/// Side effects emitted by [`InviteHostMachine`] for a platform shell to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InviteHostEffect {
+    /// Re-read the board's invite records (`invites/*.rec`) and pass them to
+    /// [`InviteHostMachine::on_records_loaded`].
+    ReadRecords,
+    /// Delete up to [`PRUNE_MAX`] prunable invite records from storage.
+    PruneRecords,
+    /// Subscribe to gossip + rendezvous for this invite's channel (`link.channel_secret()`), then
+    /// call [`InviteHostMachine::on_channel_joined`].
+    JoinChannel(InviteLink),
+    /// Unsubscribe from this invite's channel.
+    LeaveChannel(InviteId),
+    /// Seal and broadcast `msg` on `invite`'s channel.
+    Send { invite: InviteId, msg: InviteMsg },
+    /// Notify the UI (`riftpipe:invite`) that invites or pending requests changed.
+    NotifyUi,
+}
+
+/// Sans-I/O host-side invite lifecycle policy: record refresh & prune cadence, active channel
+/// reconciliation, inbox maintenance, and request/answer handling.
+#[derive(Debug)]
+pub struct InviteHostMachine {
+    board: BoardId,
+    records: BTreeMap<InviteId, InviteRecord>,
+    channels: BTreeSet<InviteId>,
+    inbox: InviteInbox,
+    last_read_ms: Option<u64>,
+    last_prune_ms: Option<u64>,
+}
+
+impl InviteHostMachine {
+    pub fn new(board: BoardId) -> Self {
+        Self {
+            board,
+            records: BTreeMap::new(),
+            channels: BTreeSet::new(),
+            inbox: InviteInbox::default(),
+            last_read_ms: None,
+            last_prune_ms: None,
+        }
+    }
+
+    pub fn board(&self) -> BoardId {
+        self.board
+    }
+
+    pub fn records(&self) -> &BTreeMap<InviteId, InviteRecord> {
+        &self.records
+    }
+
+    pub fn channels(&self) -> &BTreeSet<InviteId> {
+        &self.channels
+    }
+
+    pub fn inbox(&self) -> &InviteInbox {
+        &self.inbox
+    }
+
+    /// Live invites at `now_ms`, newest first (ties broken by invite id).
+    pub fn live_invites(&self, now_ms: u64) -> Vec<&InviteRecord> {
+        let mut live: Vec<&InviteRecord> =
+            self.records.values().filter(|r| r.status(now_ms) == InviteStatus::Live).collect();
+        live.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then_with(|| a.link.id().cmp(&b.link.id())));
+        live
+    }
+
+    /// Pending requests, oldest first.
+    pub fn pending_requests(&self) -> impl Iterator<Item = &Pending> {
+        self.inbox.pending()
+    }
+
+    /// The pending request from `device` whose invite is still [`InviteStatus::Live`] at `now_ms`.
+    pub fn live_pending_for(&self, device: &DeviceId, now_ms: u64) -> Option<&Pending> {
+        let pending = self.inbox.get(device)?;
+        let live = self.records.get(&pending.invite).is_some_and(|r| r.status(now_ms) == InviteStatus::Live);
+        live.then_some(pending)
+    }
+
+    /// Whether re-reading invite records is due at `now_ms` ([`RECORDS_EVERY_MS`]).
+    pub fn read_due(&self, now_ms: u64) -> bool {
+        self.last_read_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RECORDS_EVERY_MS)
+    }
+
+    /// Whether pruning long-expired invite records is due at `now_ms` ([`PRUNE_EVERY_MS`]).
+    pub fn prune_due(&self, now_ms: u64) -> bool {
+        self.last_prune_ms.is_none_or(|t| now_ms.saturating_sub(t) >= PRUNE_EVERY_MS)
+    }
+
+    /// Periodic tick (`TICK_MS`): requests a record reread every [`RECORDS_EVERY_MS`], otherwise
+    /// prunes expired/ended pending requests and notifies the UI if any dropped.
+    pub fn on_tick(&mut self, now_ms: u64) -> Vec<InviteHostEffect> {
+        if self.read_due(now_ms) {
+            self.last_read_ms = Some(now_ms);
+            return vec![InviteHostEffect::ReadRecords];
+        }
+        if self.prune_inbox(now_ms) {
+            vec![InviteHostEffect::NotifyUi]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Explicit wake (e.g. an invite was just created or revoked locally): reread records at once.
+    pub fn on_wake(&mut self, now_ms: u64) -> Vec<InviteHostEffect> {
+        self.last_read_ms = Some(now_ms);
+        vec![InviteHostEffect::ReadRecords]
+    }
+
+    /// Apply a freshly loaded set of honored invite records at `now_ms`: diffs active channels,
+    /// triggers record pruning if [`PRUNE_EVERY_MS`] has elapsed, prunes ended inbox rows, and
+    /// notifies the UI.
+    pub fn on_records_loaded(
+        &mut self,
+        fresh: impl IntoIterator<Item = InviteRecord>,
+        now_ms: u64,
+    ) -> Vec<InviteHostEffect> {
+        self.last_read_ms = Some(now_ms);
+        self.records = fresh.into_iter().map(|r| (r.link.id(), r)).collect();
+        let diff = diff_channels(&self.records, &self.channels, now_ms);
+        let mut effects = Vec::new();
+        for id in diff.leave {
+            self.channels.remove(&id);
+            effects.push(InviteHostEffect::LeaveChannel(id));
+        }
+        for link in diff.join {
+            effects.push(InviteHostEffect::JoinChannel(link));
+        }
+        if self.prune_due(now_ms) {
+            self.last_prune_ms = Some(now_ms);
+            effects.push(InviteHostEffect::PruneRecords);
+        }
+        self.prune_inbox(now_ms);
+        effects.push(InviteHostEffect::NotifyUi);
+        effects
+    }
+
+    /// Mark an invite channel as joined after the shell completes [`InviteHostEffect::JoinChannel`].
+    pub fn on_channel_joined(&mut self, id: InviteId) {
+        self.channels.insert(id);
+    }
+
+    /// Mark an invite channel as closed (e.g. receiver stream ended).
+    pub fn on_channel_closed(&mut self, id: &InviteId) {
+        self.channels.remove(id);
+    }
+
+    /// Record a locally saved invite record immediately (before the wake reread completes).
+    pub fn insert_record(&mut self, rec: InviteRecord) {
+        self.records.insert(rec.link.id(), rec);
+    }
+
+    /// Check whether `link` can be activated against this host's known records at `now_ms`.
+    pub fn check_activate(&self, link: &InviteLink, now_ms: u64) -> Result<ActivateCheck, ActivateError> {
+        if link.board != self.board {
+            return Err(ActivateError::WrongBoard);
+        }
+        match self.records.get(&link.id()).map(|r| r.status(now_ms)) {
+            Some(InviteStatus::Live) => Ok(ActivateCheck::AlreadyLive),
+            Some(InviteStatus::Revoked) => Err(ActivateError::Revoked),
+            Some(InviteStatus::Expired) => Err(ActivateError::Expired),
+            None if link.expired(now_ms) => Err(ActivateError::Expired),
+            None => Ok(ActivateCheck::NeedsWrite),
+        }
+    }
+
+    /// Produce a signed revoked copy of live invite `id` if `may_revoke` permits it.
+    pub fn prepare_revoke(
+        &self,
+        me: &DeviceKey,
+        id: &InviteId,
+        may_revoke: bool,
+        now_ms: u64,
+    ) -> Option<InviteRecord> {
+        let mut rec = self.records.get(id)?.clone();
+        if rec.status(now_ms) != InviteStatus::Live || !may_revoke {
+            return None;
+        }
+        rec.revoke(me, now_ms);
+        Some(rec)
+    }
+
+    /// Handle a decoded message received on `invite`'s channel at `now_ms`.
+    pub fn on_message(
+        &mut self,
+        invite: InviteId,
+        msg: InviteMsg,
+        may_answer: bool,
+        answerer_may_answer: impl FnOnce(DeviceId) -> bool,
+        signer: impl FnOnce() -> DeviceKey,
+        now_ms: u64,
+    ) -> Vec<InviteHostEffect> {
+        match msg {
+            InviteMsg::Ask(req) => {
+                if !may_answer {
+                    return Vec::new();
+                }
+                let ended = match self.records.get(&invite).map(|r| r.status(now_ms)) {
+                    None => return Vec::new(),
+                    Some(InviteStatus::Live) => None,
+                    Some(InviteStatus::Revoked) => Some(Verdict::Revoked),
+                    Some(InviteStatus::Expired) => Some(Verdict::Expired),
+                };
+                if let Some(verdict) = ended {
+                    if req.verify(&invite) {
+                        let me = signer();
+                        let answer = InviteAnswer::create(&me, "", &invite, req.request.device_id, req.nonce, verdict);
+                        return vec![InviteHostEffect::Send { invite, msg: InviteMsg::Answer(answer) }];
+                    }
+                    return Vec::new();
+                }
+                match self.inbox.offer(req, &invite, now_ms) {
+                    Offered::Shown => vec![InviteHostEffect::NotifyUi],
+                    Offered::Answered(a) => vec![InviteHostEffect::Send { invite, msg: InviteMsg::Answer(*a) }],
+                    Offered::Pending | Offered::Dropped => Vec::new(),
+                }
+            }
+            InviteMsg::Answer(a) => {
+                if a.verify(&invite) && answerer_may_answer(a.by) && self.inbox.settle(a, now_ms) {
+                    vec![InviteHostEffect::NotifyUi]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Answer `device`'s pending request, emitting [`InviteHostEffect::Send`] (when its channel is
+    /// open) and [`InviteHostEffect::NotifyUi`]. Returns `None` if no pending request exists or the
+    /// channel is not currently open.
+    pub fn answer_request(
+        &mut self,
+        by: &DeviceKey,
+        by_name: &str,
+        device: &DeviceId,
+        verdict: impl FnOnce(&Pending) -> Verdict,
+        now_ms: u64,
+    ) -> Option<Vec<InviteHostEffect>> {
+        let invite = self.inbox.get(device)?.invite;
+        if !self.channels.contains(&invite) {
+            return None;
+        }
+        let (invite, answer) = self.inbox.answer(by, by_name, device, verdict, now_ms)?;
+        Some(vec![
+            InviteHostEffect::Send { invite, msg: InviteMsg::Answer(answer) },
+            InviteHostEffect::NotifyUi,
+        ])
+    }
+
+    fn prune_inbox(&mut self, now_ms: u64) -> bool {
+        let records = &self.records;
+        let dropped = self
+            .inbox
+            .drop_invites(|id| !records.get(id).is_some_and(|r| r.status(now_ms) == InviteStatus::Live));
+        dropped | self.inbox.prune(now_ms)
+    }
+}
+
+/// Side effects emitted by [`InviteJoinMachine`] for a platform shell to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InviteJoinEffect {
+    /// Seal and broadcast `msg` on the invite's channel.
+    Send(Box<InviteMsg>),
+    /// Ask rendezvous to resolve the invite channel record (no peers reached yet).
+    WantPeers,
+    /// Notify the UI (`riftpipe:invite`) that requester state changed.
+    NotifyUi,
+    /// Stop listening on the invite channel (invite expired or request settled).
+    Stop,
+}
+
+/// Sans-I/O requester-side invite lifecycle policy: initial ask / expired check, retry cadence,
+/// peer-arrival nudges, expiry detection, and answer settlement.
+pub struct InviteJoinMachine {
+    invite: InviteLink,
+    ask: Option<InviteAsk>,
+    outcome: Option<InviteOutcome>,
+    peers: usize,
+}
+
+impl InviteJoinMachine {
+    /// Start a join request for `invite` at `now_ms`. If `invite` is already expired, sets
+    /// [`InviteOutcome::Expired`] immediately and emits `[NotifyUi, Stop]` without sending.
+    pub fn new(
+        invite: InviteLink,
+        key: DeviceKey,
+        name: &str,
+        nonce: [u8; 16],
+        now_ms: u64,
+    ) -> (Self, Vec<InviteJoinEffect>) {
+        if invite.expired(now_ms) {
+            return (Self::expired(invite), vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop]);
+        }
+        let ask = InviteAsk::new(key, name, invite, nonce, now_ms);
+        let msg = ask.message();
+        let machine = Self { invite, ask: Some(ask), outcome: None, peers: 0 };
+        (machine, vec![InviteJoinEffect::Send(Box::new(msg)), InviteJoinEffect::NotifyUi])
+    }
+
+    /// Construct a settled expired join state without generating a device key or opening a channel.
+    pub fn expired(invite: InviteLink) -> Self {
+        Self { invite, ask: None, outcome: Some(InviteOutcome::Expired), peers: 0 }
+    }
+
+    pub fn invite(&self) -> InviteLink {
+        self.invite
+    }
+
+    pub fn outcome(&self) -> Option<&InviteOutcome> {
+        self.outcome.as_ref()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub fn safety_code(&self) -> String {
+        self.ask.as_ref().map(|k| k.safety_code()).unwrap_or_default()
+    }
+
+    pub fn peers(&self) -> usize {
+        self.peers
+    }
+
+    /// Periodic tick (`TICK_MS`): checks invite expiry, re-sends when due, and asks rendezvous for
+    /// peers while `peers == 0`.
+    pub fn on_tick(&mut self, now_ms: u64) -> Vec<InviteJoinEffect> {
+        if self.outcome.is_some() {
+            return Vec::new();
+        }
+        if self.invite.expired(now_ms) {
+            self.outcome = Some(InviteOutcome::Expired);
+            return vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop];
+        }
+        let mut effects = Vec::new();
+        if let Some(msg) = self.ask.as_mut().and_then(|a| a.due(now_ms)) {
+            effects.push(InviteJoinEffect::Send(Box::new(msg)));
+        }
+        if self.peers == 0 {
+            effects.push(InviteJoinEffect::WantPeers);
+        }
+        effects
+    }
+
+    /// Gossip neighbor count changed: nudges a re-send when a new peer arrived and notifies UI.
+    pub fn on_peers_changed(&mut self, peers: usize, now_ms: u64) -> Vec<InviteJoinEffect> {
+        let up = peers > self.peers;
+        self.peers = peers;
+        let mut effects = Vec::new();
+        if up && self.outcome.is_none() {
+            if let Some(msg) = self.ask.as_mut().and_then(|a| a.nudge(now_ms)) {
+                effects.push(InviteJoinEffect::Send(Box::new(msg)));
+            }
+        }
+        effects.push(InviteJoinEffect::NotifyUi);
+        effects
+    }
+
+    /// Handle a decoded message received on the invite's channel.
+    pub fn on_message(
+        &mut self,
+        msg: InviteMsg,
+        topic_of_link: impl Fn(&str) -> Option<[u8; 32]>,
+    ) -> Vec<InviteJoinEffect> {
+        if self.outcome.is_some() {
+            return Vec::new();
+        }
+        let InviteMsg::Answer(answer) = msg else {
+            return Vec::new();
+        };
+        let Some(outcome) = self.ask.as_ref().and_then(|a| a.receive(&answer, topic_of_link)) else {
+            return Vec::new();
+        };
+        self.outcome = Some(outcome);
+        vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,5 +1506,284 @@ mod tests {
         assert!(inbox.settle(answer.clone(), now));
         assert_eq!(inbox.pending().count(), 0);
         assert_eq!(inbox.offer(r, &ID, now + 1), Offered::Answered(Box::new(answer)), "and re-sends it");
+    }
+
+    #[test]
+    fn prune_records_respects_grace_board_and_max_cap() {
+        let board_a = board_id_of(&topic());
+        let board_b = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[60; 32]);
+        let now = INVITE_PRUNE_GRACE_MS * 10;
+
+        let make = |board: BoardId, expires_ms: u64, seed: u8| {
+            let link = InviteLink { key: [seed; 16], board, expires_ms };
+            let rec = InviteRecord::create(&owner, link, 1_000);
+            (record_path(&link.id()), rec.encode())
+        };
+
+        let (p_live, t_live) = make(board_a, now + 60_000, 1);
+        let (p_recent_exp, t_recent_exp) = make(board_a, now - 1_000, 2);
+        let (p_prunable, t_prunable) = make(board_a, now - INVITE_PRUNE_GRACE_MS, 3);
+        let (p_other_board, t_other_board) = make(board_b, now - INVITE_PRUNE_GRACE_MS - 1, 4);
+
+        let files = vec![
+            (p_live.as_str(), t_live.as_str()),
+            (p_recent_exp.as_str(), t_recent_exp.as_str()),
+            (p_prunable.as_str(), t_prunable.as_str()),
+            (p_other_board.as_str(), t_other_board.as_str()),
+            ("invites/not-a-rec.txt", t_prunable.as_str()),
+            ("invites/corrupt.rec", "not a record"),
+        ];
+        assert_eq!(prune_records(files, &board_a, now), vec![p_prunable]);
+
+        // Cap at PRUNE_MAX.
+        let many: Vec<(String, String)> = (0..PRUNE_MAX + 15)
+            .map(|i| {
+                let mut key = [0u8; 16];
+                key[..4].copy_from_slice(&(i as u32).to_le_bytes());
+                let link = InviteLink { key, board: board_a, expires_ms: 1 };
+                (record_path(&link.id()), InviteRecord::create(&owner, link, 0).encode())
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = many.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        assert_eq!(prune_records(refs, &board_a, now).len(), PRUNE_MAX);
+    }
+
+    #[test]
+    fn decode_honored_record_checks_filename_board_and_trust() {
+        let board_a = board_id_of(&topic());
+        let board_b = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[61; 32]);
+        let link = InviteLink::generate(board_a, 1_000, INVITE_TTL_MS);
+        let rec = InviteRecord::create(&owner, link, 1_000);
+        let text = rec.encode();
+        let file = record_path(&link.id()).strip_prefix(&format!("{INVITES_DIR}/")).unwrap().to_string();
+
+        assert!(decode_honored_record(&file, &text, &board_a, |_, _| true).is_some());
+        assert!(decode_honored_record("wrong.rec", &text, &board_a, |_, _| true).is_none());
+        assert!(decode_honored_record("wrong.txt", &text, &board_a, |_, _| true).is_none());
+        assert!(decode_honored_record(&file, &text, &board_b, |_, _| true).is_none());
+        assert!(decode_honored_record(&file, &text, &board_a, |_, _| false).is_none());
+    }
+
+    #[test]
+    fn host_machine_paces_record_reads_prunes_and_reconciles_channels() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[62; 32]);
+        let mut host = InviteHostMachine::new(board);
+
+        // First tick immediately requests a record reread.
+        assert_eq!(host.on_tick(1_000), vec![InviteHostEffect::ReadRecords]);
+        // Before RECORDS_EVERY_MS, ticks do not reread.
+        assert_eq!(host.on_tick(1_000 + RECORDS_EVERY_MS - 1), Vec::new());
+
+        let live_link = InviteLink { key: [1; 16], board, expires_ms: 100_000 };
+        let revoked_link = InviteLink { key: [2; 16], board, expires_ms: 100_000 };
+        let expired_link = InviteLink { key: [3; 16], board, expires_ms: 500 };
+        let live_rec = InviteRecord::create(&owner, live_link, 100);
+        let mut revoked_rec = InviteRecord::create(&owner, revoked_link, 200);
+        revoked_rec.revoke(&owner, 300);
+        let expired_rec = InviteRecord::create(&owner, expired_link, 50);
+
+        // Loading records joins both live and non-expired revoked channels, skips expired,
+        // triggers initial prune, and notifies UI.
+        let fx = host.on_records_loaded([live_rec.clone(), revoked_rec.clone(), expired_rec], 1_000);
+        assert!(fx.contains(&InviteHostEffect::JoinChannel(live_link)));
+        assert!(fx.contains(&InviteHostEffect::JoinChannel(revoked_link)));
+        assert!(!fx.contains(&InviteHostEffect::JoinChannel(expired_link)));
+        assert!(fx.contains(&InviteHostEffect::PruneRecords));
+        assert!(fx.contains(&InviteHostEffect::NotifyUi));
+
+        // Simulate only live_link succeeding to join; revoked_link failed and should be retried.
+        host.on_channel_joined(live_link.id());
+        let fx2 = host.on_records_loaded([live_rec.clone(), revoked_rec.clone()], 2_000);
+        assert!(!fx2.contains(&InviteHostEffect::JoinChannel(live_link)));
+        assert!(fx2.contains(&InviteHostEffect::JoinChannel(revoked_link)));
+        assert!(!fx2.contains(&InviteHostEffect::PruneRecords), "prune respects PRUNE_EVERY_MS");
+
+        host.on_channel_joined(revoked_link.id());
+        // Wake forces a reread even before RECORDS_EVERY_MS.
+        assert_eq!(host.on_wake(2_500), vec![InviteHostEffect::ReadRecords]);
+        // Next reread after PRUNE_EVERY_MS triggers pruning again; after expiry both channels leave.
+        let later = 1_000 + PRUNE_EVERY_MS;
+        assert_eq!(host.on_tick(later), vec![InviteHostEffect::ReadRecords]);
+        let fx3 = host.on_records_loaded([live_rec, revoked_rec], later);
+        assert!(fx3.contains(&InviteHostEffect::LeaveChannel(live_link.id())));
+        assert!(fx3.contains(&InviteHostEffect::LeaveChannel(revoked_link.id())));
+        assert!(fx3.contains(&InviteHostEffect::PruneRecords));
+        assert!(host.channels().is_empty());
+    }
+
+    #[test]
+    fn host_machine_handles_requests_ended_invites_and_answers() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[63; 32]);
+        let other_owner = DeviceKey::from_seed(&[64; 32]);
+        let joiner = DeviceKey::from_seed(&[65; 32]);
+        let mut host = InviteHostMachine::new(board);
+
+        let live_link = InviteLink { key: [11; 16], board, expires_ms: 500_000 };
+        let revoked_link = InviteLink { key: [12; 16], board, expires_ms: 500_000 };
+        let live_rec = InviteRecord::create(&owner, live_link, 1_000);
+        let mut revoked_rec = InviteRecord::create(&owner, revoked_link, 1_000);
+        revoked_rec.revoke(&owner, 1_500);
+
+        host.on_records_loaded([live_rec.clone(), revoked_rec], 2_000);
+        host.on_channel_joined(live_link.id());
+        host.on_channel_joined(revoked_link.id());
+
+        // Ask on revoked invite is answered Verdict::Revoked immediately.
+        let req_rev = InviteRequest::create(&joiner, "Bob", &revoked_link.id(), [1; 16], 2_000);
+        let fx = host.on_message(
+            revoked_link.id(),
+            InviteMsg::Ask(req_rev),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[60; 32]),
+            2_000,
+        );
+        assert_eq!(fx.len(), 1);
+        match &fx[0] {
+            InviteHostEffect::Send { invite, msg: InviteMsg::Answer(ans) } => {
+                assert_eq!(*invite, revoked_link.id());
+                assert_eq!(ans.verdict, Verdict::Revoked);
+            }
+            other => panic!("expected revoked answer, got {other:?}"),
+        }
+
+        // Ask on live invite when !may_answer is ignored.
+        let req_live = InviteRequest::create(&joiner, "Bob", &live_link.id(), [2; 16], 2_000);
+        assert!(host
+            .on_message(
+                live_link.id(),
+                InviteMsg::Ask(req_live.clone()),
+                false,
+                |_| true,
+                || DeviceKey::from_seed(&[60; 32]),
+                2_000,
+            )
+            .is_empty());
+
+        // Ask on live invite when may_answer shows up in inbox and notifies UI.
+        assert_eq!(
+            host.on_message(
+                live_link.id(),
+                InviteMsg::Ask(req_live.clone()),
+                true,
+                |_| true,
+                || DeviceKey::from_seed(&[60; 32]),
+                2_000,
+            ),
+            vec![InviteHostEffect::NotifyUi]
+        );
+        assert!(host.live_pending_for(&joiner.id(), 2_000).is_some());
+
+        // Unauthorized answer does not settle the pending request.
+        let fake_ans = InviteAnswer::create(&other_owner, "X", &live_link.id(), joiner.id(), [2; 16], Verdict::Deny);
+        assert!(host
+            .on_message(
+                live_link.id(),
+                InviteMsg::Answer(fake_ans.clone()),
+                true,
+                |_| false,
+                || DeviceKey::from_seed(&[60; 32]),
+                2_100,
+            )
+            .is_empty());
+        assert!(host.live_pending_for(&joiner.id(), 2_100).is_some());
+
+        // Answering locally emits Send + NotifyUi, and a repeat ask gets the cached answer.
+        let ans_fx = host
+            .answer_request(&owner, "Alice", &joiner.id(), |_| Verdict::Deny, 2_200)
+            .expect("answered");
+        assert_eq!(ans_fx.len(), 2);
+        assert!(matches!(ans_fx[0], InviteHostEffect::Send { invite, msg: InviteMsg::Answer(_) } if invite == live_link.id()));
+        assert_eq!(ans_fx[1], InviteHostEffect::NotifyUi);
+
+        let resend = host.on_message(
+            live_link.id(),
+            InviteMsg::Ask(req_live),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[60; 32]),
+            2_500,
+        );
+        assert!(matches!(resend.as_slice(), [InviteHostEffect::Send { msg: InviteMsg::Answer(_), .. }]));
+
+        // Revoking a live invite removes its pending requests on the next tick.
+        let joiner2 = DeviceKey::from_seed(&[66; 32]);
+        let req2 = InviteRequest::create(&joiner2, "Cara", &live_link.id(), [3; 16], 3_000);
+        host.on_message(live_link.id(), InviteMsg::Ask(req2), true, |_| true, || DeviceKey::from_seed(&[60; 32]), 3_000);
+        assert_eq!(host.pending_requests().count(), 1);
+        let revoked = host.prepare_revoke(&owner, &live_link.id(), true, 3_500).expect("revoked");
+        host.insert_record(revoked);
+        assert_eq!(host.on_tick(3_600), vec![InviteHostEffect::NotifyUi]);
+        assert_eq!(host.pending_requests().count(), 0);
+    }
+
+    #[test]
+    fn join_machine_paces_resends_wants_peers_nudges_and_settles() {
+        let t = topic();
+        let board = board_id_of(&t);
+        let owner = DeviceKey::from_seed(&[70; 32]);
+        let joiner = DeviceKey::from_seed(&[71; 32]);
+
+        // Already-expired invite settles immediately without sending.
+        let expired_link = InviteLink { key: [9; 16], board, expires_ms: 500 };
+        let (exp_m, exp_fx) = InviteJoinMachine::new(expired_link, DeviceKey::from_seed(&[71; 32]), "Ann", [1; 16], 500);
+        assert_eq!(exp_m.outcome(), Some(&InviteOutcome::Expired));
+        assert_eq!(exp_fx, vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop]);
+
+        // Live invite emits initial Send + NotifyUi.
+        let link = InviteLink { key: [10; 16], board, expires_ms: 120_000 };
+        let (mut m, fx) = InviteJoinMachine::new(link, DeviceKey::from_seed(&[71; 32]), "Ann", [2; 16], 1_000);
+        assert!(!m.is_finished());
+        assert_eq!(fx.len(), 2);
+        assert!(matches!(&fx[0], InviteJoinEffect::Send(msg) if matches!(msg.as_ref(), InviteMsg::Ask(_))));
+        assert_eq!(fx[1], InviteJoinEffect::NotifyUi);
+
+        // Tick at +1s with 0 peers asks for peers (no resend yet).
+        assert_eq!(m.on_tick(2_000), vec![InviteJoinEffect::WantPeers]);
+
+        // Peer arrives: nudges a resend (past cooldown) and stops asking for peers on ticks.
+        let peer_fx = m.on_peers_changed(1, 5_000);
+        assert!(matches!(peer_fx.as_slice(), [InviteJoinEffect::Send(msg), InviteJoinEffect::NotifyUi] if matches!(msg.as_ref(), InviteMsg::Ask(_))));
+        assert_eq!(m.on_tick(6_000), Vec::new(), "no WantPeers while connected to a peer");
+
+        // Peer leaves: WantPeers resumes on tick.
+        assert_eq!(m.on_peers_changed(0, 6_500), vec![InviteJoinEffect::NotifyUi]);
+        assert_eq!(m.on_tick(7_000), vec![InviteJoinEffect::WantPeers]);
+
+        // Wrong-board approval is ignored; matching approval settles and emits Stop.
+        let req = match &fx[0] {
+            InviteJoinEffect::Send(msg) => match msg.as_ref() {
+                InviteMsg::Ask(r) => r.clone(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let other_topic = topic();
+        let bad_sealed = seal_board_link("https://x/#wrong", &link.id(), &req);
+        let bad_ans = InviteAnswer::create(&owner, "O", &link.id(), joiner.id(), [2; 16], Verdict::Approve(bad_sealed));
+        assert!(m.on_message(InviteMsg::Answer(bad_ans), |_| Some(other_topic)).is_empty());
+        assert!(!m.is_finished());
+
+        let good_sealed = seal_board_link("https://x/#good", &link.id(), &req);
+        let good_ans = InviteAnswer::create(&owner, "O", &link.id(), joiner.id(), [2; 16], Verdict::Approve(good_sealed));
+        assert_eq!(
+            m.on_message(InviteMsg::Answer(good_ans), |_| Some(t)),
+            vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop]
+        );
+        assert_eq!(
+            m.outcome(),
+            Some(&InviteOutcome::Approved { link: "https://x/#good".into(), by_name: "O".into() })
+        );
+        // Further ticks after settlement are no-ops.
+        assert!(m.on_tick(200_000).is_empty());
+
+        // Expiry on tick settles and stops.
+        let (mut m2, _) = InviteJoinMachine::new(link, joiner, "Ann", [3; 16], 1_000);
+        assert_eq!(m2.on_tick(120_000), vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop]);
+        assert_eq!(m2.outcome(), Some(&InviteOutcome::Expired));
     }
 }

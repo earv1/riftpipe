@@ -10,7 +10,7 @@
 //! relays (HTTP GET/PUT, CORS).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::future::Future;
 
 use futures_util::future::Either;
@@ -25,9 +25,10 @@ use wasm_bindgen::prelude::*;
 pub use riftpipe_core::network::rendezvous::DiscoveryMode;
 use riftpipe_core::security::crypto::BoardSecret;
 use riftpipe_core::network::rendezvous::{
-    bep44_signable, fingerprint, open_txt_for, parse_relays, publish_seq_us, relays_or_default, resolve_reusable,
-    seal_txt_for, signing_seed_for, Entry, PublishSchedule, Record, ResolveGate, BACKEND_TIMEOUT_MS,
-    MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME, VERIFY_DELAY_MS,
+    bep44_signable, merge_resolved_txt, open_txt_for, parse_relays, prepare_publish_txt, publish_seq_us,
+    relays_or_default, resolve_reusable, signing_seed_for, Entry, LocalAddr, LookupPurpose, PublishFailure,
+    PublishPutOutcome, PublishSettled, Record, RecordKind, RendezvousConfig, RendezvousEffect, RendezvousMachine,
+    ResolvedRecord, BACKEND_TIMEOUT_MS, MAX_ENTRY_ADDR_LEN, RECORD_TTL_S, TICK_MS, TXT_NAME,
 };
 
 /// How this page's endpoint finds its peers (set by [`set_discovery`]).
@@ -219,15 +220,11 @@ pub fn calls_summary(calls: &[RelayCall]) -> String {
 
 /// What a resolve found: the union of the fresh entries in every relay's record, and the
 /// newest packet timestamp (µs) stored under the board key (the next publish beats it).
-#[derive(Clone, Debug, Default)]
-pub struct Resolved {
-    pub record: Record,
-    pub newest_us: Option<u64>,
-}
+pub type Resolved = ResolvedRecord;
 
 /// Resolve the record at every relay at once (a relay that has no packet under the key can
 /// take seconds to say so), and what each relay call took.
-async fn resolve_record(backends: &[RelayBackend], board: &BoardSecret) -> (Resolved, Vec<RelayCall>) {
+async fn resolve_record(backends: &[RelayBackend], board: &BoardSecret) -> (ResolvedRecord, Vec<RelayCall>) {
     let key = board_key(board).public();
     let now = now_ms();
     let answers = futures_util::future::join_all(backends.iter().map(|b| async move {
@@ -235,7 +232,7 @@ async fn resolve_record(backends: &[RelayBackend], board: &BoardSecret) -> (Reso
         (b, got, now_ms().saturating_sub(now))
     }))
     .await;
-    let mut out = Resolved::default();
+    let mut packets = Vec::new();
     let mut calls = Vec::new();
     for (b, got, ms) in answers {
         let outcome = match &got {
@@ -245,13 +242,10 @@ async fn resolve_record(backends: &[RelayBackend], board: &BoardSecret) -> (Reso
         };
         calls.push(RelayCall { host: b.host.clone(), ms, outcome });
         if let Some(Ok(p)) = got {
-            out.newest_us = out.newest_us.max(Some(p.timestamp().as_micros()));
-            if let Some(mut r) = open_packet(board, &p) {
-                r.retain_fresh(now);
-                out.record.union(r);
-            }
+            packets.push((p.timestamp().as_micros(), p.txt_records(TXT_NAME)));
         }
     }
+    let out = merge_resolved_txt(board, packets.iter().map(|(ts, txt)| (*ts, txt.as_slice())), now);
     (out, calls)
 }
 
@@ -294,7 +288,7 @@ pub struct PublishReport {
     pub put: Vec<RelayCall>,
     /// When (`now_ms`) the first relay accepted the packet: a resolver can find it from then.
     pub first_accepted_at: Option<u64>,
-    /// The verifying resolve's time ([`verify_publish`]), `VERIFY_DELAY_MS` not counted.
+    /// The verifying resolve's time, `VERIFY_DELAY_MS` not counted.
     pub verify_ms: Option<u64>,
 }
 
@@ -313,32 +307,14 @@ impl PublishReport {
     }
 }
 
-/// Resolve (or merge `fresh`, a resolve made at the given time that is still
-/// [`resolve_reusable`]), put `me` first, seal, sign, and PUT to every relay at once.
-/// `Err` (with the timing so far) if none accepted.
-pub async fn publish_once(
+async fn put_txt(
     backends: &[RelayBackend],
     board: &BoardSecret,
-    me: &EndpointAddr,
-    fresh: Option<(u64, Resolved)>,
-) -> Result<PublishReport, String> {
-    let mut report = PublishReport::default();
-    let resolved = match fresh.filter(|(at, _)| resolve_reusable(*at, now_ms())) {
-        Some((at, resolved)) => {
-            report.reused_resolve_ms = Some(now_ms().saturating_sub(at));
-            resolved
-        }
-        None => {
-            let (resolved, calls) = resolve_record(backends, board).await;
-            report.resolve = calls;
-            resolved
-        }
-    };
-    let Resolved { record: mut rec, newest_us } = resolved;
-    let now = now_ms();
-    rec.upsert(entry_of(me, now), now);
-    let txt = seal_txt_for(board, &rec).map_err(|e| e.to_string())?;
-    let packet = sign_record(board, &txt, newest_us)?;
+    txt: &[String],
+    newest_seen_us: Option<u64>,
+    report: &mut PublishReport,
+) -> Result<(), String> {
+    let packet = sign_record(board, txt, newest_seen_us)?;
     let t = now_ms();
     let puts = futures_util::future::join_all(backends.iter().map(|b| {
         let packet = &packet;
@@ -370,25 +346,34 @@ pub async fn publish_once(
     if report.accepted == 0 {
         return Err(format!("{last_err} ({})", report.timing()));
     }
-    report.listed = rec.entries.len();
-    Ok(report)
+    Ok(())
 }
 
-/// After a [`publish_once`], resolve again after `VERIFY_DELAY_MS`: our entry
-/// missing means a concurrent publisher overwrote us (the key is shared).
-async fn verify_publish(
+/// Resolve (or merge `fresh`, a resolve made at the given time that is still
+/// [`resolve_reusable`]), put `me` first, seal, sign, and PUT to every relay at once.
+/// `Err` (with the timing so far) if none accepted.
+pub async fn publish_once(
     backends: &[RelayBackend],
     board: &BoardSecret,
     me: &EndpointAddr,
-    mut report: PublishReport,
+    fresh: Option<(u64, Resolved)>,
 ) -> Result<PublishReport, String> {
-    gloo_timers::future::TimeoutFuture::new(VERIFY_DELAY_MS as u32).await;
-    let t = now_ms();
-    let rec = resolve_once(backends, board).await;
-    report.verify_ms = Some(now_ms().saturating_sub(t));
-    if !rec.entries.iter().any(|e| e.id == *me.id.as_bytes()) {
-        return Err(format!("clobbered by a concurrent publish ({})", report.timing()));
-    }
+    let mut report = PublishReport::default();
+    let resolved = match fresh.filter(|(at, _)| resolve_reusable(*at, now_ms())) {
+        Some((at, resolved)) => {
+            report.reused_resolve_ms = Some(now_ms().saturating_sub(at));
+            resolved
+        }
+        None => {
+            let (resolved, calls) = resolve_record(backends, board).await;
+            report.resolve = calls;
+            resolved
+        }
+    };
+    let now = now_ms();
+    let prepared = prepare_publish_txt(board, resolved, entry_of(me, now), now).map_err(|e| e.to_string())?;
+    report.listed = prepared.listed;
+    put_txt(backends, board, &prepared.txt, prepared.newest_seen_us, &mut report).await?;
     Ok(report)
 }
 
@@ -434,27 +419,152 @@ fn warn(s: &str) {
     web_sys::console::warn_1(&s.into());
 }
 
-/// Which record a [`Rendezvous`] task drives.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecordKind {
-    Board,
-    InviteChannel,
+fn local_addr_of(addr: &EndpointAddr) -> Option<LocalAddr> {
+    (!addr.addrs.is_empty()).then(|| LocalAddr {
+        addr: entry_of(addr, 0).addr,
+        has_relay: addr.addrs.iter().any(TransportAddr::is_relay),
+    })
 }
 
-impl RecordKind {
-    /// How the log lines name the record.
-    fn label(self) -> &'static str {
-        match self {
-            RecordKind::Board => "board record",
-            RecordKind::InviteChannel => "invite channel record",
+struct WebTelemetry {
+    started: u64,
+    addressed_at: Option<u64>,
+    first_publish: bool,
+    first_resolve: bool,
+    last_resolve_calls: Vec<RelayCall>,
+    publish_at: u64,
+    publish_report: PublishReport,
+}
+
+impl WebTelemetry {
+    fn new(started: u64) -> Self {
+        Self {
+            started,
+            addressed_at: None,
+            first_publish: true,
+            first_resolve: true,
+            last_resolve_calls: Vec::new(),
+            publish_at: started,
+            publish_report: PublishReport::default(),
         }
     }
 
-    /// What paces the record's resolves.
-    fn gate(self) -> ResolveGate {
-        match self {
-            RecordKind::Board => ResolveGate::new(),
-            RecordKind::InviteChannel => ResolveGate::channel(),
+    fn note_addr(&mut self, local: &Option<LocalAddr>, now: u64) {
+        if local.is_some() && self.addressed_at.is_none() {
+            self.addressed_at = Some(now);
+        }
+    }
+}
+
+async fn drive_effects(
+    machine: &mut RendezvousMachine,
+    initial: Vec<RendezvousEffect>,
+    clients: &[RelayBackend],
+    lookup: &MemoryLookup,
+    sender: &GossipSender,
+    telemetry: &mut WebTelemetry,
+) {
+    let record = machine.kind().label();
+    let total = clients.len();
+    let mut queue = VecDeque::from(initial);
+    while let Some(effect) = queue.pop_front() {
+        match effect {
+            RendezvousEffect::LookupTxt { purpose: LookupPurpose::Resolve } => {
+                let (resolved, calls) = resolve_record(clients, machine.board()).await;
+                if std::mem::take(&mut telemetry.first_resolve) {
+                    info(&format!("[rendezvous] {record} first resolve ({}): {}", page_time(), calls_summary(&calls)));
+                }
+                telemetry.last_resolve_calls = calls;
+                queue.extend(machine.on_resolve_complete(
+                    resolved,
+                    |e| addr_of(e).map(|a| a.relay_urls().next().is_some()),
+                    now_ms(),
+                ));
+            }
+            RendezvousEffect::LookupTxt { purpose: LookupPurpose::PrePublish } => {
+                telemetry.publish_at = now_ms();
+                telemetry.publish_report = PublishReport::default();
+                let (resolved, calls) = resolve_record(clients, machine.board()).await;
+                telemetry.publish_report.resolve = calls;
+                queue.extend(machine.on_pre_publish_lookup_complete(resolved, now_ms()));
+            }
+            RendezvousEffect::PublishTxt { txt, newest_seen_us, listed, reused_resolve_ms } => {
+                if reused_resolve_ms.is_some() {
+                    telemetry.publish_at = now_ms();
+                    telemetry.publish_report = PublishReport { reused_resolve_ms, ..PublishReport::default() };
+                }
+                telemetry.publish_report.listed = listed;
+                let put_res = put_txt(clients, machine.board(), &txt, newest_seen_us, &mut telemetry.publish_report).await;
+                // Logged before the verify: a requester can find us from the first accept on.
+                if std::mem::take(&mut telemetry.first_publish) {
+                    info(&first_publish_timing(
+                        record,
+                        telemetry.started,
+                        telemetry.addressed_at.unwrap_or(telemetry.publish_at),
+                        telemetry.publish_at,
+                        put_res.is_ok().then_some(&telemetry.publish_report),
+                    ));
+                }
+                let outcome = match put_res {
+                    Ok(()) => PublishPutOutcome::Accepted { accepted: telemetry.publish_report.accepted, retry_dht: false },
+                    Err(err) => PublishPutOutcome::Failed(err),
+                };
+                queue.extend(machine.on_publish_put_complete(outcome, now_ms()));
+            }
+            RendezvousEffect::ScheduleTick { delay_ms } => {
+                gloo_timers::future::TimeoutFuture::new(delay_ms as u32).await;
+                queue.extend(machine.on_scheduled_tick(now_ms()));
+            }
+            RendezvousEffect::LookupTxt { purpose: LookupPurpose::VerifyPublish } => {
+                let t = now_ms();
+                let (resolved, _) = resolve_record(clients, machine.board()).await;
+                telemetry.publish_report.verify_ms = Some(now_ms().saturating_sub(t));
+                queue.extend(machine.on_verify_lookup_complete(resolved, now_ms()));
+            }
+            RendezvousEffect::SeedPeers(entries) => {
+                let mut ids = Vec::new();
+                for entry in &entries {
+                    if let Some(addr) = addr_of(entry) {
+                        ids.push(addr.id);
+                        lookup.add_endpoint_info(addr);
+                    }
+                }
+                if !ids.is_empty() {
+                    info(&format!(
+                        "[rendezvous] found {} peer(s) in the {record} ({}; resolve {})",
+                        ids.len(),
+                        page_time(),
+                        calls_summary(&telemetry.last_resolve_calls)
+                    ));
+                    if let Err(e) = sender.join_peers(ids).await {
+                        warn(&format!("[rendezvous] join_peers failed: {e}"));
+                    }
+                }
+            }
+            RendezvousEffect::SetRelayUpdates(_) => {}
+            RendezvousEffect::PublishSettled(settled) => match settled {
+                PublishSettled::Ok { accepted, listed, should_log, .. } => {
+                    if should_log {
+                        info(&format!(
+                            "[rendezvous] published {record} ({listed} peer(s) listed) to {accepted}/{total} backend(s)"
+                        ));
+                    }
+                }
+                PublishSettled::Failed { reason, retry_in_ms, should_log } => {
+                    if should_log {
+                        let msg = match reason {
+                            PublishFailure::RecordTooLarge => {
+                                format!("record too large ({})", telemetry.publish_report.timing())
+                            }
+                            PublishFailure::Transport(e) => e,
+                            PublishFailure::Clobbered => {
+                                format!("clobbered by a concurrent publish ({})", telemetry.publish_report.timing())
+                            }
+                        };
+                        warn(&format!("[rendezvous] publish failed: {msg} — retrying in {}s", retry_in_ms / 1000));
+                    }
+                }
+            },
         }
     }
 }
@@ -528,42 +638,32 @@ impl Rendezvous {
         publish: bool,
         kind: RecordKind,
     ) -> Rendezvous {
-        let record = kind.label();
-        let channel = kind == RecordKind::InviteChannel;
         let (want, mut want_rx) = futures_channel::mpsc::unbounded::<()>();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
-        let _ = want.unbounded_send(());
-        let rewant = want.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let me = endpoint.id();
-            let total = clients.len();
-            // For the first publish's and first resolve's timing lines: when the task started and when the
-            // endpoint had an address.
             let started = now_ms();
-            let mut addressed_at: Option<u64> = None;
-            let mut first_publish = true;
-            let mut first_resolve = true;
-            // The last resolve and when it began: a publish soon after merges it instead of resolving first.
-            let mut last_resolve: Option<(u64, Resolved)> = None;
-            let mut sched = PublishSchedule::new(now_ms(), (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64);
-            let mut gate = kind.gate();
-            // An owner lists itself in a new invite's channel record before anything else, so a
-            // requester who opens the link right away finds it.
-            let mut publish_first = channel && publish;
-            let mut known: BTreeSet<[u8; 32]> = BTreeSet::new();
-            let mut last: Option<(bool, usize)> = None;
+            let config = match kind {
+                RecordKind::Board => RendezvousConfig::web_board(board, *me.as_bytes()),
+                RecordKind::InviteChannel => RendezvousConfig::web_channel(board, *me.as_bytes(), publish),
+            };
+            let seed = (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64;
+            let mut machine = RendezvousMachine::new(config, started, seed);
+            let mut telemetry = WebTelemetry::new(started);
             let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS as u32).fuse();
             let mut stop = stop_rx.fuse();
+            let mut init = true;
             enum Wake {
+                Start,
                 Stop,
                 Want,
                 Tick,
             }
             loop {
                 // Biased, want before tick: the first resolve never waits behind a publish
-                // (except an owner's first channel publish, above).
-                let wake = if std::mem::take(&mut publish_first) {
-                    Wake::Tick
+                // (except an owner's first channel publish, handled in RendezvousMachine::on_start).
+                let wake = if std::mem::take(&mut init) {
+                    Wake::Start
                 } else {
                     futures_util::select_biased! {
                         _ = stop => Wake::Stop,
@@ -573,99 +673,24 @@ impl Rendezvous {
                 };
                 match wake {
                     Wake::Stop => break,
+                    Wake::Start => {
+                        let now = now_ms();
+                        let local = local_addr_of(&endpoint.addr());
+                        telemetry.note_addr(&local, now);
+                        let fx = machine.on_start(now, local);
+                        drive_effects(&mut machine, fx, &clients, &lookup, &sender, &mut telemetry).await;
+                    }
                     Wake::Want => {
                         while want_rx.try_recv().is_ok() {}
-                        if !gate.allow(now_ms()) {
-                            continue;
-                        }
-                        let resolve_at = now_ms();
-                        let (resolved, calls) = resolve_record(&clients, &board).await;
-                        let rec = &resolved.record;
-                        if std::mem::take(&mut first_resolve) {
-                            info(&format!("[rendezvous] {record} first resolve ({}): {}", page_time(), calls_summary(&calls)));
-                        }
-                        let mut ids = Vec::new();
-                        let mut new = 0;
-                        let mut dialable = false;
-                        for e in rec.entries.iter().filter(|e| e.id != *me.as_bytes()) {
-                            if let Some(addr) = addr_of(e) {
-                                dialable |= addr.relay_urls().next().is_some();
-                                ids.push(addr.id);
-                                lookup.add_endpoint_info(addr);
-                                if known.insert(e.id) {
-                                    new += 1;
-                                }
-                            }
-                        }
-                        gate.on_found(now_ms(), new);
-                        if channel {
-                            gate.on_record_dialable(dialable);
-                        }
-                        if !ids.is_empty() {
-                            info(&format!(
-                                "[rendezvous] found {} peer(s) in the {record} ({}; resolve {})",
-                                ids.len(),
-                                page_time(),
-                                calls_summary(&calls)
-                            ));
-                            if let Err(e) = sender.join_peers(ids).await {
-                                warn(&format!("[rendezvous] join_peers failed: {e}"));
-                            }
-                        }
-                        last_resolve = Some((resolve_at, resolved));
+                        let fx = machine.on_want_peers(now_ms());
+                        drive_effects(&mut machine, fx, &clients, &lookup, &sender, &mut telemetry).await;
                     }
                     Wake::Tick => {
-                        if gate.retry_due(now_ms()) {
-                            let _ = rewant.unbounded_send(());
-                        }
-                        if !publish {
-                            continue;
-                        }
-                        let addr = endpoint.addr();
-                        let fp = (!addr.addrs.is_empty()).then(|| fingerprint(&entry_of(&addr, 0).addr));
-                        if fp.is_some() && addressed_at.is_none() {
-                            addressed_at = Some(now_ms());
-                        }
-                        if !sched.due(now_ms(), fp) {
-                            continue;
-                        }
-                        let publish_at = now_ms();
-                        let published = publish_once(&clients, &board, &addr, last_resolve.take()).await;
-                        // Logged before the verify: a requester can find us from the first accept on.
-                        if std::mem::take(&mut first_publish) {
-                            info(&first_publish_timing(
-                                record,
-                                started,
-                                addressed_at.unwrap_or(publish_at),
-                                publish_at,
-                                published.as_ref().ok(),
-                            ));
-                        }
-                        let result = match published {
-                            Ok(report) => verify_publish(&clients, &board, &addr, report).await,
-                            Err(e) => Err(e),
-                        };
                         let now = now_ms();
-                        sched.on_result(now, fp, result.is_ok());
-                        match result {
-                            Ok(PublishReport { accepted, listed, .. }) => {
-                                if last != Some((true, listed)) {
-                                    info(&format!(
-                                        "[rendezvous] published {record} ({listed} peer(s) listed) to {accepted}/{total} backend(s)"
-                                    ));
-                                }
-                                last = Some((true, listed));
-                            }
-                            Err(e) => {
-                                if !matches!(last, Some((false, _))) {
-                                    warn(&format!(
-                                        "[rendezvous] publish failed: {e} — retrying in {}s",
-                                        sched.retry_in_ms(now) / 1000
-                                    ));
-                                }
-                                last = Some((false, 0));
-                            }
-                        }
+                        let local = local_addr_of(&endpoint.addr());
+                        telemetry.note_addr(&local, now);
+                        let fx = machine.on_tick(now, local);
+                        drive_effects(&mut machine, fx, &clients, &lookup, &sender, &mut telemetry).await;
                     }
                 }
             }
@@ -683,6 +708,7 @@ impl Rendezvous {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riftpipe_core::network::rendezvous::seal_txt_for;
     use wasm_bindgen_test::*;
 
     #[wasm_bindgen_test]

@@ -1,24 +1,11 @@
 //! Expiring invite links for the browser (`riftpipe_core::security::invite`,
 //! `docs/planned/invite-links.md`).
 //!
-//! **Owner side.** While a board is open ([`listen`], started by `irohConnect`, stopped
-//! with the session), the page reads the board's invite records (`invites/*.rec`) and
-//! sits on the channel of each one that hasn't expired, listing itself in the channel's
-//! record. `draftInvite()` makes a fresh, unrecorded invite (the Share dialog shows it), `activateInvite()`
-//! records it when it's copied, `createInvite()` does both at once (a card's Copy link), `boardInvites()` lists
-//! the live ones and `revokeInvite()` ends one. Requests land in an [`InviteInbox`]; `inviteRequests()` lists
-//! them (only on a device that may answer: an Admin of a claimed board, anyone on an open
-//! one) and `answerInviteRequest()` approves (grant + board link sealed to the requester)
-//! or denies. A request on a revoked or expired invite is answered so at once. It also deletes invite records a
-//! day past their expiry (hourly, on a device that may answer invites).
-//!
-//! **Requester side.** `requestInvite(link, name)` joins the invite's channel, sends the
-//! request and keeps re-sending it while the page is open; `inviteState()` reports
-//! waiting / approved (with the board's link) / denied / revoked / expired.
-//!
-//! Both sides fire a `riftpipe:invite` window event when their state changes.
+//! Thin OPFS + gossip + timer + DOM-event shell around [`InviteHostMachine`] and
+//! [`InviteJoinMachine`]. All cadence, pruning, channel-diffing, inbox, and
+//! retry/expiry policy lives in `riftpipe_core::security::invite`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -26,21 +13,12 @@ use futures_util::{FutureExt, StreamExt};
 use iroh_gossip::{Event, GossipSender};
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
 use riftpipe_core::security::invite::{
-    board_id_of, record_path, seal_board_link, BoardId, InviteAnswer, InviteAsk, InviteId, InviteInbox,
-    InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Offered, Verdict, INVITES_DIR, INVITE_TTL_MS,
+    board_id_of, check_existing_record, decode_honored_record, is_prunable_record, is_record_filename, record_path,
+    seal_board_link, ActivateCheck, BoardId, InviteHostEffect, InviteHostMachine, InviteId, InviteJoinEffect,
+    InviteJoinMachine, InviteLink, InviteMsg, InviteOutcome, InviteRecord, Verdict, INVITES_DIR, INVITE_TTL_MS,
+    PRUNE_MAX, TICK_MS,
 };
 use wasm_bindgen::prelude::*;
-
-/// How often the requester side checks whether a re-send is due, and the owner side
-/// drops expired requests.
-const TICK_MS: u32 = 1_000;
-/// How often the owner side re-reads the board's invite records (a peer may have made or
-/// revoked one).
-const RECORDS_EVERY_MS: u64 = 5_000;
-/// How often an owner device deletes the board's long-expired invite records ([`InviteRecord::prunable`]).
-const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
-/// Most records one prune pass deletes.
-const PRUNE_MAX: usize = 100;
 
 thread_local! {
     static OWNER: RefCell<Option<Owner>> = const { RefCell::new(None) };
@@ -105,44 +83,39 @@ struct Channel {
 /// The owner side for the open board.
 struct Owner {
     topic: [u8; 32],
-    board_id: BoardId,
     board: BoardSecret,
     exts: Vec<(u8, Vec<u8>)>,
     node: crate::network::gossip::Node,
-    inbox: Rc<RefCell<InviteInbox>>,
-    /// The board's honored invite records, by id (re-read every [`RECORDS_EVERY_MS`]).
-    records: Rc<RefCell<HashMap<InviteId, InviteRecord>>>,
+    machine: Rc<RefCell<InviteHostMachine>>,
     channels: Rc<RefCell<HashMap<InviteId, Channel>>>,
     /// Re-read the records now (an invite was just made or revoked here).
     wake: futures_channel::mpsc::UnboundedSender<()>,
     _stop: futures_channel::oneshot::Sender<()>,
 }
 
-/// The board's invite records that `topic` (the active board) honors, by id: they verify
-/// for the board, and their maker (and revoker) may make (and revoke) invites there.
-async fn read_records(topic: [u8; 32], board: &BoardId) -> HashMap<InviteId, InviteRecord> {
-    let mut out = HashMap::new();
+/// Read the board's invite records that `topic` (the active board) honors.
+async fn read_records(topic: [u8; 32], board: &BoardId) -> Vec<InviteRecord> {
+    let mut out = Vec::new();
     if crate::storage::opfs::active_board() != topic {
         return out;
     }
     for name in crate::storage::opfs::list_path(INVITES_DIR).await {
-        if !name.ends_with(".rec") {
+        if !is_record_filename(&name) {
             continue;
         }
         let Ok(Some(text)) = crate::storage::file::read_file(format!("{INVITES_DIR}/{name}")).await else { continue };
-        let Some(rec) = InviteRecord::decode(&text) else { continue };
-        let revoker = rec.revoked.as_ref().map(|r| r.by);
-        if rec.verify(board) && crate::network::gossip::active_honors_invite(topic, rec.by, revoker) && record_path(&rec.link.id()) == format!("{INVITES_DIR}/{name}") {
-            out.insert(rec.link.id(), rec);
+        if let Some(rec) = decode_honored_record(&name, &text, board, |maker, revoker| {
+            crate::network::gossip::active_honors_invite(topic, maker, revoker)
+        }) {
+            out.push(rec);
         }
     }
     out
 }
 
-/// Delete the board's invite records that are [`prunable`](InviteRecord::prunable) (any decodable one for this
-/// board, honored or not), at most [`PRUNE_MAX`]. Only on a device that may answer invites and write the board.
-/// Returns how many went.
-async fn prune_records(topic: [u8; 32], board: &BoardId) -> usize {
+/// Delete up to [`PRUNE_MAX`] prunable invite records from OPFS when this device may answer
+/// invites and write the board. Returns how many were deleted.
+async fn prune_records_opfs(topic: [u8; 32], board: &BoardId) -> usize {
     if !crate::network::gossip::active_may_answer_invite(topic, None) || !crate::network::gossip::active_may_make_invite(topic) {
         return 0;
     }
@@ -152,17 +125,140 @@ async fn prune_records(topic: [u8; 32], board: &BoardId) -> usize {
         if pruned >= PRUNE_MAX || crate::storage::opfs::active_board() != topic {
             break;
         }
-        if !name.ends_with(".rec") {
+        if !is_record_filename(&name) {
             continue;
         }
         let path = format!("{INVITES_DIR}/{name}");
         let Ok(Some(text)) = crate::storage::file::read_file(path.clone()).await else { continue };
-        let Some(rec) = InviteRecord::decode(&text) else { continue };
-        if rec.link.board == *board && rec.prunable(now) && crate::storage::opfs::active_board() == topic && matches!(crate::storage::file::delete_file(path).await, Ok(true)) {
+        if is_prunable_record(&text, board, now)
+            && crate::storage::opfs::active_board() == topic
+            && matches!(crate::storage::file::delete_file(path).await, Ok(true))
+        {
             pruned += 1;
         }
     }
     pruned
+}
+
+fn apply_sync_host_effects(channels: &Rc<RefCell<HashMap<InviteId, Channel>>>, effects: Vec<InviteHostEffect>) {
+    let mut should_notify = false;
+    for fx in effects {
+        match fx {
+            InviteHostEffect::Send { invite, msg } => {
+                if let Some(ch) = channels.borrow().get(&invite) {
+                    send(&ch.sender, &ch.cipher, &msg);
+                }
+            }
+            InviteHostEffect::NotifyUi => should_notify = true,
+            InviteHostEffect::ReadRecords
+            | InviteHostEffect::PruneRecords
+            | InviteHostEffect::JoinChannel(_)
+            | InviteHostEffect::LeaveChannel(_) => {}
+        }
+    }
+    if should_notify {
+        notify();
+    }
+}
+
+/// Execute async + sync host effects produced by [`InviteHostMachine`]. Returns `false` if the
+/// active board switched away while awaiting I/O and the listen loop should exit.
+#[allow(clippy::too_many_arguments)]
+async fn apply_host_effects(
+    node: &crate::network::gossip::Node,
+    topic: [u8; 32],
+    board_id: &BoardId,
+    machine: &Rc<RefCell<InviteHostMachine>>,
+    channels: &Rc<RefCell<HashMap<InviteId, Channel>>>,
+    effects: Vec<InviteHostEffect>,
+    tick_now: u64,
+    read_ms: Option<u64>,
+) -> bool {
+    let mut to_join = Vec::new();
+    let mut should_prune = false;
+    let mut should_notify = false;
+    let mut should_read = false;
+
+    for fx in effects {
+        match fx {
+            InviteHostEffect::ReadRecords => should_read = true,
+            InviteHostEffect::LeaveChannel(id) => {
+                channels.borrow_mut().remove(&id);
+            }
+            InviteHostEffect::JoinChannel(link) => to_join.push(link),
+            InviteHostEffect::PruneRecords => should_prune = true,
+            InviteHostEffect::Send { invite, msg } => {
+                if let Some(ch) = channels.borrow().get(&invite) {
+                    send(&ch.sender, &ch.cipher, &msg);
+                }
+            }
+            InviteHostEffect::NotifyUi => should_notify = true,
+        }
+    }
+
+    if !to_join.is_empty() {
+        let joined_at = now_ms();
+        let mut joined = 0usize;
+        for link in to_join {
+            let id = link.id();
+            if channels.borrow().contains_key(&id) {
+                continue;
+            }
+            let secret = link.channel_secret();
+            let mesh = match node.join_channel(secret, true).await {
+                Ok(m) => m,
+                Err(e) => {
+                    web_sys::console::warn_1(&format!("[invite] couldn't listen on an invite: {e}").into());
+                    continue;
+                }
+            };
+            if crate::storage::opfs::active_board() != topic {
+                return false;
+            }
+            joined += 1;
+            let cipher = Rc::new(MeshCipher::from_secret(&secret));
+            let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
+            spawn_channel(topic, id, mesh.receiver, cipher.clone(), machine.clone(), channels.clone(), stop_rx);
+            channels
+                .borrow_mut()
+                .insert(id, Channel { sender: mesh.sender, cipher, _rendezvous: mesh.rendezvous, _stop: stop_tx });
+            machine.borrow_mut().on_channel_joined(id);
+        }
+        if joined > 0 {
+            let read_ms = read_ms.unwrap_or(0);
+            web_sys::console::info_1(
+                &format!(
+                    "[invite] joined {joined} invite channel(s) ({}): records read in {read_ms} ms, joined in {} ms",
+                    crate::network::rendezvous::page_time(),
+                    now_ms().saturating_sub(joined_at),
+                )
+                .into(),
+            );
+        }
+    }
+
+    if should_prune {
+        let pruned = prune_records_opfs(topic, board_id).await;
+        if pruned > 0 {
+            web_sys::console::info_1(&format!("[invite] pruned {pruned} expired invite record(s)").into());
+        }
+    }
+
+    if should_notify {
+        notify();
+    }
+
+    if should_read {
+        let fresh = read_records(topic, board_id).await;
+        if crate::storage::opfs::active_board() != topic {
+            return false;
+        }
+        let elapsed = now_ms().saturating_sub(tick_now);
+        let next_fx = machine.borrow_mut().on_records_loaded(fresh, tick_now);
+        return Box::pin(apply_host_effects(node, topic, board_id, machine, channels, next_fx, tick_now, Some(elapsed))).await;
+    }
+
+    true
 }
 
 /// Start listening on the open board's invites (`board`, carried `exts`, gossip `topic`),
@@ -171,119 +267,47 @@ pub(crate) async fn listen(node: crate::network::gossip::Node, board: BoardSecre
     stop_listening();
     let board_id = board_id_of(&topic);
     web_sys::console::info_1(&format!("[invite] listening on the board's invites ({})", crate::network::rendezvous::page_time()).into());
-    let inbox = Rc::new(RefCell::new(InviteInbox::default()));
-    let records = Rc::new(RefCell::new(HashMap::new()));
+    let machine = Rc::new(RefCell::new(InviteHostMachine::new(board_id)));
     let channels = Rc::new(RefCell::new(HashMap::new()));
     let (wake, mut wake_rx) = futures_channel::mpsc::unbounded::<()>();
     let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
     {
-        let (node, inbox, records, channels) = (node.clone(), inbox.clone(), records.clone(), channels.clone());
+        let (node, machine, channels) = (node.clone(), machine.clone(), channels.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let mut stop = stop_rx.fuse();
-            let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS).fuse();
-            let mut last_read: Option<u64> = None;
-            let mut last_prune: Option<u64> = None;
+            let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS as u32).fuse();
             loop {
-                let reread = futures_util::select! {
+                let woken = futures_util::select! {
                     _ = stop => break,
                     _ = wake_rx.next() => true,
-                    _ = ticks.next() => last_read.is_none_or(|t| now_ms().saturating_sub(t) >= RECORDS_EVERY_MS),
+                    _ = ticks.next() => false,
                 };
                 let now = now_ms();
-                if reread {
-                    last_read = Some(now);
-                    let fresh = read_records(topic, &board_id).await;
-                    if crate::storage::opfs::active_board() != topic {
-                        break;
-                    }
-                    let read_ms = now_ms().saturating_sub(now);
-                    *records.borrow_mut() = fresh;
-                    let joined_at = now_ms();
-                    let joined = sync_channels(&node, topic, &records, &channels, &inbox).await;
-                    if joined > 0 {
-                        web_sys::console::info_1(
-                            &format!(
-                                "[invite] joined {joined} invite channel(s) ({}): records read in {read_ms} ms, joined in {} ms",
-                                crate::network::rendezvous::page_time(),
-                                now_ms().saturating_sub(joined_at),
-                            )
-                            .into(),
-                        );
-                    }
-                    if last_prune.is_none_or(|t| now.saturating_sub(t) >= PRUNE_EVERY_MS) {
-                        last_prune = Some(now);
-                        let pruned = prune_records(topic, &board_id).await;
-                        if pruned > 0 {
-                            web_sys::console::info_1(&format!("[invite] pruned {pruned} expired invite record(s)").into());
-                        }
-                    }
-                }
-                let ended = {
-                    let records = records.borrow();
-                    let live = |id: &InviteId| records.get(id).is_some_and(|r| r.status(now) == InviteStatus::Live);
-                    let mut inbox = inbox.borrow_mut();
-                    inbox.drop_invites(|id| !live(id)) | inbox.prune(now)
+                let effects = if woken {
+                    machine.borrow_mut().on_wake(now)
+                } else {
+                    machine.borrow_mut().on_tick(now)
                 };
-                if ended || reread {
-                    notify();
+                if !apply_host_effects(&node, topic, &board_id, &machine, &channels, effects, now, None).await {
+                    break;
                 }
             }
         });
     }
     OWNER.with(|o| {
-        *o.borrow_mut() = Some(Owner { topic, board_id, board, exts, node, inbox, records, channels, wake, _stop: stop_tx })
+        *o.borrow_mut() = Some(Owner { topic, board, exts, node, machine, channels, wake, _stop: stop_tx })
     });
     notify();
 }
 
-/// Join the channel of every recorded invite that hasn't expired (a revoked one too, to
-/// answer "revoked"), and leave the others. Returns how many channels it joined.
-async fn sync_channels(
-    node: &crate::network::gossip::Node,
-    topic: [u8; 32],
-    records: &Rc<RefCell<HashMap<InviteId, InviteRecord>>>,
-    channels: &Rc<RefCell<HashMap<InviteId, Channel>>>,
-    inbox: &Rc<RefCell<InviteInbox>>,
-) -> usize {
-    let mut joined = 0;
-    let now = now_ms();
-    let wanted: Vec<InviteLink> = records.borrow().values().filter(|r| !r.link.expired(now)).map(|r| r.link).collect();
-    channels.borrow_mut().retain(|id, _| wanted.iter().any(|l| l.id() == *id));
-    for link in wanted {
-        let id = link.id();
-        if channels.borrow().contains_key(&id) {
-            continue;
-        }
-        let secret = link.channel_secret();
-        let mesh = match node.join_channel(secret, true).await {
-            Ok(m) => m,
-            Err(e) => {
-                web_sys::console::warn_1(&format!("[invite] couldn't listen on an invite: {e}").into());
-                continue;
-            }
-        };
-        if crate::storage::opfs::active_board() != topic {
-            return joined;
-        }
-        joined += 1;
-        let cipher = Rc::new(MeshCipher::from_secret(&secret));
-        let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
-        spawn_channel(topic, id, mesh.receiver, mesh.sender.clone(), cipher.clone(), records.clone(), inbox.clone(), stop_rx);
-        channels.borrow_mut().insert(id, Channel { sender: mesh.sender, cipher, _rendezvous: mesh.rendezvous, _stop: stop_tx });
-    }
-    joined
-}
-
 /// The owner side's receive loop on invite `id`'s channel.
-#[allow(clippy::too_many_arguments)]
 fn spawn_channel(
     topic: [u8; 32],
     id: InviteId,
     mut receiver: iroh_gossip::GossipReceiver,
-    sender: GossipSender,
     cipher: Rc<MeshCipher>,
-    records: Rc<RefCell<HashMap<InviteId, InviteRecord>>>,
-    inbox: Rc<RefCell<InviteInbox>>,
+    machine: Rc<RefCell<InviteHostMachine>>,
+    channels: Rc<RefCell<HashMap<InviteId, Channel>>>,
     stop_rx: futures_channel::oneshot::Receiver<()>,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
@@ -295,46 +319,23 @@ fn spawn_channel(
             };
             let Some(Ok(Event::Received(m))) = ev else {
                 if ev.is_none() {
+                    channels.borrow_mut().remove(&id);
+                    machine.borrow_mut().on_channel_closed(&id);
                     break;
                 }
                 continue;
             };
             let Some(msg) = cipher.open(&m.content).and_then(|p| InviteMsg::decode(&p)) else { continue };
-            match msg {
-                InviteMsg::Ask(req) => {
-                    if !crate::network::gossip::active_may_answer_invite(topic, None) {
-                        continue;
-                    }
-                    let now = now_ms();
-                    let status = records.borrow().get(&id).map(|r| r.status(now));
-                    let ended = match status {
-                        None => continue,
-                        Some(InviteStatus::Live) => None,
-                        Some(InviteStatus::Revoked) => Some(Verdict::Revoked),
-                        Some(InviteStatus::Expired) => Some(Verdict::Expired),
-                    };
-                    if let Some(verdict) = ended {
-                        if req.verify(&id) {
-                            let me = crate::sync::tree_sync::load_or_create_device();
-                            let answer = InviteAnswer::create(&me, "", &id, req.request.device_id, req.nonce, verdict);
-                            send(&sender, &cipher, &InviteMsg::Answer(answer));
-                        }
-                        continue;
-                    }
-                    let offered = inbox.borrow_mut().offer(req, &id, now);
-                    match offered {
-                        Offered::Shown => notify(),
-                        Offered::Answered(a) => send(&sender, &cipher, &InviteMsg::Answer(*a)),
-                        Offered::Pending | Offered::Dropped => {}
-                    }
-                }
-                InviteMsg::Answer(a) => {
-                    // Another owner device answered: clear the request here too.
-                    if a.verify(&id) && crate::network::gossip::active_may_answer_invite(topic, Some(a.by)) && inbox.borrow_mut().settle(a, now_ms()) {
-                        notify();
-                    }
-                }
-            }
+            let may_answer = crate::network::gossip::active_may_answer_invite(topic, None);
+            let effects = machine.borrow_mut().on_message(
+                id,
+                msg,
+                may_answer,
+                |by| crate::network::gossip::active_may_answer_invite(topic, Some(by)),
+                crate::sync::tree_sync::load_or_create_device,
+                now_ms(),
+            );
+            apply_sync_host_effects(&channels, effects);
         }
     });
 }
@@ -346,26 +347,31 @@ pub(crate) fn stop_listening() {
     }
 }
 
-/// The owner side's state for the active board: (topic, board id, records, wake).
-type OwnerHandle = ([u8; 32], BoardId, Rc<RefCell<HashMap<InviteId, InviteRecord>>>, futures_channel::mpsc::UnboundedSender<()>);
+/// The owner side's state for the active board: (topic, board id, machine, wake).
+type OwnerHandle = ([u8; 32], BoardId, Rc<RefCell<InviteHostMachine>>, futures_channel::mpsc::UnboundedSender<()>);
 
 fn owner_handle() -> Option<OwnerHandle> {
     OWNER.with(|o| {
         o.borrow()
             .as_ref()
             .filter(|o| o.topic == crate::storage::opfs::active_board())
-            .map(|o| (o.topic, o.board_id, o.records.clone(), o.wake.clone()))
+            .map(|o| (o.topic, o.machine.borrow().board(), o.machine.clone(), o.wake.clone()))
     })
 }
 
 /// Write invite record `rec` to the board and take it in at once.
-async fn save_record(topic: [u8; 32], rec: InviteRecord, records: &Rc<RefCell<HashMap<InviteId, InviteRecord>>>, wake: &futures_channel::mpsc::UnboundedSender<()>) -> Result<(), JsValue> {
+async fn save_record(
+    topic: [u8; 32],
+    rec: InviteRecord,
+    machine: &Rc<RefCell<InviteHostMachine>>,
+    wake: &futures_channel::mpsc::UnboundedSender<()>,
+) -> Result<(), JsValue> {
     if crate::storage::opfs::active_board() != topic {
         return Err(JsValue::from_str("the board changed while this invite was being recorded"));
     }
     crate::storage::file::write_file(record_path(&rec.link.id()), rec.encode()).await?;
     if crate::storage::opfs::active_board() == topic {
-        records.borrow_mut().insert(rec.link.id(), rec);
+        machine.borrow_mut().insert_record(rec);
         let _ = wake.unbounded_send(());
     }
     Ok(())
@@ -407,23 +413,17 @@ pub fn draft_invite() -> Result<String, JsValue> {
 /// can't write the board, or the write fails.
 #[wasm_bindgen(js_name = activateInvite)]
 pub async fn activate_invite(fragment: String, target: Option<String>, title: Option<String>, by_name: Option<String>) -> Result<String, JsValue> {
-    let (topic, board, records, wake) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
+    let (topic, board, machine, wake) = owner_handle().ok_or_else(|| JsValue::from_str("the board isn't open"))?;
     if !crate::network::gossip::active_may_make_invite(topic) {
         return Err(JsValue::from_str("this device can't invite people to the board"));
     }
     let link = InviteLink::parse(&fragment).ok_or_else(|| JsValue::from_str("not an invite link"))?;
-    if link.board != board {
-        return Err(JsValue::from_str("that invite is for another board"));
-    }
     let now = now_ms();
     let id = link.id();
-    let known = records.borrow().get(&id).map(|r| r.status(now));
-    match known {
-        Some(InviteStatus::Live) => return Ok(hex(&id)),
-        Some(InviteStatus::Revoked) => return Err(JsValue::from_str("that invite was revoked")),
-        Some(InviteStatus::Expired) => return Err(JsValue::from_str("that invite has expired")),
-        None if link.expired(now) => return Err(JsValue::from_str("that invite has expired")),
-        None => {}
+    match machine.borrow().check_activate(&link, now) {
+        Ok(ActivateCheck::AlreadyLive) => return Ok(hex(&id)),
+        Err(e) => return Err(JsValue::from_str(e.as_str())),
+        Ok(ActivateCheck::NeedsWrite) => {}
     }
     // Recorded but not re-read yet (another tab, a moment ago): trust it only once it still verifies and is live.
     let existing = crate::storage::file::read_file(record_path(&id)).await;
@@ -431,24 +431,18 @@ pub async fn activate_invite(fragment: String, target: Option<String>, title: Op
         return Err(JsValue::from_str("the board changed while this invite was being recorded"));
     }
     if let Ok(Some(text)) = existing {
-        if let Some(rec) = InviteRecord::decode(&text) {
-            let revoker = rec.revoked.as_ref().map(|r| r.by);
-            if rec.link.id() == id && rec.verify(&board) && crate::network::gossip::active_honors_invite(topic, rec.by, revoker) {
-                match rec.status(now) {
-                    InviteStatus::Live => {
-                        let _ = wake.unbounded_send(());
-                        return Ok(hex(&id));
-                    }
-                    InviteStatus::Revoked => return Err(JsValue::from_str("that invite was revoked")),
-                    InviteStatus::Expired => return Err(JsValue::from_str("that invite has expired")),
-                }
+        match check_existing_record(&text, &id, &board, |maker, revoker| crate::network::gossip::active_honors_invite(topic, maker, revoker), now) {
+            Ok(ActivateCheck::AlreadyLive) => {
+                let _ = wake.unbounded_send(());
+                return Ok(hex(&id));
             }
+            Err(e) => return Err(JsValue::from_str(e.as_str())),
+            Ok(ActivateCheck::NeedsWrite) => {}
         }
-        // Undecodable, or not honored for this board: fall through and overwrite it with a fresh record.
     }
     let me = crate::sync::tree_sync::load_or_create_device();
     let rec = InviteRecord::create(&me, link, now).with_label(&me, target.as_deref(), title.as_deref().unwrap_or(""), by_name.as_deref().unwrap_or(""));
-    save_record(topic, rec, &records, &wake).await?;
+    save_record(topic, rec, &machine, &wake).await?;
     crate::storage::events::log("auth.invite.create", serde_json::json!({ "invite": hex(&id), "expiresMs": link.expires_ms }));
     notify();
     Ok(hex(&id))
@@ -471,13 +465,11 @@ pub async fn create_invite(ttl_ms: Option<f64>, target: Option<String>, title: O
 /// (`target` null for the board; `title`/`byName` "" when unlabelled).
 #[wasm_bindgen(js_name = boardInvites)]
 pub fn board_invites() -> String {
-    let Some((topic, _, records, _)) = owner_handle() else { return "[]".into() };
+    let Some((topic, _, machine, _)) = owner_handle() else { return "[]".into() };
     let me = crate::sync::tree_sync::load_or_create_device().id();
-    let now = now_ms();
-    let records = records.borrow();
-    let mut live: Vec<&InviteRecord> = records.values().filter(|r| r.status(now) == InviteStatus::Live).collect();
-    live.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
-    let items: Vec<serde_json::Value> = live
+    let machine = machine.borrow();
+    let items: Vec<serde_json::Value> = machine
+        .live_invites(now_ms())
         .into_iter()
         .map(|r| {
             let label = r.valid_label();
@@ -503,15 +495,19 @@ pub fn board_invites() -> String {
 #[wasm_bindgen(js_name = revokeInvite)]
 pub async fn revoke_invite(id_hex: String) -> Result<bool, JsValue> {
     let Some(id) = parse_hex::<16>(&id_hex) else { return Ok(false) };
-    let Some((topic, _, records, wake)) = owner_handle() else { return Ok(false) };
+    let Some((topic, _, machine, wake)) = owner_handle() else { return Ok(false) };
     let me = crate::sync::tree_sync::load_or_create_device();
     let now = now_ms();
-    let Some(mut rec) = records.borrow().get(&id).cloned() else { return Ok(false) };
-    if rec.status(now) != InviteStatus::Live || !crate::network::gossip::active_honors_invite(topic, rec.by, Some(me.id())) {
-        return Ok(false);
-    }
-    rec.revoke(&me, now);
-    save_record(topic, rec, &records, &wake).await?;
+    let rec = {
+        let m = machine.borrow();
+        let may_revoke = m
+            .records()
+            .get(&id)
+            .is_some_and(|r| crate::network::gossip::active_honors_invite(topic, r.by, Some(me.id())));
+        m.prepare_revoke(&me, &id, may_revoke, now)
+    };
+    let Some(rec) = rec else { return Ok(false) };
+    save_record(topic, rec, &machine, &wake).await?;
     crate::storage::events::log("auth.invite.revoke", serde_json::json!({ "invite": id_hex }));
     notify();
     Ok(true)
@@ -528,9 +524,9 @@ pub fn invite_requests() -> String {
             return "[]".into();
         };
         let items: Vec<serde_json::Value> = o
-            .inbox
+            .machine
             .borrow()
-            .pending()
+            .pending_requests()
             .map(|p| {
                 serde_json::json!({
                     "device": hex(&p.req.request.device_id),
@@ -553,9 +549,8 @@ pub async fn answer_invite_request(device_hex: String, approve: bool, my_name: S
     let found = OWNER.with(|o| {
         let o = o.borrow();
         let o = o.as_ref()?;
-        let pending = o.inbox.borrow().get(&device).cloned()?;
-        let live = o.records.borrow().get(&pending.invite).is_some_and(|r| r.status(now_ms()) == InviteStatus::Live);
-        live.then_some((pending, o.topic))
+        let pending = o.machine.borrow().live_pending_for(&device, now_ms())?.clone();
+        Some((pending, o.topic))
     });
     let Some((pending, topic)) = found else { return Ok(false) };
     if !crate::network::gossip::active_may_answer_invite(topic, None) {
@@ -569,37 +564,56 @@ pub async fn answer_invite_request(device_hex: String, approve: bool, my_name: S
         let o = o.borrow();
         let o = o.as_ref().filter(|o| o.topic == topic)?;
         let link = crate::network::iroh_link::ticket_of(&o.board, &o.node.addr(), &o.exts);
-        let (invite, answer) = o.inbox.borrow_mut().answer(
+        let effects = o.machine.borrow_mut().answer_request(
             &me,
             &my_name,
             &device,
             |p| if approve { Verdict::Approve(seal_board_link(&link, &p.invite, &p.req)) } else { Verdict::Deny },
             now_ms(),
         )?;
-        let channels = o.channels.borrow();
-        let ch = channels.get(&invite)?;
-        send(&ch.sender, &ch.cipher, &InviteMsg::Answer(answer));
-        Some(())
+        Some((o.channels.clone(), effects))
     });
-    notify();
-    if answered.is_some() {
+    if let Some((channels, effects)) = answered {
+        apply_sync_host_effects(&channels, effects);
         crate::storage::events::log(
             if approve { "auth.invite.approve" } else { "auth.invite.deny" },
             serde_json::json!({ "target": device_hex }),
         );
+        Ok(true)
+    } else {
+        notify();
+        Ok(false)
     }
-    Ok(answered.is_some())
 }
 
 /// The requester side: one pending request.
 struct Asker {
-    ask: Option<InviteAsk>,
-    invite: InviteLink,
-    outcome: Option<InviteOutcome>,
-    /// Peers on the invite's channel right now.
-    peers: Rc<Cell<usize>>,
+    machine: InviteJoinMachine,
     _rendezvous: Option<Rc<crate::network::rendezvous::Rendezvous>>,
     _stop: Option<futures_channel::oneshot::Sender<()>>,
+}
+
+/// Execute requester-side effects; returns `true` when [`InviteJoinEffect::Stop`] is emitted.
+fn apply_join_effects(
+    sender: &GossipSender,
+    cipher: &MeshCipher,
+    rendezvous: &Option<Rc<crate::network::rendezvous::Rendezvous>>,
+    effects: Vec<InviteJoinEffect>,
+) -> bool {
+    let mut stop = false;
+    for fx in effects {
+        match fx {
+            InviteJoinEffect::Send(msg) => send(sender, cipher, &msg),
+            InviteJoinEffect::WantPeers => {
+                if let Some(r) = rendezvous {
+                    r.want_peers();
+                }
+            }
+            InviteJoinEffect::NotifyUi => notify(),
+            InviteJoinEffect::Stop => stop = true,
+        }
+    }
+    stop
 }
 
 /// Ask to join through invite link `link` (a URL ending in `#inv1.…`), as `name`.
@@ -612,10 +626,7 @@ pub async fn request_invite(link: String, name: String) -> Result<String, JsValu
     if invite.expired(now_ms()) {
         ASKER.with(|a| {
             *a.borrow_mut() = Some(Asker {
-                ask: None,
-                invite,
-                outcome: Some(InviteOutcome::Expired),
-                peers: Rc::new(Cell::new(0)),
+                machine: InviteJoinMachine::expired(invite),
                 _rendezvous: None,
                 _stop: None,
             })
@@ -630,41 +641,32 @@ pub async fn request_invite(link: String, name: String) -> Result<String, JsValu
     let mesh = node.join_channel(secret, false).await.map_err(|e| JsValue::from_str(&e))?;
     let cipher = Rc::new(MeshCipher::from_secret(&secret));
     let nonce: [u8; 16] = riftpipe_core::security::crypto::generate_secret()[..16].try_into().expect("16 bytes");
-    let ask = InviteAsk::new(crate::sync::tree_sync::load_or_create_device(), &name, invite, nonce, now_ms());
-    let safety = ask.safety_code();
-    send(&mesh.sender, &cipher, &ask.message());
+    let (machine, init_fx) = InviteJoinMachine::new(invite, crate::sync::tree_sync::load_or_create_device(), &name, nonce, now_ms());
+    let safety = machine.safety_code();
     let rendezvous = mesh.rendezvous.map(Rc::new);
-    let peers = Rc::new(Cell::new(0));
+    let stopped = init_fx.contains(&InviteJoinEffect::Stop);
     let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
-    {
-        let sender = mesh.sender.clone();
+    ASKER.with(|a| {
+        *a.borrow_mut() = Some(Asker {
+            machine,
+            _rendezvous: rendezvous.clone(),
+            _stop: (!stopped).then_some(stop_tx),
+        })
+    });
+    let sender = mesh.sender.clone();
+    apply_join_effects(&sender, &cipher, &rendezvous, init_fx);
+    if !stopped {
         let mut receiver = mesh.receiver;
-        let rendezvous = rendezvous.clone();
-        let peers = peers.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let mut stop = stop_rx.fuse();
-            let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS).fuse();
+            let mut ticks = gloo_timers::future::IntervalStream::new(TICK_MS as u32).fuse();
             loop {
                 let ev = futures_util::select! {
                     _ = stop => break,
                     _ = ticks.next() => {
-                        let now = now_ms();
-                        if invite.expired(now) {
-                            ASKER.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.outcome = Some(InviteOutcome::Expired) });
-                            notify();
+                        let fx = ASKER.with(|a| a.borrow_mut().as_mut().map(|a| a.machine.on_tick(now_ms())).unwrap_or_default());
+                        if apply_join_effects(&sender, &cipher, &rendezvous, fx) {
                             break;
-                        }
-                        let due = ASKER.with(|a| a.borrow_mut().as_mut().and_then(|a| a.ask.as_mut()?.due(now)));
-                        if let Some(msg) = due {
-                            send(&sender, &cipher, &msg);
-                        }
-                        // No owner device reached yet: look for one in the channel record (paced
-                        // by its gate, `ResolveGate::channel`), so one that comes online is found
-                        // within seconds.
-                        if peers.get() == 0 {
-                            if let Some(r) = &rendezvous {
-                                r.want_peers();
-                            }
                         }
                         continue;
                     }
@@ -675,51 +677,23 @@ pub async fn request_invite(link: String, name: String) -> Result<String, JsValu
                     Some(Err(_)) => continue,
                     None => break,
                 };
-                match ev {
+                let fx = match ev {
                     Event::NeighborUp(_) | Event::NeighborDown(_) => {
                         let now_peers = receiver.neighbors().count();
-                        let up = now_peers > peers.get();
-                        peers.set(now_peers);
-                        let nudge = up
-                            .then(|| ASKER.with(|a| a.borrow_mut().as_mut().and_then(|a| a.ask.as_mut()?.nudge(now_ms()))))
-                            .flatten();
-                        if let Some(msg) = nudge {
-                            send(&sender, &cipher, &msg);
-                        }
-                        notify();
+                        ASKER.with(|a| a.borrow_mut().as_mut().map(|a| a.machine.on_peers_changed(now_peers, now_ms())).unwrap_or_default())
                     }
                     Event::Received(m) => {
-                        let Some(InviteMsg::Answer(answer)) = cipher.open(&m.content).and_then(|p| InviteMsg::decode(&p)) else {
-                            continue;
-                        };
-                        let settled = ASKER.with(|a| {
-                            let mut a = a.borrow_mut();
-                            let a = a.as_mut()?;
-                            let outcome = a.ask.as_ref()?.receive(&answer, topic_of_link)?;
-                            a.outcome = Some(outcome);
-                            Some(())
-                        });
-                        if settled.is_some() {
-                            notify();
-                            break;
-                        }
+                        let Some(msg) = cipher.open(&m.content).and_then(|p| InviteMsg::decode(&p)) else { continue };
+                        ASKER.with(|a| a.borrow_mut().as_mut().map(|a| a.machine.on_message(msg, topic_of_link)).unwrap_or_default())
                     }
-                    _ => {}
+                    _ => Vec::new(),
+                };
+                if apply_join_effects(&sender, &cipher, &rendezvous, fx) {
+                    break;
                 }
             }
         });
     }
-    ASKER.with(|a| {
-        *a.borrow_mut() = Some(Asker {
-            ask: Some(ask),
-            invite,
-            outcome: None,
-            peers,
-            _rendezvous: rendezvous,
-            _stop: Some(stop_tx),
-        })
-    });
-    notify();
     Ok(safety)
 }
 
@@ -732,14 +706,15 @@ pub fn invite_state() -> String {
     ASKER.with(|a| {
         let a = a.borrow();
         let Some(a) = a.as_ref() else { return r#"{"state":"idle"}"#.to_string() };
+        let invite = a.machine.invite();
         let mut v = serde_json::json!({
             "state": "waiting",
-            "board": hex(&a.invite.board),
-            "expiresMs": a.invite.expires_ms,
-            "safety": a.ask.as_ref().map(|k| k.safety_code()).unwrap_or_default(),
-            "peers": a.peers.get(),
+            "board": hex(&invite.board),
+            "expiresMs": invite.expires_ms,
+            "safety": a.machine.safety_code(),
+            "peers": a.machine.peers(),
         });
-        match &a.outcome {
+        match a.machine.outcome() {
             None => {}
             Some(InviteOutcome::Approved { link, by_name }) => {
                 v["state"] = "approved".into();
@@ -783,9 +758,9 @@ mod tests {
         let id = link.id();
         let rec = InviteRecord::create(&me, link, now_ms());
         crate::storage::opfs::set_active_board(b); // switched away before save_record runs
-        let records = Rc::new(RefCell::new(HashMap::new()));
+        let machine = Rc::new(RefCell::new(InviteHostMachine::new(board_a)));
         let (wake, _rx) = futures_channel::mpsc::unbounded();
-        assert!(save_record(a, rec, &records, &wake).await.is_err(), "should reject a board that's no longer active");
+        assert!(save_record(a, rec, &machine, &wake).await.is_err(), "should reject a board that's no longer active");
         crate::storage::opfs::set_active_board(a);
         assert!(crate::storage::file::read_file(record_path(&id)).await.unwrap().is_none(), "no record written for the old board");
     }
