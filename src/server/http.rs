@@ -356,6 +356,7 @@ pub struct ServerState {
     replay_cache: Mutex<WakeReplayCache>,
     caller_windows: Mutex<HashMap<([u8; 32], CallerKey), u64>>,
     sessions: RwLock<Arc<dyn WakeSessionManager>>,
+    registry_notify: tokio::sync::Notify,
 }
 
 impl ServerState {
@@ -380,6 +381,7 @@ impl ServerState {
             replay_cache: Mutex::new(WakeReplayCache::new()),
             caller_windows: Mutex::new(HashMap::new()),
             sessions: RwLock::new(sessions),
+            registry_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -403,6 +405,10 @@ impl ServerState {
 
     pub fn endpoint_id_bytes(&self) -> [u8; 32] {
         self.endpoint_id_bytes
+    }
+
+    pub fn registry_notify(&self) -> &tokio::sync::Notify {
+        &self.registry_notify
     }
 
     /// Snapshot all currently enrolled boards (used by `--always-on` supervisor).
@@ -791,6 +797,7 @@ async fn handle_enroll_board(
     let head_id = head_id_hex(&board);
     let head_url = state.config.head_url_for(&head_id);
     eprintln!("[server] enrolled board {}", &topic_hex[..8]);
+    state.registry_notify.notify_waiters();
     (
         StatusCode::OK,
         Json(EnrollBoardResponse {
@@ -885,6 +892,7 @@ async fn handle_delete_board(
     }
 
     eprintln!("[server] removed board {}", &topic_hex[..8]);
+    state.registry_notify.notify_waiters();
     StatusCode::NO_CONTENT.into_response()
 }
 

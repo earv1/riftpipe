@@ -21,7 +21,7 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use serde::Serialize;
-use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::time::{interval, interval_at, MissedTickBehavior};
 use url::Url;
 
@@ -39,7 +39,7 @@ use riftpipe_core::sync::{
 use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::net::rendezvous::DiscoveryConfig;
 use crate::server::bundle::{
-    BoardBundleV1, BoardMetaV1, BundleError, FORMAT_V1,
+    BoardBundleV1, BoardMetaV1, BundleError, EnrolledBoard, FORMAT_V1,
 };
 use crate::server::http::{
     current_time_ms, default_allowed_relays, AdmittedWake, ServerState, WakeDispatchError,
@@ -185,7 +185,15 @@ struct ActiveSession {
     status_tx: broadcast::Sender<String>,
     attach_tx: mpsc::UnboundedSender<AttachCaller>,
     cancel_tx: watch::Sender<CancelKind>,
-    done: Arc<Notify>,
+    done: watch::Receiver<bool>,
+}
+
+struct AlwaysOnBoardHandle {
+    callers: Arc<AtomicUsize>,
+    attach_tx: mpsc::UnboundedSender<AttachCaller>,
+    settle_tx: broadcast::Sender<String>,
+    cancel_tx: watch::Sender<CancelKind>,
+    done: watch::Receiver<bool>,
 }
 
 struct CallerGuard(Arc<AtomicUsize>);
@@ -224,6 +232,8 @@ impl Drop for ScratchDir {
 pub struct WakeCoordinator {
     state: Arc<ServerState>,
     sessions: AsyncMutex<HashMap<[u8; 32], ActiveSession>>,
+    always_on_sessions: AsyncMutex<HashMap<[u8; 32], AlwaysOnBoardHandle>>,
+    always_on_supervisor: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     node_slot: AsyncMutex<SharedNodeSlot>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -234,6 +244,8 @@ impl WakeCoordinator {
         Arc::new(Self {
             state,
             sessions: AsyncMutex::new(HashMap::new()),
+            always_on_sessions: AsyncMutex::new(HashMap::new()),
+            always_on_supervisor: AsyncMutex::new(None),
             node_slot: AsyncMutex::new(SharedNodeSlot {
                 node: None,
                 leases: 0,
@@ -275,20 +287,32 @@ impl WakeCoordinator {
     /// state to storage, await completion (bounded), and close the shared endpoint.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        let waiters: Vec<Arc<Notify>> = {
+        if let Some(handle) = self.always_on_supervisor.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+        let mut waiters: Vec<watch::Receiver<bool>> = {
             let guard = self.sessions.lock().await;
             for session in guard.values() {
                 let _ = session.cancel_tx.send(CancelKind::Shutdown);
             }
             guard.values().map(|s| s.done.clone()).collect()
         };
+        {
+            let guard = self.always_on_sessions.lock().await;
+            for session in guard.values() {
+                let _ = session.cancel_tx.send(CancelKind::Shutdown);
+            }
+            waiters.extend(guard.values().map(|s| s.done.clone()));
+        }
 
         let drain = async {
-            for done in waiters {
-                done.notified().await;
+            for mut done in waiters {
+                let _ = done.wait_for(|&finished| finished).await;
             }
-            // Wait briefly for the map to empty if a session finished just before notified().
-            while !self.sessions.lock().await.is_empty() {
+            // Wait briefly for the maps to empty if a session finished just before notified().
+            while !self.sessions.lock().await.is_empty()
+                || !self.always_on_sessions.lock().await.is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
@@ -331,6 +355,58 @@ impl WakeCoordinator {
             return Err(WakeDispatchError::Internal("server shutting down".to_string()));
         }
 
+        // If `--always-on` already holds this board open, attach the caller directly to it.
+        if let Some(ao) = self.always_on_sessions.lock().await.get(&wake.topic) {
+            if ao.callers.load(Ordering::Acquire) >= MAX_CALLERS_PER_BOARD {
+                return Err(WakeDispatchError::TooManyCallers);
+            }
+            ao.callers.fetch_add(1, Ordering::AcqRel);
+            let caller_guard = CallerGuard(ao.callers.clone());
+            let mut settle_rx = ao.settle_tx.subscribe();
+            let _ = ao.attach_tx.send(AttachCaller {
+                peer_addr: wake.peer_addr,
+                caller_is_member: wake.caller_is_member,
+                caller_device_id: wake.caller_device_id,
+                now_ms: wake.now_ms,
+            });
+            let cap = Duration::from_secs(self.state.config().wake_cap_secs);
+            let head_hex = head_id_hex(&wake.enrolled.board);
+            let (tx, rx) = broadcast::channel(STATUS_CHANNEL_CAP);
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + cap;
+                let mut keepalive = interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+                    Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+                );
+                keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {
+                            let _ = tx.send(format_terminal_line("timeout", &head_hex, false));
+                            break;
+                        }
+                        _ = keepalive.tick() => {
+                            let _ = tx.send("{\"status\":\"syncing\"}\n".to_string());
+                        }
+                        msg = settle_rx.recv() => {
+                            match msg {
+                                Ok(line) => {
+                                    let _ = tx.send(line);
+                                    break;
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    let _ = tx.send(format_terminal_line("timeout", &head_hex, false));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(Self::ndjson_stream(rx, caller_guard));
+        }
+
         let mut guard = self.sessions.lock().await;
         if let Some(existing) = guard.get(&wake.topic) {
             if existing.callers.load(Ordering::Acquire) >= MAX_CALLERS_PER_BOARD {
@@ -357,7 +433,7 @@ impl WakeCoordinator {
         let (cancel_tx, cancel_rx) = watch::channel(CancelKind::None);
         let callers = Arc::new(AtomicUsize::new(1));
         let caller_guard = CallerGuard(callers.clone());
-        let done = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(false);
 
         let topic = wake.topic;
         guard.insert(
@@ -367,7 +443,7 @@ impl WakeCoordinator {
                 status_tx: status_tx.clone(),
                 attach_tx,
                 cancel_tx,
-                done: done.clone(),
+                done: done_rx,
             },
         );
         drop(guard);
@@ -383,7 +459,7 @@ impl WakeCoordinator {
                 let mut map = coord.sessions.lock().await;
                 map.remove(&topic);
             }
-            done.notify_waiters();
+            let _ = done_tx.send(true);
         });
 
         Ok(Self::ndjson_stream(status_rx, caller_guard))
@@ -1034,12 +1110,726 @@ impl WakeCoordinator {
         };
         Ok(format_terminal_line(status, &head_hex, saved))
     }
+
+    /// Start the `--always-on` background supervisor, binding the shared relay-only
+    /// [`ServerNode`] immediately and keeping gossip sessions open for every enrolled board.
+    pub async fn start_always_on(self: &Arc<Self>) -> Result<(), String> {
+        let node = self.acquire_node().await?;
+        let coord = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            coord.always_on_supervisor_loop(node).await;
+        });
+        *self.always_on_supervisor.lock().await = Some(handle);
+        Ok(())
+    }
+
+    async fn always_on_supervisor_loop(self: Arc<Self>, _node: Arc<ServerNode>) {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let enrolled = self.state.enrolled_boards().await;
+            let enrolled_set: HashSet<[u8; 32]> = enrolled.iter().map(|(t, _)| *t).collect();
+
+            // Cancel always-on tasks for boards that were unenrolled.
+            {
+                let guard = self.always_on_sessions.lock().await;
+                for (topic, handle) in guard.iter() {
+                    if !enrolled_set.contains(topic) {
+                        let _ = handle.cancel_tx.send(CancelKind::BoardRemoved);
+                    }
+                }
+            }
+
+            // Spawn always-on tasks for newly enrolled boards.
+            for (topic, board) in enrolled {
+                if self.always_on_sessions.lock().await.contains_key(&topic) {
+                    continue;
+                }
+                let board_node = match self.acquire_node().await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!(
+                            "[server] always-on board {}: failed to acquire node: {e}",
+                            topic_fingerprint(&topic)
+                        );
+                        continue;
+                    }
+                };
+                let mut guard = self.always_on_sessions.lock().await;
+                if guard.contains_key(&topic) {
+                    drop(guard);
+                    self.release_node().await;
+                    continue;
+                }
+                let (attach_tx, attach_rx) = mpsc::unbounded_channel();
+                let (settle_tx, _) = broadcast::channel(STATUS_CHANNEL_CAP);
+                let (cancel_tx, cancel_rx) = watch::channel(CancelKind::None);
+                let callers = Arc::new(AtomicUsize::new(0));
+                let (done_tx, done_rx) = watch::channel(false);
+                guard.insert(
+                    topic,
+                    AlwaysOnBoardHandle {
+                        callers,
+                        attach_tx,
+                        settle_tx: settle_tx.clone(),
+                        cancel_tx,
+                        done: done_rx,
+                    },
+                );
+                drop(guard);
+
+                let coord = Arc::clone(&self);
+                let shutdown_c = self.shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    coord
+                        .run_always_on_board(
+                            board_node,
+                            topic,
+                            board,
+                            settle_tx,
+                            attach_rx,
+                            cancel_rx,
+                            shutdown_c,
+                        )
+                        .await;
+                    coord.always_on_sessions.lock().await.remove(&topic);
+                    coord.release_node().await;
+                    let _ = done_tx.send(true);
+                });
+            }
+
+            let notified = self.state.registry_notify().notified();
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+        self.release_node().await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_always_on_board(
+        self: &Arc<Self>,
+        node: Arc<ServerNode>,
+        topic: [u8; 32],
+        enrolled: EnrolledBoard,
+        settle_tx: broadcast::Sender<String>,
+        mut attach_rx: mpsc::UnboundedReceiver<AttachCaller>,
+        mut cancel_rx: watch::Receiver<CancelKind>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let fp_hex = topic_fingerprint(&topic);
+        let board = enrolled.board.clone();
+        let (mut meta, mut meta_etag) = match self.state.load_or_cached_meta(&board).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("[server] always-on board {fp_hex}: failed to load meta: {e}");
+                return;
+            }
+        };
+        let enc_key = self.state.identity().enc_key();
+        let (mut bundle, mut bundle_etag) = match load_board_bundle(&self.state, &board, &meta, &enc_key).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("[server] always-on board {fp_hex}: failed to load bundle: {e}");
+                return;
+            }
+        };
+        let scratch = match ScratchDir::create(&topic) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[server] always-on board {fp_hex}: {e}");
+                return;
+            }
+        };
+
+        let mut peer = build_server_peer(
+            &board,
+            &meta,
+            &bundle,
+            self.state.identity().device_key(),
+            self.state.config().allow_dev_urls,
+        );
+        let mut book = PeerBook::decode(topic, &bundle.peers);
+        let mut committed_fp = StateFingerprint::of(&peer);
+        let mut last_fp = committed_fp.clone();
+
+        let allowed_relays = &self.state.config().allowed_relays;
+        let my_id = node.my_id;
+        let my_id_bytes = *my_id.as_bytes();
+        let cipher = Arc::new(board.mesh_cipher());
+        let (sender, mut receiver) = match node.subscribe_topic(&board).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("[server] always-on board {fp_hex}: subscribe failed: {e}");
+                return;
+            }
+        };
+        let out = Out::new();
+        let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
+
+        // Seed remembered peers + sanitized enrolled host address.
+        seed_sanitized_book(&node.lookup, &book, my_id_bytes, allowed_relays);
+        let mut dial_targets: Vec<EndpointId> = Vec::new();
+        if let Ok(host_addr) = postcard::from_bytes::<EndpointAddr>(&enrolled.host_addr) {
+            if let Ok(clean) = node.dial_sanitized(&sender, &host_addr, allowed_relays).await {
+                if clean.id != my_id {
+                    dial_targets.push(clean.id);
+                }
+            }
+        }
+        let mut book_peers = Vec::new();
+        for id in book.ids() {
+            if let Ok(pid) = EndpointId::from_bytes(id) {
+                if pid != my_id && !dial_targets.contains(&pid) {
+                    book_peers.push(pid);
+                }
+            }
+        }
+        if !book_peers.is_empty() {
+            let _ = sender.join_peers(book_peers).await;
+        }
+
+        let mut authorized_caller_devices: HashMap<[u8; 32], DeviceId> = HashMap::new();
+        let mut unapproved_restricted_candidates: HashSet<[u8; 32]> = HashSet::new();
+        let mut auth_complete_sent_to: HashSet<[u8; 32]> = HashSet::new();
+        let mut replayed_inbox_to: HashSet<[u8; 32]> = HashSet::new();
+        let mut saw_admin_peer = false;
+        let mut wake_deposits: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut total_deposits: usize = 0;
+        let mut attached_wake_waiting = false;
+        let mut saw_member_caller = false;
+        let mut saw_link_caller = false;
+        let mut latest_wake_ms: u64 = 0;
+
+        let mut assembler = MeshAssembler::new();
+        let ae_t0 = Instant::now();
+        let ae_now = move || ae_t0.elapsed().as_millis() as u64;
+        let mut ae = AntiEntropy::new(ae_now(), rand::random::<u64>());
+        let (mut seen_evictions, mut seen_shed) = (0u64, 0u64);
+        let mut auth_complete_answers = AuthCompleteAnswers::default();
+        let mut rejoin = Rejoin::new();
+        rejoin.on_neighbors(0, current_time_ms());
+        let peer_max_age = peer_max_age_s();
+
+        let grace = Duration::from_secs(self.state.config().wake_grace_secs);
+        let max_dirty = Duration::from_secs(self.state.config().wake_cap_secs);
+        let mut ae_tick = interval(Duration::from_millis(AE_TICK_MS));
+        ae_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut flush_tick = interval(Duration::from_millis(SETTLE_POLL_MS));
+        flush_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut rejoin_tick = interval(Duration::from_secs(1));
+        rejoin_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut ever_connected = false;
+        let mut last_quiet_reset = Instant::now();
+        let mut last_request_msg_at: Option<Instant> = None;
+        let mut dirty_since: Option<Instant> = None;
+        let mut removed = false;
+
+        loop {
+            if *cancel_rx.borrow() == CancelKind::BoardRemoved {
+                removed = true;
+                break;
+            }
+            if *cancel_rx.borrow() == CancelKind::Shutdown || *shutdown_rx.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    match *cancel_rx.borrow() {
+                        CancelKind::BoardRemoved => {
+                            removed = true;
+                            break;
+                        }
+                        CancelKind::Shutdown => break,
+                        CancelKind::None => {}
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                Some(attached) = attach_rx.recv() => {
+                    attached_wake_waiting = true;
+                    saw_member_caller |= attached.caller_is_member;
+                    saw_link_caller |= !attached.caller_is_member;
+                    latest_wake_ms = latest_wake_ms.max(attached.now_ms);
+                    if let Ok(clean) = node
+                        .dial_sanitized(&sender, &attached.peer_addr, allowed_relays)
+                        .await
+                    {
+                        let ep_bytes = *clean.id.as_bytes();
+                        if clean.id != my_id && !dial_targets.contains(&clean.id) {
+                            dial_targets.push(clean.id);
+                        }
+                        if let Some(dev_id) = attached.caller_device_id {
+                            authorized_caller_devices.insert(ep_bytes, dev_id);
+                        } else if peer.mode().seals_content() {
+                            unapproved_restricted_candidates.insert(ep_bytes);
+                        }
+                    }
+                }
+                _ = rejoin_tick.tick() => {
+                    let now = current_time_ms();
+                    if rejoin.due(now) {
+                        if let Some(age) = peer_max_age {
+                            book.prune(unix_now_secs(), age);
+                        }
+                        seed_sanitized_book(&node.lookup, &book, my_id_bytes, allowed_relays);
+                        let mut targets: Vec<EndpointId> = dial_targets.clone();
+                        for b in rejoin_targets(None, &book, my_id_bytes) {
+                            if let Ok(pid) = EndpointId::from_bytes(&b) {
+                                if pid != my_id && !targets.contains(&pid) {
+                                    targets.push(pid);
+                                }
+                            }
+                        }
+                        if !targets.is_empty() {
+                            let _ = sender.join_peers(targets).await;
+                        }
+                    }
+                }
+                _ = ae_tick.tick() => {
+                    let now = ae_now();
+                    let ev = assembler.evictions();
+                    if ev != seen_evictions {
+                        seen_evictions = ev;
+                        ae.on_loss(now);
+                    }
+                    let shed = out.shed();
+                    if shed != seen_shed {
+                        seen_shed = shed;
+                        ae.on_loss(now);
+                    }
+                    let neighbors: Vec<[u8; 32]> =
+                        receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                    if let Some(scope) = ae.poll(now, peer.generation(), &neighbors) {
+                        if let Some(mm) = peer.sign_mesh(peer.hello()) {
+                            out.push(scope, None, &mm);
+                        }
+                    }
+                }
+                _ = flush_tick.tick(), if ever_connected => {
+                    let current_fp = StateFingerprint::of(&peer);
+                    let dirty = current_fp != committed_fp
+                        || (bundle_etag.is_none() && peer.is_auth_caught_up());
+                    if dirty {
+                        dirty_since.get_or_insert_with(Instant::now);
+                    } else {
+                        dirty_since = None;
+                    }
+                    if !dirty && !attached_wake_waiting {
+                        continue;
+                    }
+                    let quiet = last_quiet_reset.elapsed() >= grace
+                        && last_request_msg_at.is_none_or(|t| t.elapsed() >= grace);
+                    if !quiet || !out.drained() {
+                        continue;
+                    }
+                    let neighbors: Vec<[u8; 32]> =
+                        receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                    let neighbors_ok = if neighbors.is_empty() {
+                        true
+                    } else {
+                        neighbors.iter().all(|n| {
+                            ae.is_confirmed(n)
+                                || (peer.mode().seals_content()
+                                    && auth_complete_sent_to.contains(n)
+                                    && unapproved_restricted_candidates.contains(n)
+                                    && last_request_msg_at.is_none_or(|t| t.elapsed() >= grace))
+                        })
+                    };
+                    let force_flush = dirty_since.is_some_and(|t| t.elapsed() >= max_dirty);
+                    if !neighbors_ok && !force_flush {
+                        continue;
+                    }
+                    if dirty {
+                        let now_s = unix_now_secs();
+                        for n in receiver.neighbors() {
+                            let _ = book.touch(*n.as_bytes(), now_s);
+                            let _ = note_addr(&node.endpoint, &mut book, n).await;
+                        }
+                        let flush_ms = current_time_ms().max(latest_wake_ms);
+                        let mut next_meta = meta.clone();
+                        if saw_member_caller {
+                            next_meta.last_member_wake_ms = next_meta.last_member_wake_ms.max(flush_ms);
+                        }
+                        if saw_link_caller {
+                            next_meta.last_link_wake_ms = next_meta.last_link_wake_ms.max(flush_ms);
+                        }
+                        snapshot_peer_into_bundle(
+                            &board,
+                            &peer,
+                            &book,
+                            &mut next_meta,
+                            &mut bundle,
+                        );
+                        match self
+                            .commit_board_snapshot(
+                                &board,
+                                next_meta,
+                                meta_etag.clone(),
+                                &bundle,
+                                bundle_etag.clone(),
+                                flush_ms,
+                            )
+                            .await
+                        {
+                            Ok((res, head_hex)) => {
+                                meta = res.meta;
+                                meta_etag = res.meta_etag;
+                                if let Some(b) = res.bundle {
+                                    bundle = b;
+                                }
+                                bundle_etag = res.bundle_etag;
+                                committed_fp = current_fp;
+                                dirty_since = None;
+                                wake_deposits.clear();
+                                total_deposits = 0;
+                                attached_wake_waiting = false;
+                                saw_member_caller = false;
+                                saw_link_caller = false;
+                                let _ = settle_tx.send(format_terminal_line("settled", &head_hex, true));
+                            }
+                            Err(e) => {
+                                eprintln!("[server] always-on board {fp_hex}: flush commit failed: {e}");
+                            }
+                        }
+                    } else if attached_wake_waiting {
+                        attached_wake_waiting = false;
+                        let _ = settle_tx.send(format_terminal_line(
+                            "settled",
+                            &head_id_hex(&board),
+                            false,
+                        ));
+                    }
+                }
+                ev = receiver.next() => {
+                    let Some(Ok(ev)) = ev else { break };
+                    match ev {
+                        Event::NeighborUp(id) => {
+                            let id_bytes = *id.as_bytes();
+                            ever_connected = true;
+                            last_quiet_reset = Instant::now();
+                            for (scope, key, m) in neighbor_up_catchup(&peer, my_id_bytes, true) {
+                                out.push(scope, key, &m);
+                            }
+                            if peer.is_auth_caught_up() && !peer.auth_recovery_blocked() {
+                                auth_complete_sent_to.insert(id_bytes);
+                            }
+                            ae.on_neighbor_up(ae_now(), id_bytes);
+                            let list: Vec<[u8; 32]> =
+                                receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                            out.swarm(&MeshMsg::Presence {
+                                id: my_id_bytes,
+                                neighbors: list.clone(),
+                            });
+                            let _ = book.note_at(id_bytes, my_id_bytes, unix_now_secs());
+                            let _ = note_addr(&node.endpoint, &mut book, id).await;
+                            rejoin.on_neighbors(list.len(), current_time_ms());
+                            if authorized_caller_devices
+                                .get(&id_bytes)
+                                .is_some_and(|d| peer.trust_log().role(d) == Some(Role::Admin))
+                            {
+                                saw_admin_peer = true;
+                                replay_inbox_to_admin(
+                                    &peer,
+                                    &topic,
+                                    id_bytes,
+                                    &mut replayed_inbox_to,
+                                    &out,
+                                );
+                            }
+                        }
+                        Event::NeighborDown(id) => {
+                            let id_bytes = *id.as_bytes();
+                            let _ = book.touch(id_bytes, unix_now_secs());
+                            let _ = note_addr(&node.endpoint, &mut book, id).await;
+                            let list: Vec<[u8; 32]> =
+                                receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                            out.swarm(&MeshMsg::Version {
+                                id: my_id_bytes,
+                                proto: PROTOCOL_VERSION,
+                            });
+                            out.swarm(&MeshMsg::Presence {
+                                id: my_id_bytes,
+                                neighbors: list.clone(),
+                            });
+                            rejoin.on_neighbors(list.len(), current_time_ms());
+                        }
+                        Event::Lagged => {
+                            ae.on_loss(ae_now());
+                        }
+                        Event::Received(m) => {
+                            let from = *m.delivered_from.as_bytes();
+                            let is_direct = m.scope.is_direct();
+                            let Some(plain) = cipher.open(&m.content) else { continue };
+                            let Some(gm) = assembler.feed(&plain) else { continue };
+                            match gm {
+                                MeshMsg::Presence { id, .. } => {
+                                    if id != my_id_bytes {
+                                        let _ = book.note_at(id, my_id_bytes, unix_now_secs());
+                                    }
+                                }
+                                MeshMsg::Version { .. }
+                                | MeshMsg::AuthComplete { .. }
+                                | MeshMsg::ClaimDelegation(_) => {}
+                                MeshMsg::AuthCompleteRequest { .. } => {
+                                    if is_direct
+                                        && auth_complete_answers.due(from, current_time_ms())
+                                    {
+                                        let msgs = auth_complete_answer(&peer, my_id_bytes, true);
+                                        if !msgs.is_empty() && peer.is_auth_caught_up() {
+                                            auth_complete_sent_to.insert(from);
+                                        }
+                                        for (scope, key, msg) in msgs {
+                                            out.push(scope, key, &msg);
+                                        }
+                                    }
+                                }
+                                MeshMsg::Request(req) => {
+                                    let requester = req.verify().then_some(req.device_id);
+                                    if let Some(req_dev) = requester {
+                                        if !peer.trust_log().is_authorized(&req_dev)
+                                            && Some(req_dev) != peer.device_id()
+                                        {
+                                            unapproved_restricted_candidates.insert(from);
+                                            last_request_msg_at = Some(Instant::now());
+                                            last_quiet_reset = Instant::now();
+                                        }
+                                    }
+                                    peer.ingest_request_limited(
+                                        req,
+                                        from,
+                                        scratch.path(),
+                                        &mut wake_deposits,
+                                        &mut total_deposits,
+                                    );
+                                    for m in peer.maintenance() {
+                                        out.push(Scope::Swarm, None, &m);
+                                    }
+                                    if let Some(req_dev) = requester {
+                                        for m in peer.auth_resend(req_dev) {
+                                            out.push(Scope::Swarm, None, &m);
+                                        }
+                                    }
+                                    peer.save_auth(scratch.path());
+                                }
+                                other => {
+                                    if !peer.is_auth_caught_up() {
+                                        if let MeshMsg::SignedSync(ref sw) = other {
+                                            if sw.verified(peer.trust_log()).is_some()
+                                                && peer.trust_log().role(&sw.author)
+                                                    == Some(Role::Admin)
+                                                && board_mode(peer.trust_log(), true)
+                                                    == AccessMode::LinkEditor
+                                            {
+                                                saw_admin_peer = true;
+                                                peer.set_auth_caught_up(true);
+                                                on_auth_caught_up(
+                                                    &peer,
+                                                    my_id_bytes,
+                                                    &receiver,
+                                                    &mut auth_complete_sent_to,
+                                                    &out,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let ob = peer.authorize_and_apply(other, scratch.path());
+                                    let ob_hello = ob.hello;
+                                    let ob_author = ob.author;
+                                    if let (Some(c), true) = (ob_hello, is_direct) {
+                                        ae.on_hello(ae_now(), from, c);
+                                    }
+                                    for (key, r) in ob.keyed_swarm() {
+                                        out.push(Scope::Swarm, key, &r);
+                                    }
+                                    let author_is_admin = ob_author.is_some_and(|d| {
+                                        peer.trust_log().role(&d) == Some(Role::Admin)
+                                    });
+                                    let caller_is_admin = authorized_caller_devices
+                                        .get(&from)
+                                        .is_some_and(|d| {
+                                            peer.trust_log().role(d) == Some(Role::Admin)
+                                        });
+                                    if author_is_admin || caller_is_admin {
+                                        saw_admin_peer = true;
+                                        replay_inbox_to_admin(
+                                            &peer,
+                                            &topic,
+                                            from,
+                                            &mut replayed_inbox_to,
+                                            &out,
+                                        );
+                                    }
+                                    if !peer.is_auth_caught_up()
+                                        && should_mark_auth_caught_up(
+                                            &peer,
+                                            meta.claimed,
+                                            meta.seed_device_id,
+                                            saw_admin_peer,
+                                            ob_author,
+                                            ob_hello.is_some(),
+                                            from,
+                                            &authorized_caller_devices,
+                                        )
+                                    {
+                                        peer.set_auth_caught_up(true);
+                                        on_auth_caught_up(
+                                            &peer,
+                                            my_id_bytes,
+                                            &receiver,
+                                            &mut auth_complete_sent_to,
+                                            &out,
+                                        );
+                                    }
+                                }
+                            }
+                            let fp = StateFingerprint::of(&peer);
+                            if fp != last_fp {
+                                last_fp = fp;
+                                last_quiet_reset = Instant::now();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if removed {
+            drop(receiver);
+            drop(sender);
+            let _ = settle_tx.send(format_terminal_line("timeout", &head_id_hex(&board), false));
+            return;
+        }
+
+        let _ = out.flush(SHUTDOWN_FLUSH).await;
+        let now_s = unix_now_secs();
+        for n in receiver.neighbors() {
+            let _ = book.touch(*n.as_bytes(), now_s);
+            let _ = note_addr(&node.endpoint, &mut book, n).await;
+        }
+        drop(receiver);
+        drop(sender);
+
+        let final_fp = StateFingerprint::of(&peer);
+        let dirty = final_fp != committed_fp
+            || (bundle_etag.is_none() && ever_connected && peer.is_auth_caught_up());
+        if dirty {
+            let exit_ms = current_time_ms().max(latest_wake_ms);
+            let mut next_meta = meta;
+            if saw_member_caller {
+                next_meta.last_member_wake_ms = next_meta.last_member_wake_ms.max(exit_ms);
+            }
+            if saw_link_caller {
+                next_meta.last_link_wake_ms = next_meta.last_link_wake_ms.max(exit_ms);
+            }
+            snapshot_peer_into_bundle(&board, &peer, &book, &mut next_meta, &mut bundle);
+            match self
+                .commit_board_snapshot(
+                    &board,
+                    next_meta,
+                    meta_etag,
+                    &bundle,
+                    bundle_etag,
+                    exit_ms,
+                )
+                .await
+            {
+                Ok((_, head_hex)) => {
+                    let _ = settle_tx.send(format_terminal_line("timeout", &head_hex, true));
+                }
+                Err(e) => {
+                    eprintln!("[server] always-on board {fp_hex}: shutdown flush failed: {e}");
+                    let _ = settle_tx.send(format_terminal_line(
+                        "timeout",
+                        &head_id_hex(&board),
+                        false,
+                    ));
+                }
+            }
+        } else {
+            let _ = settle_tx.send(format_terminal_line("timeout", &head_id_hex(&board), false));
+        }
+    }
+
+    async fn commit_board_snapshot(
+        &self,
+        board: &BoardSecret,
+        next_meta: BoardMetaV1,
+        meta_etag: String,
+        bundle: &BoardBundleV1,
+        bundle_etag: Option<String>,
+        commit_ms: u64,
+    ) -> Result<(crate::server::bundle::CommitResult, String), String> {
+        let topic = board.topic();
+        let head_hex_default = head_id_hex(board);
+        let res = self
+            .state
+            .store()
+            .commit_state(
+                board,
+                &self.state.identity().device_key(),
+                next_meta,
+                Some(meta_etag),
+                Some((bundle.clone(), bundle_etag)),
+                true,
+                commit_ms,
+            )
+            .await
+            .map_err(|e| format!("commit_state failed: {e}"))?;
+        self.state
+            .update_cached_meta(topic, res.meta.clone(), res.meta_etag.clone())
+            .await;
+        let head_hex = res.head_id_hex.clone().unwrap_or(head_hex_default);
+        Ok((res, head_hex))
+    }
+}
+
+fn snapshot_peer_into_bundle(
+    board: &BoardSecret,
+    peer: &TreePeer,
+    book: &PeerBook,
+    next_meta: &mut BoardMetaV1,
+    bundle: &mut BoardBundleV1,
+) {
+    let topic = board.topic();
+    next_meta.claimed |= peer.founder().is_some();
+    next_meta.auth_caught_up |= peer.is_auth_caught_up();
+    next_meta.trust = peer.trust_entries().to_vec();
+
+    let snap = peer.export_bundle_state();
+    bundle.format = FORMAT_V1;
+    bundle.topic = topic;
+    bundle.board = board.clone();
+    bundle.claimed = next_meta.claimed;
+    bundle.auth_caught_up = next_meta.auth_caught_up;
+    bundle.inbox_overflow = snap.inbox_overflow;
+    bundle.durable_paths = snap.durable_paths;
+    bundle.files = snap.files;
+    bundle.trust = snap.trust;
+    bundle.epochs = snap.epochs;
+    bundle.pending_requests = snap.pending_requests;
+    bundle.peers = book.encode();
 }
 
 #[async_trait]
 impl WakeSessionManager for WakeCoordinator {
     async fn is_active(&self, topic: &[u8; 32]) -> bool {
         self.sessions.lock().await.contains_key(topic)
+            || self.always_on_sessions.lock().await.contains_key(topic)
     }
 
     async fn attach_or_start(&self, _wake: AdmittedWake) -> Result<Body, WakeDispatchError> {
@@ -1049,15 +1839,31 @@ impl WakeSessionManager for WakeCoordinator {
     }
 
     async fn cancel_board(&self, topic: &[u8; 32]) {
-        let waiter = {
+        let mut waiters = Vec::new();
+        if let Some(done) = {
             let guard = self.sessions.lock().await;
             guard.get(topic).map(|s| {
                 let _ = s.cancel_tx.send(CancelKind::BoardRemoved);
                 s.done.clone()
             })
-        };
-        if let Some(done) = waiter {
-            let _ = tokio::time::timeout(Duration::from_secs(5), done.notified()).await;
+        } {
+            waiters.push(done);
+        }
+        if let Some(done) = {
+            let guard = self.always_on_sessions.lock().await;
+            guard.get(topic).map(|s| {
+                let _ = s.cancel_tx.send(CancelKind::BoardRemoved);
+                s.done.clone()
+            })
+        } {
+            waiters.push(done);
+        }
+        for mut done in waiters {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                done.wait_for(|&finished| finished),
+            )
+            .await;
         }
     }
 }
