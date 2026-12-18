@@ -41,7 +41,7 @@ impl TreePeer {
     pub(super) fn load_recovery(&self, dir: &Path) -> std::io::Result<RecoveryState> {
         #[cfg(test)]
         self.text.journal_loads.set(self.text.journal_loads.get() + 1);
-        recovery::load(&self.records_dir(dir), self.board.unwrap_or_default(), self.device_id().unwrap_or_default())
+        recovery::load(&self.records_dir(dir), self.auth.topic().unwrap_or_default(), self.device_id().unwrap_or_default())
     }
 
     pub(super) fn lock_late(&mut self, dir: &Path) -> std::io::Result<()> {
@@ -55,7 +55,7 @@ impl TreePeer {
     // Called only after authoritative auth was loaded or successfully persisted.
     pub(super) fn drop_regranted_cuts(&mut self, dir: &Path) -> std::io::Result<()> {
         let mut state = self.load_recovery(dir)?;
-        let granted: Vec<_> = state.cuts().iter().filter(|(d, _)| self.trust.is_authorized(d))
+        let granted: Vec<_> = state.cuts().iter().filter(|(d, _)| self.auth.trust().is_authorized(d))
             .map(|(d, c)| (*d, c.revoke_id)).collect();
         if !granted.is_empty() {
             for (device, id) in granted {
@@ -164,7 +164,7 @@ impl TreePeer {
                 // The normal admission filter uses live trust. A re-grant does not
                 // discharge this hold until its cut has been durably removed.
                 let draft = self.syncer.draft_text_with_resync(
-                    path, visible, DraftTextInput::StartupScan, state.cuts(), self.identity.is_some(), rand::random(),
+                    path, visible, DraftTextInput::StartupScan, state.cuts(), self.auth.identity().is_some(), rand::random(),
                     &mut self.rebirths,
                 ).map_err(recovery::storage_error)?;
                 if let TextDraft::Planned(next) = draft {
@@ -269,9 +269,9 @@ impl TreePeer {
         // A live re-grant suppresses new plans immediately; the persisted cut is only dropped
         // after the authoritative auth write. Already durable intents still run to completion.
         let mut cuts = state.cuts().clone();
-        cuts.retain(|device, _| !self.trust.is_authorized(device));
+        cuts.retain(|device, _| !self.auth.trust().is_authorized(device));
         self.syncer.draft_text_with_resync(
-            path, visible, input, &cuts, self.identity.is_some(), rand::random(), &mut self.rebirths,
+            path, visible, input, &cuts, self.auth.identity().is_some(), rand::random(), &mut self.rebirths,
         ).map_err(recovery::storage_error)
     }
 

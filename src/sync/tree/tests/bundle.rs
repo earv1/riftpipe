@@ -119,7 +119,7 @@ fn inbox_overflow_message_verifies_and_sets_flag() {
     assert!(srv.add_trust(genesis));
     assert!(srv.add_trust(grant_srv));
     assert!(srv.make_inbox_overflow(&topic).is_none());
-    srv.inbox_overflow = true;
+    srv.auth.set_inbox_overflow(true);
     let msg = srv.make_inbox_overflow(&topic).expect("signed overflow");
     admin.authorize_and_apply(msg, &d);
     assert!(admin.inbox_overflow());

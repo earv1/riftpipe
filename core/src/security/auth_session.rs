@@ -1077,13 +1077,13 @@ impl AuthSession {
 
     fn ingest_request_inner(&mut self, req: JoinRequest, now_ms: u64) -> AuthEffects {
         let mut effects = AuthEffects::default();
+        let Some(book) = self.epochs.as_mut() else {
+            return effects;
+        };
         if !is_canonical_name(&req.name) {
             effects.notices.push(AuthNotice::RequestBadName { device: req.device_id });
             return effects;
         }
-        let Some(book) = self.epochs.as_mut() else {
-            return effects;
-        };
         if !book.learn_request(&req) {
             return effects;
         }
@@ -1245,6 +1245,24 @@ impl AuthSession {
             self.delegation.clone()
         };
         self.make_genesis(delegation)
+    }
+
+    /// Claim a board without a founder as its creator (`delegation: None`), run `startup()`,
+    /// and return the trust + epoch messages to broadcast.
+    pub fn claim_self(&mut self) -> Option<AuthEffects> {
+        if self.trust.founder().is_some() {
+            return None;
+        }
+        let genesis = self.make_genesis(None)?;
+        let before = self.view_key();
+        let mut effects = AuthEffects::default();
+        if !self.add_trust_inner(genesis.clone(), &mut effects) {
+            return None;
+        }
+        self.last_mode = self.mode();
+        effects.merge(self.maintain_inner());
+        effects.send.insert(0, (Scope::Swarm, MeshMsg::Trust(genesis)));
+        Some(self.finish_effects(&before, effects))
     }
 
     /// Claim an unclaimed board as its founder, run `startup()` (mints epoch 1), and

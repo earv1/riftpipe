@@ -427,7 +427,7 @@ fn recovery_native_undurable_regrant_keeps_reconciliation_pending() {
     std::fs::rename(&auth, &backup).unwrap();
     std::fs::create_dir(&auth).unwrap();
     founder.grant_device(removed, &df);
-    assert!(founder.trust.is_authorized(&removed) && founder.auth_save_failing);
+    assert!(founder.auth.trust().is_authorized(&removed) && founder.auth_save_failing);
     assert!(founder.load_recovery(&df).unwrap().cuts().contains_key(&removed));
     founder.text.faults.insert((path.into(), Barrier::WriteIntent));
     assert!(founder.retry_tick(&df, None).is_empty(), "a volatile grant must not release the late bytes");
