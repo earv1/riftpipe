@@ -8,6 +8,20 @@
 > ticket can still forge each other's edits, because insider signing isn't built yet ([SECURITY.md](SECURITY.md)).
 > The wire protocol and the on-disk formats may change in any release before 1.0.
 
+## Why
+
+1. **Offline first.** Recording knowledge shouldn't depend on a server being up. Git gets this right: you commit
+   wherever you are and sync later. riftpipe does the same for live work: every machine keeps a full copy, keeps
+   working when it's cut off, and catches up when it reconnects.
+2. **Less server.** You don't need a server at all. If you want one for availability, say so a board stays reachable
+   while every laptop is closed, it only has to run while there's data to sync, not around the clock
+   ([docs/server.md](docs/server.md), in progress).
+3. **Real time as a reusable building block.** On Linux everything is a file, and that's powerful because a file has
+   no fixed structure: you shape it into whatever you need, then grep it, pipe it and script it. riftpipe asks what
+   becomes possible when you apply the same idea to live collaboration: a plain file that merges in real time, with a
+   CRDT for text and other merge methods for other kinds of data (below). Any program that reads and writes files
+   gets live sync without knowing riftpipe exists.
+
 ## How each kind of file syncs
 
 Each file in a shared folder gets the sync method that suits its type, chosen by glob in `riftpipe.toml`. Changes go out as they happen, not when a file is saved and closed.
