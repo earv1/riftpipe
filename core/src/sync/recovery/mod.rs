@@ -39,6 +39,30 @@
 //! keep one `RebirthCounter` per board writer session and pass it into every detached draft.
 //! Only allocations by this session advance its counter. The counter is not journaled.
 
+pub mod coordinator;
+pub mod retry;
+pub mod witness;
+
+pub use coordinator::{
+    decide_producer_fence, CoordinatorEffect, HoldState, ProducerFenceDecision, RecoveryCoordinator,
+    RecoveryInput, MAX_RESUME_STEPS,
+};
+pub use retry::{
+    lane_hold_exceeded, DirectHello, RetryQueue, RetryReason, Sweep, LANE_HOLD_BUDGET_MS,
+    RETRY_BATCH_SIZE,
+};
+pub use witness::{
+    active_cuts_for_plan, analyze_checkout, cached_record_matches_canonical, cached_text_paths,
+    can_publish_path, checked_publication, classify_browser_witness, classify_native_stage_witness,
+    classify_ready_witness, decide_follow_up, decide_observation, draft_has_stale_cuts,
+    evaluate_finish_checkout, hello_names_any, is_disallowed_text_channel, is_empty_over_tomb,
+    is_ordinary_inbound_merge, is_restore_over_empty_tomb, is_standalone_restore,
+    needs_fenced_record_check, plan_finish_reconciliation, plan_text_draft, publication_check_scope,
+    resolve_fenced_visible_text, restore_over_empty_intent, text_mutation_path, CheckoutObservation,
+    FinishCheckout, FinishReconciliation, FollowUpDecision, ObserveDecision, PublicationCheckScope,
+    WitnessClass,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
@@ -515,16 +539,17 @@ impl RecoveryState {
             Lookup::Found(text) => Some(text.as_str()),
             Lookup::Unreadable(error) => return Err(error.clone()),
         };
-        if actual == after.as_deref() {
-            intent.phase = ProjectionPhase::Visible(projection.clone());
-            Ok(ProducerBase::After)
-        } else if actual == before.as_deref() {
-            intent.phase = ProjectionPhase::Planned { previous: Some(projection.clone()) };
-            Ok(ProducerBase::Before)
-        } else if before.is_none() && actual == Some("") {
-            Ok(ProducerBase::IncompleteCreate)
-        } else {
-            Err("producer found neither Ready checkout".into())
+        match witness::classify_browser_witness(before.as_deref(), after.as_deref(), actual) {
+            witness::WitnessClass::Installed => {
+                intent.phase = ProjectionPhase::Visible(projection.clone());
+                Ok(ProducerBase::After)
+            }
+            witness::WitnessClass::NotInstalled if actual == before.as_deref() => {
+                intent.phase = ProjectionPhase::Planned { previous: Some(projection.clone()) };
+                Ok(ProducerBase::Before)
+            }
+            witness::WitnessClass::NotInstalled => Ok(ProducerBase::IncompleteCreate),
+            witness::WitnessClass::Diverged => Err("producer found neither Ready checkout".into()),
         }
     }
 

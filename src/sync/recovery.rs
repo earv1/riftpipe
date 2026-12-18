@@ -4,14 +4,19 @@
 //! files; content the local user duplicates under another name (`cp`, hard link,
 //! rename) is local authorship, as on main.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use riftpipe_core::sync::recovery::{
-    next_text_effect, stage_text, valid_text_path, Lookup, NativeParent, ProjectionId, ProjectionPhase,
+    classify_native_stage_witness, evaluate_finish_checkout, next_text_effect, stage_text,
+    valid_text_path, HoldState, Lookup, NativeParent, ProjectionId, ProjectionPhase,
     ProjectionWitness, ReadyAck, ReadyFence, RecoveryState, TextEffect, TextIntent, VisibleAck,
+    MAX_RESUME_STEPS,
 };
 use riftpipe_core::sync::DurablePath;
 
@@ -376,19 +381,8 @@ fn remove_orphan_stage(full: &Path, id: ProjectionId) -> io::Result<()> {
 
 #[derive(Default)]
 pub(super) struct TextRecovery {
+    pub(super) state: HoldState,
     pub(super) checkout_root: Option<PathBuf>,
-    pub(super) unknown: bool,
-    pub(super) rescan_records: bool,
-    pub(super) reserved: HashSet<String>,
-    pub(super) checkout_holds: BTreeSet<String>,
-    pub(super) drafts: HashMap<String, TextIntent>,
-    pub(super) blocked: HashSet<String>,
-    pub(super) deferred: HashSet<String>,
-    pub(super) follow_up: HashSet<String>,
-    pub(super) confirmed_missing: HashSet<String>,
-    /// Confirmed removals not yet drafted, even if the checkout has since reappeared.
-    pub(super) confirmed_deletes: HashSet<String>,
-    pub(super) releases: u64,
     #[cfg(test)]
     pub(super) journal_loads: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -397,6 +391,15 @@ pub(super) struct TextRecovery {
     pub(super) faults: HashSet<(String, Barrier)>,
     #[cfg(test)]
     pub(super) save_after_projection_hold: Option<String>,
+}
+
+impl Deref for TextRecovery {
+    type Target = HoldState;
+    fn deref(&self) -> &Self::Target { &self.state }
+}
+
+impl DerefMut for TextRecovery {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.state }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -427,19 +430,18 @@ pub(super) struct InstalledText {
 impl TextRecovery {
     pub(super) fn blocks(&self, path: &str) -> bool {
         let root = self.checkout_root.as_deref().filter(|_| safe_alias_path(path));
-        (self.unknown && (resembles_text_path(path) || root.is_some_and(|r| traverses_symlink(r, path))))
-            || self.held_paths().any(|held| held == path)
-            || root.is_some_and(|root| self.blocks_alias(root, path))
+        self.state.blocks_path(
+            path,
+            resembles_text_path(path),
+            root.is_some_and(|r| traverses_symlink(r, path)),
+            root.is_some_and(|r| self.blocks_alias(r, path)),
+        )
     }
 
     pub(super) fn blocks_alias(&self, root: &Path, path: &str) -> bool {
-        let mut held = self.held_paths().peekable();
-        held.peek().is_some() && (projection_stage_alias(root, path) || held.any(|name| checkout_alias(root, path, name)))
-    }
-
-    fn held_paths(&self) -> impl Iterator<Item = &String> {
-        self.reserved.iter().chain(self.blocked.iter()).chain(self.drafts.keys())
-            .chain(self.confirmed_deletes.iter()).chain(self.checkout_holds.iter())
+        self.state.has_any_held()
+            && (projection_stage_alias(root, path)
+                || self.state.held_paths().iter().any(|name| checkout_alias(root, path, name)))
     }
 
     fn hold_checkout(&mut self, records: &Path, path: &str) -> io::Result<()> {
@@ -476,7 +478,7 @@ impl TextRecovery {
         &mut self, records: &Path, record_path: &Path, full: &Path, path: &str, state: &mut RecoveryState,
         writer: &str, fence: &ReadyFence<'_>,
     ) -> io::Result<Option<CommittedText>> {
-        for _ in 0..16 {
+        for _ in 0..MAX_RESUME_STEPS {
             let Some(intent) = state.text_intents().get(path).cloned() else { return Ok(None) };
             let record = read_record(record_path, path);
             let mut effect = next_text_effect(Some(&intent), record.clone(), None, None);
@@ -592,15 +594,21 @@ impl TextRecovery {
                 TextEffect::Finish => {
                     let p = projection()?;
                     let record = checked_record()?.clone();
-                    let projection = if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
-                        let text = intent.checkout(p.after(), p.candidate()).map_err(storage_error)?;
-                        let observe_again = observed_text(read_text(full))? != text;
-                        Some(InstalledText { text, observe_again })
+                    let current = if matches!(intent.phase(), ProjectionPhase::Visible(_)) {
+                        observed_text(read_text(full))?
                     } else {
-                        // No file was installed. Confirm the canonical record before committing metadata.
-                        File::open(record_path)?.sync_all()?;
-                        sync_dir(records)?;
                         None
+                    };
+                    let finish = evaluate_finish_checkout(path, &intent, p, current.as_deref())
+                        .map_err(storage_error)?;
+                    let projection = match finish.installed {
+                        Some(text) => Some(InstalledText { text, observe_again: finish.observe_again }),
+                        None => {
+                            // No file was installed. Confirm the canonical record before committing metadata.
+                            File::open(record_path)?.sync_all()?;
+                            sync_dir(records)?;
+                            None
+                        }
                     };
                     self.checkpoint(path, Barrier::Finish)?;
                     if projection.is_some() {
@@ -754,8 +762,7 @@ mod projection {
         pub(crate) fn witness(&self) -> io::Result<ProjectionWitness> {
             let exists = self.exists()?;
             self.checked_dir()?;
-            let installed = if self.delete { self.absent || exists } else { !exists };
-            Ok(if installed { ProjectionWitness::Installed } else { ProjectionWitness::NotInstalled })
+            Ok(classify_native_stage_witness(self.delete, self.absent, exists))
         }
 
         pub(super) fn prepare_project(&self) -> io::Result<()> {

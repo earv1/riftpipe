@@ -5,7 +5,12 @@ use super::loop_driver::Out;
 use super::store::{update_trust_locked, SyncerCell, TrustAction};
 use crate::sync::recovery::{with_recovery_lock, RecoveryLock, TextInput};
 use riftpipe_core::sync::outqueue::{coalesce_key, Scope};
-use riftpipe_core::sync::recovery::Lookup;
+use riftpipe_core::sync::recovery::{
+    cached_record_matches_canonical, cached_text_paths as core_cached_text_paths, hello_names_any,
+    is_disallowed_text_channel, lane_hold_exceeded, publication_check_scope, text_mutation_path,
+    PublicationCheckScope, RetryQueue, RETRY_BATCH_SIZE,
+};
+pub(super) use riftpipe_core::sync::recovery::{DirectHello, RetryReason};
 use riftpipe_core::sync::{MeshMsg, SyncMsg};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -15,50 +20,11 @@ use crate::{
     storage::opfs,
     sync::recovery::{self, SessionRebirths, TextOutcome},
 };
-use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath, HelloCmp};
+use riftpipe_core::sync::{is_text_path, is_wal_path, Change, DurablePath};
 use std::{cell::Cell, collections::BTreeSet};
 
-pub(super) enum DirectHello {
-    /// `comparison` is against `inventory` less the paths we hold blocked, for anti-entropy:
-    /// one held path must not hide that a neighbour is ahead on the rest. `inventory_blocked`:
-    /// the inventory names a path we hold blocked, so it can't confirm host catch-up.
-    Writer { comparison: Option<HelloCmp>, inventory: SyncMsg, inventory_blocked: bool },
-    Reader(HelloCmp),
-}
-
-/// Whether a Hello's inventory names any of `paths`.
-fn hello_names_any(hello: &SyncMsg, paths: &BTreeSet<String>) -> bool {
-    let SyncMsg::Hello { versions, lww_versions } = hello else { return false };
-    versions.iter().map(|(path, _)| path).chain(lww_versions.iter().map(|(path, _)| path)).any(|path| paths.contains(path))
-}
-
 pub(super) fn mutation_path(msg: &SyncMsg) -> Option<&str> {
-    match msg {
-        SyncMsg::TextDelta { path, .. }
-        | SyncMsg::Delete { path, .. }
-        | SyncMsg::Restore { path, .. }
-            if is_text_path(path) =>
-        {
-            Some(path)
-        }
-        _ => None,
-    }
-}
-
-#[derive(Default)]
-struct Work {
-    retry: BTreeSet<String>,
-    awaiting_compensator: BTreeSet<String>,
-    cursor: Option<String>,
-    /// The sweep still under way, `None` between sweeps.
-    sweep: Option<Sweep>,
-}
-
-/// What a sweep ([`RetryReason::sweeps`]) has left. A retry checks a batch of paths, so the pending ticks carry a
-/// sweep on until it has checked every text path, and run it again if it failed before listing them.
-enum Sweep {
-    Unlisted,
-    Left(BTreeSet<String>),
+    text_mutation_path(msg)
 }
 
 enum Delivery {
@@ -74,42 +40,6 @@ enum Delivery {
 enum PathOutcome {
     Saved(bool),
     AwaitingCompensator,
-}
-
-/// Why the text lane's recovery runs [`MeshText::retry`]. Every reason but `Pending` sweeps the board's text paths.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RetryReason {
-    /// The session's first retry.
-    Startup,
-    /// A sibling tab's recovery wake ([`recovery::WakeListener`]).
-    SiblingWake,
-    /// A sibling tab changed this board's trust or epoch store (a `storage` event).
-    SiblingTrust,
-    /// This tab took the compensator lease.
-    Lease,
-    /// The idle sweep (`RECOVERY_IDLE_SWEEP_MS` in gossip.rs).
-    IdleSweep,
-    /// The once-a-second tick while something is pending ([`MeshText::retry_pending`]): it retries only the blocked
-    /// paths, the journal's intents and the rest of an unfinished sweep.
-    Pending,
-}
-
-impl RetryReason {
-    pub(super) fn sweeps(self) -> bool {
-        self != RetryReason::Pending
-    }
-
-    /// The `mesh:retry:<reason>` span name.
-    fn measure(self) -> &'static str {
-        match self {
-            RetryReason::Startup => "mesh:retry:startup",
-            RetryReason::SiblingWake => "mesh:retry:sibling-wake",
-            RetryReason::SiblingTrust => "mesh:retry:sibling-trust",
-            RetryReason::Lease => "mesh:retry:lease",
-            RetryReason::IdleSweep => "mesh:retry:idle-sweep",
-            RetryReason::Pending => "mesh:retry:pending",
-        }
-    }
 }
 
 /// The `mesh:path:<input>` span name: the input [`MeshText::path_locked`] ran for.
@@ -131,7 +61,7 @@ pub(super) struct MeshText {
     holds_compensator: Rc<std::cell::Cell<bool>>,
     out: Out,
     on_merged: crate::sync::tree_sync::OnChange,
-    work: RefCell<Work>,
+    work: RefCell<RetryQueue>,
     rebirths: SessionRebirths,
     /// This session joined by a link: it bootstrapped off the link's host. Until it has caught up
     /// with the host or another peer holding the board's full auth log, it may not claim.
@@ -143,8 +73,6 @@ pub(super) struct MeshText {
     catch_up_hello: RefCell<Option<Rc<SyncMsg>>>,
     catch_up_held: Cell<bool>,
     caught_up: Cell<bool>,
-    /// The last [`MeshText::retry`] left a path held (a durable intent counts).
-    held_after_retry: Cell<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,14 +113,13 @@ impl MeshText {
             holds_compensator,
             out,
             on_merged,
-            work: RefCell::new(Work::default()),
+            work: RefCell::new(RetryQueue::new()),
             rebirths,
             joined,
             my_id,
             catch_up_hello: RefCell::new(None),
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
-            held_after_retry: Cell::new(false),
         }
     }
 
@@ -207,12 +134,7 @@ impl MeshText {
     /// Whether [`MeshText::retry`] has work beyond the idle sweep: a path held or awaiting a
     /// compensator, an unfinished sweep, or a host catch-up held by one.
     pub(super) fn retry_pending(&self) -> bool {
-        let work = self.work.borrow();
-        !work.retry.is_empty()
-            || !work.awaiting_compensator.is_empty()
-            || work.sweep.is_some()
-            || self.held_after_retry.get()
-            || self.catch_up_held()
+        self.work.borrow().is_pending(self.catch_up_held())
     }
 
     fn lease(&self) -> bool {
@@ -260,7 +182,7 @@ impl MeshText {
         } else {
             false
         };
-        let was_blocked = self.work.borrow().retry.contains(path);
+        let was_blocked = self.work.borrow().is_retrying(path);
         let outcome = lock
             .resume_text_locked(device, &writer, path, input, self.lease(), &self.rebirths)
             .await;
@@ -304,7 +226,7 @@ impl MeshText {
                 pending,
             } => {
                 if pending {
-                    self.work.borrow_mut().retry.insert(path.to_owned());
+                    self.work.borrow_mut().mark_retry(path);
                     return Ok(PathOutcome::Saved(saved));
                 }
                 (
@@ -318,16 +240,13 @@ impl MeshText {
                 )
             }
             TextOutcome::AwaitingCompensator => {
-                let mut work = self.work.borrow_mut();
-                work.retry.insert(path.to_owned());
-                // Wake once while a path is held so waiting tabs don't wake one another repeatedly.
-                if work.awaiting_compensator.insert(path.to_owned()) {
+                if self.work.borrow_mut().mark_awaiting_compensator(path) {
                     notify.push(Delivery::WakeCompensator);
                 }
                 return Ok(PathOutcome::AwaitingCompensator);
             }
             TextOutcome::Blocked(e) => {
-                self.work.borrow_mut().retry.insert(path.to_owned());
+                self.work.borrow_mut().mark_retry(path);
                 return Err(storage_error(&e));
             }
         };
@@ -335,12 +254,12 @@ impl MeshText {
             let mut sy = self.sy.borrow_mut();
             let changed = sy.durable(path).as_ref() != Some(&record);
             if let Err(e) = sy.import_committed_text(&record) {
-                self.work.borrow_mut().retry.insert(path.to_owned());
+                self.work.borrow_mut().mark_retry(path);
                 return Err(storage_error(e));
             }
             changed
         } else if self.sy.borrow().durable(path).is_some() {
-            self.work.borrow_mut().retry.insert(path.to_owned());
+            self.work.borrow_mut().mark_retry(path);
             return Err(storage_error(
                 "a previously committed text record is missing",
             ));
@@ -352,11 +271,7 @@ impl MeshText {
             // These counters came from decoding against the exact checked record.
             self.sy.borrow_mut().copy_text_resync(path, &progress);
         }
-        {
-            let mut work = self.work.borrow_mut();
-            work.retry.remove(path);
-            work.awaiting_compensator.remove(path);
-        }
+        self.work.borrow_mut().clear_path(path);
         if scan_after_commit {
             // Only after importing the commit can we interpret a later save
             // against the correct visible base.
@@ -499,21 +414,11 @@ impl MeshText {
     async fn blocked_locked(&self, lock: &RecoveryLock) -> Result<BTreeSet<String>, JsValue> {
         let device = self.au.borrow().my_id();
         let state = lock.load_or_new(device).await?;
-        let mut blocked = self.work.borrow().retry.clone();
-        blocked.extend(state.text_intents().keys().cloned());
-        Ok(blocked)
+        Ok(self.work.borrow().blocked_with_intents(&state))
     }
 
-    fn cached_text_paths(&self) -> impl Iterator<Item = String> {
-        let sy = self.sy.borrow();
-        let SyncMsg::Hello { versions, .. } = sy.hello() else {
-            unreachable!("Hello inventory")
-        };
-        versions
-            .into_iter()
-            .map(|(path, _)| path)
-            .chain(sy.tombstoned_paths())
-            .filter(|path| is_text_path(path))
+    fn cached_text_paths(&self) -> BTreeSet<String> {
+        core_cached_text_paths(&self.sy.borrow())
     }
 
     async fn current_record_token(&self, lock: &RecoveryLock) -> Result<Option<String>, JsValue> {
@@ -551,8 +456,8 @@ impl MeshText {
         let t = perf::start();
         let canonical = opfs::read_record_known(&self.topic, path, token).await;
         perf::measure("mesh:check-path", t);
-        if !matches!(canonical, Lookup::Found(record) if record == cached) {
-            self.work.borrow_mut().retry.insert(path.to_owned());
+        if !cached_record_matches_canonical(&cached, &canonical) {
+            self.work.borrow_mut().mark_retry(path);
             blocked.insert(path.to_owned());
         }
     }
@@ -562,15 +467,15 @@ impl MeshText {
         lock: &RecoveryLock,
         msg: &SyncMsg,
     ) -> Result<BTreeSet<String>, JsValue> {
-        match msg {
-            SyncMsg::Hello { .. } => self.checked_publication_locked(lock).await,
-            SyncMsg::Resync { path } if is_text_path(path) => {
+        match publication_check_scope(msg) {
+            PublicationCheckScope::AllCachedText => self.checked_publication_locked(lock).await,
+            PublicationCheckScope::SinglePath(path) => {
                 let mut blocked = self.blocked_locked(lock).await?;
                 let token = self.current_record_token(lock).await?;
                 self.check_cached_path(path, token.as_deref(), &mut blocked).await;
                 Ok(blocked)
             }
-            _ => self.blocked_locked(lock).await,
+            PublicationCheckScope::BlockedOnly => self.blocked_locked(lock).await,
         }
     }
 }
@@ -592,10 +497,6 @@ fn retry_fails(_topic: &[u8; 32]) -> bool {
     #[cfg(not(test))]
     false
 }
-
-/// How long [`MeshText::process_batch`] keeps the recovery lock before it hands the rest back, so
-/// the app's reads (which take the same lock) wait for at most about this long behind the lane.
-const LANE_HOLD_BUDGET_MS: f64 = 250.0;
 
 /// A receive-loop request for [`MeshText::process_batch`]: as the arguments of [`MeshText::process`].
 pub(super) struct LaneRequest {

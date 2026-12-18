@@ -2,9 +2,12 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use riftpipe_core::sync::recovery::{
-    DraftTextInput, Lookup, ReadyFence, RecoveryState, TextDraft, VisibleBase,
+    active_cuts_for_plan, analyze_checkout, decide_follow_up, decide_observation,
+    draft_has_stale_cuts, is_ordinary_inbound_merge, plan_text_draft, restore_over_empty_intent,
+    CheckoutObservation, DraftTextInput, FollowUpDecision, Lookup, ObserveDecision, ReadyFence,
+    RecoveryState, TextDraft, VisibleBase,
 };
-use riftpipe_core::sync::{Change, DurableKind, SyncMsg};
+use riftpipe_core::sync::SyncMsg;
 
 use crate::sync::recovery;
 use crate::sync::recovery::Barrier;
@@ -80,18 +83,13 @@ impl TreePeer {
         })();
         match state {
             Ok((state, holds)) => {
-                if std::mem::take(&mut self.text.unknown) {
-                    self.text.rescan_records = true;
+                if self.text.sync_loaded_state(&state, holds) {
                     self.request_rescan();
-                    self.text.releases += 1;
                 }
-                self.text.reserved.extend(state.text_intents().keys().cloned());
-                self.text.reserved.extend(holds.iter().cloned());
-                self.text.checkout_holds = holds;
                 Ok(state)
             }
             Err(e) => {
-                if !std::mem::replace(&mut self.text.unknown, true) {
+                if self.text.mark_unknown() {
                     eprintln!("[recovery] {}: {e} — holding managed text", dir.display());
                 }
                 Err(e)
@@ -108,18 +106,13 @@ impl TreePeer {
     }
 
     fn block_text(&mut self, path: &str, error: std::io::Error) {
-        if self.text.blocked.insert(path.to_owned()) {
+        if self.text.mark_blocked(path) {
             eprintln!("[recovery] {path}: {error} — holding this path");
         }
     }
 
     fn release_text(&mut self, path: &str, mut replies: Vec<SyncMsg>) -> Vec<SyncMsg> {
-        let reserved = self.text.reserved.remove(path);
-        let blocked = self.text.blocked.remove(path);
-        if reserved || blocked {
-            self.text.releases += 1;
-        }
-        if self.text.deferred.remove(path) {
+        if self.text.release(path) {
             replies.push(SyncMsg::Resync { path: path.into() });
         }
         replies
@@ -137,22 +130,34 @@ impl TreePeer {
             if self.text.follow_up.contains(path) {
                 // A metadata-only commit did not touch the file. Admit a recreation
                 // as a separate intent, without releasing this path between commits.
-                let (observed, base, differs) = self.text_observation(dir, path)?;
-                empty_over_tomb = observed.as_deref() == Some("") && self.syncer.is_tombstoned(path);
-                if differs && !empty_over_tomb {
-                    let input = match observed.as_deref() {
-                        Some(text) => DraftTextInput::SavedSnapshot(text),
-                        None if self.text.confirmed_missing.contains(path) => DraftTextInput::SavedDelete,
-                        None => return Err(recovery::storage_error("waiting for confirmed local removal")),
-                    };
-                    if let TextDraft::Planned(next) = self.plan_text(path, state, base, input)? {
-                        self.text.follow_up.remove(path);
-                        self.text.drafts.insert(path.into(), *next);
-                        continue;
+                let (observed, obs) = self.observe_checkout(dir, path)?;
+                match decide_follow_up(observed.as_deref(), &obs, self.text.confirmed_missing.contains(path)) {
+                    FollowUpDecision::BlockEmptyOverTomb => {
+                        empty_over_tomb = true;
                     }
-                }
-                if !empty_over_tomb {
-                    self.note_installed(path, observed.as_deref());
+                    FollowUpDecision::DraftSavedSnapshot => {
+                        let text = observed.as_deref().expect("snapshot requires observed file");
+                        if let TextDraft::Planned(next) = self.plan_text(path, state, obs.base, DraftTextInput::SavedSnapshot(text))? {
+                            self.text.follow_up.remove(path);
+                            self.text.drafts.insert(path.into(), *next);
+                            continue;
+                        }
+                        self.note_installed(path, observed.as_deref());
+                    }
+                    FollowUpDecision::DraftSavedDelete => {
+                        if let TextDraft::Planned(next) = self.plan_text(path, state, obs.base, DraftTextInput::SavedDelete)? {
+                            self.text.follow_up.remove(path);
+                            self.text.drafts.insert(path.into(), *next);
+                            continue;
+                        }
+                        self.note_installed(path, observed.as_deref());
+                    }
+                    FollowUpDecision::AwaitingConfirmedRemoval => {
+                        return Err(recovery::storage_error("waiting for confirmed local removal"));
+                    }
+                    FollowUpDecision::Clean => {
+                        self.note_installed(path, observed.as_deref());
+                    }
                 }
                 self.text.follow_up.remove(path);
             }
@@ -163,9 +168,9 @@ impl TreePeer {
                 let visible = self.syncer.committed_text_base(path);
                 // The normal admission filter uses live trust. A re-grant does not
                 // discharge this hold until its cut has been durably removed.
-                let draft = self.syncer.draft_text_with_resync(
-                    path, visible, DraftTextInput::StartupScan, state.cuts(), self.auth.identity().is_some(), rand::random(),
-                    &mut self.rebirths,
+                let draft = plan_text_draft(
+                    &mut self.syncer, path, visible, DraftTextInput::StartupScan, state.cuts(),
+                    self.auth.identity().is_some(), rand::random(), &mut self.rebirths, true, None,
                 ).map_err(recovery::storage_error)?;
                 if let TextDraft::Planned(next) = draft {
                     self.text.drafts.insert(path.into(), *next);
@@ -192,17 +197,14 @@ impl TreePeer {
         if state.text_intents().contains_key(path) {
             self.text.drafts.remove(path); // the previous intent write may have completed
         } else if let Some(draft) = self.text.drafts.get(path) {
-            if draft.cut_updates().iter().any(|(d, u)| state.cuts().get(d).is_none_or(|c| c.revoke_id != u.revoke_id)) {
-                self.text.drafts.remove(path);
-                self.text.deferred.insert(path.into());
-                self.text.follow_up.insert(path.into());
+            if draft_has_stale_cuts(draft, state) {
+                self.text.note_draft_stale_cuts(path);
                 return Ok(false);
             }
             state.plan(draft.clone()).map_err(recovery::storage_error)?;
             self.text.checkpoint(path, Barrier::WriteIntent)?;
             recovery::save(&records, state)?;
-            self.text.drafts.remove(path);
-            self.text.reserved.insert(path.into());
+            self.text.note_intent_planned(path);
             self.text.checkpoint(path, Barrier::Planned)?;
         }
         let was_reserved = self.text.reserved.contains(path);
@@ -266,12 +268,10 @@ impl TreePeer {
     fn plan_text(
         &mut self, path: &str, state: &RecoveryState, visible: VisibleBase, input: DraftTextInput<'_>,
     ) -> std::io::Result<TextDraft> {
-        // A live re-grant suppresses new plans immediately; the persisted cut is only dropped
-        // after the authoritative auth write. Already durable intents still run to completion.
-        let mut cuts = state.cuts().clone();
-        cuts.retain(|device, _| !self.auth.trust().is_authorized(device));
-        self.syncer.draft_text_with_resync(
-            path, visible, input, &cuts, self.auth.identity().is_some(), rand::random(), &mut self.rebirths,
+        let cuts = active_cuts_for_plan(state, |d| self.auth.trust().is_authorized(d));
+        plan_text_draft(
+            &mut self.syncer, path, visible, input, &cuts, self.auth.identity().is_some(),
+            rand::random(), &mut self.rebirths, true, None,
         ).map_err(recovery::storage_error)
     }
 
@@ -282,10 +282,7 @@ impl TreePeer {
         let delete = matches!(input, DraftTextInput::Admitted(SyncMsg::Delete { .. }));
         match self.plan_text(path, state, visible, input)? {
             TextDraft::Planned(intent) => {
-                // An accepted Delete doesn't echo, but a live result reasserts the
-                // surviving document after recording the foreign deletion it overruled.
-                let may_echo = delete && !matches!(intent.initial().kind, DurableKind::Deleted { .. });
-                let ordinary_merge = (inbound && !may_echo && intent.undo().is_empty() && intent.cut_updates().is_empty())
+                let ordinary_merge = is_ordinary_inbound_merge(inbound, delete, &intent)
                     .then(|| intent.initial().clone());
                 self.text.drafts.insert(path.into(), *intent);
                 let replies = self.retry_text(dir, path, state)?;
@@ -301,24 +298,19 @@ impl TreePeer {
         }
     }
 
-    pub(super) fn text_observation(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+    fn observe_checkout(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, CheckoutObservation)> {
         let full = recovery::tree_path(dir, path)?;
         let observed = recovery::observed_text(recovery::read_text(&full))?;
-        let current = self.syncer.current_path_write(path).change;
-        let checkout = match &current {
-            Some(Change::Write { bytes, .. }) => Some(bytes.as_slice()),
-            _ => None,
-        };
-        let base = self.syncer.committed_text_base(path);
-        if base == VisibleBase::Missing && observed.as_deref() == Some("")
-            && self.syncer.durable(path).is_none_or(|record| {
-                matches!(record.kind, DurableKind::TextReborn { ops, .. } if ops.is_empty())
-            })
-        {
-            return Ok((observed, VisibleBase::EmptyUntracked, false));
-        }
-        let differs = observed.as_deref().map(str::as_bytes) != checkout;
-        Ok((observed, base, differs))
+        let record = self.syncer.durable(path);
+        let obs = analyze_checkout(&self.syncer, path, record.as_ref(), observed.as_deref())
+            .map_err(recovery::storage_error)?;
+        Ok((observed, obs))
+    }
+
+    #[cfg(test)]
+    pub(super) fn text_observation(&self, dir: &Path, path: &str) -> std::io::Result<(Option<String>, VisibleBase, bool)> {
+        let (observed, obs) = self.observe_checkout(dir, path)?;
+        Ok((observed, obs.base, obs.differs))
     }
 
     fn draft_confirmed_delete(&mut self, path: &str, state: &RecoveryState) -> std::io::Result<bool> {
@@ -344,27 +336,37 @@ impl TreePeer {
         if self.draft_confirmed_delete(path, state)? {
             replies.extend(self.retry_text(dir, path, state)?);
         }
-        let (observed, mut base, differs) = self.text_observation(dir, path)?;
-        if incoming_restore && observed.as_deref() == Some("") && self.syncer.is_tombstoned(path) {
-            // Don't submit an empty saved edit over an active tomb. Only a checked
-            // metadata Restore can pass; it commits the absence before reobservation.
-            return Ok((replies, TextAdmissionBase::EmptyOverTomb));
-        }
+        let (observed, obs) = self.observe_checkout(dir, path)?;
+        let mut base = obs.base.clone();
         let untracked_empty = base == VisibleBase::EmptyUntracked;
+        let decision = decide_observation(
+            observed.as_deref(),
+            &obs,
+            incoming_restore,
+            !startup,
+            self.text.confirmed_missing.contains(path),
+            startup || self.text.blocked.contains(path),
+        );
         let observed_replies;
-        match observed.as_deref() {
-            Some(text) if differs => {
+        match decision {
+            ObserveDecision::EmptyOverTomb => {
+                // Don't submit an empty saved edit over an active tomb. Only a checked
+                // metadata Restore can pass; it commits the absence before reobservation.
+                return Ok((replies, TextAdmissionBase::EmptyOverTomb));
+            }
+            ObserveDecision::DraftSavedSnapshot => {
+                let text = observed.as_deref().expect("snapshot requires observed file");
                 observed_replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::SavedSnapshot(text))?;
                 base = self.syncer.committed_text_base(path);
             }
-            None if differs => {
-                if !startup && !self.text.confirmed_missing.contains(path) {
-                    return Err(recovery::storage_error("waiting for confirmed local removal"));
-                }
+            ObserveDecision::DraftSavedDelete => {
                 observed_replies = self.draft_text(dir, path, state, base, DraftTextInput::SavedDelete)?;
                 base = self.syncer.committed_text_base(path);
             }
-            _ if startup || self.text.blocked.contains(path) => {
+            ObserveDecision::AwaitingConfirmedRemoval => {
+                return Err(recovery::storage_error("waiting for confirmed local removal"));
+            }
+            ObserveDecision::StartupScan => {
                 self.note_installed(path, observed.as_deref());
                 observed_replies = self.draft_text(dir, path, state, base.clone(), DraftTextInput::StartupScan)?;
                 base = self.syncer.committed_text_base(path);
@@ -372,7 +374,7 @@ impl TreePeer {
                     base = VisibleBase::EmptyUntracked;
                 }
             }
-            _ => {
+            ObserveDecision::Clean => {
                 self.note_installed(path, observed.as_deref());
                 observed_replies = self.release_text(path, Vec::new());
             }
@@ -385,17 +387,13 @@ impl TreePeer {
         &mut self, dir: &Path, path: &str, state: &mut RecoveryState, msg: SyncMsg,
     ) -> std::io::Result<Vec<SyncMsg>> {
         let draft = self.plan_text(path, state, VisibleBase::Missing, DraftTextInput::Admitted(msg))?;
-        if let TextDraft::Planned(intent) = draft {
-            if matches!(&intent.initial().kind, DurableKind::TextReborn { ops, .. } if ops.is_empty()) {
-                self.text.drafts.insert(path.into(), *intent);
-                return self.retry_text(dir, path, state);
-            }
-        }
-        Err(recovery::storage_error("empty checkout over an active tomb; waiting for a Restore covering the tomb"))
+        let intent = restore_over_empty_intent(draft).map_err(recovery::storage_error)?;
+        self.text.drafts.insert(path.into(), intent);
+        self.retry_text(dir, path, state)
     }
 
     pub(super) fn text_busy(&self, path: &str) -> bool {
-        self.text.reserved.contains(path) || self.text.drafts.contains_key(path)
+        self.text.is_busy(path)
     }
 
     pub(super) fn local_text_change(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
@@ -448,9 +446,7 @@ impl TreePeer {
         if self.text_busy(path) {
             self.text.deferred.insert(path.into());
             replies = self.retry_or_observe_text(dir, path, false);
-            if !incoming_restore || self.text_busy(path)
-                || !self.text.blocked.contains(path) || !self.syncer.is_tombstoned(path)
-            {
+            if !self.text.can_retry_restore_over_empty_tomb(path, incoming_restore, self.syncer.is_tombstoned(path)) {
                 return replies;
             }
             // A finished delete may still be holding an untracked empty checkout.
@@ -485,9 +481,7 @@ impl TreePeer {
     }
 
     pub(super) fn text_retry_paths(&self) -> HashSet<String> {
-        self.text.reserved.iter().chain(self.text.blocked.iter()).chain(self.text.drafts.keys())
-            .chain(self.text.follow_up.iter()).chain(self.text.deferred.iter())
-            .chain(self.text.confirmed_deletes.iter()).cloned().collect()
+        self.text.retry_paths().into_iter().collect()
     }
 
     pub(super) fn confirm_text_removal(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
