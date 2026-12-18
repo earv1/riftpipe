@@ -1691,6 +1691,14 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 401);
         assert_eq!(mgr.calls(), 0);
+        // Card-4 finding 2 (P1): a caller who passes crypto verification (step 3) but
+        // fails step-4 authorization must never occupy a replay-cache slot, so a
+        // flood of such requests (distinct nonces, revoked/unauthorized devices)
+        // cannot DoS the fail-closed cache for legitimately authorized callers.
+        assert!(
+            !state.replay_cache.lock().unwrap().contains(topic, [6; 16], now_secs),
+            "an unauthorized caller's nonce must not be cached"
+        );
 
         // Pre-seed Admin device wake -> 200 NDJSON
         let admin_auth = sign_wake_device(

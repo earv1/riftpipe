@@ -636,7 +636,11 @@ impl WakeCoordinator {
 
         let mut auth_complete_sent_to: HashSet<[u8; 32]> = HashSet::new();
         let mut replayed_inbox_to: HashSet<[u8; 32]> = HashSet::new();
-        let mut saw_admin_peer = false;
+        // Content-confirmed evidence of the Admin (a verified author, `AuthComplete`
+        // from a peer we recognize as Admin, or a pre-seed LinkEditor proof) — never set
+        // from a bare `NeighborUp`, so `should_mark_auth_caught_up` can't flip on the
+        // first unrelated gossip frame after the Admin merely dials in.
+        let mut admin_auth_confirmed = false;
 
         let mut wake_deposits: HashMap<[u8; 32], usize> = HashMap::new();
         let mut total_deposits: usize = 0;
@@ -828,7 +832,6 @@ impl WakeCoordinator {
                                 .get(&id_bytes)
                                 .is_some_and(|d| peer.trust_log().role(d) == Some(Role::Admin))
                             {
-                                saw_admin_peer = true;
                                 replay_inbox_to_admin(
                                     peer,
                                     &topic,
@@ -868,9 +871,30 @@ impl WakeCoordinator {
                                         let _ = book.note_at(id, my_id_bytes, unix_now_secs());
                                     }
                                 }
-                                MeshMsg::Version { .. }
-                                | MeshMsg::AuthComplete { .. }
-                                | MeshMsg::ClaimDelegation(_) => {}
+                                MeshMsg::Version { .. } | MeshMsg::ClaimDelegation(_) => {}
+                                MeshMsg::AuthComplete { id: _, founder } => {
+                                    // Sent only by a peer that already `hosts` the board and
+                                    // `is_auth_caught_up()` itself (see `auth_catchup`); it
+                                    // carries no signature, so trust it only when `from` is a
+                                    // caller we cryptographically verified at `/wake` time and
+                                    // our own fresh trust log still lists them as Admin.
+                                    if !peer.is_auth_caught_up()
+                                        && authorized_caller_devices.get(&from).is_some_and(|d| {
+                                            peer.trust_log().role(d) == Some(Role::Admin)
+                                        })
+                                        && (peer.founder().is_none() || founder == peer.founder())
+                                    {
+                                        admin_auth_confirmed = true;
+                                        peer.set_auth_caught_up(true);
+                                        on_auth_caught_up(
+                                            peer,
+                                            my_id_bytes,
+                                            &receiver,
+                                            &mut auth_complete_sent_to,
+                                            &out,
+                                        );
+                                    }
+                                }
                                 MeshMsg::AuthCompleteRequest => {
                                     if is_direct
                                         && auth_complete_answers.due(from, current_time_ms())
@@ -924,7 +948,7 @@ impl WakeCoordinator {
                                                 && board_mode(peer.trust_log(), true)
                                                     == AccessMode::LinkEditor
                                             {
-                                                saw_admin_peer = true;
+                                                admin_auth_confirmed = true;
                                                 peer.set_auth_caught_up(true);
                                                 on_auth_caught_up(
                                                     peer,
@@ -956,7 +980,7 @@ impl WakeCoordinator {
                                             peer.trust_log().role(d) == Some(Role::Admin)
                                         });
                                     if author_is_admin || caller_is_admin {
-                                        saw_admin_peer = true;
+                                        admin_auth_confirmed = true;
                                         replay_inbox_to_admin(
                                             peer,
                                             &topic,
@@ -972,7 +996,7 @@ impl WakeCoordinator {
                                             peer,
                                             wake.meta.claimed,
                                             wake.meta.seed_device_id,
-                                            saw_admin_peer,
+                                            admin_auth_confirmed,
                                             ob_author,
                                             ob_hello.is_some(),
                                             from,
@@ -1324,7 +1348,10 @@ impl WakeCoordinator {
         let mut unapproved_restricted_candidates: HashSet<[u8; 32]> = HashSet::new();
         let mut auth_complete_sent_to: HashSet<[u8; 32]> = HashSet::new();
         let mut replayed_inbox_to: HashSet<[u8; 32]> = HashSet::new();
-        let mut saw_admin_peer = false;
+        // See the identical flag in `drive_wake_topic`: only set from synced
+        // *content*, never from a bare `NeighborUp`, so `should_mark_auth_caught_up`
+        // can't flip on the first unrelated gossip frame after the Admin connects.
+        let mut admin_auth_confirmed = false;
         let mut wake_deposits: HashMap<[u8; 32], usize> = HashMap::new();
         let mut total_deposits: usize = 0;
         let mut attached_wake_waiting = false;
@@ -1564,7 +1591,6 @@ impl WakeCoordinator {
                                 .get(&id_bytes)
                                 .is_some_and(|d| peer.trust_log().role(d) == Some(Role::Admin))
                             {
-                                saw_admin_peer = true;
                                 replay_inbox_to_admin(
                                     &peer,
                                     &topic,
@@ -1604,9 +1630,29 @@ impl WakeCoordinator {
                                         let _ = book.note_at(id, my_id_bytes, unix_now_secs());
                                     }
                                 }
-                                MeshMsg::Version { .. }
-                                | MeshMsg::AuthComplete { .. }
-                                | MeshMsg::ClaimDelegation(_) => {}
+                                MeshMsg::Version { .. } | MeshMsg::ClaimDelegation(_) => {}
+                                MeshMsg::AuthComplete { id: _, founder } => {
+                                    // See the identical arm in `drive_wake_topic`: only trust
+                                    // this unsigned signal when `from` is a caller we
+                                    // cryptographically verified as Admin via our own fresh
+                                    // trust log.
+                                    if !peer.is_auth_caught_up()
+                                        && authorized_caller_devices.get(&from).is_some_and(|d| {
+                                            peer.trust_log().role(d) == Some(Role::Admin)
+                                        })
+                                        && (peer.founder().is_none() || founder == peer.founder())
+                                    {
+                                        admin_auth_confirmed = true;
+                                        peer.set_auth_caught_up(true);
+                                        on_auth_caught_up(
+                                            &peer,
+                                            my_id_bytes,
+                                            &receiver,
+                                            &mut auth_complete_sent_to,
+                                            &out,
+                                        );
+                                    }
+                                }
                                 MeshMsg::AuthCompleteRequest => {
                                     if is_direct
                                         && auth_complete_answers.due(from, current_time_ms())
@@ -1657,7 +1703,7 @@ impl WakeCoordinator {
                                                 && board_mode(peer.trust_log(), true)
                                                     == AccessMode::LinkEditor
                                             {
-                                                saw_admin_peer = true;
+                                                admin_auth_confirmed = true;
                                                 peer.set_auth_caught_up(true);
                                                 on_auth_caught_up(
                                                     &peer,
@@ -1687,7 +1733,7 @@ impl WakeCoordinator {
                                             peer.trust_log().role(d) == Some(Role::Admin)
                                         });
                                     if author_is_admin || caller_is_admin {
-                                        saw_admin_peer = true;
+                                        admin_auth_confirmed = true;
                                         replay_inbox_to_admin(
                                             &peer,
                                             &topic,
@@ -1701,7 +1747,7 @@ impl WakeCoordinator {
                                             &peer,
                                             meta.claimed,
                                             meta.seed_device_id,
-                                            saw_admin_peer,
+                                            admin_auth_confirmed,
                                             ob_author,
                                             ob_hello.is_some(),
                                             from,
@@ -2062,14 +2108,18 @@ fn should_mark_auth_caught_up(
     peer: &TreePeer,
     meta_claimed: bool,
     seed_device_id: Option<DeviceId>,
-    saw_admin_peer: bool,
+    // Content-confirmed evidence of the Admin (a verified author, `AuthComplete`
+    // from a recognized Admin, or a pre-seed LinkEditor proof) — never set from a
+    // bare `NeighborUp`, so this can't flip on the first unrelated gossip frame
+    // after the Admin's connection comes up but before anything has synced.
+    admin_auth_confirmed: bool,
     verified_author: Option<DeviceId>,
     saw_hello: bool,
     from_ep: [u8; 32],
     authorized_caller_devices: &HashMap<[u8; 32], DeviceId>,
 ) -> bool {
     if meta_claimed || peer.founder().is_some() {
-        if peer.founder().is_none() || !saw_admin_peer {
+        if peer.founder().is_none() || !admin_auth_confirmed {
             return false;
         }
         let effective = board_mode(peer.trust_log(), true);
@@ -2172,6 +2222,44 @@ mod tests {
             .parse()
             .expect("relay url");
         (server, url)
+    }
+
+    /// Card-4 finding 1 (P0): `ServerNode::bind` must never fall back to `presets::N0`
+    /// or a pkarr address-lookup service — either would let a caller's `EndpointId`
+    /// resolve through n0's DNS / an attacker relay, bypassing `sanitize_peer_addr`'s
+    /// `allowed_relays` check (SSRF). Once the endpoint is online, its home relay must
+    /// be exactly our configured relay, and its address-lookup services must be only
+    /// our `MeshAddressLookup` and gossip's own `GossipAddressLookup` (added by
+    /// `Gossip::builder().spawn` to share mesh-peer addresses) — never a pkarr/n0 DNS
+    /// resolver.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_node_bind_never_falls_back_to_n0_or_pkarr_lookup() {
+        use iroh::Watcher;
+
+        let (_relay, relay_url) = local_relay().await;
+        let sk = SecretKey::generate();
+        let node = ServerNode::bind(sk, &[relay_url.clone()]).await.expect("bind");
+        let lookup = node.endpoint.address_lookup().expect("address lookup open");
+        assert_eq!(lookup.len(), 2, "only MeshAddressLookup + gossip's GossipAddressLookup");
+        let services_debug = format!("{lookup:?}");
+        assert!(
+            services_debug.contains("MeshAddressLookup") && services_debug.contains("GossipAddressLookup"),
+            "unexpected address-lookup services: {services_debug}"
+        );
+        assert!(
+            !services_debug.contains("Pkarr") && !services_debug.contains("Dns"),
+            "no pkarr/DNS resolver may be registered (SSRF via n0): {services_debug}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), node.endpoint.online())
+            .await
+            .expect("endpoint goes online over the configured relay");
+        let status = node.endpoint.home_relay_status().get();
+        assert_eq!(
+            status.iter().map(|s| s.url().clone()).collect::<Vec<_>>(),
+            vec![RelayUrl::from(relay_url)],
+            "the endpoint's home relay must be exactly the configured allowlist entry"
+        );
+        node.close().await;
     }
 
     async fn make_test_server(
@@ -2648,6 +2736,53 @@ mod tests {
             assert_eq!(lines[0]["status"], "waking");
             assert_eq!(lines.last().unwrap()["status"], "timeout");
         }
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Card-4 finding 3 (P1): once a session has picked its `ExitReason` and set
+    /// `ActiveSession::closing` (about to stop draining `attach_tx` and commit), a
+    /// second caller for the same board must be rejected (429 + Retry-After) rather
+    /// than attach to a channel nobody drains, or race a freshly started session's
+    /// `attach_or_start` over the closing session's stale `meta`/`meta_etag`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wake_rejects_second_caller_while_session_is_closing() {
+        let (_relay, relay_url) = local_relay().await;
+        let dir = temp_dir("closing-toctou");
+        let (base, state, coord, server_handle) =
+            make_test_server(&dir, relay_url.clone(), 20, 20, 30, 1).await;
+        let client = reqwest::Client::new();
+
+        let admin = DeviceKey::from_seed(&[0x41; 32]);
+        let ghost_sk = SecretKey::from_bytes(&rand::random());
+        let ghost_addr =
+            EndpointAddr::from_parts(ghost_sk.public(), vec![iroh::TransportAddr::Relay(RelayUrl::from(relay_url))]);
+        let board = BoardSecret::CreatorBound {
+            nonce: [0x60; 32],
+            creator: admin.id(),
+        };
+        let genesis = admin.bound_genesis(&board.topic(), None);
+        enroll_claimed_board(&client, &base, &board, &[genesis]).await;
+
+        let ep_bytes = state.endpoint_id_bytes();
+        let body = build_device_wake_body(&board.topic(), &ep_bytes, &admin, &ghost_addr, WakeReason::Catchup);
+        let resp = client.post(format!("{base}/wake")).json(&body).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(coord.active_session_count().await, 1);
+
+        // Simulate the session having picked its `ExitReason` and started closing,
+        // before it has committed and been removed from the session map.
+        {
+            let guard = coord.sessions.lock().await;
+            let session = guard.get(&board.topic()).expect("session present");
+            session.closing.store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        let body2 = build_device_wake_body(&board.topic(), &ep_bytes, &admin, &ghost_addr, WakeReason::Catchup);
+        let resp2 = client.post(format!("{base}/wake")).json(&body2).send().await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp2.headers().get("retry-after").is_some());
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
