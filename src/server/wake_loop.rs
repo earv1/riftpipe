@@ -2238,7 +2238,7 @@ mod tests {
 
         let (_relay, relay_url) = local_relay().await;
         let sk = SecretKey::generate();
-        let node = ServerNode::bind(sk, &[relay_url.clone()]).await.expect("bind");
+        let node = ServerNode::bind(sk, std::slice::from_ref(&relay_url)).await.expect("bind");
         let lookup = node.endpoint.address_lookup().expect("address lookup open");
         assert_eq!(lookup.len(), 2, "only MeshAddressLookup + gossip's GossipAddressLookup");
         let services_debug = format!("{lookup:?}");
@@ -2786,5 +2786,42 @@ mod tests {
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Card-4 finding 4 (P1): `should_mark_auth_caught_up` must stay closed for a
+    /// claimed/founder board until `admin_auth_confirmed` is true — i.e. until a
+    /// verified Admin author, a confirmed `MeshMsg::AuthComplete`, or the pre-seed
+    /// LinkEditor proof has actually been seen, never from a bare `NeighborUp`
+    /// (which never sets `admin_auth_confirmed`, see `drive_wake_topic`).
+    #[test]
+    fn should_mark_auth_caught_up_requires_admin_auth_confirmed() {
+        let admin = DeviceKey::from_seed(&[0x70; 32]);
+        let board_secret = BoardSecret::CreatorBound { nonce: [0x71; 32], creator: admin.id() };
+        let scratch = temp_dir("should-mark-auth");
+
+        let mut peer = TreePeer::new();
+        peer.set_board(BoardBinding::from_secret(&board_secret));
+        let genesis = admin.bound_genesis(&board_secret.topic(), None);
+        let _ = peer.authorize_and_apply(MeshMsg::Trust(genesis), &scratch);
+        let access = admin.set_access(AccessMode::LinkEditor, 1, [0x72; 16]);
+        let _ = peer.authorize_and_apply(MeshMsg::Trust(access), &scratch);
+        assert_eq!(peer.founder(), Some(admin.id()));
+        assert_eq!(board_mode(peer.trust_log(), true), AccessMode::LinkEditor);
+
+        let no_callers = HashMap::new();
+        // A bare `NeighborUp` (or any state short of an authoritative Admin
+        // confirmation) must never open the pre-seed gate, even though the board
+        // is claimed with a known founder.
+        assert!(
+            !should_mark_auth_caught_up(&peer, true, None, false, None, false, [0u8; 32], &no_callers),
+            "admin_auth_confirmed=false must never open the pre-seed gate"
+        );
+        // Once a legitimate authoritative confirmation has been seen, the gate opens
+        // (LinkEditor mode doesn't seal content, so no epoch catch-up is required).
+        assert!(
+            should_mark_auth_caught_up(&peer, true, None, true, None, false, [0u8; 32], &no_callers),
+            "admin_auth_confirmed=true opens the pre-seed gate once the board is unsealed"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

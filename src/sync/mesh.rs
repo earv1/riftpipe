@@ -1662,6 +1662,7 @@ pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool
 mod tests {
     use super::*;
     use riftpipe_core::sync::SyncMsg;
+    use iroh::address_lookup::AddressLookup;
 
     /// `.riftpipe-auth.json` is written once, then only when the snapshot changes: an idle peer
     /// (the mesh loop calls this on every tick and message) never rewrites it.
@@ -2360,6 +2361,60 @@ mod tests {
         assert_eq!(fallback.addrs.len(), 2);
         assert!(fallback.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed_a))));
         assert!(fallback.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed_b))));
+    }
+
+    /// Card-4 finding 5 (P1): when a caller-supplied relay URL shares an origin with
+    /// an allowlisted relay but differs in path/query/fragment, `sanitize_peer_addr`
+    /// must keep the allowlist's own canonical `Url`, never the caller-supplied one —
+    /// otherwise a caller could smuggle a path/query that an allowlisted relay host
+    /// treats differently (request smuggling / cache confusion) while still passing
+    /// the origin check.
+    #[test]
+    fn sanitize_peer_addr_keeps_canonical_allowed_url_not_caller_supplied_path() {
+        let id = SecretKey::generate().public();
+        let allowed = Url::parse("https://relay-a.example:443/").unwrap();
+        let caller_supplied: RelayUrl =
+            "https://relay-a.example:443/evil-path?x=1#frag".parse().unwrap();
+
+        let raw = EndpointAddr::from_parts(id, [TransportAddr::Relay(caller_supplied)]);
+        let cleaned = sanitize_peer_addr(&raw, std::slice::from_ref(&allowed));
+        assert_eq!(cleaned.addrs.len(), 1);
+        assert!(
+            cleaned.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed))),
+            "must substitute the allowlist's own canonical URL, not the caller's path/query/fragment"
+        );
+    }
+
+    /// Card-4 finding 5 (P1): `seed_lookup` in `relay_only` mode must filter every
+    /// book-recorded peer address through `sanitize_peer_addr`'s `allowed_relays`
+    /// check, the same as a live wake caller's address — a restarted host's own
+    /// persisted peer book is no safer a vector for SSRF than a caller's JSON body.
+    #[tokio::test]
+    async fn seed_lookup_relay_only_filters_book_addrs_against_allowed_relays() {
+        let me = [0u8; 32];
+        let peer_id = SecretKey::generate().public();
+        let peer_id_bytes = *peer_id.as_bytes();
+        let allowed = Url::parse("https://relay-a.example:443/").unwrap();
+        let disallowed: RelayUrl = "https://evil.internal:8443/".parse().unwrap();
+
+        let mut book = PeerBook::default();
+        book.note_at(peer_id_bytes, me, 0);
+        let addrs = [
+            TransportAddr::Ip("10.0.0.5:443".parse().unwrap()),
+            TransportAddr::Relay(disallowed),
+        ];
+        book.set_addr(peer_id_bytes, rendezvous::encode_addrs(addrs.iter()));
+
+        let lookup = MeshAddressLookup::default();
+        seed_lookup(&lookup, &book, me, true, std::slice::from_ref(&allowed));
+        // No relay in the book survives filtering, so `sanitize_peer_addr` falls back
+        // to the allowlist itself: the lookup must resolve the peer to exactly the
+        // configured relay, never the IP or the disallowed relay.
+        let mut resolved = lookup.resolve(peer_id).expect("seeded");
+        let item = resolved.next().await.expect("one item").expect("ok");
+        let addr = item.into_endpoint_addr();
+        assert!(addr.addrs.iter().all(TransportAddr::is_relay));
+        assert!(addr.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed))));
     }
 
     #[test]
