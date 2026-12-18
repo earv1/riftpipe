@@ -200,7 +200,7 @@ fn boards_flag_validation_trailing_slashes_and_concurrent_hosts() {
         (&["list", "--dir", "/tmp"][..], "list", "--dir"),
         (&["remove", "alpha", "--web", "https://w"][..], "remove", "--web"),
         (&["link", "alpha", "--name", "A"][..], "link", "--name"),
-        (&["status", "--json"][..], "status", "--json"),
+        (&["status", "--dir", "/tmp"][..], "status", "--dir"),
     ] {
         let (_, err, code) = boards(&cfg, &root, args);
         assert_eq!(code, Some(2), "args={args:?} stderr={err}");

@@ -12,9 +12,11 @@ use crate::sync::recovery::SessionRebirths;
 use futures_util::{FutureExt, StreamExt};
 use iroh::EndpointId;
 use iroh_gossip::{Event, GossipReceiver, GossipSender};
-use riftpipe_core::network::reconnect::{link_state, rejoin_targets, LinkState, Rejoin};
-use riftpipe_core::sync::antientropy::{AeStats, AntiEntropy, AE_TICK_MS};
-use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
+use riftpipe_core::network::reconnect::LinkState;
+use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
+use riftpipe_core::sync::outqueue::{OutQueue, Scope};
+use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
+pub(super) use riftpipe_core::sync::session::{AuthCompletes, CatchUpSource};
 use riftpipe_core::sync::MeshMsg;
 use std::rc::Rc;
 
@@ -124,22 +126,6 @@ fn spawn_drain(
     });
 }
 
-/// Anti-entropy and outbound-queue counters for `meshStats()` (diagnostics).
-#[derive(Clone, Copy, Default)]
-pub(super) struct MeshStats {
-    pub(super) ae: AeStats,
-    /// Gossip `Lagged` events (the library dropped messages for us).
-    pub(super) lagged: u64,
-    /// Partial chunked messages the assembler dropped.
-    pub(super) evictions: u64,
-    /// Queued messages dropped over the outbound byte budget.
-    pub(super) shed: u64,
-    /// Queued LWW updates replaced by a newer one for the same path.
-    pub(super) coalesced: u64,
-    /// Messages waiting in the outbound queue.
-    pub(super) queued: usize,
-}
-
 /// Write the board's OPFS claimed-marker once it first has a founder, so the
 /// claim survives a lost localStorage (see [`Auth::set_claimed_hint`]).
 pub(super) fn mark_claimed_if_due(auth: &std::rc::Rc<std::cell::RefCell<Auth>>, topic: [u8; 32]) {
@@ -245,110 +231,9 @@ pub(super) fn spawn_recovery(
 /// The most receive-loop requests [`spawn_lane_worker`] hands to one [`MeshText::process_batch`].
 const LANE_BATCH_MAX: usize = 16;
 
-/// A direct sender whose Hellos this session may catch up to: one that holds the board's full
-/// auth log and sent it to us ahead of its Hello, so once we have caught up with it, we know
-/// every claim it knows (SECURITY.md → *Known limits*).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CatchUpSource {
-    /// The link's host (`bootstrap`), as before `MeshMsg::AuthComplete`: an older host never sends
-    /// one, and the host's auth log arrives ahead of its Hello.
-    Host,
-    /// A peer that sent us `MeshMsg::AuthComplete` itself, naming the `founder` of its trust log.
-    AuthComplete { founder: Option<[u8; 32]> },
-}
-
-impl CatchUpSource {
-    /// The sender of a direct message, if it is one: its latest `AuthComplete`, else the link's host,
-    /// while that may still count as a host from before `AuthComplete` (`AuthCompletes::of_host`).
-    /// Only for a session that joined by a link (`bootstrap`): one that hosts the board has no
-    /// claim wait, and catches up with no one, as before.
-    pub(super) fn of(from: [u8; 32], direct: bool, bootstrap: Option<[u8; 32]>, auth_completes: &AuthCompletes) -> Option<Self> {
-        if !direct || bootstrap.is_none() {
-            return None;
-        }
-        match auth_completes.founders.get(&from) {
-            Some(&founder) => Some(Self::AuthComplete { founder }),
-            None => (bootstrap == Some(from) && auth_completes.of_host(from)).then_some(Self::Host),
-        }
-    }
-
-    /// Whether a Hello from this sender counts for catch-up when our trust log names `ours` as its
-    /// founder. A sender that knows a claim we haven't applied yet doesn't count until we have:
-    /// a claim made in between would fork us off that board.
-    pub(super) fn counts(self, ours: Option<[u8; 32]>) -> bool {
-        match self {
-            Self::Host => true,
-            Self::AuthComplete { founder } => founder.is_none() || founder == ours,
-        }
-    }
-}
-
-/// The neighbors that told us straight that they hold the board's full auth log
-/// (`MeshMsg::AuthComplete`), with the founder each named last, and what makes those entries stale.
-/// An entry lasts only while its peer stays our neighbor: a peer that learned a claim while away
-/// would otherwise still count as naming none, should its fresh `AuthComplete` and trust log be lost
-/// on reconnect. Its next neighbor catch-up sends a fresh one. Every entry goes when we lose
-/// messages (`AuthCompletes::lost`): the lost ones may hold a newer `AuthComplete`, the claim it
-/// names, or a `NeighborDown`, from a peer that is still our neighbor.
-#[derive(Default)]
-pub(super) struct AuthCompletes {
-    pub(super) founders: std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
-    /// Every peer that ever sent us one straight. Such a peer never counts as a host from before
-    /// `AuthComplete` (`CatchUpSource::Host`, whose Hellos count whatever claim it knows), only by
-    /// its current entry.
-    pub(super) senders: std::collections::BTreeSet<[u8; 32]>,
-    /// How many times we lost messages. A lane message tagged before the latest loss counts for
-    /// catch-up no more (`LaneTag::Message`); since the first, the link's host counts only by
-    /// `AuthComplete`: its auth log may be among the lost.
-    pub(super) losses: u64,
-    /// When we last asked the neighbors for a fresh `AuthComplete` (`MeshMsg::AuthCompleteRequest`).
-    pub(super) last_request_ms: Option<u64>,
-}
-
-impl AuthCompletes {
-    /// An `AuthComplete` from `from`. It counts only from the peer it names, straight: a relayed
-    /// one says nothing about what reached us from that peer, and in what order.
-    pub(super) fn note(&mut self, from: [u8; 32], direct: bool, my_id: [u8; 32], id: [u8; 32], founder: Option<[u8; 32]>) {
-        if direct && id == from && id != my_id {
-            self.founders.insert(id, founder);
-            self.senders.insert(id);
-        }
-    }
-
-    /// Whether the link's host `host` may still count as a host from before `AuthComplete`: it never
-    /// sent one, and we have lost no message this session.
-    fn of_host(&self, host: [u8; 32]) -> bool {
-        self.losses == 0 && !self.senders.contains(&host)
-    }
-
-    /// `peer` is no longer our neighbor (`Event::NeighborDown`).
-    pub(super) fn forget(&mut self, peer: [u8; 32]) {
-        self.founders.remove(&peer);
-    }
-
-    /// We lost received messages (gossip `Lagged`, a lane batch that failed): any entry may be
-    /// stale, so only an `AuthComplete` that arrives after the gap counts.
-    pub(super) fn lost(&mut self) {
-        self.founders.clear();
-        self.losses += 1;
-    }
-
-    /// Whether to send `MeshMsg::AuthCompleteRequest` at `now_ms`: since a loss, every
-    /// `AUTH_COMPLETE_REQUEST_MS` while the claim still `waits` for catch-up. An `AuthComplete` alone
-    /// doesn't stop it: its sender may leave before its Hello lands, or lie.
-    pub(super) fn request_due(&mut self, now_ms: u64, waits: bool) -> bool {
-        let due = self.losses > 0
-            && waits
-            && self.last_request_ms.is_none_or(|at| now_ms.saturating_sub(at) >= riftpipe_core::sync::AUTH_COMPLETE_REQUEST_MS);
-        if due {
-            self.last_request_ms = Some(now_ms);
-        }
-        due
-    }
-}
-
 /// The claim wait's side of a gossip event, for a link-joined session: `NeighborDown` forgets that
 /// neighbor's `AuthComplete`; `Lagged` lost messages ([`lost_messages`]).
+#[cfg(test)]
 pub(super) fn catch_up_on_event(event: &Event, auth_completes: &mut AuthCompletes, lane: &MeshText) {
     match event {
         Event::NeighborDown(id) => auth_completes.forget(*id.as_bytes()),
@@ -488,21 +373,6 @@ pub(super) fn dispatch_auth_change(topic: &[u8; 32]) {
     dispatch_mesh_event("riftpipe:auth-change", &hex32(topic));
 }
 
-/// Store `(state, peers)` in `cell` and announce it, changed or not — a new
-/// session's first status must reach the app even if it equals the cell's
-/// initial value (the pill may still show the previous board's).
-fn publish_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, peers: usize) {
-    *cell.borrow_mut() = (state, peers);
-    dispatch_mesh_event("riftpipe:mesh-status", &status_json(state, peers));
-}
-
-/// [`publish_status`] only if `(state, peers)` differs from what's in `cell`.
-fn emit_status(cell: &std::cell::RefCell<(LinkState, usize)>, state: LinkState, peers: usize) {
-    if *cell.borrow() != (state, peers) {
-        publish_status(cell, state, peers);
-    }
-}
-
 impl GossipTreeSync {
     pub fn new(
         mesh: Mesh,
@@ -526,14 +396,10 @@ impl GossipTreeSync {
         let (sender, mut receiver, bootstrap, cipher, node, rendezvous) = mesh.into_parts();
         let (stop_tx, stop_rx) = futures_channel::oneshot::channel::<()>();
         let syncer = Rc::new(RefCell::new(syncer));
-        let neighbors = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
-        let routing = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
-        let versions = Rc::new(RefCell::new(riftpipe_core::sync::VersionMonitor::new()));
         let topic = auth.topic();
         let auth = Rc::new(RefCell::new(auth));
         let session = Rc::new(());
         mark_claimed_if_due(&auth, topic);
-        let status = Rc::new(RefCell::new((LinkState::Waiting, 0usize)));
         let (net_tx, mut net_rx) = futures_channel::mpsc::unbounded::<bool>();
         let _online = {
             let tx = net_tx.clone();
@@ -555,10 +421,36 @@ impl GossipTreeSync {
         let queue = Rc::new(RefCell::new(OutQueue::new()));
         spawn_drain(sender.clone(), cipher.clone(), queue.clone(), wake_rx);
         let out = Out { q: queue, wake: wake_tx };
-        let stats = Rc::new(std::cell::Cell::new(MeshStats::default()));
+
+        // Shared sans-I/O gossip session state machine (owns PeerBook, Rejoin,
+        // AntiEntropy, MeshAssembler, VersionMonitor, AuthCompletes, neighbors,
+        // routing table, and link status).
+        let mesh_session = Rc::new(RefCell::new(MeshSession::new(
+            MeshSessionConfig {
+                my_id,
+                bootstrap: bootstrap.map(|b| *b.as_bytes()),
+                seed: (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64,
+                now_ms: js_sys::Date::now() as u64,
+                online: navigator_online(),
+                rejoin_max_ms: None,
+            },
+            load_peer_book(&topic),
+        )));
+
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
-        let text = Rc::new(MeshText::new(topic, syncer.clone(), auth.clone(), Rc::downgrade(&session), held, out.clone(), on_merged, rebirths, bootstrap.is_some(), my_id));
+        let text = Rc::new(MeshText::new(
+            topic,
+            syncer.clone(),
+            auth.clone(),
+            Rc::downgrade(&session),
+            held,
+            out.clone(),
+            on_merged,
+            rebirths,
+            bootstrap.is_some(),
+            my_id,
+        ));
         let (recovery_tx, recovery_rx) = futures_channel::mpsc::channel(1);
         {
             let mut wake = recovery_tx.clone();
@@ -571,19 +463,15 @@ impl GossipTreeSync {
             move || { let _ = wake.try_send(RetryReason::SiblingWake); }
         });
 
-        let (sy, nb, rt, vs, snd, cph, st, ot, ms, lane) = (
+        let (sy, ms, snd, cph, ot, lane, ask_au) = (
             syncer.clone(),
-            neighbors.clone(),
-            routing.clone(),
-            versions.clone(),
+            mesh_session.clone(),
             sender.clone(),
             cipher.clone(),
-            status.clone(),
             out.clone(),
-            stats.clone(),
             text.clone(),
+            auth.clone(),
         );
-        let ask_au = auth.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let out = ot;
             lane.clone().retry(RetryReason::Startup).await;
@@ -601,54 +489,22 @@ impl GossipTreeSync {
                     request(LaneTag::Publication(publication), TrustAction::Refresh, None, None, publication);
                 }
             };
-            // Mirror the library's authoritative neighbor set into the shared
-            // cell (for the `connectedPeers()` debug accessor + Presence).
             let snapshot = |receiver: &GossipReceiver| -> Vec<[u8; 32]> {
                 receiver.neighbors().map(|n| *n.as_bytes()).collect()
             };
-            // Reassembles incoming chunk frames into whole messages.
-            let mut assembler = riftpipe_core::sync::MeshAssembler::new();
-            // Peers seen on this board (persisted, so a reload re-dials them) and
-            // the backoff schedule for re-dialing after total neighbor loss.
-            let mut book = load_peer_book(&topic);
-            let mut auth_completes = AuthCompletes::default();
-            let mut auth_complete_answers = riftpipe_core::sync::AuthCompleteAnswers::default();
-            let bootstrap_id = bootstrap.map(|b| *b.as_bytes());
-            let mut rejoin = Rejoin::new();
-            rejoin.on_neighbors(0, js_sys::Date::now() as u64);
+            // Always announce a new session's initial status so the app pill updates
+            // even if it equals the previous board's state.
+            let (init_state, init_peers) = ms.borrow().status();
+            dispatch_mesh_event("riftpipe:mesh-status", &status_json(init_state, init_peers));
+
             let mut ticks = gloo_timers::future::IntervalStream::new(1_000).fuse();
-            // Connection status for `status()` / `meshStatus()`: `ever` turns a
-            // total neighbor loss into "reconnecting" rather than "waiting";
-            // `online` (navigator.onLine, kept live by the online/offline
-            // listeners) gates the backoff rejoin and distinguishes "offline".
-            let mut ever = false;
-            let mut online = navigator_online();
-            publish_status(&st, link_state(0, false, online), 0);
-            // Anti-entropy: when to send our `Hello` digest to direct neighbors
-            // (see `core::antientropy`). Losses we can see (gossip `Lagged`, an
-            // evicted partial message, a shed queued message) force a round.
-            let mut ae = AntiEntropy::new(
-                js_sys::Date::now() as u64,
-                (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64,
-            );
             let mut ae_ticks = gloo_timers::future::IntervalStream::new(AE_TICK_MS as u32).fuse();
-            let mut lagged = 0u64;
-            let mut last_lag_ms = f64::NEG_INFINITY;
-            let (mut seen_evictions, mut seen_shed) = (0u64, 0u64);
-            let publish_stats = |ae: &AntiEntropy, lagged: u64, evictions: u64, q: &OutQueue| {
-                ms.set(MeshStats {
-                    ae: ae.stats(),
-                    lagged,
-                    evictions,
-                    shed: q.shed(),
-                    coalesced: q.coalesced(),
-                    queued: q.len(),
-                });
-            };
+            let mut version_ticks = gloo_timers::future::IntervalStream::new(5_000).fuse();
             enum Wake {
                 Stop,
                 Tick,
                 Ae,
+                Version,
                 Released,
                 Processed(Option<(LaneTag, Result<Vec<DirectHello>, ()>)>),
                 Net(Option<bool>),
@@ -660,6 +516,7 @@ impl GossipTreeSync {
                     _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
+                    _ = version_ticks.next() => Wake::Version,
                     _ = released_rx.next() => Wake::Released,
                     p = processed_rx.next() => Wake::Processed(p),
                     n = net_rx.next() => Wake::Net(n),
@@ -668,12 +525,28 @@ impl GossipTreeSync {
                 let ev = match wake {
                     Wake::Stop => break,
                     Wake::Released => {
-                        ae.on_loss(js_sys::Date::now() as u64);
+                        let _ = ms.borrow_mut().handle(MeshInput::LossObserved {
+                            now_ms: js_sys::Date::now() as u64,
+                            inbound_lost: false,
+                        });
                         continue;
                     }
                     Wake::Processed(None) => break,
                     Wake::Processed(Some((tag, result))) => {
-                        lane_results.settle(&lane, &mut ae, &mut auth_completes, js_sys::Date::now() as u64, tag, result);
+                        let mut session = ms.borrow_mut();
+                        let (ae, auth_completes) = session.ae_and_auth_completes_mut();
+                        lane_results.settle(&lane, ae, auth_completes, js_sys::Date::now() as u64, tag, result);
+                        continue;
+                    }
+                    Wake::Version => {
+                        let effects = ms.borrow_mut().handle(MeshInput::VersionTick {
+                            now_ms: js_sys::Date::now() as u64,
+                        });
+                        for eff in effects {
+                            if let MeshEffect::ProtocolMismatch(p) = eff {
+                                report_mismatch(&p);
+                            }
+                        }
                         continue;
                     }
                     Wake::Tick => {
@@ -682,197 +555,193 @@ impl GossipTreeSync {
                         if let Some(ask) = ask {
                             out.swarm(&ask);
                         }
-                        // Swarm-wide like a Hello; only a neighbor answers (it must come straight).
-                        if auth_completes.request_due(now, lane.claim_waits_for_catch_up()) {
-                            out.swarm(&MeshMsg::AuthCompleteRequest);
-                        }
-                        if online && rejoin.due(now) {
-                            if let Some(r) = &rendezvous {
-                                r.want_peers();
-                            }
-                            let targets: Vec<EndpointId> =
-                                rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id)
-                                    .iter()
-                                    .filter_map(|b| EndpointId::from_bytes(b).ok())
-                                    .collect();
-                            if !targets.is_empty() {
-                                if let Err(e) = snd.join_peers(targets).await {
-                                    web_sys::console::warn_1(
-                                        &format!("[mesh] re-join failed: {e}").into(),
-                                    );
+                        let mut effects = ms.borrow_mut().handle(MeshInput::AuthCompleteRequestTick {
+                            now_ms: now,
+                            claim_waits_for_catch_up: lane.claim_waits_for_catch_up(),
+                        });
+                        effects.extend(ms.borrow_mut().handle(MeshInput::RejoinTick {
+                            now_ms: now,
+                            unix_now_secs: 0,
+                            peer_max_age_secs: None,
+                        }));
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::Send { scope, key, msg } => out.push(scope, key, &msg),
+                                MeshEffect::Rejoin { targets, .. } => {
+                                    if let Some(r) = &rendezvous {
+                                        r.want_peers();
+                                    }
+                                    let targets: Vec<EndpointId> = targets
+                                        .iter()
+                                        .filter_map(|b| EndpointId::from_bytes(b).ok())
+                                        .collect();
+                                    if !targets.is_empty() {
+                                        if let Err(e) = snd.join_peers(targets).await {
+                                            web_sys::console::warn_1(
+                                                &format!("[mesh] re-join failed: {e}").into(),
+                                            );
+                                        }
+                                    }
                                 }
+                                _ => {}
                             }
                         }
                         continue;
                     }
-                    // Anti-entropy: note losses, then maybe send our Hello digest
-                    // to direct neighbors (they reply with what we lack, or pull back).
                     Wake::Ae => {
                         let now = js_sys::Date::now() as u64;
-                        let ev = assembler.evictions();
-                        if ev != seen_evictions {
-                            web_sys::console::info_1(
-                                &format!(
-                                    "[mesh] dropped {} partial message(s) — anti-entropy will repair",
-                                    ev - seen_evictions
-                                )
-                                .into(),
-                            );
-                            seen_evictions = ev;
-                            ae.on_loss(now);
-                        }
                         let shed = out.q.borrow().shed();
-                        if shed != seen_shed {
-                            web_sys::console::info_1(
-                                &format!(
-                                    "[mesh] outbound queue over budget — shed {} message(s); anti-entropy will repair",
-                                    shed - seen_shed
-                                )
-                                .into(),
-                            );
-                            seen_shed = shed;
-                            ae.on_loss(now);
-                        }
                         let nbrs = snapshot(&receiver);
                         let gen = sy.borrow().generation();
-                        if let Some(scope) = ae.poll(now, gen, &nbrs) {
-                            publish(&mut lane_results, Publish::Hello(scope));
+                        let effects = ms.borrow_mut().handle(MeshInput::AeTick {
+                            now_ms: now,
+                            generation: gen,
+                            neighbors: nbrs,
+                            external_shed: Some(shed),
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::LogAssemblerEvicted { count } => {
+                                    web_sys::console::info_1(
+                                        &format!(
+                                            "[mesh] dropped {count} partial message(s) — anti-entropy will repair"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                MeshEffect::LogOutboundShed { count } => {
+                                    web_sys::console::info_1(
+                                        &format!(
+                                            "[mesh] outbound queue over budget — shed {count} message(s); anti-entropy will repair"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                MeshEffect::PublishHello { scope } => {
+                                    publish(&mut lane_results, Publish::Hello(scope));
+                                }
+                                _ => {}
+                            }
                         }
-                        publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                         continue;
                     }
                     Wake::Net(Some(on)) => {
-                        online = on;
-                        if on {
-                            rejoin.on_online(js_sys::Date::now() as u64);
+                        let effects = ms.borrow_mut().handle(MeshInput::OnlineChanged {
+                            online: on,
+                            now_ms: js_sys::Date::now() as u64,
+                        });
+                        for eff in effects {
+                            if let MeshEffect::LinkStatusChanged { state, peers } = eff {
+                                dispatch_mesh_event("riftpipe:mesh-status", &status_json(state, peers));
+                            }
                         }
-                        let n = snapshot(&receiver).len();
-                        emit_status(&st, link_state(n, ever, online), n);
                         continue;
                     }
                     Wake::Net(None) => continue,
                     Wake::Ev(Some(Ok(ev))) => ev,
                     Wake::Ev(_) => break,
                 };
-                catch_up_on_event(&ev, &mut auth_completes, &lane);
                 match ev {
                     Event::Received(m) => {
                         let from = *m.delivered_from.as_bytes();
                         let direct = m.scope.is_direct();
-                        // Open the sealed frame (an outsider's or a corrupt frame
-                        // won't decrypt — drop it). Then plain frames pass through
-                        // and chunk frames buffer until whole.
                         let Some(plain) = cph.open(&m.content) else { continue };
-                        let Some(gm) = assembler.feed(&plain) else { continue };
-                        match gm {
-                            MeshMsg::Presence { id, neighbors } => {
-                                if id != my_id {
-                                    if book.note(id, my_id) {
-                                        persist_peer_book(&book);
-                                    }
-                                    let now = js_sys::Date::now() as u64;
-                                    if let Some(p) = vs.borrow_mut().on_presence(id, now) {
-                                        report_mismatch(&p);
-                                    }
-                                }
-                                rt.borrow_mut().insert(id, neighbors);
-                            }
-                            MeshMsg::Version { id, proto } => {
-                                if id != my_id {
-                                    if let Some(p) = vs.borrow_mut().on_version(id, proto) {
-                                        report_mismatch(&p);
-                                    }
-                                }
-                            }
-                            // feed() never yields a Chunk (it refuses nesting).
-                            MeshMsg::Chunk { .. } => {}
-                            MeshMsg::AuthComplete { id, founder } => auth_completes.note(from, direct, my_id, id, founder),
-                            // A waiting joiner lost our AuthComplete: say it again, with the auth log
-                            // ahead of it and a Hello after, if we hold the board's full auth log.
-                            MeshMsg::AuthCompleteRequest => {
-                                if direct && lane.holds_full_auth_log() && auth_complete_answers.due(from, js_sys::Date::now() as u64) {
+                        let effects = ms.borrow_mut().handle(MeshInput::Frame {
+                            from,
+                            direct,
+                            plain,
+                            now_ms: js_sys::Date::now() as u64,
+                            unix_now_secs: 0,
+                            can_answer_auth_complete: lane.holds_full_auth_log(),
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::ProtocolMismatch(p) => report_mismatch(&p),
+                                MeshEffect::PersistPeerBook => persist_peer_book(ms.borrow().book()),
+                                MeshEffect::AnswerAuthComplete { .. } => {
                                     publish(&mut lane_results, Publish::AuthComplete);
                                 }
-                            }
-                            MeshMsg::ClaimDelegation(d) => {
-                                if ask_au.borrow_mut().ingest_gossip_delegation(d) {
-                                    dispatch_auth_change(&topic);
+                                MeshEffect::ClaimDelegation(d) => {
+                                    if ask_au.borrow_mut().ingest_gossip_delegation(d) {
+                                        dispatch_auth_change(&topic);
+                                    }
                                 }
-                            }
-                            // Data messages (Trust / Request / Epoch / Sealed /
-                            // Sync / SignedSync) — auth decides: auth state is
-                            // ingested; a write is opened (if sealed), verified
-                            // and, if accepted, applied. Whatever auth wants
-                            // broadcast goes to the whole swarm; replies are
-                            // signed (and sealed) on the way back out. Sends only
-                            // queue (no `.await`), so no borrow spans one.
-                            other => {
-                                let (action, other) = match other {
-                                    MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
-                                    other => (TrustAction::Refresh, Some(other)),
-                                };
-                                let catch_up = CatchUpSource::of(from, direct, bootstrap_id, &auth_completes);
-                                let losses = auth_completes.losses;
-                                request(LaneTag::Message { from, catch_up, losses }, action, other, direct.then_some(from), Publish::None);
+                                MeshEffect::DeliverMessage { from, direct, catch_up, losses, msg } => {
+                                    let (action, other) = match msg {
+                                        MeshMsg::Trust(e) => (TrustAction::Receive(e), None),
+                                        other => (TrustAction::Refresh, Some(other)),
+                                    };
+                                    request(
+                                        LaneTag::Message { from, catch_up, losses },
+                                        action,
+                                        other,
+                                        direct.then_some(from),
+                                        Publish::None,
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                     }
                     Event::NeighborUp(id) => {
-                        publish(&mut lane_results, Publish::Neighbor(my_id));
-                        ae.on_neighbor_up(js_sys::Date::now() as u64, *id.as_bytes());
                         let list = snapshot(&receiver);
-                        *nb.borrow_mut() = list.iter().copied().collect();
-                        rt.borrow_mut().insert(my_id, list.clone());
-                        let n = list.len();
-                        out.swarm(&MeshMsg::Presence { id: my_id, neighbors: list });
-                        if book.note(*id.as_bytes(), my_id) {
-                            persist_peer_book(&book);
+                        let effects = ms.borrow_mut().handle(MeshInput::NeighborUp {
+                            peer: *id.as_bytes(),
+                            neighbors: list,
+                            now_ms: js_sys::Date::now() as u64,
+                            unix_now_secs: 0,
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::PublishNeighborCatchup { .. } => {
+                                    publish(&mut lane_results, Publish::Neighbor(my_id));
+                                }
+                                MeshEffect::Send { scope, key, msg } => out.push(scope, key, &msg),
+                                MeshEffect::PersistPeerBook => persist_peer_book(ms.borrow().book()),
+                                MeshEffect::LinkStatusChanged { state, peers } => {
+                                    dispatch_mesh_event("riftpipe:mesh-status", &status_json(state, peers));
+                                }
+                                _ => {}
+                            }
                         }
-                        rejoin.on_neighbors(n, js_sys::Date::now() as u64);
-                        ever = true;
-                        emit_status(&st, link_state(n, ever, online), n);
                     }
-                    Event::NeighborDown(_) => {
-                        let ours = riftpipe_core::sync::PROTOCOL_VERSION;
-                        out.swarm(&MeshMsg::Version { id: my_id, proto: ours });
+                    Event::NeighborDown(id) => {
                         let list = snapshot(&receiver);
-                        *nb.borrow_mut() = list.iter().copied().collect();
-                        // Total neighbor loss: hyparview refills only from its
-                        // passive view — it never re-dials the bootstrap or the
-                        // peers we remember. The tick arm retries with backoff.
-                        rejoin.on_neighbors(list.len(), js_sys::Date::now() as u64);
-                        emit_status(&st, link_state(list.len(), ever, online), list.len());
-                        rt.borrow_mut().insert(my_id, list.clone());
-                        out.swarm(&MeshMsg::Presence { id: my_id, neighbors: list });
+                        let effects = ms.borrow_mut().handle(MeshInput::NeighborDown {
+                            peer: *id.as_bytes(),
+                            neighbors: list,
+                            now_ms: js_sys::Date::now() as u64,
+                            unix_now_secs: 0,
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::Send { scope, key, msg } => out.push(scope, key, &msg),
+                                MeshEffect::PersistPeerBook => persist_peer_book(ms.borrow().book()),
+                                MeshEffect::LinkStatusChanged { state, peers } => {
+                                    dispatch_mesh_event("riftpipe:mesh-status", &status_json(state, peers));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     Event::Lagged => {
-                        lagged += 1;
-                        let now_ms = js_sys::Date::now();
-                        if now_ms - last_lag_ms >= 10_000.0 {
-                            web_sys::console::warn_1(
-                                &"[mesh] receiver lagged — gossip dropped messages; anti-entropy will repair".into(),
-                            );
-                            last_lag_ms = now_ms;
+                        let effects = ms.borrow_mut().handle(MeshInput::Lagged {
+                            now_ms: js_sys::Date::now() as u64,
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::InboundLost => lane.forget_catch_up_hello(),
+                                MeshEffect::LogLagged => {
+                                    web_sys::console::warn_1(
+                                        &"[mesh] receiver lagged — gossip dropped messages; anti-entropy will repair".into(),
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
-                        ae.on_loss(now_ms as u64);
-                        publish_stats(&ae, lagged, seen_evictions, &out.q.borrow());
                     }
                     // `Event` is non_exhaustive; a future variant carries nothing we act on.
                     _ => {}
-                }
-            }
-        });
-
-        // Grace expiry for announcement-less (pre-versioning) peers: a quiet
-        // mesh may only ever see ONE presence from an old peer. The loop holds
-        // a Weak so it dies with the sync (no timer leak past teardown).
-        let weak_vs = Rc::downgrade(&versions);
-        wasm_bindgen_futures::spawn_local(async move {
-            loop {
-                gloo_timers::future::TimeoutFuture::new(5_000).await;
-                let Some(vs) = weak_vs.upgrade() else { break };
-                for p in vs.borrow_mut().tick(js_sys::Date::now() as u64) {
-                    report_mismatch(&p);
                 }
             }
         });
@@ -893,10 +762,7 @@ impl GossipTreeSync {
             syncer,
             topic,
             out,
-            stats,
-            neighbors,
-            routing,
-            versions,
+            mesh: mesh_session,
             auth,
             session,
             _late_lease: late_lease,
@@ -905,33 +771,14 @@ impl GossipTreeSync {
             _storage: storage,
             _node: node,
             _stop: stop_tx,
-            status,
             _online,
             _offline,
         }
     }
 }
 
-/// What we send when a neighbor comes up, in send order, each with its scope and
-/// outbound-queue coalescing key:
-/// - our protocol `Version` (swarm), BEFORE the `Presence` the caller sends after
-///   — that ordering lets peers deduce "Presence but no Version = pre-versioning
-///   peer";
-/// - the trust log, then the epoch announces (swarm on a claimed board, any access
-///   mode, else neighbors), then our whole (signed, sealed) tree (neighbors): gossip
-///   is ephemeral, so a new neighbor learns the authorized set, the access setting,
-///   any wrapped keys and the content from us. A lost content catch-up is repaired by
-///   the Hello below and by anti-entropy; nothing repairs lost auth state on its own
-///   (an Admin's `AuthResend` only answers a member that keeps asking), so on a
-///   claimed board it goes swarm-wide like the Hello;
-/// - our read request while approved but keyless (swarm): the admin may not be a
-///   direct neighbor;
-/// - a `Hello` (swarm), so the peers reply with what WE lack, such as gap edits
-///   made while we were down. iroh-gossip emits NeighborUp only on the side that
-///   sees a new active peer, and a neighbors-only Hello reaches only
-///   plumtree-eager peers: after a restart both ends of an edge can hold each
-///   other lazy, and the Hello would never arrive (see
-///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
+/// What we send when a neighbor comes up, in send order (delegates to
+/// [`core_session::neighbor_up_catchup`]).
 pub(super) fn neighbor_up_catchup(
     au: &Auth,
     sy: &riftpipe_core::sync::Syncer,
@@ -939,29 +786,14 @@ pub(super) fn neighbor_up_catchup(
     blocked: impl Fn(&str) -> bool,
     auth_complete: bool,
 ) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    let ours = riftpipe_core::sync::PROTOCOL_VERSION;
-    let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: ours })];
-    out.extend(auth_catchup(au, my_id, auth_complete).into_iter().map(|(scope, m)| (scope, None, m)));
-    out.extend(au.read_request().map(|r| (Scope::Swarm, None, r)));
-    out.extend(sy.hello().without_blocked_paths(&blocked).and_then(|hello| au.sign(hello)).map(|h| (Scope::Swarm, None, h)));
-    for msg in sy.full_state().into_iter().filter_map(|m| m.without_blocked_paths(&blocked)) {
-        let key = coalesce_key(&msg);
-        out.extend(au.sign(msg).map(|m| (Scope::Neighbors, key, m)));
-    }
-    out
+    core_session::neighbor_up_catchup(au.session(), sy, my_id, true, auth_complete, false, false, blocked)
 }
 
-/// Our auth state for a neighbor: every trust entry, epoch announce and our outstanding ask
-/// (swarm-wide on a claimed board, else to neighbors); then, when this session holds the board's
-/// full auth log (`auth_complete`, see `MeshText::holds_full_auth_log`), `MeshMsg::AuthComplete`
-/// naming us and our founder, swarm-wide like the Hello that follows it.
+/// Our auth state for a neighbor (delegates to [`core_session::auth_catchup`]).
 pub(super) fn auth_catchup(au: &Auth, my_id: [u8; 32], auth_complete: bool) -> Vec<(Scope, MeshMsg)> {
-    let auth_scope = if au.locked() { Scope::Swarm } else { Scope::Neighbors };
-    let mut out: Vec<(Scope, MeshMsg)> = au.catchup().into_iter().map(|m| (auth_scope, m)).collect();
-    // A board known to be claimed whose genesis we lack (`claimed_hint`) would read as unclaimed.
-    if auth_complete && (au.trust().founder().is_some() || !au.locked()) {
-        out.push((Scope::Swarm, MeshMsg::AuthComplete { id: my_id, founder: au.trust().founder() }));
-    }
-    out
+    core_session::auth_catchup(au.session(), my_id, true, auth_complete, false)
+        .into_iter()
+        .map(|(scope, _, m)| (scope, m))
+        .collect()
 }
 

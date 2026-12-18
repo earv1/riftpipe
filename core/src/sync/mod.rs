@@ -18,6 +18,7 @@ pub mod events;
 pub mod head;
 pub mod outqueue;
 pub mod recovery;
+pub mod session;
 pub mod status;
 
 mod paths;

@@ -5,25 +5,22 @@ use super::auth::{
     SAVE_REVOKE_ERROR,
 };
 use super::loop_driver::{
-    dispatch_auth_change, dispatch_mesh_event, status_json, MeshStats, Out, StorageListener,
-    WindowListener, IDLE_STATUS,
+    dispatch_auth_change, dispatch_mesh_event, status_json, Out, StorageListener, WindowListener,
+    IDLE_STATUS,
 };
 use super::node::Node;
 use super::store::{hex32, persist_delegation, LateLease, TrustAction};
 use super::text_recovery::{MeshText, Publish};
 use crate::sync::recovery::TextInput;
-use riftpipe_core::network::reconnect::LinkState;
 use riftpipe_core::security::epoch::AccessMode;
 use riftpipe_core::security::identity::{ClaimDelegation, Role};
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::security::passkey::{PasskeyAssertion, PasskeyCredential};
 use riftpipe_core::sync::outqueue::{coalesce_key, Scope};
 use riftpipe_core::sync::MeshMsg;
+use riftpipe_core::sync::session::MeshSession;
 use std::rc::{Rc, Weak};
 use wasm_bindgen::JsValue;
-
-/// Gossiped neighbor routing: each known peer's next hops toward it.
-pub(super) type RoutingTable = std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>>>>;
 
 /// File-tree sync over the gossip mesh. Local pushes broadcast to everyone; received
 /// messages merge via the N-peer-safe `Syncer`. A new neighbor is caught up by
@@ -34,11 +31,9 @@ pub struct GossipTreeSync {
     pub(super) topic: [u8; 32],
     /// The one outbound queue (drained by one task; see [`spawn_drain`]).
     pub(super) out: Out,
-    /// Anti-entropy / queue counters for `meshStats()`, written by the receive task.
-    pub(super) stats: std::rc::Rc<std::cell::Cell<MeshStats>>,
-    pub(super) neighbors: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<[u8; 32]>>>,
-    pub(super) routing: RoutingTable,
-    pub(super) versions: std::rc::Rc<std::cell::RefCell<riftpipe_core::sync::VersionMonitor>>,
+    /// Shared sans-I/O gossip session state machine (`neighbors`, `routing`,
+    /// `versions`, `status`, `stats`, anti-entropy, reconnect backoff, assembler).
+    pub(super) mesh: Rc<std::cell::RefCell<MeshSession>>,
     /// Device-linking auth (shared with the recv task): signs pushes and gates
     /// incoming writes.
     pub(super) auth: std::rc::Rc<std::cell::RefCell<Auth>>,
@@ -52,8 +47,6 @@ pub struct GossipTreeSync {
     pub(super) _node: Node,
     /// Dropped ⇒ the receive task ends ⇒ both gossip handles drop ⇒ the topic is left.
     pub(super) _stop: futures_channel::oneshot::Sender<()>,
-    /// Last emitted connection status (state, peer count) — see [`Self::status`].
-    pub(super) status: std::rc::Rc<std::cell::RefCell<(LinkState, usize)>>,
     /// `window` "online"/"offline" listeners, removed when dropped.
     pub(super) _online: Option<WindowListener>,
     pub(super) _offline: Option<WindowListener>,
@@ -293,13 +286,14 @@ impl GossipTreeSync {
 
     /// Direct neighbors in the swarm (this peer's connected peers), as hex ids.
     pub fn peers(&self) -> Vec<String> {
-        self.neighbors.borrow().iter().map(hex32).collect()
+        self.mesh.borrow().neighbors().iter().map(hex32).collect()
     }
 
     /// Protocol-version status as JSON: our version, every peer's known (or
     /// deduced-v0) version, and the mismatched subset.
     pub fn protocol_status(&self) -> String {
-        let vs = self.versions.borrow();
+        let mesh = self.mesh.borrow();
+        let vs = mesh.versions();
         let peers: std::collections::BTreeMap<String, u32> =
             vs.peers().into_iter().map(|p| (hex32(&p.id), p.proto)).collect();
         let mismatched: Vec<String> = vs.mismatched().iter().map(|p| hex32(&p.id)).collect();
@@ -313,8 +307,9 @@ impl GossipTreeSync {
 
     /// The gossiped routing map: `id -> [neighbor ids]` across the whole mesh.
     pub fn routing_map(&self) -> std::collections::BTreeMap<String, Vec<String>> {
-        self.routing
+        self.mesh
             .borrow()
+            .routing()
             .iter()
             .map(|(k, v)| (hex32(k), v.iter().map(hex32).collect()))
             .collect()
@@ -322,14 +317,14 @@ impl GossipTreeSync {
 
     /// Live connection status, as JSON `{"state":…,"peers":n}` (see [`status_json`]).
     pub fn status(&self) -> String {
-        let (s, n) = *self.status.borrow();
+        let (s, n) = self.mesh.borrow().status();
         status_json(s, n)
     }
 
     /// Anti-entropy + outbound-queue counters as JSON (diagnostics; see
-    /// [`MeshStats`]), as of the receive task's last anti-entropy tick.
+    /// [`riftpipe_core::sync::session::MeshStats`]).
     pub fn stats_json(&self) -> String {
-        let s = self.stats.get();
+        let s = self.mesh.borrow().stats_with_queue(&self.out.q.borrow());
         serde_json::json!({
             "aeSent": s.ae.sent,
             "aeSkipped": s.ae.skipped,
