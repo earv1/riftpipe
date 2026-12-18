@@ -741,3 +741,227 @@ fn a_removed_devices_passkey_link_resent_with_the_other_s_is_ignored() {
     assert!(!a.trust().is_authorized(&b.my_id()), "the removed device stays removed");
     assert_eq!(a.entries().len(), stored, "the re-signed copy isn't stored or re-sent");
 }
+
+/// `riftpipe:auth` fires on session attach/detach and every local auth/membership/access-mode
+/// mutation, listeners can synchronously query `authState`/`boardMembers`/`pendingRequests`
+/// inside the callback without RefCell conflicts, and no-op mutations do not fire spuriously.
+#[wasm_bindgen_test]
+async fn auth_event_fires_on_local_mutations_and_session_lifecycle() {
+    use crate::network::gossip::loop_driver::WindowListener;
+    use crate::network::gossip::node::Node;
+    use crate::network::gossip::session::{
+        active_auth_state, active_grant, active_lock, active_members, active_pending_requests,
+        active_revoke, active_set_access, clear_active, gossip_agent, set_active, GossipTreeSync,
+    };
+    use crate::network::gossip::store::hex32;
+    use iroh::SecretKey;
+    use riftpipe_core::security::crypto::{generate_secret, topic_from_secret, BoardSecret};
+    use riftpipe_core::sync::Syncer;
+
+    clear_active();
+    let snapshots: Rc<RefCell<Vec<(serde_json::Value, serde_json::Value, serde_json::Value)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let sink = snapshots.clone();
+    let _listen = WindowListener::add("riftpipe:auth", move |_| {
+        // Synchronously read all three auth query exports inside the event callback to prove
+        // no `GOSSIP` or `Auth` `RefCell` borrows are held when `riftpipe:auth` dispatches.
+        let state: serde_json::Value = serde_json::from_str(&active_auth_state()).expect("authState json");
+        let members: serde_json::Value = serde_json::from_str(&active_members()).expect("boardMembers json");
+        let pending: serde_json::Value = serde_json::from_str(&active_pending_requests()).expect("pendingRequests json");
+        sink.borrow_mut().push((state, members, pending));
+    });
+
+    let node = Node::bind(SecretKey::generate()).await.expect("bind");
+    let secret = generate_secret();
+    let topic = topic_from_secret(&secret);
+    let owner = DeviceKey::from_seed(&[121; 32]);
+    let peer_id = DeviceKey::from_seed(&[122; 32]).id();
+    let mesh = node.join(BoardSecret::Legacy(secret), None, &[]).await.expect("join");
+    let auth = Auth::load_authoritative(owner, BoardBinding::legacy(topic), false).await.expect("load auth");
+    set_active(GossipTreeSync::new(mesh, Syncer::new(gossip_agent()), Rc::new(|_| {}), auth));
+
+    assert_eq!(snapshots.borrow().len(), 1, "set_active dispatches riftpipe:auth");
+    assert_eq!(snapshots.borrow()[0].0["locked"], false);
+    assert_eq!(snapshots.borrow()[0].0["device"], hex32(&DeviceKey::from_seed(&[121; 32]).id()));
+
+    // Lock board (claim).
+    assert!(active_lock().await.expect("lock"));
+    assert_eq!(snapshots.borrow().len(), 2, "lock dispatches riftpipe:auth");
+    assert_eq!(snapshots.borrow().last().unwrap().0["locked"], true);
+    assert_eq!(snapshots.borrow().last().unwrap().0["isAuthor"], true);
+    assert_eq!(snapshots.borrow().last().unwrap().0["access"], "restricted");
+    assert_eq!(snapshots.borrow().last().unwrap().1.as_array().unwrap().len(), 1);
+
+    // Second lock is a no-op and must not fire spuriously.
+    assert!(!active_lock().await.expect("second lock"));
+    assert_eq!(snapshots.borrow().len(), 2, "no-op lock does not fire riftpipe:auth");
+
+    // Grant peer.
+    assert!(active_grant(peer_id).await.expect("grant"));
+    assert_eq!(snapshots.borrow().len(), 3, "grant dispatches riftpipe:auth");
+    let members = snapshots.borrow().last().unwrap().1.as_array().unwrap().clone();
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().any(|m| m["device"] == hex32(&peer_id)));
+
+    // Access mode change (restricted -> viewer), then no-op (viewer -> viewer).
+    assert!(active_set_access(AccessMode::LinkViewer).await.expect("set viewer"));
+    assert_eq!(snapshots.borrow().len(), 4, "access mode change dispatches riftpipe:auth");
+    assert_eq!(snapshots.borrow().last().unwrap().0["access"], "viewer");
+    assert!(!active_set_access(AccessMode::LinkViewer).await.expect("same mode"));
+    assert_eq!(snapshots.borrow().len(), 4, "no-op set_access does not fire riftpipe:auth");
+
+    // Revoke peer, then no-op revoke.
+    assert!(active_revoke(peer_id).await.expect("revoke"));
+    assert_eq!(snapshots.borrow().len(), 5, "revoke dispatches riftpipe:auth");
+    assert_eq!(snapshots.borrow().last().unwrap().1.as_array().unwrap().len(), 1);
+    assert!(!active_revoke(peer_id).await.expect("already revoked"));
+    assert_eq!(snapshots.borrow().len(), 5, "no-op revoke does not fire riftpipe:auth");
+
+    // Detach session, then second detach is a no-op.
+    clear_active();
+    assert_eq!(snapshots.borrow().len(), 6, "clear_active dispatches riftpipe:auth");
+    assert_eq!(snapshots.borrow().last().unwrap().0["device"], "");
+    assert!(snapshots.borrow().last().unwrap().1.as_array().unwrap().is_empty());
+    clear_active();
+    assert_eq!(snapshots.borrow().len(), 6, "second clear_active is a no-op");
+}
+
+/// `riftpipe:auth` fires on incoming peer join requests, trust entries, epoch wraps, local
+/// `requestAccess`, and claim delegation, and does not fire on duplicate or unrelated messages.
+#[wasm_bindgen_test]
+async fn auth_event_fires_on_remote_trust_requests_delegation_and_not_on_noops() {
+    use crate::network::gossip::loop_driver::WindowListener;
+    use crate::network::gossip::node::Node;
+    use crate::network::gossip::session::{
+        accept_claim_delegation, active_auth_state, active_grant, active_lock, active_members,
+        active_pending_requests, active_request_access, clear_active, gossip_agent, set_active,
+        GossipTreeSync, GOSSIP,
+    };
+    use crate::network::gossip::store::{hex32, TrustAction};
+    use crate::network::gossip::text_recovery::Publish;
+    use iroh::SecretKey;
+    use riftpipe_core::security::crypto::{generate_secret, topic_from_secret, BoardSecret};
+    use riftpipe_core::sync::Syncer;
+
+    clear_active();
+    let snapshots: Rc<RefCell<Vec<(serde_json::Value, serde_json::Value, serde_json::Value)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let sink = snapshots.clone();
+    let _listen = WindowListener::add("riftpipe:auth", move |_| {
+        let state: serde_json::Value = serde_json::from_str(&active_auth_state()).expect("authState json");
+        let members: serde_json::Value = serde_json::from_str(&active_members()).expect("boardMembers json");
+        let pending: serde_json::Value = serde_json::from_str(&active_pending_requests()).expect("pendingRequests json");
+        sink.borrow_mut().push((state, members, pending));
+    });
+
+    let node = Node::bind(SecretKey::generate()).await.expect("bind");
+    let secret = generate_secret();
+    let topic = topic_from_secret(&secret);
+    let owner_key = DeviceKey::from_seed(&[123; 32]);
+    let peer_key = DeviceKey::from_seed(&[124; 32]);
+    let peer_id = peer_key.id();
+    let mesh = node.join(BoardSecret::Legacy(secret), None, &[]).await.expect("join");
+    let auth = Auth::load_authoritative(owner_key, BoardBinding::legacy(topic), false).await.expect("load owner");
+    set_active(GossipTreeSync::new(mesh, Syncer::new(gossip_agent()), Rc::new(|_| {}), auth));
+    assert!(active_lock().await.expect("owner locks"));
+    snapshots.borrow_mut().clear();
+
+    let owner_lane = GOSSIP.with(|c| c.borrow().as_ref().unwrap().text.clone());
+    // Incoming peer join request fires riftpipe:auth.
+    let req1 = JoinRequest::create(&peer_key, "Bob");
+    owner_lane.clone().process(TrustAction::Refresh, Some(MeshMsg::Request(req1.clone())), None, Publish::None).await.expect("req1");
+    assert_eq!(snapshots.borrow().len(), 1, "incoming join request fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[0].2[0]["device"], hex32(&peer_id));
+    assert_eq!(snapshots.borrow()[0].2[0]["name"], "Bob");
+
+    // Duplicate identical join request must not fire.
+    owner_lane.clone().process(TrustAction::Refresh, Some(MeshMsg::Request(req1)), None, Publish::None).await.expect("dup req");
+    assert_eq!(snapshots.borrow().len(), 1, "duplicate join request does not fire");
+
+    // Re-signed join request with updated display name fires.
+    let req2 = JoinRequest::create(&peer_key, "Bobby");
+    owner_lane.clone().process(TrustAction::Refresh, Some(MeshMsg::Request(req2)), None, Publish::None).await.expect("req2");
+    assert_eq!(snapshots.borrow().len(), 2, "updated join request fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[1].2[0]["name"], "Bobby");
+
+    // Unrelated content message and no-op refresh must not fire.
+    let unrelated = MeshMsg::Sync(SyncMsg::Lww { path: "note.txt".into(), version: 1, bytes: b"hi".to_vec() });
+    owner_lane.clone().process(TrustAction::Refresh, Some(unrelated), None, Publish::None).await.expect("unrelated");
+    owner_lane.clone().process(TrustAction::Refresh, None, None, Publish::None).await.expect("noop refresh");
+    assert_eq!(snapshots.borrow().len(), 2, "unrelated content and no-op refresh do not fire");
+
+    // Grant clears pending request and adds member.
+    assert!(active_grant(peer_id).await.expect("grant peer"));
+    assert_eq!(snapshots.borrow().len(), 3, "grant fires riftpipe:auth");
+    assert!(snapshots.borrow()[2].2.as_array().unwrap().is_empty(), "pending request cleared");
+    let (genesis_entry, grant_entry, wrapped_epoch) = GOSSIP.with(|c| {
+        let guard = c.borrow();
+        let a = guard.as_ref().unwrap().auth.borrow();
+        (a.entries()[0].clone(), a.entries()[1].clone(), a.epochs().announces().last().unwrap().clone())
+    });
+
+    // Switch to peer on a separate topic (fresh recovery ledger) to test incoming peer trust,
+    // local requestAccess, incoming grant, and incoming wrapped epoch.
+    clear_active();
+    let peer_secret = generate_secret();
+    let peer_topic = topic_from_secret(&peer_secret);
+    let peer_mesh = node.join(BoardSecret::Legacy(peer_secret), None, &[]).await.expect("join peer");
+    let peer_auth = Auth::load_authoritative(DeviceKey::from_seed(&[124; 32]), BoardBinding::legacy(peer_topic), false).await.expect("load peer");
+    set_active(GossipTreeSync::new(peer_mesh, Syncer::new(gossip_agent()), Rc::new(|_| {}), peer_auth));
+    snapshots.borrow_mut().clear();
+    let peer_lane = GOSSIP.with(|c| c.borrow().as_ref().unwrap().text.clone());
+
+    // Incoming genesis trust entry fires; duplicate genesis does not.
+    peer_lane.clone().process(TrustAction::Receive(genesis_entry.clone()), None, None, Publish::None).await.expect("recv genesis");
+    assert_eq!(snapshots.borrow().len(), 1, "incoming genesis fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[0].0["locked"], true);
+    assert_eq!(snapshots.borrow()[0].0["authorized"], false);
+    peer_lane.clone().process(TrustAction::Receive(genesis_entry), None, None, Publish::None).await.expect("dup genesis");
+    assert_eq!(snapshots.borrow().len(), 1, "duplicate genesis does not fire");
+
+    // Local requestAccess fires.
+    assert!(active_request_access("Bob"));
+    assert_eq!(snapshots.borrow().len(), 2, "requestAccess fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[1].0["requested"], true);
+    assert_eq!(snapshots.borrow()[1].0["myRequest"]["name"], "Bob");
+
+    // Incoming grant authorizes peer and clears myRequest.
+    peer_lane.clone().process(TrustAction::Receive(grant_entry), None, None, Publish::None).await.expect("recv grant");
+    assert_eq!(snapshots.borrow().len(), 3, "incoming grant fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[2].0["authorized"], true);
+    assert_eq!(snapshots.borrow()[2].0["requested"], false);
+    assert_eq!(snapshots.borrow()[2].0["canRead"], false);
+    assert!(!active_request_access("Bob"), "already authorized requestAccess is a no-op");
+    assert_eq!(snapshots.borrow().len(), 3, "rejected requestAccess does not fire");
+
+    // Incoming wrapped epoch enables reading; duplicate epoch does not fire.
+    peer_lane.clone().process(TrustAction::Refresh, Some(MeshMsg::Epoch(wrapped_epoch.clone())), None, Publish::None).await.expect("recv epoch");
+    assert_eq!(snapshots.borrow().len(), 4, "incoming wrapped epoch fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[3].0["canRead"], true);
+    assert_eq!(snapshots.borrow()[3].0["epoch"], 1);
+    peer_lane.clone().process(TrustAction::Refresh, Some(MeshMsg::Epoch(wrapped_epoch)), None, Publish::None).await.expect("dup epoch");
+    assert_eq!(snapshots.borrow().len(), 4, "duplicate epoch does not fire");
+
+    // Creator-bound v2 board: acceptClaimDelegation fires riftpipe:auth once, duplicate does not.
+    clear_active();
+    let creator = DeviceKey::from_seed(&[125; 32]);
+    let delegate = DeviceKey::from_seed(&[126; 32]);
+    let v2_secret = generate_secret();
+    let v2_topic = topic_from_secret(&v2_secret);
+    let v2_binding = BoardBinding::creator_bound(v2_topic, creator.id());
+    let v2_mesh = node.join(BoardSecret::Legacy(v2_secret), None, &[]).await.expect("join v2");
+    let v2_auth = Auth::load_authoritative(DeviceKey::from_seed(&[126; 32]), v2_binding, false).await.expect("load delegate");
+    set_active(GossipTreeSync::new(v2_mesh, Syncer::new(gossip_agent()), Rc::new(|_| {}), v2_auth));
+    snapshots.borrow_mut().clear();
+    let token = creator.delegate_claim(&v2_topic, delegate.id(), [9; 16]).encode_token();
+    assert!(accept_claim_delegation(token.clone()).expect("accept delegation"));
+    assert_eq!(snapshots.borrow().len(), 1, "acceptClaimDelegation fires riftpipe:auth");
+    assert_eq!(snapshots.borrow()[0].0["delegated"], true);
+    assert_eq!(snapshots.borrow()[0].0["canClaim"], true);
+    assert!(accept_claim_delegation(token).expect("dup delegation"));
+    assert_eq!(snapshots.borrow().len(), 1, "duplicate delegation does not fire");
+    assert!(!accept_claim_delegation("d1.invalid".into()).expect("invalid delegation"));
+    assert_eq!(snapshots.borrow().len(), 1, "invalid delegation does not fire");
+
+    clear_active();
+}

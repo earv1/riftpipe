@@ -42,6 +42,7 @@ pub(super) struct Accepted {
     pub(super) read_only: Vec<SyncMsg>,
     pub(super) send: Vec<MeshMsg>,
     pub(super) send_full_state: bool,
+    pub(super) auth_changed: bool,
 }
 
 impl Accepted {
@@ -50,6 +51,7 @@ impl Accepted {
         self.read_only.extend(o.read_only);
         self.send.extend(o.send);
         self.send_full_state |= o.send_full_state;
+        self.auth_changed |= o.auth_changed;
     }
 }
 
@@ -203,6 +205,7 @@ impl Auth {
             read_only: effects.read_only_sync.into_iter().map(|(m, _)| m).collect(),
             send: effects.send.into_iter().map(|(_, m)| m).collect(),
             send_full_state: effects.writes_unheld,
+            auth_changed: effects.auth_changed,
         }
     }
 

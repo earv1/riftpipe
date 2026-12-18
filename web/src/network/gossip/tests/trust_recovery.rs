@@ -203,12 +203,14 @@ async fn creator_bound_stray_claim_rejected_on_third_device() {
             MeshMsg::Trust(b_key.genesis()),
         ],
         send_full_state: false,
+        auth_changed: false,
     };
     let creator_claim = Accepted {
         apply: vec![],
         read_only: vec![],
         send: vec![MeshMsg::Trust(a_key.bound_genesis(&binding.topic, None))],
         send_full_state: false,
+        auth_changed: false,
     };
 
     let session = Rc::new(());
@@ -489,6 +491,7 @@ async fn creator_bound_passkey_claim_roles() {
                 read_only: vec![],
                 send: entries.into_iter().map(MeshMsg::Trust).collect(),
                 send_full_state: false,
+                auth_changed: false,
             };
             hear(binding, &auth_rc, session, &acc).await;
         }

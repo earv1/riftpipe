@@ -1,7 +1,7 @@
 //! The mesh's text lane: only checked, finished records enter the publishing Syncer.
 
 use super::auth::{storage_error, Accepted, Auth};
-use super::loop_driver::Out;
+use super::loop_driver::{notify_auth_change, Out};
 use super::store::{update_trust_locked, SyncerCell, TrustAction};
 use crate::sync::recovery::{with_recovery_lock, RecoveryLock, TextInput};
 use riftpipe_core::sync::outqueue::{coalesce_key, Scope};
@@ -361,17 +361,21 @@ impl MeshText {
                     &this.session,
                 )
                 .await?;
+                let auth_changed = acc.auth_changed;
                 let mut notify = Vec::new();
                 let result = this
                     .produce_locked(&lock, &path, input, acc, &mut notify)
                     .await;
-                Ok((result, notify))
+                Ok((result, notify, auth_changed))
             }
         })
         .await;
         let saved = match result {
-            Ok((saved, notify)) => {
+            Ok((saved, notify, auth_changed)) => {
                 self.notify(notify);
+                if auth_changed && self.session.strong_count() > 0 {
+                    notify_auth_change();
+                }
                 saved
             }
             Err(e) => Err(e),
