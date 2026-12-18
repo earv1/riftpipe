@@ -53,10 +53,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, MissedTickBehavior};
+use url::Url;
 
 use riftpipe_core::antientropy::{AntiEntropy, AE_TICK_MS};
 use riftpipe_core::crypto::{BoardSecret, MeshCipher};
@@ -590,17 +591,73 @@ pub fn save_peer_book(dir: &Path, book: &PeerBook) {
 /// Add every book peer's last-known address to `lookup`, so dialing it needs no
 /// discovery service (a restarted host has no bootstrap, and a new port on the far
 /// side leaves only our record of where the peer was).
-fn seed_lookup(lookup: &MeshAddressLookup, book: &PeerBook, me: [u8; 32]) {
+/// `allowed_relays` is ignored when `!relay_only` (the normal, non-SSRF-constrained
+/// case): book entries come from our own [`note_addr`] observations, not from an
+/// untrusted caller, so they're trusted as-is.
+fn seed_lookup(
+    lookup: &MeshAddressLookup,
+    book: &PeerBook,
+    me: [u8; 32],
+    relay_only: bool,
+    allowed_relays: &[Url],
+) {
     for id in book.ids().iter().filter(|id| **id != me) {
         if let Some(addr) = book.addr(*id).and_then(|a| rendezvous::decode_addrs(id, a)) {
-            lookup.add_endpoint_addr(addr);
+            if relay_only {
+                let clean = sanitize_peer_addr(&addr, allowed_relays);
+                if !clean.addrs.is_empty() {
+                    lookup.add_endpoint_addr(clean);
+                }
+            } else {
+                lookup.add_endpoint_addr(addr);
+            }
         }
     }
 }
 
+/// Strip all direct IP addresses (`TransportAddr::Ip`) and non-allowlisted relay URLs
+/// from an untrusted `EndpointAddr` supplied by a wake caller.
+///
+/// Retains, for each `TransportAddr::Relay(url)` entry whose origin `(scheme, host,
+/// port)` matches an entry in `allowed_relays`, the matching `allowed_relays` entry
+/// itself — never the caller-supplied URL, which can share an origin with a
+/// configured relay while differing in path/query/fragment. When no relay
+/// survives filtering, falls back to `allowed_relays` so dialing still routes
+/// through the server's configured relays.
+pub fn sanitize_peer_addr(raw: &EndpointAddr, allowed_relays: &[Url]) -> EndpointAddr {
+    let allowed: Vec<_> = allowed_relays
+        .iter()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin().is_tuple())
+        .collect();
+    let mut kept: Vec<TransportAddr> = Vec::new();
+    for addr in &raw.addrs {
+        if let TransportAddr::Relay(relay_url) = addr {
+            if let Ok(parsed) = Url::parse(relay_url.as_str()) {
+                if parsed.origin().is_tuple() {
+                    if let Some(canonical) = allowed.iter().find(|u| u.origin() == parsed.origin()) {
+                        let ta = TransportAddr::Relay(RelayUrl::from((*canonical).clone()));
+                        if !kept.iter().any(|existing| existing == &ta) {
+                            kept.push(ta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
+        for relay in &allowed {
+            let ta = TransportAddr::Relay(RelayUrl::from((*relay).clone()));
+            if !kept.iter().any(|existing| existing == &ta) {
+                kept.push(ta);
+            }
+        }
+    }
+    EndpointAddr::from_parts(raw.id, kept)
+}
+
 /// Record the addresses `endpoint` knows for neighbor `id` in the book, the ones in
 /// active use first (trimmed by [`rendezvous::encode_addrs`]). `true` if they changed.
-async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: EndpointId) -> bool {
+pub(crate) async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: EndpointId) -> bool {
     let Some(info) = endpoint.remote_info(id).await else { return false };
     let mut addrs: Vec<_> = info.into_addrs().collect();
     addrs.sort_by_key(|a| !matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active));
@@ -638,6 +695,10 @@ pub struct MeshConn {
     /// The endpoint's in-memory address lookup: the bootstrap's address, the book's
     /// last-known addresses ([`seed_lookup`]), and the board record's entries.
     lookup: MeshAddressLookup,
+    /// Whether this connection strips IP transports/addresses and stays relay-only.
+    relay_only: bool,
+    /// The allowlisted relay origins `relay_only` is constrained to (ignored otherwise).
+    allowed_relays: Vec<Url>,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -650,6 +711,14 @@ pub struct JoinOpts {
     pub peers: PeerBook,
     /// How to find peers beyond the bootstrap/book: n0 DNS and/or the board record.
     pub discovery: DiscoveryConfig,
+    /// Server-mode transport: disable portmapper and strip IP transports/addresses so
+    /// the endpoint dials strictly over relays, never touches n0 DNS or pkarr/DHT
+    /// board-record discovery, and constrains every relay URL it dials (bootstrap,
+    /// peer book, rejoin) to `allowed_relays`.
+    pub relay_only: bool,
+    /// The allowlisted relay origins `relay_only` is constrained to (ignored
+    /// when `!relay_only`).
+    pub allowed_relays: Vec<Url>,
 }
 
 impl MeshConn {
@@ -659,22 +728,48 @@ impl MeshConn {
     /// without waiting on discovery. The `secret` both names the topic and
     /// keys the frame cipher, so only link-holders find and can read the board.
     pub async fn join_with(opts: JoinOpts) -> Result<MeshConn> {
-        let JoinOpts { board, bootstrap, secret_key, peers, discovery } = opts;
+        let JoinOpts { board, bootstrap, secret_key, peers, discovery, relay_only, allowed_relays } = opts;
         // Seed the bootstrap address so we can dial it without waiting on discovery.
         let lookup = MeshAddressLookup::default();
         let mut boot = Vec::new();
         if let Some(addr) = &bootstrap {
             boot.push(addr.id);
-            lookup.add_endpoint_addr(addr.clone());
+            if relay_only {
+                let clean = sanitize_peer_addr(addr, &allowed_relays);
+                if !clean.addrs.is_empty() {
+                    lookup.add_endpoint_addr(clean);
+                }
+            } else {
+                lookup.add_endpoint_addr(addr.clone());
+            }
         }
         let bootstrap_id = bootstrap.map(|a| a.id);
-        let mut b = rendezvous::endpoint_builder(&discovery).address_lookup(lookup.clone());
+        // Security: `relay_only` must never fall back to `presets::N0` or a pkarr
+        // resolver — either would let a bootstrap/book `EndpointId` resolve to an
+        // attacker-controlled relay, bypassing the `allowed_relays` check below
+        // (SSRF). Always bind with `presets::Minimal`, a `RelayMode::Custom` built
+        // only from `allowed_relays`, and `lookup` as the sole address lookup.
+        let mut b = if relay_only {
+            let map: iroh::RelayMap = allowed_relays
+                .iter()
+                .cloned()
+                .map(|u| iroh::RelayConfig::new(RelayUrl::from(u), None))
+                .collect();
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Custom(map))
+                .transport_config(crate::net::transport::mesh_quic_config())
+                .address_lookup(lookup.clone())
+                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                .clear_ip_transports()
+        } else {
+            rendezvous::endpoint_builder(&discovery).address_lookup(lookup.clone())
+        };
         if let Some(sk) = secret_key {
             b = b.secret_key(sk);
         }
         let endpoint = b.bind().await.map_err(anyerr)?;
         let my_id = endpoint.id();
-        seed_lookup(&lookup, &peers, *my_id.as_bytes());
+        seed_lookup(&lookup, &peers, *my_id.as_bytes(), relay_only, &allowed_relays);
         // Re-dial every peer we've seen on this board before (a restarted host
         // has no bootstrap of its own; a reconnecting joiner may need more
         // than just the host).
@@ -698,7 +793,13 @@ impl MeshConn {
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
         // Start the address producer before any bootstrap dials can resolve IP-only addresses.
-        let rendezvous = Rendezvous::spawn_for(endpoint.clone(), lookup.clone(), sender.clone(), board, &discovery);
+        // `relay_only` skips it entirely: the board record is published/resolved over
+        // pkarr relays or the BitTorrent DHT, neither of which `allowed_relays` constrains.
+        let rendezvous = if relay_only {
+            None
+        } else {
+            Rendezvous::spawn_for(endpoint.clone(), lookup.clone(), sender.clone(), board, &discovery)
+        };
         if !boot.is_empty() {
             sender.join_peers(boot).await.map_err(anyerr)?;
         }
@@ -717,6 +818,8 @@ impl MeshConn {
             blackout: Arc::default(),
             rendezvous,
             lookup,
+            relay_only,
+            allowed_relays,
         })
     }
 
@@ -728,8 +831,25 @@ impl MeshConn {
             secret_key: None,
             peers: PeerBook::new(board.topic()),
             discovery: DiscoveryConfig::default(),
+            relay_only: false,
+            allowed_relays: Vec::new(),
         })
         .await
+    }
+
+    /// Sanitize an untrusted caller `EndpointAddr` (stripping all IP addresses and
+    /// non-allowlisted relays), register it in our address lookup, and ask gossip to join it.
+    pub async fn dial_sanitized_peer(
+        &self,
+        addr: &EndpointAddr,
+        allowed_relays: &[Url],
+    ) -> Result<EndpointAddr> {
+        let clean = sanitize_peer_addr(addr, allowed_relays);
+        if clean.id != self.my_id {
+            self.lookup.add_endpoint_addr(clean.clone());
+            self.sender.join_peers(vec![clean.id]).await.map_err(anyerr)?;
+        }
+        Ok(clean)
     }
 
     /// The underlying endpoint (for `online()` / address sharing in tests).
@@ -796,6 +916,8 @@ pub async fn join_and_run_with(
         secret_key: Some(secret_key),
         peers: load_peer_book(dir, topic),
         discovery,
+        relay_only: false,
+        allowed_relays: Vec::new(),
     })
     .await?;
     eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&board), host_id, conn.my_id);
@@ -859,7 +981,7 @@ async fn shutdown_signal() {
 
 /// The driver's one outbound queue (see `core::outqueue`) + its wakeup.
 #[derive(Clone)]
-struct Out {
+pub(crate) struct Out {
     q: Arc<std::sync::Mutex<OutQueue>>,
     wake: Arc<tokio::sync::Notify>,
     /// The drain is sending a popped message. Set while holding `q`'s lock, so
@@ -869,10 +991,10 @@ struct Out {
 
 /// How long a clean shutdown waits for queued messages (e.g. a revoke or grant
 /// issued in the last tick) to go out before the drain is aborted.
-const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
+pub(crate) const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
 
 impl Out {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Out {
             q: Arc::new(std::sync::Mutex::new(OutQueue::new())),
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -886,12 +1008,12 @@ impl Out {
         self.sending.store(next.is_some(), std::sync::atomic::Ordering::SeqCst);
         next
     }
-    fn drained(&self) -> bool {
+    pub(crate) fn drained(&self) -> bool {
         let q = self.q.lock().unwrap();
         q.is_empty() && !self.sending.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Wait (up to `limit`) until the drain has sent everything queued.
-    async fn flush(&self, limit: Duration) -> bool {
+    pub(crate) async fn flush(&self, limit: Duration) -> bool {
         tokio::time::timeout(limit, async {
             while !self.drained() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -900,17 +1022,20 @@ impl Out {
         .await
         .is_ok()
     }
-    fn push(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
+    pub(crate) fn push(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
         self.q.lock().unwrap().push(scope, key, m);
         self.wake.notify_one();
     }
-    fn swarm(&self, m: &MeshMsg) {
+    pub(crate) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
+    }
+    pub(crate) fn shed(&self) -> u64 {
+        self.q.lock().unwrap().shed()
     }
 }
 
 /// Aborts the drain task when `run` ends, however it ends.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -923,7 +1048,7 @@ impl Drop for AbortOnDrop {
 /// read/inject. A failed send must not kill the session (anti-entropy repairs
 /// it), but it must be VISIBLE — a silently dropped broadcast reads as
 /// "synced" when it isn't.
-fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Out) -> AbortOnDrop {
+pub(crate) fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Out) -> AbortOnDrop {
     spawn_drain_with(out, move |scope, b| {
         let (sender, cipher) = (sender.clone(), cipher.clone());
         async move {
@@ -991,6 +1116,8 @@ pub async fn run(
         blackout,
         rendezvous,
         lookup,
+        relay_only,
+        allowed_relays,
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
@@ -1282,7 +1409,7 @@ pub async fn run(
                     if let Some(r) = &rendezvous {
                         r.want_peers();
                     }
-                    seed_lookup(&lookup, &book, my_id_bytes);
+                    seed_lookup(&lookup, &book, my_id_bytes, relay_only, &allowed_relays);
                     let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
                         .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
                     if !targets.is_empty() {
@@ -1496,7 +1623,7 @@ pub async fn run(
 ///   plumtree-eager peers: after a restart both ends of an edge can hold each
 ///   other lazy, and the Hello would never arrive (see
 ///   `docs/planned/iroh-gossip-upstream.md`). One swarm flood per NeighborUp.
-fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+pub(crate) fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = vec![(Scope::Swarm, None, MeshMsg::Version { id: my_id, proto: PROTOCOL_VERSION })];
     out.extend(auth_catchup(peer, my_id, hosts));
     out.extend(peer.read_request().map(|r| (Scope::Swarm, None, r)));
@@ -1510,10 +1637,10 @@ fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Sc
 
 /// The trust log and epoch announces (swarm on a claimed board), then, when this session
 /// `hosts` the board and its auth log went out, `AuthComplete` (swarm).
-fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+pub(crate) fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let auth_scope = if peer.founder().is_some() { Scope::Swarm } else { Scope::Neighbors };
     let mut out: Vec<_> = peer.auth_catchup().into_iter().map(|m| (auth_scope, None, m)).collect();
-    if hosts && !peer.auth_recovery_blocked() {
+    if hosts && !peer.auth_recovery_blocked() && peer.is_auth_caught_up() {
         out.push((Scope::Swarm, None, MeshMsg::AuthComplete { id: my_id, founder: peer.founder() }));
     }
     out
@@ -1522,8 +1649,8 @@ fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Op
 /// Our answer to a neighbor's `MeshMsg::AuthCompleteRequest`: the auth catch-up with
 /// `AuthComplete`, then a `Hello` (swarm), in `neighbor_up_catchup`'s order. Nothing when
 /// we wouldn't send `AuthComplete` (a `join` session, or an unfinished revoke).
-fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    if !hosts || peer.auth_recovery_blocked() {
+pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    if !hosts || peer.auth_recovery_blocked() || !peer.is_auth_caught_up() {
         return Vec::new();
     }
     let mut out = auth_catchup(peer, my_id, hosts);
@@ -1535,6 +1662,7 @@ fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(S
 mod tests {
     use super::*;
     use riftpipe_core::sync::SyncMsg;
+    use iroh::address_lookup::AddressLookup;
 
     /// `.riftpipe-auth.json` is written once, then only when the snapshot changes: an idle peer
     /// (the mesh loop calls this on every tick and message) never rewrites it.
@@ -2193,5 +2321,129 @@ mod tests {
         let bound = BoardSecret::CreatorBound { nonce: [0x11; 32], creator: [0x22; 32] };
         let bad = riftpipe_core::ticket::encode(&bound, &host, &[]).unwrap();
         assert!(decode_ticket(&bad).is_none());
+    }
+
+    #[test]
+    fn sanitize_peer_addr_strips_ips_and_disallowed_relays() {
+        let id = SecretKey::generate().public();
+        let allowed_a = Url::parse("https://relay-a.example:443/").unwrap();
+        let allowed_b = Url::parse("http://127.0.0.1:9443").unwrap();
+        let disallowed: RelayUrl = "https://evil.internal:8443/".parse().unwrap();
+        let matching: RelayUrl = "http://127.0.0.1:9443/".parse().unwrap();
+
+        let raw = EndpointAddr::from_parts(
+            id,
+            [
+                TransportAddr::Ip("127.0.0.1:1234".parse().unwrap()),
+                TransportAddr::Ip("10.0.0.5:443".parse().unwrap()),
+                TransportAddr::Ip("[::1]:5678".parse().unwrap()),
+                TransportAddr::Relay(disallowed.clone()),
+                TransportAddr::Relay(matching.clone()),
+            ],
+        );
+        let cleaned = sanitize_peer_addr(&raw, &[allowed_a.clone(), allowed_b.clone()]);
+        assert_eq!(cleaned.id, id);
+        assert!(cleaned.addrs.iter().all(TransportAddr::is_relay), "no IP transports remain");
+        assert_eq!(cleaned.addrs.len(), 1);
+        assert!(cleaned.addrs.contains(&TransportAddr::Relay(matching)));
+
+        // When no relay matches the allowlist, fall back to configured relays.
+        let ip_and_evil = EndpointAddr::from_parts(
+            id,
+            [
+                TransportAddr::Ip("169.254.169.254:80".parse().unwrap()),
+                TransportAddr::Relay(disallowed),
+            ],
+        );
+        let fallback = sanitize_peer_addr(&ip_and_evil, &[allowed_a.clone(), allowed_b.clone()]);
+        assert_eq!(fallback.id, id);
+        assert!(fallback.addrs.iter().all(TransportAddr::is_relay));
+        assert_eq!(fallback.addrs.len(), 2);
+        assert!(fallback.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed_a))));
+        assert!(fallback.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed_b))));
+    }
+
+    /// Card-4 finding 5 (P1): when a caller-supplied relay URL shares an origin with
+    /// an allowlisted relay but differs in path/query/fragment, `sanitize_peer_addr`
+    /// must keep the allowlist's own canonical `Url`, never the caller-supplied one —
+    /// otherwise a caller could smuggle a path/query that an allowlisted relay host
+    /// treats differently (request smuggling / cache confusion) while still passing
+    /// the origin check.
+    #[test]
+    fn sanitize_peer_addr_keeps_canonical_allowed_url_not_caller_supplied_path() {
+        let id = SecretKey::generate().public();
+        let allowed = Url::parse("https://relay-a.example:443/").unwrap();
+        let caller_supplied: RelayUrl =
+            "https://relay-a.example:443/evil-path?x=1#frag".parse().unwrap();
+
+        let raw = EndpointAddr::from_parts(id, [TransportAddr::Relay(caller_supplied)]);
+        let cleaned = sanitize_peer_addr(&raw, std::slice::from_ref(&allowed));
+        assert_eq!(cleaned.addrs.len(), 1);
+        assert!(
+            cleaned.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed))),
+            "must substitute the allowlist's own canonical URL, not the caller's path/query/fragment"
+        );
+    }
+
+    /// Card-4 finding 5 (P1): `seed_lookup` in `relay_only` mode must filter every
+    /// book-recorded peer address through `sanitize_peer_addr`'s `allowed_relays`
+    /// check, the same as a live wake caller's address — a restarted host's own
+    /// persisted peer book is no safer a vector for SSRF than a caller's JSON body.
+    #[tokio::test]
+    async fn seed_lookup_relay_only_filters_book_addrs_against_allowed_relays() {
+        let me = [0u8; 32];
+        let peer_id = SecretKey::generate().public();
+        let peer_id_bytes = *peer_id.as_bytes();
+        let allowed = Url::parse("https://relay-a.example:443/").unwrap();
+        let disallowed: RelayUrl = "https://evil.internal:8443/".parse().unwrap();
+
+        let mut book = PeerBook::default();
+        book.note_at(peer_id_bytes, me, 0);
+        let addrs = [
+            TransportAddr::Ip("10.0.0.5:443".parse().unwrap()),
+            TransportAddr::Relay(disallowed),
+        ];
+        book.set_addr(peer_id_bytes, rendezvous::encode_addrs(addrs.iter()));
+
+        let lookup = MeshAddressLookup::default();
+        seed_lookup(&lookup, &book, me, true, std::slice::from_ref(&allowed));
+        // No relay in the book survives filtering, so `sanitize_peer_addr` falls back
+        // to the allowlist itself: the lookup must resolve the peer to exactly the
+        // configured relay, never the IP or the disallowed relay.
+        let mut resolved = lookup.resolve(peer_id).expect("seeded");
+        let item = resolved.next().await.expect("one item").expect("ok");
+        let addr = item.into_endpoint_addr();
+        assert!(addr.addrs.iter().all(TransportAddr::is_relay));
+        assert!(addr.addrs.contains(&TransportAddr::Relay(RelayUrl::from(allowed))));
+    }
+
+    #[test]
+    fn auth_catchup_suppresses_auth_complete_until_caught_up() {
+        let mut peer = TreePeer::new();
+        peer.set_auth_caught_up(false);
+        assert!(
+            !auth_catchup(&peer, [7; 32], true)
+                .iter()
+                .any(|(_, _, m)| matches!(m, MeshMsg::AuthComplete { .. })),
+            "pre-seed server must suppress outgoing AuthComplete"
+        );
+        assert!(
+            auth_complete_answer(&peer, [7; 32], true).is_empty(),
+            "pre-seed server must not answer AuthCompleteRequest"
+        );
+
+        peer.set_auth_caught_up(true);
+        assert!(
+            auth_catchup(&peer, [7; 32], true)
+                .iter()
+                .any(|(_, _, m)| matches!(m, MeshMsg::AuthComplete { .. })),
+            "caught-up server emits AuthComplete"
+        );
+        assert!(
+            auth_complete_answer(&peer, [7; 32], true)
+                .iter()
+                .any(|(_, _, m)| matches!(m, MeshMsg::AuthComplete { .. })),
+            "caught-up server answers AuthCompleteRequest"
+        );
     }
 }

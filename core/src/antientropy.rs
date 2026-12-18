@@ -183,13 +183,16 @@ impl AntiEntropy {
         }
         if cmp.consistent() {
             // Unconfirmed → confirmed: one Hello back. On the other side we are
-            // then already confirmed, so the exchange ends there. (While our own
-            // state is still changing, the round the activity timer schedules
-            // serves as that Hello — pulling it earlier only adds traffic.)
-            if self.confirmed.insert(from) && self.activity_first.is_none() {
+            // then already confirmed, so the exchange ends there. Set `ack` even
+            // while `activity_first` is active: `on_sent` (e.g. from `on_neighbor_up`)
+            // may already have cleared `changed`, and without `ack` the round the
+            // activity timer schedules would be skipped once `activity_first` clears.
+            if self.confirmed.insert(from) {
                 self.ack = true;
-                let at = now + self.rand_in(AE_IMIN_MS / 4, AE_IMIN_MS / 2);
-                self.next_at = self.next_at.min(at);
+                if self.activity_first.is_none() {
+                    let at = now + self.rand_in(AE_IMIN_MS / 4, AE_IMIN_MS / 2);
+                    self.next_at = self.next_at.min(at);
+                }
             }
             return;
         }
@@ -276,6 +279,14 @@ impl AntiEntropy {
 
     pub fn interval_ms(&self) -> u64 {
         self.interval
+    }
+
+    pub fn is_confirmed(&self, peer: &[u8; 32]) -> bool {
+        self.confirmed.contains(peer)
+    }
+
+    pub fn all_confirmed(&self, neighbors: &[[u8; 32]]) -> bool {
+        neighbors.iter().all(|n| self.confirmed.contains(n))
     }
 }
 
@@ -730,5 +741,24 @@ mod tests {
         let sa = drive(&mut a, 0, 600_000, &[N1], 0, |_, _| {});
         let sb = drive(&mut b, 0, 600_000, &[N1], 0, |_, _| {});
         assert_eq!(sa, sb);
+    }
+
+    /// Regression: if `generation` advanced (setting `activity_first`) and then
+    /// `on_neighbor_up` cleared `changed` via `on_sent`, a consistent `Hello`
+    /// arriving before `AE_QUIET_MS` expires must still schedule the one ACK
+    /// Hello back so the neighbor can confirm us too.
+    #[test]
+    fn confirm_during_activity_after_neighbor_up_still_sends_ack() {
+        let mut ae = AntiEntropy::new(0, 7);
+        // Generation starts non-zero (e.g. host seeded files before mesh start).
+        assert_eq!(ae.poll(0, 1, &[]), None);
+        // Neighbor connects while activity_first is active; on_neighbor_up clears `changed`.
+        ae.on_neighbor_up(100, N1);
+        // Neighbor catches up quickly and confirms us before AE_QUIET_MS expires.
+        ae.on_hello(500, N1, cmp(true));
+        assert!(ae.is_confirmed(&N1));
+        // Once quiet expires, we must send one ACK Hello back, then go silent.
+        let sends = drive(&mut ae, 750, 30_000, &[N1], 1, |_, _| {});
+        assert_eq!(sends.len(), 1, "must send one ACK Hello after activity quiets: {sends:?}");
     }
 }

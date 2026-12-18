@@ -131,6 +131,7 @@ pub fn mac_wake_link(
 }
 
 /// Verify a [`WakeAuth::Link`] MAC in constant time using `blake3::Hash::eq`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_wake_link(
     board: &BoardSecret,
     auth: &WakeAuth,
@@ -154,11 +155,13 @@ pub fn within_clock_skew(now_secs: u64, ts: u64) -> bool {
     now_secs.abs_diff(ts) <= WAKE_MAX_SKEW_SECS
 }
 
+type WakeReplayKey = ([u8; 32], [u8; 16]);
+
 /// Bounded in-memory replay cache keyed by `(topic, nonce)` failing closed at [`WAKE_REPLAY_CAP`].
 #[derive(Default, Debug)]
 pub struct WakeReplayCache {
-    seen: HashMap<([u8; 32], [u8; 16]), u64>,
-    order: VecDeque<(([u8; 32], [u8; 16]), u64)>,
+    seen: HashMap<WakeReplayKey, u64>,
+    order: VecDeque<(WakeReplayKey, u64)>,
 }
 
 impl WakeReplayCache {

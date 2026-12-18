@@ -566,6 +566,7 @@ async fn main() {
         "query" => query_cmd(&args),
         "boards" if args.get(2).map(String::as_str) == Some("run") => boards_run(&args).await,
         "boards" => std::process::exit(riftpipe::boards::cmd::run(&args)),
+        "server" => cmd_server(&args).await,
         _ => {
             eprintln!("riftpipe — collaborative pipe");
             eprintln!("usage:");
@@ -613,6 +614,7 @@ async fn main() {
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
             eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark|delegate-claim|claim>   # manage this device's board list and sync");
+            eprintln!("  riftpipe server [--always-on]       # run the on-demand (or --always-on) board server");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");
             eprintln!("(text-crdt / rsync-file / wal-db / lww-record / image — PNG tile merge). See DESIGN.md §17.");
@@ -624,6 +626,40 @@ async fn main() {
             eprintln!("--metrics  write a one-line status to <path> for tmux to display");
             eprintln!("try ./run-local.sh for a two-peer tmux demo.");
         }
+    }
+}
+
+async fn cmd_server(args: &[String]) {
+    let mut always_on = false;
+    for arg in args.iter().skip(2) {
+        match arg.as_str() {
+            "--always-on" => always_on = true,
+            "--help" | "-h" => {
+                println!("usage: riftpipe server [--always-on]");
+                println!();
+                println!("Run the on-demand (or --always-on) encrypted board server.");
+                println!();
+                println!("Options:");
+                println!("  --always-on   Keep relay-only sessions open for all enrolled boards");
+                println!("                and flush dirty state after quiet intervals and on shutdown");
+                println!("  -h, --help    Print this help message");
+                println!();
+                println!("Required environment:");
+                println!("  ADMIN_TOKEN          Admin bearer token (>= 32 bytes)");
+                println!("  SERVER_STORAGE_KEY   64-hex (32-byte) key for encrypted storage");
+                println!("  DATA_DIR or S3_*     Local directory or S3-compatible object storage");
+                return;
+            }
+            other => {
+                eprintln!("unknown argument for `riftpipe server`: {other}");
+                eprintln!("usage: riftpipe server [--always-on]");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Err(e) = riftpipe::server::run_server(always_on).await {
+        eprintln!("[server] {e}");
+        std::process::exit(1);
     }
 }
 
@@ -943,6 +979,8 @@ async fn connect_accept(
         secret_key: Some(host.secret_key()),
         peers,
         discovery,
+        relay_only: false,
+        allowed_relays: Vec::new(),
     })
     .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;

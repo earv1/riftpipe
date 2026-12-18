@@ -919,12 +919,14 @@ pub enum Change {
 
 /// What `receive` produced. Drivers apply `change` (write / delete the file), THEN rewrite `save`'s
 /// durable record from `durable(save)` — or delete that record when `durable` is `None`.
+pub type HeadWalEntry = (String, u64, u32);
+
 /// Canonical, deterministically sorted snapshot of a [`Syncer`]'s replicated state
 /// for computing the public head object's `state_digest`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct HeadStateInput {
     pub docs: Vec<(String, Origin, Vv)>,
-    pub wals: Vec<(String, Vec<(String, u64, u32)>)>,
+    pub wals: Vec<(String, Vec<HeadWalEntry>)>,
     pub lww: Vec<(String, u64, [u8; 32])>,
     pub records: Vec<(String, u64)>,
     pub images: Vec<(String, Vec<u8>)>,
@@ -1574,7 +1576,7 @@ impl Syncer {
             .collect();
         docs.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut wals: Vec<(String, Vec<(String, u64, u32)>)> = self
+        let mut wals: Vec<(String, Vec<HeadWalEntry>)> = self
             .wals
             .iter()
             .filter_map(|(path, r)| {
