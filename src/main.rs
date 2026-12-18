@@ -980,6 +980,7 @@ async fn connect_accept(
         peers,
         discovery,
         relay_only: false,
+        allowed_relays: Vec::new(),
     })
     .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;

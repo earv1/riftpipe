@@ -510,6 +510,7 @@ impl LivePeer {
                 direct_dht: false,
             },
             relay_only: true,
+            allowed_relays: vec![relay_url.clone()],
         })
         .await
         .expect("MeshConn::join_with");

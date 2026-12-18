@@ -591,14 +591,22 @@ pub fn save_peer_book(dir: &Path, book: &PeerBook) {
 /// Add every book peer's last-known address to `lookup`, so dialing it needs no
 /// discovery service (a restarted host has no bootstrap, and a new port on the far
 /// side leaves only our record of where the peer was).
-fn seed_lookup(lookup: &MeshAddressLookup, book: &PeerBook, me: [u8; 32], relay_only: bool) {
+/// `allowed_relays` is ignored when `!relay_only` (the normal, non-SSRF-constrained
+/// case): book entries come from our own [`note_addr`] observations, not from an
+/// untrusted caller, so they're trusted as-is.
+fn seed_lookup(
+    lookup: &MeshAddressLookup,
+    book: &PeerBook,
+    me: [u8; 32],
+    relay_only: bool,
+    allowed_relays: &[Url],
+) {
     for id in book.ids().iter().filter(|id| **id != me) {
         if let Some(addr) = book.addr(*id).and_then(|a| rendezvous::decode_addrs(id, a)) {
             if relay_only {
-                let relays: Vec<TransportAddr> =
-                    addr.addrs.into_iter().filter(TransportAddr::is_relay).collect();
-                if !relays.is_empty() {
-                    lookup.add_endpoint_addr(EndpointAddr::from_parts(addr.id, relays));
+                let clean = sanitize_peer_addr(&addr, allowed_relays);
+                if !clean.addrs.is_empty() {
+                    lookup.add_endpoint_addr(clean);
                 }
             } else {
                 lookup.add_endpoint_addr(addr);
@@ -610,35 +618,37 @@ fn seed_lookup(lookup: &MeshAddressLookup, book: &PeerBook, me: [u8; 32], relay_
 /// Strip all direct IP addresses (`TransportAddr::Ip`) and non-allowlisted relay URLs
 /// from an untrusted `EndpointAddr` supplied by a wake caller.
 ///
-/// Retains only `TransportAddr::Relay(url)` entries whose origin `(scheme, host, port)`
-/// matches an entry in `allowed_relays`. When no relay survives filtering, falls back
-/// to `allowed_relays` so dialing still routes through the server's configured relays.
+/// Retains, for each `TransportAddr::Relay(url)` entry whose origin `(scheme, host,
+/// port)` matches an entry in `allowed_relays`, the matching `allowed_relays` entry
+/// itself — never the caller-supplied URL, which can share an origin with a
+/// configured relay while differing in path/query/fragment. When no relay
+/// survives filtering, falls back to `allowed_relays` so dialing still routes
+/// through the server's configured relays.
 pub fn sanitize_peer_addr(raw: &EndpointAddr, allowed_relays: &[Url]) -> EndpointAddr {
-    let allowed_origins: Vec<_> = allowed_relays
+    let allowed: Vec<_> = allowed_relays
         .iter()
         .filter(|u| matches!(u.scheme(), "http" | "https") && u.origin().is_tuple())
-        .map(Url::origin)
         .collect();
     let mut kept: Vec<TransportAddr> = Vec::new();
     for addr in &raw.addrs {
         if let TransportAddr::Relay(relay_url) = addr {
             if let Ok(parsed) = Url::parse(relay_url.as_str()) {
-                if parsed.origin().is_tuple()
-                    && allowed_origins.contains(&parsed.origin())
-                    && !kept.iter().any(|existing| existing == addr)
-                {
-                    kept.push(addr.clone());
+                if parsed.origin().is_tuple() {
+                    if let Some(canonical) = allowed.iter().find(|u| u.origin() == parsed.origin()) {
+                        let ta = TransportAddr::Relay(RelayUrl::from((*canonical).clone()));
+                        if !kept.iter().any(|existing| existing == &ta) {
+                            kept.push(ta);
+                        }
+                    }
                 }
             }
         }
     }
     if kept.is_empty() {
-        for relay in allowed_relays {
-            if matches!(relay.scheme(), "http" | "https") && relay.origin().is_tuple() {
-                let ta = TransportAddr::Relay(RelayUrl::from(relay.clone()));
-                if !kept.iter().any(|existing| existing == &ta) {
-                    kept.push(ta);
-                }
+        for relay in &allowed {
+            let ta = TransportAddr::Relay(RelayUrl::from((*relay).clone()));
+            if !kept.iter().any(|existing| existing == &ta) {
+                kept.push(ta);
             }
         }
     }
@@ -687,6 +697,8 @@ pub struct MeshConn {
     lookup: MeshAddressLookup,
     /// Whether this connection strips IP transports/addresses and stays relay-only.
     relay_only: bool,
+    /// The allowlisted relay origins `relay_only` is constrained to (ignored otherwise).
+    allowed_relays: Vec<Url>,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -700,8 +712,13 @@ pub struct JoinOpts {
     /// How to find peers beyond the bootstrap/book: n0 DNS and/or the board record.
     pub discovery: DiscoveryConfig,
     /// Server-mode transport: disable portmapper and strip IP transports/addresses so
-    /// the endpoint dials strictly over relays.
+    /// the endpoint dials strictly over relays, never touches n0 DNS or pkarr/DHT
+    /// board-record discovery, and constrains every relay URL it dials (bootstrap,
+    /// peer book, rejoin) to `allowed_relays`.
     pub relay_only: bool,
+    /// The allowlisted relay origins `relay_only` is constrained to (ignored
+    /// when `!relay_only`).
+    pub allowed_relays: Vec<Url>,
 }
 
 impl MeshConn {
@@ -711,35 +728,48 @@ impl MeshConn {
     /// without waiting on discovery. The `secret` both names the topic and
     /// keys the frame cipher, so only link-holders find and can read the board.
     pub async fn join_with(opts: JoinOpts) -> Result<MeshConn> {
-        let JoinOpts { board, bootstrap, secret_key, peers, discovery, relay_only } = opts;
+        let JoinOpts { board, bootstrap, secret_key, peers, discovery, relay_only, allowed_relays } = opts;
         // Seed the bootstrap address so we can dial it without waiting on discovery.
         let lookup = MeshAddressLookup::default();
         let mut boot = Vec::new();
         if let Some(addr) = &bootstrap {
             boot.push(addr.id);
             if relay_only {
-                let relays: Vec<TransportAddr> =
-                    addr.addrs.iter().filter(|a| a.is_relay()).cloned().collect();
-                if !relays.is_empty() {
-                    lookup.add_endpoint_addr(EndpointAddr::from_parts(addr.id, relays));
+                let clean = sanitize_peer_addr(addr, &allowed_relays);
+                if !clean.addrs.is_empty() {
+                    lookup.add_endpoint_addr(clean);
                 }
             } else {
                 lookup.add_endpoint_addr(addr.clone());
             }
         }
         let bootstrap_id = bootstrap.map(|a| a.id);
-        let mut b = rendezvous::endpoint_builder(&discovery).address_lookup(lookup.clone());
-        if relay_only {
-            b = b
+        // Security: `relay_only` must never fall back to `presets::N0` or a pkarr
+        // resolver — either would let a bootstrap/book `EndpointId` resolve to an
+        // attacker-controlled relay, bypassing the `allowed_relays` check below
+        // (SSRF). Always bind with `presets::Minimal`, a `RelayMode::Custom` built
+        // only from `allowed_relays`, and `lookup` as the sole address lookup.
+        let mut b = if relay_only {
+            let map: iroh::RelayMap = allowed_relays
+                .iter()
+                .cloned()
+                .map(|u| iroh::RelayConfig::new(RelayUrl::from(u), None))
+                .collect();
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Custom(map))
+                .transport_config(crate::net::transport::mesh_quic_config())
+                .address_lookup(lookup.clone())
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                .clear_ip_transports();
-        }
+                .clear_ip_transports()
+        } else {
+            rendezvous::endpoint_builder(&discovery).address_lookup(lookup.clone())
+        };
         if let Some(sk) = secret_key {
             b = b.secret_key(sk);
         }
         let endpoint = b.bind().await.map_err(anyerr)?;
         let my_id = endpoint.id();
-        seed_lookup(&lookup, &peers, *my_id.as_bytes(), relay_only);
+        seed_lookup(&lookup, &peers, *my_id.as_bytes(), relay_only, &allowed_relays);
         // Re-dial every peer we've seen on this board before (a restarted host
         // has no bootstrap of its own; a reconnecting joiner may need more
         // than just the host).
@@ -763,7 +793,13 @@ impl MeshConn {
             .map_err(anyerr)?;
         let (sender, receiver) = topic.split();
         // Start the address producer before any bootstrap dials can resolve IP-only addresses.
-        let rendezvous = Rendezvous::spawn_for(endpoint.clone(), lookup.clone(), sender.clone(), board, &discovery);
+        // `relay_only` skips it entirely: the board record is published/resolved over
+        // pkarr relays or the BitTorrent DHT, neither of which `allowed_relays` constrains.
+        let rendezvous = if relay_only {
+            None
+        } else {
+            Rendezvous::spawn_for(endpoint.clone(), lookup.clone(), sender.clone(), board, &discovery)
+        };
         if !boot.is_empty() {
             sender.join_peers(boot).await.map_err(anyerr)?;
         }
@@ -783,6 +819,7 @@ impl MeshConn {
             rendezvous,
             lookup,
             relay_only,
+            allowed_relays,
         })
     }
 
@@ -795,6 +832,7 @@ impl MeshConn {
             peers: PeerBook::new(board.topic()),
             discovery: DiscoveryConfig::default(),
             relay_only: false,
+            allowed_relays: Vec::new(),
         })
         .await
     }
@@ -879,6 +917,7 @@ pub async fn join_and_run_with(
         peers: load_peer_book(dir, topic),
         discovery,
         relay_only: false,
+        allowed_relays: Vec::new(),
     })
     .await?;
     eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&board), host_id, conn.my_id);
@@ -1078,6 +1117,7 @@ pub async fn run(
         rendezvous,
         lookup,
         relay_only,
+        allowed_relays,
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
@@ -1369,7 +1409,7 @@ pub async fn run(
                     if let Some(r) = &rendezvous {
                         r.want_peers();
                     }
-                    seed_lookup(&lookup, &book, my_id_bytes, relay_only);
+                    seed_lookup(&lookup, &book, my_id_bytes, relay_only, &allowed_relays);
                     let targets: Vec<EndpointId> = rejoin_targets(bootstrap.map(|b| *b.as_bytes()), &book, my_id_bytes)
                         .iter().filter_map(|b| EndpointId::from_bytes(b).ok()).collect();
                     if !targets.is_empty() {
