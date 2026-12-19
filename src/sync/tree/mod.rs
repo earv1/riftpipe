@@ -228,7 +228,7 @@ impl TreePeer {
         self.view_only()
             || match path {
                 Some(p) => !self.mode.allows_outbound_path(p),
-                None => self.mode.is_strict_sink(),
+                None => !self.mode.has_outbound(),
             }
     }
     /// Current outbound sync mode.
@@ -247,9 +247,16 @@ impl TreePeer {
         self.syncer.local_wal_watermark(path)
     }
 
-    /// Record a direct `SyncMsg::Hello` from `peer` at `now_ms` for Layer 1 sync confirmation.
+    /// Record a direct (or cryptographically signed) `SyncMsg::Hello` from `peer` at `now_ms`
+    /// for Layer 1 sync confirmation.
     pub fn observe_direct_hello(&mut self, peer: [u8; 32], msg: &SyncMsg, now_ms: u64) -> bool {
         self.confirm.observe_hello(peer, msg, now_ms)
+    }
+
+    /// Record an unsigned admitted `SyncMsg::Hello` that arrived relayed through another peer
+    /// (multi-hop plumtree meshes).
+    pub fn observe_relayed_hello(&mut self, msg: &SyncMsg, now_ms: u64) -> bool {
+        self.confirm.observe_relayed_hello(msg, now_ms)
     }
 
     /// Project all observed direct-peer `Hello` digests against this peer's current local state.

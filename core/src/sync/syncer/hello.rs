@@ -54,8 +54,9 @@ impl Syncer {
     }
 
     /// [`Self::compare_hello`] under `mode`: `we_ahead` is only set for paths permitted by
-    /// `mode.allows_outbound_path`, while `they_ahead` still observes every path so a sink
-    /// never triggers anti-entropy churn on suppressed local edits yet still notices peer writes.
+    /// `mode.allows_outbound_path`, and `they_ahead` is only set for paths permitted by
+    /// `mode.allows_inbound_path`, so sinks and scoped peers avoid anti-entropy churn on
+    /// suppressed/out-of-scope paths while still noticing in-scope peer writes.
     pub fn compare_hello_in_mode(&self, msg: &SyncMsg, mode: &SyncMode) -> Option<HelloCmp> {
         self.compare_hello_excluding_in_mode(msg, |_| false, mode)
     }
@@ -83,12 +84,17 @@ impl Syncer {
                 if mode.allows_outbound_path(path) {
                     cmp.we_ahead = true;
                 }
-                let known = tomb.doc.as_ref().is_some_and(|d| {
-                    d.origin().is_some() && vv.iter().all(|(a, s)| d.knows(a, *s))
-                });
-                if !vv.is_empty() && !known {
-                    cmp.they_ahead = true;
+                if mode.allows_inbound_path(path) {
+                    let known = tomb.doc.as_ref().is_some_and(|d| {
+                        d.origin().is_some() && vv.iter().all(|(a, s)| d.knows(a, *s))
+                    });
+                    if !vv.is_empty() && !known {
+                        cmp.they_ahead = true;
+                    }
                 }
+                continue;
+            }
+            if !mode.allows_inbound_path(path) {
                 continue;
             }
             match self.docs.get(path) {
@@ -126,7 +132,12 @@ impl Syncer {
                     if mode.allows_outbound_path(path) {
                         cmp.we_ahead = true;
                     }
-                    cmp.they_ahead = true;
+                    if mode.allows_inbound_path(path) {
+                        cmp.they_ahead = true;
+                    }
+                    continue;
+                }
+                if !mode.allows_inbound_path(path) {
                     continue;
                 }
                 match self.records.get(path) {
@@ -145,10 +156,12 @@ impl Syncer {
                 if mode.allows_outbound_path(path) {
                     cmp.we_ahead = true;
                 }
-                cmp.they_ahead |= *v > tomb.t.version;
+                if mode.allows_inbound_path(path) {
+                    cmp.they_ahead |= *v > tomb.t.version;
+                }
                 continue;
             }
-            if self.lww.get(path).is_none_or(|(mine, _)| v > mine) {
+            if mode.allows_inbound_path(path) && self.lww.get(path).is_none_or(|(mine, _)| v > mine) {
                 cmp.they_ahead = true;
             }
         }
@@ -167,13 +180,17 @@ impl Syncer {
         // WAL, both sides: per-writer contiguous watermarks, plus a prefix hash per writer so
         // an equivocation (same ids, different frames) is not mistaken for agreement.
         for (path, vv) in their.iter().filter(|(p, _)| is_wal_path(p) && !excluded(p)) {
-            let theirs = wal_wm(vv);
-            let ours = self.wals.get(path).map(|r| r.watermarks()).unwrap_or_default();
-            if theirs.iter().any(|(w, s)| ours.get(w).is_none_or(|o| s > o)) {
-                cmp.they_ahead = true;
+            if mode.allows_inbound_path(path) {
+                let theirs = wal_wm(vv);
+                let ours = self.wals.get(path).map(|r| r.watermarks()).unwrap_or_default();
+                if theirs.iter().any(|(w, s)| ours.get(w).is_none_or(|o| s > o)) {
+                    cmp.they_ahead = true;
+                }
             }
             if self.wals.get(path).is_some_and(|r| !wal_equivocated(r, vv).is_empty()) {
-                cmp.they_ahead = true;
+                if mode.allows_inbound_path(path) {
+                    cmp.they_ahead = true;
+                }
                 if mode.allows_outbound_path(path) {
                     cmp.we_ahead = true;
                 }

@@ -151,16 +151,30 @@ impl OutboundAllowList {
     }
 }
 
-/// Outbound publication mode for a sync peer.
+/// Normalized relative-path allow-list used by [`SyncMode::Sink`] and [`SyncMode::Scoped`].
+pub type PathAllowList = OutboundAllowList;
+
+/// Local inbound/outbound replication policy for a sync peer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SyncMode {
-    /// Normal bidirectional sync: local edits and replies for all paths are published.
+    /// Normal bidirectional sync: receives all inbound paths and publishes local edits/replies
+    /// for all paths.
     #[default]
     ReadWrite,
     /// Read-only / sink peer: receives all inbound updates, but suppresses outbound data
     /// mutations, deletes, tombstones, and state replies except for paths matching the
     /// [`OutboundAllowList`].
     Sink(OutboundAllowList),
+    /// Scoped / hub-and-spoke peer: accepts inbound data only for paths matching `inbound`, and
+    /// publishes outbound data only for paths matching `outbound`.
+    ///
+    /// Example for an upstream metrics writer (node A) composing with a sink running
+    /// `SyncMode::sink_allowing(["checkpoints/"])`:
+    /// `SyncMode::scoped(["checkpoints/node-a.json"], ["metrics/node-a/"])`.
+    Scoped {
+        inbound: PathAllowList,
+        outbound: PathAllowList,
+    },
 }
 
 impl SyncMode {
@@ -184,6 +198,33 @@ impl SyncMode {
         Self::Sink(OutboundAllowList::new(patterns))
     }
 
+    /// Scoped peer with explicit `inbound` and `outbound` relative path allow-lists.
+    pub fn scoped<I1, S1, I2, S2>(inbound: I1, outbound: I2) -> Self
+    where
+        I1: IntoIterator<Item = S1>,
+        S1: AsRef<str>,
+        I2: IntoIterator<Item = S2>,
+        S2: AsRef<str>,
+    {
+        Self::Scoped {
+            inbound: PathAllowList::new(inbound),
+            outbound: PathAllowList::new(outbound),
+        }
+    }
+
+    /// Upstream-only writer peer: publishes only paths matching `outbound` and applies zero
+    /// inbound data mutations from other peers.
+    pub fn upstream_only<I, S>(outbound: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::Scoped {
+            inbound: PathAllowList::empty(),
+            outbound: PathAllowList::new(outbound),
+        }
+    }
+
     /// True when in [`Self::ReadWrite`] mode.
     pub fn is_read_write(&self) -> bool {
         matches!(self, Self::ReadWrite)
@@ -194,16 +235,49 @@ impl SyncMode {
         matches!(self, Self::Sink(_))
     }
 
+    /// True when in [`Self::Scoped`] mode.
+    pub fn is_scoped(&self) -> bool {
+        matches!(self, Self::Scoped { .. })
+    }
+
     /// True when in [`Self::Sink`] mode with an empty allow-list (zero outbound data paths).
     pub fn is_strict_sink(&self) -> bool {
         matches!(self, Self::Sink(allow) if allow.is_empty())
     }
 
-    /// The outbound allow-list when in [`Self::Sink`] mode, or `None` in [`Self::ReadWrite`].
+    /// True when this mode can publish at least one outbound path (false for strict sink or a
+    /// scoped peer with an empty outbound allow-list).
+    pub fn has_outbound(&self) -> bool {
+        match self {
+            Self::ReadWrite => true,
+            Self::Sink(allow) => !allow.is_empty(),
+            Self::Scoped { outbound, .. } => !outbound.is_empty(),
+        }
+    }
+
+    /// The outbound allow-list when restricted (`Sink` or `Scoped`), or `None` in [`Self::ReadWrite`].
     pub fn allow_list(&self) -> Option<&OutboundAllowList> {
         match self {
             Self::ReadWrite => None,
             Self::Sink(allow) => Some(allow),
+            Self::Scoped { outbound, .. } => Some(outbound),
+        }
+    }
+
+    /// The inbound allow-list when in [`Self::Scoped`] mode, or `None` when all inbound paths
+    /// are accepted (`ReadWrite` or `Sink`).
+    pub fn inbound_allow_list(&self) -> Option<&PathAllowList> {
+        match self {
+            Self::ReadWrite | Self::Sink(_) => None,
+            Self::Scoped { inbound, .. } => Some(inbound),
+        }
+    }
+
+    /// Whether inbound data mutations/deletes for `path` are accepted in this mode.
+    pub fn allows_inbound_path(&self, path: &str) -> bool {
+        match self {
+            Self::ReadWrite | Self::Sink(_) => true,
+            Self::Scoped { inbound, .. } => inbound.allows(path),
         }
     }
 
@@ -212,15 +286,39 @@ impl SyncMode {
         match self {
             Self::ReadWrite => true,
             Self::Sink(allow) => allow.allows(path),
+            Self::Scoped { outbound, .. } => outbound.allows(path),
+        }
+    }
+
+    /// Pure inbound filter over every [`SyncMsg`] variant.
+    ///
+    /// Non-data protocol messages (`Hello`, `Resync`, `Version`) always pass through so peers can
+    /// compare digests and answer allowed resyncs. Every data mutation, delete, tombstone, or
+    /// strategy advertisement is accepted when [`Self::allows_inbound_path`] permits its path.
+    pub fn filter_inbound(&self, msg: SyncMsg) -> Option<SyncMsg> {
+        if !self.is_scoped() {
+            return Some(msg);
+        }
+        match &msg {
+            SyncMsg::Hello { .. } | SyncMsg::Resync { .. } | SyncMsg::Version { .. } => Some(msg),
+            SyncMsg::TextDelta { path, .. }
+            | SyncMsg::Lww { path, .. }
+            | SyncMsg::StratAdvert { path, .. }
+            | SyncMsg::StratDelta { path, .. }
+            | SyncMsg::StratDelete { path, .. }
+            | SyncMsg::Delete { path, .. }
+            | SyncMsg::Restore { path, .. }
+            | SyncMsg::WalFrames { path, .. }
+            | SyncMsg::Record { path, .. } => self.allows_inbound_path(path).then_some(msg),
         }
     }
 
     /// Pure outbound filter over every [`SyncMsg`] variant.
     ///
     /// Non-data protocol / read-request messages (`Hello`, `Resync`, `Version`) are always
-    /// allowed so sinks can advertise what they already hold on disk and recover missing state.
+    /// allowed so peers can advertise state and recover missing files.
     /// Every data mutation, delete, tombstone, or strategy advertisement is allowed in
-    /// [`Self::ReadWrite`] and otherwise only when its path matches the sink's allow-list.
+    /// [`Self::ReadWrite`] and otherwise only when [`Self::allows_outbound_path`] permits it.
     pub fn filter_outbound(&self, msg: SyncMsg) -> Option<SyncMsg> {
         if self.is_read_write() {
             return Some(msg);
@@ -507,5 +605,67 @@ mod tests {
         );
         assert!(ans.iter().any(|(_, _, m)| matches!(m, MeshMsg::AuthComplete { .. })));
         assert!(ans.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
+    }
+
+    #[test]
+    fn scoped_mode_filters_inbound_and_outbound_independently_and_gates_hello() {
+        let mode = SyncMode::scoped(["checkpoints/node-a.json"], ["metrics/node-a/"]);
+        assert!(mode.is_scoped());
+        assert!(mode.has_outbound());
+        assert!(mode.allows_inbound_path("checkpoints/node-a.json"));
+        assert!(!mode.allows_inbound_path("checkpoints/node-b.json"));
+        assert!(!mode.allows_inbound_path("metrics/node-b/day.wal"));
+        assert!(mode.allows_outbound_path("metrics/node-a/day.wal"));
+        assert!(!mode.allows_outbound_path("metrics/node-b/day.wal"));
+        assert!(!mode.allows_outbound_path("checkpoints/node-a.json"));
+
+        let upstream = SyncMode::upstream_only(["metrics/node-a/"]);
+        assert!(upstream.is_scoped());
+        assert!(upstream.has_outbound());
+        assert!(!upstream.allows_inbound_path("checkpoints/node-a.json"));
+        assert!(upstream.allows_outbound_path("metrics/node-a/day.wal"));
+
+        // Inbound filter drops every data variant outside `inbound` while keeping Hello/Resync/Version.
+        for (name, msg) in all_sync_msg_variants("metrics/node-b/day.wal") {
+            let kept = mode.filter_inbound(msg).is_some();
+            let expected = matches!(name, "Hello" | "Resync" | "Version");
+            assert_eq!(kept, expected, "scoped filter_inbound mismatch for {name}");
+        }
+        for (name, msg) in all_sync_msg_variants("checkpoints/node-a.json") {
+            assert!(mode.filter_inbound(msg).is_some(), "inbound allow-listed {name} must pass");
+        }
+
+        // compare_hello_in_mode: peer B's WAL and checkpoint must NOT trigger `they_ahead` on A,
+        // while A's own checkpoint from the sink DOES trigger `they_ahead` on A.
+        let mut peer_a = Syncer::new("node-a");
+        let _ = peer_a.local_wal("metrics/node-a/day.wal", &["a0"]);
+
+        let mut peer_b = Syncer::new("node-b");
+        let _ = peer_b.local_wal("metrics/node-b/day.wal", &["b0"]);
+        let _ = peer_b.local_lww("checkpoints/node-b.json", b"{}".to_vec(), 10);
+
+        let cmp_b = peer_a.compare_hello_in_mode(&peer_b.hello(), &mode).unwrap();
+        assert!(!cmp_b.they_ahead, "node-a must ignore node-b's out-of-scope paths in Hello");
+        assert!(cmp_b.we_ahead, "node-a still sees its own outbound WAL ahead of peer_b");
+
+        let mut sink = Syncer::new("sink");
+        for m in peer_a.full_state() {
+            sink.receive(m);
+        }
+        for m in peer_b.full_state() {
+            sink.receive(m);
+        }
+        let _ = sink.local_lww("checkpoints/node-a.json", b"{\"seq\":0}".to_vec(), 20);
+        let cmp_sink_before = peer_a.compare_hello_in_mode(&sink.hello(), &mode).unwrap();
+        assert!(!cmp_sink_before.we_ahead, "sink already holds node-a's WAL");
+        assert!(cmp_sink_before.they_ahead, "node-a must notice its allow-listed inbound checkpoint");
+
+        for m in sink.full_state() {
+            if let Some(allowed) = mode.filter_inbound(m) {
+                peer_a.receive(allowed);
+            }
+        }
+        let cmp_sink_after = peer_a.compare_hello_in_mode(&sink.hello(), &mode).unwrap();
+        assert!(cmp_sink_after.consistent(), "node-a and sink must settle consistent with zero churn");
     }
 }

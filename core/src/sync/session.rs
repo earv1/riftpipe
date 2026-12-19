@@ -871,7 +871,7 @@ pub fn neighbor_up_catchup_in_mode(
             out.push((Scope::Swarm, None, signed));
         }
     }
-    if mode.is_strict_sink() {
+    if !mode.has_outbound() {
         return out;
     }
     for msg in syncer
