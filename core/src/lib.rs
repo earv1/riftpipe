@@ -23,3 +23,4 @@ pub mod security;
 pub mod sync;
 
 pub use file_types::text::EgWalkerText;
+pub use sync::{OutboundAllowList, SyncMode};

@@ -16,6 +16,7 @@ pub mod antientropy;
 pub mod board_meta;
 pub mod events;
 pub mod head;
+pub mod mode;
 pub mod outqueue;
 pub mod recovery;
 pub mod session;
@@ -31,6 +32,7 @@ mod wire;
 mod tests;
 
 pub(crate) use paths::deletable_path;
+pub use mode::{OutboundAllowList, SyncMode};
 pub use paths::{
     fingerprint, is_image_path, is_record_path, is_text_path, is_wal_path, record_name,
     DurableKind, DurablePath, Restored,
