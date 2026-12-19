@@ -466,8 +466,12 @@ impl TreePeer {
                     self.text.rescan_records = false;
                     for p in records.into_keys().filter(|p| valid_text_path(p) && !tried.contains(p)) {
                         if recovery::file_missing(&dir.join(&p)) {
-                            let startup = self.syncer.durable(&p).is_none();
-                            out.extend(self.retry_or_observe_text(dir, &p, startup));
+                            if self.mode.allows_outbound_path(&p) {
+                                let startup = self.syncer.durable(&p).is_none();
+                                out.extend(self.retry_or_observe_text(dir, &p, startup));
+                            } else {
+                                self.seed_text_readonly(dir, &p);
+                            }
                         }
                     }
                 }
@@ -585,7 +589,11 @@ impl TreePeer {
             if is_text_path(&rel) {
                 recs.remove(&rel);
                 if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
-                    self.seed_text(dir, &rel, &mut journal);
+                    if self.mode.allows_outbound_path(&rel) {
+                        self.seed_text(dir, &rel, &mut journal);
+                    } else {
+                        self.seed_text_readonly(dir, &rel);
+                    }
                 }
                 continue;
             }
@@ -594,21 +602,35 @@ impl TreePeer {
                 if recs.remove(&rel).is_some() {
                     let _ = std::fs::remove_file(record_path(&records, &rel));
                 }
-                let _ = self.local_changes_for_rel(&p, dir, rel);
+                if self.mode.allows_outbound_path(&rel) {
+                    let _ = self.local_changes_for_rel(&p, dir, rel);
+                } else if let Ok(bytes) = std::fs::read(&p) {
+                    let hash = *blake3::hash(&bytes).as_bytes();
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        self.syncer.wal_seed_frames(&rel, &text);
+                    }
+                    self.seen.insert(rel, hash);
+                }
                 continue;
             }
             let Ok(bytes) = std::fs::read(&p) else { continue };
             let hash = *blake3::hash(&bytes).as_bytes();
-            match recs.remove(&rel).map(|r| self.syncer.restore(r, Some(&bytes), now)) {
-                Some(Restored::Clean) => {
+            if self.mode.allows_outbound_path(&rel) {
+                match recs.remove(&rel).map(|r| self.syncer.restore(r, Some(&bytes), now)) {
+                    Some(Restored::Clean) => {
+                        self.seen.insert(rel, hash);
+                    }
+                    Some(Restored::Changed(_)) | Some(Restored::Deleted(_)) => {
+                        self.seen.insert(rel.clone(), hash);
+                        self.save_record(dir, &rel);
+                    }
+                    Some(Restored::Unusable) | None => {
+                        let _ = self.local_change(&p, dir);
+                    }
+                }
+            } else if let Some(rec) = recs.remove(&rel) {
+                if self.syncer.restore_readonly(rec, Some(&bytes)) {
                     self.seen.insert(rel, hash);
-                }
-                Some(Restored::Changed(_)) | Some(Restored::Deleted(_)) => {
-                    self.seen.insert(rel.clone(), hash);
-                    self.save_record(dir, &rel);
-                }
-                Some(Restored::Unusable) | None => {
-                    let _ = self.local_change(&p, dir);
                 }
             }
         }
@@ -623,7 +645,11 @@ impl TreePeer {
             }
             if is_text_path(&rel) {
                 if text_available && valid_text_path(&rel) && !reserved.contains(&rel) {
-                    self.seed_text(dir, &rel, &mut journal);
+                    if self.mode.allows_outbound_path(&rel) {
+                        self.seed_text(dir, &rel, &mut journal);
+                    } else {
+                        self.seed_text_readonly(dir, &rel);
+                    }
                 }
                 continue;
             }
@@ -634,16 +660,20 @@ impl TreePeer {
             if dir.join(&rel).exists() {
                 continue; // on disk but unreadable: not a delete — keep the record
             }
-            match self.syncer.restore(rec, None, now) {
-                Restored::Deleted(_) => {
-                    eprintln!("[tree] {rel}: deleted while offline — the delete will sync");
-                    self.save_record(dir, &rel);
+            if self.mode.allows_outbound_path(&rel) {
+                match self.syncer.restore(rec, None, now) {
+                    Restored::Deleted(_) => {
+                        eprintln!("[tree] {rel}: deleted while offline — the delete will sync");
+                        self.save_record(dir, &rel);
+                    }
+                    Restored::Changed(_) => self.save_record(dir, &rel),
+                    Restored::Clean => {} // a tombstone record: still deleted
+                    Restored::Unusable => {
+                        let _ = std::fs::remove_file(record_path(&records, &rel));
+                    }
                 }
-                Restored::Changed(_) => self.save_record(dir, &rel),
-                Restored::Clean => {} // a tombstone record: still deleted
-                Restored::Unusable => {
-                    let _ = std::fs::remove_file(record_path(&records, &rel));
-                }
+            } else {
+                let _ = self.syncer.restore_readonly(rec, None);
             }
         }
     }

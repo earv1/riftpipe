@@ -438,6 +438,35 @@ impl Syncer {
         WalObserved { msg, rewrite: out != text, text: out, rejected, junk: parsed.junk }
     }
 
+    /// Load only already-framed remote entries from a `.wal` file on disk without framing raw
+    /// lines or rewriting the file. Used when seeding non-allow-listed `.wal` paths on a sink
+    /// peer so previously-synced remote watermarks survive restart while local-only unframed
+    /// writes (or self-authored frames) are never ingested or advertised in `Hello`.
+    pub fn wal_seed_frames(&mut self, path: &str, text: &str) -> bool {
+        if !is_wal_path(path) || !deletable_path(path) {
+            return false;
+        }
+        let self_writer = self.wal_writer();
+        let parsed = crate::file_types::wal::parse_lines(text);
+        let mut added = false;
+        let r = self.wals.entry(path.to_string()).or_default();
+        for f in parsed.frames {
+            if f.writer != self_writer
+                && crate::file_types::wal::valid_frame(&f)
+                && !r.contains(&f.id())
+                && r.add(f)
+            {
+                added = true;
+            }
+        }
+        if r.is_empty() {
+            self.wals.remove(path);
+        }
+        if added {
+            self.generation += 1;
+        }
+        added
+    }
     /// The `.wal` file text for `path` — every linearizable frame in agreed order — or `None`
     /// if we hold no frames for it.
     pub fn wal_text(&self, path: &str) -> Option<String> {
