@@ -65,7 +65,11 @@ use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
 use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
-pub use riftpipe_core::sync::{OutboundAllowList, SyncMode};
+pub use riftpipe_core::sync::{
+    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathConfirm, PeerSyncConfirm,
+    SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+};
+pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
 use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
@@ -892,6 +896,19 @@ pub struct RunOpts {
     /// session persists the peer book, flushes queued outbound messages up to `SHUTDOWN_FLUSH`,
     /// and returns `Ok(())`.
     pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Optional reactive watch channel updated whenever Layer 1 sync confirmation changes
+    /// (on direct `Hello` receipt from a neighbor or when local state advances).
+    pub confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
+}
+
+/// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
+/// Pass the sender to [`RunOpts::with_confirm`] and observe or `wait_for(...)` on the receiver.
+pub fn confirm_channel(
+) -> (
+    tokio::sync::watch::Sender<SyncConfirmSnapshot>,
+    tokio::sync::watch::Receiver<SyncConfirmSnapshot>,
+) {
+    tokio::sync::watch::channel(SyncConfirmSnapshot::default())
 }
 
 impl RunOpts {
@@ -935,6 +952,12 @@ impl RunOpts {
     /// Attach a programmatic shutdown signal.
     pub fn with_shutdown(mut self, shutdown: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Attach a Layer 1 sync-confirmation watch sender (see [`confirm_channel`]).
+    pub fn with_confirm(mut self, tx: tokio::sync::watch::Sender<SyncConfirmSnapshot>) -> Self {
+        self.confirm_tx = Some(tx);
         self
     }
 }
@@ -1246,20 +1269,48 @@ pub async fn run(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    run_inner(conn, dir, peer, Some(rx), poll, None, None).await
+    run_inner(conn, dir, peer, Some(rx), poll, None, None, None).await
 }
 
 /// Drive an already-joined [`MeshConn`] over `dir` using [`RunOpts`] (outbound [`SyncMode`],
-/// optional watcher/polling, and optional programmatic shutdown).
+/// optional watcher/polling, optional Layer 1 sync-confirmation watch, and programmatic shutdown).
 pub async fn run_with(
     conn: MeshConn,
     dir: &Path,
     peer: &mut TreePeer,
     mut opts: RunOpts,
 ) -> Result<()> {
-    run_inner(conn, dir, peer, opts.watch_rx.as_mut(), opts.poll, Some(opts.mode), opts.shutdown).await
+    run_inner(
+        conn,
+        dir,
+        peer,
+        opts.watch_rx.as_mut(),
+        opts.poll,
+        Some(opts.mode),
+        opts.shutdown,
+        opts.confirm_tx,
+    )
+    .await
 }
 
+fn publish_confirm(
+    confirm_tx: &Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
+    peer: &TreePeer,
+) {
+    if let Some(tx) = confirm_tx {
+        let next = peer.confirm_snapshot();
+        tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     conn: MeshConn,
     dir: &Path,
@@ -1268,6 +1319,7 @@ async fn run_inner(
     mut poll: bool,
     mode: Option<SyncMode>,
     shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1337,6 +1389,7 @@ async fn run_inner(
     // NeighborUp, or the full_state() catch-up broadcasts an empty tree
     // (the browser host primes OPFS the same way).
     peer.seed(dir);
+    publish_confirm(&confirm_tx, peer);
     // A restricted founder mints epoch 1 here. The announces stay in the book
     // and reach peers through the `NeighborUp` catch-up.
     let _ = peer.startup();
@@ -1462,8 +1515,10 @@ async fn run_inner(
                         batch.insert(p);
                     }
                 }
+                let mut mutated = false;
                 for p in batch {
                     for msg in peer.watch_event(&p, dir) {
+                        mutated = true;
                         // A queued, unsent LWW update for this path is
                         // superseded by this one (`coalesce_key`).
                         let key = coalesce_key(&msg);
@@ -1474,29 +1529,41 @@ async fn run_inner(
                         }
                     }
                 }
+                if mutated {
+                    publish_confirm(&confirm_tx, peer);
+                }
             }
             // Fallback poll: rescan for files whose content drifted from `seen`.
             _ = rescan.tick(), if poll && !strict_sink => {
                 let mut files = Vec::new();
                 scan_files(dir, &mut files);
+                let mut mutated = false;
                 for p in files {
                     for msg in peer.local_changes(&p, dir) {
+                        mutated = true;
                         let key = coalesce_key(&msg);
                         if let Some(mm) = peer.sign_local(msg) {
                             out.push(Scope::Swarm, key, &mm);
                         }
                     }
                 }
+                if mutated {
+                    publish_confirm(&confirm_tx, peer);
+                }
             }
             // Local deletes (a path missing on two consecutive checks), and with a watcher the
             // rare full rescan. Disabled in strict sink mode.
             _ = delete_tick.tick(), if !strict_sink => {
                 let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
+                let mutated = !msgs.is_empty();
                 for msg in msgs {
                     let key = coalesce_key(&msg);
                     if let Some(mm) = peer.sign_local(msg) {
                         out.push(Scope::Swarm, key, &mm);
                     }
+                }
+                if mutated {
+                    publish_confirm(&confirm_tx, peer);
                 }
             }
             // Grace expiry for announcement-less (pre-versioning) peers.
@@ -1669,6 +1736,7 @@ async fn run_inner(
                                         msg,
                                         MeshMsg::Trust(_) | MeshMsg::Request(_) | MeshMsg::Epoch(_)
                                     );
+                                    let gen_before = peer.generation();
                                     let ob = peer.authorize_and_apply(msg, dir);
                                     if auth_msg {
                                         sync_state(peer, dir, &mut last_state);
@@ -1678,12 +1746,24 @@ async fn run_inner(
                                     if peer.founder().is_some() {
                                         active_delegation = None;
                                     }
-                                    if let (Some(cmp), true) = (ob.hello, direct) {
-                                        let _ = session.handle(MeshInput::HelloObserved {
-                                            from,
-                                            cmp,
-                                            now_ms: clock_ms(),
-                                        });
+                                    let mut confirm_dirty = peer.generation() != gen_before;
+                                    if direct {
+                                        let now = clock_ms();
+                                        if let Some(hello_msg) = &ob.hello_msg {
+                                            if peer.observe_direct_hello(from, hello_msg, now) {
+                                                confirm_dirty = true;
+                                            }
+                                        }
+                                        if let Some(cmp) = ob.hello {
+                                            let _ = session.handle(MeshInput::HelloObserved {
+                                                from,
+                                                cmp,
+                                                now_ms: now,
+                                            });
+                                        }
+                                    }
+                                    if confirm_dirty {
+                                        publish_confirm(&confirm_tx, peer);
                                     }
                                     for (key, r) in ob.keyed_swarm() {
                                         out.push(Scope::Swarm, key, &r);

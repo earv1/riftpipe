@@ -21,6 +21,13 @@ impl TreePeer {
     fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>) -> Outbound {
         let Some(inner) = self.publishable(inner) else { return Outbound::default() };
         let view_only = self.view_only();
+        let hello_msg = match &inner {
+            SyncMsg::Hello { versions, lww_versions } => Some(SyncMsg::Hello {
+                versions: versions.clone(),
+                lww_versions: lww_versions.clone(),
+            }),
+            _ => None,
+        };
         let hello = self.syncer.compare_hello_in_mode(&inner, &self.mode).and_then(|c| c.from_reader(view_only));
         let replies = match &inner {
             SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
@@ -33,17 +40,21 @@ impl TreePeer {
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
-        Outbound { swarm, swarm_keys, hello, author }
+        Outbound { swarm, swarm_keys, hello, hello_msg, author }
     }
 
     /// Apply + persist one admitted content message; replies wrapped for the wire.
     fn apply_admitted(&mut self, inner: SyncMsg, dir: &Path) -> Outbound {
-        let hello = match &inner {
-            SyncMsg::Hello { versions, lww_versions } => self
-                .publishable(SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() })
-                .and_then(|m| self.syncer.compare_hello_in_mode(&m, &self.mode)),
+        let hello_msg = match &inner {
+            SyncMsg::Hello { versions, lww_versions } => self.publishable(SyncMsg::Hello {
+                versions: versions.clone(),
+                lww_versions: lww_versions.clone(),
+            }),
             _ => None,
         };
+        let hello = hello_msg
+            .as_ref()
+            .and_then(|m| self.syncer.compare_hello_in_mode(m, &self.mode));
         let (swarm_keys, swarm) = self
             .apply_and_persist(inner, dir)
             .into_iter()
@@ -52,7 +63,7 @@ impl TreePeer {
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
-        Outbound { swarm, swarm_keys, hello, author: None }
+        Outbound { swarm, swarm_keys, hello, hello_msg, author: None }
     }
 
     /// Execute pure [`AuthEffects`] produced by [`AuthSession`]: emit notices,
@@ -74,6 +85,9 @@ impl TreePeer {
                 if ob.hello.is_some() {
                     out.hello = ob.hello;
                 }
+                if ob.hello_msg.is_some() {
+                    out.hello_msg = ob.hello_msg;
+                }
                 out.author = author;
             }
             for (inner, author) in effects.read_only_sync {
@@ -82,6 +96,9 @@ impl TreePeer {
                 out.swarm_keys.extend(ob.swarm_keys);
                 if ob.hello.is_some() {
                     out.hello = ob.hello;
+                }
+                if ob.hello_msg.is_some() {
+                    out.hello_msg = ob.hello_msg;
                 }
                 out.author = ob.author;
             }

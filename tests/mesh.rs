@@ -2752,3 +2752,304 @@ async fn run_opts_programmatic_shutdown_returns_ok_and_persists_peer_book() {
         std::fs::remove_dir_all(d).ok();
     }
 }
+
+/// R2 Layer 1: per-peer / per-path `Hello` sync confirmation advances only after a strict sink
+/// receives WAL frames and `events/` JSONL updates, immediately flips `caught_up` to `false` on
+/// new local appends while the sink is offline (keeping the confirmed watermark monotonic), and
+/// advances again once the sink reconnects and catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layer1_sync_confirmation_advances_only_after_sink_receives_frames() {
+    use riftpipe::sync::mesh::{confirm_channel, join_and_run_with_opts, run_with, RunOpts};
+
+    let dw = dir("r2-l1-writer");
+    let ds = dir("r2-l1-sink");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("writer host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    std::fs::create_dir_all(dw.join("metrics/node-a")).unwrap();
+    std::fs::create_dir_all(dw.join("events")).unwrap();
+    let wal_rel = "metrics/node-a/2026-12-19.wal";
+    let ev_rel = "events/node-a.jsonl";
+    std::fs::write(dw.join(wal_rel), "{\"seq\":0}\n{\"seq\":1}\n").unwrap();
+    std::fs::write(dw.join(ev_rel), "{\"ts\":1,\"kind\":\"boot\"}\n").unwrap();
+
+    let (tx_w, rx_w) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (confirm_tx, mut confirm_rx) = confirm_channel();
+    let (stop_w_tx, stop_w_rx) = tokio::sync::oneshot::channel();
+
+    let dw_task = dw.clone();
+    let w_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(
+            host,
+            &dw_task,
+            &mut peer,
+            RunOpts::new()
+                .with_watch(rx_w)
+                .with_confirm(confirm_tx)
+                .with_shutdown(stop_w_rx),
+        )
+        .await
+    });
+
+    // Wait for initial seed snapshot: no peer has connected, so nothing is confirmed yet.
+    tokio::time::timeout(BUDGET, confirm_rx.wait_for(|s| !s.local_wal_writer.is_empty()))
+        .await
+        .expect("initial confirm snapshot timed out")
+        .expect("confirm channel closed");
+    {
+        let snap = confirm_rx.borrow();
+        assert_eq!(snap.max_local_wal_confirmed_seq(wal_rel), None);
+        assert!(!snap.is_path_synced_to_any(wal_rel));
+        assert!(!snap.is_path_synced_to_any(ev_rel));
+        assert!(!snap.is_all_synced_to_any());
+    }
+
+    // Connect a strict sink and wait for Layer 1 confirmation of frames 0..=1 and events/.
+    let (stop_s1_tx, stop_s1_rx) = tokio::sync::oneshot::channel();
+    let (ds_task, addr1) = (ds.clone(), host_addr.clone());
+    let s1_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr1,
+            DiscoveryConfig::default(),
+            &ds_task,
+            &mut peer,
+            RunOpts::sink().with_shutdown(stop_s1_rx),
+        )
+        .await
+    });
+
+    tokio::time::timeout(
+        BUDGET,
+        confirm_rx.wait_for(|s| {
+            s.is_local_wal_synced_to_any(wal_rel, 1)
+                && s.is_path_synced_to_any(ev_rel)
+                && s.is_all_synced_to_any()
+        }),
+    )
+    .await
+    .expect("Layer 1 confirmation never reached seq=1")
+    .expect("confirm channel closed");
+    assert_eq!(confirm_rx.borrow().max_local_wal_confirmed_seq(wal_rel), Some(1));
+    assert_eq!(wal_payloads(&ds.join(wal_rel)), vec!["{\"seq\":0}", "{\"seq\":1}"]);
+
+    // Shut the sink down cleanly (simulating sink going offline), then append seq=2 locally.
+    let _ = stop_s1_tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), s1_task)
+        .await
+        .expect("sink1 shutdown timed out")
+        .expect("sink1 panicked")
+        .expect("sink1 error");
+
+    append_wal_line(&dw.join(wal_rel), "{\"seq\":2}");
+    tx_w.send(dw.join(wal_rel)).unwrap();
+
+    // Writer's snapshot must immediately drop `is_path_synced_to_any` to false while keeping
+    // the monotonic confirmed watermark at Some(1).
+    tokio::time::timeout(
+        BUDGET,
+        confirm_rx.wait_for(|s| {
+            !s.is_path_synced_to_any(wal_rel) && !s.is_all_synced_to_any()
+        }),
+    )
+    .await
+    .expect("confirm snapshot did not reflect new unconfirmed local frame")
+    .expect("confirm channel closed");
+    {
+        let snap = confirm_rx.borrow();
+        assert_eq!(snap.max_local_wal_confirmed_seq(wal_rel), Some(1));
+        assert!(snap.is_local_wal_synced_to_any(wal_rel, 1));
+        assert!(!snap.is_local_wal_synced_to_any(wal_rel, 2));
+    }
+
+    // Bring the strict sink back online in the same dir: Layer 1 must advance to seq=2.
+    let (stop_s2_tx, stop_s2_rx) = tokio::sync::oneshot::channel();
+    let (ds_task2, addr2) = (ds.clone(), host_addr.clone());
+    let s2_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr2,
+            DiscoveryConfig::default(),
+            &ds_task2,
+            &mut peer,
+            RunOpts::sink().with_shutdown(stop_s2_rx),
+        )
+        .await
+    });
+
+    tokio::time::timeout(
+        BUDGET,
+        confirm_rx.wait_for(|s| {
+            s.is_local_wal_synced_to_any(wal_rel, 2) && s.is_all_synced_to_any()
+        }),
+    )
+    .await
+    .expect("Layer 1 confirmation never advanced to seq=2 after sink reconnect")
+    .expect("confirm channel closed");
+    assert_eq!(
+        wal_payloads(&ds.join(wal_rel)),
+        vec!["{\"seq\":0}", "{\"seq\":1}", "{\"seq\":2}"]
+    );
+
+    let _ = stop_s2_tx.send(());
+    let _ = stop_w_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), s2_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), w_task).await;
+
+    for d in [&dw, &ds] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// R2 Layer 2 + R3 allow-list: a sink peer publishes a Kafka-style `ConsumerCheckpoint` under
+/// `checkpoints/` only after downstream commit. The writer holds segments while uncommitted
+/// (even if Layer 1 confirmed disk arrival), GCs only past the committed offset, and respects
+/// replay/seek generation resets without mesh loops or disallowed sink leaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layer2_consumer_checkpoint_gates_writer_gc_across_offline_sink_and_replay() {
+    use riftpipe::sync::mesh::{
+        confirm_channel, join_and_run_with_opts, read_checkpoint, run_with, write_checkpoint,
+        CommittedOffset, ConsumerCheckpoint, RunOpts,
+    };
+
+    let dw = dir("r2-l2-writer");
+    let ds = dir("r2-l2-sink");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("writer host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    let seg_old = "metrics/node-a/2026-12-18.wal";
+    let seg_cur = "metrics/node-a/2026-12-19.wal";
+    let ckpt_rel = "checkpoints/node-a.json";
+
+    std::fs::create_dir_all(dw.join("metrics/node-a")).unwrap();
+    std::fs::write(dw.join(seg_old), "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n").unwrap();
+    std::fs::write(dw.join(seg_cur), "{\"n\":0}\n{\"n\":1}\n").unwrap();
+
+    let (tx_w, rx_w) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_s, rx_s) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (confirm_tx, mut confirm_rx) = confirm_channel();
+    let (stop_w_tx, stop_w_rx) = tokio::sync::oneshot::channel();
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+
+    let dw_task = dw.clone();
+    let w_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(
+            host,
+            &dw_task,
+            &mut peer,
+            RunOpts::new()
+                .with_watch(rx_w)
+                .with_confirm(confirm_tx)
+                .with_shutdown(stop_w_rx),
+        )
+        .await
+    });
+
+    let (ds_task, addr) = (ds.clone(), host_addr.clone());
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr,
+            DiscoveryConfig::default(),
+            &ds_task,
+            &mut peer,
+            RunOpts::sink_allowing(["checkpoints/"])
+                .with_watch(rx_s)
+                .with_shutdown(stop_s_rx),
+        )
+        .await
+    });
+
+    // Wait until Layer 1 confirms both segments reached the sink's disk.
+    tokio::time::timeout(
+        BUDGET,
+        confirm_rx.wait_for(|s| {
+            s.is_local_wal_synced_to_any(seg_old, 2) && s.is_local_wal_synced_to_any(seg_cur, 1)
+        }),
+    )
+    .await
+    .expect("Layer 1 did not confirm both WAL segments")
+    .expect("confirm channel closed");
+
+    // Layer 1 alone must NOT authorize GC before the consumer commits Layer 2.
+    assert!(
+        read_checkpoint(&dw, ckpt_rel).unwrap().is_none(),
+        "no consumer checkpoint should exist before downstream commit"
+    );
+
+    // Sink commits ONLY the older segment (2026-12-18.wal up to seq=2) after downstream DB commit.
+    let mut ckpt = ConsumerCheckpoint::new("hal-aggregator", 1_000);
+    let old_bytes = std::fs::metadata(ds.join(seg_old)).unwrap().len();
+    assert!(ckpt.advance(seg_old, CommittedOffset::wal_seq(2, 1_000).with_byte_offset(old_bytes), 1_000));
+    let written = write_checkpoint(&ds, ckpt_rel, &ckpt).expect("write checkpoint");
+    tx_s.send(written).unwrap();
+
+    // Non-allow-listed local write on sink must still be suppressed.
+    std::fs::write(ds.join("metrics/node-a/sink-junk.json"), "{}").unwrap();
+    tx_s.send(ds.join("metrics/node-a/sink-junk.json")).unwrap();
+
+    // Wait for the checkpoint to sync back to the writer.
+    wait_for(&[dw.join(ckpt_rel)], "writer receives consumer checkpoint").await;
+    let writer_ckpt = read_checkpoint(&dw, ckpt_rel)
+        .expect("decode writer checkpoint")
+        .expect("checkpoint present on writer");
+    let snap = confirm_rx.borrow().clone();
+    assert!(
+        writer_ckpt.can_gc_segment(seg_old, Some(2), Some(old_bytes), snap.is_local_wal_synced_to_any(seg_old, 2)),
+        "old segment confirmed by both Layer 1 and Layer 2 must be eligible for GC"
+    );
+    assert!(
+        !writer_ckpt.can_gc_segment(seg_cur, Some(1), None, snap.is_local_wal_synced_to_any(seg_cur, 1)),
+        "uncommitted current segment must NOT be eligible for GC even when Layer 1 is confirmed"
+    );
+
+    // Explicit replay/seek reset on the sink bumps generation and syncs cleanly to writer.
+    ckpt.seek(seg_old, CommittedOffset::wal_seq(0, 2_000).with_byte_offset(0), 2_000);
+    let written2 = write_checkpoint(&ds, ckpt_rel, &ckpt).expect("write seek checkpoint");
+    tx_s.send(written2).unwrap();
+
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            if let Ok(Some(c)) = read_checkpoint(&dw, ckpt_rel) {
+                if c.get(seg_old).is_some_and(|o| o.generation == 1) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("writer never received seeked checkpoint generation=1");
+
+    let replayed = read_checkpoint(&dw, ckpt_rel).unwrap().unwrap();
+    assert!(
+        !replayed.can_gc_segment(seg_old, Some(2), None, true),
+        "seeked checkpoint must block GC past the seek target"
+    );
+    assert!(
+        !dw.join("metrics/node-a/sink-junk.json").exists(),
+        "non-allow-listed file on sink leaked to writer"
+    );
+
+    // Keep tx_w alive until shutdown.
+    drop(tx_w);
+    let _ = stop_s_tx.send(());
+    let _ = stop_w_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), s_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), w_task).await;
+
+    for d in [&dw, &ds] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
