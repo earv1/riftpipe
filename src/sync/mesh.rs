@@ -66,8 +66,8 @@ use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
 pub use riftpipe_core::sync::{
-    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathConfirm, PeerSyncConfirm,
-    SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
+    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
 };
 pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
 use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
@@ -887,10 +887,10 @@ pub struct RunOpts {
     /// scanning (for example in strict sink mode, or when polling is used instead).
     pub watch_rx: Option<UnboundedReceiver<PathBuf>>,
     /// Fallback periodic directory rescan for local edits when no filesystem watcher is active.
-    /// Ignored in strict sink mode ([`SyncMode::is_strict_sink`]).
+    /// Ignored when `!mode.has_outbound()` (for example in strict sink mode).
     pub poll: bool,
-    /// Outbound publication mode (`ReadWrite` by default; [`SyncMode::sink`] or
-    /// [`SyncMode::sink_allowing`] for read-only / allow-listed sink peers).
+    /// Local inbound/outbound replication policy (`ReadWrite` by default; [`SyncMode::sink`],
+    /// [`SyncMode::sink_allowing`], [`SyncMode::scoped`], or [`SyncMode::upstream_only`]).
     pub mode: SyncMode,
     /// Optional programmatic shutdown trigger. When resolved (sent or sender dropped), the
     /// session persists the peer book, flushes queued outbound messages up to `SHUTDOWN_FLUSH`,
@@ -929,6 +929,27 @@ impl RunOpts {
         S: AsRef<str>,
     {
         Self { mode: SyncMode::sink_allowing(patterns), ..Self::default() }
+    }
+
+    /// Scoped hub-and-spoke options with explicit `inbound` and `outbound` relative path
+    /// allow-lists (e.g. `inbound: ["checkpoints/node-a.json"]`, `outbound: ["metrics/node-a/"]`).
+    pub fn scoped<I1, S1, I2, S2>(inbound: I1, outbound: I2) -> Self
+    where
+        I1: IntoIterator<Item = S1>,
+        S1: AsRef<str>,
+        I2: IntoIterator<Item = S2>,
+        S2: AsRef<str>,
+    {
+        Self { mode: SyncMode::scoped(inbound, outbound), ..Self::default() }
+    }
+
+    /// Upstream-only writer options: publishes only `outbound` paths and accepts zero inbound data.
+    pub fn upstream_only<I, S>(outbound: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self { mode: SyncMode::upstream_only(outbound), ..Self::default() }
     }
 
     /// Attach a filesystem watcher channel (`tree::watch`).
@@ -1349,10 +1370,10 @@ async fn run_inner(
     if let Some(mode) = mode {
         peer.set_sync_mode(mode);
     }
-    let strict_sink = peer.sync_mode().is_strict_sink();
+    let strict_sink = !peer.sync_mode().has_outbound();
     if strict_sink {
-        // Strict sink emits zero outbound local mutations: ignore watcher events, disable
-        // fallback rescan polling, and skip delete/periodic local scanning.
+        // Strict sink / zero-outbound peer emits no outbound local mutations: ignore watcher
+        // events, disable fallback rescan polling, and skip delete/periodic local scanning.
         watch_rx = None;
         poll = false;
     }
@@ -1745,13 +1766,20 @@ async fn run_inner(
                                         active_delegation = None;
                                     }
                                     let mut confirm_dirty = peer.generation() != gen_before;
-                                    if direct {
-                                        let now = clock_ms();
-                                        if let Some(hello_msg) = &ob.hello_msg {
-                                            if peer.observe_direct_hello(from, hello_msg, now) {
-                                                confirm_dirty = true;
-                                            }
+                                    let now = clock_ms();
+                                    if let Some(hello_msg) = &ob.hello_msg {
+                                        let observed = if direct {
+                                            peer.observe_direct_hello(from, hello_msg, now)
+                                        } else if let Some(author) = ob.author {
+                                            peer.observe_direct_hello(author, hello_msg, now)
+                                        } else {
+                                            peer.observe_relayed_hello(hello_msg, now)
+                                        };
+                                        if observed {
+                                            confirm_dirty = true;
                                         }
+                                    }
+                                    if direct {
                                         if let Some(cmp) = ob.hello {
                                             let _ = session.handle(MeshInput::HelloObserved {
                                                 from,

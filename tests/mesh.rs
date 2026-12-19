@@ -3053,3 +3053,251 @@ async fn layer2_consumer_checkpoint_gates_writer_gc_across_offline_sink_and_repl
         std::fs::remove_dir_all(d).ok();
     }
 }
+
+/// R1 baseline: in default `ReadWrite` full-mesh mode, 3 peers (writer A, writer B, sink)
+/// cross-replicate each other's WAL files so writer B receives `metrics/a/day.wal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_peer_default_mesh_cross_replicates_between_writers() {
+    use riftpipe::sync::mesh::{join_and_run_with_opts, run_with, RunOpts};
+
+    let ds = dir("r1-default-sink");
+    let da = dir("r1-default-writer-a");
+    let db = dir("r1-default-writer-b");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("sink host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    std::fs::create_dir_all(da.join("metrics/a")).unwrap();
+    std::fs::write(da.join("metrics/a/day.wal"), "{\"from\":\"a\"}\n").unwrap();
+
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+    let (stop_a_tx, stop_a_rx) = tokio::sync::oneshot::channel();
+    let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel();
+
+    let ds_task = ds.clone();
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(host, &ds_task, &mut peer, RunOpts::sink().with_shutdown(stop_s_rx)).await
+    });
+
+    let (da_task, addr_a) = (da.clone(), host_addr.clone());
+    let a_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr_a,
+            DiscoveryConfig::default(),
+            &da_task,
+            &mut peer,
+            RunOpts::new().with_shutdown(stop_a_rx),
+        )
+        .await
+    });
+
+    let (db_task, addr_b) = (db.clone(), host_addr.clone());
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr_b,
+            DiscoveryConfig::default(),
+            &db_task,
+            &mut peer,
+            RunOpts::new().with_shutdown(stop_b_rx),
+        )
+        .await
+    });
+
+    wait_for(
+        &[ds.join("metrics/a/day.wal"), db.join("metrics/a/day.wal")],
+        "default full-mesh cross-replicates writer A's WAL to both sink and writer B",
+    )
+    .await;
+    assert_eq!(wal_payloads(&ds.join("metrics/a/day.wal")), vec!["{\"from\":\"a\"}"]);
+    assert_eq!(wal_payloads(&db.join("metrics/a/day.wal")), vec!["{\"from\":\"a\"}"]);
+
+    let _ = stop_a_tx.send(());
+    let _ = stop_b_tx.send(());
+    let _ = stop_s_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), a_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), b_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), s_task).await;
+
+    for d in [&ds, &da, &db] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// R1 scoped hub-and-spoke: writer A (`scoped(["checkpoints/a.json"], ["metrics/a/"])`) and
+/// writer B (`scoped(["checkpoints/b.json"], ["metrics/b/"])`) sync to a sink
+/// (`sink_allowing(["checkpoints/"])`). Proves:
+/// 1. Writer B's disk NEVER contains `metrics/a/*.wal` or `checkpoints/a.json` (and vice versa).
+/// 2. Sink receives BOTH A's and B's WALs.
+/// 3. Each writer receives ONLY its own checkpoint from the sink.
+/// 4. Writer A and the sink still converge after A goes offline, appends new frames, and reconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_peer_scoped_upstream_writers_isolate_wals_and_converge_with_sink() {
+    use riftpipe::sync::mesh::{
+        confirm_channel, join_and_run_with_opts, read_checkpoint, run_with, write_checkpoint,
+        CommittedOffset, ConsumerCheckpoint, RunOpts,
+    };
+
+    let ds = dir("r1-scoped-sink");
+    let da = dir("r1-scoped-writer-a");
+    let db = dir("r1-scoped-writer-b");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("sink host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    std::fs::create_dir_all(da.join("metrics/a")).unwrap();
+    std::fs::create_dir_all(db.join("metrics/b")).unwrap();
+    std::fs::write(da.join("metrics/a/day.wal"), "{\"from\":\"a\",\"seq\":0}\n").unwrap();
+    std::fs::write(db.join("metrics/b/day.wal"), "{\"from\":\"b\",\"seq\":0}\n").unwrap();
+
+    let (tx_s, rx_s) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+    let (stop_a1_tx, stop_a1_rx) = tokio::sync::oneshot::channel();
+    let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel();
+
+    let ds_task = ds.clone();
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(
+            host,
+            &ds_task,
+            &mut peer,
+            RunOpts::sink_allowing(["checkpoints/"])
+                .with_watch(rx_s)
+                .with_shutdown(stop_s_rx),
+        )
+        .await
+    });
+
+    let (da_task, addr_a) = (da.clone(), host_addr.clone());
+    let a1_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr_a,
+            DiscoveryConfig::default(),
+            &da_task,
+            &mut peer,
+            RunOpts::scoped(["checkpoints/a.json"], ["metrics/a/"]).with_shutdown(stop_a1_rx),
+        )
+        .await
+    });
+
+    let (db_task, addr_b) = (db.clone(), host_addr.clone());
+    let b_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr_b,
+            DiscoveryConfig::default(),
+            &db_task,
+            &mut peer,
+            RunOpts::scoped(["checkpoints/b.json"], ["metrics/b/"]).with_shutdown(stop_b_rx),
+        )
+        .await
+    });
+
+    // Sink must receive BOTH writers' WALs.
+    wait_for(
+        &[ds.join("metrics/a/day.wal"), ds.join("metrics/b/day.wal")],
+        "sink receives both scoped writers' WALs",
+    )
+    .await;
+    assert_eq!(wal_payloads(&ds.join("metrics/a/day.wal")), vec!["{\"from\":\"a\",\"seq\":0}"]);
+    assert_eq!(wal_payloads(&ds.join("metrics/b/day.wal")), vec!["{\"from\":\"b\",\"seq\":0}"]);
+
+    // Sink publishes separate checkpoints for A and B.
+    let mut ckpt_a = ConsumerCheckpoint::new("sink", 1_000);
+    ckpt_a.advance("metrics/a/day.wal", CommittedOffset::wal_seq(0, 1_000), 1_000);
+    let mut ckpt_b = ConsumerCheckpoint::new("sink", 1_000);
+    ckpt_b.advance("metrics/b/day.wal", CommittedOffset::wal_seq(0, 1_000), 1_000);
+    tx_s.send(write_checkpoint(&ds, "checkpoints/a.json", &ckpt_a).unwrap()).unwrap();
+    tx_s.send(write_checkpoint(&ds, "checkpoints/b.json", &ckpt_b).unwrap()).unwrap();
+
+    wait_for(
+        &[da.join("checkpoints/a.json"), db.join("checkpoints/b.json")],
+        "each scoped writer receives its own checkpoint",
+    )
+    .await;
+    assert!(read_checkpoint(&da, "checkpoints/a.json").unwrap().is_some());
+    assert!(read_checkpoint(&db, "checkpoints/b.json").unwrap().is_some());
+
+    // Give anti-entropy a window to settle and verify strict cross-writer isolation.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!db.join("metrics/a/day.wal").exists(), "writer B must NEVER hold writer A's WAL");
+    assert!(!db.join("checkpoints/a.json").exists(), "writer B must NEVER hold writer A's checkpoint");
+    assert!(!da.join("metrics/b/day.wal").exists(), "writer A must NEVER hold writer B's WAL");
+    assert!(!da.join("checkpoints/b.json").exists(), "writer A must NEVER hold writer B's checkpoint");
+
+    // Take writer A offline, append a new frame locally, then reconnect A to sink.
+    let _ = stop_a1_tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), a1_task)
+        .await
+        .expect("writer A1 shutdown timed out")
+        .expect("writer A1 panicked")
+        .expect("writer A1 error");
+
+    append_wal_line(&da.join("metrics/a/day.wal"), "{\"from\":\"a\",\"seq\":1}");
+
+    let (confirm_a_tx, mut confirm_a_rx) = confirm_channel();
+    let (stop_a2_tx, stop_a2_rx) = tokio::sync::oneshot::channel();
+    let (da_task2, addr_a2) = (da.clone(), host_addr.clone());
+    let a2_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr_a2,
+            DiscoveryConfig::default(),
+            &da_task2,
+            &mut peer,
+            RunOpts::scoped(["checkpoints/a.json"], ["metrics/a/"])
+                .with_confirm(confirm_a_tx)
+                .with_shutdown(stop_a2_rx),
+        )
+        .await
+    });
+
+    tokio::time::timeout(
+        BUDGET,
+        confirm_a_rx.wait_for(|s| s.is_path_synced_to_any("metrics/a/day.wal")),
+    )
+    .await
+    .expect("writer A did not converge with sink after offline reconnect")
+    .expect("confirm channel closed");
+
+    tokio::time::timeout(BUDGET, async {
+        while wal_payloads(&ds.join("metrics/a/day.wal")).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("sink did not receive writer A's offline append");
+
+    assert_eq!(
+        wal_payloads(&ds.join("metrics/a/day.wal")),
+        vec!["{\"from\":\"a\",\"seq\":0}", "{\"from\":\"a\",\"seq\":1}"]
+    );
+    assert!(
+        !db.join("metrics/a/day.wal").exists(),
+        "writer B must STILL never hold writer A's WAL after reconnect"
+    );
+
+    let _ = stop_a2_tx.send(());
+    let _ = stop_b_tx.send(());
+    let _ = stop_s_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), a2_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), b_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), s_task).await;
+
+    for d in [&ds, &da, &db] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}

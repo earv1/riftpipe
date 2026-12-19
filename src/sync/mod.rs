@@ -24,8 +24,8 @@
 //! (`StratAdvert`/`StratDelta`).
 
 pub use riftpipe_core::sync::{
-    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathConfirm, PeerSyncConfirm,
-    SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
+    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
 };
 
 pub mod checkpoint;

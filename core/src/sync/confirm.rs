@@ -69,6 +69,43 @@ impl PeerHelloDigest {
         }
         digest
     }
+
+    /// Monotonically merge an admitted relayed `Hello` digest so multi-hop peers (e.g. a sink
+    /// behind a plumtree-pruned edge) confirm progress without another spoke's empty `Hello`
+    /// erasing it.
+    fn merge_monotonic(&mut self, other: PeerHelloDigest) {
+        self.observed_at_ms = self.observed_at_ms.max(other.observed_at_ms);
+        for (path, entries) in other.wals {
+            let dst = self.wals.entry(path).or_default();
+            for (writer, (seq, hash)) in entries {
+                if hash.is_none() {
+                    continue;
+                }
+                match dst.get(&writer) {
+                    Some(&(cur_seq, _)) if cur_seq >= seq => {}
+                    _ => {
+                        dst.insert(writer, (seq, hash));
+                    }
+                }
+            }
+        }
+        for (path, v) in other.lww {
+            self.lww.entry(path).and_modify(|cur| *cur = (*cur).max(v)).or_insert(v);
+        }
+        for (path, d) in other.records {
+            self.records.insert(path, d);
+        }
+        for (path, vv) in other.text {
+            let dst = self.text.entry(path).or_default();
+            for (agent, seq) in vv {
+                if let Some((_, cur)) = dst.iter_mut().find(|(a, _)| *a == agent) {
+                    *cur = (*cur).max(seq);
+                } else {
+                    dst.push((agent, seq));
+                }
+            }
+        }
+    }
 }
 
 /// Per-path confirmation status for one remote peer relative to our current local [`Syncer`].
@@ -184,12 +221,19 @@ pub struct SyncConfirmSnapshot {
     pub local_wal_writer: String,
     /// Local syncer's current monotonic generation at snapshot creation.
     pub local_generation: u64,
-    /// Per-peer confirmation snapshots keyed by direct peer id.
+    /// Per-peer confirmation snapshots keyed by direct (or cryptographically signed) peer id.
     pub peers: BTreeMap<[u8; 32], PeerSyncConfirm>,
+    /// Monotonic aggregate confirmation observed from unsigned admitted relayed `Hello`s
+    /// (for multi-hop plumtree meshes where a sink's `Hello` arrives relayed through another peer).
+    pub relayed: Option<PeerSyncConfirm>,
 }
 
 impl SyncConfirmSnapshot {
-    /// Number of direct peers from which at least one `Hello` has been observed.
+    fn all_views(&self) -> impl Iterator<Item = &PeerSyncConfirm> {
+        self.peers.values().chain(self.relayed.iter())
+    }
+
+    /// Number of direct/signed peers from which at least one `Hello` has been observed.
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
@@ -204,9 +248,10 @@ impl SyncConfirmSnapshot {
         self.peers.get(peer).and_then(|p| p.wal_confirmed_seq(path, writer))
     }
 
-    /// Highest contiguous 0-indexed WAL frame seq confirmed by **any** peer for `(path, writer)`.
+    /// Highest contiguous 0-indexed WAL frame seq confirmed by **any** admitted peer (direct or
+    /// relayed) for `(path, writer)`.
     pub fn max_wal_confirmed_seq(&self, path: &str, writer: &str) -> Option<u64> {
-        self.peers.values().filter_map(|p| p.wal_confirmed_seq(path, writer)).max()
+        self.all_views().filter_map(|p| p.wal_confirmed_seq(path, writer)).max()
     }
 
     /// Highest contiguous 0-indexed WAL frame seq confirmed by `peer` for **this syncer's own**
@@ -215,8 +260,8 @@ impl SyncConfirmSnapshot {
         self.wal_confirmed_seq(peer, path, &self.local_wal_writer)
     }
 
-    /// Highest contiguous 0-indexed WAL frame seq confirmed by **any** peer for **this syncer's
-    /// own** WAL writer id on `path`.
+    /// Highest contiguous 0-indexed WAL frame seq confirmed by **any** admitted peer for **this
+    /// syncer's own** WAL writer id on `path`.
     pub fn max_local_wal_confirmed_seq(&self, path: &str) -> Option<u64> {
         self.max_wal_confirmed_seq(path, &self.local_wal_writer)
     }
@@ -226,20 +271,21 @@ impl SyncConfirmSnapshot {
         self.peers.get(peer).is_some_and(|p| p.is_path_synced(path))
     }
 
-    /// True when at least one observed direct peer has confirmed our current local state for `path`.
+    /// True when at least one admitted peer (direct or relayed) has confirmed our current local
+    /// state for `path`.
     pub fn is_path_synced_to_any(&self, path: &str) -> bool {
-        self.peers.values().any(|p| p.is_path_synced(path))
+        self.all_views().any(|p| p.is_path_synced(path))
     }
 
-    /// True when at least one observed direct peer has confirmed `path` for `writer` up to at
-    /// least `seq` (0-indexed). Useful for pre-framed WAL files authored under an application
-    /// writer id (such as a node id).
+    /// True when at least one admitted peer (direct or relayed) has confirmed `path` for `writer`
+    /// up to at least `seq` (0-indexed). Useful for pre-framed WAL files authored under an
+    /// application writer id (such as a node id).
     pub fn is_wal_synced_to_any(&self, path: &str, writer: &str, seq: u64) -> bool {
         self.max_wal_confirmed_seq(path, writer).is_some_and(|c| c >= seq)
     }
 
-    /// True when at least one observed direct peer has confirmed `path` for our local WAL writer
-    /// up to at least `seq` (0-indexed).
+    /// True when at least one admitted peer (direct or relayed) has confirmed `path` for our
+    /// local WAL writer up to at least `seq` (0-indexed).
     pub fn is_local_wal_synced_to_any(&self, path: &str, seq: u64) -> bool {
         self.max_local_wal_confirmed_seq(path).is_some_and(|c| c >= seq)
     }
@@ -249,9 +295,10 @@ impl SyncConfirmSnapshot {
         self.peers.get(peer).is_some_and(|p| p.all_local_synced)
     }
 
-    /// True when at least one observed direct peer has confirmed every outbound-permitted local path.
+    /// True when at least one admitted peer (direct or relayed) has confirmed every
+    /// outbound-permitted local path.
     pub fn is_all_synced_to_any(&self) -> bool {
-        self.peers.values().any(|p| p.all_local_synced)
+        self.all_views().any(|p| p.all_local_synced)
     }
 }
 
@@ -259,6 +306,7 @@ impl SyncConfirmSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct SyncConfirmTracker {
     digests: BTreeMap<[u8; 32], PeerHelloDigest>,
+    relayed: Option<PeerHelloDigest>,
 }
 
 impl SyncConfirmTracker {
@@ -266,13 +314,28 @@ impl SyncConfirmTracker {
         Self::default()
     }
 
-    /// Record a direct `SyncMsg::Hello` received from `peer` at `now_ms`.
+    /// Record a direct (or cryptographically signed) `SyncMsg::Hello` received from `peer` at `now_ms`.
     /// Non-`Hello` messages are ignored and return `false`.
     pub fn observe_hello(&mut self, peer: [u8; 32], msg: &SyncMsg, now_ms: u64) -> bool {
         let SyncMsg::Hello { versions, lww_versions } = msg else {
             return false;
         };
         self.digests.insert(peer, PeerHelloDigest::from_hello(versions, lww_versions, now_ms));
+        true
+    }
+
+    /// Record an unsigned admitted `SyncMsg::Hello` that arrived relayed through another peer
+    /// (`direct == false`, e.g. across a plumtree-pruned edge in an N-peer mesh).
+    /// Merged monotonically so another spoke's empty `Hello` cannot erase a sink's confirmation.
+    pub fn observe_relayed_hello(&mut self, msg: &SyncMsg, now_ms: u64) -> bool {
+        let SyncMsg::Hello { versions, lww_versions } = msg else {
+            return false;
+        };
+        let digest = PeerHelloDigest::from_hello(versions, lww_versions, now_ms);
+        match &mut self.relayed {
+            Some(cur) => cur.merge_monotonic(digest),
+            None => self.relayed = Some(digest),
+        }
         true
     }
 
@@ -291,7 +354,8 @@ impl SyncConfirmTracker {
         for (&peer, digest) in &self.digests {
             peers.insert(peer, project_peer(peer, digest, syncer, mode));
         }
-        SyncConfirmSnapshot { local_wal_writer, local_generation, peers }
+        let relayed = self.relayed.as_ref().map(|d| project_peer([0u8; 32], d, syncer, mode));
+        SyncConfirmSnapshot { local_wal_writer, local_generation, peers, relayed }
     }
 }
 
@@ -555,5 +619,34 @@ mod tests {
         assert!(s4.is_path_synced_to(&sink_id, "events/dev-a.jsonl"));
         assert_eq!(s4.peer(&sink_id).unwrap().lww_confirmed_version("events/dev-a.jsonl"), Some(200));
         assert!(s4.is_all_synced_to_any());
+    }
+
+    #[test]
+    fn relayed_hello_confirms_multi_hop_wal_and_ignores_empty_spoke_hellos() {
+        let mut writer = Syncer::new("writer-a");
+        let mut sink = Syncer::new("sink-1");
+        let empty_spoke = Syncer::new("writer-b");
+        let mut tracker = SyncConfirmTracker::new();
+
+        let msg = writer.local_wal("metrics/a/day.wal", &["e0", "e1"]).expect("wal msg");
+        sink.receive(msg);
+
+        // Sink's Hello arrives relayed through another peer (unsigned, multi-hop).
+        assert!(tracker.observe_relayed_hello(&sink.hello(), 1_000));
+        // A subsequent empty relayed Hello from another spoke must NOT erase sink's confirmation.
+        assert!(tracker.observe_relayed_hello(&empty_spoke.hello(), 2_000));
+
+        let snap = tracker.snapshot(&writer, &SyncMode::ReadWrite);
+        assert_eq!(snap.max_local_wal_confirmed_seq("metrics/a/day.wal"), Some(1));
+        assert!(snap.is_path_synced_to_any("metrics/a/day.wal"));
+        assert!(snap.is_all_synced_to_any());
+        // Direct peer_count remains 0 (no misattribution to a direct peer id).
+        assert_eq!(snap.peer_count(), 0);
+
+        // A new local append immediately drops is_path_synced_to_any back to false.
+        let _ = writer.local_wal("metrics/a/day.wal", &["e2"]);
+        let snap2 = tracker.snapshot(&writer, &SyncMode::ReadWrite);
+        assert_eq!(snap2.max_local_wal_confirmed_seq("metrics/a/day.wal"), Some(1));
+        assert!(!snap2.is_path_synced_to_any("metrics/a/day.wal"));
     }
 }
