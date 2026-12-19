@@ -65,6 +65,7 @@ use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
 use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
+pub use riftpipe_core::sync::{OutboundAllowList, SyncMode};
 use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
@@ -875,6 +876,137 @@ impl MeshConn {
     }
 }
 
+/// Options for driving a mesh sync session via [`run_with`] or [`join_and_run_with_opts`].
+#[derive(Default)]
+pub struct RunOpts {
+    /// Filesystem watcher events for local edits. `None` disables watcher-driven outbound
+    /// scanning (for example in strict sink mode, or when polling is used instead).
+    pub watch_rx: Option<UnboundedReceiver<PathBuf>>,
+    /// Fallback periodic directory rescan for local edits when no filesystem watcher is active.
+    /// Ignored in strict sink mode ([`SyncMode::is_strict_sink`]).
+    pub poll: bool,
+    /// Outbound publication mode (`ReadWrite` by default; [`SyncMode::sink`] or
+    /// [`SyncMode::sink_allowing`] for read-only / allow-listed sink peers).
+    pub mode: SyncMode,
+    /// Optional programmatic shutdown trigger. When resolved (sent or sender dropped), the
+    /// session persists the peer book, flushes queued outbound messages up to `SHUTDOWN_FLUSH`,
+    /// and returns `Ok(())`.
+    pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl RunOpts {
+    /// Default read-write options with no watcher, no polling, and no programmatic shutdown.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Strict read-only sink options (no watcher, no poll).
+    pub fn sink() -> Self {
+        Self { mode: SyncMode::sink(), ..Self::default() }
+    }
+
+    /// Allow-listed sink options (e.g. `["checkpoints/"]`).
+    pub fn sink_allowing<I, S>(patterns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self { mode: SyncMode::sink_allowing(patterns), ..Self::default() }
+    }
+
+    /// Attach a filesystem watcher channel (`tree::watch`).
+    pub fn with_watch(mut self, rx: UnboundedReceiver<PathBuf>) -> Self {
+        self.watch_rx = Some(rx);
+        self
+    }
+
+    /// Enable or disable periodic fallback polling.
+    pub fn with_poll(mut self, poll: bool) -> Self {
+        self.poll = poll;
+        self
+    }
+
+    /// Set the peer's outbound [`SyncMode`].
+    pub fn with_mode(mut self, mode: SyncMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Attach a programmatic shutdown signal.
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::oneshot::Receiver<()>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+}
+
+/// An opened host mesh session ready to share its ticket and drive via [`run`] or [`run_with`].
+pub struct HostSession {
+    /// The persisted or freshly minted host record (`.riftpipe-host` / `.riftpipe-host.v2`).
+    pub host: HostFile,
+    /// The joined host [`MeshConn`].
+    pub conn: MeshConn,
+    /// This host's best-effort local/relay [`EndpointAddr`] after waiting briefly for `online()`.
+    pub addr: EndpointAddr,
+    /// The encoded share ticket for this board and address.
+    pub ticket: String,
+}
+
+/// Join the gossip mesh as host for `host` in `dir`, wait briefly for the endpoint to come
+/// online (up to `online_timeout`), compute its [`EndpointAddr`], and encode its share ticket.
+pub async fn open_host(
+    dir: &Path,
+    host: HostFile,
+    discovery: DiscoveryConfig,
+    online_timeout: Duration,
+) -> Result<HostSession> {
+    let peers = load_peer_book(dir, host.board.topic());
+    let conn = MeshConn::join_with(JoinOpts {
+        board: host.board,
+        bootstrap: None,
+        secret_key: Some(host.secret_key()),
+        peers,
+        discovery,
+        relay_only: false,
+        allowed_relays: Vec::new(),
+    })
+    .await?;
+    let _ = tokio::time::timeout(online_timeout, conn.endpoint().online()).await;
+    let addr = crate::net::transport::local_addr(conn.endpoint()).await;
+    let ticket = encode_ticket(&host.board, &addr, &[]);
+    Ok(HostSession { host, conn, addr, ticket })
+}
+
+async fn join_mesh_conn(
+    board: BoardSecret,
+    host_addr: EndpointAddr,
+    discovery: DiscoveryConfig,
+    dir: &Path,
+) -> Result<MeshConn> {
+    let host_id = host_addr.id;
+    let topic = board.topic();
+    // The same EndpointId every session, so the host's book keeps one live id for us.
+    // Unreadable (e.g. a sealed key whose keystore is unavailable): a one-off key, file kept.
+    let secret_key = match load_or_create_endpoint_key(dir) {
+        Ok(sk) => sk,
+        Err(e) => {
+            eprintln!("[mesh] {}/{ENDPOINT_KEY_FILE}: {e} — joining with a one-off endpoint id", dir.display());
+            SecretKey::generate()
+        }
+    };
+    let conn = MeshConn::join_with(JoinOpts {
+        board,
+        bootstrap: Some(host_addr),
+        secret_key: Some(secret_key),
+        peers: load_peer_book(dir, topic),
+        discovery,
+        relay_only: false,
+        allowed_relays: Vec::new(),
+    })
+    .await?;
+    eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&board), host_id, conn.my_id);
+    Ok(conn)
+}
+
 /// Join the mesh behind `host_addr` (a browser share link's decoded ticket) and
 /// sync `dir` with the swarm until the gossip stream ends. Mirrors
 /// [`super::tree::run`]: one `select!` loop over watcher events (`rx`), gossip
@@ -900,29 +1032,28 @@ pub async fn join_and_run_with(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    let host_id = host_addr.id;
-    let topic = board.topic();
-    // The same EndpointId every session, so the host's book keeps one live id for us.
-    // Unreadable (e.g. a sealed key whose keystore is unavailable): a one-off key, file kept.
-    let secret_key = match load_or_create_endpoint_key(dir) {
-        Ok(sk) => sk,
-        Err(e) => {
-            eprintln!("[mesh] {}/{ENDPOINT_KEY_FILE}: {e} — joining with a one-off endpoint id", dir.display());
-            SecretKey::generate()
-        }
-    };
-    let conn = MeshConn::join_with(JoinOpts {
-        board,
-        bootstrap: Some(host_addr),
-        secret_key: Some(secret_key),
-        peers: load_peer_book(dir, topic),
-        discovery,
-        relay_only: false,
-        allowed_relays: Vec::new(),
-    })
-    .await?;
-    eprintln!("[mesh] joined board {} (host {}) as {} — sealed", board_fingerprint(&board), host_id, conn.my_id);
+    let conn = join_mesh_conn(board, host_addr, discovery, dir).await?;
     run(conn, dir, peer, rx, poll).await
+}
+
+/// [`join_and_run_with`] configured by [`RunOpts`] (watcher, polling, [`SyncMode`], and
+/// programmatic shutdown).
+pub async fn join_and_run_with_opts(
+    board: BoardSecret,
+    host_addr: EndpointAddr,
+    discovery: DiscoveryConfig,
+    dir: &Path,
+    peer: &mut TreePeer,
+    mut opts: RunOpts,
+) -> Result<()> {
+    let conn = match opts.shutdown.as_mut() {
+        Some(stop) => tokio::select! {
+            r = join_mesh_conn(board, host_addr, discovery, dir) => r?,
+            _ = stop => return Ok(()),
+        },
+        None => join_mesh_conn(board, host_addr, discovery, dir).await?,
+    };
+    run_with(conn, dir, peer, opts).await
 }
 
 /// Write `.riftpipe-auth.json` (stamped with `pid` + `updatedAt`, unix seconds) when the
@@ -1100,13 +1231,43 @@ fn rejoin_policy(has_bootstrap: bool) -> riftpipe_core::network::reconnect::Rejo
     }
 }
 
+async fn recv_watch(rx: &mut Option<&mut UnboundedReceiver<PathBuf>>) -> Option<PathBuf> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
 pub async fn run(
     conn: MeshConn,
     dir: &Path,
     peer: &mut TreePeer,
     rx: &mut UnboundedReceiver<PathBuf>,
+    poll: bool,
+) -> Result<()> {
+    run_inner(conn, dir, peer, Some(rx), poll, None, None).await
+}
+
+/// Drive an already-joined [`MeshConn`] over `dir` using [`RunOpts`] (outbound [`SyncMode`],
+/// optional watcher/polling, and optional programmatic shutdown).
+pub async fn run_with(
+    conn: MeshConn,
+    dir: &Path,
+    peer: &mut TreePeer,
+    mut opts: RunOpts,
+) -> Result<()> {
+    run_inner(conn, dir, peer, opts.watch_rx.as_mut(), opts.poll, Some(opts.mode), opts.shutdown).await
+}
+
+async fn run_inner(
+    conn: MeshConn,
+    dir: &Path,
+    peer: &mut TreePeer,
+    mut watch_rx: Option<&mut UnboundedReceiver<PathBuf>>,
     mut poll: bool,
+    mode: Option<SyncMode>,
+    shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1133,6 +1294,16 @@ pub async fn run(
     let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
     peer.lock_mesh_tree(dir)?;
     peer.set_board(binding);
+    if let Some(mode) = mode {
+        peer.set_sync_mode(mode);
+    }
+    let strict_sink = peer.sync_mode().is_strict_sink();
+    if strict_sink {
+        // Strict sink emits zero outbound local mutations: ignore watcher events, disable
+        // fallback rescan polling, and skip delete/periodic local scanning.
+        watch_rx = None;
+        poll = false;
+    }
     peer.recover_auth(dir)?;
     let my_id_bytes = *my_id.as_bytes();
 
@@ -1140,7 +1311,7 @@ pub async fn run(
     rescan.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut delete_tick = interval(crate::sync::tree::DELETE_CHECK);
     delete_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut rx_open = true;
+    let mut rx_open = watch_rx.is_some();
     // Last-written `.riftpipe-auth.json` snapshot (unstamped), so we rewrite the
     // file only when it changed.
     let mut last_state = String::new();
@@ -1244,9 +1415,19 @@ pub async fn run(
         tokio::time::interval_at(tokio::time::Instant::now() + REQUEST_REANNOUNCE, REQUEST_REANNOUNCE);
     request_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    // A clean stop on Ctrl-C / SIGTERM (not the default kill), so the state
-    // file guard runs.
-    let shutdown = shutdown_signal();
+    // A clean stop on Ctrl-C / SIGTERM or programmatic shutdown, so the peer book is saved,
+    // queued messages flush, and the state file guard runs.
+    let shutdown = async {
+        match shutdown_rx {
+            Some(rx) => {
+                tokio::select! {
+                    _ = shutdown_signal() => {}
+                    _ = rx => {}
+                }
+            }
+            None => shutdown_signal().await,
+        }
+    };
     tokio::pin!(shutdown);
 
     loop {
@@ -1263,19 +1444,23 @@ pub async fn run(
                 }
                 return Ok(());
             }
-            // Local edits → broadcast (the watcher feeds paths into `rx`).
-            ev = rx.recv(), if rx_open => {
+            // Local edits → broadcast (the watcher feeds paths into `watch_rx`).
+            ev = recv_watch(&mut watch_rx), if rx_open => {
                 let Some(first) = ev else {
-                    // Watcher gone: fall back to the poll.
+                    // Watcher gone: fall back to the poll (except in strict sink mode).
                     rx_open = false;
-                    poll = true;
+                    if !strict_sink {
+                        poll = true;
+                    }
                     continue;
                 };
                 // Coalesce a burst of events into a de-duplicated batch.
                 let mut batch = HashSet::new();
                 batch.insert(first);
-                while let Ok(p) = rx.try_recv() {
-                    batch.insert(p);
+                if let Some(rx) = watch_rx.as_mut() {
+                    while let Ok(p) = rx.try_recv() {
+                        batch.insert(p);
+                    }
                 }
                 for p in batch {
                     for msg in peer.watch_event(&p, dir) {
@@ -1291,7 +1476,7 @@ pub async fn run(
                 }
             }
             // Fallback poll: rescan for files whose content drifted from `seen`.
-            _ = rescan.tick(), if poll => {
+            _ = rescan.tick(), if poll && !strict_sink => {
                 let mut files = Vec::new();
                 scan_files(dir, &mut files);
                 for p in files {
@@ -1304,8 +1489,8 @@ pub async fn run(
                 }
             }
             // Local deletes (a path missing on two consecutive checks), and with a watcher the
-            // rare full rescan.
-            _ = delete_tick.tick() => {
+            // rare full rescan. Disabled in strict sink mode.
+            _ = delete_tick.tick(), if !strict_sink => {
                 let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
                 for msg in msgs {
                     let key = coalesce_key(&msg);
@@ -1590,9 +1775,9 @@ pub async fn run(
 }
 
 /// What we send when a neighbor comes up, in send order (delegates to
-/// [`core_session::neighbor_up_catchup`]).
+/// [`core_session::neighbor_up_catchup_in_mode`]).
 pub(crate) fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    core_session::neighbor_up_catchup(
+    core_session::neighbor_up_catchup_in_mode(
         peer.auth_session(),
         peer.syncer(),
         my_id,
@@ -1601,6 +1786,7 @@ pub(crate) fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool)
         peer.auth_recovery_blocked(),
         true,
         |path| peer.blocks_path(path),
+        peer.sync_mode(),
     )
 }
 
@@ -1619,7 +1805,7 @@ pub(crate) fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec
 /// Our answer to a neighbor's `MeshMsg::AuthCompleteRequest`: the auth catch-up with
 /// `AuthComplete`, then a `Hello` (swarm), in `neighbor_up_catchup`'s order.
 pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
-    core_session::auth_complete_answer(
+    core_session::auth_complete_answer_in_mode(
         peer.auth_session(),
         peer.syncer(),
         my_id,
@@ -1627,6 +1813,7 @@ pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool
         hosts && peer.is_auth_caught_up(),
         peer.auth_recovery_blocked(),
         |path| peer.blocks_path(path),
+        peer.sync_mode(),
     )
 }
 
