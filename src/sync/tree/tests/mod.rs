@@ -5,6 +5,7 @@ mod fs_watch;
 mod recovery_fencing;
 mod recovery_text;
 mod rows_and_deletes;
+mod sink;
 mod sync_io;
 
 use std::collections::HashMap;

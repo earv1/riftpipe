@@ -211,9 +211,18 @@ impl TreePeer {
     /// Configure this peer's outbound sync mode (`ReadWrite` or `Sink`).
     pub fn set_sync_mode(&mut self, mode: SyncMode) {
         self.mode = mode;
-        self.syncer.set_defer_conflicts(self.view_only() || self.mode.is_strict_sink());
+        self.syncer.set_defer_conflicts(self.defer_conflicts_for(None));
     }
 
+    /// Whether root-origin `.md` conflicts should yield to the remote peer.
+    /// View-only devices always defer; sink peers defer for any path not permitted outbound.
+    pub(super) fn defer_conflicts_for(&self, path: Option<&str>) -> bool {
+        self.view_only()
+            || match path {
+                Some(p) => !self.mode.allows_outbound_path(p),
+                None => self.mode.is_strict_sink(),
+            }
+    }
     /// Current outbound sync mode.
     pub fn sync_mode(&self) -> &SyncMode {
         &self.mode

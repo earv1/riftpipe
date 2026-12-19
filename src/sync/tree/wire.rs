@@ -62,7 +62,7 @@ impl TreePeer {
         self.report_notices(&effects.notices, Some(dir));
         let has_content = !effects.admitted_sync.is_empty() || !effects.read_only_sync.is_empty();
         if is_content || has_content {
-            let defer = self.view_only() || self.mode.is_strict_sink();
+            let defer = self.defer_conflicts_for(None);
             self.syncer.set_defer_conflicts(defer);
         }
         if is_content {

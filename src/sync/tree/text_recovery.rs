@@ -443,6 +443,7 @@ impl TreePeer {
     }
 
     pub(super) fn apply_text(&mut self, dir: &Path, path: &str, msg: SyncMsg) -> Vec<SyncMsg> {
+        self.syncer.set_defer_conflicts(self.defer_conflicts_for(Some(path)));
         let Ok(mut state) = self.text_state(dir) else {
             self.text.deferred.insert(path.into());
             return Vec::new();
