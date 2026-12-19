@@ -28,16 +28,25 @@ pub use riftpipe_core::sync::{
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
 };
 
+#[cfg(feature = "tree")]
 pub mod checkpoint;
+#[cfg(feature = "tree")]
 pub mod control;
+#[cfg(feature = "manifest")]
 pub mod folder;
+#[cfg(feature = "manifest")]
 pub mod manifest;
+#[cfg(feature = "mesh")]
 pub mod mesh;
 pub mod mirror;
 pub mod pipe;
+#[cfg(feature = "tree")]
 pub(crate) mod recovery;
+#[cfg(feature = "tree")]
 pub mod status;
+#[cfg(feature = "tree")]
 pub mod tree;
+#[cfg(feature = "manifest")]
 pub mod workspace;
 
 use crate::file_types::text::EgWalkerText;

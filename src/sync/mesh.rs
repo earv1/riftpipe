@@ -1205,6 +1205,7 @@ impl Out {
     pub(crate) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
+    #[cfg(feature = "server")]
     pub(crate) fn shed(&self) -> u64 {
         self.q.lock().unwrap().shed()
     }
@@ -1898,6 +1899,7 @@ pub(crate) fn neighbor_up_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool)
 
 /// The trust log and epoch announces (swarm on a claimed board), then, when this session
 /// `hosts` the board and its auth log went out, `AuthComplete` (swarm).
+#[cfg(any(test, feature = "server"))]
 pub(crate) fn auth_catchup(peer: &TreePeer, my_id: [u8; 32], hosts: bool) -> Vec<(Scope, Option<String>, MeshMsg)> {
     core_session::auth_catchup(
         peer.auth_session(),
@@ -1965,6 +1967,7 @@ mod tests {
         let board = BoardSecret::Legacy(secret);
         let fp = board_fingerprint(&board);
         assert_eq!(fp.len(), 8);
+        #[cfg(feature = "manifest")]
         assert_eq!(format!("board-{fp}"), crate::boards::list::fallback_slug(&board.topic()));
         assert!(!hex32(&secret).contains(&fp));
     }

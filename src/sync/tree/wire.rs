@@ -277,6 +277,7 @@ pub async fn run_over(sink: &mut dyn Sink, source: &mut dyn Source, dir: &str) -
 /// the link drops. `counters` tracks the session's bytes for the caller to
 /// report (a signaling session has no iroh `Endpoint`, so the tmux metrics
 /// side-car can't run here — the caller prints totals instead).
+#[cfg(feature = "webrtc")]
 pub async fn connect(
     signal: &str,
     room: &str,

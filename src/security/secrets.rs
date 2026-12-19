@@ -40,11 +40,29 @@ pub enum Backend {
     File(PathBuf),
 }
 
+/// Default local config directory: `$RIFTPIPE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/riftpipe`,
+/// else `$HOME/.config/riftpipe`.
+pub(crate) fn default_config_dir() -> PathBuf {
+    let env_non_empty = |k: &str| {
+        std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+    };
+    if let Some(dir) = env_non_empty("RIFTPIPE_CONFIG_DIR") {
+        return dir;
+    }
+    if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
+        return xdg.join("riftpipe");
+    }
+    let home = env_non_empty("HOME")
+        .or_else(|| env_non_empty("USERPROFILE"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config").join("riftpipe")
+}
+
 /// RIFTPIPE_KEYSTORE=file|keychain wins; else macOS with /usr/bin/security → MacKeychain; else
 /// `secret-tool` on PATH and DBUS_SESSION_BUS_ADDRESS set → SecretTool; else File(config_dir()/keys).
 /// `keychain` on a system other than macOS means SecretTool; any other value is ignored.
 pub fn backend() -> Backend {
-    let file = || Backend::File(crate::boards::list::config_dir().join("keys"));
+    let file = || Backend::File(default_config_dir().join("keys"));
     let mac = cfg!(target_os = "macos") && Path::new(SECURITY_TOOL).exists();
     match std::env::var("RIFTPIPE_KEYSTORE").as_deref() {
         Ok("file") => return file(),

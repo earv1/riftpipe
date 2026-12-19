@@ -1,5 +1,6 @@
 mod auth_inbox;
 mod auth_persist;
+#[cfg(feature = "server")]
 mod bundle;
 mod fs_watch;
 mod recovery_fencing;
@@ -8,6 +9,7 @@ mod rows_and_deletes;
 mod sink;
 mod sync_io;
 
+#[cfg(feature = "server")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,8 +20,10 @@ use riftpipe_core::security::epoch::AccessMode;
 use riftpipe_core::security::identity::{BoardBinding, DeviceKey, Role, TrustEntry};
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::sync::recovery::{Lookup, VisibleBase};
+#[cfg(feature = "server")]
+use riftpipe_core::sync::sign_inbox_overflow;
 use riftpipe_core::sync::{
-    is_text_path, sign_inbox_overflow, DurableKind, DurablePath, HelloCmp, MeshMsg, SyncMsg,
+    is_text_path, DurableKind, DurablePath, HelloCmp, MeshMsg, SyncMsg,
 };
 
 use crate::net::{Result, Source};

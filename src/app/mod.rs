@@ -7,5 +7,7 @@
 //!   signal   the content-blind WebSocket signaling relay (`riftpipe signal`)
 //!            that brokers WebRTC offer/answer between peers
 
+#[cfg(feature = "http-server")]
 pub mod host;
+#[cfg(feature = "ws")]
 pub mod signal;

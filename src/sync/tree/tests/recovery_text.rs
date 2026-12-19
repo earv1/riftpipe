@@ -443,6 +443,7 @@ fn recovery_native_undurable_regrant_keeps_reconciliation_pending() {
     for d in [df, dm, dc] { std::fs::remove_dir_all(d).unwrap(); }
 }
 
+#[cfg(feature = "manifest")]
 #[test]
 fn recovery_native_folder_workspace_refuses_pending_tree_namespace() {
     use crate::sync::{manifest::Manifest, workspace::Workspace};

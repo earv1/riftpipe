@@ -18,6 +18,7 @@
 //! single `tokio::select!` loop — no spawned tasks, no shared-state locks.
 
 mod auth;
+#[cfg(feature = "server")]
 mod bundle;
 mod fs_watch;
 mod io;
@@ -45,10 +46,15 @@ use auth::RevokeStop;
 use fs_watch::safety_scan_interval;
 
 pub use auth::{AuthRestore, PendingRequest, StartupAccess, StartupGrant, REQUEST_INBOX_CAP};
+#[cfg(feature = "server")]
 pub use bundle::{BundleSnapshot, WAKE_DEPOSIT_CAP_PER_CALLER, WAKE_DEPOSIT_CAP_PER_SESSION};
 pub use fs_watch::{prepare_dir, watch};
-pub(crate) use fs_watch::{is_change, scan_files, DELETE_CHECK, SYNC_DIR};
-pub use wire::{connect, run, run_over};
+#[cfg(any(test, feature = "http-server"))]
+pub(crate) use fs_watch::is_change;
+pub(crate) use fs_watch::{scan_files, DELETE_CHECK, SYNC_DIR};
+#[cfg(feature = "webrtc")]
+pub use wire::connect;
+pub use wire::{run, run_over};
 
 /// What an apply sends back out — always to the whole swarm. Even a `Hello`'s
 /// replies (which only the asker needs) go swarm-wide: iroh-gossip's

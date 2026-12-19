@@ -5,45 +5,66 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A Unix-like terminal construct for live, peer-to-peer collaborative text (see DESIGN.md)"
 
+[features]
+# Default enables the full feature set so `riftpipe-cli` and existing callers are unchanged.
+default = ["mesh", "tree", "dht", "webrtc", "http-server", "ws", "server", "manifest"]
+# Local file-tree sync driver (`sync::tree`, `sync::checkpoint`, `sync::control`, `sync::status`).
+tree = ["dep:notify"]
+# Gossip mesh driver (`sync::mesh`, `net::rendezvous` over n0/pkarr relays).
+mesh = ["tree", "dep:iroh-gossip", "dep:iroh-dns"]
+# Client-only BitTorrent DHT discovery backend (`net::dht`, `--direct-dht`).
+dht = ["dep:mainline", "dep:iroh-dns"]
+# Native WebRTC DataChannel transport and upgrade (`net::webrtc`, WebRTC rung in `net::negotiate`).
+webrtc = ["dep:webrtc", "dep:tokio-tungstenite"]
+# Generic HTTP static/SSE host and local pkarr relay (`app::host`, `net::pkarr_relay`).
+http-server = ["dep:tiny_http", "dep:iroh-dns"]
+# WebSocket signaling relay (`app::signal`).
+ws = ["dep:tokio-tungstenite"]
+# On-demand encrypted board server (`server::*`: axum HTTP, S3/R2 storage, zstd bundles).
+server = ["mesh", "dep:axum", "dep:reqwest", "dep:zstd", "dep:hmac", "dep:sha2"]
+# TOML manifest, board metadata, folder workspace, and typed row queries (`sync::manifest`,
+# `sync::workspace`, `sync::folder`, `boards`, `file_types::record::rows`).
+manifest = ["dep:toml", "riftpipe-core/manifest"]
+
 [dependencies]
 async-trait = "0.1.89"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 blake3 = "1.8.5"
 bytes = "1.12.0"
 chacha20poly1305 = "0.11"
 data-encoding = "2.11.0"
 futures-util = "0.3.32"
-hmac = "0.13"
+hmac = { version = "0.13", optional = true }
 iroh = "1.5.0"
 # Board rendezvous record (net::pkarr_relay, net::rendezvous): `SignedPacket`
 # isn't re-exported by `iroh`, so a direct dependency is needed to build and
 # verify pkarr/BitTorrent-DHT mutable items.
-iroh-dns = { version = "1.5", default-features = false }
+iroh-dns = { version = "1.5", default-features = false, optional = true }
 # Same major as web/ (wire compat with browser meshes); `net` is the actual
 # gossip-over-iroh transport — the only piece the native mesh driver needs.
-iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"], optional = true }
 # net::dht: direct BitTorrent-DHT put/get of the board record (native only —
 # browsers can't speak UDP and reach the DHT through pkarr relays instead).
 # v7 exposes the acknowledged replica count (PutOutcome::stored_at).
-mainline = "7"
-notify = "9.0.0"
+mainline = { version = "7", optional = true }
+notify = { version = "9.0.0", optional = true }
 postcard = { version = "1.1.3", features = ["alloc"] }
 rand = "0.10.1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
-riftpipe-core = { path = "core", features = ["manifest"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"], optional = true }
+riftpipe-core = { path = "core" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-sha2 = "0.11"
+sha2 = { version = "0.11", optional = true }
 similar = "3.1.1"
-tiny_http = "0.12.0"
+tiny_http = { version = "0.12.0", optional = true }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-util", "net", "rt", "signal", "sync", "time"] }
-tokio-tungstenite = "0.30.0"
-toml = "1.2"
+tokio-tungstenite = { version = "0.30.0", optional = true }
+toml = { version = "1.2", optional = true }
 # Parsing --pkarr-relay URLs for net::rendezvous.
 url = "2"
-webrtc = "0.21.3"
+webrtc = { version = "0.21.3", optional = true }
 zeroize = { version = "1.9", features = ["derive"] }
-zstd = "0.13"
+zstd = { version = "0.13", optional = true }
 # Real integrations to wire next — kept out of the scaffold so it builds offline.
 # See DESIGN.md §11 (stack):
 #   iroh           — QUIC transport, NAT hole-punching, tickets (1.0, Jun 2026)
@@ -60,6 +81,30 @@ iroh = { version = "1.5.0", features = ["test-utils"] }
 iroh-relay = { version = "1.5.0", features = ["server"] }
 # `test-util` = paused virtual time for deterministic timeout tests.
 tokio = { version = "1.52.3", features = ["test-util"] }
+
+[[test]]
+name = "dht_real"
+required-features = ["dht"]
+
+[[test]]
+name = "iroh_net"
+required-features = ["http-server"]
+
+[[test]]
+name = "mesh"
+required-features = ["mesh", "http-server"]
+
+[[test]]
+name = "networking"
+required-features = ["webrtc"]
+
+[[test]]
+name = "rendezvous_real"
+required-features = ["mesh"]
+
+[[test]]
+name = "server_storage"
+required-features = ["server"]
 
 # Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
 # smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).
