@@ -23,4 +23,7 @@ pub mod security;
 pub mod sync;
 
 pub use file_types::text::EgWalkerText;
-pub use sync::{OutboundAllowList, SyncMode};
+pub use sync::{
+    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathConfirm, PeerSyncConfirm,
+    SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+};

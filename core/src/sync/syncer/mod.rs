@@ -362,7 +362,7 @@ impl Syncer {
 
     /// This syncer's WAL writer id: the agent when it is a valid writer id, else a stable
     /// `w<hex>` derived from it.
-    fn wal_writer(&self) -> String {
+    pub fn wal_writer(&self) -> String {
         if crate::file_types::wal::valid_writer(&self.agent) {
             return self.agent.clone();
         }
@@ -483,6 +483,17 @@ impl Syncer {
         let mut v: Vec<String> = self.wals.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// Highest contiguous 0-indexed frame seq held for `(path, writer)`, if any.
+    pub fn wal_watermark(&self, path: &str, writer: &str) -> Option<u64> {
+        self.wals.get(path).and_then(|r| r.watermarks().get(writer).copied())
+    }
+
+    /// Highest contiguous 0-indexed frame seq held for `path` under this syncer's own WAL writer id.
+    pub fn local_wal_watermark(&self, path: &str) -> Option<u64> {
+        let writer = self.wal_writer();
+        self.wal_watermark(path, &writer)
     }
 
     /// Take in a peer's `WalFrames`: valid frames are merged (at most

@@ -34,7 +34,9 @@ use std::time::Duration;
 use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::RebirthCounter;
-use riftpipe_core::sync::{HelloCmp, MeshMsg, SyncMode, Syncer};
+use riftpipe_core::sync::{
+    HelloCmp, MeshMsg, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, SyncMsg, Syncer,
+};
 
 use crate::sync::recovery::TextRecovery;
 
@@ -67,13 +69,16 @@ pub(crate) struct Outbound {
     pub(super) swarm_keys: Vec<Option<String>>,
     /// How an applied Hello compared to our state (anti-entropy).
     pub(crate) hello: Option<HelloCmp>,
+    /// Filtered `SyncMsg::Hello` digest observed on receive, for Layer 1 per-peer sync
+    /// confirmation when delivered directly from a neighbor.
+    pub(crate) hello_msg: Option<SyncMsg>,
     /// Verified author of an admitted `SignedSync` (or `Sealed(SignedSync)`).
     pub(crate) author: Option<DeviceId>,
 }
 
 impl Outbound {
     pub(super) fn swarm(swarm: Vec<MeshMsg>) -> Self {
-        Outbound { swarm, swarm_keys: Vec::new(), hello: None, author: None }
+        Outbound { swarm, swarm_keys: Vec::new(), hello: None, hello_msg: None, author: None }
     }
     /// Every swarm message with its coalescing key.
     pub(crate) fn keyed_swarm(self) -> impl Iterator<Item = (Option<String>, MeshMsg)> {
@@ -162,6 +167,8 @@ pub struct TreePeer {
     text: TextRecovery,
     /// Local outbound publication policy (`ReadWrite` by default; `Sink` filters outbound writes).
     mode: SyncMode,
+    /// Per-peer `Hello` digest tracker for Layer 1 sync confirmation.
+    confirm: SyncConfirmTracker,
 }
 
 impl TreePeer {
@@ -200,6 +207,7 @@ impl TreePeer {
             late_lock: None,
             text: TextRecovery::default(),
             mode: SyncMode::ReadWrite,
+            confirm: SyncConfirmTracker::new(),
         }
     }
 
@@ -226,6 +234,27 @@ impl TreePeer {
     /// Current outbound sync mode.
     pub fn sync_mode(&self) -> &SyncMode {
         &self.mode
+    }
+
+    /// This peer's WAL writer id (used in `.wal` frame headers and [`SyncConfirmSnapshot`] queries).
+    pub fn wal_writer(&self) -> String {
+        self.syncer.wal_writer()
+    }
+
+    /// Highest contiguous 0-indexed `.wal` frame seq currently held locally under this peer's
+    /// own WAL writer id.
+    pub fn local_wal_watermark(&self, path: &str) -> Option<u64> {
+        self.syncer.local_wal_watermark(path)
+    }
+
+    /// Record a direct `SyncMsg::Hello` from `peer` at `now_ms` for Layer 1 sync confirmation.
+    pub fn observe_direct_hello(&mut self, peer: [u8; 32], msg: &SyncMsg, now_ms: u64) -> bool {
+        self.confirm.observe_hello(peer, msg, now_ms)
+    }
+
+    /// Project all observed direct-peer `Hello` digests against this peer's current local state.
+    pub fn confirm_snapshot(&self) -> SyncConfirmSnapshot {
+        self.confirm.snapshot(&self.syncer, &self.mode)
     }
 
     /// Monotonic counter bumped on every `Syncer` state mutation (for wake settle quiet detection).
