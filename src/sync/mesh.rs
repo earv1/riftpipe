@@ -887,10 +887,10 @@ pub struct RunOpts {
     /// scanning (for example in strict sink mode, or when polling is used instead).
     pub watch_rx: Option<UnboundedReceiver<PathBuf>>,
     /// Fallback periodic directory rescan for local edits when no filesystem watcher is active.
-    /// Ignored in strict sink mode ([`SyncMode::is_strict_sink`]).
+    /// Ignored when `!mode.has_outbound()` (for example in strict sink mode).
     pub poll: bool,
-    /// Outbound publication mode (`ReadWrite` by default; [`SyncMode::sink`] or
-    /// [`SyncMode::sink_allowing`] for read-only / allow-listed sink peers).
+    /// Local inbound/outbound replication policy (`ReadWrite` by default; [`SyncMode::sink`],
+    /// [`SyncMode::sink_allowing`], [`SyncMode::scoped`], or [`SyncMode::upstream_only`]).
     pub mode: SyncMode,
     /// Optional programmatic shutdown trigger. When resolved (sent or sender dropped), the
     /// session persists the peer book, flushes queued outbound messages up to `SHUTDOWN_FLUSH`,
@@ -1766,13 +1766,20 @@ async fn run_inner(
                                         active_delegation = None;
                                     }
                                     let mut confirm_dirty = peer.generation() != gen_before;
-                                    if direct {
-                                        let now = clock_ms();
-                                        if let Some(hello_msg) = &ob.hello_msg {
-                                            if peer.observe_direct_hello(from, hello_msg, now) {
-                                                confirm_dirty = true;
-                                            }
+                                    let now = clock_ms();
+                                    if let Some(hello_msg) = &ob.hello_msg {
+                                        let observed = if direct {
+                                            peer.observe_direct_hello(from, hello_msg, now)
+                                        } else if let Some(author) = ob.author {
+                                            peer.observe_direct_hello(author, hello_msg, now)
+                                        } else {
+                                            peer.observe_relayed_hello(hello_msg, now)
+                                        };
+                                        if observed {
+                                            confirm_dirty = true;
                                         }
+                                    }
+                                    if direct {
                                         if let Some(cmp) = ob.hello {
                                             let _ = session.handle(MeshInput::HelloObserved {
                                                 from,

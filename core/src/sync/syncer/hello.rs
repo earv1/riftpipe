@@ -54,8 +54,9 @@ impl Syncer {
     }
 
     /// [`Self::compare_hello`] under `mode`: `we_ahead` is only set for paths permitted by
-    /// `mode.allows_outbound_path`, while `they_ahead` still observes every path so a sink
-    /// never triggers anti-entropy churn on suppressed local edits yet still notices peer writes.
+    /// `mode.allows_outbound_path`, and `they_ahead` is only set for paths permitted by
+    /// `mode.allows_inbound_path`, so sinks and scoped peers avoid anti-entropy churn on
+    /// suppressed/out-of-scope paths while still noticing in-scope peer writes.
     pub fn compare_hello_in_mode(&self, msg: &SyncMsg, mode: &SyncMode) -> Option<HelloCmp> {
         self.compare_hello_excluding_in_mode(msg, |_| false, mode)
     }
