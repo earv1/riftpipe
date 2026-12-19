@@ -28,6 +28,13 @@ impl TreePeer {
     /// is several patches. Drivers send all of them.
     pub(crate) fn local_changes(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
         let Some(rel) = rel_of(path, dir) else { return Vec::new() };
+        if !self.mode.allows_outbound_path(&rel) {
+            return Vec::new();
+        }
+        self.local_changes_for_rel(path, dir, rel)
+    }
+
+    fn local_changes_for_rel(&mut self, path: &Path, dir: &Path, rel: String) -> Vec<SyncMsg> {
         if self.held_checkout_alias(dir, &rel)
             || (self.text.unknown && !is_text_path(&rel) && self.text.blocks(&rel))
         {
@@ -153,13 +160,14 @@ impl TreePeer {
                     SyncMsg::TextDelta { .. } | SyncMsg::Delete { .. } | SyncMsg::Restore { .. } => {
                         replies.extend(self.apply_text(dir, path, msg));
                     }
+                    SyncMsg::Resync { .. } if !self.mode.allows_outbound_path(path) => {}
                     SyncMsg::Resync { .. } if self.text_busy(path) => replies.extend(self.local_text_change(dir, path)),
                     SyncMsg::Resync { .. } => replies.extend(self.syncer.current_path_reply(path)),
                     _ => {}
                 }
             }
             self.report_parked();
-            return replies.into_iter().filter_map(|m| self.publishable(m)).collect();
+            return replies.into_iter().filter_map(|m| self.publishable_outbound(m)).collect();
         }
         if matches!(msg, SyncMsg::TextDelta { .. }) {
             return replies;
@@ -177,7 +185,7 @@ impl TreePeer {
         };
         if let Some(path) = &pre {
             let full = dir.join(path);
-            if !escapes(path) && !hidden(path) && self.seen.contains_key(path) {
+            if !escapes(path) && !hidden(path) && self.seen.contains_key(path) && self.mode.allows_outbound_path(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_changes(&full, dir));
@@ -189,7 +197,7 @@ impl TreePeer {
         // overwriting it (its fields then also reach the sender, as a reply).
         if let SyncMsg::Record { path, .. } = &msg {
             let full = dir.join(path);
-            if is_record_path(path) && !escapes(path) && !hidden(path) {
+            if is_record_path(path) && !escapes(path) && !hidden(path) && self.mode.allows_outbound_path(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_change(&full, dir));
@@ -227,7 +235,7 @@ impl TreePeer {
         if let Some(p) = save.filter(|p| !escapes(p) && !hidden(p) && saved_by_change.as_ref() != Some(p)) {
             self.save_record(dir, &p);
         }
-        replies.into_iter().filter_map(|m| self.publishable(m)).collect()
+        replies.into_iter().filter_map(|m| self.publishable_outbound(m)).collect()
     }
 
     pub(super) fn retry_tick(&mut self, dir: &Path, except_text: Option<&str>) -> Vec<SyncMsg> {
@@ -250,7 +258,7 @@ impl TreePeer {
                 out.extend(self.retry_current_write(dir, path));
             }
         }
-        out.into_iter().filter_map(|m| self.publishable(m)).collect()
+        out.into_iter().filter_map(|m| self.publishable_outbound(m)).collect()
     }
 
     fn retry_current_write(&mut self, dir: &Path, path: String) -> Vec<SyncMsg> {
@@ -258,7 +266,7 @@ impl TreePeer {
             return self.write_wal_merged(dir, path).into_iter().collect();
         }
         let mut replies = Vec::new();
-        if is_record_path(&path) || riftpipe_core::sync::is_image_path(&path) {
+        if (is_record_path(&path) || riftpipe_core::sync::is_image_path(&path)) && self.mode.allows_outbound_path(&path) {
             let file = dir.join(&path);
             if std::fs::read(&file).ok().map(|b| *blake3::hash(&b).as_bytes()).as_ref() != self.seen.get(&path) {
                 replies.extend(self.local_changes(&file, dir));
@@ -326,13 +334,17 @@ impl TreePeer {
     /// is now so raw lines appended but not yet reported are framed (and returned to send)
     /// rather than overwritten. Prints `SYNCED:{path}` on success.
     fn write_wal_merged(&mut self, dir: &Path, path: String) -> Option<SyncMsg> {
-        let current = std::fs::read(dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
-        let (msg, text) = match current {
-            Some(text) => {
-                let obs = self.syncer.wal_observe(&path, &text);
-                (obs.msg, obs.text)
+        let (msg, text) = if self.mode.allows_outbound_path(&path) {
+            let current = std::fs::read(dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
+            match current {
+                Some(text) => {
+                    let obs = self.syncer.wal_observe(&path, &text);
+                    (obs.msg, obs.text)
+                }
+                None => (None, self.syncer.wal_text(&path).unwrap_or_default()),
             }
-            None => (None, self.syncer.wal_text(&path).unwrap_or_default()),
+        } else {
+            (None, self.syncer.wal_text(&path).unwrap_or_default())
         };
         if self.write_wal_file(dir, &path, text) {
             println!("SYNCED:{path}");
@@ -345,12 +357,14 @@ impl TreePeer {
     /// its own record) and return its message as a reply. Otherwise delete it. `None` unless a
     /// reply is produced.
     fn remove_merged_or_recreate(&mut self, dir: &Path, path: String) -> Option<Vec<SyncMsg>> {
-        let full = dir.join(&path);
-        let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
-        if on_disk.is_some() && on_disk.as_ref() != self.seen.get(&path) {
-            // Edited locally but not pushed yet: that edit beats the delete — re-create it.
-            self.seen.remove(&path);
-            return Some(self.local_changes(&full, dir));
+        if self.mode.allows_outbound_path(&path) {
+            let full = dir.join(&path);
+            let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
+            if on_disk.is_some() && on_disk.as_ref() != self.seen.get(&path) {
+                // Edited locally but not pushed yet: that edit beats the delete — re-create it.
+                self.seen.remove(&path);
+                return Some(self.local_changes(&full, dir));
+            }
         }
         self.remove_merged(dir, path);
         None
@@ -396,15 +410,22 @@ impl TreePeer {
     /// "events were lost" ([`watch`] sends it for an overflow or a watch error) and asks for a
     /// full rescan.
     pub(crate) fn watch_event(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
+        if self.mode.is_strict_sink() {
+            return Vec::new();
+        }
         if path == dir {
             self.request_rescan();
             return Vec::new();
         }
         let Some(rel) = rel_of(path, dir) else { return Vec::new() };
-        self.touched.insert(rel);
         if !path.is_dir() {
+            if !self.mode.allows_outbound_path(&rel) {
+                return Vec::new();
+            }
+            self.touched.insert(rel);
             return self.local_changes(path, dir);
         }
+        self.touched.insert(rel);
         let mut files = Vec::new();
         scan_files(path, &mut files);
         self.scanned_files += files.len() as u64;
@@ -464,6 +485,11 @@ impl TreePeer {
     /// memo path is checked; otherwise only last call's missing ones and the `touched` ones (a
     /// touched directory covers every memo path under it).
     pub(super) fn detect_missing_in(&mut self, dir: &Path, full: bool) -> Vec<SyncMsg> {
+        if self.mode.is_strict_sink() {
+            self.touched.clear();
+            self.missing.clear();
+            return Vec::new();
+        }
         let touched = std::mem::take(&mut self.touched);
         let mut candidates: HashSet<String> = if full {
             self.seen.keys().cloned().collect()
@@ -481,6 +507,7 @@ impl TreePeer {
             c
         };
         candidates.extend(self.text.blocked.iter().chain(self.text.reserved.iter()).cloned());
+        candidates.retain(|r| self.mode.allows_outbound_path(r));
         self.stat_checks += candidates.len() as u64;
         let now: HashSet<String> = candidates.into_iter().filter(|r| {
             if is_text_path(r) {
@@ -567,7 +594,7 @@ impl TreePeer {
                 if recs.remove(&rel).is_some() {
                     let _ = std::fs::remove_file(record_path(&records, &rel));
                 }
-                let _ = self.local_change(&p, dir);
+                let _ = self.local_changes_for_rel(&p, dir, rel);
                 continue;
             }
             let Ok(bytes) = std::fs::read(&p) else { continue };

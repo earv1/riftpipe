@@ -407,7 +407,7 @@ impl TreePeer {
         if self.recovery_auth_blocked {
             return None;
         }
-        let msg = self.publishable(msg)?;
+        let msg = self.publishable_outbound(msg)?;
         self.auth.sign_mesh(msg)
     }
 
@@ -420,13 +420,13 @@ impl TreePeer {
         if self.recovery_auth_blocked {
             return None;
         }
+        let msg = self.publishable_outbound(msg)?;
         if self.view_only() {
             if !std::mem::replace(&mut self.warned_view_only, true) {
                 eprintln!("[access] this board is view-only for this device (anyone with the link can view; only members edit) — local edits stay on this machine; ask an admin to approve this device to edit");
             }
             return None;
         }
-        let msg = self.publishable(msg)?;
         match self.auth.sign_local(msg) {
             SignLocalOutcome::Send(out) => Some(out),
             SignLocalOutcome::ViewOnly | SignLocalOutcome::Unavailable => None,

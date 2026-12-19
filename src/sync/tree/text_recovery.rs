@@ -105,6 +105,12 @@ impl TreePeer {
         msg.without_blocked_paths(|path| self.text.blocks(path))
     }
 
+    /// Filter an outbound [`SyncMsg`] for both text-recovery holds and this peer's [`SyncMode`].
+    pub(super) fn publishable_outbound(&self, msg: SyncMsg) -> Option<SyncMsg> {
+        let msg = self.publishable(msg)?;
+        self.mode.filter_outbound(msg)
+    }
+
     fn block_text(&mut self, path: &str, error: std::io::Error) {
         if self.text.mark_blocked(path) {
             eprintln!("[recovery] {path}: {error} — holding this path");
