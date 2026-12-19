@@ -479,7 +479,7 @@ async fn main() {
             };
             let res = if opts.accept {
                 match opts.pos.first() {
-                    Some(dir) => connect_accept(dir, &opts, discovery).await,
+                    Some(dir) => connect_accept(dir, &opts, discovery, None).await,
                     None => {
                         eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
                         return;
@@ -487,7 +487,7 @@ async fn main() {
                 }
             } else {
                 match (opts.pos.first(), opts.pos.get(1)) {
-                    (Some(target), Some(dir)) => connect_dial(target, dir, &opts, discovery).await,
+                    (Some(target), Some(dir)) => connect_dial(target, dir, &opts, discovery, None).await,
                     _ => {
                         eprintln!("usage: riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://…] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
                         eprintln!("       riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
@@ -768,6 +768,7 @@ async fn connect_dial(
     dir: &str,
     opts: &Opts,
     discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> riftpipe::net::Result<()> {
     // A share link carries the ticket in its URL fragment (after the LAST '#').
     let target = target.rsplit('#').next().unwrap_or(target);
@@ -775,7 +776,7 @@ async fn connect_dial(
         // Browser mesh path: join the board's sealed gossip swarm as a native
         // peer. The ticket's BoardSecret derives the topic + frame cipher.
         let dir = riftpipe::sync::tree::prepare_dir(std::path::Path::new(dir))?;
-        let (watcher, mut rx) = riftpipe::sync::tree::watch(&dir);
+        let (watcher, rx) = riftpipe::sync::tree::watch(&dir);
         let mut peer = riftpipe::sync::tree::TreePeer::new();
         peer.lock_mesh_tree(&dir)?;
         let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&decoded.board);
@@ -786,8 +787,21 @@ async fn connect_dial(
             decoded.addr.id,
             dir.display()
         );
-        return riftpipe::sync::mesh::join_and_run_with(decoded.board, decoded.addr, discovery, &dir, &mut peer, &mut rx, watcher.is_none())
-            .await;
+        let mut run_opts = riftpipe::sync::mesh::RunOpts::new()
+            .with_watch(rx)
+            .with_poll(watcher.is_none());
+        if let Some(stop) = shutdown {
+            run_opts = run_opts.with_shutdown(stop);
+        }
+        return riftpipe::sync::mesh::join_and_run_with_opts(
+            decoded.board,
+            decoded.addr,
+            discovery,
+            &dir,
+            &mut peer,
+            run_opts,
+        )
+        .await;
     }
     if riftpipe_core::security::ticket::is_prefixed_link(target) {
         return Err(riftpipe::net::anyerr("invalid or unsupported board ticket (t2./inv1.)"));
@@ -800,7 +814,13 @@ async fn connect_dial(
         .clone()
         .unwrap_or_else(|| "ws://127.0.0.1:9000".to_string());
     let counters = Arc::new(Counters::default());
-    let res = riftpipe::sync::tree::connect(&signal, target, dir, counters.clone()).await;
+    let res = match shutdown {
+        Some(stop) => tokio::select! {
+            r = riftpipe::sync::tree::connect(&signal, target, dir, counters.clone()) => r,
+            _ = stop => Ok(()),
+        },
+        None => riftpipe::sync::tree::connect(&signal, target, dir, counters.clone()).await,
+    };
     eprintln!(
         "[riftpipe] session ended — ↑{}B ↓{}B",
         counters.sent.load(std::sync::atomic::Ordering::Relaxed),
@@ -958,6 +978,7 @@ async fn connect_accept(
     dir: &str,
     opts: &Opts,
     discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+    mut shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> riftpipe::net::Result<()> {
     use riftpipe::sync::{mesh, tree};
     use std::time::Duration;
@@ -972,41 +993,40 @@ async fn connect_accept(
     let host = mesh::load_or_create_host(&dir, opts.new_board)?;
     let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&host.board);
     apply_auth(&mut peer, &dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
-    let (watcher, mut rx) = tree::watch(&dir);
+    let (watcher, rx) = tree::watch(&dir);
 
     // Go online (best-effort relay home) so the ticket dials cross-network.
-    let peers = mesh::load_peer_book(&dir, host.board.topic());
-    let conn = mesh::MeshConn::join_with(mesh::JoinOpts {
-        board: host.board,
-        bootstrap: None,
-        secret_key: Some(host.secret_key()),
-        peers,
-        discovery,
-        relay_only: false,
-        allowed_relays: Vec::new(),
-    })
-    .await?;
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.endpoint().online()).await;
-    let addr = local_addr(conn.endpoint()).await;
-    let ticket = mesh::encode_ticket(&host.board, &addr, &[]);
-    let sidecar = write_ticket_sidecar(&dir, &ticket);
+    let Some(session) = (match shutdown.as_mut() {
+        Some(stop) => tokio::select! {
+            r = mesh::open_host(&dir, host, discovery, Duration::from_secs(5)) => Some(r?),
+            _ = stop => None,
+        },
+        None => Some(mesh::open_host(&dir, host, discovery, Duration::from_secs(5)).await?),
+    }) else {
+        return Ok(());
+    };
+    let sidecar = write_ticket_sidecar(&dir, &session.ticket);
     announce_ticket(
-        &ticket,
+        &session.ticket,
         &sidecar,
         opts.print_ticket,
         "share this ticket — a browser or CLI joins the same sealed board with `connect`",
     );
-    let host_file_name = if host.version == 2 { mesh::HOST_FILE_V2 } else { mesh::HOST_FILE };
+    let host_file_name = if session.host.version == 2 { mesh::HOST_FILE_V2 } else { mesh::HOST_FILE };
     eprintln!(
         "[mesh] host id {} (board {}) — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
-        conn.endpoint().id(),
-        mesh::board_fingerprint(&host.board),
+        session.conn.endpoint().id(),
+        mesh::board_fingerprint(&session.host.board),
         dir.display(),
         host_file_name
     );
     eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir.display());
 
-    mesh::run(conn, &dir, &mut peer, &mut rx, watcher.is_none()).await
+    let mut run_opts = mesh::RunOpts::new().with_watch(rx).with_poll(watcher.is_none());
+    if let Some(stop) = shutdown {
+        run_opts = run_opts.with_shutdown(stop);
+    }
+    mesh::run_with(session.conn, &dir, &mut peer, run_opts).await
 }
 
 /// The `<dir>.ticket` sidecar for scripts: owner-only, sealed when `dir` holds the
@@ -1290,7 +1310,7 @@ async fn stop_boards(
 fn board_thread(
     entry: riftpipe::boards::list::BoardEntry,
     mut opts: Opts,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
+    stop: tokio::sync::oneshot::Receiver<()>,
     status: Arc<std::sync::Mutex<riftpipe::boards::run::RunStatus>>,
 ) {
     use riftpipe::boards::run::BoardRunState;
@@ -1310,7 +1330,21 @@ fn board_thread(
 
     let dir = entry.dir.to_string_lossy().into_owned();
     rt.block_on(async move {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        {
+            let stopped = stopped.clone();
+            tokio::spawn(async move {
+                let _ = stop.await;
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = shutdown_tx.send(true);
+            });
+        }
+
         loop {
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             match entry.role {
                 Role::Host => {
                     opts.accept = true;
@@ -1340,21 +1374,24 @@ fn board_thread(
             }
 
             let discovery = discovery_config(&opts).expect("checked");
-            let res = match entry.role {
-                Role::Host => {
-                    tokio::select! {
-                        r = connect_accept(&dir, &opts, discovery) => r,
-                        _ = &mut stop => return,
-                    }
+            let (session_stop_tx, session_stop_rx) = tokio::sync::oneshot::channel();
+            let mut watch_stop = shutdown_rx.clone();
+            let stop_bridge = tokio::spawn(async move {
+                if *watch_stop.borrow() || watch_stop.changed().await.is_ok() {
+                    let _ = session_stop_tx.send(());
                 }
+            });
+            let res = match entry.role {
+                Role::Host => connect_accept(&dir, &opts, discovery, Some(session_stop_rx)).await,
                 Role::Join => {
                     let link = entry.link.as_deref().unwrap_or("");
-                    tokio::select! {
-                        r = connect_dial(link, &dir, &opts, discovery) => r,
-                        _ = &mut stop => return,
-                    }
+                    connect_dial(link, &dir, &opts, discovery, Some(session_stop_rx)).await
                 }
             };
+            stop_bridge.abort();
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
 
             let (msg, err_opt) = match res {
                 Ok(()) => ("ok".to_string(), None),
@@ -1379,9 +1416,10 @@ fn board_thread(
                 );
             }
 
+            let mut watch_sleep = shutdown_rx.clone();
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {}
-                _ = &mut stop => return,
+                _ = watch_sleep.changed() => return,
             }
         }
     });

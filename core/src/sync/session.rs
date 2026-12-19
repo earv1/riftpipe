@@ -20,8 +20,8 @@ use crate::security::identity::ClaimDelegation;
 use crate::sync::antientropy::{AeStats, AntiEntropy};
 use crate::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use crate::sync::{
-    AuthCompleteAnswers, DurableKind, HelloCmp, MeshAssembler, MeshMsg, PeerVersion, SyncMsg,
-    Syncer, VersionMonitor, AUTH_COMPLETE_REQUEST_MS, PROTOCOL_VERSION,
+    AuthCompleteAnswers, DurableKind, HelloCmp, MeshAssembler, MeshMsg, PeerVersion, SyncMode,
+    SyncMsg, Syncer, VersionMonitor, AUTH_COMPLETE_REQUEST_MS, PROTOCOL_VERSION,
 };
 
 /// Minimum interval between `LogLagged` effects (10 s) so a burst of gossip lag
@@ -744,6 +744,31 @@ pub fn auth_complete_answer(
     auth_blocked: bool,
     blocked: impl Fn(&str) -> bool,
 ) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    auth_complete_answer_in_mode(
+        auth,
+        syncer,
+        my_id,
+        include_own_ask,
+        send_auth_complete,
+        auth_blocked,
+        blocked,
+        &SyncMode::ReadWrite,
+    )
+}
+
+/// [`auth_complete_answer`] under `mode`. Preserves `AuthComplete`, auth catch-up, and `Hello`
+/// in sink mode so sinks still advertise disk state and request missing files.
+#[allow(clippy::too_many_arguments)]
+pub fn auth_complete_answer_in_mode(
+    auth: &AuthSession,
+    syncer: &Syncer,
+    my_id: [u8; 32],
+    include_own_ask: bool,
+    send_auth_complete: bool,
+    auth_blocked: bool,
+    blocked: impl Fn(&str) -> bool,
+    mode: &SyncMode,
+) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = auth_catchup(
         auth,
         my_id,
@@ -757,7 +782,11 @@ pub fn auth_complete_answer(
     {
         return Vec::new();
     }
-    if let Some(hello) = syncer.hello().without_blocked_paths(&blocked) {
+    if let Some(hello) = syncer
+        .hello()
+        .without_blocked_paths(&blocked)
+        .and_then(|h| mode.filter_outbound(h))
+    {
         if let Some(signed) = auth.sign_mesh(hello) {
             out.push((Scope::Swarm, None, signed));
         }
@@ -785,6 +814,33 @@ pub fn neighbor_up_catchup(
     expand_reborn: bool,
     blocked: impl Fn(&str) -> bool,
 ) -> Vec<(Scope, Option<String>, MeshMsg)> {
+    neighbor_up_catchup_in_mode(
+        auth,
+        syncer,
+        my_id,
+        include_own_ask,
+        send_auth_complete,
+        auth_blocked,
+        expand_reborn,
+        blocked,
+        &SyncMode::ReadWrite,
+    )
+}
+
+/// [`neighbor_up_catchup`] under `mode`: preserves `Version`, auth catch-up, `auth.read_request()`,
+/// and `Hello`, while suppressing or allow-list filtering `full_state()` messages in [`SyncMode::Sink`].
+#[allow(clippy::too_many_arguments)]
+pub fn neighbor_up_catchup_in_mode(
+    auth: &AuthSession,
+    syncer: &Syncer,
+    my_id: [u8; 32],
+    include_own_ask: bool,
+    send_auth_complete: bool,
+    auth_blocked: bool,
+    expand_reborn: bool,
+    blocked: impl Fn(&str) -> bool,
+    mode: &SyncMode,
+) -> Vec<(Scope, Option<String>, MeshMsg)> {
     let mut out = vec![(
         Scope::Swarm,
         None,
@@ -806,15 +862,23 @@ pub fn neighbor_up_catchup(
     if let Some(req) = auth.read_request() {
         out.push((Scope::Swarm, None, req));
     }
-    if let Some(hello) = syncer.hello().without_blocked_paths(&blocked) {
+    if let Some(hello) = syncer
+        .hello()
+        .without_blocked_paths(&blocked)
+        .and_then(|h| mode.filter_outbound(h))
+    {
         if let Some(signed) = auth.sign_mesh(hello) {
             out.push((Scope::Swarm, None, signed));
         }
+    }
+    if mode.is_strict_sink() {
+        return out;
     }
     for msg in syncer
         .full_state()
         .into_iter()
         .filter_map(|m| m.without_blocked_paths(&blocked))
+        .filter_map(|m| mode.filter_outbound(m))
     {
         if expand_reborn {
             if let SyncMsg::TextDelta { path, .. } = &msg {
@@ -822,7 +886,11 @@ pub fn neighbor_up_catchup(
                     .durable(path)
                     .is_some_and(|r| matches!(r.kind, DurableKind::TextReborn { .. }))
                 {
-                    for reply in syncer.current_path_reply(path) {
+                    for reply in syncer
+                        .current_path_reply(path)
+                        .into_iter()
+                        .filter_map(|m| mode.filter_outbound(m))
+                    {
                         let key = coalesce_key(&reply);
                         if let Some(signed) = auth.sign_mesh(reply) {
                             out.push((Scope::Neighbors, key, signed));

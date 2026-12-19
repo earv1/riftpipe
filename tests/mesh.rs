@@ -2289,3 +2289,466 @@ async fn v7_peer_interops_on_legacy_board_and_skips_v8_frames() {
         std::fs::remove_dir_all(d).ok();
     }
 }
+
+async fn wait_host_addr(conn: &MeshConn) -> iroh::EndpointAddr {
+    let _ = tokio::time::timeout(Duration::from_secs(10), conn.endpoint().online()).await;
+    let mut addr = conn.endpoint().addr();
+    for _ in 0..100 {
+        if !addr.addrs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        addr = conn.endpoint().addr();
+    }
+    assert!(!addr.addrs.is_empty(), "host never got a dialable address");
+    addr
+}
+
+fn wal_payloads(path: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            assert!(l.starts_with('@'), "expected canonical WAL frame line, got {l:?}");
+            l.splitn(4, ' ')
+                .nth(3)
+                .unwrap_or_else(|| panic!("malformed WAL frame line: {l:?}"))
+                .to_string()
+        })
+        .collect()
+}
+
+fn append_wal_line(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// Writer -> strict sink (`.wal`, `.md`, LWW): all inbound files arrive byte-identical,
+/// while local edits, new files, and deletes on the sink emit zero outbound mutations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_to_strict_sink_receives_all_types_and_emits_zero_outbound() {
+    use riftpipe::sync::mesh::{join_and_run_with_opts, run_with, RunOpts};
+
+    let dw = dir("sink-strict-writer");
+    let ds = dir("sink-strict-sink");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("writer host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    // Seed initial writer files across all three sync types: .wal, .md, and LWW.
+    std::fs::write(dw.join("events.wal"), "{\"seq\":1}\n").unwrap();
+    std::fs::write(dw.join("board.md"), "# writer board\n").unwrap();
+    std::fs::write(dw.join("data.json"), "{\"v\":1}").unwrap();
+
+    let (tx_w, rx_w) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (stop_w_tx, stop_w_rx) = tokio::sync::oneshot::channel();
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+
+    let dw_task = dw.clone();
+    let w_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(
+            host,
+            &dw_task,
+            &mut peer,
+            RunOpts::new().with_watch(rx_w).with_shutdown(stop_w_rx),
+        )
+        .await
+    });
+
+    let (ds_task, addr) = (ds.clone(), host_addr.clone());
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr,
+            DiscoveryConfig::default(),
+            &ds_task,
+            &mut peer,
+            RunOpts::sink().with_shutdown(stop_s_rx),
+        )
+        .await
+    });
+
+    wait_for(
+        &[ds.join("events.wal"), ds.join("board.md"), ds.join("data.json")],
+        "strict sink receives writer .wal, .md, and LWW files",
+    )
+    .await;
+    assert_eq!(wal_payloads(&ds.join("events.wal")), vec!["{\"seq\":1}"]);
+    assert_eq!(std::fs::read_to_string(ds.join("board.md")).unwrap(), "# writer board\n");
+    assert_eq!(std::fs::read_to_string(ds.join("data.json")).unwrap(), "{\"v\":1}");
+
+    // Mutate and delete locally on the strict sink: none of these may reach the writer.
+    std::fs::write(ds.join("board.md"), "# local sink mutation\n").unwrap();
+    append_wal_line(&ds.join("events.wal"), "{\"seq\":999,\"from\":\"sink\"}");
+    std::fs::write(ds.join("sink-only.json"), "{\"sink\":true}").unwrap();
+    std::fs::write(ds.join("sink-only.wal"), "{\"sink_wal\":true}\n").unwrap();
+    std::fs::remove_file(ds.join("data.json")).unwrap();
+
+    // Writer emits a fresh update after sink mutations so we prove the link is active
+    // and anti-entropy has settled while emitting zero sink mutations back.
+    std::fs::write(dw.join("after.json"), "{\"ok\":true}").unwrap();
+    tx_w.send(dw.join("after.json")).unwrap();
+    wait_for(&[ds.join("after.json")], "strict sink keeps receiving writer updates").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    assert!(!dw.join("sink-only.json").exists(), "strict sink LWW file leaked to writer");
+    assert!(!dw.join("sink-only.wal").exists(), "strict sink WAL file leaked to writer");
+    assert_eq!(
+        std::fs::read_to_string(dw.join("board.md")).unwrap(),
+        "# writer board\n",
+        "strict sink .md edit leaked to writer"
+    );
+    assert_eq!(
+        wal_payloads(&dw.join("events.wal")),
+        vec!["{\"seq\":1}"],
+        "strict sink .wal append leaked to writer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dw.join("data.json")).unwrap(),
+        "{\"v\":1}",
+        "strict sink delete propagated to writer"
+    );
+
+    let _ = stop_s_tx.send(());
+    let _ = stop_w_tx.send(());
+    let s_res = tokio::time::timeout(Duration::from_secs(10), s_task)
+        .await
+        .expect("sink shutdown timed out")
+        .expect("sink task panicked");
+    let w_res = tokio::time::timeout(Duration::from_secs(10), w_task)
+        .await
+        .expect("writer shutdown timed out")
+        .expect("writer task panicked");
+    assert!(s_res.is_ok(), "sink shutdown returned error: {s_res:?}");
+    assert!(w_res.is_ok(), "writer shutdown returned error: {w_res:?}");
+
+    for d in [&dw, &ds] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// Writer -> allow-listed sink (`checkpoints/`): writer `.wal` arrives on sink,
+/// `checkpoints/writer.json` reaches writer, while non-allow-listed edits/deletes
+/// (including sibling prefix `checkpoints2/nope.json`) never propagate and anti-entropy settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_to_allow_listed_sink_publishes_only_allow_listed_paths() {
+    use riftpipe::sync::mesh::{join_and_run_with_opts, run_with, RunOpts};
+
+    let dw = dir("sink-allow-writer");
+    let ds = dir("sink-allow-sink");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("writer host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    std::fs::create_dir_all(dw.join("metrics")).unwrap();
+    std::fs::write(dw.join("metrics/events.wal"), "{\"m\":1}\n").unwrap();
+    std::fs::write(dw.join("writer.json"), "{\"owner\":\"writer\"}").unwrap();
+    std::fs::write(dw.join("board.md"), "# authoritative\n").unwrap();
+
+    let (tx_w, rx_w) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (tx_s, rx_s) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (stop_w_tx, stop_w_rx) = tokio::sync::oneshot::channel();
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+
+    let dw_task = dw.clone();
+    let w_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(
+            host,
+            &dw_task,
+            &mut peer,
+            RunOpts::new().with_watch(rx_w).with_shutdown(stop_w_rx),
+        )
+        .await
+    });
+
+    let (ds_task, addr) = (ds.clone(), host_addr.clone());
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr,
+            DiscoveryConfig::default(),
+            &ds_task,
+            &mut peer,
+            RunOpts::sink_allowing(["checkpoints/"])
+                .with_watch(rx_s)
+                .with_shutdown(stop_s_rx),
+        )
+        .await
+    });
+
+    wait_for(
+        &[ds.join("metrics/events.wal"), ds.join("writer.json"), ds.join("board.md")],
+        "allow-listed sink receives writer files",
+    )
+    .await;
+    assert_eq!(wal_payloads(&ds.join("metrics/events.wal")), vec!["{\"m\":1}"]);
+
+    // Sink writes both allow-listed and non-allow-listed paths (including sibling prefix
+    // `checkpoints2/`), plus deletes a writer-owned file locally.
+    std::fs::create_dir_all(ds.join("checkpoints")).unwrap();
+    std::fs::create_dir_all(ds.join("checkpoints2")).unwrap();
+    std::fs::write(ds.join("checkpoints/writer.json"), "{\"cursor\":42}").unwrap();
+    std::fs::write(ds.join("checkpoints2/nope.json"), "{\"nope\":true}").unwrap();
+    std::fs::write(ds.join("disallowed.json"), "{\"nope\":true}").unwrap();
+    std::fs::remove_file(ds.join("writer.json")).unwrap();
+
+    tx_s.send(ds.join("checkpoints/writer.json")).unwrap();
+    tx_s.send(ds.join("checkpoints2/nope.json")).unwrap();
+    tx_s.send(ds.join("disallowed.json")).unwrap();
+    tx_s.send(ds.join("writer.json")).unwrap();
+
+    wait_for(
+        &[dw.join("checkpoints/writer.json")],
+        "allow-listed checkpoint reaches writer",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(dw.join("checkpoints/writer.json")).unwrap(),
+        "{\"cursor\":42}"
+    );
+
+    // Confirm another round-trip and let delete/anti-entropy ticks settle.
+    append_wal_line(&dw.join("metrics/events.wal"), "{\"m\":2}");
+    tx_w.send(dw.join("metrics/events.wal")).unwrap();
+    tokio::time::timeout(BUDGET, async {
+        while wal_payloads(&ds.join("metrics/events.wal")) != vec!["{\"m\":1}", "{\"m\":2}"] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("writer WAL append arrives on allow-listed sink");
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    assert!(
+        !dw.join("checkpoints2/nope.json").exists(),
+        "sibling prefix checkpoints2/ must not bypass checkpoints/ allow-list"
+    );
+    assert!(
+        !dw.join("disallowed.json").exists(),
+        "non-allow-listed file leaked to writer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dw.join("writer.json")).unwrap(),
+        "{\"owner\":\"writer\"}",
+        "non-allow-listed delete propagated to writer"
+    );
+
+    // Anti-entropy settles with no loop: idle `.riftpipe-sync.json` and files stay stable.
+    let status_file = ds.join(riftpipe::sync::status::SYNC_FILE);
+    let snap_before = std::fs::read(&status_file).unwrap();
+    let ckpt_mtime = std::fs::metadata(dw.join("checkpoints/writer.json"))
+        .and_then(|m| m.modified())
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(std::fs::read(&status_file).unwrap(), snap_before);
+    assert_eq!(
+        std::fs::metadata(dw.join("checkpoints/writer.json"))
+            .and_then(|m| m.modified())
+            .unwrap(),
+        ckpt_mtime
+    );
+
+    let _ = stop_s_tx.send(());
+    let _ = stop_w_tx.send(());
+    let s_res = tokio::time::timeout(Duration::from_secs(10), s_task)
+        .await
+        .expect("allow-listed sink shutdown timed out")
+        .expect("allow-listed sink task panicked");
+    let w_res = tokio::time::timeout(Duration::from_secs(10), w_task)
+        .await
+        .expect("writer shutdown timed out")
+        .expect("writer task panicked");
+    assert!(s_res.is_ok(), "sink shutdown returned error: {s_res:?}");
+    assert!(w_res.is_ok(), "writer shutdown returned error: {w_res:?}");
+
+    for d in [&dw, &ds] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// Restricted `LinkViewer` board: a strict sink joins without write approval or device grant
+/// and receives initial and subsequent writer updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restricted_link_viewer_strict_sink_receives_without_write_approval() {
+    use riftpipe::sync::mesh::{join_and_run_with_opts, run_with, RunOpts};
+    use riftpipe_core::security::epoch::AccessMode;
+    use riftpipe_core::security::identity::DeviceKey;
+
+    let df = dir("sink-lv-founder");
+    let ds = dir("sink-lv-sink");
+    let secret = riftpipe_core::security::crypto::generate_secret();
+    let board = BoardSecret::Legacy(secret);
+
+    let host = MeshConn::join(board, None).await.expect("founder host join");
+    let host_addr = wait_host_addr(&host).await;
+
+    std::fs::write(df.join("events.wal"), "{\"n\":1}\n").unwrap();
+    std::fs::write(df.join("board.md"), "# link-viewer board\n").unwrap();
+
+    let (tx_f, rx_f) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (stop_f_tx, stop_f_rx) = tokio::sync::oneshot::channel();
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+
+    let df_task = df.clone();
+    let f_task = tokio::spawn(async move {
+        let founder = DeviceKey::from_seed(&[91u8; 32]);
+        let mut peer = TreePeer::new();
+        peer.set_identity(DeviceKey::from_seed(&[91u8; 32]), true);
+        peer.set_board(BoardBinding::legacy(topic_from_secret(&secret)));
+        peer.add_trust(founder.genesis());
+        peer.add_trust(founder.set_access(AccessMode::LinkViewer, 1, [9u8; 16]));
+        run_with(
+            host,
+            &df_task,
+            &mut peer,
+            RunOpts::new().with_watch(rx_f).with_shutdown(stop_f_rx),
+        )
+        .await
+    });
+
+    // Strict sink joins with NO identity and NO write approval.
+    let (ds_task, addr) = (ds.clone(), host_addr.clone());
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            addr,
+            DiscoveryConfig::default(),
+            &ds_task,
+            &mut peer,
+            RunOpts::sink().with_shutdown(stop_s_rx),
+        )
+        .await
+    });
+
+    wait_for(
+        &[ds.join("events.wal"), ds.join("board.md")],
+        "strict sink receives initial files on LinkViewer board",
+    )
+    .await;
+    assert_eq!(wal_payloads(&ds.join("events.wal")), vec!["{\"n\":1}"]);
+    assert_eq!(std::fs::read_to_string(ds.join("board.md")).unwrap(), "# link-viewer board\n");
+
+    // Live writer update also reaches the unapproved strict sink.
+    std::fs::write(df.join("live.json"), "{\"live\":true}").unwrap();
+    tx_f.send(df.join("live.json")).unwrap();
+    wait_for(
+        &[ds.join("live.json")],
+        "strict sink receives live updates on LinkViewer board",
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(ds.join("live.json")).unwrap(), "{\"live\":true}");
+
+    let _ = stop_s_tx.send(());
+    let _ = stop_f_tx.send(());
+    let s_res = tokio::time::timeout(Duration::from_secs(10), s_task)
+        .await
+        .expect("sink shutdown timed out")
+        .expect("sink task panicked");
+    let f_res = tokio::time::timeout(Duration::from_secs(10), f_task)
+        .await
+        .expect("founder shutdown timed out")
+        .expect("founder task panicked");
+    assert!(s_res.is_ok(), "sink shutdown returned error: {s_res:?}");
+    assert!(f_res.is_ok(), "founder shutdown returned error: {f_res:?}");
+
+    for d in [&df, &ds] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// Programmatic shutdown via `RunOpts::with_shutdown` cleanly persists the peer book,
+/// marks `.riftpipe-sync.json` stopped, and returns `Ok(())`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_opts_programmatic_shutdown_returns_ok_and_persists_peer_book() {
+    use riftpipe::sync::mesh::{join_and_run_with_opts, open_host, run_with, RunOpts};
+
+    let dh = dir("shutdown-host");
+    let ds = dir("shutdown-sink");
+    let host_file = load_or_create_host(&dh, false).expect("create host file");
+    let board = host_file.board;
+
+    let session = open_host(&dh, host_file, DiscoveryConfig::default(), Duration::from_secs(5))
+        .await
+        .expect("open_host");
+    let host_addr = wait_host_addr(&session.conn).await;
+
+    let (stop_h_tx, stop_h_rx) = tokio::sync::oneshot::channel();
+    let (stop_s_tx, stop_s_rx) = tokio::sync::oneshot::channel();
+
+    let dh_task = dh.clone();
+    let h_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        run_with(
+            session.conn,
+            &dh_task,
+            &mut peer,
+            RunOpts::new().with_shutdown(stop_h_rx),
+        )
+        .await
+    });
+
+    let ds_task = ds.clone();
+    let s_task = tokio::spawn(async move {
+        let mut peer = TreePeer::new();
+        join_and_run_with_opts(
+            board,
+            host_addr,
+            DiscoveryConfig::default(),
+            &ds_task,
+            &mut peer,
+            RunOpts::sink().with_shutdown(stop_s_rx),
+        )
+        .await
+    });
+
+    tokio::time::timeout(BUDGET, async {
+        while !(read_sync_status(&dh).is_some_and(|s| s.peers >= 1)
+            && read_sync_status(&ds).is_some_and(|s| s.peers >= 1))
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("host and sink never connected");
+
+    stop_s_tx.send(()).expect("send sink shutdown");
+    let s_res = tokio::time::timeout(Duration::from_secs(10), s_task)
+        .await
+        .expect("sink shutdown timed out")
+        .expect("sink task panicked");
+    assert!(s_res.is_ok(), "sink programmatic shutdown failed: {s_res:?}");
+    assert!(
+        read_sync_status(&ds).is_some_and(|s| s.state == "stopped"),
+        "sink .riftpipe-sync.json should report stopped after programmatic shutdown"
+    );
+    assert!(
+        !load_peer_book(&ds, board.topic()).ids().is_empty(),
+        "sink peer book should be persisted on programmatic shutdown"
+    );
+
+    stop_h_tx.send(()).expect("send host shutdown");
+    let h_res = tokio::time::timeout(Duration::from_secs(10), h_task)
+        .await
+        .expect("host shutdown timed out")
+        .expect("host task panicked");
+    assert!(h_res.is_ok(), "host programmatic shutdown failed: {h_res:?}");
+    assert!(
+        read_sync_status(&dh).is_some_and(|s| s.state == "stopped"),
+        "host .riftpipe-sync.json should report stopped after programmatic shutdown"
+    );
+
+    for d in [&dh, &ds] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}

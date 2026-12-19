@@ -105,6 +105,12 @@ impl TreePeer {
         msg.without_blocked_paths(|path| self.text.blocks(path))
     }
 
+    /// Filter an outbound [`SyncMsg`] for both text-recovery holds and this peer's [`SyncMode`].
+    pub(super) fn publishable_outbound(&self, msg: SyncMsg) -> Option<SyncMsg> {
+        let msg = self.publishable(msg)?;
+        self.mode.filter_outbound(msg)
+    }
+
     fn block_text(&mut self, path: &str, error: std::io::Error) {
         if self.text.mark_blocked(path) {
             eprintln!("[recovery] {path}: {error} — holding this path");
@@ -128,38 +134,42 @@ impl TreePeer {
             }
             let mut empty_over_tomb = false;
             if self.text.follow_up.contains(path) {
-                // A metadata-only commit did not touch the file. Admit a recreation
-                // as a separate intent, without releasing this path between commits.
-                let (observed, obs) = self.observe_checkout(dir, path)?;
-                match decide_follow_up(observed.as_deref(), &obs, self.text.confirmed_missing.contains(path)) {
-                    FollowUpDecision::BlockEmptyOverTomb => {
-                        empty_over_tomb = true;
-                    }
-                    FollowUpDecision::DraftSavedSnapshot => {
-                        let text = observed.as_deref().expect("snapshot requires observed file");
-                        if let TextDraft::Planned(next) = self.plan_text(path, state, obs.base, DraftTextInput::SavedSnapshot(text))? {
-                            self.text.follow_up.remove(path);
-                            self.text.drafts.insert(path.into(), *next);
-                            continue;
+                if !self.mode.allows_outbound_path(path) {
+                    self.text.follow_up.remove(path);
+                } else {
+                    // A metadata-only commit did not touch the file. Admit a recreation
+                    // as a separate intent, without releasing this path between commits.
+                    let (observed, obs) = self.observe_checkout(dir, path)?;
+                    match decide_follow_up(observed.as_deref(), &obs, self.text.confirmed_missing.contains(path)) {
+                        FollowUpDecision::BlockEmptyOverTomb => {
+                            empty_over_tomb = true;
                         }
-                        self.note_installed(path, observed.as_deref());
-                    }
-                    FollowUpDecision::DraftSavedDelete => {
-                        if let TextDraft::Planned(next) = self.plan_text(path, state, obs.base, DraftTextInput::SavedDelete)? {
-                            self.text.follow_up.remove(path);
-                            self.text.drafts.insert(path.into(), *next);
-                            continue;
+                        FollowUpDecision::DraftSavedSnapshot => {
+                            let text = observed.as_deref().expect("snapshot requires observed file");
+                            if let TextDraft::Planned(next) = self.plan_text(path, state, obs.base, DraftTextInput::SavedSnapshot(text))? {
+                                self.text.follow_up.remove(path);
+                                self.text.drafts.insert(path.into(), *next);
+                                continue;
+                            }
+                            self.note_installed(path, observed.as_deref());
                         }
-                        self.note_installed(path, observed.as_deref());
+                        FollowUpDecision::DraftSavedDelete => {
+                            if let TextDraft::Planned(next) = self.plan_text(path, state, obs.base, DraftTextInput::SavedDelete)? {
+                                self.text.follow_up.remove(path);
+                                self.text.drafts.insert(path.into(), *next);
+                                continue;
+                            }
+                            self.note_installed(path, observed.as_deref());
+                        }
+                        FollowUpDecision::AwaitingConfirmedRemoval => {
+                            return Err(recovery::storage_error("waiting for confirmed local removal"));
+                        }
+                        FollowUpDecision::Clean => {
+                            self.note_installed(path, observed.as_deref());
+                        }
                     }
-                    FollowUpDecision::AwaitingConfirmedRemoval => {
-                        return Err(recovery::storage_error("waiting for confirmed local removal"));
-                    }
-                    FollowUpDecision::Clean => {
-                        self.note_installed(path, observed.as_deref());
-                    }
+                    self.text.follow_up.remove(path);
                 }
-                self.text.follow_up.remove(path);
             }
             // A revoke can snapshot the old committed view while this merge is
             // blocked. The durable hold survives until this checked scan finds
@@ -435,8 +445,25 @@ impl TreePeer {
             }
         }
     }
+    /// Hydrate an already-committed text record on startup without ingesting local-only `.md`
+    /// files or drafting offline edits/deletes. Used for non-allow-listed paths on a sink peer.
+    pub(super) fn seed_text_readonly(&mut self, dir: &Path, path: &str) {
+        if let Err(e) = self.hydrate_text(dir, path, false) {
+            self.block_text(path, e);
+            return;
+        }
+        if self.syncer.durable(path).is_some() {
+            if let Ok(full) = recovery::tree_path(dir, path) {
+                if let Ok(observed) = recovery::observed_text(recovery::read_text(&full)) {
+                    self.note_installed(path, observed.as_deref());
+                }
+            }
+        }
+    }
+
 
     pub(super) fn apply_text(&mut self, dir: &Path, path: &str, msg: SyncMsg) -> Vec<SyncMsg> {
+        self.syncer.set_defer_conflicts(self.defer_conflicts_for(Some(path)));
         let Ok(mut state) = self.text_state(dir) else {
             self.text.deferred.insert(path.into());
             return Vec::new();

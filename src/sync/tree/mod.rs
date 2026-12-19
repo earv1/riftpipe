@@ -34,7 +34,7 @@ use std::time::Duration;
 use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::RebirthCounter;
-use riftpipe_core::sync::{HelloCmp, MeshMsg, Syncer};
+use riftpipe_core::sync::{HelloCmp, MeshMsg, SyncMode, Syncer};
 
 use crate::sync::recovery::TextRecovery;
 
@@ -160,6 +160,8 @@ pub struct TreePeer {
     /// The board's compensator lock (`<records>/late.lock`, flock), held for the process's life.
     late_lock: Option<std::fs::File>,
     text: TextRecovery,
+    /// Local outbound publication policy (`ReadWrite` by default; `Sink` filters outbound writes).
+    mode: SyncMode,
 }
 
 impl TreePeer {
@@ -197,12 +199,33 @@ impl TreePeer {
             revoke_stop: None,
             late_lock: None,
             text: TextRecovery::default(),
+            mode: SyncMode::ReadWrite,
         }
     }
 
     /// Allow dev/loopback server URLs in `TrustEntry::Server` (for hermetic tests).
     pub fn set_allow_dev_urls(&mut self, allow: bool) {
         self.auth.set_allow_dev_urls(allow);
+    }
+
+    /// Configure this peer's outbound sync mode (`ReadWrite` or `Sink`).
+    pub fn set_sync_mode(&mut self, mode: SyncMode) {
+        self.mode = mode;
+        self.syncer.set_defer_conflicts(self.defer_conflicts_for(None));
+    }
+
+    /// Whether root-origin `.md` conflicts should yield to the remote peer.
+    /// View-only devices always defer; sink peers defer for any path not permitted outbound.
+    pub(super) fn defer_conflicts_for(&self, path: Option<&str>) -> bool {
+        self.view_only()
+            || match path {
+                Some(p) => !self.mode.allows_outbound_path(p),
+                None => self.mode.is_strict_sink(),
+            }
+    }
+    /// Current outbound sync mode.
+    pub fn sync_mode(&self) -> &SyncMode {
+        &self.mode
     }
 
     /// Monotonic counter bumped on every `Syncer` state mutation (for wake settle quiet detection).

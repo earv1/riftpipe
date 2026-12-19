@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::file_types::record;
 
+use super::super::mode::SyncMode;
 use super::super::paths::{is_image_path, is_record_path, is_wal_path};
 use super::super::wal_wire::{
     wal_batches, wal_capped, wal_equivocated, wal_wm, WAL_DIGEST_HASH, WAL_REPLY_MAX_BYTES,
@@ -49,6 +50,23 @@ impl Syncer {
     /// [`Self::compare_hello`] with every path `excluded` names left out on both sides, as if
     /// neither peer held it (a path held back from sync is neither ahead nor behind).
     pub fn compare_hello_excluding(&self, msg: &SyncMsg, excluded: impl Fn(&str) -> bool) -> Option<HelloCmp> {
+        self.compare_hello_excluding_in_mode(msg, excluded, &SyncMode::ReadWrite)
+    }
+
+    /// [`Self::compare_hello`] under `mode`: `we_ahead` is only set for paths permitted by
+    /// `mode.allows_outbound_path`, while `they_ahead` still observes every path so a sink
+    /// never triggers anti-entropy churn on suppressed local edits yet still notices peer writes.
+    pub fn compare_hello_in_mode(&self, msg: &SyncMsg, mode: &SyncMode) -> Option<HelloCmp> {
+        self.compare_hello_excluding_in_mode(msg, |_| false, mode)
+    }
+
+    /// [`Self::compare_hello_excluding`] under `mode`.
+    pub fn compare_hello_excluding_in_mode(
+        &self,
+        msg: &SyncMsg,
+        excluded: impl Fn(&str) -> bool,
+        mode: &SyncMode,
+    ) -> Option<HelloCmp> {
         let SyncMsg::Hello { versions, lww_versions } = msg else { return None };
         let mut cmp = HelloCmp::default();
         let their: HashMap<String, Vv> = versions.iter().cloned().collect();
@@ -62,7 +80,9 @@ impl Syncer {
                 continue;
             }
             if let Some(tomb) = self.tombs.get(path) {
-                cmp.we_ahead = true;
+                if mode.allows_outbound_path(path) {
+                    cmp.we_ahead = true;
+                }
                 let known = tomb.doc.as_ref().is_some_and(|d| {
                     d.origin().is_some() && vv.iter().all(|(a, s)| d.knows(a, *s))
                 });
@@ -85,7 +105,7 @@ impl Syncer {
             }
         }
         // Text, our side.
-        for (path, doc) in self.docs.iter().filter(|(p, _)| !excluded(p)) {
+        for (path, doc) in self.docs.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
             let their_vv = their.get(path).cloned().unwrap_or_default();
             if doc.has_ops_since(&their_vv) {
                 cmp.we_ahead = true;
@@ -103,14 +123,18 @@ impl Syncer {
             // records (a join, so one round each way equalizes them).
             if is_record_path(path) {
                 if self.tombs.contains_key(path) {
-                    cmp.we_ahead = true;
+                    if mode.allows_outbound_path(path) {
+                        cmp.we_ahead = true;
+                    }
                     cmp.they_ahead = true;
                     continue;
                 }
                 match self.records.get(path) {
                     None => cmp.they_ahead = true,
                     Some(r) if record::digest(r) != *v => {
-                        cmp.we_ahead = true;
+                        if mode.allows_outbound_path(path) {
+                            cmp.we_ahead = true;
+                        }
                         cmp.they_ahead = true;
                     }
                     Some(_) => {}
@@ -118,7 +142,9 @@ impl Syncer {
                 continue;
             }
             if let Some(tomb) = self.tombs.get(path) {
-                cmp.we_ahead = true;
+                if mode.allows_outbound_path(path) {
+                    cmp.we_ahead = true;
+                }
                 cmp.they_ahead |= *v > tomb.t.version;
                 continue;
             }
@@ -127,13 +153,13 @@ impl Syncer {
             }
         }
         // LWW, our side.
-        for (path, (mine, _)) in self.lww.iter().filter(|(p, _)| !excluded(p)) {
+        for (path, (mine, _)) in self.lww.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
             if their_lww.get(path).is_none_or(|t| mine > t) {
                 cmp.we_ahead = true;
             }
         }
         // Records, our side.
-        for (path, r) in self.records.iter().filter(|(p, _)| !excluded(p)) {
+        for (path, r) in self.records.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
             if their_lww.get(path) != Some(&record::digest(r)) {
                 cmp.we_ahead = true;
             }
@@ -148,10 +174,12 @@ impl Syncer {
             }
             if self.wals.get(path).is_some_and(|r| !wal_equivocated(r, vv).is_empty()) {
                 cmp.they_ahead = true;
-                cmp.we_ahead = true;
+                if mode.allows_outbound_path(path) {
+                    cmp.we_ahead = true;
+                }
             }
         }
-        for (path, r) in self.wals.iter().filter(|(p, _)| !excluded(p)) {
+        for (path, r) in self.wals.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
             let theirs = their.get(path).map(wal_wm).unwrap_or_default();
             if r.watermarks().iter().any(|(w, s)| theirs.get(w).is_none_or(|t| s > t)) {
                 cmp.we_ahead = true;

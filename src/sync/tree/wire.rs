@@ -21,7 +21,7 @@ impl TreePeer {
     fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>) -> Outbound {
         let Some(inner) = self.publishable(inner) else { return Outbound::default() };
         let view_only = self.view_only();
-        let hello = self.syncer.compare_hello(&inner).and_then(|c| c.from_reader(view_only));
+        let hello = self.syncer.compare_hello_in_mode(&inner, &self.mode).and_then(|c| c.from_reader(view_only));
         let replies = match &inner {
             SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
             _ => self.syncer.receive_untrusted_read(inner).replies,
@@ -41,7 +41,7 @@ impl TreePeer {
         let hello = match &inner {
             SyncMsg::Hello { versions, lww_versions } => self
                 .publishable(SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() })
-                .and_then(|m| self.syncer.compare_hello(&m)),
+                .and_then(|m| self.syncer.compare_hello_in_mode(&m, &self.mode)),
             _ => None,
         };
         let (swarm_keys, swarm) = self
@@ -62,7 +62,7 @@ impl TreePeer {
         self.report_notices(&effects.notices, Some(dir));
         let has_content = !effects.admitted_sync.is_empty() || !effects.read_only_sync.is_empty();
         if is_content || has_content {
-            let defer = self.view_only();
+            let defer = self.defer_conflicts_for(None);
             self.syncer.set_defer_conflicts(defer);
         }
         if is_content {
@@ -127,7 +127,7 @@ impl TreePeer {
     /// The whole tree as self-contained messages — how a mesh driver catches a
     /// new neighbor up (the link driver's `hello()` handshake does it lazily).
     pub(crate) fn full_state(&self) -> Vec<SyncMsg> {
-        self.syncer.full_state().into_iter().filter_map(|m| self.publishable(m)).flat_map(|msg| match &msg {
+        self.syncer.full_state().into_iter().filter_map(|m| self.publishable_outbound(m)).flat_map(|msg| match &msg {
             SyncMsg::TextDelta { path, .. } if self.syncer.durable(path).is_some_and(|r| {
                 matches!(r.kind, riftpipe_core::sync::DurableKind::TextReborn { .. })
             }) => self.syncer.current_path_reply(path),

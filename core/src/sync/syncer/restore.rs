@@ -327,6 +327,109 @@ impl Syncer {
             }
         }
     }
+    /// Restore a previously-synced durable record without authoring offline local edits or
+    /// tombstones. Used when seeding non-allow-listed paths on a sink peer so already-synced
+    /// state survives restart without ever advancing local versions ahead of peers.
+    ///
+    /// Returns `true` when the record was restored cleanly into the syncer.
+    pub fn restore_readonly(&mut self, rec: DurablePath, file: Option<&[u8]>) -> bool {
+        if is_wal_path(&rec.path)
+            || !deletable_path(&rec.path)
+            || self.docs.contains_key(&rec.path)
+            || self.lww.contains_key(&rec.path)
+            || self.images.contains_key(&rec.path)
+            || self.records.contains_key(&rec.path)
+            || self.tombs.contains_key(&rec.path)
+        {
+            return false;
+        }
+        match rec.kind {
+            DurableKind::Text { .. } | DurableKind::TextReborn { .. } => {
+                self.import_committed_text(&rec).is_ok()
+            }
+            DurableKind::Lww { version } => {
+                let Some(bytes) = file else { return false };
+                if is_text_path(&rec.path) || is_image_path(&rec.path) || is_record_path(&rec.path)
+                    || *blake3::hash(bytes).as_bytes() != rec.disk
+                {
+                    return false;
+                }
+                self.lww.insert(rec.path, (version, bytes.to_vec()));
+                self.generation += 1;
+                true
+            }
+            DurableKind::LwwReborn { version, superseded } => {
+                let Some(bytes) = file else { return false };
+                if is_text_path(&rec.path) || is_image_path(&rec.path) || is_record_path(&rec.path)
+                    || *blake3::hash(bytes).as_bytes() != rec.disk
+                {
+                    return false;
+                }
+                if !superseded.is_empty() {
+                    self.superseded.insert(rec.path.clone(), superseded);
+                }
+                self.lww.insert(rec.path, (version, bytes.to_vec()));
+                self.generation += 1;
+                true
+            }
+            DurableKind::Image { state, superseded } => {
+                if !is_image_path(&rec.path) {
+                    return false;
+                }
+                let Some(img) = TileImage::decode_state(&state) else {
+                    return false;
+                };
+                if !superseded.is_empty() {
+                    self.superseded.insert(rec.path.clone(), superseded);
+                }
+                self.images.insert(rec.path, img);
+                self.generation += 1;
+                true
+            }
+            DurableKind::Record { fields } => {
+                if !is_record_path(&rec.path) {
+                    return false;
+                }
+                let mut r = Fields::new();
+                record::merge(&mut r, fields);
+                self.records.insert(rec.path, r);
+                self.generation += 1;
+                true
+            }
+            DurableKind::RecordReborn { fields, superseded } => {
+                if !is_record_path(&rec.path) {
+                    return false;
+                }
+                let mut r = Fields::new();
+                record::merge(&mut r, fields);
+                if !superseded.is_empty() {
+                    self.superseded.insert(rec.path.clone(), superseded);
+                }
+                self.records.insert(rec.path, r);
+                self.generation += 1;
+                true
+            }
+            DurableKind::Deleted { tomb, ops, past } => {
+                if is_image_path(&rec.path) {
+                    if !past.is_empty() {
+                        self.past.insert(rec.path.clone(), past);
+                    }
+                    let img = if ops.is_empty() { None } else { TileImage::decode_state(&ops) };
+                    self.bury_image(&rec.path, tomb, img);
+                } else {
+                    let doc = if ops.is_empty() {
+                        None
+                    } else {
+                        let mut d = EgWalkerText::new(&self.agent);
+                        (d.merge(&ops) && d.origin().is_some()).then_some(d)
+                    };
+                    self.install_text_tomb(&rec.path, tomb, doc, past);
+                }
+                self.generation += 1;
+                true
+            }
+        }
+    }
 
     /// A restored `Text`/`TextReborn` record: rebuild the document from `ops`, then reconcile it
     /// with `file`. No file means the path was deleted while we were down: the document is

@@ -23,6 +23,8 @@
 //! variants for `.png` tile images, v7), folder the strategy-channel dialect
 //! (`StratAdvert`/`StratDelta`).
 
+pub use riftpipe_core::sync::{OutboundAllowList, SyncMode};
+
 pub mod control;
 pub mod folder;
 pub mod manifest;
