@@ -228,7 +228,7 @@ impl TreePeer {
         self.view_only()
             || match path {
                 Some(p) => !self.mode.allows_outbound_path(p),
-                None => self.mode.is_strict_sink(),
+                None => !self.mode.has_outbound(),
             }
     }
     /// Current outbound sync mode.

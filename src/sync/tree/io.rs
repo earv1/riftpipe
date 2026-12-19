@@ -146,6 +146,9 @@ impl TreePeer {
     /// `DELETED:{path}` on a persisted remove. A failed write or remove is retried before every
     /// later apply. Returns the replies to send back out.
     pub(crate) fn apply_and_persist(&mut self, msg: SyncMsg, dir: &Path) -> Vec<SyncMsg> {
+        let Some(msg) = self.mode.filter_inbound(msg) else {
+            return Vec::new();
+        };
         let target = msg.path().map(str::to_owned);
         // Check before retrying: a successful redo could release the original name
         // during this call, but this alias was not a separate checkout on arrival.
@@ -410,7 +413,7 @@ impl TreePeer {
     /// "events were lost" ([`watch`] sends it for an overflow or a watch error) and asks for a
     /// full rescan.
     pub(crate) fn watch_event(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
-        if self.mode.is_strict_sink() {
+        if !self.mode.has_outbound() {
             return Vec::new();
         }
         if path == dir {
@@ -469,7 +472,7 @@ impl TreePeer {
                             if self.mode.allows_outbound_path(&p) {
                                 let startup = self.syncer.durable(&p).is_none();
                                 out.extend(self.retry_or_observe_text(dir, &p, startup));
-                            } else {
+                            } else if self.mode.allows_inbound_path(&p) {
                                 self.seed_text_readonly(dir, &p);
                             }
                         }
@@ -489,7 +492,7 @@ impl TreePeer {
     /// memo path is checked; otherwise only last call's missing ones and the `touched` ones (a
     /// touched directory covers every memo path under it).
     pub(super) fn detect_missing_in(&mut self, dir: &Path, full: bool) -> Vec<SyncMsg> {
-        if self.mode.is_strict_sink() {
+        if !self.mode.has_outbound() {
             self.touched.clear();
             self.missing.clear();
             return Vec::new();
@@ -579,6 +582,10 @@ impl TreePeer {
         let now = now_ms();
         for p in files {
             let Some(rel) = rel_of(&p, dir) else { continue };
+            if !self.mode.allows_outbound_path(&rel) && !self.mode.allows_inbound_path(&rel) {
+                recs.remove(&rel);
+                continue;
+            }
             if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
                 || self.held_checkout_alias(dir, &rel)
                 || (self.text.unknown && self.text.blocks(&rel))
@@ -637,6 +644,9 @@ impl TreePeer {
         let mut rest: Vec<(String, DurablePath)> = recs.into_iter().collect();
         rest.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, rec) in rest {
+            if !self.mode.allows_outbound_path(&rel) && !self.mode.allows_inbound_path(&rel) {
+                continue;
+            }
             if reserved.iter().any(|held| recovery::checkout_alias(dir, &rel, held))
                 || self.held_checkout_alias(dir, &rel)
                 || (self.text.unknown && self.text.blocks(&rel))
