@@ -21,6 +21,7 @@
 //! Direct DHT is best-effort: keep using the relays while retrying sparse puts.
 
 use std::collections::VecDeque;
+#[cfg(feature = "dht")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,15 +41,18 @@ use riftpipe_core::network::rendezvous::{
     RECORD_TTL_S, TICK_MS, TXT_NAME,
 };
 
+#[cfg(feature = "dht")]
 use super::dht::DirectDht;
 use super::mesh_address_lookup::MeshAddressLookup;
 use super::{anyerr, Result};
 
 /// A DHT get/put walks the network (tens of hops), so it gets longer than a relay.
+#[cfg(feature = "dht")]
 const DHT_TIMEOUT_MS: u64 = 30_000;
 /// Fewer acknowledgments leave the record too easy for a reader to miss.
 const DHT_MIN_REPLICAS: u32 = 3;
 /// Starting the DHT resolves its bootstrap hosts synchronously; give up after this.
+#[cfg(feature = "dht")]
 const DHT_START_TIMEOUT_MS: u64 = 20_000;
 
 /// How a mesh endpoint finds its peers (`connect --discovery/--pkarr-relay`).
@@ -140,6 +144,7 @@ pub enum Backend {
     /// A pkarr relay (HTTP GET/PUT `{url}/{z32 key}`).
     Relay(PkarrRelayClient),
     /// A direct BitTorrent-DHT client (BEP-44 mutable item under the board key).
+    #[cfg(feature = "dht")]
     Dht(Arc<DirectDht>),
 }
 
@@ -151,6 +156,7 @@ impl Backend {
                 .await
                 .ok()?
                 .ok(),
+            #[cfg(feature = "dht")]
             Backend::Dht(d) => tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.get(&key)).await.ok()?,
         }
     }
@@ -168,6 +174,7 @@ impl Backend {
                 .map_err(|_| anyerr("pkarr relay timed out"))?
                 .map(|()| None)
                 .map_err(anyerr),
+            #[cfg(feature = "dht")]
             Backend::Dht(d) => match tokio::time::timeout(Duration::from_millis(DHT_TIMEOUT_MS), d.put(p)).await {
                 Ok(result) => result.map(Some),
                 Err(_) => {
@@ -175,6 +182,17 @@ impl Backend {
                     Err(anyerr("BitTorrent DHT timed out"))
                 }
             },
+        }
+    }
+
+    fn is_dht(&self) -> bool {
+        #[cfg(feature = "dht")]
+        {
+            matches!(self, Backend::Dht(_))
+        }
+        #[cfg(not(feature = "dht"))]
+        {
+            false
         }
     }
 }
@@ -267,7 +285,7 @@ pub async fn publish_once(backends: &[Backend], secret: &[u8; 32], me: &Endpoint
 struct PublishOutcome {
     accepted: usize,
     listed: usize,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dht", feature = "http-server"))]
     retry_dht: bool,
 }
 
@@ -291,7 +309,7 @@ async fn put_txt_for(
                 retry_dht |= stored_at.is_some_and(|count| count < DHT_MIN_REPLICAS);
             }
             Err(e) => {
-                retry_dht |= matches!(b, Backend::Dht(_));
+                retry_dht |= b.is_dht();
                 last_err = Some(e);
             }
         }
@@ -314,7 +332,7 @@ async fn publish_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAdd
             Ok(PublishOutcome {
                 accepted,
                 listed: prepared.listed,
-                #[cfg(test)]
+                #[cfg(all(test, feature = "dht", feature = "http-server"))]
                 retry_dht,
             })
         }
@@ -322,7 +340,7 @@ async fn publish_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAdd
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dht", feature = "http-server"))]
 async fn publish_and_verify_for(backends: &[Backend], board: &BoardSecret, me: &EndpointAddr) -> Result<PublishOutcome> {
     let out = publish_for(backends, board, me).await?;
     tokio::time::sleep(Duration::from_millis(riftpipe_core::network::rendezvous::VERIFY_DELAY_MS)).await;
@@ -333,7 +351,7 @@ async fn publish_and_verify_for(backends: &[Backend], board: &BoardSecret, me: &
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dht", feature = "http-server"))]
 fn schedule_publish_result(
     sched: &mut riftpipe_core::network::rendezvous::PublishSchedule,
     now: u64,
@@ -477,7 +495,20 @@ impl Rendezvous {
             return None;
         }
         let backends = relay_backends(&endpoint, &cfg.relay_urls());
-        if backends.is_empty() && !cfg.direct_dht {
+        let direct_dht = {
+            #[cfg(feature = "dht")]
+            {
+                cfg.direct_dht
+            }
+            #[cfg(not(feature = "dht"))]
+            {
+                if cfg.direct_dht {
+                    eprintln!("[rendezvous] --direct-dht requested, but riftpipe was compiled without the `dht` feature");
+                }
+                false
+            }
+        };
+        if backends.is_empty() && !direct_dht {
             eprintln!("[rendezvous] no usable backends (no pkarr relays, BitTorrent DHT off) — board record disabled");
             return None;
         }
@@ -485,9 +516,9 @@ impl Rendezvous {
             "[discovery] mode={} — board record via {} pkarr relay(s){}",
             cfg.mode.as_str(),
             backends.len(),
-            if cfg.direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
+            if direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
         );
-        Some(Self::spawn_with_backends_for(endpoint, lookup, sender, board, backends, cfg.direct_dht))
+        Some(Self::spawn_with_backends_for(endpoint, lookup, sender, board, backends, direct_dht))
     }
 
     /// Legacy v1 wrapper around [`Rendezvous::spawn_for`].
@@ -506,15 +537,21 @@ impl Rendezvous {
         lookup: MeshAddressLookup,
         sender: GossipSender,
         board: BoardSecret,
-        mut backends: Vec<Backend>,
+        backends: Vec<Backend>,
         start_dht: bool,
     ) -> Rendezvous {
+        #[cfg(feature = "dht")]
+        let mut backends = backends;
         let mut relay_updates: Option<Box<dyn Send>> =
             (!backends.is_empty()).then(|| Box::new(lookup.start_relay_updates()) as Box<dyn Send>);
         let (want, mut want_rx) = unbounded_channel::<()>();
         let _ = want.send(());
+        #[cfg(feature = "dht")]
         let rewant = want.clone();
+        #[cfg(not(feature = "dht"))]
+        let _ = start_dht;
         // Off the async workers: `Dht::client()` resolves its bootstrap hosts synchronously.
+        #[cfg(feature = "dht")]
         let mut dht_start = start_dht.then(|| {
             Box::pin(async {
                 let start = tokio::task::spawn_blocking(DirectDht::start);
@@ -538,6 +575,7 @@ impl Rendezvous {
             let mut tick = interval(Duration::from_millis(TICK_MS));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
+                #[cfg(feature = "dht")]
                 tokio::select! {
                     // A want (resolve) beats a due publish: the first resolve must not
                     // wait behind a whole publish-and-verify (a joiner whose ticket
@@ -583,6 +621,28 @@ impl Rendezvous {
                         drive_effects(&mut machine, fx, &backends, &lookup, &sender, &mut relay_updates).await;
                     }
                 }
+                #[cfg(not(feature = "dht"))]
+                tokio::select! {
+                    biased;
+                    w = want_rx.recv() => {
+                        if w.is_none() {
+                            break;
+                        }
+                        while want_rx.try_recv().is_ok() {}
+                        if backends.is_empty() {
+                            continue;
+                        }
+                        let fx = machine.on_want_peers(now_ms());
+                        drive_effects(&mut machine, fx, &backends, &lookup, &sender, &mut relay_updates).await;
+                    }
+                    _ = tick.tick() => {
+                        if backends.is_empty() {
+                            continue;
+                        }
+                        let fx = machine.on_tick(now_ms(), local_addr_of(&endpoint.addr()));
+                        drive_effects(&mut machine, fx, &backends, &lookup, &sender, &mut relay_updates).await;
+                    }
+                }
             }
         });
         Rendezvous { want, task }
@@ -594,7 +654,7 @@ impl Rendezvous {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dht", feature = "http-server"))]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

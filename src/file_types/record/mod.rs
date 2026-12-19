@@ -2,4 +2,5 @@
 //! rows-as-documents read helpers behind `riftpipe query` ([`rows`]).
 
 pub mod lww_record;
+#[cfg(feature = "manifest")]
 pub mod rows;

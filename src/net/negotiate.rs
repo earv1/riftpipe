@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::net::transport::IrohLink;
+#[cfg(feature = "webrtc")]
 use crate::net::webrtc::{upgrade_to_webrtc, WebrtcLink};
 use crate::net::{anyerr, Counters, CountingLink, Link, Result, Sink, Source};
 
@@ -78,6 +79,7 @@ impl Caps {
         Caps {
             proto_version: PROTO_VERSION,
             transports: vec![
+                #[cfg(feature = "webrtc")]
                 Transport::WebrtcDirect,
                 Transport::IrohDirect,
                 Transport::IrohRelay,
@@ -159,6 +161,7 @@ pub struct NegotiatedLink {
 /// plus the iroh rung to report — either the actually negotiated one, or
 /// iroh-direct when caps failed or the upgrade fell back (we're on the iroh
 /// link now; never report the unrealized webrtc).
+#[cfg(feature = "webrtc")]
 async fn upgrade_or_fallback(link: &mut IrohLink) -> (Option<WebrtcLink>, Transport) {
     let outcome = exchange_caps(link, &Caps::native()).await;
     if let Ok(o) = &outcome {
@@ -176,6 +179,14 @@ async fn upgrade_or_fallback(link: &mut IrohLink) -> (Option<WebrtcLink>, Transp
     (None, transport)
 }
 
+#[cfg(not(feature = "webrtc"))]
+async fn negotiate_iroh_only(link: &mut IrohLink) -> Transport {
+    match exchange_caps(link, &Caps::native()).await {
+        Ok(o) if o.transport != Transport::WebrtcDirect => o.transport,
+        _ => Transport::IrohDirect,
+    }
+}
+
 /// Negotiate the data transport over the (authenticated) iroh `link`, optionally
 /// upgrade to WebRTC, and return the session's send/recv halves
 /// (`docs/planned/transport-negotiation.md`). Shared by `--pipe` and folder mode.
@@ -188,24 +199,38 @@ pub async fn negotiate_session_halves(
     mut link: IrohLink,
     counters: Arc<Counters>,
 ) -> NegotiatedSession {
-    match upgrade_or_fallback(&mut link).await {
-        (Some(w), transport) => {
-            let (sink, source) = w.into_halves(counters);
-            NegotiatedSession {
-                sink: Box::new(sink),
-                source: Box::new(source),
-                keepalive: Some(link),
-                transport,
+    #[cfg(feature = "webrtc")]
+    {
+        match upgrade_or_fallback(&mut link).await {
+            (Some(w), transport) => {
+                let (sink, source) = w.into_halves(counters);
+                NegotiatedSession {
+                    sink: Box::new(sink),
+                    source: Box::new(source),
+                    keepalive: Some(link),
+                    transport,
+                }
+            }
+            (None, transport) => {
+                let (sink, source) = link.into_halves(counters);
+                NegotiatedSession {
+                    sink: Box::new(sink),
+                    source: Box::new(source),
+                    keepalive: None,
+                    transport,
+                }
             }
         }
-        (None, transport) => {
-            let (sink, source) = link.into_halves(counters);
-            NegotiatedSession {
-                sink: Box::new(sink),
-                source: Box::new(source),
-                keepalive: None,
-                transport,
-            }
+    }
+    #[cfg(not(feature = "webrtc"))]
+    {
+        let transport = negotiate_iroh_only(&mut link).await;
+        let (sink, source) = link.into_halves(counters);
+        NegotiatedSession {
+            sink: Box::new(sink),
+            source: Box::new(source),
+            keepalive: None,
+            transport,
         }
     }
 }
@@ -216,24 +241,38 @@ pub async fn negotiate_session_halves(
 /// file-mirror path). The final link is wrapped in a [`CountingLink`] whose
 /// counters are returned for the metrics writer.
 pub async fn negotiate_link(mut link: IrohLink) -> NegotiatedLink {
-    match upgrade_or_fallback(&mut link).await {
-        (Some(w), transport) => {
-            let (counting, counters) = CountingLink::new(w);
-            NegotiatedLink {
-                link: Box::new(counting),
-                counters,
-                keepalive: Some(link),
-                transport,
+    #[cfg(feature = "webrtc")]
+    {
+        match upgrade_or_fallback(&mut link).await {
+            (Some(w), transport) => {
+                let (counting, counters) = CountingLink::new(w);
+                NegotiatedLink {
+                    link: Box::new(counting),
+                    counters,
+                    keepalive: Some(link),
+                    transport,
+                }
+            }
+            (None, transport) => {
+                let (counting, counters) = CountingLink::new(link);
+                NegotiatedLink {
+                    link: Box::new(counting),
+                    counters,
+                    keepalive: None,
+                    transport,
+                }
             }
         }
-        (None, transport) => {
-            let (counting, counters) = CountingLink::new(link);
-            NegotiatedLink {
-                link: Box::new(counting),
-                counters,
-                keepalive: None,
-                transport,
-            }
+    }
+    #[cfg(not(feature = "webrtc"))]
+    {
+        let transport = negotiate_iroh_only(&mut link).await;
+        let (counting, counters) = CountingLink::new(link);
+        NegotiatedLink {
+            link: Box::new(counting),
+            counters,
+            keepalive: None,
+            transport,
         }
     }
 }

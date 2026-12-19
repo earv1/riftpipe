@@ -21,12 +21,15 @@
 //!   app/        runnable servers on top of the plumbing: generic HTTP hosting
 //!               (static + SSE change events) and the WebRTC signaling relay
 
+#[cfg(any(feature = "http-server", feature = "ws"))]
 pub mod app;
+#[cfg(feature = "manifest")]
 pub mod boards;
 pub mod file_types;
 pub mod monitor;
 pub mod net;
 pub mod security;
+#[cfg(feature = "server")]
 pub mod server;
 pub mod sync;
 

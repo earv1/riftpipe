@@ -45,6 +45,8 @@ jobs:
       - run: echo "$HOME/.local/iroh-relay/bin" >> "$GITHUB_PATH"
       - name: Build the tests
         run: cargo nextest run --workspace --profile gate --no-run
+      - name: Check headless feature set (mesh,tree)
+        run: cargo check --locked -p riftpipe --no-default-features --features mesh,tree --all-targets
       - name: Test under the local relays
         run: |
           args=(--workspace --profile gate)

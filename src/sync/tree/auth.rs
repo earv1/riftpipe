@@ -13,6 +13,7 @@ use crate::security::auth_store;
 use crate::sync::control::{clean_name, NAME_MAX_BYTES};
 use crate::sync::recovery;
 
+#[cfg(feature = "server")]
 use super::fs_watch::now_ms;
 use super::TreePeer;
 
@@ -369,6 +370,7 @@ impl TreePeer {
 
     /// Admin repair for lost auth state (see `AuthResend`): a wrapped member that
     /// still asks gets our trust log and the latest epoch's announces again.
+    #[cfg(feature = "server")]
     pub(crate) fn auth_resend(&mut self, requester: [u8; 32]) -> Vec<MeshMsg> {
         let out = self.auth.auth_resend(requester, now_ms());
         if !out.is_empty() {
@@ -450,6 +452,7 @@ impl TreePeer {
 
     /// A signed join request arrived: teach the epoch book the device's wrap key
     /// and keep unapproved requests in the bounded inbox, reporting breadcrumbs.
+    #[cfg(feature = "server")]
     pub(super) fn ingest_request(&mut self, req: JoinRequest, dir: &Path) {
         let effects = self.auth.ingest_request(req, now_ms());
         self.report_notices(&effects.notices, Some(dir));

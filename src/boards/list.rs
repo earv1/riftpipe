@@ -89,13 +89,7 @@ fn home_dir() -> PathBuf {
 
 /// $RIFTPIPE_CONFIG_DIR, else $XDG_CONFIG_HOME/riftpipe, else $HOME/.config/riftpipe.
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = env_non_empty("RIFTPIPE_CONFIG_DIR") {
-        return dir;
-    }
-    if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
-        return xdg.join("riftpipe");
-    }
-    home_dir().join(".config").join("riftpipe")
+    crate::security::secrets::default_config_dir()
 }
 
 /// $RIFTPIPE_BOARDS_DIR, else $HOME/boards.
