@@ -21,13 +21,6 @@ impl TreePeer {
     fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>) -> Outbound {
         let Some(inner) = self.publishable(inner) else { return Outbound::default() };
         let view_only = self.view_only();
-        let hello_msg = match &inner {
-            SyncMsg::Hello { versions, lww_versions } => Some(SyncMsg::Hello {
-                versions: versions.clone(),
-                lww_versions: lww_versions.clone(),
-            }),
-            _ => None,
-        };
         let hello = self.syncer.compare_hello_in_mode(&inner, &self.mode).and_then(|c| c.from_reader(view_only));
         let replies = match &inner {
             SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
@@ -40,7 +33,8 @@ impl TreePeer {
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
-        Outbound { swarm, swarm_keys, hello, hello_msg, author }
+        // Never trust an unauthorized/revoked LinkViewer's Hello for Layer 1 sync confirmation.
+        Outbound { swarm, swarm_keys, hello, hello_msg: None, author }
     }
 
     /// Apply + persist one admitted content message; replies wrapped for the wire.

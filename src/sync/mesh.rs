@@ -1515,10 +1515,9 @@ async fn run_inner(
                         batch.insert(p);
                     }
                 }
-                let mut mutated = false;
+                let gen_before = peer.generation();
                 for p in batch {
                     for msg in peer.watch_event(&p, dir) {
-                        mutated = true;
                         // A queued, unsent LWW update for this path is
                         // superseded by this one (`coalesce_key`).
                         let key = coalesce_key(&msg);
@@ -1529,7 +1528,7 @@ async fn run_inner(
                         }
                     }
                 }
-                if mutated {
+                if peer.generation() != gen_before {
                     publish_confirm(&confirm_tx, peer);
                 }
             }
@@ -1537,32 +1536,31 @@ async fn run_inner(
             _ = rescan.tick(), if poll && !strict_sink => {
                 let mut files = Vec::new();
                 scan_files(dir, &mut files);
-                let mut mutated = false;
+                let gen_before = peer.generation();
                 for p in files {
                     for msg in peer.local_changes(&p, dir) {
-                        mutated = true;
                         let key = coalesce_key(&msg);
                         if let Some(mm) = peer.sign_local(msg) {
                             out.push(Scope::Swarm, key, &mm);
                         }
                     }
                 }
-                if mutated {
+                if peer.generation() != gen_before {
                     publish_confirm(&confirm_tx, peer);
                 }
             }
             // Local deletes (a path missing on two consecutive checks), and with a watcher the
             // rare full rescan. Disabled in strict sink mode.
             _ = delete_tick.tick(), if !strict_sink => {
+                let gen_before = peer.generation();
                 let msgs = if poll { peer.detect_missing(dir) } else { peer.periodic(dir) };
-                let mutated = !msgs.is_empty();
                 for msg in msgs {
                     let key = coalesce_key(&msg);
                     if let Some(mm) = peer.sign_local(msg) {
                         out.push(Scope::Swarm, key, &mm);
                     }
                 }
-                if mutated {
+                if peer.generation() != gen_before {
                     publish_confirm(&confirm_tx, peer);
                 }
             }

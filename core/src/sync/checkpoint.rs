@@ -135,7 +135,8 @@ impl ConsumerCheckpoint {
                     (Some(_), None) => true,
                     _ => false,
                 };
-                if seq_regressed || bytes_regressed {
+                let hash_regressed = cur.prefix_hash.is_some() && next.prefix_hash.is_none();
+                if seq_regressed || bytes_regressed || hash_regressed {
                     return false;
                 }
                 if cur.frame_seq == next.frame_seq

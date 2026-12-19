@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::file_types::record;
 
 use super::mode::SyncMode;
-use super::paths::{is_image_path, is_record_path, is_wal_path};
+use super::paths::{is_image_path, is_record_path, is_text_path, is_wal_path};
 use super::syncer::Syncer;
 use super::wal_wire::{wal_hashes, wal_wm};
 use super::wire::{SyncMsg, Vv};
@@ -53,12 +53,12 @@ impl PeerHelloDigest {
                 if !entries.is_empty() {
                     digest.wals.insert(path.clone(), entries);
                 }
-            } else {
+            } else if is_text_path(path) {
                 digest.text.insert(path.clone(), vv.clone());
             }
         }
         for (path, v) in lww_versions {
-            if is_wal_path(path) || is_image_path(path) {
+            if is_wal_path(path) || is_image_path(path) || is_text_path(path) {
                 continue;
             }
             if is_record_path(path) {
@@ -313,11 +313,14 @@ fn project_peer(
         let mut confirmed_watermarks = BTreeMap::new();
         if let Some(their_entries) = digest.wals.get(path) {
             for (writer, &(their_seq, their_hash)) in their_entries {
-                let equivocated = match (local_replica, their_hash) {
-                    (Some(r), Some(h)) => r.prefix_hash(writer, their_seq).is_some_and(|ours| ours != h),
+                // Require an affirmative prefix-hash match whenever we hold frames for this WAL:
+                // rejects omitted hashes, corrupt frames, and inflated `their_seq > local_seq`
+                // claims whose prefix cannot be verified locally.
+                let verified = match (local_replica, their_hash) {
+                    (Some(r), Some(h)) => r.prefix_hash(writer, their_seq) == Some(h),
                     _ => false,
                 };
-                if !equivocated {
+                if verified {
                     confirmed_watermarks.insert(writer.clone(), their_seq);
                 }
             }
@@ -461,6 +464,50 @@ mod tests {
         let snap3 = tracker.snapshot(&writer, &SyncMode::ReadWrite);
         assert_eq!(snap3.local_wal_confirmed_seq(&evil_id, "metrics/a.wal"), None);
         assert!(!snap3.is_path_synced_to(&evil_id, "metrics/a.wal"));
+
+        // Omitted prefix hash must NOT be confirmed.
+        let no_hash_id = [10u8; 32];
+        let forged_no_hash = SyncMsg::Hello {
+            versions: vec![("metrics/a.wal".into(), vec![(w_id.clone(), 2)])],
+            lww_versions: vec![],
+        };
+        tracker.observe_hello(no_hash_id, &forged_no_hash, 3_500);
+        let snap4 = tracker.snapshot(&writer, &SyncMode::ReadWrite);
+        assert_eq!(snap4.local_wal_confirmed_seq(&no_hash_id, "metrics/a.wal"), None);
+        assert!(!snap4.is_path_synced_to(&no_hash_id, "metrics/a.wal"));
+
+        // Inflated seq > local watermark (with bogus hash) must NOT be confirmed.
+        let inflated_id = [11u8; 32];
+        let forged_inflated = SyncMsg::Hello {
+            versions: vec![(
+                "metrics/a.wal".into(),
+                vec![(format!("#{w_id}"), 0xdead_beef), (w_id.clone(), 99)],
+            )],
+            lww_versions: vec![],
+        };
+        tracker.observe_hello(inflated_id, &forged_inflated, 3_600);
+        let snap5 = tracker.snapshot(&writer, &SyncMode::ReadWrite);
+        assert_eq!(snap5.local_wal_confirmed_seq(&inflated_id, "metrics/a.wal"), None);
+        assert!(!snap5.is_path_synced_to(&inflated_id, "metrics/a.wal"));
+    }
+
+    #[test]
+    fn cross_category_hello_entries_cannot_spoof_lww_or_record_confirmation() {
+        let mut writer = Syncer::new("dev-a");
+        let mut tracker = SyncConfirmTracker::new();
+        let peer_id = [4u8; 32];
+
+        let _ = writer.local_lww("events/dev-a.jsonl", b"{\"k\":1}\n".to_vec(), 100);
+        // Peer puts an LWW path in `Hello.versions` instead of `lww_versions`: must be ignored
+        // and must NOT overwrite `PathConfirm::Lww { caught_up: false }` with `Text { caught_up: true }`.
+        let confused = SyncMsg::Hello {
+            versions: vec![("events/dev-a.jsonl".into(), vec![("dev-a".into(), 1)])],
+            lww_versions: vec![],
+        };
+        tracker.observe_hello(peer_id, &confused, 100);
+        let snap = tracker.snapshot(&writer, &SyncMode::ReadWrite);
+        assert!(!snap.is_path_synced_to(&peer_id, "events/dev-a.jsonl"));
+        assert!(!snap.is_all_synced_to(&peer_id));
     }
 
     #[test]

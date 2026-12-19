@@ -15,8 +15,11 @@ pub use riftpipe_core::sync::checkpoint::{
 };
 
 fn validate_checkpoint_rel_path(rel_path: &str) -> io::Result<()> {
-    if rel_path.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "checkpoint path must not be empty"));
+    if rel_path.is_empty() || rel_path.ends_with('/') || rel_path.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid relative checkpoint file path: {rel_path}"),
+        ));
     }
     let p = Path::new(rel_path);
     if p.is_absolute() {
@@ -25,6 +28,7 @@ fn validate_checkpoint_rel_path(rel_path: &str) -> io::Result<()> {
             format!("checkpoint path must be relative: {rel_path}"),
         ));
     }
+    let mut segments = 0usize;
     for comp in p.components() {
         match comp {
             Component::Normal(seg) => {
@@ -35,15 +39,21 @@ fn validate_checkpoint_rel_path(rel_path: &str) -> io::Result<()> {
                         format!("checkpoint path must not contain hidden dot-segments (dot-paths never sync): {rel_path}"),
                     ));
                 }
+                segments += 1;
             }
-            Component::CurDir => {}
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("checkpoint path escapes root: {rel_path}"),
+                    format!("checkpoint path must contain only normal relative segments: {rel_path}"),
                 ));
             }
         }
+    }
+    if segments == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("checkpoint path must name a file: {rel_path}"),
+        ));
     }
     Ok(())
 }
@@ -69,7 +79,11 @@ pub fn write_checkpoint(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "checkpoint path has no filename"))?;
-    let tmp = full.with_file_name(format!(".{name}.riftpipe-ckpt-tmp"));
+    let tmp = full.with_file_name(format!(
+        ".{name}.riftpipe-ckpt-{}-{:016x}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &full)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -119,10 +133,15 @@ mod tests {
         let loaded = read_checkpoint(&dir, "checkpoints/node-a.json").unwrap().unwrap();
         assert_eq!(loaded, ckpt);
 
-        // Reject escaping, absolute, or hidden dot paths.
+        // Reject escaping, absolute, dot, trailing-slash, or backslash paths.
         assert!(write_checkpoint(&dir, "../escape.json", &ckpt).is_err());
         assert!(write_checkpoint(&dir, "/abs.json", &ckpt).is_err());
         assert!(write_checkpoint(&dir, "checkpoints/.hidden.json", &ckpt).is_err());
+        assert!(write_checkpoint(&dir, ".", &ckpt).is_err());
+        assert!(write_checkpoint(&dir, "./", &ckpt).is_err());
+        assert!(write_checkpoint(&dir, "./checkpoints/a.json", &ckpt).is_err());
+        assert!(write_checkpoint(&dir, "checkpoints/", &ckpt).is_err());
+        assert!(write_checkpoint(&dir, "checkpoints\\a.json", &ckpt).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
