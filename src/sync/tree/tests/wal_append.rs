@@ -49,12 +49,12 @@ fn wal_append_in_place_preserves_inode_and_matches_blake3() {
     let disk_b = std::fs::read(&path_b).unwrap();
     let canonical_b = b.syncer.wal_canonical_bytes("log.wal").unwrap();
     assert_eq!(disk_b, canonical_b);
-    assert_eq!(b.seen.get("log.wal"), Some(&*blake3::hash(&disk_b).as_bytes()));
+    assert_eq!(b.seen.get("log.wal"), Some(blake3::hash(&disk_b).as_bytes()));
 
     let disk_sink = std::fs::read(&path_sink).unwrap();
     let canonical_sink = sink.syncer.wal_canonical_bytes("log.wal").unwrap();
     assert_eq!(disk_sink, canonical_sink);
-    assert_eq!(sink.seen.get("log.wal"), Some(&*blake3::hash(&disk_sink).as_bytes()));
+    assert_eq!(sink.seen.get("log.wal"), Some(blake3::hash(&disk_sink).as_bytes()));
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
@@ -107,7 +107,7 @@ fn wal_append_falls_back_when_local_writer_appended() {
     }
     let disk = std::fs::read(&path_b).unwrap();
     assert_eq!(disk, b.syncer.wal_canonical_bytes("log.wal").unwrap());
-    assert_eq!(b.seen.get("log.wal"), Some(&*blake3::hash(&disk).as_bytes()));
+    assert_eq!(b.seen.get("log.wal"), Some(blake3::hash(&disk).as_bytes()));
 
     let _ = std::fs::remove_dir_all(&dir_b);
 }
@@ -140,7 +140,7 @@ fn wal_append_falls_back_on_missing_or_unterminated_file() {
     b.apply_and_persist(f2, &dir_b);
     let disk2 = std::fs::read(&path_b).unwrap();
     assert_eq!(disk2, b.syncer.wal_canonical_bytes("log.wal").unwrap());
-    assert_eq!(b.seen.get("log.wal"), Some(&*blake3::hash(&disk2).as_bytes()));
+    assert_eq!(b.seen.get("log.wal"), Some(blake3::hash(&disk2).as_bytes()));
 
     let _ = std::fs::remove_dir_all(&dir_b);
 }
