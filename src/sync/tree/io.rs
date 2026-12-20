@@ -227,6 +227,11 @@ impl TreePeer {
                     self.write_merged(dir, path, bytes); // saves the record only on success
                 }
             }
+            Some(Change::WalAppend { path, .. }) if !escapes(&path) && !hidden(&path) => {
+                self.failed_removes.remove(&path);
+                saved_by_change = Some(path.clone());
+                replies.extend(self.write_wal_merged(dir, path));
+            }
             Some(Change::Remove { path }) if !escapes(&path) && !hidden(&path) => {
                 saved_by_change = Some(path.clone());
                 if let Some(r) = self.remove_merged_or_recreate(dir, path) {

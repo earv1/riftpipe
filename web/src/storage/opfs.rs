@@ -960,7 +960,7 @@ pub(crate) async fn install_pair_text(
     before: &Lookup<String>,
 ) -> Result<(), JsValue> {
     use riftpipe_core::sync::Change;
-    let path = match change { Change::Write { path, .. } | Change::Remove { path } => path };
+    let path = change.path();
     let current = read_text_path_checked(&topic, path).await;
     if &current != before || matches!(current, Lookup::Unreadable(_)) {
         return Err(JsValue::from_str("pair merge has a stale checkout"));
@@ -970,6 +970,9 @@ pub(crate) async fn install_pair_text(
             Change::Write { bytes, .. } => {
                 let text = std::str::from_utf8(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
                 write_text_path_checked(&topic, path, text).await
+            }
+            Change::WalAppend { .. } => {
+                Err(JsValue::from_str("unexpected WalAppend in pair text install"))
             }
             Change::Remove { .. } => remove_text_path_checked(&topic, path).await.map(|_| ()),
         }

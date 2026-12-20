@@ -43,7 +43,19 @@ pub(super) struct DraftResync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Write { path: String, bytes: Vec<u8> },
+    /// Pure tail append to an existing canonical `.wal` file.
+    /// Callers that support in-place append verify on-disk state and append `bytes`;
+    /// otherwise call [`Syncer::wal_canonical_bytes`] to materialize the full file.
+    WalAppend { path: String, bytes: Vec<u8> },
     Remove { path: String },
+}
+
+impl Change {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Write { path, .. } | Self::WalAppend { path, .. } | Self::Remove { path } => path,
+        }
+    }
 }
 
 /// What `receive` produced. Drivers apply `change` (write / delete the file), THEN rewrite `save`'s
@@ -427,7 +439,7 @@ impl Syncer {
         if !payloads.is_empty() {
             new.extend(r.append_batch(&writer, payloads));
         }
-        let out = crate::file_types::wal::encode_lines(&r.linearize()) + parsed.tail.as_str();
+        let out = r.encode_lines_and_cache() + parsed.tail.as_str();
         if r.is_empty() {
             self.wals.remove(path);
         }
@@ -473,6 +485,12 @@ impl Syncer {
         self.wals.get(path).map(|r| crate::file_types::wal::encode_lines(&r.linearize()))
     }
 
+    /// Full canonical `.wal` bytes for `path` — every linearizable frame in agreed order —
+    /// or `None` if we hold no frames for it. Used as fallback when a driver cannot apply
+    /// [`Change::WalAppend`] in-place.
+    pub fn wal_canonical_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        self.wal_text(path).map(String::into_bytes)
+    }
     /// `path`'s linearizable frames in agreed order (what an app's view folds); empty if none.
     pub fn wal_entries(&self, path: &str) -> Vec<crate::file_types::wal::Frame> {
         self.wals.get(path).map(|r| r.linearize().into_iter().cloned().collect()).unwrap_or_default()
@@ -504,14 +522,13 @@ impl Syncer {
             return Applied::default();
         }
         frames.truncate(WAL_MAX_FRAMES_PER_MSG);
-        let r = self.wals.entry(path.clone()).or_default();
-        let before = crate::file_types::wal::encode_lines(&r.linearize());
-        let mut changed = false;
-        for f in frames {
-            if crate::file_types::wal::valid_frame(&f) {
-                changed |= r.add(f);
-            }
+        let valid: Vec<crate::file_types::wal::Frame> =
+            frames.into_iter().filter(crate::file_types::wal::valid_frame).collect();
+        if valid.is_empty() {
+            return Applied::default();
         }
+        let r = self.wals.entry(path.clone()).or_default();
+        let (changed, delta) = r.apply_remote_frames_tracked(valid);
         if !changed {
             if r.is_empty() {
                 self.wals.remove(&path);
@@ -519,11 +536,12 @@ impl Syncer {
             return Applied::default();
         }
         self.generation += 1;
-        let after = crate::file_types::wal::encode_lines(&r.linearize());
-        if after == before {
-            return Applied::default();
-        }
-        Applied { change: Some(Change::Write { path, bytes: after.into_bytes() }), replies: vec![], save: None }
+        let change = match delta {
+            crate::file_types::wal::WalApplyDelta::NoOp => None,
+            crate::file_types::wal::WalApplyDelta::Append { bytes } => Some(Change::WalAppend { path, bytes }),
+            crate::file_types::wal::WalApplyDelta::FullRewrite { bytes } => Some(Change::Write { path, bytes }),
+        };
+        Applied { change, replies: vec![], save: None }
     }
 
 }

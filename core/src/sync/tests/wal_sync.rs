@@ -308,3 +308,54 @@ fn duplicate_frames_move_nothing() {
     assert!(r.change.is_none() && r.replies.is_empty() && r.save.is_none());
     assert_eq!(b.generation(), g);
 }
+
+#[test]
+fn duplicate_wal_frames_returns_no_change() {
+    let mut a = Syncer::new("a");
+    let mut b = Syncer::new("b");
+    let m0 = a.local_wal("log.wal", &["first"]).unwrap();
+    let m1 = a.local_wal("log.wal", &["second"]).unwrap();
+    assert!(matches!(b.receive(dup(&m0)).change, Some(Change::Write { .. })));
+    assert!(matches!(b.receive(dup(&m1)).change, Some(Change::WalAppend { .. })));
+    assert!(b.receive(m0).change.is_none());
+    assert!(b.receive(m1).change.is_none());
+}
+
+#[test]
+fn monotonic_tail_append_returns_wal_append_delta_only() {
+    let mut a = Syncer::new("a");
+    let mut b = Syncer::new("b");
+    let m0 = a.local_wal("log.wal", &["first"]).unwrap();
+    let m1 = a.local_wal("log.wal", &["second"]).unwrap();
+
+    let Some(Change::Write { path, bytes: mut disk }) = b.receive(m0).change else {
+        panic!("first batch must be Change::Write");
+    };
+    assert_eq!(path, "log.wal");
+
+    let Some(Change::WalAppend { path, bytes: delta }) = b.receive(m1).change else {
+        panic!("monotonic tail batch must be Change::WalAppend");
+    };
+    assert_eq!(path, "log.wal");
+    let full = b.wal_canonical_bytes("log.wal").unwrap();
+    assert!(delta.len() < full.len(), "delta must be strictly smaller than full file");
+    disk.extend_from_slice(&delta);
+    assert_eq!(disk, full);
+}
+
+#[test]
+fn out_of_order_concurrent_backfill_returns_full_write() {
+    let mut a = Syncer::new("a");
+    let mut b = Syncer::new("b");
+    let mut c = Syncer::new("c");
+    // Writer "b" lands first on c, then concurrent writer "a" (no dep on "b") lands -> must FullRewrite.
+    let mb = b.local_wal("log.wal", &["from-b"]).unwrap();
+    let ma = a.local_wal("log.wal", &["from-a"]).unwrap();
+
+    assert!(matches!(c.receive(mb).change, Some(Change::Write { .. })));
+    let Some(Change::Write { path, bytes }) = c.receive(ma).change else {
+        panic!("concurrent backfill must emit Change::Write");
+    };
+    assert_eq!(path, "log.wal");
+    assert_eq!(bytes, c.wal_canonical_bytes("log.wal").unwrap());
+}
