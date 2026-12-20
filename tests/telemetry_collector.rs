@@ -212,7 +212,37 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
     assert_eq!(manifest.board_fp, main_board_fp);
     save_telemetry_ticket(&main_board_dir, &approved_ticket).expect("save telemetry ticket");
 
-    // 6. Start TelemetryProducer and feed snapshots.
+    // 5b. Seed an older-than-today WAL segment in the producer's telemetry tree so we can prove:
+    //     (a) it syncs to the collector and is checkpointed in checkpoints/aggregator.json,
+    //     (b) once today's segment pushes local WAL size above `cap_bytes`, TelemetryProducer
+    //         evicts the older segment locally via TreePeer::evict_local_wal, and
+    //     (c) the collector retains its copy of the older segment (zero network Delete tombstone).
+    let producer_tree = telemetry_tree_dir(&main_board_dir);
+    let old_rel_path = format!(
+        "{}/2025-01-01.0000.wal",
+        telemetry_wal_prefix(&main_board_fp, &dev_short)
+    );
+    let old_producer_path = producer_tree.join(&old_rel_path);
+    let mut old_snap = SyncTelemetrySnapshot::default();
+    old_snap.board_fp = main_board_fp.clone();
+    old_snap.device_id = dev_short.clone();
+    old_snap.ts_ms = 1_735_689_600_000;
+    old_snap.sync.peers = 1;
+    old_snap.net.bytes_sent_total = 1111;
+    let old_frame = Frame {
+        writer: dev_short.clone(),
+        seq: 0,
+        deps: Vec::new(),
+        payload: serde_json::to_vec(&old_snap).expect("serialize old snapshot"),
+    };
+    append_wal_line(&old_producer_path, &encode_line(&old_frame)).expect("seed old wal segment");
+    let old_bytes = std::fs::metadata(&old_producer_path)
+        .expect("stat seeded old wal segment")
+        .len();
+    assert!(old_bytes > 0);
+
+    // 6. Start TelemetryProducer with a cap slightly above the single seeded segment so the
+    //    seeded segment stays under cap until today's segment is written, then gets evicted.
     let (tx, rx) = telemetry_channel();
     let mut pcfg = TelemetryProducerConfig::new(
         main_board_dir.clone(),
@@ -223,11 +253,44 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
     );
     pcfg.manifest_check_interval = Duration::from_millis(250);
     pcfg.tick_interval = Duration::from_millis(200);
+    pcfg.cap_bytes = old_bytes + 32;
     pcfg.checkpoint_rel_path = DEFAULT_TELEMETRY_CHECKPOINT_PATH.to_string();
 
     let (prod_stop_tx, prod_stop_rx) = tokio::sync::oneshot::channel();
     let producer_handle = tokio::spawn(TelemetryProducer::run(pcfg, rx, prod_stop_rx));
 
+    // 6b. Wait for the seeded older-than-today segment to sync to the collector, be ingested,
+    //     and have its checkpoint replicate back to the producer before writing today's segment.
+    let old_deadline = tokio::time::Instant::now() + BUDGET;
+    loop {
+        let recs = sink.snapshot();
+        if recs.iter().any(|r| r.snapshot.net.bytes_sent_total == 1111) {
+            if let Ok(Some(pckpt)) =
+                read_checkpoint(&producer_tree, DEFAULT_TELEMETRY_CHECKPOINT_PATH)
+            {
+                if pckpt.paths.contains_key(&old_rel_path) {
+                    break;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= old_deadline {
+            let st = collector.stats().borrow().clone();
+            let segs = discover_wal_segments(&collector_dir, "metrics").unwrap_or_default();
+            panic!(
+                "timed out waiting for seeded old WAL segment to ingest & checkpoint; stats={st:?} segs={segs:?} recs={recs:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let old_collector_path = collector_dir.join(&old_rel_path);
+    assert!(
+        old_collector_path.exists(),
+        "collector should have synced copy of seeded old segment"
+    );
+    let old_collector_bytes = std::fs::read(&old_collector_path).expect("read collector old wal");
+
+    // 7. Emit today's anomaly snapshot (creates today's active segment, pushing total > cap_bytes)
+    //    and wait for collector sink to ingest it and update checkpoints/aggregator.json.
     let mut snap = SyncTelemetrySnapshot::default();
     snap.board_fp = main_board_fp.clone();
     snap.ts_ms = 1_700_000_001_000;
@@ -236,7 +299,6 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
     snap.mesh.lagged_total = 1; // anomaly -> immediate emit
     let _ = tx.send(snap.clone());
 
-    // 7. Wait for collector sink to ingest the record and write checkpoints/aggregator.json.
     let deadline = tokio::time::Instant::now() + BUDGET;
     loop {
         let recs = sink.snapshot();
@@ -263,31 +325,87 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // 8. Verify checkpoints/aggregator.json exists on collector AND syncs back to producer tree.
-    let collector_ckpt = read_checkpoint(&collector_dir, DEFAULT_COLLECTOR_CHECKPOINT_PATH)
-        .expect("read collector checkpoint")
-        .expect("collector checkpoint should exist after ingest");
-    assert!(!collector_ckpt.paths.is_empty());
+    // 8. Emit a second anomaly snapshot on today's segment so `plan_wal_retention` sees both
+    //    the older segment and today's segment (> cap_bytes) and evicts the older segment locally.
+    let mut snap2 = snap.clone();
+    snap2.ts_ms = 1_700_000_002_000;
+    snap2.net.bytes_sent_total = 8192;
+    snap2.mesh.lagged_total = 2; // new anomaly delta -> immediate emit
+    let _ = tx.send(snap2);
 
-    let producer_tree = telemetry_tree_dir(&main_board_dir);
-    let ckpt_deadline = tokio::time::Instant::now() + BUDGET;
+    let evict_deadline = tokio::time::Instant::now() + BUDGET;
     loop {
-        if let Ok(Some(pckpt)) = read_checkpoint(&producer_tree, DEFAULT_TELEMETRY_CHECKPOINT_PATH) {
-            if !pckpt.paths.is_empty() {
+        let recs = sink.snapshot();
+        let synced_snap2 = recs.iter().find(|r| r.snapshot.net.bytes_sent_total == 8192);
+        if let Some(rec2) = synced_snap2 {
+            if !old_producer_path.exists() {
+                let wal_stats = rec2
+                    .snapshot
+                    .wal
+                    .as_ref()
+                    .expect("emitted snapshot should carry WalTelemetryStats");
+                assert!(
+                    wal_stats.pruned_total >= 1,
+                    "expected pruned_total >= 1 after local eviction, got {wal_stats:?}"
+                );
                 break;
             }
         }
-        if tokio::time::Instant::now() >= ckpt_deadline {
-            panic!("timed out waiting for checkpoints/aggregator.json to sync back to producer");
+        if tokio::time::Instant::now() >= evict_deadline {
+            panic!(
+                "timed out waiting for local WAL eviction of {old_rel_path}; producer_exists={} recs={:?}",
+                old_producer_path.exists(),
+                recs
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // 9. Verify collector_status reflects running collector + synced WAL + checkpoint.
+    // Give the mesh a moment after eviction + follow-up sync, then assert the collector STILL
+    // holds its full copy of the older segment (proving no network Delete tombstone was sent).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !old_producer_path.exists(),
+        "evicted old WAL segment should stay deleted on producer"
+    );
+    assert!(
+        old_collector_path.exists(),
+        "collector must retain evicted WAL segment (no network Delete tombstone)"
+    );
+    assert_eq!(
+        std::fs::read(&old_collector_path).expect("re-read collector old wal"),
+        old_collector_bytes,
+        "collector copy of evicted WAL segment must remain intact"
+    );
+
+    // 9. Verify checkpoints/aggregator.json exists on collector AND syncs back to producer tree.
+    let collector_ckpt = read_checkpoint(&collector_dir, DEFAULT_COLLECTOR_CHECKPOINT_PATH)
+        .expect("read collector checkpoint")
+        .expect("collector checkpoint should exist after ingest");
+    assert!(
+        collector_ckpt.paths.len() >= 2,
+        "expected both old and today WAL segments in collector checkpoint, got {:?}",
+        collector_ckpt.paths.keys().collect::<Vec<_>>()
+    );
+
+    let ckpt_deadline = tokio::time::Instant::now() + BUDGET;
+    loop {
+        if let Ok(Some(pckpt)) = read_checkpoint(&producer_tree, DEFAULT_TELEMETRY_CHECKPOINT_PATH) {
+            if pckpt.paths.len() >= 2 {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= ckpt_deadline {
+            panic!("timed out waiting for updated checkpoints/aggregator.json to sync back to producer");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 10. Verify collector_status reflects running collector + synced WALs + checkpoint.
     let status = collector_status(&collector_dir, DEFAULT_COLLECTOR_CHECKPOINT_PATH)
         .expect("collector status");
     assert!(status.running);
-    assert!(status.segments >= 1);
+    assert!(status.segments >= 2);
     assert!(status.checkpoint_present);
     assert!(status.authorized_members >= 2, "founder + approved producer");
 
