@@ -89,6 +89,17 @@ impl IrohNet {
             pkarr: http_url("RIFTPIPE_IROH_PKARR", pkarr),
         }
     }
+    /// Override the iroh relay URL (accepts any `http(s)://` [`Url`]).
+    pub fn with_relay(mut self, url: Url) -> Self {
+        self.relay = Some(RelayUrl::from(url));
+        self
+    }
+
+    /// Override the pkarr relay URL.
+    pub fn with_pkarr(mut self, url: Url) -> Self {
+        self.pkarr = Some(url);
+        self
+    }
 
     /// An endpoint builder with its crypto provider, relays and address lookup (the caller adds the
     /// rest). `lookup` = publish our address and resolve peers' by EndpointId: the `n0`/`both`

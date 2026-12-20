@@ -765,6 +765,20 @@ impl RendezvousConfig {
             quick_retry_undialable: true,
         }
     }
+    /// Native invite-channel rendezvous: owner (`publish: true`) publishes immediately before
+    /// resolving; requester (`publish: false`) only resolves, using [`ResolveGate::channel`] with
+    /// quick undialable retries.
+    pub fn native_channel(board: BoardSecret, self_id: [u8; 32], publish: bool) -> Self {
+        Self {
+            board,
+            self_id,
+            kind: RecordKind::InviteChannel,
+            publish,
+            retry_jitter: false,
+            reuse_recent_resolve: true,
+            quick_retry_undialable: true,
+        }
+    }
 }
 
 /// Why [`RendezvousMachine`] issued a [`RendezvousEffect::LookupTxt`].

@@ -518,7 +518,9 @@ impl Rendezvous {
             backends.len(),
             if direct_dht { " + the BitTorrent DHT (client-only, starting)" } else { "" }
         );
-        Some(Self::spawn_with_backends_for(endpoint, lookup, sender, board, backends, direct_dht))
+        let me = endpoint.id();
+        let config = RendezvousConfig::native_board(board, *me.as_bytes());
+        Some(Self::spawn_with_backends(endpoint, lookup, sender, config, backends, direct_dht))
     }
 
     /// Legacy v1 wrapper around [`Rendezvous::spawn_for`].
@@ -532,11 +534,34 @@ impl Rendezvous {
         Self::spawn_for(endpoint, lookup, sender, BoardSecret::Legacy(secret), cfg)
     }
 
-    fn spawn_with_backends_for(
+    /// Start the channel-record task for invite channel `secret`
+    /// (`riftpipe_core::security::invite::InviteLink::channel_secret`), in any discovery mode:
+    /// a requester has nothing else to find the board's owner devices by.
+    /// An owner device (`publish == true`) publishes itself immediately; a requester
+    /// (`publish == false`) only resolves. Returns `None` if no pkarr relay is usable.
+    pub fn spawn_channel(
         endpoint: Endpoint,
         lookup: MeshAddressLookup,
         sender: GossipSender,
-        board: BoardSecret,
+        secret: [u8; 32],
+        cfg: &DiscoveryConfig,
+        publish: bool,
+    ) -> Option<Rendezvous> {
+        let backends = relay_backends(&endpoint, &cfg.relay_urls());
+        if backends.is_empty() {
+            eprintln!("[rendezvous] no usable pkarr relays — invite channel record disabled");
+            return None;
+        }
+        let me = endpoint.id();
+        let config = RendezvousConfig::native_channel(BoardSecret::Legacy(secret), *me.as_bytes(), publish);
+        Some(Self::spawn_with_backends(endpoint, lookup, sender, config, backends, false))
+    }
+
+    fn spawn_with_backends(
+        endpoint: Endpoint,
+        lookup: MeshAddressLookup,
+        sender: GossipSender,
+        config: RendezvousConfig,
         backends: Vec<Backend>,
         start_dht: bool,
     ) -> Rendezvous {
@@ -545,7 +570,11 @@ impl Rendezvous {
         let mut relay_updates: Option<Box<dyn Send>> =
             (!backends.is_empty()).then(|| Box::new(lookup.start_relay_updates()) as Box<dyn Send>);
         let (want, mut want_rx) = unbounded_channel::<()>();
-        let _ = want.send(());
+        // On an invite channel the owner publishes immediately on the first tick before resolving;
+        // board peers and invite requesters resolve immediately.
+        if !(config.kind == riftpipe_core::network::rendezvous::RecordKind::InviteChannel && config.publish) {
+            let _ = want.send(());
+        }
         #[cfg(feature = "dht")]
         let rewant = want.clone();
         #[cfg(not(feature = "dht"))]
@@ -566,9 +595,8 @@ impl Rendezvous {
             })
         });
         let task = tokio::spawn(async move {
-            let me = endpoint.id();
             let mut machine = RendezvousMachine::new(
-                RendezvousConfig::native_board(board, *me.as_bytes()),
+                config,
                 now_ms(),
                 rand::random::<u64>(),
             );
@@ -797,7 +825,8 @@ mod tests {
         let s = secret();
         let key = board_key(&s).public();
         let lookup = MeshAddressLookup::default();
-        let _rendezvous = Rendezvous::spawn_with_backends_for(ep.clone(), lookup, sender, BoardSecret::Legacy(s), backends, false);
+        let cfg = RendezvousConfig::native_board(BoardSecret::Legacy(s), *ep.id().as_bytes());
+        let _rendezvous = Rendezvous::spawn_with_backends(ep.clone(), lookup, sender, cfg, backends, false);
 
         let relay = &relay;
         let wait_for_put = |after: Option<u64>| async move {
