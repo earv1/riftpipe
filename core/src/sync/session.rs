@@ -18,10 +18,12 @@ use crate::network::reconnect::{link_state, rejoin_targets, LinkState, PeerBook,
 use crate::security::auth_session::AuthSession;
 use crate::security::identity::ClaimDelegation;
 use crate::sync::antientropy::{AeStats, AntiEntropy};
-use crate::sync::outqueue::{coalesce_key, OutQueue, Scope};
+use crate::sync::outqueue::{OutQueue, Scope};
+use crate::sync::pacer::BulkPacer;
+use crate::sync::resync::{DigestAction, ManualResyncAction, OutOfSyncTracker};
 use crate::sync::{
-    AuthCompleteAnswers, DurableKind, HelloCmp, MeshAssembler, MeshMsg, PeerVersion, SyncMode,
-    SyncMsg, Syncer, VersionMonitor, AUTH_COMPLETE_REQUEST_MS, PROTOCOL_VERSION,
+    AuthCompleteAnswers, HelloCmp, MeshAssembler, MeshMsg, PeerVersion, SyncMode, SyncMsg, Syncer,
+    VersionMonitor, AUTH_COMPLETE_REQUEST_MS, PROTOCOL_VERSION,
 };
 
 /// Minimum interval between `LogLagged` effects (10 s) so a burst of gossip lag
@@ -42,6 +44,10 @@ pub struct MeshStats {
     pub coalesced: u64,
     /// Messages currently waiting in the outbound queue.
     pub queued: usize,
+    /// Number of automatic out-of-sync full resends triggered.
+    pub out_of_sync_resends: u64,
+    /// Estimated bytes still queued in the outbound [`BulkPacer`].
+    pub bulk_pending_bytes: usize,
 }
 
 /// A direct sender whose Hellos a link-joined session may catch up to: one that
@@ -235,6 +241,19 @@ pub enum MeshInput {
         now_ms: u64,
         claim_waits_for_catch_up: bool,
     },
+    /// Periodic bulk pacer tick (`PACE_TICK_MS`) while [`MeshSession::has_pending_bulk`] is true.
+    PaceTick { out_queued_bytes: usize },
+    /// A peer's `SyncMsg::StateDigest` arrived; compare against our local live-state digest.
+    PeerStateDigest {
+        from: [u8; 32],
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+        now_ms: u64,
+    },
+    /// A peer's `SyncMsg::ResyncRequest` arrived.
+    PeerResyncRequest { from: [u8; 32], now_ms: u64 },
+    /// Explicit operator/user resync request.
+    ManualResync { now_ms: u64 },
 }
 
 /// Side effects emitted by [`MeshSession::handle`] for the transport/storage/UI driver.
@@ -282,6 +301,14 @@ pub enum MeshEffect {
     LogAssemblerEvicted { count: u64 },
     /// Log that [`OutQueue`] shed `count` queued message(s) over budget.
     LogOutboundShed { count: u64 },
+    /// Broadcast our live-state `SyncMsg::StateDigest` to direct neighbors.
+    SendStateDigest,
+    /// Broadcast `SyncMsg::ResyncRequest` swarm-wide.
+    SendResyncRequest,
+    /// Enqueue a paced full-state resend (`syncer.full_state()`, filtered by mode/recovery).
+    TriggerPacedFullResend,
+    /// A paced batch of bulk sync messages ready to sign and push into [`OutQueue::push_bulk`].
+    SendBulk { items: Vec<(Scope, Option<String>, SyncMsg)> },
 }
 
 /// Sans-I/O gossip mesh session state machine.
@@ -305,6 +332,9 @@ pub struct MeshSession {
     last_lag_log_ms: Option<u64>,
     seen_evictions: u64,
     seen_shed: u64,
+    sync_mode: SyncMode,
+    pacer: BulkPacer,
+    resync: OutOfSyncTracker,
 }
 
 impl MeshSession {
@@ -336,6 +366,9 @@ impl MeshSession {
             last_lag_log_ms: None,
             seen_evictions: 0,
             seen_shed: 0,
+            sync_mode: SyncMode::ReadWrite,
+            pacer: BulkPacer::new(),
+            resync: OutOfSyncTracker::new(config.now_ms),
         }
     }
 
@@ -438,11 +471,15 @@ impl MeshSession {
                 unix_now_secs,
             } => {
                 self.auth_completes.forget(peer);
+                self.resync.on_neighbor_down(peer);
                 if self.book.touch(peer, unix_now_secs) {
                     effects.push(MeshEffect::PersistPeerBook);
                 }
                 self.neighbors = neighbors.iter().copied().collect();
                 let count = self.neighbors.len();
+                if count == 0 {
+                    self.pacer.clear();
+                }
                 self.routing.insert(self.my_id, neighbors.clone());
                 effects.push(MeshEffect::Send {
                     scope: Scope::Swarm,
@@ -524,6 +561,14 @@ impl MeshSession {
                 if let Some(scope) = self.ae.poll(now_ms, generation, &neighbors) {
                     effects.push(MeshEffect::PublishHello { scope });
                 }
+                if self.resync.tick(
+                    now_ms,
+                    &self.sync_mode,
+                    !neighbors.is_empty(),
+                    self.pacer.is_active(),
+                ) {
+                    effects.push(MeshEffect::SendStateDigest);
+                }
             }
             MeshInput::VersionTick { now_ms } => {
                 for p in self.versions.tick(now_ms) {
@@ -556,6 +601,62 @@ impl MeshSession {
                         key: None,
                         msg: MeshMsg::AuthCompleteRequest,
                     });
+                }
+            }
+            MeshInput::PaceTick { out_queued_bytes } => {
+                let items = self.pacer.drain_tick(out_queued_bytes);
+                if !items.is_empty() {
+                    effects.push(MeshEffect::SendBulk { items });
+                }
+            }
+            MeshInput::PeerStateDigest {
+                from,
+                remote_digest,
+                local_digest,
+                now_ms,
+            } => match self.resync.on_peer_digest(
+                from,
+                remote_digest,
+                local_digest,
+                now_ms,
+                &self.sync_mode,
+                self.pacer.is_active(),
+            ) {
+                DigestAction::None => {}
+                DigestAction::SendHello => {
+                    effects.push(MeshEffect::PublishHello { scope: Scope::Neighbors });
+                }
+                DigestAction::SendResyncRequest => {
+                    effects.push(MeshEffect::SendResyncRequest);
+                }
+                DigestAction::TriggerFullResendAndRequest => {
+                    effects.push(MeshEffect::SendResyncRequest);
+                    effects.push(MeshEffect::TriggerPacedFullResend);
+                }
+            },
+            MeshInput::PeerResyncRequest { from: _, now_ms } => {
+                if self.resync.on_resync_request(
+                    now_ms,
+                    &self.sync_mode,
+                    self.pacer.is_active(),
+                ) {
+                    effects.push(MeshEffect::TriggerPacedFullResend);
+                }
+            }
+            MeshInput::ManualResync { now_ms } => {
+                match self.resync.request_manual_resync(now_ms, &self.sync_mode) {
+                    ManualResyncAction::HelloOnly => {
+                        effects.push(MeshEffect::PublishHello { scope: Scope::Swarm });
+                    }
+                    ManualResyncAction::HelloAndRequest => {
+                        effects.push(MeshEffect::PublishHello { scope: Scope::Swarm });
+                        effects.push(MeshEffect::SendResyncRequest);
+                    }
+                    ManualResyncAction::HelloRequestAndResend => {
+                        effects.push(MeshEffect::PublishHello { scope: Scope::Swarm });
+                        effects.push(MeshEffect::SendResyncRequest);
+                        effects.push(MeshEffect::TriggerPacedFullResend);
+                    }
                 }
             }
         }
@@ -644,7 +745,37 @@ impl MeshSession {
             shed: q.shed(),
             coalesced: q.coalesced(),
             queued: q.len(),
+            out_of_sync_resends: self.resync.mismatch_resends(),
+            bulk_pending_bytes: self.pacer.pending_bytes(),
         }
+    }
+
+    pub fn sync_mode(&self) -> &SyncMode {
+        &self.sync_mode
+    }
+
+    pub fn set_sync_mode(&mut self, mode: SyncMode) {
+        self.sync_mode = mode;
+    }
+
+    /// Queue bulk catch-up replies for paced emission via [`MeshInput::PaceTick`].
+    pub fn enqueue_bulk(&mut self, scope: Scope, msgs: Vec<SyncMsg>) {
+        self.pacer.enqueue(scope, msgs);
+    }
+
+    /// Replace any pending bulk queue with a paced full-state resend.
+    pub fn enqueue_full_resend(&mut self, scope: Scope, msgs: Vec<SyncMsg>) {
+        self.pacer.replace_full_resend(scope, msgs);
+    }
+
+    /// True while the bulk pacer has messages waiting to drain.
+    pub fn has_pending_bulk(&self) -> bool {
+        self.pacer.is_active()
+    }
+
+    /// Estimated bytes still queued in the bulk pacer.
+    pub fn bulk_pending_bytes(&self) -> usize {
+        self.pacer.pending_bytes()
     }
 
     /// Enqueue a message into this session's built-in [`OutQueue`].
@@ -801,8 +932,8 @@ pub fn auth_complete_answer_in_mode(
 ///    `AuthComplete`), omitted when `auth_blocked` is true.
 /// 3. Our read request while approved/restricted but keyless (swarm).
 /// 4. Our `Hello` (swarm), with held paths filtered via `blocked`.
-/// 5. Our full tree state (neighbors, with `coalesce_key`), with held paths
-///    filtered via `blocked` and optional `TextReborn` expansion (`expand_reborn`).
+///
+/// Data synchronization happens via `Hello` diffing rather than a blind `full_state()` blast.
 #[allow(clippy::too_many_arguments)]
 pub fn neighbor_up_catchup(
     auth: &AuthSession,
@@ -828,7 +959,7 @@ pub fn neighbor_up_catchup(
 }
 
 /// [`neighbor_up_catchup`] under `mode`: preserves `Version`, auth catch-up, `auth.read_request()`,
-/// and `Hello`, while suppressing or allow-list filtering `full_state()` messages in [`SyncMode::Sink`].
+/// and `Hello` without blindly blasting `full_state()`.
 #[allow(clippy::too_many_arguments)]
 pub fn neighbor_up_catchup_in_mode(
     auth: &AuthSession,
@@ -837,7 +968,7 @@ pub fn neighbor_up_catchup_in_mode(
     include_own_ask: bool,
     send_auth_complete: bool,
     auth_blocked: bool,
-    expand_reborn: bool,
+    _expand_reborn: bool,
     blocked: impl Fn(&str) -> bool,
     mode: &SyncMode,
 ) -> Vec<(Scope, Option<String>, MeshMsg)> {
@@ -869,40 +1000,6 @@ pub fn neighbor_up_catchup_in_mode(
     {
         if let Some(signed) = auth.sign_mesh(hello) {
             out.push((Scope::Swarm, None, signed));
-        }
-    }
-    if !mode.has_outbound() {
-        return out;
-    }
-    for msg in syncer
-        .full_state()
-        .into_iter()
-        .filter_map(|m| m.without_blocked_paths(&blocked))
-        .filter_map(|m| mode.filter_outbound(m))
-    {
-        if expand_reborn {
-            if let SyncMsg::TextDelta { path, .. } = &msg {
-                if syncer
-                    .durable(path)
-                    .is_some_and(|r| matches!(r.kind, DurableKind::TextReborn { .. }))
-                {
-                    for reply in syncer
-                        .current_path_reply(path)
-                        .into_iter()
-                        .filter_map(|m| mode.filter_outbound(m))
-                    {
-                        let key = coalesce_key(&reply);
-                        if let Some(signed) = auth.sign_mesh(reply) {
-                            out.push((Scope::Neighbors, key, signed));
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-        let key = coalesce_key(&msg);
-        if let Some(signed) = auth.sign_mesh(msg) {
-            out.push((Scope::Neighbors, key, signed));
         }
     }
     out
@@ -988,19 +1085,19 @@ mod tests {
             .map(|(i, (s, _, _))| (i, *s))
             .collect();
         assert!(trust_pos < complete_pos, "trust precedes AuthComplete");
-        assert!(!sealed_positions.is_empty());
+        assert_eq!(
+            sealed_positions.len(),
+            1,
+            "Hello-first NeighborUp emits only Hello (no blind full_state)"
+        );
         assert_eq!(
             sealed_positions[0].1,
             Scope::Swarm,
-            "Hello is swarm-wide and first sealed sync msg"
+            "Hello is swarm-wide and the only sealed sync msg"
         );
         assert!(complete_pos < sealed_positions[0].0, "AuthComplete precedes Hello");
-        assert!(
-            sealed_positions[1..].iter().all(|(_, s)| *s == Scope::Neighbors),
-            "full_state items stay neighbors-only"
-        );
 
-        // Open board check: held.md must not appear in Hello or full_state.
+        // Open board check: held.md must not appear in Hello, and zero data messages are sent.
         let open_auth = AuthSession::new(AuthConfig::native());
         let open_batch = neighbor_up_catchup(
             &open_auth,
@@ -1511,5 +1608,85 @@ mod tests {
         assert!(fx3
             .iter()
             .any(|e| matches!(e, MeshEffect::AnswerAuthComplete { from } if *from == me)));
+    }
+
+    #[test]
+    fn session_out_of_sync_digest_pacer_and_manual_resync_flow() {
+        use crate::sync::pacer::PACE_QUEUE_HIGH_WATERMARK;
+        use crate::sync::resync::{DIGEST_CHECK_INTERVAL_MS, OUT_OF_SYNC_CONFIRM_MS, RESEND_COOLDOWN_MS};
+
+        let me = [1; 32];
+        let peer = [2; 32];
+        let mut s = make_session(me, Some(peer), None);
+        s.handle(MeshInput::NeighborUp {
+            peer,
+            neighbors: vec![peer],
+            now_ms: 100,
+            unix_now_secs: 1_700_000_000,
+        });
+
+        // Periodic AeTick emits SendStateDigest once DIGEST_CHECK_INTERVAL_MS elapses.
+        let fx = s.handle(MeshInput::AeTick {
+            now_ms: DIGEST_CHECK_INTERVAL_MS,
+            generation: 0,
+            neighbors: vec![peer],
+            external_shed: None,
+        });
+        assert!(fx.iter().any(|e| matches!(e, MeshEffect::SendStateDigest)));
+
+        // First digest mismatch emits Hello; confirmed mismatch emits ResyncRequest + TriggerPacedFullResend.
+        let fx_first = s.handle(MeshInput::PeerStateDigest {
+            from: peer,
+            remote_digest: [9; 32],
+            local_digest: [1; 32],
+            now_ms: 40_000,
+        });
+        assert!(fx_first.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Neighbors })));
+        assert!(!fx_first.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+
+        let fx_confirm = s.handle(MeshInput::PeerStateDigest {
+            from: peer,
+            remote_digest: [9; 32],
+            local_digest: [1; 32],
+            now_ms: 40_000 + OUT_OF_SYNC_CONFIRM_MS,
+        });
+        assert!(fx_confirm.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
+        assert!(fx_confirm.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+        assert_eq!(s.stats().out_of_sync_resends, 1);
+
+        // Enqueue bulk resend and drain via PaceTick; stalls above watermark, drains below.
+        s.enqueue_full_resend(
+            Scope::Swarm,
+            vec![SyncMsg::Lww { path: "big.bin".into(), version: 1, bytes: vec![0; 1024] }],
+        );
+        assert!(s.has_pending_bulk());
+        assert!(s.stats().bulk_pending_bytes > 0);
+        assert!(s.handle(MeshInput::PaceTick { out_queued_bytes: PACE_QUEUE_HIGH_WATERMARK }).is_empty());
+        let drained = s.handle(MeshInput::PaceTick { out_queued_bytes: 0 });
+        assert!(drained.iter().any(|e| matches!(e, MeshEffect::SendBulk { items } if items.len() == 1)));
+        assert!(!s.has_pending_bulk());
+
+        // Cooldown suppresses PeerResyncRequest until RESEND_COOLDOWN_MS elapses.
+        assert!(s.handle(MeshInput::PeerResyncRequest { from: peer, now_ms: 50_000 + RESEND_COOLDOWN_MS - 1 }).is_empty());
+        let fx_req = s.handle(MeshInput::PeerResyncRequest { from: peer, now_ms: 50_000 + RESEND_COOLDOWN_MS });
+        assert!(fx_req.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+
+        // ManualResync works for ReadWrite, Sink, and Scoped.
+        let fx_manual_rw = s.handle(MeshInput::ManualResync { now_ms: 200_000 });
+        assert!(fx_manual_rw.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
+        assert!(fx_manual_rw.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
+        assert!(fx_manual_rw.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+
+        s.set_sync_mode(SyncMode::sink());
+        let fx_manual_sink = s.handle(MeshInput::ManualResync { now_ms: 201_000 });
+        assert!(fx_manual_sink.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
+        assert!(fx_manual_sink.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
+        assert!(!fx_manual_sink.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+
+        s.set_sync_mode(SyncMode::scoped(["in/"], ["out/"]));
+        let fx_manual_scoped = s.handle(MeshInput::ManualResync { now_ms: 202_000 });
+        assert!(fx_manual_scoped.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
+        assert!(!fx_manual_scoped.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
+        assert!(!fx_manual_scoped.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
     }
 }

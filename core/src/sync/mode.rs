@@ -300,7 +300,11 @@ impl SyncMode {
             return Some(msg);
         }
         match &msg {
-            SyncMsg::Hello { .. } | SyncMsg::Resync { .. } | SyncMsg::Version { .. } => Some(msg),
+            SyncMsg::Hello { .. }
+            | SyncMsg::Resync { .. }
+            | SyncMsg::Version { .. }
+            | SyncMsg::StateDigest { .. }
+            | SyncMsg::ResyncRequest => Some(msg),
             SyncMsg::TextDelta { path, .. }
             | SyncMsg::Lww { path, .. }
             | SyncMsg::StratAdvert { path, .. }
@@ -324,7 +328,11 @@ impl SyncMode {
             return Some(msg);
         }
         match &msg {
-            SyncMsg::Hello { .. } | SyncMsg::Resync { .. } | SyncMsg::Version { .. } => Some(msg),
+            SyncMsg::Hello { .. }
+            | SyncMsg::Resync { .. }
+            | SyncMsg::Version { .. }
+            | SyncMsg::StateDigest { .. }
+            | SyncMsg::ResyncRequest => Some(msg),
             SyncMsg::TextDelta { path, .. }
             | SyncMsg::Lww { path, .. }
             | SyncMsg::StratAdvert { path, .. }
@@ -571,7 +579,8 @@ mod tests {
             .collect();
         assert!(data_paths.is_empty(), "strict sink emitted data on NeighborUp: {data_paths:?}");
 
-        // Allow-listed sink: Version + AuthComplete + Hello + ONLY checkpoints/c.json.
+        // Allow-listed sink: Hello-first NeighborUp emits Version + AuthComplete + Hello and zero
+        // blind full_state() data messages.
         let allow_msgs = neighbor_up_catchup_in_mode(
             &auth,
             &syncer,
@@ -583,6 +592,11 @@ mod tests {
             |_| false,
             &SyncMode::sink_allowing(["checkpoints/"]),
         );
+        assert!(allow_msgs.iter().any(|(_, _, m)| matches!(m, MeshMsg::Version { .. })));
+        assert!(allow_msgs.iter().any(|(_, _, m)| matches!(m, MeshMsg::AuthComplete { .. })));
+        assert!(allow_msgs
+            .iter()
+            .any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
         let allow_data_paths: Vec<String> = allow_msgs
             .iter()
             .filter_map(|(_, _, m)| match m {
@@ -590,8 +604,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(allow_data_paths, vec!["checkpoints/c.json".to_string()]);
-
+        assert!(
+            allow_data_paths.is_empty(),
+            "Hello-first NeighborUp must not emit blind full_state data: {allow_data_paths:?}"
+        );
         // auth_complete_answer_in_mode preserves AuthComplete + Hello in strict sink mode.
         let ans = auth_complete_answer_in_mode(
             &auth,

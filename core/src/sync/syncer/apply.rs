@@ -193,7 +193,9 @@ impl Syncer {
             | SyncMsg::Version { .. }
             | SyncMsg::Delete { .. }
             | SyncMsg::Restore { .. }
-            | SyncMsg::WalFrames { .. } => {
+            | SyncMsg::WalFrames { .. }
+            | SyncMsg::StateDigest { .. }
+            | SyncMsg::ResyncRequest => {
                 (None, Vec::new())
             }
         }

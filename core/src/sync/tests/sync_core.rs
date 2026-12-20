@@ -651,7 +651,7 @@ fn host_restart_then_hello_pulls_a_joiners_gap_edits() {
 
 #[test]
 fn durable_record_layout_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
     let lww = DurablePath { path: "a".into(), kind: DurableKind::Lww { version: 1 }, disk: [0; 32] };
     let bytes = postcard::to_allocvec(&lww).unwrap();
     let mut expected = vec![1u8, 97, 1, 1];

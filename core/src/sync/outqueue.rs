@@ -45,6 +45,8 @@ pub fn coalesce_key(msg: &SyncMsg) -> Option<String> {
         SyncMsg::Lww { path, .. } => Some(format!("lww:{path}")),
         SyncMsg::Record { path, .. } => Some(format!("rec:{path}")),
         SyncMsg::Delete { path, ids, .. } => ids.first().map(|id| format!("del:{path}:{id:016x}")),
+        SyncMsg::StateDigest { .. } => Some("__state_digest".into()),
+        SyncMsg::ResyncRequest => Some("__resync_request".into()),
         _ => None,
     }
 }

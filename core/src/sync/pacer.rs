@@ -132,6 +132,8 @@ fn estimate_sync_msg_bytes(msg: &SyncMsg) -> usize {
                     .map(|(k, f)| k.len() + f.value.as_ref().map_or(0, String::len) + 16)
                     .sum::<usize>()
         }
+        SyncMsg::StateDigest { .. } => 48,
+        SyncMsg::ResyncRequest => 16,
     }
 }
 

@@ -22,6 +22,7 @@ pub mod mode;
 pub mod outqueue;
 pub mod pacer;
 pub mod recovery;
+pub mod resync;
 pub mod session;
 pub mod status;
 
