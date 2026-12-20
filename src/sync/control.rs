@@ -90,6 +90,8 @@ pub enum Command {
     DelegateClaim(riftpipe_core::security::identity::ClaimDelegation),
     /// Creator claims the board itself (`claim` or `claim-force`).
     Claim { force: bool },
+    /// Trigger an immediate paced full resend + digest check (`resync`).
+    Resync,
 }
 
 /// Parse 64 hex chars into a 32-byte array.
@@ -115,6 +117,7 @@ pub fn parse_line(line: &str) -> Option<Command> {
         return match verb {
             "claim" => Some(Command::Claim { force: false }),
             "claim-force" => Some(Command::Claim { force: true }),
+            "resync" => Some(Command::Resync),
             _ => None,
         };
     };
@@ -143,6 +146,12 @@ pub fn append(dir: &Path, verb: &str, hex_id: &str) -> std::io::Result<()> {
     let path = dir.join(CONTROL_FILE);
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(format!("{verb} {hex_id}\n").as_bytes())
+}
+
+/// Append a `"resync"` command to `<dir>/.riftpipe-control` so a running mesh peer
+/// triggers an immediate paced full resend and digest check.
+pub fn request_resync(dir: &Path) -> std::io::Result<()> {
+    append(dir, "resync", "")
 }
 
 /// Tails the control file from its length at open (old lines ignored).

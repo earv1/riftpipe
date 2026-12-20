@@ -2232,13 +2232,15 @@ async fn v7_peer_interops_on_legacy_board_and_skips_v8_frames() {
     assert_eq!(std::fs::read(da.join("from-v7.toml")).unwrap(), b"from = \"v7\"\n");
     assert_eq!(std::fs::read(db.join("from-v8.toml")).unwrap(), b"from = \"v8\"\n");
 
-    // (b) v9 VersionMonitor flags theirs=7 ours=9 and theirs=8 ours=9.
-    assert_eq!(PROTOCOL_VERSION, 9);
+    // (b) v10 VersionMonitor flags theirs=7 ours=10, theirs=8 ours=10, and theirs=9 ours=10.
+    assert_eq!(PROTOCOL_VERSION, 10);
     let mut vm = VersionMonitor::new();
     let flagged = vm.on_version(v7_ep_id, 7).expect("VersionMonitor flags v7 peer");
-    assert_eq!((flagged.proto, PROTOCOL_VERSION), (7, 9));
+    assert_eq!((flagged.proto, PROTOCOL_VERSION), (7, 10));
     let flagged_v8 = vm.on_version([8u8; 32], 8).expect("VersionMonitor flags v8 peer");
-    assert_eq!((flagged_v8.proto, PROTOCOL_VERSION), (8, 9));
+    assert_eq!((flagged_v8.proto, PROTOCOL_VERSION), (8, 10));
+    let flagged_v9 = vm.on_version([9u8; 32], 9).expect("VersionMonitor flags v9 peer");
+    assert_eq!((flagged_v9.proto, PROTOCOL_VERSION), (9, 10));
 
     // (c) Legacy Genesis claim from v7 peer applies on v8 and both converge.
     wait_state(&da, "v8 host accepts v7 peer's legacy Genesis", |s| {
