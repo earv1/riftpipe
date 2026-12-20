@@ -138,6 +138,8 @@ impl TreePeer {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&full, &bytes)?;
+            let meta = std::fs::metadata(&full).ok();
+            self.set_seen_stat(&path, meta.as_ref());
             self.seen.insert(path, *blake3::hash(&bytes).as_bytes());
         }
         Ok(())

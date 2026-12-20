@@ -7,6 +7,7 @@ mod recovery_fencing;
 mod recovery_text;
 mod rows_and_deletes;
 mod sink;
+mod stat_skip;
 mod sync_io;
 mod wal_append;
 
