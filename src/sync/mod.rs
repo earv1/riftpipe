@@ -5,6 +5,7 @@
 //!
 //!   control   live admin commands (revoke/grant) for a running mesh peer, via <dir>/.riftpipe-control
 //!   status    <dir>/.riftpipe-sync.json: a mesh session's neighbors, last peer, held edits
+//!   events    native filesystem append-only event-log store (`events/`, `<dir>/events/`)
 //!   manifest  riftpipe.toml: glob -> algorithm (§17)
 //!   workspace a folder of resources, each bound to a SyncStrategy + backing (§17)
 //!   folder    multiplexed reconnecting session: many resources over one link
@@ -32,6 +33,8 @@ pub use riftpipe_core::sync::{
 pub mod checkpoint;
 #[cfg(feature = "tree")]
 pub mod control;
+#[cfg(feature = "events")]
+pub mod events;
 #[cfg(feature = "manifest")]
 pub mod folder;
 #[cfg(feature = "manifest")]
