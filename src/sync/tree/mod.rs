@@ -112,6 +112,11 @@ pub struct TreePeer {
     /// is what the fallback poll diffs against. Hashes, not bytes, so it never
     /// holds file copies.
     seen: HashMap<String, [u8; 32]>,
+    /// Cached filesystem stat metadata for paths in `seen`, used to skip reading
+    /// and re-hashing unchanged files aged past [`STAT_SKIP_MIN_AGE`].
+    seen_stat: HashMap<String, SeenFileStat>,
+    #[cfg(test)]
+    pub(crate) stat_skip_hits: usize,
     /// Paths already reported as parked (resync retries exhausted in the core
     /// `Syncer`), so the stderr breadcrumb fires once per park — and again if a
     /// path recovers and later parks anew.
@@ -186,6 +191,48 @@ pub struct TreePeer {
     wal_state: HashMap<String, WalFileState>,
 }
 
+/// Minimum age a file's mtime must have before [`TreePeer::local_changes_for_rel`]
+/// trusts matching stat metadata to skip reading and hashing the file.
+/// Prevents missing rapid same-second edits on coarse-granularity filesystems.
+pub(super) const STAT_SKIP_MIN_AGE: Duration = Duration::from_secs(2);
+
+/// Cached filesystem metadata for a path in [`TreePeer::seen`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SeenFileStat {
+    pub(super) len: u64,
+    pub(super) mtime: std::time::SystemTime,
+    #[cfg(unix)]
+    pub(super) dev: u64,
+    #[cfg(unix)]
+    pub(super) ino: u64,
+}
+
+impl SeenFileStat {
+    pub(super) fn from_meta(meta: &std::fs::Metadata) -> Option<Self> {
+        let mtime = meta.modified().ok()?;
+        #[cfg(unix)]
+        let (dev, ino) = (
+            std::os::unix::fs::MetadataExt::dev(meta),
+            std::os::unix::fs::MetadataExt::ino(meta),
+        );
+        Some(Self {
+            len: meta.len(),
+            mtime,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    pub(super) fn can_skip(&self, cur: &Self, now: std::time::SystemTime) -> bool {
+        self == cur
+            && now
+                .duration_since(cur.mtime)
+                .is_ok_and(|age| age >= STAT_SKIP_MIN_AGE)
+    }
+}
+
 /// Incremental on-disk state for a synced `.wal` file.
 ///
 /// Tracks an incremental `blake3::Hasher` plus file metadata (`len`, `mtime`,
@@ -227,6 +274,9 @@ impl TreePeer {
             syncer: Syncer::new(format!("n{:016x}", rand::random::<u64>())),
             rebirths: RebirthCounter::default(),
             seen: HashMap::new(),
+            seen_stat: HashMap::new(),
+            #[cfg(test)]
+            stat_skip_hits: 0,
             parked_reported: HashSet::new(),
             failed_writes: HashSet::new(),
             failed_removes: HashSet::new(),
@@ -261,6 +311,15 @@ impl TreePeer {
             wal_state: HashMap::new(),
         }
     }
+    /// Record or clear cached stat metadata for a path in `seen`.
+    pub(super) fn set_seen_stat(&mut self, rel: &str, meta: Option<&std::fs::Metadata>) {
+        if let Some(stat) = meta.and_then(SeenFileStat::from_meta) {
+            self.seen_stat.insert(rel.to_string(), stat);
+        } else {
+            self.seen_stat.remove(rel);
+        }
+    }
+
 
     /// Allow dev/loopback server URLs in `TrustEntry::Server` (for hermetic tests).
     pub fn set_allow_dev_urls(&mut self, allow: bool) {

@@ -258,6 +258,7 @@ impl TreePeer {
             self.seen.insert(path.into(), *blake3::hash(text.as_bytes()).as_bytes());
         } else {
             self.seen.remove(path);
+            self.seen_stat.remove(path);
         }
     }
 
