@@ -6,6 +6,13 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-20
+
+### Performance
+- **WAL `prefix_hash` incremental cache & `TreePeer` stat-skip** (`tk_a2626c3d`, #162):
+  - `riftpipe_core::file_types::wal::Replica` caches per-writer incremental `blake3` prefix hashes so `prefix_hash()` / `watermarks()` / `next_seq()` run in O(1) instead of rehashing every frame `0..=upto` on every `Hello` round-trip (~91% of steady-state aggregator CPU).
+  - `TreePeer::local_changes_for_rel` caches file metadata `(len, mtime, dev, ino)` with a coarse-mtime safety guard (`>= 2s`) and pre-read length verification to skip re-reading and re-hashing unchanged non-text files during periodic rescans.
+
 ## [0.1.20] - 2026-12-20
 
 ### Changed
