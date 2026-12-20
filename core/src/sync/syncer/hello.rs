@@ -88,9 +88,7 @@ impl Syncer {
         let (peer_inbound, versions, lww_versions) = match msg {
             SyncMsg::Hello { versions, lww_versions } => (InboundFilter::All, versions, lww_versions),
             SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
-                let Some(filter) = inbound.clone().into_inbound_filter() else {
-                    return None;
-                };
+                let filter = inbound.clone().into_inbound_filter()?;
                 (filter, versions, lww_versions)
             }
             _ => return None,
