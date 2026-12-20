@@ -908,6 +908,9 @@ pub struct RunOpts {
     /// Optional reactive watch channel updated with structured [`SyncTelemetrySnapshot`]s
     /// on periodic anti-entropy ticks, link transitions, and backpressure/resync anomalies.
     pub telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
+    /// Optional channel of relative `.wal` paths to evict locally via [`TreePeer::evict_local_wal`]
+    /// without emitting network `Delete` tombstones (used by bounded telemetry WAL retention).
+    pub wal_evict_rx: Option<UnboundedReceiver<String>>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1004,6 +1007,12 @@ impl RunOpts {
     /// Attach a structured telemetry snapshot watch sender (see [`telemetry_channel`]).
     pub fn with_telemetry(mut self, tx: tokio::sync::watch::Sender<SyncTelemetrySnapshot>) -> Self {
         self.telemetry_tx = Some(tx);
+        self
+    }
+
+    /// Attach a channel of relative `.wal` paths to evict locally via [`TreePeer::evict_local_wal`].
+    pub fn with_wal_evict(mut self, rx: UnboundedReceiver<String>) -> Self {
+        self.wal_evict_rx = Some(rx);
         self
     }
 }
@@ -1387,6 +1396,13 @@ async fn recv_watch(rx: &mut Option<&mut UnboundedReceiver<PathBuf>>) -> Option<
     }
 }
 
+async fn recv_wal_evict(rx: &mut Option<&mut UnboundedReceiver<String>>) -> Option<String> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
 pub async fn run(
     conn: MeshConn,
@@ -1395,7 +1411,7 @@ pub async fn run(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    run_inner(conn, dir, peer, Some(rx), poll, None, None, None, None).await
+    run_inner(conn, dir, peer, Some(rx), poll, None, None, None, None, None).await
 }
 
 /// Drive an already-joined [`MeshConn`] over `dir` using [`RunOpts`] (outbound [`SyncMode`],
@@ -1417,6 +1433,7 @@ pub async fn run_with(
         opts.shutdown,
         opts.confirm_tx,
         opts.telemetry_tx,
+        opts.wal_evict_rx.as_mut(),
     )
     .await
 }
@@ -1527,6 +1544,7 @@ async fn run_inner(
     shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
     telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
+    mut wal_evict_rx: Option<&mut UnboundedReceiver<String>>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1713,6 +1731,8 @@ async fn run_inner(
     };
     tokio::pin!(shutdown);
 
+    let mut wal_evict_open = wal_evict_rx.is_some();
+
     loop {
         tokio::select! {
             _ = &mut shutdown => {
@@ -1759,6 +1779,29 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    publish_confirm(&confirm_tx, peer);
+                }
+            }
+            // Local-only `.wal` segment eviction (never emits a network Delete tombstone).
+            ev = recv_wal_evict(&mut wal_evict_rx), if wal_evict_open => {
+                let Some(first) = ev else {
+                    wal_evict_open = false;
+                    continue;
+                };
+                let mut batch = vec![first];
+                if let Some(rx) = wal_evict_rx.as_mut() {
+                    while let Ok(rel) = rx.try_recv() {
+                        batch.push(rel);
+                    }
+                }
+                let mut changed = false;
+                for rel in batch {
+                    match peer.evict_local_wal(dir, &rel) {
+                        Ok(removed) => changed |= removed,
+                        Err(e) => eprintln!("[mesh] local WAL eviction failed for {rel}: {e}"),
+                    }
+                }
+                if changed {
                     publish_confirm(&confirm_tx, peer);
                 }
             }

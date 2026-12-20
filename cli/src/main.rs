@@ -498,7 +498,7 @@ async fn main() {
             };
             let res = if opts.accept {
                 match opts.pos.first() {
-                    Some(dir) => connect_accept(dir, &opts, discovery, None).await,
+                    Some(dir) => connect_accept(dir, &opts, discovery, None, None).await,
                     None => {
                         eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
                         return;
@@ -506,7 +506,7 @@ async fn main() {
                 }
             } else {
                 match (opts.pos.first(), opts.pos.get(1)) {
-                    (Some(target), Some(dir)) => connect_dial(target, dir, &opts, discovery, None).await,
+                    (Some(target), Some(dir)) => connect_dial(target, dir, &opts, discovery, None, None).await,
                     _ => {
                         eprintln!("usage: riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://…] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
                         eprintln!("       riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
@@ -587,6 +587,9 @@ async fn main() {
         }
         "query" => query_cmd(&args),
         "boards" if args.get(2).map(String::as_str) == Some("run") => boards_run(&args).await,
+        "boards" if args.get(2).map(String::as_str) == Some("telemetry") => {
+            std::process::exit(boards::run_telemetry(&args).await)
+        }
         "boards" => std::process::exit(boards::run(&args)),
         "invite" => std::process::exit(invite::run(&args).await),
         "server" => cmd_server(&args).await,
@@ -791,6 +794,7 @@ async fn connect_dial(
     opts: &Opts,
     discovery: riftpipe::net::rendezvous::DiscoveryConfig,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    telemetry_tx: Option<tokio::sync::watch::Sender<riftpipe_core::sync::telemetry::SyncTelemetrySnapshot>>,
 ) -> riftpipe::net::Result<()> {
     // A share link carries the ticket in its URL fragment (after the LAST '#').
     let target = target.rsplit('#').next().unwrap_or(target);
@@ -814,6 +818,9 @@ async fn connect_dial(
             .with_poll(watcher.is_none());
         if let Some(stop) = shutdown {
             run_opts = run_opts.with_shutdown(stop);
+        }
+        if let Some(tx) = telemetry_tx {
+            run_opts = run_opts.with_telemetry(tx);
         }
         return riftpipe::sync::mesh::join_and_run_with_opts(
             decoded.board,
@@ -1001,6 +1008,7 @@ async fn connect_accept(
     opts: &Opts,
     discovery: riftpipe::net::rendezvous::DiscoveryConfig,
     mut shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    telemetry_tx: Option<tokio::sync::watch::Sender<riftpipe_core::sync::telemetry::SyncTelemetrySnapshot>>,
 ) -> riftpipe::net::Result<()> {
     use riftpipe::sync::{mesh, tree};
     use std::time::Duration;
@@ -1047,6 +1055,9 @@ async fn connect_accept(
     let mut run_opts = mesh::RunOpts::new().with_watch(rx).with_poll(watcher.is_none());
     if let Some(stop) = shutdown {
         run_opts = run_opts.with_shutdown(stop);
+    }
+    if let Some(tx) = telemetry_tx {
+        run_opts = run_opts.with_telemetry(tx);
     }
     mesh::run_with(session.conn, &dir, &mut peer, run_opts).await
 }
@@ -1329,6 +1340,82 @@ async fn stop_boards(
     }
 }
 
+fn spawn_board_telemetry(
+    entry: &riftpipe::boards::list::BoardEntry,
+    discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+) -> (
+    Option<tokio::sync::watch::Sender<riftpipe_core::sync::telemetry::SyncTelemetrySnapshot>>,
+    Option<tokio::sync::oneshot::Sender<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    use riftpipe::sync::mesh;
+    use riftpipe::sync::telemetry_producer::{
+        load_telemetry_ticket, TelemetryProducer, TelemetryProducerConfig, TelemetryStopReason,
+    };
+
+    let telemetry_ticket = match load_telemetry_ticket(&entry.dir) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            eprintln!(
+                "[telemetry] {}: telemetry enabled in boards.toml, but no sealed telemetry ticket is stored — run `riftpipe boards telemetry enable {}`",
+                entry.slug, entry.slug
+            );
+            return (None, None, None);
+        }
+        Err(e) => {
+            eprintln!(
+                "[telemetry] {}: failed to read sealed telemetry ticket: {e}",
+                entry.slug
+            );
+            return (None, None, None);
+        }
+    };
+
+    let board_binding = match boards::resolve_board_binding(entry) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[telemetry] {}: {e}", entry.slug);
+            return (None, None, None);
+        }
+    };
+
+    let device_key = match mesh::load_or_create_device(&entry.dir) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("[telemetry] {}: could not load device key: {e}", entry.slug);
+            return (None, None, None);
+        }
+    };
+
+    let mut cfg = TelemetryProducerConfig::new(
+        entry.dir.clone(),
+        board_binding,
+        device_key,
+        telemetry_ticket,
+        discovery,
+    );
+    cfg.cap_bytes = entry.effective_telemetry_cap_bytes();
+
+    let (tx, rx) = mesh::telemetry_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let slug = entry.slug.clone();
+    let handle = tokio::spawn(async move {
+        match TelemetryProducer::run(cfg, rx, stop_rx).await {
+            Ok(TelemetryStopReason::Shutdown) => {}
+            Ok(TelemetryStopReason::ManifestInvalidated(why)) => {
+                eprintln!("[telemetry] {slug}: stopped cleanly ({why})");
+            }
+            Ok(TelemetryStopReason::MeshEnded) => {
+                eprintln!("[telemetry] {slug}: telemetry mesh session ended");
+            }
+            Err(e) => {
+                eprintln!("[telemetry] {slug}: producer error: {e}");
+            }
+        }
+    });
+
+    (Some(tx), Some(stop_tx), Some(handle))
+}
 fn board_thread(
     entry: riftpipe::boards::list::BoardEntry,
     mut opts: Opts,
@@ -1403,14 +1490,36 @@ fn board_thread(
                     let _ = session_stop_tx.send(());
                 }
             });
+            let (telemetry_tx, telemetry_stop_tx, telemetry_task) = if entry.telemetry {
+                spawn_board_telemetry(&entry, discovery.clone())
+            } else {
+                (None, None, None)
+            };
             let res = match entry.role {
-                Role::Host => connect_accept(&dir, &opts, discovery, Some(session_stop_rx)).await,
+                Role::Host => {
+                    connect_accept(&dir, &opts, discovery, Some(session_stop_rx), telemetry_tx)
+                        .await
+                }
                 Role::Join => {
                     let link = entry.link.as_deref().unwrap_or("");
-                    connect_dial(link, &dir, &opts, discovery, Some(session_stop_rx)).await
+                    connect_dial(
+                        link,
+                        &dir,
+                        &opts,
+                        discovery,
+                        Some(session_stop_rx),
+                        telemetry_tx,
+                    )
+                    .await
                 }
             };
             stop_bridge.abort();
+            if let Some(stop_tx) = telemetry_stop_tx {
+                let _ = stop_tx.send(());
+            }
+            if let Some(handle) = telemetry_task {
+                let _ = handle.await;
+            }
             if stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }

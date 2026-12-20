@@ -25,6 +25,7 @@
 //! (`StratAdvert`/`StratDelta`).
 
 pub use riftpipe_core::sync::telemetry;
+pub use riftpipe_core::sync::telemetry_manifest;
 pub use riftpipe_core::sync::{
     CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
@@ -48,6 +49,8 @@ pub mod pipe;
 pub(crate) mod recovery;
 #[cfg(feature = "tree")]
 pub mod status;
+#[cfg(feature = "mesh")]
+pub mod telemetry_producer;
 #[cfg(feature = "tree")]
 pub mod tree;
 #[cfg(feature = "manifest")]
