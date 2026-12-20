@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-20
+
+### Changed
+- **`Hello`-first `NeighborUp` diffing & paced out-of-sync recovery** (`PROTOCOL_VERSION = 10`, `tk_2711c87f`, #159): `NeighborUp` now exchanges a compact `Hello` diff instead of unconditionally dumping `full_state()` into the outbound queue; adds a 3-lane priority `OutQueue`, sans-I/O `BulkPacer` for catch-up replies, and periodic/on-demand `StateDigest` / `ResyncRequest` out-of-sync detection with paced full resend.
+- **WAL & scoped-sync performance** (`tk_4e755621`, #160):
+  - `Replica::apply_remote_frames_tracked` & `Syncer::remote_wal` short-circuit duplicate WAL frames before `linearize()`/`encode_lines()` and emit `Change::WalAppend` on O(delta) causal tail appends instead of rewriting the full file.
+  - Native `TreePeer` appends remote `.wal` tail bytes in-place with open-fd stat verification and incremental `blake3` hashing, falling back to atomic tmp+rename on any mismatch or reorder.
+  - Scoped peers send wire-compatible `SyncMsg::ScopedHello` carrying their `WirePathFilter`; full peers filter `Hello` replies (before `WAL_REPLY_MAX_BYTES`) and `compare_hello` `we_ahead` checks against the peer's scope, track `PeerScopeTable`, and suppress `StateDigest` / `ResyncRequest` false alarms across scoped/full boundaries.
+
 ## [0.1.19] - 2026-12-20
 
 ### Added
