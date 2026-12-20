@@ -23,8 +23,9 @@ use std::rc::{Rc, Weak};
 use wasm_bindgen::JsValue;
 
 /// File-tree sync over the gossip mesh. Local pushes broadcast to everyone; received
-/// messages merge via the N-peer-safe `Syncer`. A new neighbor is caught up by
-/// re-broadcasting our full tree. Tracks direct neighbors + a gossiped routing map.
+/// messages merge via the N-peer-safe `Syncer`. A new neighbor is caught up via a
+/// Hello-first diff (paced bulk replies) plus periodic StateDigest convergence checks.
+/// Tracks direct neighbors + a gossiped routing map.
 pub struct GossipTreeSync {
     pub(super) syncer: std::rc::Rc<std::cell::RefCell<riftpipe_core::sync::Syncer>>,
     /// The board this sync's durable records save under (see `opfs::queue_record`).
@@ -47,6 +48,8 @@ pub struct GossipTreeSync {
     pub(super) _node: Node,
     /// Dropped ⇒ the receive task ends ⇒ both gossip handles drop ⇒ the topic is left.
     pub(super) _stop: futures_channel::oneshot::Sender<()>,
+    /// Wakes the receive loop to trigger a manual resync (`MeshInput::ManualResync`).
+    pub(super) resync_tx: futures_channel::mpsc::UnboundedSender<()>,
     /// `window` "online"/"offline" listeners, removed when dropped.
     pub(super) _online: Option<WindowListener>,
     pub(super) _offline: Option<WindowListener>,
@@ -337,6 +340,11 @@ impl GossipTreeSync {
             "queued": s.queued,
         })
         .to_string()
+    }
+
+    /// Trigger a manual resync (`Hello` + `ResyncRequest` + paced full resend).
+    pub fn resync(&self) {
+        let _ = self.resync_tx.unbounded_send(());
     }
 }
 
@@ -736,6 +744,19 @@ pub fn routing_map() -> String {
     GOSSIP.with(|c| {
         let map = c.borrow().as_ref().map(|bs| bs.routing_map()).unwrap_or_default();
         serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+    })
+}
+
+/// Trigger a manual resync on the active gossip mesh (`Hello` + `ResyncRequest` + paced full resend).
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = meshResync)]
+pub fn mesh_resync() -> bool {
+    GOSSIP.with(|c| {
+        if let Some(bs) = c.borrow().as_ref() {
+            bs.resync();
+            true
+        } else {
+            false
+        }
     })
 }
 

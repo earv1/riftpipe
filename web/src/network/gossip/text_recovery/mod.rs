@@ -11,6 +11,7 @@ use riftpipe_core::sync::recovery::{
     PublicationCheckScope, RetryQueue, RETRY_BATCH_SIZE,
 };
 pub(super) use riftpipe_core::sync::recovery::{DirectHello, RetryReason};
+use riftpipe_core::sync::session::MeshSession;
 use riftpipe_core::sync::{MeshMsg, SyncMsg};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -57,6 +58,8 @@ pub(super) struct MeshText {
     topic: [u8; 32],
     sy: Rc<SyncerCell>,
     au: Rc<RefCell<Auth>>,
+    mesh: Rc<RefCell<MeshSession>>,
+    resync_signals: RefCell<Vec<ResyncSignal>>,
     session: Weak<()>,
     holds_compensator: Rc<std::cell::Cell<bool>>,
     out: Out,
@@ -97,6 +100,7 @@ impl MeshText {
         topic: [u8; 32],
         sy: Rc<SyncerCell>,
         au: Rc<RefCell<Auth>>,
+        mesh: Rc<RefCell<MeshSession>>,
         session: Weak<()>,
         holds_compensator: Rc<std::cell::Cell<bool>>,
         out: Out,
@@ -109,6 +113,8 @@ impl MeshText {
             topic,
             sy,
             au,
+            mesh,
+            resync_signals: RefCell::new(Vec::new()),
             session,
             holds_compensator,
             out,
@@ -121,6 +127,10 @@ impl MeshText {
             catch_up_held: Cell::new(false),
             caught_up: Cell::new(false),
         }
+    }
+
+    pub(in crate::network::gossip) fn take_resync_signals(&self) -> Vec<ResyncSignal> {
+        std::mem::take(&mut *self.resync_signals.borrow_mut())
     }
 
     pub(super) fn topic(&self) -> [u8; 32] {
@@ -394,6 +404,7 @@ impl MeshText {
     }
 
     fn receive(&self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool, notify: &mut Vec<Delivery>) {
+        let is_hello = matches!(msg, SyncMsg::Hello { .. });
         let applied = self
             .sy
             .borrow_mut()
@@ -410,8 +421,19 @@ impl MeshText {
                 record,
             });
         }
-        for msg in applied.replies {
-            self.sign(Scope::Swarm, msg, blocked);
+        if is_hello {
+            let bulk: Vec<SyncMsg> = applied
+                .replies
+                .into_iter()
+                .filter_map(|m| m.without_blocked_paths(blocked))
+                .collect();
+            if !bulk.is_empty() {
+                self.mesh.borrow_mut().enqueue_bulk(Scope::Swarm, bulk);
+            }
+        } else {
+            for msg in applied.replies {
+                self.sign(Scope::Swarm, msg, blocked);
+            }
         }
     }
 
@@ -518,6 +540,15 @@ pub(super) enum Publish {
     /// Our answer to a neighbor's `MeshMsg::AuthCompleteRequest`
     /// ([`MeshText::answer_auth_complete_request`]).
     AuthComplete,
+    StateDigest,
+    ResyncRequest,
+    FullResend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResyncSignal {
+    Digest { from: [u8; 32], digest: [u8; 32] },
+    Request { from: [u8; 32] },
 }
 
 mod lane;

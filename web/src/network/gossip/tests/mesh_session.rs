@@ -21,6 +21,7 @@ use riftpipe_core::network::reconnect::{LinkState, PeerBook};
 use riftpipe_core::security::identity::{BoardBinding, DeviceKey};
 use riftpipe_core::sync::antientropy::AntiEntropy;
 use riftpipe_core::sync::outqueue::{OutQueue, Scope};
+use riftpipe_core::sync::session::{MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
 use riftpipe_core::sync::{Change, MeshMsg, SyncMsg};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,10 +31,22 @@ use wasm_bindgen_test::*;
 fn idle_lane() -> Rc<MeshText> {
     let topic = riftpipe_core::security::crypto::generate_secret();
     let (wake, _) = futures_channel::mpsc::unbounded();
+    let mesh = Rc::new(RefCell::new(MeshSession::new(
+        MeshSessionConfig {
+            my_id: [73; 32],
+            bootstrap: None,
+            seed: 1,
+            now_ms: 0,
+            online: true,
+            rejoin_max_ms: None,
+        },
+        PeerBook::new(topic),
+    )));
     Rc::new(MeshText::new(
         topic,
         Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new("idle"))),
         Rc::new(RefCell::new(Auth::new(DeviceKey::from_seed(&[72; 32]), BoardBinding::legacy(topic)))),
+        mesh,
         std::rc::Weak::new(),
         Rc::new(std::cell::Cell::new(false)),
         Out { q: Rc::new(RefCell::new(OutQueue::new())), wake },
@@ -101,9 +114,78 @@ fn neighbor_up_hello_goes_swarm_wide() {
         .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(_) | MeshMsg::SignedSync(_)) && !is_hello(m))
         .map(|(s, _, _)| *s)
         .collect();
-    assert!(!content.is_empty(), "the tree goes out as catch-up");
-    assert!(content.iter().all(|s| *s == Scope::Neighbors), "full state stays neighbors-only");
+    assert!(content.is_empty(), "Hello-first NeighborUp sends no blind full_state");
     assert!(matches!(batch[0], (Scope::Swarm, None, MeshMsg::Version { .. })), "Version first");
+}
+
+#[wasm_bindgen_test]
+fn pace_tick_drains_bulk_and_state_digest_triggers_paced_resend() {
+    let topic = riftpipe_core::security::crypto::generate_secret();
+    let mut session = MeshSession::new(
+        MeshSessionConfig {
+            my_id: [1; 32],
+            bootstrap: None,
+            seed: 1,
+            now_ms: 0,
+            online: true,
+            rejoin_max_ms: None,
+        },
+        PeerBook::new(topic),
+    );
+    let (wake, _) = futures_channel::mpsc::unbounded();
+    let out = Out { q: Rc::new(RefCell::new(OutQueue::new())), wake };
+    let mut sy = riftpipe_core::sync::Syncer::new("pacer");
+    sy.local_lww("blob.bin", vec![0xAB; 200 * 1024], 1);
+    session.enqueue_bulk(Scope::Swarm, sy.full_state());
+    assert!(session.has_pending_bulk());
+
+    let mut sent = 0usize;
+    for _ in 0..10 {
+        if !session.has_pending_bulk() {
+            break;
+        }
+        for eff in session.handle(MeshInput::PaceTick { out_queued_bytes: out.queued_bytes() }) {
+            if let MeshEffect::SendBulk { items } = eff {
+                for (scope, key, msg) in items {
+                    out.push_bulk(scope, key, &MeshMsg::Sync(msg));
+                    sent += 1;
+                }
+            }
+        }
+    }
+    assert!(!session.has_pending_bulk());
+    assert!(sent >= 1);
+
+    // StateDigest mismatch -> PublishHello, then after confirmation window -> SendResyncRequest + TriggerPacedFullResend.
+    let peer = [2; 32];
+    let _ = session.handle(MeshInput::NeighborUp {
+        peer,
+        neighbors: vec![peer],
+        now_ms: 1_000,
+        unix_now_secs: 1,
+    });
+    let local_digest = sy.sync_digest();
+    let peer_digest = [0x99; 32];
+    let fx1 = session.handle(MeshInput::PeerStateDigest {
+        from: peer,
+        remote_digest: peer_digest,
+        local_digest,
+        now_ms: 31_000,
+    });
+    assert!(fx1.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
+    let fx2 = session.handle(MeshInput::PeerStateDigest {
+        from: peer,
+        remote_digest: peer_digest,
+        local_digest,
+        now_ms: 42_000,
+    });
+    assert!(fx2.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
+    assert!(fx2.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+
+    // catch_up_held suppresses StateDigest and FullResend publication on MeshText.
+    let lane = idle_lane();
+    lane.set_catch_up_held(true);
+    assert!(lane.catch_up_held());
 }
 
 

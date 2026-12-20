@@ -7,7 +7,7 @@ use super::store::{
     epoch_store_key, hex32, load_peer_book, persist_peer_book, trust_store_key, LateLease,
     TrustAction,
 };
-use super::text_recovery::{DirectHello, LaneRequest, MeshText, Publish, RetryReason};
+use super::text_recovery::{DirectHello, LaneRequest, MeshText, Publish, ResyncSignal, RetryReason};
 use crate::sync::recovery::SessionRebirths;
 use futures_util::{FutureExt, StreamExt};
 use iroh::EndpointId;
@@ -15,6 +15,7 @@ use iroh_gossip::{Event, GossipReceiver, GossipSender};
 use riftpipe_core::network::reconnect::LinkState;
 use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
 use riftpipe_core::sync::outqueue::{OutQueue, Scope};
+use riftpipe_core::sync::pacer::PACE_TICK_MS;
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
 pub(super) use riftpipe_core::sync::session::{AuthCompletes, CatchUpSource};
 use riftpipe_core::sync::MeshMsg;
@@ -84,6 +85,13 @@ impl Out {
     pub(super) fn push(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
         self.q.borrow_mut().push(scope, key, m);
         let _ = self.wake.unbounded_send(());
+    }
+    pub(super) fn push_bulk(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
+        self.q.borrow_mut().push_bulk(scope, key, m);
+        let _ = self.wake.unbounded_send(());
+    }
+    pub(super) fn queued_bytes(&self) -> usize {
+        self.q.borrow().queued_bytes()
     }
     pub(super) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
@@ -453,10 +461,12 @@ impl GossipTreeSync {
 
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
+        let (resync_tx, mut resync_rx) = futures_channel::mpsc::unbounded::<()>();
         let text = Rc::new(MeshText::new(
             topic,
             syncer.clone(),
             auth.clone(),
+            mesh_session.clone(),
             Rc::downgrade(&session),
             held,
             out.clone(),
@@ -513,11 +523,14 @@ impl GossipTreeSync {
 
             let mut ticks = gloo_timers::future::IntervalStream::new(1_000).fuse();
             let mut ae_ticks = gloo_timers::future::IntervalStream::new(AE_TICK_MS as u32).fuse();
+            let mut pace_ticks = gloo_timers::future::IntervalStream::new(PACE_TICK_MS as u32).fuse();
             let mut version_ticks = gloo_timers::future::IntervalStream::new(5_000).fuse();
             enum Wake {
                 Stop,
                 Tick,
                 Ae,
+                Pace,
+                ManualResync(Option<()>),
                 Version,
                 Released,
                 Processed(Option<(LaneTag, Result<Vec<DirectHello>, ()>)>),
@@ -530,6 +543,8 @@ impl GossipTreeSync {
                     _ = stop => Wake::Stop,
                     _ = ticks.next() => Wake::Tick,
                     _ = ae_ticks.next() => Wake::Ae,
+                    _ = pace_ticks.next() => Wake::Pace,
+                    r = resync_rx.next() => Wake::ManualResync(r),
                     _ = version_ticks.next() => Wake::Version,
                     _ = released_rx.next() => Wake::Released,
                     p = processed_rx.next() => Wake::Processed(p),
@@ -547,11 +562,93 @@ impl GossipTreeSync {
                     }
                     Wake::Processed(None) => break,
                     Wake::Processed(Some((tag, result))) => {
-                        let mut session = ms.borrow_mut();
-                        let (ae, auth_completes) = session.ae_and_auth_completes_mut();
-                        lane_results.settle(&lane, ae, auth_completes, js_sys::Date::now() as u64, tag, result);
+                        let now = js_sys::Date::now() as u64;
+                        {
+                            let mut session = ms.borrow_mut();
+                            let (ae, auth_completes) = session.ae_and_auth_completes_mut();
+                            lane_results.settle(&lane, ae, auth_completes, now, tag, result);
+                        }
+                        let signals = lane.take_resync_signals();
+                        if !signals.is_empty() {
+                            let local_digest = sy.borrow().sync_digest();
+                            let mut effects = Vec::new();
+                            for sig in signals {
+                                match sig {
+                                    ResyncSignal::Digest { from, digest } => {
+                                        effects.extend(ms.borrow_mut().handle(MeshInput::PeerStateDigest {
+                                            from,
+                                            remote_digest: digest,
+                                            local_digest,
+                                            now_ms: now,
+                                        }));
+                                    }
+                                    ResyncSignal::Request { from } => {
+                                        effects.extend(ms.borrow_mut().handle(MeshInput::PeerResyncRequest {
+                                            from,
+                                            now_ms: now,
+                                        }));
+                                    }
+                                }
+                            }
+                            for eff in effects {
+                                match eff {
+                                    MeshEffect::PublishHello { scope } => {
+                                        publish(&mut lane_results, Publish::Hello(scope));
+                                    }
+                                    MeshEffect::SendResyncRequest => {
+                                        publish(&mut lane_results, Publish::ResyncRequest);
+                                    }
+                                    MeshEffect::TriggerPacedFullResend => {
+                                        if !lane.catch_up_held() {
+                                            publish(&mut lane_results, Publish::FullResend);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         continue;
                     }
+                    Wake::Pace => {
+                        if ms.borrow().has_pending_bulk() {
+                            let effects = ms.borrow_mut().handle(MeshInput::PaceTick {
+                                out_queued_bytes: out.queued_bytes(),
+                            });
+                            for eff in effects {
+                                if let MeshEffect::SendBulk { items } = eff {
+                                    for (scope, key, msg) in items {
+                                        if let Some(mm) = ask_au.borrow().sign(msg) {
+                                            out.push_bulk(scope, key, &mm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Wake::ManualResync(Some(())) => {
+                        let effects = ms.borrow_mut().handle(MeshInput::ManualResync {
+                            now_ms: js_sys::Date::now() as u64,
+                        });
+                        for eff in effects {
+                            match eff {
+                                MeshEffect::PublishHello { scope } => {
+                                    publish(&mut lane_results, Publish::Hello(scope));
+                                }
+                                MeshEffect::SendResyncRequest => {
+                                    publish(&mut lane_results, Publish::ResyncRequest);
+                                }
+                                MeshEffect::TriggerPacedFullResend => {
+                                    if !lane.catch_up_held() {
+                                        publish(&mut lane_results, Publish::FullResend);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    Wake::ManualResync(None) => continue,
                     Wake::Version => {
                         let effects = ms.borrow_mut().handle(MeshInput::VersionTick {
                             now_ms: js_sys::Date::now() as u64,
@@ -633,6 +730,19 @@ impl GossipTreeSync {
                                 }
                                 MeshEffect::PublishHello { scope } => {
                                     publish(&mut lane_results, Publish::Hello(scope));
+                                }
+                                MeshEffect::SendStateDigest => {
+                                    if !lane.catch_up_held() {
+                                        publish(&mut lane_results, Publish::StateDigest);
+                                    }
+                                }
+                                MeshEffect::SendResyncRequest => {
+                                    publish(&mut lane_results, Publish::ResyncRequest);
+                                }
+                                MeshEffect::TriggerPacedFullResend => {
+                                    if !lane.catch_up_held() {
+                                        publish(&mut lane_results, Publish::FullResend);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -786,6 +896,7 @@ impl GossipTreeSync {
             _storage: storage,
             _node: node,
             _stop: stop_tx,
+            resync_tx,
             _online,
             _offline,
         }

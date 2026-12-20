@@ -43,7 +43,7 @@ pub use auth::Auth;
 pub use node::{topic_of, Mesh, Node};
 pub use session::{
     accept_claim_delegation, connected_peers, mesh_catch_up_held_topic, mesh_caught_up_topic,
-    mesh_stats, mesh_status, protocol_status, routing_map, GossipTreeSync,
+    mesh_resync, mesh_stats, mesh_status, protocol_status, routing_map, GossipTreeSync,
 };
 #[cfg(test)]
 pub(crate) use session::gossip_agent;
