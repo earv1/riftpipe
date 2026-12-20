@@ -25,6 +25,7 @@ pub mod recovery;
 pub mod resync;
 pub mod session;
 pub mod status;
+pub mod telemetry;
 
 mod paths;
 mod syncer;

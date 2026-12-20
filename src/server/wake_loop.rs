@@ -26,6 +26,12 @@ use tokio::time::{interval, interval_at, MissedTickBehavior};
 use url::Url;
 
 use riftpipe_core::sync::antientropy::{AntiEntropy, AE_TICK_MS};
+use riftpipe_core::sync::status::SyncHealthState;
+use riftpipe_core::sync::telemetry::{
+    confirm_lag_stats, ConnKind, MeshTelemetryStats, NetTelemetryStats, SyncStateSnapshot,
+    SyncTelemetryCounters, SyncTelemetrySnapshot, TelemetryClient, TelemetryKind,
+    TELEMETRY_SCHEMA_VERSION,
+};
 use riftpipe_core::security::crypto::BoardSecret;
 use riftpipe_core::security::epoch::{board_mode, AccessMode};
 use riftpipe_core::sync::head::head_id_hex;
@@ -36,6 +42,7 @@ use riftpipe_core::sync::{
     AuthCompleteAnswers, MeshAssembler, MeshMsg, PROTOCOL_VERSION,
 };
 
+use crate::net::Counters;
 use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::server::bundle::{
     BoardBundleV1, BoardMetaV1, BundleError, EnrolledBoard, FORMAT_V1,
@@ -47,8 +54,10 @@ use crate::server::http::{
 use crate::server::storage::StorageError;
 use crate::sync::mesh::{
     auth_catchup, auth_complete_answer, neighbor_up_catchup, note_addr, peer_max_age_s,
-    sanitize_peer_addr, spawn_drain, Out, SHUTDOWN_FLUSH,
+    sanitize_peer_addr, spawn_drain_with_counters, Out, SHUTDOWN_FLUSH,
 };
+#[cfg(test)]
+use crate::sync::mesh::spawn_drain;
 use crate::sync::tree::TreePeer;
 
 const KEEPALIVE_INTERVAL_SECS: u64 = 5;
@@ -232,11 +241,13 @@ pub struct WakeCoordinator {
     always_on_supervisor: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     node_slot: AsyncMutex<SharedNodeSlot>,
     shutdown_tx: watch::Sender<bool>,
+    telemetry_tx: watch::Sender<Option<SyncTelemetrySnapshot>>,
 }
 
 impl WakeCoordinator {
     pub fn new(state: Arc<ServerState>) -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
+        let (telemetry_tx, _) = watch::channel(None);
         Arc::new(Self {
             state,
             sessions: AsyncMutex::new(HashMap::new()),
@@ -247,9 +258,83 @@ impl WakeCoordinator {
                 leases: 0,
             }),
             shutdown_tx,
+            telemetry_tx,
         })
     }
 
+    /// Subscribe to structured sync telemetry snapshots emitted by wake and always-on sessions.
+    pub fn subscribe_telemetry(&self) -> watch::Receiver<Option<SyncTelemetrySnapshot>> {
+        self.telemetry_tx.subscribe()
+    }
+
+    /// Return the most recently published telemetry snapshot, if any.
+    pub fn latest_telemetry(&self) -> Option<SyncTelemetrySnapshot> {
+        self.telemetry_tx.borrow().clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_telemetry(
+        &self,
+        kind: TelemetryKind,
+        topic: &[u8; 32],
+        my_id_bytes: &[u8; 32],
+        neighbors: &[[u8; 32]],
+        _ae: &AntiEntropy,
+        peer: &TreePeer,
+        out: &Out,
+        counters: &SyncTelemetryCounters,
+        net_counters: &Counters,
+    ) {
+        if self.telemetry_tx.receiver_count() == 0 {
+            return;
+        }
+        let now_ms = current_time_ms();
+        let out_queue = out.stats();
+        let syncer = peer.syncer();
+        let mut merged = *counters;
+        merged.outbound_shed_total = out_queue.shed_total;
+        merged.outbound_coalesced_total = out_queue.coalesced_total;
+        merged.hello_diff_files_total = syncer.hello_diff_files_total();
+        merged.hello_diff_bytes_total = syncer.hello_diff_bytes_total();
+
+        let write_block = peer.write_block().map(str::to_string);
+        let (health, link_state) = if write_block.is_some() {
+            (
+                SyncHealthState::Held,
+                if neighbors.is_empty() { "waiting" } else { "connected" }.to_string(),
+            )
+        } else if neighbors.is_empty() {
+            (SyncHealthState::Offline, "waiting".to_string())
+        } else {
+            (SyncHealthState::Synced, "connected".to_string())
+        };
+        let confirm = confirm_lag_stats(&peer.confirm_snapshot(), now_ms);
+        let snap = SyncTelemetrySnapshot {
+            v: TELEMETRY_SCHEMA_VERSION,
+            kind,
+            ts_ms: now_ms,
+            board_fp: topic_fingerprint(topic),
+            device_id: data_encoding::HEXLOWER.encode(my_id_bytes),
+            client: TelemetryClient::Server,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            sync: SyncStateSnapshot {
+                health,
+                link_state,
+                write_block,
+                peers: neighbors.len(),
+                conn_kind: ConnKind::Relay,
+            },
+            out_queue,
+            mesh: MeshTelemetryStats::from(merged),
+            net: NetTelemetryStats {
+                bytes_sent_total: net_counters.sent.load(Ordering::Relaxed),
+                bytes_recv_total: net_counters.recv.load(Ordering::Relaxed),
+            },
+            confirm,
+        };
+        let _ = self.telemetry_tx.send(Some(snap));
+    }
     pub async fn active_session_count(&self) -> usize {
         self.sessions.lock().await.len()
     }
@@ -598,8 +683,14 @@ impl WakeCoordinator {
 
         let (sender, mut receiver) = node.subscribe_topic(board).await?;
         let out = Out::new();
-        let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
-
+        let net_counters = Arc::new(Counters::default());
+        let _drain = spawn_drain_with_counters(
+            sender.clone(),
+            cipher.clone(),
+            out.clone(),
+            Some(net_counters.clone()),
+        );
+        let mut telemetry_counters = SyncTelemetryCounters::default();
         // Seed remembered peers (relay-only, allowlist-filtered) + initial caller's sanitized addr.
         seed_sanitized_book(&node.lookup, book, my_id_bytes, allowed_relays);
         let mut dial_targets: Vec<EndpointId> = Vec::new();
@@ -762,22 +853,38 @@ impl WakeCoordinator {
                 _ = ae_tick.tick() => {
                     let now = ae_now();
                     let ev = assembler.evictions();
+                    let mut anomaly = false;
                     if ev != seen_evictions {
                         seen_evictions = ev;
+                        telemetry_counters.assembler_evicted_total = ev;
                         ae.on_loss(now);
+                        anomaly = true;
                     }
                     let shed = out.shed();
                     if shed != seen_shed {
                         seen_shed = shed;
                         ae.on_loss(now);
+                        anomaly = true;
                     }
                     let neighbors: Vec<[u8; 32]> =
                         receiver.neighbors().map(|n| *n.as_bytes()).collect();
                     if let Some(scope) = ae.poll(now, peer.generation(), &neighbors) {
                         if let Some(mm) = peer.sign_mesh(peer.hello()) {
                             out.push(scope, None, &mm);
+                            telemetry_counters.hello_sent_total += 1;
                         }
                     }
+                    self.publish_telemetry(
+                        if anomaly { TelemetryKind::Anomaly } else { TelemetryKind::Periodic },
+                        &topic,
+                        &my_id_bytes,
+                        &neighbors,
+                        &ae,
+                        peer,
+                        &out,
+                        &telemetry_counters,
+                        &net_counters,
+                    );
                 }
                 _ = settle_tick.tick(), if ever_connected => {
                     let neighbors: Vec<[u8; 32]> =
@@ -859,8 +966,23 @@ impl WakeCoordinator {
                         }
                         Event::Lagged => {
                             ae.on_loss(ae_now());
+                            telemetry_counters.lagged_total += 1;
+                            let neighbors: Vec<[u8; 32]> =
+                                receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                            self.publish_telemetry(
+                                TelemetryKind::Anomaly,
+                                &topic,
+                                &my_id_bytes,
+                                &neighbors,
+                                &ae,
+                                peer,
+                                &out,
+                                &telemetry_counters,
+                                &net_counters,
+                            );
                         }
                         Event::Received(m) => {
+                            net_counters.recv.fetch_add(m.content.len() as u64, Ordering::Relaxed);
                             let from = *m.delivered_from.as_bytes();
                             let is_direct = m.scope.is_direct();
                             let Some(plain) = cipher.open(&m.content) else { continue };
@@ -1320,8 +1442,14 @@ impl WakeCoordinator {
             }
         };
         let out = Out::new();
-        let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
-
+        let net_counters = Arc::new(Counters::default());
+        let _drain = spawn_drain_with_counters(
+            sender.clone(),
+            cipher.clone(),
+            out.clone(),
+            Some(net_counters.clone()),
+        );
+        let mut telemetry_counters = SyncTelemetryCounters::default();
         // Seed remembered peers + sanitized enrolled host address.
         seed_sanitized_book(&node.lookup, &book, my_id_bytes, allowed_relays);
         let mut dial_targets: Vec<EndpointId> = Vec::new();
@@ -1452,22 +1580,38 @@ impl WakeCoordinator {
                 _ = ae_tick.tick() => {
                     let now = ae_now();
                     let ev = assembler.evictions();
+                    let mut anomaly = false;
                     if ev != seen_evictions {
                         seen_evictions = ev;
+                        telemetry_counters.assembler_evicted_total = ev;
                         ae.on_loss(now);
+                        anomaly = true;
                     }
                     let shed = out.shed();
                     if shed != seen_shed {
                         seen_shed = shed;
                         ae.on_loss(now);
+                        anomaly = true;
                     }
                     let neighbors: Vec<[u8; 32]> =
                         receiver.neighbors().map(|n| *n.as_bytes()).collect();
                     if let Some(scope) = ae.poll(now, peer.generation(), &neighbors) {
                         if let Some(mm) = peer.sign_mesh(peer.hello()) {
                             out.push(scope, None, &mm);
+                            telemetry_counters.hello_sent_total += 1;
                         }
                     }
+                    self.publish_telemetry(
+                        if anomaly { TelemetryKind::Anomaly } else { TelemetryKind::Periodic },
+                        &topic,
+                        &my_id_bytes,
+                        &neighbors,
+                        &ae,
+                        &peer,
+                        &out,
+                        &telemetry_counters,
+                        &net_counters,
+                    );
                 }
                 _ = flush_tick.tick(), if ever_connected => {
                     let current_fp = StateFingerprint::of(&peer);
@@ -1618,8 +1762,23 @@ impl WakeCoordinator {
                         }
                         Event::Lagged => {
                             ae.on_loss(ae_now());
+                            telemetry_counters.lagged_total += 1;
+                            let neighbors: Vec<[u8; 32]> =
+                                receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                            self.publish_telemetry(
+                                TelemetryKind::Anomaly,
+                                &topic,
+                                &my_id_bytes,
+                                &neighbors,
+                                &ae,
+                                &peer,
+                                &out,
+                                &telemetry_counters,
+                                &net_counters,
+                            );
                         }
                         Event::Received(m) => {
+                            net_counters.recv.fetch_add(m.content.len() as u64, Ordering::Relaxed);
                             let from = *m.delivered_from.as_bytes();
                             let is_direct = m.scope.is_direct();
                             let Some(plain) = cipher.open(&m.content) else { continue };

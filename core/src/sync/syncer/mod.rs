@@ -147,6 +147,10 @@ pub struct Syncer {
     pub(in crate::sync) image_answered: HashSet<(String, [u8; 16])>,
     /// Per record path ([`is_record_path`]): its per-field LWW state.
     pub(in crate::sync) records: HashMap<String, Fields>,
+    /// Cumulative distinct file paths included in replies to incoming `Hello`/`ScopedHello`.
+    pub(in crate::sync) hello_diff_files_total: u64,
+    /// Cumulative encoded payload bytes of replies to incoming `Hello`/`ScopedHello`.
+    pub(in crate::sync) hello_diff_bytes_total: u64,
 }
 
 /// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
@@ -182,11 +186,23 @@ impl Syncer {
             images: HashMap::new(),
             image_answered: HashSet::new(),
             records: HashMap::new(),
+            hello_diff_files_total: 0,
+            hello_diff_bytes_total: 0,
         }
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Cumulative distinct file paths included in replies to incoming `Hello`/`ScopedHello`.
+    pub fn hello_diff_files_total(&self) -> u64 {
+        self.hello_diff_files_total
+    }
+
+    /// Cumulative encoded payload bytes of replies to incoming `Hello`/`ScopedHello`.
+    pub fn hello_diff_bytes_total(&self) -> u64 {
+        self.hello_diff_bytes_total
     }
 
     /// Author future docs under `agent` (drivers: `provenance::device_agent`). Call before any doc

@@ -13,13 +13,7 @@ use iroh::{Endpoint, EndpointId};
 use crate::net::Counters;
 
 /// How the connection is currently routed (drives the relay warning, §14.1).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ConnKind {
-    #[default]
-    Unknown,
-    Direct,
-    Relay,
-}
+pub use riftpipe_core::sync::telemetry::ConnKind;
 
 /// Is the live connection to `peer` direct (holepunched) or via a relay? Only the
 /// actively-used path is considered.
@@ -45,6 +39,20 @@ pub async fn connection_kind(endpoint: &Endpoint, peer: EndpointId) -> ConnKind 
     } else {
         ConnKind::Unknown
     }
+}
+
+/// Aggregate connection routing across a set of mesh neighbors: `Direct` if any neighbor
+/// has an active direct IP path, else `Relay` if any uses a relay, else `Unknown`.
+pub async fn mesh_connection_kind(endpoint: &Endpoint, neighbors: &[EndpointId]) -> ConnKind {
+    let mut saw_relay = false;
+    for &peer in neighbors {
+        match connection_kind(endpoint, peer).await {
+            ConnKind::Direct => return ConnKind::Direct,
+            ConnKind::Relay => saw_relay = true,
+            ConnKind::Unknown => {}
+        }
+    }
+    if saw_relay { ConnKind::Relay } else { ConnKind::Unknown }
 }
 
 /// The one-line status tmux displays.

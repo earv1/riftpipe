@@ -21,6 +21,7 @@ use crate::sync::antientropy::{AeStats, AntiEntropy};
 use crate::sync::outqueue::{OutQueue, Scope};
 use crate::sync::pacer::BulkPacer;
 use crate::sync::resync::{DigestAction, ManualResyncAction, OutOfSyncTracker};
+use crate::sync::telemetry::{OutQueueStats, SyncTelemetryCounters};
 use crate::sync::{
     AuthCompleteAnswers, HelloCmp, MeshAssembler, MeshMsg, PeerVersion, SyncMode, SyncMsg, Syncer,
     VersionMonitor, AUTH_COMPLETE_REQUEST_MS, PROTOCOL_VERSION,
@@ -375,6 +376,9 @@ pub struct MeshSession {
     pacer: BulkPacer,
     resync: OutOfSyncTracker,
     peer_scopes: PeerScopeTable,
+    hello_sent_total: u64,
+    state_digest_sent_total: u64,
+    resync_req_sent_total: u64,
 }
 
 impl MeshSession {
@@ -410,6 +414,9 @@ impl MeshSession {
             pacer: BulkPacer::new(),
             resync: OutOfSyncTracker::new(config.now_ms),
             peer_scopes: PeerScopeTable::default(),
+            hello_sent_total: 0,
+            state_digest_sent_total: 0,
+            resync_req_sent_total: 0,
         }
     }
 
@@ -601,6 +608,7 @@ impl MeshSession {
                     effects.push(MeshEffect::LogOutboundShed { count });
                 }
                 if let Some(scope) = self.ae.poll(now_ms, generation, &neighbors) {
+                    self.hello_sent_total += 1;
                     effects.push(MeshEffect::PublishHello { scope });
                 }
                 if self.resync.tick(
@@ -609,6 +617,7 @@ impl MeshSession {
                     !neighbors.is_empty(),
                     self.pacer.is_active(),
                 ) {
+                    self.state_digest_sent_total += 1;
                     effects.push(MeshEffect::SendStateDigest);
                 }
             }
@@ -670,12 +679,15 @@ impl MeshSession {
                 ) {
                     DigestAction::None => {}
                     DigestAction::SendHello => {
+                        self.hello_sent_total += 1;
                         effects.push(MeshEffect::PublishHello { scope: Scope::Neighbors });
                     }
                     DigestAction::SendResyncRequest => {
+                        self.resync_req_sent_total += 1;
                         effects.push(MeshEffect::SendResyncRequest);
                     }
                     DigestAction::TriggerFullResendAndRequest => {
+                        self.resync_req_sent_total += 1;
                         effects.push(MeshEffect::SendResyncRequest);
                         effects.push(MeshEffect::TriggerPacedFullResend);
                     }
@@ -693,13 +705,18 @@ impl MeshSession {
             MeshInput::ManualResync { now_ms } => {
                 match self.resync.request_manual_resync(now_ms, &self.sync_mode) {
                     ManualResyncAction::HelloOnly => {
+                        self.hello_sent_total += 1;
                         effects.push(MeshEffect::PublishHello { scope: Scope::Swarm });
                     }
                     ManualResyncAction::HelloAndRequest => {
+                        self.hello_sent_total += 1;
+                        self.resync_req_sent_total += 1;
                         effects.push(MeshEffect::PublishHello { scope: Scope::Swarm });
                         effects.push(MeshEffect::SendResyncRequest);
                     }
                     ManualResyncAction::HelloRequestAndResend => {
+                        self.hello_sent_total += 1;
+                        self.resync_req_sent_total += 1;
                         effects.push(MeshEffect::PublishHello { scope: Scope::Swarm });
                         effects.push(MeshEffect::SendResyncRequest);
                         effects.push(MeshEffect::TriggerPacedFullResend);
@@ -800,6 +817,46 @@ impl MeshSession {
             queued: q.len(),
             out_of_sync_resends: self.resync.mismatch_resends(),
             bulk_pending_bytes: self.pacer.pending_bytes(),
+        }
+    }
+
+    /// Record an out-of-band `Hello`/`ScopedHello` sent by the driver (for example during
+    /// [`neighbor_up_catchup`]).
+    pub fn record_hello_sent(&mut self) {
+        self.hello_sent_total += 1;
+    }
+
+    /// Read-only snapshot of this session's built-in [`OutQueue`] metrics.
+    pub fn out_queue_stats(&self) -> OutQueueStats {
+        self.out_queue.stats()
+    }
+
+    /// Monotonic sync telemetry counters using this session's built-in [`OutQueue`].
+    pub fn telemetry_counters(&self) -> SyncTelemetryCounters {
+        self.telemetry_counters_with(&self.out_queue, None)
+    }
+
+    /// Monotonic sync telemetry counters using an external shared [`OutQueue`] and optional [`Syncer`].
+    pub fn telemetry_counters_with(
+        &self,
+        q: &OutQueue,
+        syncer: Option<&Syncer>,
+    ) -> SyncTelemetryCounters {
+        let (hello_diff_files_total, hello_diff_bytes_total) = match syncer {
+            Some(s) => (s.hello_diff_files_total(), s.hello_diff_bytes_total()),
+            None => (0, 0),
+        };
+        SyncTelemetryCounters {
+            lagged_total: self.lagged,
+            assembler_evicted_total: self.assembler.evictions(),
+            outbound_shed_total: q.shed(),
+            outbound_coalesced_total: q.coalesced(),
+            hello_sent_total: self.hello_sent_total,
+            hello_diff_files_total,
+            hello_diff_bytes_total,
+            state_digest_sent_total: self.state_digest_sent_total,
+            resync_req_sent_total: self.resync_req_sent_total,
+            mismatch_resends_total: self.resync.mismatch_resends(),
         }
     }
 

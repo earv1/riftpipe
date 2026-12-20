@@ -5,6 +5,7 @@
 //! over a byte budget the oldest sheddable message is dropped (anti-entropy
 //! repairs it) — auth messages (Trust/Epoch/Request) and the tiny protocol
 //! `Version` announce are never shed.
+use crate::sync::telemetry::OutQueueStats;
 use crate::sync::{encode_mesh_frames, MeshMsg, SyncMsg};
 use std::collections::VecDeque;
 
@@ -227,6 +228,17 @@ impl OutQueue {
 
     pub fn coalesced(&self) -> u64 {
         self.coalesced
+    }
+
+    /// Read-only snapshot of queue depth, byte usage, and cumulative shed/coalesce counters.
+    pub fn stats(&self) -> OutQueueStats {
+        OutQueueStats {
+            len: self.len(),
+            bytes: self.bytes(),
+            bulk_bytes: self.bulk_bytes(),
+            shed_total: self.shed(),
+            coalesced_total: self.coalesced(),
+        }
     }
 }
 
