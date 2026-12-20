@@ -95,12 +95,19 @@ struct LinearizeCache {
     hasher: blake3::Hasher,
 }
 
+#[derive(Clone)]
+struct WriterPrefixCache {
+    hasher: blake3::Hasher,
+    hashes: Vec<u32>,
+}
+
 /// The union of frames from every writer — a causal DAG that linearizes
 /// deterministically.
 #[derive(Default)]
 pub struct Replica {
     frames: BTreeMap<FrameId, Frame>,
     lin_cache: Option<LinearizeCache>,
+    prefix_cache: BTreeMap<String, WriterPrefixCache>,
 }
 
 impl Replica {
@@ -108,15 +115,56 @@ impl Replica {
         Self::default()
     }
 
+    fn update_prefix_cache(&mut self, writer: &str, inserted_seq: u64) {
+        let cache = match self.prefix_cache.get_mut(writer) {
+            Some(c) => c,
+            None => {
+                if inserted_seq > 0 {
+                    return;
+                }
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(writer.as_bytes());
+                self.prefix_cache
+                    .entry(writer.to_string())
+                    .or_insert(WriterPrefixCache { hasher, hashes: Vec::new() })
+            }
+        };
+        let needs_advance = if inserted_seq < cache.hashes.len() as u64 {
+            cache.hasher = blake3::Hasher::new();
+            cache.hasher.update(writer.as_bytes());
+            cache.hashes.clear();
+            true
+        } else {
+            inserted_seq == cache.hashes.len() as u64
+        };
+        if needs_advance {
+            let mut key = (writer.to_string(), cache.hashes.len() as u64);
+            while let Some(f) = self.frames.get(&key) {
+                let enc = postcard::to_allocvec(f).unwrap_or_default();
+                cache.hasher.update(&enc);
+                let hash = u32::from_le_bytes(
+                    cache.hasher.finalize().as_bytes()[..4].try_into().expect("4 bytes"),
+                );
+                cache.hashes.push(hash);
+                match key.1.checked_add(1) {
+                    Some(next) => key.1 = next,
+                    None => break,
+                }
+            }
+        }
+    }
+
     /// Merge a frame in (idempotent — re-adding is a no-op). Returns `true` iff
     /// the replica changed, so callers can tell "changed" from "already had it".
     /// Equivocation: two frames claiming one id — the smaller encoding wins on every
     /// replica, whatever the arrival order.
     pub fn add(&mut self, frame: Frame) -> bool {
-        match self.frames.get(&frame.id()) {
+        let id = frame.id();
+        match self.frames.get(&id) {
             None => {
-                self.frames.insert(frame.id(), frame);
+                self.frames.insert(id.clone(), frame);
                 self.lin_cache = None;
+                self.update_prefix_cache(&id.0, id.1);
                 true
             }
             Some(held) if *held == frame => false,
@@ -124,8 +172,9 @@ impl Replica {
                 let held_enc = postcard::to_allocvec(held).unwrap_or_default();
                 let new_enc = postcard::to_allocvec(&frame).unwrap_or_default();
                 if new_enc < held_enc {
-                    self.frames.insert(frame.id(), frame);
+                    self.frames.insert(id.clone(), frame);
                     self.lin_cache = None;
+                    self.update_prefix_cache(&id.0, id.1);
                     true
                 } else {
                     false
@@ -168,14 +217,7 @@ impl Replica {
     /// writer's own appends behind a gap nobody fills. (Tree-dialect callers refuse to go past
     /// [`WAL_MAX_SEQ`].)
     pub fn next_seq(&self, writer: &str) -> u64 {
-        let mut next = 0;
-        for ((_, s), _) in self.frames.range((writer.to_string(), 0)..=(writer.to_string(), u64::MAX)) {
-            if *s != next {
-                break;
-            }
-            next += 1;
-        }
-        next
+        self.prefix_cache.get(writer).map_or(0, |c| c.hashes.len() as u64)
     }
 
     /// The tips of the linearizable frames — ids no ready frame depends on — capped
@@ -208,11 +250,9 @@ impl Replica {
     /// exchange: a frame lost above a gap is re-sent until the gap fills.
     pub fn watermarks(&self) -> BTreeMap<String, u64> {
         let mut wm: BTreeMap<String, u64> = BTreeMap::new();
-        for (w, s) in self.frames.keys() {
-            if *s == 0 {
-                wm.insert(w.clone(), 0);
-            } else if wm.get(w) == Some(&(s - 1)) {
-                wm.insert(w.clone(), *s);
+        for (w, cache) in &self.prefix_cache {
+            if let Some(last) = cache.hashes.len().checked_sub(1) {
+                wm.insert(w.clone(), last as u64);
             }
         }
         wm
@@ -232,13 +272,8 @@ impl Replica {
     /// seq order); `None` unless every one is held. Two replicas with equal watermarks but
     /// different frames for one id (equivocation) disagree here.
     pub fn prefix_hash(&self, writer: &str, upto: u64) -> Option<u32> {
-        let mut h = blake3::Hasher::new();
-        h.update(writer.as_bytes());
-        for seq in 0..=upto {
-            let f = self.frames.get(&(writer.to_string(), seq))?;
-            h.update(&postcard::to_allocvec(f).unwrap_or_default());
-        }
-        Some(u32::from_le_bytes(h.finalize().as_bytes()[..4].try_into().expect("4 bytes")))
+        let idx = usize::try_from(upto).ok()?;
+        self.prefix_cache.get(writer)?.hashes.get(idx).copied()
     }
 
     /// Number of frames held (linearizable or not).
@@ -326,6 +361,7 @@ impl Replica {
             match self.frames.get(&id) {
                 None => {
                     self.frames.insert(id.clone(), frame);
+                    self.update_prefix_cache(&id.0, id.1);
                     new_set.insert(id);
                     any_changed = true;
                 }
@@ -334,7 +370,8 @@ impl Replica {
                     let held_enc = postcard::to_allocvec(held).unwrap_or_default();
                     let new_enc = postcard::to_allocvec(&frame).unwrap_or_default();
                     if new_enc < held_enc {
-                        self.frames.insert(id, frame);
+                        self.frames.insert(id.clone(), frame);
+                        self.update_prefix_cache(&id.0, id.1);
                         equivocated = true;
                         any_changed = true;
                     }
@@ -1140,6 +1177,191 @@ mod tests {
                 }
                 let expected = encode_lines(&receiver.linearize()).into_bytes();
                 assert_eq!(disk, expected, "incremental disk bytes diverged from full linearize()");
+            }
+        }
+    }
+    fn naive_prefix_hash(r: &Replica, writer: &str, upto: u64) -> Option<u32> {
+        let mut h = blake3::Hasher::new();
+        h.update(writer.as_bytes());
+        for seq in 0..=upto {
+            let f = r.frames.get(&(writer.to_string(), seq))?;
+            h.update(&postcard::to_allocvec(f).unwrap_or_default());
+        }
+        Some(u32::from_le_bytes(h.finalize().as_bytes()[..4].try_into().expect("4 bytes")))
+    }
+
+    fn naive_watermarks(r: &Replica) -> BTreeMap<String, u64> {
+        let mut wm: BTreeMap<String, u64> = BTreeMap::new();
+        for (w, s) in r.frames.keys() {
+            if *s == 0 {
+                wm.insert(w.clone(), 0);
+            } else if wm.get(w) == Some(&(s - 1)) {
+                wm.insert(w.clone(), *s);
+            }
+        }
+        wm
+    }
+
+    fn naive_next_seq(r: &Replica, writer: &str) -> u64 {
+        let mut next = 0;
+        for ((_, s), _) in r.frames.range((writer.to_string(), 0)..=(writer.to_string(), u64::MAX)) {
+            if *s != next {
+                break;
+            }
+            next += 1;
+        }
+        next
+    }
+
+    fn assert_prefix_cache_matches_oracle(r: &Replica, writers: &[&str], max_seq: u64) {
+        assert_eq!(r.watermarks(), naive_watermarks(r), "watermarks mismatch");
+        for &w in writers {
+            assert_eq!(r.next_seq(w), naive_next_seq(r, w), "next_seq mismatch for {w}");
+            for upto in 0..=max_seq {
+                assert_eq!(
+                    r.prefix_hash(w, upto),
+                    naive_prefix_hash(r, w, upto),
+                    "prefix_hash mismatch for writer={w} upto={upto}"
+                );
+            }
+            assert_eq!(r.prefix_hash(w, u64::MAX), None, "u64::MAX must return None without panic");
+        }
+    }
+
+    #[test]
+    fn prefix_cache_monotonic_appends_and_batches_match_oracle() {
+        let mut r = Replica::new();
+        assert_prefix_cache_matches_oracle(&r, &["a", "b"], 5);
+
+        r.append("a", b"zero".to_vec());
+        r.append("a", b"one".to_vec());
+        assert_prefix_cache_matches_oracle(&r, &["a", "b"], 5);
+
+        r.append_batch("b", vec![b"b0".to_vec(), b"b1".to_vec(), b"b2".to_vec()]);
+        assert_prefix_cache_matches_oracle(&r, &["a", "b"], 5);
+
+        let f2 = frame("a", 2, &[("b", 2)], b"a2");
+        assert!(r.add(f2.clone()));
+        assert!(!r.add(f2), "duplicate add is a no-op");
+        assert_prefix_cache_matches_oracle(&r, &["a", "b"], 5);
+
+        let f3 = frame("a", 3, &[], b"a3");
+        let f4 = frame("a", 4, &[], b"a4");
+        let (changed, _) = r.apply_remote_frames_tracked(vec![f3.clone(), f4, f3]);
+        assert!(changed);
+        assert_prefix_cache_matches_oracle(&r, &["a", "b"], 6);
+    }
+
+    #[test]
+    fn prefix_cache_out_of_order_and_gap_fill_match_oracle() {
+        // Via add(): seq 2, then 1, then 4, then 0 (fills 0..=2), then 3 (fills 0..=4).
+        let mut r = Replica::new();
+        r.add(frame("a", 2, &[], b"a2"));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+
+        r.add(frame("a", 1, &[], b"a1"));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+
+        r.add(frame("a", 4, &[], b"a4"));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+
+        r.add(frame("a", 0, &[], b"a0"));
+        assert_eq!(r.next_seq("a"), 3);
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+
+        r.add(frame("a", 3, &[], b"a3"));
+        assert_eq!(r.next_seq("a"), 5);
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+
+        // Via apply_remote_frames_tracked(): gaps closed across separate batches and within one batch.
+        let mut r2 = Replica::new();
+        r2.apply_remote_frames_tracked(vec![frame("b", 3, &[], b"b3"), frame("b", 1, &[], b"b1")]);
+        assert_prefix_cache_matches_oracle(&r2, &["b"], 4);
+
+        r2.apply_remote_frames_tracked(vec![frame("b", 0, &[], b"b0")]);
+        assert_eq!(r2.next_seq("b"), 2);
+        assert_prefix_cache_matches_oracle(&r2, &["b"], 4);
+
+        r2.apply_remote_frames_tracked(vec![frame("b", 2, &[], b"b2")]);
+        assert_eq!(r2.next_seq("b"), 4);
+        assert_prefix_cache_matches_oracle(&r2, &["b"], 4);
+    }
+
+    #[test]
+    fn prefix_cache_equivocation_overwrites_match_oracle() {
+        let mut r = Replica::new();
+        r.add(frame("a", 0, &[], b"long-payload-zero"));
+        r.add(frame("a", 1, &[], b"long-payload-one"));
+        r.add(frame("a", 2, &[], b"long-payload-two"));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 4);
+
+        // Larger encoding rejected via add().
+        assert!(!r.add(frame("a", 1, &[], b"zzzzzzzzzzzzzzzzzzzzzzzzzz")));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 4);
+
+        // Smaller encoding wins at middle seq via add() -> must rebuild hashes for 1 and 2.
+        assert!(r.add(frame("a", 1, &[], b"x")));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 4);
+
+        // Smaller encoding wins at seq 0 via apply_remote_frames_tracked().
+        let (changed, _) = r.apply_remote_frames_tracked(vec![frame("a", 0, &[], b"0")]);
+        assert!(changed);
+        assert_prefix_cache_matches_oracle(&r, &["a"], 4);
+
+        // Larger encoding rejected via apply_remote_frames_tracked().
+        let (changed, _) = r.apply_remote_frames_tracked(vec![frame("a", 0, &[], b"zzzzzzzzzzzzzzzzzzzz")]);
+        assert!(!changed);
+        assert_prefix_cache_matches_oracle(&r, &["a"], 4);
+
+        // Equivocation above an open gap, then gap closes.
+        r.add(frame("a", 4, &[], b"long-gapped-payload"));
+        assert!(r.add(frame("a", 4, &[], b"s")));
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+        r.add(frame("a", 3, &[], b"a3"));
+        assert_eq!(r.next_seq("a"), 5);
+        assert_prefix_cache_matches_oracle(&r, &["a"], 5);
+    }
+
+    #[test]
+    fn prefix_cache_randomized_multi_writer_matches_oracle() {
+        let mut seed: u64 = 0xCAFE_BABE_9876_5432;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let writers = ["w0", "w1", "w2"];
+        for _trial in 0..25 {
+            let mut r_add = Replica::new();
+            let mut r_batch = Replica::new();
+            let mut pool = Vec::new();
+            for step in 0..24 {
+                let w = writers[(next_u64() as usize) % writers.len()];
+                let seq = next_u64() % 8;
+                let payload = format!("p{step}_{}", next_u64() % 1000).into_bytes();
+                pool.push(frame(w, seq, &[], &payload));
+            }
+            // Shuffle and apply via both add() and apply_remote_frames_tracked().
+            for i in (1..pool.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                pool.swap(i, j);
+            }
+            for f in &pool {
+                r_add.add(f.clone());
+                assert_prefix_cache_matches_oracle(&r_add, &writers, 8);
+            }
+            let mut idx = 0;
+            while idx < pool.len() {
+                let end = (idx + ((next_u64() as usize) % 4) + 1).min(pool.len());
+                r_batch.apply_remote_frames_tracked(pool[idx..end].to_vec());
+                assert_prefix_cache_matches_oracle(&r_batch, &writers, 8);
+                idx = end;
+            }
+            assert_eq!(r_add.watermarks(), r_batch.watermarks());
+            for &w in &writers {
+                for upto in 0..=8 {
+                    assert_eq!(r_add.prefix_hash(w, upto), r_batch.prefix_hash(w, upto));
+                }
             }
         }
     }
