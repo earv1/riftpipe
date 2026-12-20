@@ -1939,11 +1939,24 @@ mod tests {
         assert!(!fx_mode.writes_unheld, "view-only peer must not release writes on mode change");
         assert!(observer.sign_mesh(sample_sync()).is_none());
         assert!(observer.sign_mesh(sample_hello()).is_some());
+        let img_advert = SyncMsg::StratAdvert { path: "att/pic.png".into(), sv: vec![], reply: true };
+        let text_advert = SyncMsg::StratAdvert { path: "x.md".into(), sv: vec![], reply: true };
+        let img_delta = SyncMsg::StratDelta { path: "att/pic.png".into(), bytes: vec![1, 2, 3] };
+        let signed_img_advert = observer
+            .sign_mesh(img_advert)
+            .expect("view-only peer must be allowed to sign image StratAdvert");
+        assert!(observer.sign_mesh(text_advert).is_none(), "non-image StratAdvert must be dropped");
+        assert!(observer.sign_mesh(img_delta).is_none(), "image StratDelta must be dropped");
 
         let hello_fx = founder.accept(MeshMsg::Sync(sample_hello()), 400);
         assert!(!hello_fx.auth_changed);
         assert!(hello_fx.admitted_sync.is_empty());
         assert_eq!(hello_fx.read_only_sync.len(), 1);
+
+        let advert_fx = founder.accept(signed_img_advert, 401);
+        assert!(!advert_fx.auth_changed);
+        assert!(advert_fx.admitted_sync.is_empty());
+        assert_eq!(advert_fx.read_only_sync.len(), 1);
     }
 
     #[test]

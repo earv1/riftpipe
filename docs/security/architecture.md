@@ -111,9 +111,9 @@ entries whose signer is an Admin right now —
 defaulting to `Restricted`. Every content message then goes through one write
 gate, `AccessMode::admit(msg, writer) -> Apply | ReadOnly | Drop`: Editor
 applies anything authentic; a member's signed write applies in every mode; on
-Viewer a non-member's `Hello`/`Resync` is `ReadOnly` — answered via
-`Syncer::receive_untrusted_read` without trusting its claimed state — and
-everything else it sends is dropped. Viewer content travels as `SignedSync`
+Viewer a non-member's `Hello`/`ScopedHello`/`Resync` or image `StratAdvert` is
+`ReadOnly` — answered via `Syncer::receive_untrusted_read` without trusting its
+claimed state — and everything else it sends is dropped. Viewer content travels as `SignedSync`
 under the link-derived outer seal (no second key, no content-wire change);
 Restricted seals it under the epoch key. Entering Restricted from a link mode
 rotates the epoch, and housekeeping (rotate on revoke, wrap on grant) runs in

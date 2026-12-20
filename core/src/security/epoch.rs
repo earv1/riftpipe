@@ -642,13 +642,23 @@ mod tests {
         assert_eq!(AccessMode::LinkEditor.admit(&hello, Writer::Unsigned), Admit::Apply);
         assert_eq!(AccessMode::LinkEditor.admit(&lww, Writer::Signed { authorized: false }), Admit::Apply);
 
+        let img_advert = SyncMsg::StratAdvert { path: "att/pic.png".into(), sv: vec![], reply: true };
+        let text_advert = SyncMsg::StratAdvert { path: "x.md".into(), sv: vec![], reply: true };
+        let img_delta = SyncMsg::StratDelta { path: "att/pic.png".into(), bytes: vec![] };
+
         assert_eq!(AccessMode::LinkViewer.admit(&hello, Writer::Unsigned), Admit::ReadOnly);
         assert_eq!(AccessMode::LinkViewer.admit(&resync, Writer::Signed { authorized: false }), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_advert, Writer::Unsigned), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_advert, Writer::Signed { authorized: false }), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&text_advert, Writer::Signed { authorized: false }), Admit::Drop);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_delta, Writer::Signed { authorized: false }), Admit::Drop);
         assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Unsigned), Admit::Drop);
         assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Signed { authorized: false }), Admit::Drop);
         assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Signed { authorized: true }), Admit::Apply);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_delta, Writer::Signed { authorized: true }), Admit::Apply);
 
         assert_eq!(AccessMode::Restricted.admit(&hello, Writer::Signed { authorized: false }), Admit::Drop);
+        assert_eq!(AccessMode::Restricted.admit(&img_advert, Writer::Signed { authorized: false }), Admit::Drop);
         assert_eq!(AccessMode::Restricted.admit(&delete, Writer::Signed { authorized: true }), Admit::Apply);
     }
 

@@ -754,3 +754,63 @@ fn identity_makes_the_syncer_agent_device_bound() {
     assert!(w.starts_with(&tag), "{w}");
     assert_eq!(w.len(), 34, "{w}");
 }
+
+#[test]
+fn link_viewer_hello_first_converges_image_without_full_state() {
+    let (df, dl) = (dir("viewer-img-f"), dir("viewer-img-l"));
+    let mut founder = founder_peer();
+    founder.set_board(BoardBinding::legacy(BOARD));
+
+    let png = riftpipe_core::file_types::binary::image::encode_rgba(
+        64,
+        64,
+        &[30, 180, 90, 255].repeat(64 * 64),
+    );
+    std::fs::create_dir_all(df.join("att")).unwrap();
+    std::fs::write(df.join("att/pic.png"), &png).unwrap();
+    founder.local_change(&df.join("att/pic.png"), &df).unwrap();
+    // Switch to LinkViewer; intentionally ignore the mode-change full_state broadcast so the
+    // late-joining viewer must converge purely via Hello-first diffing.
+    let _ = founder.set_access(AccessMode::LinkViewer, &df);
+
+    let mut viewer = TreePeer::new();
+    viewer.set_board(BoardBinding::legacy(BOARD));
+    for m in founder.auth_catchup() {
+        viewer.authorize_and_apply(m, &dl);
+    }
+    assert_eq!(viewer.mode(), AccessMode::LinkViewer);
+    assert!(viewer.view_only());
+
+    // 1. Viewer sends Hello -> founder answers with StratAdvert(DigestFrom).
+    let hello = viewer.sign_mesh(viewer.syncer.hello()).expect("viewer signs Hello");
+    let founder_out = founder.authorize_and_apply(hello, &df);
+    assert!(!founder_out.swarm.is_empty(), "founder must reply to viewer Hello");
+
+    // 2. Viewer receives StratAdvert(DigestFrom) -> replies with StratAdvert(GridTo).
+    let mut viewer_replies = Vec::new();
+    for m in founder_out.swarm {
+        viewer_replies.extend(viewer.authorize_and_apply(m, &dl).swarm);
+    }
+    assert!(!viewer_replies.is_empty(), "viewer must reply with image StratAdvert(GridTo)");
+
+    // 3. Founder receives viewer's StratAdvert(GridTo) as ReadOnly -> replies with StratDelta.
+    let mut founder_deltas = Vec::new();
+    for m in viewer_replies {
+        founder_deltas.extend(founder.authorize_and_apply(m, &df).swarm);
+    }
+    assert!(!founder_deltas.is_empty(), "founder must reply with StratDelta");
+
+    // 4. Viewer receives StratDelta -> writes full PNG to disk.
+    for m in founder_deltas {
+        viewer.authorize_and_apply(m, &dl);
+    }
+    assert_eq!(
+        std::fs::read(dl.join("att/pic.png")).expect("viewer wrote att/pic.png"),
+        png,
+        "viewer must reconstruct exact PNG via Hello-first exchange"
+    );
+
+    for d in [&df, &dl] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
