@@ -8,6 +8,7 @@ mod recovery_text;
 mod rows_and_deletes;
 mod sink;
 mod sync_io;
+mod wal_append;
 
 #[cfg(feature = "server")]
 use std::collections::HashMap;
