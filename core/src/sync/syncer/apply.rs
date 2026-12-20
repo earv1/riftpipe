@@ -699,15 +699,18 @@ impl Syncer {
 
     /// Answer a read request ([`SyncMsg::is_read_request`]) from a peer that may read but not
     /// write: exactly like [`receive`](Self::receive), except that what it claims to hold never
-    /// advances `peer_vv` (a lying reader can't make our later deltas skip ops). Anything that
-    /// isn't a read request is ignored.
+    /// advances `peer_vv` (a lying reader can't make our later deltas skip ops) and never mutates
+    /// `image_answered` (so an untrusted reader can't poison image digest deduplication for real
+    /// members). Anything that isn't a read request is ignored.
     pub fn receive_untrusted_read(&mut self, msg: SyncMsg) -> Applied {
         if !msg.is_read_request() {
             return Applied::default();
         }
-        let saved = self.peer_vv.clone();
+        let saved_vv = self.peer_vv.clone();
+        let saved_image_answered = self.image_answered.clone();
         let out = self.receive(msg);
-        self.peer_vv = saved;
+        self.peer_vv = saved_vv;
+        self.image_answered = saved_image_answered;
         out
     }
 

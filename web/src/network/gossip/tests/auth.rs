@@ -288,6 +288,85 @@ fn viewer_board_rejects_state_digest_and_resync_request() {
     }
 }
 
+#[wasm_bindgen_test]
+fn viewer_board_allows_image_strat_advert_and_converges_hello_first() {
+    let topic = riftpipe_core::security::crypto::generate_secret;
+    let t = topic();
+    let mut a = Auth::load(DeviceKey::from_seed(&[193; 32]), BoardBinding::legacy(t));
+    let mut b = Auth::load(DeviceKey::from_seed(&[194; 32]), BoardBinding::legacy(t));
+    let claim = a.lock_as_author().expect("unclaimed board locks");
+    deliver(&claim, &mut b);
+    let r = a.set_access(AccessMode::LinkViewer).expect("owner switches to LinkViewer");
+    deliver(&r, &mut b);
+    assert!(b.view_only());
+
+    // View-only peer may sign image StratAdvert, but not non-image StratAdvert or StratDelta.
+    assert!(b.sign(SyncMsg::StratAdvert { path: "x.md".into(), sv: vec![], reply: true }).is_none());
+    assert!(b.sign(SyncMsg::StratDelta { path: "att/pic.png".into(), bytes: vec![1, 2] }).is_none());
+
+    let mut member_sy = riftpipe_core::sync::Syncer::new("member");
+    let mut viewer_sy = riftpipe_core::sync::Syncer::new("viewer");
+    let png = riftpipe_core::file_types::binary::image::encode_rgba(
+        64,
+        64,
+        &[200, 50, 100, 255].repeat(64 * 64),
+    );
+    member_sy.local_image("att/pic.png", &png).expect("member seeds image");
+
+    // 1. Viewer sends Hello -> member admits as read_only -> replies with StratAdvert(DigestFrom).
+    let hello = b.sign(viewer_sy.hello()).expect("viewer signs Hello");
+    let acc = a.accept(hello);
+    assert!(acc.apply.is_empty() && acc.read_only.len() == 1);
+    let digest_adverts: Vec<MeshMsg> = acc
+        .read_only
+        .into_iter()
+        .flat_map(|m| member_sy.receive_untrusted_read(m).replies)
+        .filter_map(|r| a.sign(r))
+        .collect();
+    assert!(!digest_adverts.is_empty());
+
+    // 2. Viewer applies member's StratAdvert(DigestFrom) -> signs StratAdvert(GridTo).
+    let viewer_replies: Vec<SyncMsg> = digest_adverts
+        .into_iter()
+        .flat_map(|m| b.accept(m).apply)
+        .flat_map(|m| viewer_sy.receive(m).replies)
+        .collect();
+    let grid_adverts: Vec<MeshMsg> = viewer_replies
+        .into_iter()
+        .filter_map(|r| b.sign(r))
+        .collect();
+    assert!(!grid_adverts.is_empty(), "viewer must sign image StratAdvert(GridTo)");
+
+    // 3. Member admits viewer's StratAdvert(GridTo) into read_only (never apply) -> replies with StratDelta.
+    let member_replies: Vec<SyncMsg> = grid_adverts
+        .into_iter()
+        .flat_map(|m| {
+            let acc = a.accept(m);
+            assert!(acc.apply.is_empty(), "viewer StratAdvert must never apply as write");
+            acc.read_only
+        })
+        .flat_map(|m| member_sy.receive_untrusted_read(m).replies)
+        .collect();
+    let deltas: Vec<MeshMsg> = member_replies
+        .into_iter()
+        .filter_map(|r| a.sign(r))
+        .collect();
+    assert!(!deltas.is_empty(), "member must reply with StratDelta");
+
+    // 4. Viewer applies StratDelta -> reconstructs full PNG.
+    let mut got = None;
+    for m in deltas {
+        for sync_msg in b.accept(m).apply {
+            if let Some(riftpipe_core::sync::Change::Write { path, bytes }) = viewer_sy.receive(sync_msg).change {
+                if path == "att/pic.png" {
+                    got = Some(bytes);
+                }
+            }
+        }
+    }
+    assert_eq!(got.as_deref(), Some(png.as_slice()));
+}
+
 /// Viewer → Restricted rotates the epoch: the member keeps reading, the
 /// link-holder (never wrapped) is blind again.
 #[wasm_bindgen_test]

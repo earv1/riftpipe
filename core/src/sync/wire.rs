@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::file_types::record::Field;
 
 use super::mode::WirePathFilter;
+use super::paths::is_image_path;
 
 /// The riftpipe wire-protocol version, announced to peers so a mismatch can
 /// be SURFACED (a warning in the app / on stderr) instead of silently
@@ -165,11 +166,16 @@ pub enum SyncMsg {
 }
 
 impl SyncMsg {
-    /// A **read request**: asks for state and changes nothing (`Hello`, `Resync`). On an
-    /// Anyone-with-link Viewer board a non-member may send these — answered via
-    /// [`super::Syncer::receive_untrusted_read`] — but nothing else it sends is applied.
+    /// A **read request**: asks for state and changes nothing (`Hello`, `ScopedHello`, `Resync`,
+    /// or an image `StratAdvert`). On an Anyone-with-link Viewer board a non-member may send these
+    /// — answered via [`super::Syncer::receive_untrusted_read`] — but nothing else it sends is
+    /// applied.
     pub fn is_read_request(&self) -> bool {
-        matches!(self, SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. } | SyncMsg::Resync { .. })
+        match self {
+            SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. } | SyncMsg::Resync { .. } => true,
+            SyncMsg::StratAdvert { path, .. } => is_image_path(path),
+            _ => false,
+        }
     }
 
     /// Final publication filter, including the inventory of a Hello. Use it before signing

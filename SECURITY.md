@@ -418,10 +418,11 @@ before v7 keeps exactly its old behaviour.
   secret, so every link-holder can read it; no extra key, no content-wire
   change. Writes apply only if signed by a trust-log member
   (`AccessMode::admit`, one write-gate table for both drivers).
-- **Readers' requests are answered untrusted.** A non-member's `Hello`/`Resync`
-  is answered through `Syncer::receive_untrusted_read`: what it claims to hold
-  never advances our view of it and nothing it sends is applied — without this
-  a link-holder could never catch up.
+- **Readers' requests are answered untrusted.** A non-member's
+  `Hello`/`ScopedHello`/`Resync` or image `StratAdvert` is answered through
+  `Syncer::receive_untrusted_read`: what it claims to hold never advances our
+  view of it and nothing it sends is applied — without this a link-holder could
+  never catch up.
 - **View-only devices send nothing.** A non-member on a Viewer board sends only
   read requests. Its CLI edits stay on its machine (with a one-time `[access] …
   view-only for this device` warning); the browser board and card drawer are
