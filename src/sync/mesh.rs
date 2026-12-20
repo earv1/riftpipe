@@ -1980,6 +1980,9 @@ async fn run_inner(
                                 MeshEffect::PersistPeerBook => save_peer_book(dir, session.book()),
                                 MeshEffect::AnswerAuthComplete { .. } => {
                                     for (scope, key, msg) in auth_complete_answer(peer, my_id_bytes, bootstrap.is_none()) {
+                                        if is_catchup_hello(&msg) {
+                                            session.record_hello_sent();
+                                        }
                                         out.push(scope, key, &msg);
                                     }
                                 }
@@ -2075,10 +2078,7 @@ async fn run_inner(
                             match eff {
                                 MeshEffect::PublishNeighborCatchup { .. } => {
                                     for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, bootstrap.is_none()) {
-                                        if matches!(
-                                            &m,
-                                            MeshMsg::Sync(riftpipe_core::sync::SyncMsg::Hello { .. } | riftpipe_core::sync::SyncMsg::ScopedHello { .. })
-                                        ) {
+                                        if is_catchup_hello(&m) {
                                             session.record_hello_sent();
                                         }
                                         out.push(scope, key, &m);
@@ -2234,6 +2234,21 @@ pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool
         peer.auth_recovery_blocked(),
         |path| peer.blocks_path(path),
         peer.sync_mode(),
+    )
+}
+
+/// Returns true if a message emitted by [`neighbor_up_catchup`] or [`auth_complete_answer`]
+/// is an outbound `Hello` / `ScopedHello` (plain `Sync`, `SignedSync`, or `Sealed`).
+/// Auth catch-up messages (`Version`, `Trust`, `Epoch`, `Request`, `ReadRequest`, `AuthComplete`)
+/// are never wrapped in `SignedSync` or `Sealed`.
+pub(crate) fn is_catchup_hello(msg: &MeshMsg) -> bool {
+    matches!(
+        msg,
+        MeshMsg::Sync(
+            riftpipe_core::sync::SyncMsg::Hello { .. }
+                | riftpipe_core::sync::SyncMsg::ScopedHello { .. }
+        ) | MeshMsg::SignedSync(_)
+            | MeshMsg::Sealed(_)
     )
 }
 
@@ -3673,5 +3688,101 @@ mod tests {
         let back: SyncTelemetrySnapshot =
             serde_json::from_value(val).expect("deserialize telemetry snapshot");
         assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn telemetry_hello_sent_counts_signed_and_sealed_catchup_and_auth_complete() {
+        use riftpipe_core::security::epoch::AccessMode;
+        use riftpipe_core::sync::session::{MeshSession, MeshSessionConfig};
+
+        let make_session = || {
+            MeshSession::new(
+                MeshSessionConfig {
+                    my_id: [7; 32],
+                    bootstrap: None,
+                    online: true,
+                    rejoin_max_ms: None,
+                    now_ms: 0,
+                    seed: 1,
+                },
+                PeerBook::new([7; 32]),
+            )
+        };
+
+        // 1. Unsigned (LinkEditor) board: plain MeshMsg::Sync(SyncMsg::Hello).
+        let mut open = TreePeer::new();
+        open.startup();
+        let mut open_session = make_session();
+        let open_catchup = neighbor_up_catchup(&open, [7; 32], true);
+        assert!(open_catchup.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
+        for (_, _, m) in &open_catchup {
+            if is_catchup_hello(m) {
+                open_session.record_hello_sent();
+            }
+        }
+        let open_answer = auth_complete_answer(&open, [7; 32], true);
+        assert!(open_answer.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
+        for (_, _, m) in &open_answer {
+            if is_catchup_hello(m) {
+                open_session.record_hello_sent();
+            }
+        }
+        assert_eq!(open_session.telemetry_counters().hello_sent_total, 2);
+
+        // 2. Claimed (LinkViewer) board: Hello is wrapped in MeshMsg::SignedSync(_).
+        let d_signed = dir("telemetry-hello-signed");
+        let host_signed = load_or_create_host(&d_signed, false).unwrap();
+        let binding_signed = BoardBinding::from_secret(&host_signed.board);
+        found_restricted_host(&d_signed, AccessMode::LinkViewer).unwrap();
+        let mut claimed = TreePeer::new();
+        claimed.set_identity(load_or_create_device(&d_signed).unwrap(), true);
+        claimed.set_board(binding_signed);
+        let _ = claimed.restore_auth(&d_signed);
+        claimed.startup();
+        let mut claimed_session = make_session();
+        let claimed_catchup = neighbor_up_catchup(&claimed, [7; 32], true);
+        assert!(claimed_catchup.iter().any(|(_, _, m)| matches!(m, MeshMsg::SignedSync(_))));
+        for (_, _, m) in &claimed_catchup {
+            if is_catchup_hello(m) {
+                claimed_session.record_hello_sent();
+            }
+        }
+        let claimed_answer = auth_complete_answer(&claimed, [7; 32], true);
+        assert!(claimed_answer.iter().any(|(_, _, m)| matches!(m, MeshMsg::SignedSync(_))));
+        for (_, _, m) in &claimed_answer {
+            if is_catchup_hello(m) {
+                claimed_session.record_hello_sent();
+            }
+        }
+        assert_eq!(claimed_session.telemetry_counters().hello_sent_total, 2);
+        std::fs::remove_dir_all(&d_signed).ok();
+
+        // 3. Restricted board: Hello is wrapped in MeshMsg::Sealed(_).
+        let d = dir("telemetry-hello-sealed");
+        let host = load_or_create_host(&d, false).unwrap();
+        let binding = BoardBinding::from_secret(&host.board);
+        found_restricted_host(&d, AccessMode::Restricted).unwrap();
+        let mut restricted = TreePeer::new();
+        restricted.set_identity(load_or_create_device(&d).unwrap(), true);
+        restricted.set_board(binding);
+        let _ = restricted.restore_auth(&d);
+        restricted.startup();
+        let mut restricted_session = make_session();
+        let restricted_catchup = neighbor_up_catchup(&restricted, [7; 32], true);
+        assert!(restricted_catchup.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sealed(_))));
+        for (_, _, m) in &restricted_catchup {
+            if is_catchup_hello(m) {
+                restricted_session.record_hello_sent();
+            }
+        }
+        let restricted_answer = auth_complete_answer(&restricted, [7; 32], true);
+        assert!(restricted_answer.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sealed(_))));
+        for (_, _, m) in &restricted_answer {
+            if is_catchup_hello(m) {
+                restricted_session.record_hello_sent();
+            }
+        }
+        assert_eq!(restricted_session.telemetry_counters().hello_sent_total, 2);
+        std::fs::remove_dir_all(&d).ok();
     }
 }

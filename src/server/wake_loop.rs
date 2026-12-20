@@ -53,8 +53,8 @@ use crate::server::http::{
 };
 use crate::server::storage::StorageError;
 use crate::sync::mesh::{
-    auth_catchup, auth_complete_answer, neighbor_up_catchup, note_addr, peer_max_age_s,
-    sanitize_peer_addr, spawn_drain_with_counters, Out, SHUTDOWN_FLUSH,
+    auth_catchup, auth_complete_answer, is_catchup_hello, neighbor_up_catchup, note_addr,
+    peer_max_age_s, sanitize_peer_addr, spawn_drain_with_counters, Out, SHUTDOWN_FLUSH,
 };
 #[cfg(test)]
 use crate::sync::mesh::spawn_drain;
@@ -919,6 +919,9 @@ impl WakeCoordinator {
                             ever_connected = true;
                             last_quiet_reset = Instant::now();
                             for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, true) {
+                                if is_catchup_hello(&m) {
+                                    telemetry_counters.hello_sent_total += 1;
+                                }
                                 out.push(scope, key, &m);
                             }
                             if peer.is_auth_caught_up() && !peer.auth_recovery_blocked() {
@@ -1026,6 +1029,9 @@ impl WakeCoordinator {
                                             auth_complete_sent_to.insert(from);
                                         }
                                         for (scope, key, msg) in msgs {
+                                            if is_catchup_hello(&msg) {
+                                                telemetry_counters.hello_sent_total += 1;
+                                            }
                                             out.push(scope, key, &msg);
                                         }
                                     }
@@ -1716,6 +1722,9 @@ impl WakeCoordinator {
                             ever_connected = true;
                             last_quiet_reset = Instant::now();
                             for (scope, key, m) in neighbor_up_catchup(&peer, my_id_bytes, true) {
+                                if is_catchup_hello(&m) {
+                                    telemetry_counters.hello_sent_total += 1;
+                                }
                                 out.push(scope, key, &m);
                             }
                             if peer.is_auth_caught_up() && !peer.auth_recovery_blocked() {
@@ -1821,6 +1830,9 @@ impl WakeCoordinator {
                                             auth_complete_sent_to.insert(from);
                                         }
                                         for (scope, key, msg) in msgs {
+                                            if is_catchup_hello(&msg) {
+                                                telemetry_counters.hello_sent_total += 1;
+                                            }
                                             out.push(scope, key, &msg);
                                         }
                                     }
