@@ -596,9 +596,15 @@ impl GossipTreeSync {
                                         publish(&mut lane_results, Publish::Hello(scope));
                                     }
                                     MeshEffect::SendResyncRequest => {
-                                        publish(&mut lane_results, Publish::ResyncRequest);
+                                        if ask_au.borrow().view_only() {
+                                            publish(&mut lane_results, Publish::Hello(Scope::Swarm));
+                                        } else {
+                                            publish(&mut lane_results, Publish::ResyncRequest);
+                                        }
                                     }
-                                    MeshEffect::TriggerPacedFullResend if !lane.catch_up_held() => {
+                                    MeshEffect::TriggerPacedFullResend
+                                        if !lane.catch_up_held() && !ask_au.borrow().view_only() =>
+                                    {
                                         publish(&mut lane_results, Publish::FullResend);
                                     }
                                     _ => {}
@@ -633,10 +639,12 @@ impl GossipTreeSync {
                                 MeshEffect::PublishHello { scope } => {
                                     publish(&mut lane_results, Publish::Hello(scope));
                                 }
-                                MeshEffect::SendResyncRequest => {
+                                MeshEffect::SendResyncRequest if !ask_au.borrow().view_only() => {
                                     publish(&mut lane_results, Publish::ResyncRequest);
                                 }
-                                MeshEffect::TriggerPacedFullResend if !lane.catch_up_held() => {
+                                MeshEffect::TriggerPacedFullResend
+                                    if !lane.catch_up_held() && !ask_au.borrow().view_only() =>
+                                {
                                     publish(&mut lane_results, Publish::FullResend);
                                 }
                                 _ => {}
@@ -727,13 +735,21 @@ impl GossipTreeSync {
                                 MeshEffect::PublishHello { scope } => {
                                     publish(&mut lane_results, Publish::Hello(scope));
                                 }
-                                MeshEffect::SendStateDigest if !lane.catch_up_held() => {
+                                MeshEffect::SendStateDigest
+                                    if !lane.catch_up_held() && !ask_au.borrow().view_only() =>
+                                {
                                     publish(&mut lane_results, Publish::StateDigest);
                                 }
                                 MeshEffect::SendResyncRequest => {
-                                    publish(&mut lane_results, Publish::ResyncRequest);
+                                    if ask_au.borrow().view_only() {
+                                        publish(&mut lane_results, Publish::Hello(Scope::Swarm));
+                                    } else {
+                                        publish(&mut lane_results, Publish::ResyncRequest);
+                                    }
                                 }
-                                MeshEffect::TriggerPacedFullResend if !lane.catch_up_held() => {
+                                MeshEffect::TriggerPacedFullResend
+                                    if !lane.catch_up_held() && !ask_au.borrow().view_only() =>
+                                {
                                     publish(&mut lane_results, Publish::FullResend);
                                 }
                                 _ => {}

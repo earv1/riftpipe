@@ -1228,6 +1228,63 @@ impl Drop for AbortOnDrop {
     }
 }
 
+fn handle_sync_effects(
+    effects: Vec<MeshEffect>,
+    session: &mut MeshSession,
+    peer: &TreePeer,
+    out: &Out,
+) {
+    for eff in effects {
+        match eff {
+            MeshEffect::LogAssemblerEvicted { count } => {
+                eprintln!("[mesh] dropped {count} partial message(s) — anti-entropy will repair");
+            }
+            MeshEffect::LogOutboundShed { count } => {
+                eprintln!("[mesh] outbound queue over budget — shed {count} message(s); anti-entropy will repair");
+            }
+            MeshEffect::PublishHello { scope } => {
+                if let Some(mm) = peer.sign_mesh(peer.hello()) {
+                    out.push(scope, None, &mm);
+                }
+            }
+            MeshEffect::SendStateDigest => {
+                if !peer.auth_recovery_blocked() && !peer.view_only() {
+                    let digest = peer.syncer().sync_digest();
+                    if let Some(mm) = peer.sign_mesh(riftpipe_core::sync::SyncMsg::StateDigest { digest }) {
+                        out.push(Scope::Neighbors, None, &mm);
+                    }
+                }
+            }
+            MeshEffect::SendResyncRequest => {
+                if !peer.auth_recovery_blocked() {
+                    let msg = if peer.view_only() {
+                        peer.hello()
+                    } else {
+                        riftpipe_core::sync::SyncMsg::ResyncRequest
+                    };
+                    if let Some(mm) = peer.sign_mesh(msg) {
+                        out.push(Scope::Swarm, None, &mm);
+                    }
+                }
+            }
+            MeshEffect::TriggerPacedFullResend => {
+                if !peer.auth_recovery_blocked() && !peer.view_only() {
+                    let msgs = peer.full_state();
+                    session.enqueue_full_resend(Scope::Swarm, msgs);
+                }
+            }
+            MeshEffect::SendBulk { items } => {
+                for (scope, key, msg) in items {
+                    if let Some(mm) = peer.sign_mesh(msg) {
+                        out.push_bulk(scope, key, &mm);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Seal and send queued messages one at a time, frames back-to-back, off the
 /// receive loop. Every frame is AEAD-sealed so only link-holders can
 /// read/inject. A failed send must not kill the session (anti-entropy repairs
@@ -1468,57 +1525,6 @@ async fn run_inner(
     let mut version_tick = interval(Duration::from_secs(5));
     version_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    fn handle_sync_effects(
-        effects: Vec<MeshEffect>,
-        session: &mut MeshSession,
-        peer: &TreePeer,
-        out: &Out,
-    ) {
-        for eff in effects {
-            match eff {
-                MeshEffect::LogAssemblerEvicted { count } => {
-                    eprintln!("[mesh] dropped {count} partial message(s) — anti-entropy will repair");
-                }
-                MeshEffect::LogOutboundShed { count } => {
-                    eprintln!("[mesh] outbound queue over budget — shed {count} message(s); anti-entropy will repair");
-                }
-                MeshEffect::PublishHello { scope } => {
-                    if let Some(mm) = peer.sign_mesh(peer.hello()) {
-                        out.push(scope, None, &mm);
-                    }
-                }
-                MeshEffect::SendStateDigest => {
-                    if !peer.auth_recovery_blocked() {
-                        let digest = peer.syncer().sync_digest();
-                        if let Some(mm) = peer.sign_mesh(riftpipe_core::sync::SyncMsg::StateDigest { digest }) {
-                            out.push(Scope::Neighbors, None, &mm);
-                        }
-                    }
-                }
-                MeshEffect::SendResyncRequest => {
-                    if !peer.auth_recovery_blocked() {
-                        if let Some(mm) = peer.sign_mesh(riftpipe_core::sync::SyncMsg::ResyncRequest) {
-                            out.push(Scope::Swarm, None, &mm);
-                        }
-                    }
-                }
-                MeshEffect::TriggerPacedFullResend => {
-                    if !peer.auth_recovery_blocked() {
-                        let msgs = peer.full_state();
-                        session.enqueue_full_resend(Scope::Swarm, msgs);
-                    }
-                }
-                MeshEffect::SendBulk { items } => {
-                    for (scope, key, msg) in items {
-                        if let Some(mm) = peer.sign_mesh(msg) {
-                            out.push_bulk(scope, key, &mm);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
 
     fn report_mismatch(p: &PeerVersion) {
         let hex: String = p.id.iter().map(|b| format!("{b:02x}")).collect();
@@ -2292,6 +2298,112 @@ mod tests {
 
         std::fs::remove_dir_all(&da).ok();
         std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// On a claimed Anyone-with-link Viewer board, an unauthorized `view_only` peer
+    /// (even with local uncommitted edits) cannot sign or emit `StateDigest` /
+    /// `ResyncRequest` / `TriggerPacedFullResend`, and forged `StateDigest` /
+    /// `ResyncRequest` messages from it are ignored by authorized members.
+    #[test]
+    fn view_only_peer_cannot_emit_or_trigger_state_digest_or_resync_request() {
+        use riftpipe_core::security::epoch::AccessMode;
+        use riftpipe_core::security::identity::DeviceKey;
+
+        let df = dir("viewer-founder");
+        let dv = dir("viewer-ro");
+        std::fs::write(df.join("board.txt"), "owner content\n").unwrap();
+        std::fs::write(dv.join("local-only.txt"), "uncommitted viewer edit\n").unwrap();
+
+        let founder_key = || DeviceKey::from_seed(&[11; 32]);
+        let viewer_key = || DeviceKey::from_seed(&[22; 32]);
+        let binding = BoardBinding::legacy([1; 32]);
+
+        let mut founder = TreePeer::new();
+        founder.set_identity(founder_key(), true);
+        founder.set_board(binding);
+        let genesis = founder_key().genesis();
+        let access = founder_key().set_access(AccessMode::LinkViewer, 1, [9; 16]);
+        founder.add_trust(genesis.clone());
+        founder.add_trust(access.clone());
+        founder.startup();
+        founder.seed(&df);
+
+        let mut viewer = TreePeer::new();
+        viewer.set_identity(viewer_key(), false);
+        viewer.set_board(binding);
+        viewer.authorize_and_apply_paced(MeshMsg::Trust(genesis), &dv);
+        viewer.authorize_and_apply_paced(MeshMsg::Trust(access), &dv);
+        viewer.startup();
+        viewer.seed(&dv);
+
+        assert!(!founder.view_only());
+        assert!(viewer.view_only());
+        assert_ne!(founder.syncer().sync_digest(), viewer.syncer().sync_digest());
+
+        // 1. view_only peer cannot sign StateDigest or ResyncRequest, only Hello.
+        assert!(viewer.sign_mesh(SyncMsg::StateDigest { digest: viewer.syncer().sync_digest() }).is_none());
+        assert!(viewer.sign_mesh(SyncMsg::ResyncRequest).is_none());
+        assert!(viewer.sign_mesh(viewer.hello()).is_some());
+
+        // 2. handle_sync_effects on a view_only peer suppresses StateDigest &
+        //    TriggerPacedFullResend, and turns SendResyncRequest into a Hello.
+        let mut viewer_session = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [22; 32],
+                bootstrap: None,
+                seed: 2,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([1; 32]),
+        );
+        let out = Out::new();
+        handle_sync_effects(
+            vec![MeshEffect::SendStateDigest, MeshEffect::TriggerPacedFullResend],
+            &mut viewer_session,
+            &viewer,
+            &out,
+        );
+        assert_eq!(out.queued_bytes(), 0, "view_only peer must not emit StateDigest or full resend");
+        assert!(!viewer_session.has_pending_bulk(), "view_only peer must not enqueue full resend");
+
+        handle_sync_effects(
+            vec![MeshEffect::SendResyncRequest],
+            &mut viewer_session,
+            &viewer,
+            &out,
+        );
+        let (scope, frames) = out.take().expect("view_only SendResyncRequest falls back to Hello");
+        assert_eq!(scope, Scope::Swarm);
+        assert_eq!(frames.len(), 1);
+        let decoded: MeshMsg = postcard::from_bytes(&frames[0]).unwrap();
+        let inner = match decoded {
+            MeshMsg::SignedSync(sw) => postcard::from_bytes::<SyncMsg>(&sw.payload).unwrap(),
+            _ => panic!("expected SignedSync(Hello)"),
+        };
+        assert!(matches!(inner, SyncMsg::Hello { .. }), "expected Hello fallback");
+        assert_eq!(out.queued_bytes(), 0);
+
+        // 3. Authorized member ignores forged signed and unsigned StateDigest / ResyncRequest
+        //    from the unauthorized LinkViewer peer.
+        let viewer_digest = SyncMsg::StateDigest { digest: viewer.syncer().sync_digest() };
+        let forged_digest = MeshMsg::SignedSync(viewer_key().sign_write(postcard::to_allocvec(&viewer_digest).unwrap()));
+        let forged_resync = MeshMsg::SignedSync(viewer_key().sign_write(postcard::to_allocvec(&SyncMsg::ResyncRequest).unwrap()));
+        for msg in [
+            forged_digest,
+            forged_resync,
+            MeshMsg::Sync(viewer_digest),
+            MeshMsg::Sync(SyncMsg::ResyncRequest),
+        ] {
+            let ob = founder.authorize_and_apply_paced(msg, &df);
+            assert!(ob.state_digest.is_none(), "member must ignore unauthorized StateDigest");
+            assert!(!ob.resync_request, "member must ignore unauthorized ResyncRequest");
+            assert!(ob.swarm.is_empty() && ob.bulk.is_empty());
+        }
+
+        std::fs::remove_dir_all(&df).ok();
+        std::fs::remove_dir_all(&dv).ok();
     }
 
     /// The NeighborUp auth catch-up (trust log + epoch announces) goes swarm-wide on

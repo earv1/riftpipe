@@ -158,13 +158,7 @@ impl SyncMsg {
     /// Anyone-with-link Viewer board a non-member may send these — answered via
     /// [`super::Syncer::receive_untrusted_read`] — but nothing else it sends is applied.
     pub fn is_read_request(&self) -> bool {
-        matches!(
-            self,
-            SyncMsg::Hello { .. }
-                | SyncMsg::Resync { .. }
-                | SyncMsg::StateDigest { .. }
-                | SyncMsg::ResyncRequest
-        )
+        matches!(self, SyncMsg::Hello { .. } | SyncMsg::Resync { .. })
     }
 
     /// Final publication filter, including the inventory of a Hello. Use it before signing

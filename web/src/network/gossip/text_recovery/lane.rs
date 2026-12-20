@@ -94,19 +94,7 @@ impl MeshText {
         }
         for msg in acc.read_only {
             let paths = self.checked_reply_locked(lock, &msg).await?;
-            if let SyncMsg::StateDigest { digest } = msg {
-                if !self.catch_up_held() && paths.is_empty() {
-                    self.resync_signals.borrow_mut().push(ResyncSignal::Digest {
-                        from: direct.unwrap_or([0; 32]),
-                        digest,
-                    });
-                }
-                continue;
-            }
-            if matches!(msg, SyncMsg::ResyncRequest) {
-                self.resync_signals.borrow_mut().push(ResyncSignal::Request {
-                    from: direct.unwrap_or([0; 32]),
-                });
+            if matches!(msg, SyncMsg::StateDigest { .. } | SyncMsg::ResyncRequest) {
                 continue;
             }
             let blocked = |p: &str| paths.contains(p);
@@ -357,16 +345,20 @@ impl MeshText {
                 Publish::Hello(scope) => self.sign(scope, self.sy.borrow().hello(), &blocked),
                 Publish::AuthComplete => self.answer_auth_complete_request(&blocked),
                 Publish::StateDigest => {
-                    if !self.catch_up_held() && paths.is_empty() {
+                    if !self.catch_up_held() && !self.au.borrow().view_only() && paths.is_empty() {
                         let digest = self.sy.borrow().sync_digest();
                         self.sign(Scope::Neighbors, SyncMsg::StateDigest { digest }, &blocked);
                     }
                 }
                 Publish::ResyncRequest => {
-                    self.sign(Scope::Swarm, SyncMsg::ResyncRequest, &blocked);
+                    if self.au.borrow().view_only() {
+                        self.sign(Scope::Swarm, self.sy.borrow().hello(), &blocked);
+                    } else {
+                        self.sign(Scope::Swarm, SyncMsg::ResyncRequest, &blocked);
+                    }
                 }
                 Publish::FullResend => {
-                    if !self.catch_up_held() && paths.is_empty() {
+                    if !self.catch_up_held() && !self.au.borrow().view_only() && paths.is_empty() {
                         let bulk: Vec<SyncMsg> = self
                             .sy
                             .borrow()

@@ -20,14 +20,8 @@ impl TreePeer {
     /// trusting what it claims to hold; replies wrapped for the wire.
     fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>, pace_bulk: bool) -> Outbound {
         let Some(inner) = self.publishable(inner) else { return Outbound::default() };
-        match inner {
-            SyncMsg::StateDigest { digest } => {
-                return Outbound { state_digest: Some(digest), author, ..Outbound::default() };
-            }
-            SyncMsg::ResyncRequest => {
-                return Outbound { resync_request: true, author, ..Outbound::default() };
-            }
-            _ => {}
+        if matches!(inner, SyncMsg::StateDigest { .. } | SyncMsg::ResyncRequest) {
+            return Outbound::default();
         }
         let view_only = self.view_only();
         let is_hello = matches!(inner, SyncMsg::Hello { .. });
@@ -372,4 +366,23 @@ pub async fn connect(
     // here, and its text still starts with the board secret.
     eprintln!("[riftpipe] connected to the signaling room (WebRTC); syncing {dir}");
     run_over(&mut sink, &mut source, dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_read_only_ignores_state_digest_and_resync_request() {
+        let mut peer = TreePeer::new();
+        let ob_digest = peer.apply_read_only(SyncMsg::StateDigest { digest: [0xAB; 32] }, None, true);
+        assert!(ob_digest.state_digest.is_none());
+        assert!(!ob_digest.resync_request);
+        assert!(ob_digest.swarm.is_empty() && ob_digest.bulk.is_empty());
+
+        let ob_req = peer.apply_read_only(SyncMsg::ResyncRequest, None, true);
+        assert!(ob_req.state_digest.is_none());
+        assert!(!ob_req.resync_request);
+        assert!(ob_req.swarm.is_empty() && ob_req.bulk.is_empty());
+    }
 }
