@@ -60,8 +60,10 @@ Share links carry a random invite key that works for 24 hours, not the board sec
 who approves after comparing safety codes, and the board arrives sealed to the requester's device (built).
 
 ### [`wal-db.md`](wal-db.md) — append-only WAL replication
-`core::wal` plus the folder-mode `Kind::WalDb` adapter are built; a `core::sync`
-resource kind for browser peers is not.
+`core::wal`, folder-mode `Kind::WalDb`, and the tree/mesh `.wal` dialect (`SyncMsg::WalFrames`) are built; the DB binding on top is not.
+
+### [`wal-db-architecture.md`](wal-db-architecture.md) — hardening WAL for a production database
+Five-layer target architecture for making Riftpipe's WAL solid enough to back a real local-first or replicated database: crash-safe binary segments (`CRC32C` + `fsync` + `flock`), atomic transactions, disk-backed indexing with `u64` seqs, cryptographic `DeviceId` writer binding + equivocation proofs, signed causal-cut snapshots over direct iroh streams, retention/truncation, and a dual-mode deterministic SQLite/DuckDB materializer (commutative fast path + checkpoint/rewind-replay).
 
 ### [`iroh-gossip-upstream.md`](iroh-gossip-upstream.md) — internal note (not filed upstream)
 Same-key restart and `Scope::Neighbors` vs lazy peers; the workarounds are

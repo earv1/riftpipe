@@ -143,4 +143,4 @@ error (browser). To delete state, append a frame your reducer understands.
 - [x] A folder-mode resource kind (`Kind::WalDb`, `algo = "wal-db"` in `riftpipe.toml`).
 - [x] A `core::sync` resource kind, so browser (tree/mesh) peers speak WAL — the tree
   dialect `.wal` (`SyncMsg::WalFrames`, `Syncer::{local_wal, wal_observe}`).
-- [ ] The DB binding (rows-as-documents) on top.
+- [ ] The DB binding (rows-as-documents) on top — see [`wal-db-architecture.md`](wal-db-architecture.md) for the full 5-layer architecture to harden Riftpipe's WAL for a production database (crash safety, atomic transactions, disk-backed index, snapshots, writer binding, and deterministic SQLite/DuckDB materialization).
