@@ -475,3 +475,76 @@ fn restricted_hello_is_sealed_and_pulls_the_gap() {
         std::fs::remove_dir_all(d).ok();
     }
 }
+
+/// Explicit local WAL eviction (`TreePeer::evict_local_wal` / `evict_local_wals`)
+/// removes the file and all local tracking without emitting `SyncMsg::Delete`,
+/// creating a tombstone, or triggering rewrite-back on subsequent delete scans.
+#[test]
+fn evict_local_wal_does_not_rewrite_back_or_emit_delete() {
+    let d = dir("evict-local-wal");
+    let mut peer = TreePeer::new();
+    let seg_dir = d.join("metrics/board1/dev1");
+    std::fs::create_dir_all(&seg_dir).unwrap();
+    let rel1 = "metrics/board1/dev1/2026-12-19.0000.wal";
+    let rel2 = "metrics/board1/dev1/2026-12-19.0001.wal";
+    let rel_keep = "metrics/board1/dev1/2026-12-20.0000.wal";
+
+    std::fs::write(d.join(rel1), "event-1\n").unwrap();
+    std::fs::write(d.join(rel2), "event-2\n").unwrap();
+    std::fs::write(d.join(rel_keep), "event-keep\n").unwrap();
+
+    assert!(peer.local_change(&d.join(rel1), &d).is_some());
+    assert!(peer.local_change(&d.join(rel2), &d).is_some());
+    assert!(peer.local_change(&d.join(rel_keep), &d).is_some());
+    assert!(peer.syncer.wal_paths().contains(&rel1.to_string()));
+    assert!(peer.seen.contains_key(rel1));
+    assert!(peer.wal_state.contains_key(rel1));
+
+    // Evict rel1 explicitly.
+    assert!(peer.evict_local_wal(&d, rel1).unwrap());
+    assert!(!d.join(rel1).exists());
+    assert!(!peer.syncer.wal_paths().contains(&rel1.to_string()));
+    assert!(!peer.syncer.is_tombstoned(rel1));
+    assert!(!peer.seen.contains_key(rel1));
+    assert!(!peer.seen_stat.contains_key(rel1));
+    assert!(!peer.wal_state.contains_key(rel1));
+    assert!(!peer.missing.contains(rel1));
+    assert!(!peer.failed_writes.contains(rel1));
+
+    // Calling evict again is idempotent (NotFound ignored, returns false).
+    assert!(!peer.evict_local_wal(&d, rel1).unwrap());
+
+    // Batch eviction removes rel2 and ignores already-gone rel1.
+    assert_eq!(peer.evict_local_wals(&d, &[rel1, rel2]).unwrap(), 1);
+    assert!(!d.join(rel2).exists());
+    assert!(!peer.syncer.wal_paths().contains(&rel2.to_string()));
+
+    // Running full delete checks twice must NOT rewrite rel1/rel2 back or emit Delete.
+    for _ in 0..3 {
+        let msgs = peer.detect_missing_in(&d, true);
+        assert!(
+            msgs.is_empty(),
+            "evicted WAL segments must not emit SyncMsg::Delete (got {} msgs)",
+            msgs.len()
+        );
+        assert!(!d.join(rel1).exists(), "evicted WAL must not be rewritten back");
+        assert!(!d.join(rel2).exists(), "evicted WAL must not be rewritten back");
+    }
+
+    // Active kept segment is unaffected, and out-of-band deletion of it still rewrites back.
+    assert!(d.join(rel_keep).exists());
+    std::fs::remove_file(d.join(rel_keep)).unwrap();
+    assert!(peer.detect_missing_in(&d, true).is_empty());
+    assert!(peer.detect_missing_in(&d, true).is_empty());
+    assert!(
+        d.join(rel_keep).exists(),
+        "un-evicted WAL deleted out-of-band is still rewritten back"
+    );
+
+    // Non-WAL paths are refused by evict_local_wal.
+    std::fs::write(d.join("note.md"), "# keep\n").unwrap();
+    assert!(!peer.evict_local_wal(&d, "note.md").unwrap());
+    assert!(d.join("note.md").exists());
+
+    std::fs::remove_dir_all(&d).ok();
+}

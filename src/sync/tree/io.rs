@@ -676,6 +676,49 @@ impl TreePeer {
         out
     }
 
+    /// Explicitly evict a local `.wal` segment without rewriting it back or emitting a
+    /// network `SyncMsg::Delete` tombstone.
+    ///
+    /// Removes `rel` from `Syncer` (via [`Syncer::forget_wal`]), clears all local tracking
+    /// maps (`seen`, `seen_stat`, `wal_state`, `missing`, `failed_writes`, `failed_removes`,
+    /// `touched`), and deletes the on-disk file (ignoring [`std::io::ErrorKind::NotFound`]).
+    /// Returns `Ok(true)` if any in-memory tracking or on-disk file was removed.
+    pub fn evict_local_wal(&mut self, dir: &Path, rel: &str) -> std::io::Result<bool> {
+        if !is_wal_path(rel) || escapes(rel) || hidden(rel) {
+            return Ok(false);
+        }
+        let mut removed = self.syncer.forget_wal(rel);
+        removed |= self.seen.remove(rel).is_some();
+        removed |= self.seen_stat.remove(rel).is_some();
+        removed |= self.wal_state.remove(rel).is_some();
+        removed |= self.missing.remove(rel);
+        removed |= self.failed_writes.remove(rel);
+        removed |= self.failed_removes.remove(rel);
+        removed |= self.touched.remove(rel);
+        let path = dir.join(rel);
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(removed)
+    }
+
+    /// Explicitly evict multiple local `.wal` segments, returning how many were removed.
+    pub fn evict_local_wals(
+        &mut self,
+        dir: &Path,
+        rels: &[impl AsRef<str>],
+    ) -> std::io::Result<usize> {
+        let mut evicted = 0usize;
+        for rel in rels {
+            if self.evict_local_wal(dir, rel.as_ref())? {
+                evicted += 1;
+            }
+        }
+        Ok(evicted)
+    }
+
     /// Load every file already on disk into the syncer — the native mirror of
     /// the browser's `opfs::prime_all`. Restores durable records first, so
     /// history and LWW versions survive a restart; files changed while down

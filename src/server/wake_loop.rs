@@ -332,6 +332,7 @@ impl WakeCoordinator {
                 bytes_recv_total: net_counters.recv.load(Ordering::Relaxed),
             },
             confirm,
+            wal: None,
         };
         let _ = self.telemetry_tx.send(Some(snap));
     }

@@ -78,14 +78,71 @@ impl SyncTelemetryCounters {
     }
 }
 
-/// Snapshot of `OutQueue` depth, byte usage, and cumulative shedding/coalescing counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Compute a `0.0..` percentage (`used / cap * 100.0`), returning `0.0` when `cap == 0`.
+fn pct_of_cap(used: u64, cap: u64) -> f64 {
+    if cap == 0 {
+        0.0
+    } else {
+        (used as f64 / cap as f64) * 100.0
+    }
+}
+
+/// Snapshot of `OutQueue` depth, byte usage, capacity buildup percentage, and
+/// cumulative shedding/coalescing counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OutQueueStats {
     pub len: usize,
     pub bytes: usize,
     pub bulk_bytes: usize,
+    pub max_bytes: usize,
+    pub buildup_pct: f64,
     pub shed_total: u64,
     pub coalesced_total: u64,
+}
+
+/// Local WAL retention, unconfirmed backlog, and eviction telemetry (`docs/telemetry.md` §3.2, §3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WalTelemetryStats {
+    /// Total bytes across local `.wal` segments currently retained on disk.
+    pub bytes: u64,
+    /// Bytes across local `.wal` segments not yet confirmed by both Layer 1 and Layer 2.
+    pub unconfirmed_bytes: u64,
+    /// Configured local WAL retention cap in bytes (default 1 GiB native / 64 MiB web).
+    pub cap_bytes: u64,
+    /// `bytes / cap_bytes * 100.0` (`0.0` when `cap_bytes == 0`).
+    pub buildup_pct: f64,
+    /// `unconfirmed_bytes / cap_bytes * 100.0` (`0.0` when `cap_bytes == 0`).
+    pub unconfirmed_pct: f64,
+    /// Number of retained local `.wal` segments.
+    pub segments: usize,
+    /// Cumulative local `.wal` segments evicted under the retention cap.
+    pub pruned_total: u64,
+    /// Cumulative unconfirmed local `.wal` segments evicted by the hard-cap fallback.
+    pub pruned_unconfirmed_total: u64,
+}
+
+impl WalTelemetryStats {
+    pub fn new(
+        bytes: u64,
+        unconfirmed_bytes: u64,
+        cap_bytes: u64,
+        segments: usize,
+        pruned_total: u64,
+        pruned_unconfirmed_total: u64,
+    ) -> Self {
+        Self {
+            bytes,
+            unconfirmed_bytes,
+            cap_bytes,
+            buildup_pct: pct_of_cap(bytes, cap_bytes),
+            unconfirmed_pct: pct_of_cap(unconfirmed_bytes, cap_bytes),
+            segments,
+            pruned_total,
+            pruned_unconfirmed_total,
+        }
+    }
 }
 
 /// Layer 1 sync-confirmation lag summary computed from [`SyncConfirmSnapshot`] at `now_ms`.
@@ -213,7 +270,7 @@ pub struct NetTelemetryStats {
 }
 
 /// Full structured sync telemetry snapshot matching `docs/telemetry.md` §3.2.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SyncTelemetrySnapshot {
     pub v: u32,
     pub kind: TelemetryKind,
@@ -228,6 +285,8 @@ pub struct SyncTelemetrySnapshot {
     pub mesh: MeshTelemetryStats,
     pub net: NetTelemetryStats,
     pub confirm: ConfirmLagStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<WalTelemetryStats>,
 }
 
 impl Default for SyncTelemetrySnapshot {
@@ -246,6 +305,7 @@ impl Default for SyncTelemetrySnapshot {
             mesh: MeshTelemetryStats::default(),
             net: NetTelemetryStats::default(),
             confirm: ConfirmLagStats::default(),
+            wal: None,
         }
     }
 }
@@ -470,6 +530,8 @@ mod tests {
                 len: 1,
                 bytes: 512,
                 bulk_bytes: 256,
+                max_bytes: 4 * 1024 * 1024,
+                buildup_pct: (512.0 / (4.0 * 1024.0 * 1024.0)) * 100.0,
                 shed_total: 3,
                 coalesced_total: 14,
             },
@@ -491,9 +553,51 @@ mod tests {
                 lag_ms: Some(420),
                 unconfirmed_paths: 0,
             },
+            wal: Some(WalTelemetryStats::new(
+                128 * 1024,
+                32 * 1024,
+                1024 * 1024,
+                4,
+                2,
+                0,
+            )),
         };
         let encoded = postcard::to_allocvec(&snap).unwrap();
         let decoded: SyncTelemetrySnapshot = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn out_queue_stats_reports_max_bytes_and_buildup_pct() {
+        let mut q = OutQueue::with_max_bytes(1000);
+        assert_eq!(q.stats().max_bytes, 1000);
+        assert_eq!(q.stats().buildup_pct, 0.0);
+
+        let msg = crate::sync::MeshMsg::Sync(crate::sync::SyncMsg::Lww {
+            path: "a.bin".into(),
+            version: 1,
+            bytes: vec![0u8; 200],
+        });
+        q.push(crate::sync::outqueue::Scope::Swarm, None, &msg);
+        let stats = q.stats();
+        assert!(stats.bytes >= 200);
+        assert_eq!(stats.max_bytes, 1000);
+        let expected_pct = (stats.bytes as f64 / 1000.0) * 100.0;
+        assert!((stats.buildup_pct - expected_pct).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wal_telemetry_stats_computes_buildup_percentages_safely() {
+        let stats = WalTelemetryStats::new(512, 128, 1024, 3, 5, 1);
+        assert!((stats.buildup_pct - 50.0).abs() < 1e-9);
+        assert!((stats.unconfirmed_pct - 12.5).abs() < 1e-9);
+        assert_eq!(stats.segments, 3);
+        assert_eq!(stats.pruned_total, 5);
+        assert_eq!(stats.pruned_unconfirmed_total, 1);
+
+        // Zero cap never produces NaN/Inf.
+        let zero_cap = WalTelemetryStats::new(512, 128, 0, 1, 0, 0);
+        assert_eq!(zero_cap.buildup_pct, 0.0);
+        assert_eq!(zero_cap.unconfirmed_pct, 0.0);
     }
 }

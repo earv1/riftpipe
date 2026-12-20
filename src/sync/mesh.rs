@@ -1511,6 +1511,7 @@ fn publish_telemetry(
             bytes_recv_total: net_counters.recv.load(std::sync::atomic::Ordering::Relaxed),
         },
         confirm: confirm_lag_stats(&peer.confirm_snapshot(), clock_ms),
+        wal: None,
     };
     let _ = tx.send(snap);
 }
@@ -3648,6 +3649,8 @@ mod tests {
                 len: 3,
                 bytes: 4_096,
                 bulk_bytes: 1_024,
+                max_bytes: 4 * 1024 * 1024,
+                buildup_pct: (4_096.0 / (4.0 * 1024.0 * 1024.0)) * 100.0,
                 shed_total: 1,
                 coalesced_total: 7,
             },
@@ -3669,6 +3672,7 @@ mod tests {
                 lag_ms: Some(420),
                 unconfirmed_paths: 0,
             },
+            wal: None,
         };
         let _ = tx.send(snap.clone());
         assert_eq!(*rx.borrow(), snap);
@@ -3688,6 +3692,82 @@ mod tests {
         let back: SyncTelemetrySnapshot =
             serde_json::from_value(val).expect("deserialize telemetry snapshot");
         assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn telemetry_snapshot_legacy_v1_json_deserializes_with_defaults() {
+        use riftpipe_core::sync::telemetry::{
+            SyncTelemetrySnapshot, WalTelemetryStats, TELEMETRY_SCHEMA_VERSION,
+        };
+
+        let legacy_json = r#"{
+            "v": 1,
+            "kind": "periodic",
+            "ts_ms": 1766000015000,
+            "board_fp": "a1b2c3d4",
+            "device_id": "9f8e7d6c5b4a3210",
+            "client": "native",
+            "client_version": "0.1.21",
+            "protocol_version": 10,
+            "sync": {
+                "health": "synced",
+                "link_state": "connected",
+                "write_block": null,
+                "peers": 2,
+                "conn_kind": "direct"
+            },
+            "out_queue": {
+                "len": 1,
+                "bytes": 512,
+                "bulk_bytes": 256,
+                "shed_total": 3,
+                "coalesced_total": 14
+            },
+            "mesh": {
+                "lagged_total": 0,
+                "assembler_evicted_total": 0,
+                "hello_sent_total": 4,
+                "hello_diff_files_total": 2,
+                "hello_diff_bytes_total": 18432,
+                "state_digest_sent_total": 12,
+                "resync_req_sent_total": 0,
+                "mismatch_resends_total": 0
+            },
+            "net": {
+                "bytes_sent_total": 94208,
+                "bytes_recv_total": 61440
+            },
+            "confirm": {
+                "lag_ms": 420,
+                "unconfirmed_paths": 0
+            }
+        }"#;
+        let mut snap: SyncTelemetrySnapshot =
+            serde_json::from_str(legacy_json).expect("legacy v1 telemetry JSON");
+        assert_eq!(snap.v, TELEMETRY_SCHEMA_VERSION);
+        assert_eq!(snap.out_queue.bytes, 512);
+        assert_eq!(snap.out_queue.max_bytes, 0);
+        assert_eq!(snap.out_queue.buildup_pct, 0.0);
+        assert_eq!(snap.wal, None);
+
+        // `wal: None` is omitted when serializing.
+        let val = serde_json::to_value(&snap).unwrap();
+        assert!(val.get("wal").is_none());
+
+        // `wal: Some(...)` round-trips cleanly.
+        snap.wal = Some(WalTelemetryStats::new(
+            256 * 1024,
+            64 * 1024,
+            1024 * 1024,
+            2,
+            1,
+            0,
+        ));
+        let val_with_wal = serde_json::to_value(&snap).unwrap();
+        assert_eq!(val_with_wal["wal"]["bytes"], 256 * 1024);
+        assert_eq!(val_with_wal["wal"]["segments"], 2);
+        let decoded: SyncTelemetrySnapshot = serde_json::from_value(val_with_wal).unwrap();
+        assert_eq!(decoded, snap);
     }
 
     #[test]
