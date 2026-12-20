@@ -367,4 +367,9 @@ impl Syncer {
         HeadStateInput { docs, wals, lww, records, images, tombs }
     }
 
+    /// Canonical digest of live replicated state (excluding tombstones) for peer-to-peer
+    /// out-of-sync detection.
+    pub fn sync_digest(&self) -> [u8; 32] {
+        super::super::head::sync_state_digest(&self.head_state_input())
+    }
 }
