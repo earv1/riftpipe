@@ -1,0 +1,952 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_POSTGRES",
+      "label": "PostgreSQL / TimescaleDB",
+      "description": "PostgreSQL / TimescaleDB datasource storing riftpipe.telemetry_snapshots",
+      "type": "datasource",
+      "pluginId": "postgres",
+      "pluginName": "PostgreSQL"
+    }
+  ],
+  "__elements": {},
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "10.0.0"
+    },
+    {
+      "type": "datasource",
+      "id": "postgres",
+      "name": "PostgreSQL",
+      "version": "1.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "stat",
+      "name": "Stat",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "table",
+      "name": "Table",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "timeseries",
+      "name": "Time series",
+      "version": ""
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Riftpipe sync telemetry dashboard backed by PostgreSQL / TimescaleDB (riftpipe.telemetry_snapshots).",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 100,
+      "panels": [],
+      "title": "Sync Health & Connectivity",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(DISTINCT board_fp) AS active_boards\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client));",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Boards",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(DISTINCT device_id) AS active_devices\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client));",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Devices",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 50
+              },
+              {
+                "color": "green",
+                "value": 80
+              }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(100.0 * SUM(CASE WHEN conn_kind = 'direct' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0.0) AS direct_pct\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client));",
+          "refId": "A"
+        }
+      ],
+      "title": "Direct Connection Ratio",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS anomaly_snapshots\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND kind = 'anomaly'\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client));",
+          "refId": "A"
+        }
+      ],
+      "title": "Anomaly Snapshots",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "id": 5,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT DISTINCT ON (board_fp, device_id)\n  ts,\n  board_fp,\n  device_id,\n  client,\n  client_version,\n  sync_health,\n  link_state,\n  conn_kind,\n  peers,\n  write_block,\n  confirm_lag_ms\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client))\nORDER BY board_fp, device_id, ts DESC;",
+          "refId": "A"
+        }
+      ],
+      "title": "Latest Peer Sync Status",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "auto"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "id": 6,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  $__timeGroup(ts, $__interval) AS time,\n  board_fp || '/' || device_id AS metric,\n  AVG(peers) AS value\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client))\nGROUP BY 1, 2\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Connected Peers",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "id": 200,
+      "panels": [],
+      "title": "Backpressure & Loss",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  $__timeGroup(ts, $__interval) AS time,\n  board_fp || '/' || device_id AS metric,\n  MAX(out_queue_buildup_pct) AS value\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client))\nGROUP BY 1, 2\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Outbound Queue Buildup %",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH deltas AS (\n  SELECT\n    ts,\n    board_fp,\n    device_id,\n    GREATEST(out_queue_shed_total - LAG(out_queue_shed_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS shed_d,\n    GREATEST(mesh_lagged_total - LAG(mesh_lagged_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS lagged_d,\n    GREATEST(mesh_assembler_evicted_total - LAG(mesh_assembler_evicted_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS evicted_d\n  FROM riftpipe.telemetry_snapshots\n  WHERE $__timeFilter(ts)\n    AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n    AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n    AND ('__ALL__' IN ($client) OR client IN ($client))\n)\nSELECT\n  $__timeGroup(ts, $__interval) AS time,\n  SUM(shed_d) AS shed,\n  SUM(lagged_d) AS lagged,\n  SUM(evicted_d) AS assembler_evicted\nFROM deltas\nGROUP BY 1\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Loss & Backpressure Events (Shed / Lagged / Evicted)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "id": 300,
+      "panels": [],
+      "title": "Convergence & Anti-Entropy",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 21
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  $__timeGroup(ts, $__interval) AS time,\n  board_fp || '/' || device_id AS metric,\n  MAX(confirm_lag_ms) AS value\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND confirm_lag_ms IS NOT NULL\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client))\nGROUP BY 1, 2\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Confirmation Lag (ms)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 21
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH deltas AS (\n  SELECT\n    ts,\n    board_fp,\n    device_id,\n    GREATEST(mesh_mismatch_resends_total - LAG(mesh_mismatch_resends_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS mismatch_d,\n    GREATEST(mesh_resync_req_sent_total - LAG(mesh_resync_req_sent_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS resync_d,\n    GREATEST(mesh_hello_diff_files_total - LAG(mesh_hello_diff_files_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS hello_diff_files_d\n  FROM riftpipe.telemetry_snapshots\n  WHERE $__timeFilter(ts)\n    AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n    AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n    AND ('__ALL__' IN ($client) OR client IN ($client))\n)\nSELECT\n  $__timeGroup(ts, $__interval) AS time,\n  SUM(mismatch_d) AS mismatch_resends,\n  SUM(resync_d) AS resync_requests,\n  SUM(hello_diff_files_d) AS hello_diff_files\nFROM deltas\nGROUP BY 1\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Anti-Entropy Activity (Mismatch Resends / Resync / Hello Diffs)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "id": 400,
+      "panels": [],
+      "title": "Network Throughput & Local WAL Retention",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 29
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH deltas AS (\n  SELECT\n    ts,\n    board_fp,\n    device_id,\n    GREATEST(net_bytes_sent_total - LAG(net_bytes_sent_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS sent_d,\n    GREATEST(net_bytes_recv_total - LAG(net_bytes_recv_total) OVER (PARTITION BY board_fp, device_id ORDER BY ts), 0) AS recv_d\n  FROM riftpipe.telemetry_snapshots\n  WHERE $__timeFilter(ts)\n    AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n    AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n    AND ('__ALL__' IN ($client) OR client IN ($client))\n)\nSELECT\n  $__timeGroup(ts, $__interval) AS time,\n  SUM(sent_d) AS bytes_sent,\n  SUM(recv_d) AS bytes_recv\nFROM deltas\nGROUP BY 1\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Network Bytes Sent / Received",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "${DS_POSTGRES}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      },
+      "id": 12,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "${DS_POSTGRES}"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  $__timeGroup(ts, $__interval) AS time,\n  board_fp || '/' || device_id AS metric,\n  MAX(wal_buildup_pct) AS value\nFROM riftpipe.telemetry_snapshots\nWHERE $__timeFilter(ts)\n  AND wal_buildup_pct IS NOT NULL\n  AND ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp))\n  AND ('__ALL__' IN ($device_id) OR device_id IN ($device_id))\n  AND ('__ALL__' IN ($client) OR client IN ($client))\nGROUP BY 1, 2\nORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "title": "Local WAL Retention Buildup %",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": [
+    "riftpipe",
+    "telemetry",
+    "sync"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "DS_POSTGRES",
+        "options": [],
+        "query": "postgres",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "allValue": "'__ALL__'",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "postgres",
+          "uid": "${DS_POSTGRES}"
+        },
+        "definition": "SELECT DISTINCT board_fp FROM riftpipe.telemetry_snapshots ORDER BY 1;",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Board",
+        "multi": true,
+        "name": "board_fp",
+        "options": [],
+        "query": "SELECT DISTINCT board_fp FROM riftpipe.telemetry_snapshots ORDER BY 1;",
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "'__ALL__'",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "postgres",
+          "uid": "${DS_POSTGRES}"
+        },
+        "definition": "SELECT DISTINCT device_id FROM riftpipe.telemetry_snapshots WHERE ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp)) ORDER BY 1;",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Device",
+        "multi": true,
+        "name": "device_id",
+        "options": [],
+        "query": "SELECT DISTINCT device_id FROM riftpipe.telemetry_snapshots WHERE ('__ALL__' IN ($board_fp) OR board_fp IN ($board_fp)) ORDER BY 1;",
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "'__ALL__'",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "postgres",
+          "uid": "${DS_POSTGRES}"
+        },
+        "definition": "SELECT DISTINCT client FROM riftpipe.telemetry_snapshots ORDER BY 1;",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Client",
+        "multi": true,
+        "name": "client",
+        "options": [],
+        "query": "SELECT DISTINCT client FROM riftpipe.telemetry_snapshots ORDER BY 1;",
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Riftpipe Sync Telemetry",
+  "uid": "riftpipe-sync-telemetry",
+  "version": 1,
+  "weekStart": ""
+}

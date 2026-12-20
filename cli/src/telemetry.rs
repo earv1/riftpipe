@@ -2,16 +2,24 @@
 //!
 //! Strictly uses public `riftpipe` and `riftpipe_core` APIs.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use riftpipe::net::rendezvous::DiscoveryConfig;
 use riftpipe::net::transport::IrohNet;
 use riftpipe::security::invite::{hex_encode, parse_hex};
 use riftpipe::sync::telemetry_collector::{
-    collector_status, init_collector_dir, NdjsonFileSink, NoopTelemetrySink, StdoutTelemetrySink,
+    collector_status, init_collector_dir, init_collector_dir_if_needed,
+    spawn_collector_health_server, NdjsonFileSink, NoopTelemetrySink, StdoutTelemetrySink,
     TelemetryCollector, TelemetryCollectorConfig, TelemetrySink, DEFAULT_COLLECTOR_CHECKPOINT_PATH,
     DEFAULT_COLLECTOR_POLL_INTERVAL,
+};
+#[cfg(feature = "telemetry-postgres")]
+use riftpipe::sync::telemetry_postgres::{
+    PostgresTelemetryConfig, PostgresTelemetrySink, DEFAULT_PG_SCHEMA, DEFAULT_PG_TABLE,
 };
 use riftpipe_core::security::identity::DeviceId;
 use url::Url;
@@ -52,7 +60,8 @@ fn print_usage() {
     eprintln!("usage:");
     eprintln!("  riftpipe telemetry collector init <dir> [--invite] [--ttl <dur>] [--by <name>] [--json]");
     eprintln!("  riftpipe telemetry collector status <dir> [--checkpoint <rel-path>] [--json]");
-    eprintln!("  riftpipe telemetry collector run <dir> [--out <ndjson-path> | --stdout | --noop] [--checkpoint <rel-path>] [--poll-ms <ms>] [--no-invite-host] [--by <name>] [--allow-device <64-hex>]... [--relay <url>] [--pkarr-relay <url>|none]...");
+    eprintln!("  riftpipe telemetry collector run <dir> [--out <ndjson-path> | --stdout | --noop | --postgres | --postgres-url <url>] [--pg-schema <name>] [--pg-table <name>] [--auto-init] [--health-port <port>] [--checkpoint <rel-path>] [--poll-ms <ms>] [--no-invite-host] [--by <name>] [--allow-device <64-hex>]... [--relay <url>] [--pkarr-relay <url>|none]...");
+    eprintln!("  env: RIFTPIPE_TELEMETRY_ALLOW_DEVICES=<comma/space-separated 64-hex device ids>");
 }
 
 fn parse_ttl_ms(s: &str) -> Result<u64, String> {
@@ -281,9 +290,56 @@ enum SinkChoice {
     Ndjson(PathBuf),
 }
 
+fn parse_allow_devices_env(raw: &str) -> Result<Vec<DeviceId>, String> {
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let tok = token.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let dev = parse_hex::<32>(tok).ok_or_else(|| {
+            format!(
+                "invalid device id {tok:?} in RIFTPIPE_TELEMETRY_ALLOW_DEVICES: expected 64 hex chars"
+            )
+        })?;
+        if !out.contains(&dev) {
+            out.push(dev);
+        }
+    }
+    Ok(out)
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 async fn cmd_run(args: &[String]) -> i32 {
     let mut dir: Option<PathBuf> = None;
-    let mut sink_choice = SinkChoice::Noop;
+    let mut non_pg_sink: Option<SinkChoice> = None;
+    let mut pg_enabled = false;
+    let mut pg_url: Option<String> = None;
+    let mut pg_schema: Option<String> = None;
+    let mut pg_table: Option<String> = None;
+    let mut auto_init = false;
+    let mut health_port: Option<u16> = None;
     let mut checkpoint = DEFAULT_COLLECTOR_CHECKPOINT_PATH.to_string();
     let mut poll_interval = DEFAULT_COLLECTOR_POLL_INTERVAL;
     let mut enable_invite_host = true;
@@ -292,18 +348,85 @@ async fn cmd_run(args: &[String]) -> i32 {
     let mut relay: Option<String> = None;
     let mut pkarr_relays: Vec<String> = Vec::new();
 
+    if let Ok(env_allow) = std::env::var("RIFTPIPE_TELEMETRY_ALLOW_DEVICES") {
+        match parse_allow_devices_env(&env_allow) {
+            Ok(devs) => allowlisted.extend(devs),
+            Err(e) => {
+                eprintln!("[riftpipe] {e}");
+                return 2;
+            }
+        }
+    }
+
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--stdout" => sink_choice = SinkChoice::Stdout,
-            "--noop" => sink_choice = SinkChoice::Noop,
+            "--stdout" => {
+                if non_pg_sink.is_some() {
+                    eprintln!("[riftpipe] conflicting sink flags: specify at most one of --stdout, --noop, --out, or --postgres");
+                    return 2;
+                }
+                non_pg_sink = Some(SinkChoice::Stdout);
+            }
+            "--noop" => {
+                if non_pg_sink.is_some() {
+                    eprintln!("[riftpipe] conflicting sink flags: specify at most one of --stdout, --noop, --out, or --postgres");
+                    return 2;
+                }
+                non_pg_sink = Some(SinkChoice::Noop);
+            }
+            "--postgres" => pg_enabled = true,
+            "--auto-init" => auto_init = true,
             "--no-invite-host" => enable_invite_host = false,
             "--out" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("[riftpipe] --out requires a file path");
                     return 2;
                 };
-                sink_choice = SinkChoice::Ndjson(PathBuf::from(val));
+                if non_pg_sink.is_some() {
+                    eprintln!("[riftpipe] conflicting sink flags: specify at most one of --stdout, --noop, --out, or --postgres");
+                    return 2;
+                }
+                non_pg_sink = Some(SinkChoice::Ndjson(PathBuf::from(val)));
+                i += 1;
+            }
+            "--postgres-url" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] --postgres-url requires a connection URL");
+                    return 2;
+                };
+                pg_url = Some(val.clone());
+                pg_enabled = true;
+                i += 1;
+            }
+            "--pg-schema" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] --pg-schema requires a schema name");
+                    return 2;
+                };
+                pg_schema = Some(val.clone());
+                i += 1;
+            }
+            "--pg-table" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] --pg-table requires a table name");
+                    return 2;
+                };
+                pg_table = Some(val.clone());
+                i += 1;
+            }
+            "--health-port" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] --health-port requires a port number");
+                    return 2;
+                };
+                match val.parse::<u16>() {
+                    Ok(p) => health_port = Some(p),
+                    Err(_) => {
+                        eprintln!("[riftpipe] invalid --health-port {val:?}: expected u16 port");
+                        return 2;
+                    }
+                }
                 i += 1;
             }
             "--checkpoint" => {
@@ -345,7 +468,9 @@ async fn cmd_run(args: &[String]) -> i32 {
                     eprintln!("[riftpipe] invalid --allow-device {val:?}: expected 64 hex chars");
                     return 2;
                 };
-                allowlisted.push(dev);
+                if !allowlisted.contains(&dev) {
+                    allowlisted.push(dev);
+                }
                 i += 1;
             }
             "--relay" => {
@@ -387,6 +512,51 @@ async fn cmd_run(args: &[String]) -> i32 {
         return 2;
     };
 
+    if pg_enabled && non_pg_sink.is_some() {
+        eprintln!(
+            "[riftpipe] conflicting sink flags: --postgres/--postgres-url cannot be combined with --out, --stdout, or --noop"
+        );
+        return 2;
+    }
+
+    #[cfg(not(feature = "telemetry-postgres"))]
+    if pg_enabled {
+        let _ = (&pg_url, &pg_schema, &pg_table);
+        eprintln!(
+            "[riftpipe] --postgres/--postgres-url requires compiling with --features telemetry-postgres"
+        );
+        return 2;
+    }
+
+    #[cfg(feature = "telemetry-postgres")]
+    let pg_cfg = if pg_enabled {
+        let mut cfg = match pg_url.as_deref() {
+            Some(url) => match PostgresTelemetryConfig::from_url(url) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[riftpipe] {e}");
+                    return 2;
+                }
+            },
+            None => match PostgresTelemetryConfig::from_env() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[riftpipe] {e}");
+                    return 2;
+                }
+            },
+        };
+        cfg.schema = pg_schema.unwrap_or_else(|| DEFAULT_PG_SCHEMA.to_string());
+        cfg.table = pg_table.unwrap_or_else(|| DEFAULT_PG_TABLE.to_string());
+        if let Err(e) = cfg.validate() {
+            eprintln!("[riftpipe] {e}");
+            return 2;
+        }
+        Some(cfg)
+    } else {
+        None
+    };
+
     let (discovery, iroh_net) = match build_net_config(relay.as_deref(), &pkarr_relays) {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -394,6 +564,24 @@ async fn cmd_run(args: &[String]) -> i32 {
             return 2;
         }
     };
+
+    if auto_init {
+        match init_collector_dir_if_needed(&dir, false, None, Some(&by_name)) {
+            Ok(outcome) => {
+                eprintln!(
+                    "[telemetry-collector] auto-init {} (board_fp={}, device_id={}, initialized_new={})",
+                    outcome.dir.display(),
+                    outcome.board_fp,
+                    outcome.device_id,
+                    outcome.initialized_new
+                );
+            }
+            Err(e) => {
+                eprintln!("[riftpipe] telemetry collector auto-init: {e}");
+                return 1;
+            }
+        }
+    }
 
     let mut cfg = TelemetryCollectorConfig::new(dir.clone(), discovery);
     cfg.iroh_net = iroh_net;
@@ -403,12 +591,42 @@ async fn cmd_run(args: &[String]) -> i32 {
     cfg.invite_by_name = by_name;
     cfg.allowlisted_devices = allowlisted;
 
-    let sink: Box<dyn TelemetrySink> = match sink_choice {
-        SinkChoice::Noop => Box::new(NoopTelemetrySink),
-        SinkChoice::Stdout => Box::new(StdoutTelemetrySink),
-        SinkChoice::Ndjson(path) => Box::new(NdjsonFileSink::new(path)),
+    let sink: Box<dyn TelemetrySink> = {
+        #[cfg(feature = "telemetry-postgres")]
+        {
+            if let Some(pg_cfg) = pg_cfg {
+                match tokio::task::spawn_blocking(move || PostgresTelemetrySink::connect(pg_cfg))
+                    .await
+                {
+                    Ok(Ok(pg_sink)) => Box::new(pg_sink),
+                    Ok(Err(e)) => {
+                        eprintln!("[riftpipe] telemetry collector postgres init: {e}");
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[riftpipe] telemetry collector postgres init task failed: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                match non_pg_sink.unwrap_or(SinkChoice::Noop) {
+                    SinkChoice::Noop => Box::new(NoopTelemetrySink),
+                    SinkChoice::Stdout => Box::new(StdoutTelemetrySink),
+                    SinkChoice::Ndjson(path) => Box::new(NdjsonFileSink::new(path)),
+                }
+            }
+        }
+        #[cfg(not(feature = "telemetry-postgres"))]
+        {
+            match non_pg_sink.unwrap_or(SinkChoice::Noop) {
+                SinkChoice::Noop => Box::new(NoopTelemetrySink),
+                SinkChoice::Stdout => Box::new(StdoutTelemetrySink),
+                SinkChoice::Ndjson(path) => Box::new(NdjsonFileSink::new(path)),
+            }
+        }
     };
 
+    let ready = Arc::new(AtomicBool::new(false));
     let handle = match TelemetryCollector::start(cfg, sink).await {
         Ok(h) => h,
         Err(e) => {
@@ -416,6 +634,25 @@ async fn cmd_run(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    let health_handle = if let Some(port) = health_port {
+        let bind = SocketAddr::from(([0, 0, 0, 0], port));
+        match spawn_collector_health_server(bind, handle.stats(), Arc::clone(&ready)).await {
+            Ok((addr, hh)) => {
+                eprintln!("[telemetry-collector] health probe listening on {addr}");
+                Some(hh)
+            }
+            Err(e) => {
+                eprintln!("[riftpipe] telemetry collector health server bind {bind}: {e}");
+                let _ = handle.shutdown().await;
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    ready.store(true, Ordering::Release);
 
     eprintln!(
         "[telemetry-collector] running on {} (board_fp={}, invite_host={})",
@@ -440,10 +677,14 @@ async fn cmd_run(args: &[String]) -> i32 {
         })
     });
 
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
+    ready.store(false, Ordering::Release);
     eprintln!("[telemetry-collector] shutting down...");
     if let Some(t) = req_watcher {
         t.abort();
+    }
+    if let Some(hh) = health_handle {
+        hh.shutdown().await;
     }
     if let Err(e) = handle.shutdown().await {
         eprintln!("[riftpipe] telemetry collector shutdown error: {e}");

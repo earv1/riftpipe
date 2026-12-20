@@ -16,10 +16,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use iroh::SecretKey;
 use riftpipe_core::file_types::wal::segments::{combined_frame_seq, WalProgress};
 use riftpipe_core::file_types::wal::{parse_lines, Frame, Replica};
@@ -32,6 +33,8 @@ use riftpipe_core::sync::telemetry::{SyncTelemetrySnapshot, TELEMETRY_SCHEMA_VER
 use riftpipe_core::sync::telemetry_manifest::{parse_telemetry_wal_path, TelemetryRecord};
 use riftpipe_core::sync::SyncMode;
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
@@ -461,6 +464,201 @@ pub fn init_collector_dir(
     })
 }
 
+/// Result of [`init_collector_dir_if_needed`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectorInitOutcome {
+    pub dir: PathBuf,
+    pub board_fp: String,
+    pub device_id: String,
+    pub invite_link: Option<String>,
+    pub invite_id: Option<String>,
+    pub initialized_new: bool,
+}
+
+/// Initialize a collector directory only if it does not already contain a host file
+/// (`.riftpipe-host.v2` or legacy `.riftpipe-host`).
+///
+/// When already initialized, returns the existing `board_fp` and `device_id` with
+/// `initialized_new = false` without mutating keys, TrustLog, or invites.
+pub fn init_collector_dir_if_needed(
+    dir: &Path,
+    create_invite: bool,
+    invite_ttl_ms: Option<u64>,
+    by: Option<&str>,
+) -> NetResult<CollectorInitOutcome> {
+    if let Some(host) = read_host(dir).map_err(anyerr)? {
+        if !dir.join(".device").exists() {
+            return Err(anyerr(format!(
+                "collector directory {} has a host file but is missing .device",
+                dir.display()
+            )));
+        }
+        let device = load_or_create_device(dir).map_err(anyerr)?;
+        return Ok(CollectorInitOutcome {
+            dir: dir.to_path_buf(),
+            board_fp: topic_fingerprint(&host.board.topic()),
+            device_id: hex_encode(&device.id()),
+            invite_link: None,
+            invite_id: None,
+            initialized_new: false,
+        });
+    }
+
+    let summary = init_collector_dir(dir, create_invite, invite_ttl_ms, by).map_err(anyerr)?;
+    Ok(CollectorInitOutcome {
+        dir: summary.dir,
+        board_fp: summary.board_fp,
+        device_id: summary.device_id,
+        invite_link: summary.invite_link,
+        invite_id: summary.invite_id,
+        initialized_new: true,
+    })
+}
+
+/// Handle to a running HTTP/1.1 collector health probe server spawned by
+/// [`spawn_collector_health_server`].
+pub struct CollectorHealthHandle {
+    stop_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl CollectorHealthHandle {
+    /// Gracefully stop the health probe server and wait for its accept task to exit.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
+}
+
+/// Spawn a minimal zero-extra-dependency HTTP/1.1 health probe server on `bind`.
+///
+/// Endpoints:
+/// - `GET /livez` -> `200 OK` `{"status":"ok"}`
+/// - `GET /readyz` -> `200 OK` when `ready` is true and `stats.last_error.is_none()`, else `503`
+/// - `GET /healthz` -> `200 OK` / `503` with `{ready, records_ingested, malformed_skipped, checkpoint_writes, ingest_errors, last_error}`
+/// - Any other path -> `404 Not Found`
+pub async fn spawn_collector_health_server(
+    bind: SocketAddr,
+    stats_rx: watch::Receiver<CollectorRuntimeStats>,
+    ready: Arc<AtomicBool>,
+) -> io::Result<(SocketAddr, CollectorHealthHandle)> {
+    let listener = TcpListener::bind(bind).await?;
+    let local_addr = listener.local_addr()?;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else {
+                        continue;
+                    };
+                    let stats = stats_rx.borrow().clone();
+                    let ready_flag = ready.load(Ordering::Acquire);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            stream.read(&mut buf),
+                        ).await {
+                            Ok(Ok(n)) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req_line = std::str::from_utf8(&buf[..n])
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let raw_path = parts.next().unwrap_or("");
+                        let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+                        let is_ready = ready_flag && stats.last_error.is_none();
+                        let (status, body) = if method != "GET" && method != "HEAD" {
+                            (
+                                "405 Method Not Allowed",
+                                serde_json::json!({"error": "method not allowed"}).to_string(),
+                            )
+                        } else {
+                            match path {
+                                "/livez" => (
+                                    "200 OK",
+                                    serde_json::json!({"status": "ok"}).to_string(),
+                                ),
+                                "/readyz" => {
+                                    let code = if is_ready {
+                                        "200 OK"
+                                    } else {
+                                        "503 Service Unavailable"
+                                    };
+                                    (
+                                        code,
+                                        serde_json::json!({
+                                            "ready": is_ready,
+                                            "last_error": stats.last_error,
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                                "/healthz" => {
+                                    let code = if is_ready {
+                                        "200 OK"
+                                    } else {
+                                        "503 Service Unavailable"
+                                    };
+                                    (
+                                        code,
+                                        serde_json::json!({
+                                            "ready": is_ready,
+                                            "records_ingested": stats.records_ingested,
+                                            "malformed_skipped": stats.malformed_skipped,
+                                            "checkpoint_writes": stats.checkpoint_writes,
+                                            "ingest_errors": stats.ingest_errors,
+                                            "last_error": stats.last_error,
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                                _ => (
+                                    "404 Not Found",
+                                    serde_json::json!({"error": "not found"}).to_string(),
+                                ),
+                            }
+                        };
+
+                        let resp_body = if method == "HEAD" { "" } else { body.as_str() };
+                        let header = format!(
+                            "HTTP/1.1 {status}\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\
+                             \r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        if !resp_body.is_empty() {
+                            let _ = stream.write_all(resp_body.as_bytes()).await;
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok((
+        local_addr,
+        CollectorHealthHandle {
+            stop_tx: Some(stop_tx),
+            task,
+        },
+    ))
+}
 /// Read-only status summary returned by [`collector_status`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -662,7 +860,7 @@ impl TelemetryCollector {
     /// Start the telemetry collector in the background and return a [`TelemetryCollectorHandle`].
     pub async fn start(
         config: TelemetryCollectorConfig,
-        mut sink: Box<dyn TelemetrySink>,
+        sink: Box<dyn TelemetrySink>,
     ) -> NetResult<TelemetryCollectorHandle> {
         let host = read_host(&config.dir)
             .map_err(anyerr)?
@@ -754,7 +952,7 @@ impl TelemetryCollector {
             None
         };
 
-        let mut ingestor = TelemetryIngestor::open(
+        let ingestor = TelemetryIngestor::open(
             config.dir.clone(),
             config.checkpoint_rel_path.clone(),
             consumer_id,
@@ -790,14 +988,34 @@ impl TelemetryCollector {
             let mut tick = interval(poll_interval);
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut runtime = CollectorRuntimeStats::default();
+            let mut worker_state = Some((ingestor, sink));
 
-            let run_pass = |ingestor: &mut TelemetryIngestor,
-                                sink: &mut dyn TelemetrySink,
-                                runtime: &mut CollectorRuntimeStats| {
-                match ingestor.poll_once(sink, unix_now_ms()) {
-                    Ok((pass, written_ckpt)) => {
-                        runtime.records_ingested =
-                            runtime.records_ingested.saturating_add(pass.records_ingested as u64);
+            loop {
+                let should_poll = tokio::select! {
+                    _ = &mut ingest_stop_rx => false,
+                    _ = tick.tick() => true,
+                    msg = wake_rx.recv() => msg.is_some(),
+                };
+                if !should_poll {
+                    break;
+                }
+
+                let Some((mut ing, mut sk)) = worker_state.take() else {
+                    break;
+                };
+                let now = unix_now_ms();
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let res = ing.poll_once(sk.as_mut(), now);
+                    (ing, sk, res)
+                })
+                .await;
+
+                match join_res {
+                    Ok((ing, sk, Ok((pass, written_ckpt)))) => {
+                        worker_state = Some((ing, sk));
+                        runtime.records_ingested = runtime
+                            .records_ingested
+                            .saturating_add(pass.records_ingested as u64);
                         runtime.malformed_skipped = runtime
                             .malformed_skipped
                             .saturating_add(pass.malformed_skipped as u64);
@@ -810,30 +1028,21 @@ impl TelemetryCollector {
                         }
                         let _ = stats_tx.send(runtime.clone());
                     }
-                    Err(e) => {
+                    Ok((ing, sk, Err(e))) => {
+                        worker_state = Some((ing, sk));
                         runtime.ingest_errors = runtime.ingest_errors.saturating_add(1);
                         runtime.last_error = Some(e);
                         let _ = stats_tx.send(runtime.clone());
                     }
-                }
-            };
-
-            loop {
-                tokio::select! {
-                    _ = &mut ingest_stop_rx => break,
-                    _ = tick.tick() => {
-                        run_pass(&mut ingestor, sink.as_mut(), &mut runtime);
-                    }
-                    msg = wake_rx.recv() => {
-                        if msg.is_none() {
-                            break;
-                        }
-                        run_pass(&mut ingestor, sink.as_mut(), &mut runtime);
+                    Err(join_err) => {
+                        runtime.ingest_errors = runtime.ingest_errors.saturating_add(1);
+                        runtime.last_error = Some(format!("ingest blocking task failed: {join_err}"));
+                        let _ = stats_tx.send(runtime.clone());
+                        break;
                     }
                 }
             }
         });
-
         Ok(TelemetryCollectorHandle {
             board_fp,
             ticket,
@@ -1069,5 +1278,122 @@ mod tests {
         assert_eq!(status.live_invites, 1);
         assert_eq!(status.authorized_members, 1);
         assert!(!status.checkpoint_present);
+    }
+
+    #[test]
+    fn init_collector_dir_if_needed_is_idempotent() {
+        let tmp = TempDir::new("auto-init");
+        let root = tmp.path();
+
+        let first = init_collector_dir_if_needed(root, false, None, Some("ops")).unwrap();
+        assert!(first.initialized_new);
+        assert_eq!(first.board_fp.len(), 8);
+        assert_eq!(first.device_id.len(), 64);
+        assert!(first.invite_link.is_none());
+
+        // Capture host + device bytes to verify second call does not mutate them.
+        let host_path = root.join(".riftpipe-host.v2");
+        let device_path = root.join(".device");
+        let host_bytes = std::fs::read(&host_path).unwrap();
+        let device_bytes = std::fs::read(&device_path).unwrap();
+
+        // Even if create_invite=true is passed on an existing dir, it must not mutate state.
+        let second = init_collector_dir_if_needed(root, true, Some(60_000), Some("ops")).unwrap();
+        assert!(!second.initialized_new);
+        assert_eq!(second.board_fp, first.board_fp);
+        assert_eq!(second.device_id, first.device_id);
+        assert!(second.invite_link.is_none());
+        assert_eq!(std::fs::read(&host_path).unwrap(), host_bytes);
+        assert_eq!(std::fs::read(&device_path).unwrap(), device_bytes);
+    }
+
+    async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("http separator");
+        let status_line = head.lines().next().expect("status line");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .unwrap();
+        (code, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn health_server_livez_readyz_healthz_and_404() {
+        let (stats_tx, stats_rx) = watch::channel(CollectorRuntimeStats::default());
+        let ready = Arc::new(AtomicBool::new(false));
+
+        let (addr, handle) = spawn_collector_health_server(
+            "127.0.0.1:0".parse().unwrap(),
+            stats_rx,
+            Arc::clone(&ready),
+        )
+        .await
+        .unwrap();
+
+        // /livez is always 200 OK.
+        let (code, body) = http_get(addr, "/livez").await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+
+        // /readyz is 503 before ready=true.
+        let (code, body) = http_get(addr, "/readyz").await;
+        assert_eq!(code, 503);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ready"], false);
+
+        // /readyz transitions to 200 once ready=true and no last_error.
+        ready.store(true, Ordering::Release);
+        let (code, body) = http_get(addr, "/readyz").await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ready"], true);
+
+        // /healthz returns 200 with runtime counters.
+        let _ = stats_tx.send(CollectorRuntimeStats {
+            records_ingested: 12,
+            malformed_skipped: 1,
+            ingest_errors: 0,
+            checkpoint_writes: 3,
+            last_error: None,
+        });
+        let (code, body) = http_get(addr, "/healthz").await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ready"], true);
+        assert_eq!(v["records_ingested"], 12);
+        assert_eq!(v["malformed_skipped"], 1);
+        assert_eq!(v["checkpoint_writes"], 3);
+        assert_eq!(v["ingest_errors"], 0);
+        assert!(v["last_error"].is_null());
+
+        // /readyz and /healthz return 503 when last_error is present.
+        let _ = stats_tx.send(CollectorRuntimeStats {
+            records_ingested: 12,
+            malformed_skipped: 1,
+            ingest_errors: 1,
+            checkpoint_writes: 3,
+            last_error: Some("db timeout".into()),
+        });
+        let (code, _) = http_get(addr, "/readyz").await;
+        assert_eq!(code, 503);
+        let (code, body) = http_get(addr, "/healthz").await;
+        assert_eq!(code, 503);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ready"], false);
+        assert_eq!(v["last_error"], "db timeout");
+
+        // Unknown path -> 404.
+        let (code, _) = http_get(addr, "/nope").await;
+        assert_eq!(code, 404);
+
+        handle.shutdown().await;
     }
 }
