@@ -4,6 +4,7 @@
 //! events; `signal` and `webrtc-echo` back the browser stack.
 
 mod boards;
+mod invite;
 
 
 use std::sync::Arc;
@@ -587,6 +588,7 @@ async fn main() {
         "query" => query_cmd(&args),
         "boards" if args.get(2).map(String::as_str) == Some("run") => boards_run(&args).await,
         "boards" => std::process::exit(boards::run(&args)),
+        "invite" => std::process::exit(invite::run(&args).await),
         "server" => cmd_server(&args).await,
         _ => {
             eprintln!("riftpipe — collaborative pipe");
@@ -636,6 +638,7 @@ async fn main() {
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
             eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark|delegate-claim|claim>   # manage this device's board list and sync");
+            eprintln!("  riftpipe invite <create|list|revoke|serve|join>   # create, list, revoke, serve, or join expiring invite links (inv1.…)");
             eprintln!("  riftpipe server [--always-on]       # run the on-demand (or --always-on) board server");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");

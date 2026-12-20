@@ -89,6 +89,9 @@ name = "dht_real"
 required-features = ["dht"]
 
 [[test]]
+name = "invite"
+required-features = ["mesh", "http-server"]
+[[test]]
 name = "iroh_net"
 required-features = ["http-server"]
 

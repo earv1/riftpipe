@@ -3,5 +3,7 @@
 //! authentication over iroh ([`secure`]).
 
 pub mod auth_store;
+#[cfg(feature = "mesh")]
+pub mod invite;
 pub mod secrets;
 pub mod secure;
