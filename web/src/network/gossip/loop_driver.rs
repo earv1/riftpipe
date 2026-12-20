@@ -598,10 +598,8 @@ impl GossipTreeSync {
                                     MeshEffect::SendResyncRequest => {
                                         publish(&mut lane_results, Publish::ResyncRequest);
                                     }
-                                    MeshEffect::TriggerPacedFullResend => {
-                                        if !lane.catch_up_held() {
-                                            publish(&mut lane_results, Publish::FullResend);
-                                        }
+                                    MeshEffect::TriggerPacedFullResend if !lane.catch_up_held() => {
+                                        publish(&mut lane_results, Publish::FullResend);
                                     }
                                     _ => {}
                                 }
@@ -638,10 +636,8 @@ impl GossipTreeSync {
                                 MeshEffect::SendResyncRequest => {
                                     publish(&mut lane_results, Publish::ResyncRequest);
                                 }
-                                MeshEffect::TriggerPacedFullResend => {
-                                    if !lane.catch_up_held() {
-                                        publish(&mut lane_results, Publish::FullResend);
-                                    }
+                                MeshEffect::TriggerPacedFullResend if !lane.catch_up_held() => {
+                                    publish(&mut lane_results, Publish::FullResend);
                                 }
                                 _ => {}
                             }
@@ -731,18 +727,14 @@ impl GossipTreeSync {
                                 MeshEffect::PublishHello { scope } => {
                                     publish(&mut lane_results, Publish::Hello(scope));
                                 }
-                                MeshEffect::SendStateDigest => {
-                                    if !lane.catch_up_held() {
-                                        publish(&mut lane_results, Publish::StateDigest);
-                                    }
+                                MeshEffect::SendStateDigest if !lane.catch_up_held() => {
+                                    publish(&mut lane_results, Publish::StateDigest);
                                 }
                                 MeshEffect::SendResyncRequest => {
                                     publish(&mut lane_results, Publish::ResyncRequest);
                                 }
-                                MeshEffect::TriggerPacedFullResend => {
-                                    if !lane.catch_up_held() {
-                                        publish(&mut lane_results, Publish::FullResend);
-                                    }
+                                MeshEffect::TriggerPacedFullResend if !lane.catch_up_held() => {
+                                    publish(&mut lane_results, Publish::FullResend);
                                 }
                                 _ => {}
                             }
