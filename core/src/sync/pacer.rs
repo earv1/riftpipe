@@ -110,6 +110,9 @@ fn estimate_sync_msg_bytes(msg: &SyncMsg) -> usize {
         SyncMsg::Hello { versions, lww_versions } => {
             64 + versions.len() * 48 + lww_versions.len() * 32
         }
+        SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
+            64 + inbound.estimated_bytes() + versions.len() * 48 + lww_versions.len() * 32
+        }
         SyncMsg::TextDelta { path, ops, vv, .. } => 64 + path.len() + ops.len() + vv.len() * 16,
         SyncMsg::Resync { path } => 32 + path.len(),
         SyncMsg::Lww { path, bytes, .. } => 64 + path.len() + bytes.len(),

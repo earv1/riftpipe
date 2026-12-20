@@ -8,6 +8,7 @@ use crate::sync::recovery::{
     TextIntent, VisibleBase,
 };
 
+use super::super::mode::InboundFilter;
 use super::super::paths::{
     fingerprint, is_image_path, is_record_path, is_wal_path, DurableKind,
 };
@@ -22,49 +23,120 @@ use super::{
 };
 
 impl Syncer {
+    /// Build live-state replies to a `Hello` or `ScopedHello`, filtering every emitted path by
+    /// `inbound` (before deducting from `WAL_REPLY_MAX_BYTES` so out-of-scope WALs never starve
+    /// in-scope WALs).
+    fn hello_live_replies(
+        &mut self,
+        versions: Vec<(String, Vv)>,
+        lww_versions: Vec<(String, u64)>,
+        inbound: &InboundFilter,
+        blocked: &impl Fn(&str) -> bool,
+    ) -> Vec<SyncMsg> {
+        let their: HashMap<String, Vv> = versions.into_iter().collect();
+        for (path, vv) in &their {
+            if !is_wal_path(path) && inbound.allows(path) {
+                self.advance_peer_vv(path, vv);
+            }
+        }
+        // LWW and records first: small structural files ship ahead of text deltas so
+        // receivers aren't waiting for rows behind slow durable text commits. One round,
+        // no storms — a Hello never provokes another Hello, and applying Lww/Record
+        // produces no replies.
+        let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
+        let mut replies = self.lww_updates_for(&their_lww, inbound);
+        // Reply with what the peer is missing from each of our docs, sorted by path.
+        let mut paths: Vec<String> = self
+            .docs
+            .keys()
+            .filter(|path| !blocked(path) && inbound.allows(path))
+            .cloned()
+            .collect();
+        paths.sort();
+        for path in paths {
+            let their_vv = their.get(&path).cloned().unwrap_or_default();
+            if let Some(ops) = self.docs.get(&path).unwrap().ops_since(&their_vv) {
+                let doc = self.docs.get(&path).unwrap();
+                let vv = doc.version_vector();
+                let origin = doc.origin();
+                self.advance_peer_vv(&path, &vv);
+                replies.push(SyncMsg::TextDelta { path, ops, vv, origin });
+            }
+        }
+        // WAL: every frame past the peer's contiguous watermarks, plus our copy of
+        // any writer prefix whose hash differs from theirs (equivocation repair).
+        // Filter by `inbound` BEFORE deducting from `WAL_REPLY_MAX_BYTES` so large
+        // out-of-scope logs never starve in-scope logs.
+        let mut wal_paths: Vec<&String> =
+            self.wals.keys().filter(|path| inbound.allows(path)).collect();
+        wal_paths.sort();
+        let mut budget = WAL_REPLY_MAX_BYTES;
+        for path in wal_paths {
+            let empty = Vv::new();
+            let vv = their.get(path).unwrap_or(&empty);
+            let frames = wal_capped(wal_reply(&self.wals[path], vv), &mut budget);
+            replies.extend(wal_batches(path, frames));
+        }
+        replies
+    }
+
+    fn receive_hello(
+        &mut self,
+        versions: Vec<(String, Vv)>,
+        lww_versions: Vec<(String, u64)>,
+        inbound: InboundFilter,
+        blocked: &impl Fn(&str) -> bool,
+    ) -> Applied {
+        let mut named: Vec<String> = versions
+            .iter()
+            .map(|(p, _)| p)
+            .chain(lww_versions.iter().map(|(p, _)| p))
+            .filter(|p| inbound.allows(p) && self.tombs.contains_key(*p))
+            .cloned()
+            .collect();
+        named.sort();
+        named.dedup();
+        let mut replies = self.hello_live_replies(versions, lww_versions, &inbound, blocked);
+        replies.extend(named.iter().map(|p| self.tomb_msg(p)));
+        // Images aren't in the Hello inventory: answer with a digest per held image, naming
+        // us, so a peer that differs asks us (only us) for the tiles it lacks — and a
+        // dropped tile delta gets repaired. A new Hello round re-arms every answer, and
+        // ages every tombstone's incomplete pending patches.
+        self.image_answered.clear();
+        for tomb in self.tombs.values_mut() {
+            if tomb.pending.is_some() {
+                tomb.pending_rounds += 1;
+                if tomb.pending_rounds > TOMB_PENDING_ROUNDS {
+                    tomb.pending = None;
+                    tomb.pending_rounds = 0;
+                }
+            }
+        }
+        let mut images: Vec<(&String, &TileImage)> = self
+            .images
+            .iter()
+            .filter(|(p, img)| !img.is_empty() && inbound.allows(p))
+            .collect();
+        images.sort_by(|a, b| a.0.cmp(b.0));
+        replies.extend(images.into_iter().map(|(p, img)| SyncMsg::StratAdvert {
+            path: p.clone(),
+            sv: img.sv_digest_from(&self.agent),
+            reply: true,
+        }));
+        Applied { replies, ..Default::default() }
+    }
     /// The live-state merge (no tombstones involved): returns `(bytes to persist, messages to send
     /// back)`. A `Hello` produces reply deltas; a `TextDelta`/`Lww` produces bytes.
     fn apply_live(&mut self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool) -> (Option<(String, Vec<u8>)>, Vec<SyncMsg>) {
         match msg {
             SyncMsg::Hello { versions, lww_versions } => {
-                let their: HashMap<String, Vv> = versions.into_iter().collect();
-                for (path, vv) in &their {
-                    if !is_wal_path(path) {
-                        self.advance_peer_vv(path, vv);
-                    }
-                }
-                // LWW and records first: small structural files ship ahead of text deltas so
-                // receivers aren't waiting for rows behind slow durable text commits. One round,
-                // no storms — a Hello never provokes another Hello, and applying Lww/Record
-                // produces no replies.
-                let their_lww: HashMap<String, u64> = lww_versions.into_iter().collect();
-                let mut replies = self.lww_updates_for(&their_lww);
-                // Reply with what the peer is missing from each of our docs, sorted by path.
-                let mut paths: Vec<String> = self.docs.keys().filter(|path| !blocked(path)).cloned().collect();
-                paths.sort();
-                for path in paths {
-                    let their_vv = their.get(&path).cloned().unwrap_or_default();
-                    if let Some(ops) = self.docs.get(&path).unwrap().ops_since(&their_vv) {
-                        let doc = self.docs.get(&path).unwrap();
-                        let vv = doc.version_vector();
-                        let origin = doc.origin();
-                        self.advance_peer_vv(&path, &vv);
-                        replies.push(SyncMsg::TextDelta { path, ops, vv, origin });
-                    }
-                }
-                // WAL: every frame past the peer's contiguous watermarks, plus our copy of
-                // any writer prefix whose hash differs from theirs (equivocation repair).
-                // Capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first; the next round sends more.
-                let mut wal_paths: Vec<&String> = self.wals.keys().collect();
-                wal_paths.sort();
-                let mut budget = WAL_REPLY_MAX_BYTES;
-                for path in wal_paths {
-                    let empty = Vv::new();
-                    let vv = their.get(path).unwrap_or(&empty);
-                    let frames = wal_capped(wal_reply(&self.wals[path], vv), &mut budget);
-                    replies.extend(wal_batches(path, frames));
-                }
-                (None, replies)
+                (None, self.hello_live_replies(versions, lww_versions, &InboundFilter::All, blocked))
+            }
+            SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
+                let Some(filter) = inbound.into_inbound_filter() else {
+                    return (None, Vec::new());
+                };
+                (None, self.hello_live_replies(versions, lww_versions, &filter, blocked))
             }
             SyncMsg::TextDelta { path, ops, vv, origin } => {
                 // A copy of a doc deleted in an earlier round (we re-created the path since):
@@ -584,40 +656,13 @@ impl Syncer {
             SyncMsg::Record { path, fields } if self.tombs.contains_key(&path) => self.record_for_tomb(path, fields),
             SyncMsg::Resync { path } if self.tombs.contains_key(&path) => return self.reassert(&path),
             SyncMsg::Hello { versions, lww_versions } => {
-                let mut named: Vec<String> = versions
-                    .iter()
-                    .map(|(p, _)| p)
-                    .chain(lww_versions.iter().map(|(p, _)| p))
-                    .filter(|p| self.tombs.contains_key(*p))
-                    .cloned()
-                    .collect();
-                named.sort();
-                named.dedup();
-                let (_, mut replies) = self.apply_live(SyncMsg::Hello { versions, lww_versions }, blocked);
-                replies.extend(named.iter().map(|p| self.tomb_msg(p)));
-                // Images aren't in the Hello inventory: answer with a digest per held image, naming
-                // us, so a peer that differs asks us (only us) for the tiles it lacks — and a
-                // dropped tile delta gets repaired. A new Hello round re-arms every answer, and
-                // ages every tombstone's incomplete pending patches.
-                self.image_answered.clear();
-                for tomb in self.tombs.values_mut() {
-                    if tomb.pending.is_some() {
-                        tomb.pending_rounds += 1;
-                        if tomb.pending_rounds > TOMB_PENDING_ROUNDS {
-                            tomb.pending = None;
-                            tomb.pending_rounds = 0;
-                        }
-                    }
-                }
-                let mut images: Vec<(&String, &TileImage)> =
-                    self.images.iter().filter(|(_, img)| !img.is_empty()).collect();
-                images.sort_by(|a, b| a.0.cmp(b.0));
-                replies.extend(images.into_iter().map(|(p, img)| SyncMsg::StratAdvert {
-                    path: p.clone(),
-                    sv: img.sv_digest_from(&self.agent),
-                    reply: true,
-                }));
-                return Applied { replies, ..Default::default() };
+                return self.receive_hello(versions, lww_versions, InboundFilter::All, blocked);
+            }
+            SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
+                let Some(filter) = inbound.into_inbound_filter() else {
+                    return Applied::default();
+                };
+                return self.receive_hello(versions, lww_versions, filter, blocked);
             }
             other => {
                 let (persist, replies) = self.apply_live(other, blocked);

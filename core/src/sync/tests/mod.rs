@@ -3,6 +3,7 @@ mod images;
 mod provenance;
 mod read_requests;
 mod record_sync;
+mod scoped_hello;
 mod sync_core;
 mod tombstones;
 mod wal_sync;

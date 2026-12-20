@@ -471,7 +471,7 @@ pub enum PublicationCheckScope<'a> {
 /// publication gate.
 pub fn publication_check_scope(msg: &SyncMsg) -> PublicationCheckScope<'_> {
     match msg {
-        SyncMsg::Hello { .. } => PublicationCheckScope::AllCachedText,
+        SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. } => PublicationCheckScope::AllCachedText,
         SyncMsg::Resync { path } if is_text_path(path) => PublicationCheckScope::SinglePath(path),
         _ => PublicationCheckScope::BlockedOnly,
     }

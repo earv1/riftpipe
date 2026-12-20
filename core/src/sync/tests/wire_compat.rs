@@ -23,6 +23,14 @@ fn variant_indexes_are_pinned() {
         (SyncMsg::Record { path: "p".into(), fields: vec![] }, 11),
         (SyncMsg::StateDigest { digest: [0u8; 32] }, 12),
         (SyncMsg::ResyncRequest, 13),
+        (
+            SyncMsg::ScopedHello {
+                inbound: WirePathFilter::All,
+                versions: vec![],
+                lww_versions: vec![],
+            },
+            14,
+        ),
     ];
     for (msg, index) in cases {
         let bytes = postcard::to_allocvec(&msg).unwrap();
