@@ -9,11 +9,26 @@ use crate::sync::{encode_mesh_frames, MeshMsg, SyncMsg};
 use std::collections::VecDeque;
 
 pub const OUT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Dedicated byte budget for the lowest-priority [`Priority::Bulk`] lane, strictly below
+/// [`OUT_QUEUE_MAX_BYTES`] so bulk catch-up/resend bursts can never starve or cause shedding
+/// of [`Priority::Control`] or [`Priority::Live`] traffic.
+pub const OUT_QUEUE_BULK_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Swarm,
     Neighbors,
+}
+
+/// Outbound queue priority lane, drained in strict order: `Control` -> `Live` -> `Bulk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Protocol version and auth/trust/epoch messages: drained first, never shed.
+    Control,
+    /// Interactive live edits, `Hello`, `Resync`, `StateDigest`, `ResyncRequest`, `Presence`.
+    Live,
+    /// Paced bulk catch-up replies and full resends: isolated byte cap, drained last.
+    Bulk,
 }
 
 /// The coalescing key for a not-yet-wrapped sync message: `Some("lww:<path>")` for `Lww` (a newer
@@ -37,15 +52,19 @@ pub fn coalesce_key(msg: &SyncMsg) -> Option<String> {
 struct Item {
     scope: Scope,
     key: Option<String>,
-    sheddable: bool,
     frames: Vec<Vec<u8>>,
     bytes: usize,
 }
 
 pub struct OutQueue {
-    items: VecDeque<Item>,
-    bytes: usize,
+    control: VecDeque<Item>,
+    live: VecDeque<Item>,
+    bulk: VecDeque<Item>,
+    control_bytes: usize,
+    live_bytes: usize,
+    bulk_bytes: usize,
     max_bytes: usize,
+    bulk_max_bytes: usize,
     shed: u64,
     coalesced: u64,
 }
@@ -58,69 +77,146 @@ impl Default for OutQueue {
 
 impl OutQueue {
     pub fn new() -> Self {
-        OutQueue { items: VecDeque::new(), bytes: 0, max_bytes: OUT_QUEUE_MAX_BYTES, shed: 0, coalesced: 0 }
+        OutQueue {
+            control: VecDeque::new(),
+            live: VecDeque::new(),
+            bulk: VecDeque::new(),
+            control_bytes: 0,
+            live_bytes: 0,
+            bulk_bytes: 0,
+            max_bytes: OUT_QUEUE_MAX_BYTES,
+            bulk_max_bytes: OUT_QUEUE_BULK_MAX_BYTES,
+            shed: 0,
+            coalesced: 0,
+        }
     }
 
     pub fn with_max_bytes(n: usize) -> Self {
-        OutQueue { items: VecDeque::new(), bytes: 0, max_bytes: n, shed: 0, coalesced: 0 }
+        OutQueue {
+            control: VecDeque::new(),
+            live: VecDeque::new(),
+            bulk: VecDeque::new(),
+            control_bytes: 0,
+            live_bytes: 0,
+            bulk_bytes: 0,
+            max_bytes: n,
+            bulk_max_bytes: OUT_QUEUE_BULK_MAX_BYTES.min(n),
+            shed: 0,
+            coalesced: 0,
+        }
     }
 
     pub fn push(&mut self, scope: Scope, key: Option<String>, msg: &MeshMsg) {
-        let frames = encode_mesh_frames(msg);
-        if frames.is_empty() {
-            return;
-        }
         // Not `Version`: shedding it while the `Presence` pushed right after it
         // survives makes peers report a pre-versioning peer (`theirs=0`).
         let sheddable = matches!(
             msg,
             MeshMsg::Sync(_) | MeshMsg::SignedSync(_) | MeshMsg::Sealed(_) | MeshMsg::Presence { .. }
         );
+        let priority = if sheddable { Priority::Live } else { Priority::Control };
+        self.push_with_priority(scope, key, msg, priority);
+    }
+
+    pub fn push_bulk(&mut self, scope: Scope, key: Option<String>, msg: &MeshMsg) {
+        self.push_with_priority(scope, key, msg, Priority::Bulk);
+    }
+
+    pub fn push_with_priority(
+        &mut self,
+        scope: Scope,
+        key: Option<String>,
+        msg: &MeshMsg,
+        priority: Priority,
+    ) {
+        let frames = encode_mesh_frames(msg);
+        if frames.is_empty() {
+            return;
+        }
         if let Some(k) = &key {
-            let mut removed_bytes = 0usize;
-            let mut removed_count = 0u64;
-            self.items.retain(|item| {
-                let matches = item.key.as_deref() == Some(k.as_str())
-                    && (scope == Scope::Swarm || item.scope == Scope::Neighbors);
-                if matches {
-                    removed_bytes += item.bytes;
-                    removed_count += 1;
+            match priority {
+                Priority::Control => {
+                    let (removed_bytes, removed_count) = retain_coalesced(&mut self.control, k, scope);
+                    self.control_bytes -= removed_bytes;
+                    self.coalesced += removed_count;
                 }
-                !matches
-            });
-            self.bytes -= removed_bytes;
-            self.coalesced += removed_count;
+                Priority::Live => {
+                    let (removed_live_bytes, removed_live_count) = retain_coalesced(&mut self.live, k, scope);
+                    self.live_bytes -= removed_live_bytes;
+                    self.coalesced += removed_live_count;
+                    // A live update for `k` supersedes any stale queued bulk item for `k`.
+                    let (removed_bulk_bytes, removed_bulk_count) = retain_coalesced(&mut self.bulk, k, scope);
+                    self.bulk_bytes -= removed_bulk_bytes;
+                    self.coalesced += removed_bulk_count;
+                }
+                Priority::Bulk => {
+                    let (removed_bytes, removed_count) = retain_coalesced(&mut self.bulk, k, scope);
+                    self.bulk_bytes -= removed_bytes;
+                    self.coalesced += removed_count;
+                }
+            }
         }
         let bytes: usize = frames.iter().map(Vec::len).sum();
-        self.bytes += bytes;
-        self.items.push_back(Item { scope, key, sheddable, frames, bytes });
-
-        while self.bytes > self.max_bytes {
-            let len = self.items.len();
-            let victim = self.items.iter().enumerate().take(len.saturating_sub(1)).find(|(_, it)| it.sheddable).map(|(i, _)| i);
-            let Some(i) = victim else { break };
-            let removed = self.items.remove(i).expect("index from iteration over self.items");
-            self.bytes -= removed.bytes;
-            self.shed += 1;
+        let item = Item { scope, key, frames, bytes };
+        match priority {
+            Priority::Control => {
+                self.control_bytes += bytes;
+                self.control.push_back(item);
+            }
+            Priority::Live => {
+                self.live_bytes += bytes;
+                self.live.push_back(item);
+                while self.control_bytes + self.live_bytes > self.max_bytes && self.live.len() > 1 {
+                    let removed = self.live.pop_front().expect("live.len() > 1");
+                    self.live_bytes -= removed.bytes;
+                    self.shed += 1;
+                }
+            }
+            Priority::Bulk => {
+                self.bulk_bytes += bytes;
+                self.bulk.push_back(item);
+                while self.bulk_bytes > self.bulk_max_bytes && self.bulk.len() > 1 {
+                    let removed = self.bulk.pop_front().expect("bulk.len() > 1");
+                    self.bulk_bytes -= removed.bytes;
+                    self.shed += 1;
+                }
+            }
         }
     }
 
     pub fn pop(&mut self) -> Option<(Scope, Vec<Vec<u8>>)> {
-        let item = self.items.pop_front()?;
-        self.bytes -= item.bytes;
-        Some((item.scope, item.frames))
+        if let Some(item) = self.control.pop_front() {
+            self.control_bytes -= item.bytes;
+            return Some((item.scope, item.frames));
+        }
+        if let Some(item) = self.live.pop_front() {
+            self.live_bytes -= item.bytes;
+            return Some((item.scope, item.frames));
+        }
+        if let Some(item) = self.bulk.pop_front() {
+            self.bulk_bytes -= item.bytes;
+            return Some((item.scope, item.frames));
+        }
+        None
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.control.len() + self.live.len() + self.bulk.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
     }
 
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.control_bytes + self.live_bytes + self.bulk_bytes
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.bytes()
+    }
+
+    pub fn bulk_bytes(&self) -> usize {
+        self.bulk_bytes
     }
 
     pub fn shed(&self) -> u64 {
@@ -130,6 +226,21 @@ impl OutQueue {
     pub fn coalesced(&self) -> u64 {
         self.coalesced
     }
+}
+
+fn retain_coalesced(lane: &mut VecDeque<Item>, key: &str, scope: Scope) -> (usize, u64) {
+    let mut removed_bytes = 0usize;
+    let mut removed_count = 0u64;
+    lane.retain(|item| {
+        let matches = item.key.as_deref() == Some(key)
+            && (scope == Scope::Swarm || item.scope == Scope::Neighbors);
+        if matches {
+            removed_bytes += item.bytes;
+            removed_count += 1;
+        }
+        !matches
+    });
+    (removed_bytes, removed_count)
 }
 
 #[cfg(test)]
@@ -352,5 +463,50 @@ mod tests {
         assert!(q.pop().is_some());
         assert!(q.pop().is_none());
         assert_eq!(q.shed(), 0);
+    }
+
+    #[test]
+    fn bulk_flood_never_sheds_control_or_live_and_drains_last() {
+        let mut q = OutQueue::new();
+        let ver = MeshMsg::Version { id: [1; 32], proto: 9 };
+        let live = MeshMsg::Sync(SyncMsg::Lww { path: "live.bin".into(), version: 1, bytes: vec![7; 64] });
+        q.push(Scope::Swarm, None, &ver);
+        q.push(Scope::Swarm, Some("lww:live.bin".into()), &live);
+
+        // Flood 8 MiB into Bulk lane.
+        let chunk = vec![0xABu8; 256 * 1024];
+        for i in 0..32 {
+            let m = MeshMsg::Sync(SyncMsg::Lww {
+                path: format!("bulk-{i}.bin"),
+                version: 1,
+                bytes: chunk.clone(),
+            });
+            q.push_bulk(Scope::Swarm, Some(format!("lww:bulk-{i}.bin")), &m);
+        }
+
+        assert!(q.bulk_bytes() <= OUT_QUEUE_BULK_MAX_BYTES);
+        assert!(q.shed() > 0, "bulk flood must shed excess bulk items");
+
+        // Control drains first, then Live, then Bulk.
+        assert_eq!(q.pop().unwrap().1, encode_mesh_frames(&ver));
+        assert_eq!(q.pop().unwrap().1, encode_mesh_frames(&live));
+        assert!(q.pop().is_some(), "some bulk items remain");
+    }
+
+    #[test]
+    fn live_update_supersedes_queued_bulk_for_same_key() {
+        let mut q = OutQueue::new();
+        let bulk_old = MeshMsg::Sync(SyncMsg::Lww { path: "a.bin".into(), version: 1, bytes: vec![1; 16] });
+        let live_new = MeshMsg::Sync(SyncMsg::Lww { path: "a.bin".into(), version: 2, bytes: vec![2; 16] });
+        q.push_bulk(Scope::Swarm, Some("lww:a.bin".into()), &bulk_old);
+        assert_eq!(q.len(), 1);
+        assert!(q.bulk_bytes() > 0);
+
+        q.push(Scope::Swarm, Some("lww:a.bin".into()), &live_new);
+        assert_eq!(q.len(), 1, "stale bulk item must be coalesced away");
+        assert_eq!(q.bulk_bytes(), 0);
+        assert_eq!(q.coalesced(), 1);
+        assert_eq!(q.pop().unwrap().1, encode_mesh_frames(&live_new));
+        assert!(q.pop().is_none());
     }
 }

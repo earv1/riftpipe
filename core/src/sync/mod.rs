@@ -20,6 +20,7 @@ pub mod events;
 pub mod head;
 pub mod mode;
 pub mod outqueue;
+pub mod pacer;
 pub mod recovery;
 pub mod session;
 pub mod status;
