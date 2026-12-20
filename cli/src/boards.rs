@@ -50,6 +50,7 @@ fn allowed_flags(verb: &str) -> &'static [&'static str] {
         "reset-auth-mark" => &[],
         "delegate-claim" => &["--force"],
         "claim" => &["--force"],
+        "resync" => &[],
         _ => &[],
     }
 }
@@ -125,6 +126,7 @@ fn print_usage() {
     eprintln!("                                                        older trust log");
     eprintln!("  delegate-claim <slug> <device-id> [--force]         issue a claim delegation token (d1.…) for a peer");
     eprintln!("  claim <slug> [--force]                                claim a creator-bound board as its creator");
+    eprintln!("  resync <slug>                                         queue a manual resync for a running board");
 }
 
 fn strip_trailing_slashes(p: PathBuf) -> PathBuf {
@@ -830,6 +832,34 @@ fn cmd_claim(flags: Flags, pos: Vec<String>) -> i32 {
     }
 }
 
+fn cmd_resync(pos: Vec<String>) -> i32 {
+    let [slug] = pos.as_slice() else {
+        eprintln!("usage: riftpipe boards resync <slug>");
+        return 2;
+    };
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            return 1;
+        }
+    };
+    let Some(entry) = list.get(slug) else {
+        eprintln!("[riftpipe] boards: unknown board “{slug}”");
+        return 1;
+    };
+    match riftpipe::sync::control::request_resync(&entry.dir) {
+        Ok(()) => {
+            println!("queued `resync` for “{slug}”");
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards: {e}");
+            1
+        }
+    }
+}
+
 /// Dispatch `riftpipe boards <verb> …` (`args[0]` = binary, `args[1]` = "boards").
 pub fn run(args: &[String]) -> i32 {
     let Some(verb) = args.get(2).map(String::as_str) else {
@@ -848,6 +878,7 @@ pub fn run(args: &[String]) -> i32 {
             | "reset-auth-mark"
             | "delegate-claim"
             | "claim"
+            | "resync"
     ) {
         print_usage();
         return 2;
@@ -871,6 +902,7 @@ pub fn run(args: &[String]) -> i32 {
         "reset-auth-mark" => cmd_reset_auth_mark(flags, pos),
         "delegate-claim" => cmd_delegate_claim(flags, pos),
         "claim" => cmd_claim(flags, pos),
+        "resync" => cmd_resync(pos),
         _ => unreachable!(),
     }
 }

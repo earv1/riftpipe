@@ -269,6 +269,24 @@ async fn main() {
                 _ => eprintln!("usage: riftpipe {verb} <dir|board> <device-id>   # applied by the running `connect … --restricted` admin peer on <dir>"),
             }
         }
+        "resync" => {
+            match args.get(2) {
+                Some(dir) if !dir.starts_with('-') && args.len() == 3 => {
+                    let path = riftpipe::boards::list::resolve_dir(dir);
+                    match riftpipe::sync::control::request_resync(&path) {
+                        Ok(()) => println!("queued `resync` for the running peer on {}", path.display()),
+                        Err(e) => {
+                            eprintln!("[riftpipe] resync failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("usage: riftpipe resync <dir|board>");
+                    std::process::exit(2);
+                }
+            }
+        }
         "delegate-claim" => {
             let mut force = false;
             let mut pos = Vec::new();
@@ -603,6 +621,7 @@ async fn main() {
             eprintln!("  riftpipe device-id <dir>            # print (creating if absent) this device's id for <dir> — share it to be --grant'ed");
             eprintln!("  riftpipe revoke <dir> <device-id>    # remove a device from a running restricted board (rotates the read key)");
             eprintln!("  riftpipe grant <dir> <device-id>     # authorize a device on a running restricted board");
+            eprintln!("  riftpipe resync <dir|board>          # queue a manual resync on a running peer");
             eprintln!("  riftpipe requests <dir> [--json]     # list a running restricted board's pending join requests");
             eprintln!("  riftpipe approve <dir> <device-id|safety-code>  # grant a pending join request, by id or safety code");
             eprintln!("  riftpipe members <dir> [--json]      # list a running restricted board's authorized devices");
