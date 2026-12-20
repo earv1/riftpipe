@@ -6,6 +6,19 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-20
+
+### Fixed
+- **LinkViewer Hello-first tile-image convergence** (`tk_5e355ddd`, #166):
+  - `SyncMsg::is_read_request()` now permits `SyncMsg::StratAdvert { path, .. }` only when `is_image_path(path)` (`.png`), unblocking read-only `LinkViewer` peers after `v0.1.20` `Hello`-first diffing while preserving non-image write gates and text-channel isolation.
+  - `Syncer::receive_untrusted_read()` saves and restores `image_answered` alongside `peer_vv` so untrusted/viewer reads never mutate receiver state or poison image digest deduplication.
+
+### Added
+- **Structured sync telemetry counters & snapshot** (`tk_d5de2ccf`, #165):
+  - Added pure sans-I/O `riftpipe_core::sync::telemetry` (`SyncTelemetryCounters`, `OutQueueStats`, `ConfirmLagStats`, `SyncTelemetrySnapshot`, `TelemetryKind`, `TelemetryClient`, `ConnKind`) and `OutOfSyncTracker::mismatch_resends`.
+  - Wired mesh-session counters (`lagged_total`, `assembler_evicted_total`, `hello_sent_total`, `hello_diff_files_total`, `hello_diff_bytes_total`, `state_digest_sent_total`, `resync_req_sent_total`, `mismatch_resends_total`) and `MeshHandle::telemetry_snapshot()` / `BoardStatus::telemetry`.
+- **Architecture docs**: optional per-board WAL telemetry design (`docs/telemetry.md`, #164) and 5-layer WAL-for-real-DB architecture (`docs/planned/wal-db-architecture.md`, #167).
+
 ## [0.1.21] - 2026-12-20
 
 ### Performance
