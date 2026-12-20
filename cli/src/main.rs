@@ -5,6 +5,7 @@
 
 mod boards;
 mod invite;
+mod telemetry;
 
 
 use std::sync::Arc;
@@ -592,6 +593,7 @@ async fn main() {
         }
         "boards" => std::process::exit(boards::run(&args)),
         "invite" => std::process::exit(invite::run(&args).await),
+        "telemetry" => std::process::exit(telemetry::run(&args).await),
         "server" => cmd_server(&args).await,
         _ => {
             eprintln!("riftpipe — collaborative pipe");
@@ -642,6 +644,7 @@ async fn main() {
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
             eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark|delegate-claim|claim>   # manage this device's board list and sync");
             eprintln!("  riftpipe invite <create|list|revoke|serve|join>   # create, list, revoke, serve, or join expiring invite links (inv1.…)");
+            eprintln!("  riftpipe telemetry collector <init|run|status>  # initialize, run, or inspect a Restricted telemetry collector");
             eprintln!("  riftpipe server [--always-on]       # run the on-demand (or --always-on) board server");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");
             eprintln!("a DIR syncs the whole folder: each file gets the algorithm riftpipe.toml assigns");

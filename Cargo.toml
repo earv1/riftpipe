@@ -115,6 +115,10 @@ required-features = ["server"]
 name = "telemetry_producer"
 required-features = ["mesh", "http-server"]
 
+[[test]]
+name = "telemetry_collector"
+required-features = ["mesh", "http-server"]
+
 # Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
 # smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).
 [profile.dev]
