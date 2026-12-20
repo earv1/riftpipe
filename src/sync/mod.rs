@@ -50,6 +50,8 @@ pub(crate) mod recovery;
 #[cfg(feature = "tree")]
 pub mod status;
 #[cfg(feature = "mesh")]
+pub mod telemetry_collector;
+#[cfg(feature = "mesh")]
 pub mod telemetry_producer;
 #[cfg(feature = "tree")]
 pub mod tree;

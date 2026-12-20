@@ -526,6 +526,22 @@ pub struct InviteHost {
 impl InviteHost {
     /// Bind an iroh endpoint + gossip router and start serving invites for `cfg.dir`.
     pub async fn start(cfg: InviteHostConfig) -> Result<Self, String> {
+        Self::start_inner(cfg, None).await
+    }
+
+    /// Like [`Self::start`], but seal `board_ticket` (e.g. a live mesh host's `t2.` ticket)
+    /// into approved invite responses instead of encoding this invite host's own endpoint.
+    pub async fn start_with_ticket(
+        cfg: InviteHostConfig,
+        board_ticket: String,
+    ) -> Result<Self, String> {
+        Self::start_inner(cfg, Some(board_ticket)).await
+    }
+
+    async fn start_inner(
+        cfg: InviteHostConfig,
+        ticket_override: Option<String>,
+    ) -> Result<Self, String> {
         let device_key = match cfg.device_key {
             Some(k) => k,
             None => load_or_create_device(&cfg.dir).map_err(|e| format!("load device key: {e}"))?,
@@ -569,6 +585,7 @@ impl InviteHost {
                 lookup,
                 gossip,
                 router,
+                ticket_override,
             },
             cmd_rx,
             pending_tx,
@@ -645,6 +662,7 @@ struct HostLoopArgs {
     lookup: MeshAddressLookup,
     gossip: Gossip,
     router: Router,
+    ticket_override: Option<String>,
 }
 
 async fn run_host_loop(
@@ -880,7 +898,10 @@ fn handle_host_answer(
     if approve && !grant_and_persist_member(&args.dir, &args.board, &mut args.auth, pending.req.request.clone(), now)? {
         return Ok(false);
     }
-    let link = encode_ticket(&args.board, &args.endpoint.addr(), &args.exts);
+    let link = args
+        .ticket_override
+        .clone()
+        .unwrap_or_else(|| encode_ticket(&args.board, &args.endpoint.addr(), &args.exts));
     let signer_name = by_name.unwrap_or(&args.default_by_name);
     let Some(effects) = machine.answer_request(
         &args.device_key,

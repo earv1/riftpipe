@@ -8,6 +8,7 @@ use std::fmt;
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 
+use crate::file_types::wal::{parse_wal_segment, valid_writer, ParsedWalSegment};
 use crate::security::identity::{verify as verify_ed25519, DeviceId, DeviceKey, Role, TrustLog};
 use crate::security::invite::InviteLink;
 use crate::security::ticket::{self, TicketV2, TICKET_V2_PREFIX};
@@ -77,6 +78,84 @@ fn is_lowercase_hex(s: &str, len: usize) -> bool {
 pub fn is_valid_board_fp(board_fp: &str) -> bool {
     is_lowercase_hex(board_fp, 8)
 }
+
+/// Parsed components of a validated telemetry WAL segment path:
+/// `metrics/<board-fp>/<device-id>/<YYYY-MM-DD>[.<NNNN>].wal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetryWalPath<'a> {
+    /// Validated 8-char lowercase hex board topic fingerprint.
+    pub board_fp: &'a str,
+    /// Validated non-empty sanitized device identifier (e.g. 16-hex short device id).
+    pub device_id: &'a str,
+    /// Segment filename (`<YYYY-MM-DD>.wal` or `<YYYY-MM-DD>.<NNNN>.wal`).
+    pub filename: &'a str,
+    /// Parsed UTC date and optional numeric segment index.
+    pub segment: ParsedWalSegment,
+}
+
+/// Strictly parse a clean relative telemetry WAL segment path of the form
+/// `metrics/<board-fp>/<device-id>/<YYYY-MM-DD>[.<NNNN>].wal`.
+///
+/// Rejects path traversal (`..`, `.`), leading/trailing slashes, backslashes,
+/// hidden segments (leading `.`), extra nested directories, non-8-hex-lowercase
+/// `board_fp`, unsafe `device_id` characters, and non-`.wal` or invalid-date filenames.
+pub fn parse_telemetry_wal_path(rel_path: &str) -> Option<TelemetryWalPath<'_>> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+    {
+        return None;
+    }
+    let mut parts = rel_path.split('/');
+    let prefix = parts.next()?;
+    let board_fp = parts.next()?;
+    let device_id = parts.next()?;
+    let filename = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if prefix != "metrics" {
+        return None;
+    }
+    if !is_valid_board_fp(board_fp) {
+        return None;
+    }
+    if device_id.is_empty() || device_id.starts_with('.') || !valid_writer(device_id) {
+        return None;
+    }
+    let segment = parse_wal_segment(filename)?;
+    Some(TelemetryWalPath {
+        board_fp,
+        device_id,
+        filename,
+        segment,
+    })
+}
+
+/// One validated telemetry snapshot record extracted from a synced `.wal` frame,
+/// ready for downstream ingestion (NDJSON, TimescaleDB/Postgres, etc.).
+///
+/// Keyed idempotently by `(board_fp, device_id, wal_path, writer, seq)` per
+/// `docs/telemetry.md` §5.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryRecord {
+    /// 8-hex lowercase board topic fingerprint from the WAL path.
+    pub board_fp: String,
+    /// Sanitized device identifier from the WAL path.
+    pub device_id: String,
+    /// Clean relative WAL segment path (`metrics/<board-fp>/<device-id>/<YYYY-MM-DD>[.<NNNN>].wal`).
+    pub wal_path: String,
+    /// Canonical WAL frame writer identifier (`Frame::writer`).
+    pub writer: String,
+    /// 0-indexed frame sequence number for `writer` in `wal_path` (`Frame::seq`).
+    pub seq: u64,
+    /// Lowercase hex BLAKE3 hash of the committed WAL segment prefix.
+    pub prefix_hash: String,
+    /// Parsed and validated telemetry snapshot (`v == TELEMETRY_SCHEMA_VERSION`).
+    pub snapshot: SyncTelemetrySnapshot,
+}
+
 
 fn decode_hex_exact<const N: usize>(s: &str) -> Option<[u8; N]> {
     if !is_lowercase_hex(s, N * 2) {
@@ -679,5 +758,68 @@ mod tests {
         assert_eq!(sampler.should_emit(&snap, 36_000), Some(TelemetryKind::Anomaly));
         snap.mesh.resync_req_sent_total = 1;
         assert_eq!(sampler.should_emit(&snap, 41_000), Some(TelemetryKind::Anomaly));
+    }
+
+    #[test]
+    fn parse_telemetry_wal_path_accepts_valid_and_rejects_traversal_and_malformed() {
+        let p = parse_telemetry_wal_path("metrics/a1b2c3d4/9f8e7d6c5b4a3210/2026-12-20.0000.wal")
+            .expect("valid segmented path");
+        assert_eq!(p.board_fp, "a1b2c3d4");
+        assert_eq!(p.device_id, "9f8e7d6c5b4a3210");
+        assert_eq!(p.filename, "2026-12-20.0000.wal");
+        assert_eq!(p.segment.date_utc, "2026-12-20");
+        assert_eq!(p.segment.segment_index, Some(0));
+
+        let legacy = parse_telemetry_wal_path("metrics/00ff11ee/laptop-a_1/2026-12-19.wal")
+            .expect("valid legacy daily path");
+        assert_eq!(legacy.board_fp, "00ff11ee");
+        assert_eq!(legacy.device_id, "laptop-a_1");
+        assert_eq!(legacy.segment.segment_index, None);
+
+        // Reject invalid prefixes, board_fp, device_id, traversal, hidden files, bad dates.
+        for bad in [
+            "",
+            "/metrics/a1b2c3d4/dev1/2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/dev1/2026-12-20.0000.wal/",
+            "logs/a1b2c3d4/dev1/2026-12-20.0000.wal",
+            "metrics/A1B2C3D4/dev1/2026-12-20.0000.wal",
+            "metrics/a1b2c3d/dev1/2026-12-20.0000.wal",
+            "metrics/a1b2c3d45/dev1/2026-12-20.0000.wal",
+            "metrics/zzzzzzzz/dev1/2026-12-20.0000.wal",
+            "metrics/a1b2c3d4//2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/../2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/./2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/.hidden/2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/dev 1/2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/dev1/sub/2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/dev1/../2026-12-20.0000.wal",
+            "metrics\\a1b2c3d4\\dev1\\2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/dev1/.2026-12-20.0000.wal",
+            "metrics/a1b2c3d4/dev1/2026-12-20.json",
+            "metrics/a1b2c3d4/dev1/2026-02-30.0000.wal",
+        ] {
+            assert_eq!(parse_telemetry_wal_path(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn telemetry_record_serde_roundtrip() {
+        let mut snap = SyncTelemetrySnapshot::default();
+        snap.board_fp = "a1b2c3d4".into();
+        snap.device_id = "9f8e7d6c5b4a3210".into();
+        snap.ts_ms = 1_766_000_015_000;
+        snap.wal = Some(crate::sync::telemetry::WalTelemetryStats::default());
+        let rec = TelemetryRecord {
+            board_fp: "a1b2c3d4".into(),
+            device_id: "9f8e7d6c5b4a3210".into(),
+            wal_path: "metrics/a1b2c3d4/9f8e7d6c5b4a3210/2026-12-20.0000.wal".into(),
+            writer: "9f8e7d6c5b4a3210".into(),
+            seq: 42,
+            prefix_hash: "ab".repeat(32),
+            snapshot: snap,
+        };
+        let bytes = postcard::to_allocvec(&rec).expect("encode");
+        let decoded: TelemetryRecord = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(decoded, rec);
     }
 }
