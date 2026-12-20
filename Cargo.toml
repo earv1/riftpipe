@@ -7,9 +7,11 @@ description = "A Unix-like terminal construct for live, peer-to-peer collaborati
 
 [features]
 # Default enables the full feature set so `riftpipe-cli` and existing callers are unchanged.
-default = ["mesh", "tree", "dht", "webrtc", "http-server", "ws", "server", "manifest"]
-# Local file-tree sync driver (`sync::tree`, `sync::checkpoint`, `sync::control`, `sync::status`).
-tree = ["dep:notify"]
+default = ["mesh", "tree", "events", "dht", "webrtc", "http-server", "ws", "server", "manifest"]
+# Native filesystem event-log store (`sync::events`).
+events = ["dep:sha2"]
+# Local file-tree sync driver (`sync::tree`, `sync::checkpoint`, `sync::control`, `sync::status`, `sync::events`).
+tree = ["events", "dep:notify"]
 # Gossip mesh driver (`sync::mesh`, `net::rendezvous` over n0/pkarr relays).
 mesh = ["tree", "dep:iroh-gossip", "dep:iroh-dns"]
 # Client-only BitTorrent DHT discovery backend (`net::dht`, `--direct-dht`).
