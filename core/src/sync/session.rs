@@ -254,6 +254,13 @@ pub enum MeshInput {
     PeerResyncRequest { from: [u8; 32], now_ms: u64 },
     /// Explicit operator/user resync request.
     ManualResync { now_ms: u64 },
+    /// Record whether an authenticated peer advertises a restricted inbound scope (`ScopedHello`
+    /// vs plain `Hello`) so its `StateDigest` never false-triggers `OutOfSyncTracker`.
+    PeerScopeObserved {
+        peer: [u8; 32],
+        scoped: bool,
+        now_ms: u64,
+    },
 }
 
 /// Side effects emitted by [`MeshSession::handle`] for the transport/storage/UI driver.
@@ -311,6 +318,38 @@ pub enum MeshEffect {
     SendBulk { items: Vec<(Scope, Option<String>, SyncMsg)> },
 }
 
+/// Maximum number of scoped peers tracked in [`PeerScopeTable`] before evicting the oldest entry.
+pub const PEER_SCOPE_MAX_PEERS: usize = 256;
+
+/// Bounded table of peers known to have restricted inbound scope (`ScopedHello`).
+#[derive(Clone, Debug, Default)]
+struct PeerScopeTable {
+    scoped: BTreeMap<[u8; 32], u64>,
+}
+
+impl PeerScopeTable {
+    fn observe(&mut self, peer: [u8; 32], is_scoped: bool, now_ms: u64) {
+        if !is_scoped {
+            self.scoped.remove(&peer);
+            return;
+        }
+        self.scoped.insert(peer, now_ms);
+        if self.scoped.len() > PEER_SCOPE_MAX_PEERS {
+            if let Some((&oldest_peer, _)) = self.scoped.iter().min_by_key(|(_, &ts)| ts) {
+                self.scoped.remove(&oldest_peer);
+            }
+        }
+    }
+
+    fn remove(&mut self, peer: &[u8; 32]) {
+        self.scoped.remove(peer);
+    }
+
+    fn is_scoped(&self, peer: &[u8; 32]) -> bool {
+        self.scoped.contains_key(peer)
+    }
+}
+
 /// Sans-I/O gossip mesh session state machine.
 pub struct MeshSession {
     my_id: [u8; 32],
@@ -335,6 +374,7 @@ pub struct MeshSession {
     sync_mode: SyncMode,
     pacer: BulkPacer,
     resync: OutOfSyncTracker,
+    peer_scopes: PeerScopeTable,
 }
 
 impl MeshSession {
@@ -369,6 +409,7 @@ impl MeshSession {
             sync_mode: SyncMode::ReadWrite,
             pacer: BulkPacer::new(),
             resync: OutOfSyncTracker::new(config.now_ms),
+            peer_scopes: PeerScopeTable::default(),
         }
     }
 
@@ -472,6 +513,7 @@ impl MeshSession {
             } => {
                 self.auth_completes.forget(peer);
                 self.resync.on_neighbor_down(peer);
+                self.peer_scopes.remove(&peer);
                 if self.book.touch(peer, unix_now_secs) {
                     effects.push(MeshEffect::PersistPeerBook);
                 }
@@ -614,26 +656,31 @@ impl MeshSession {
                 remote_digest,
                 local_digest,
                 now_ms,
-            } => match self.resync.on_peer_digest(
-                from,
-                remote_digest,
-                local_digest,
-                now_ms,
-                &self.sync_mode,
-                self.pacer.is_active(),
-            ) {
-                DigestAction::None => {}
-                DigestAction::SendHello => {
-                    effects.push(MeshEffect::PublishHello { scope: Scope::Neighbors });
+            } => {
+                if !self.sync_mode.allows_all_inbound() || self.peer_scopes.is_scoped(&from) {
+                    return effects;
                 }
-                DigestAction::SendResyncRequest => {
-                    effects.push(MeshEffect::SendResyncRequest);
+                match self.resync.on_peer_digest(
+                    from,
+                    remote_digest,
+                    local_digest,
+                    now_ms,
+                    &self.sync_mode,
+                    self.pacer.is_active(),
+                ) {
+                    DigestAction::None => {}
+                    DigestAction::SendHello => {
+                        effects.push(MeshEffect::PublishHello { scope: Scope::Neighbors });
+                    }
+                    DigestAction::SendResyncRequest => {
+                        effects.push(MeshEffect::SendResyncRequest);
+                    }
+                    DigestAction::TriggerFullResendAndRequest => {
+                        effects.push(MeshEffect::SendResyncRequest);
+                        effects.push(MeshEffect::TriggerPacedFullResend);
+                    }
                 }
-                DigestAction::TriggerFullResendAndRequest => {
-                    effects.push(MeshEffect::SendResyncRequest);
-                    effects.push(MeshEffect::TriggerPacedFullResend);
-                }
-            },
+            }
             MeshInput::PeerResyncRequest { from: _, now_ms } => {
                 if self.resync.on_resync_request(
                     now_ms,
@@ -657,6 +704,12 @@ impl MeshSession {
                         effects.push(MeshEffect::SendResyncRequest);
                         effects.push(MeshEffect::TriggerPacedFullResend);
                     }
+                }
+            }
+            MeshInput::PeerScopeObserved { peer, scoped, now_ms } => {
+                self.peer_scopes.observe(peer, scoped, now_ms);
+                if scoped {
+                    self.resync.on_neighbor_down(peer);
                 }
             }
         }
@@ -914,7 +967,7 @@ pub fn auth_complete_answer_in_mode(
         return Vec::new();
     }
     if let Some(hello) = syncer
-        .hello()
+        .hello_for_mode(mode)
         .without_blocked_paths(&blocked)
         .and_then(|h| mode.filter_outbound(h))
     {
@@ -994,7 +1047,7 @@ pub fn neighbor_up_catchup_in_mode(
         out.push((Scope::Swarm, None, req));
     }
     if let Some(hello) = syncer
-        .hello()
+        .hello_for_mode(mode)
         .without_blocked_paths(&blocked)
         .and_then(|h| mode.filter_outbound(h))
     {
@@ -1688,5 +1741,146 @@ mod tests {
         assert!(fx_manual_scoped.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
         assert!(!fx_manual_scoped.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
         assert!(!fx_manual_scoped.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+    }
+
+    #[test]
+    fn scoped_local_mode_suppresses_outbound_and_inbound_state_digest() {
+        let mut s = make_session([1; 32], None, Some(1_000));
+        s.set_sync_mode(SyncMode::scoped(["in/"], ["out/"]));
+        let peer = [2; 32];
+        s.handle(MeshInput::NeighborUp {
+            peer,
+            neighbors: vec![peer],
+            now_ms: 1_100,
+            unix_now_secs: 1,
+        });
+
+        let fx_tick = s.handle(MeshInput::AeTick {
+            now_ms: 1_000 + crate::sync::resync::DIGEST_CHECK_INTERVAL_MS + 10,
+            generation: 0,
+            neighbors: vec![peer],
+            external_shed: Some(0),
+        });
+        assert!(!fx_tick.iter().any(|e| matches!(e, MeshEffect::SendStateDigest)));
+
+        // Repeated mismatching PeerStateDigest ticks must never trigger Hello or full resend.
+        for t in [2_000u64, 20_000, 100_000] {
+            let fx = s.handle(MeshInput::PeerStateDigest {
+                from: peer,
+                remote_digest: [0xAA; 32],
+                local_digest: [0xBB; 32],
+                now_ms: t,
+            });
+            assert!(fx.is_empty(), "scoped peer must ignore PeerStateDigest at t={t}");
+        }
+    }
+
+    #[test]
+    fn peer_scope_table_suppresses_digest_and_evicts_on_neighbor_down() {
+        let mut s = make_session([1; 32], None, Some(1_000));
+        let peer = [2; 32];
+        s.handle(MeshInput::NeighborUp {
+            peer,
+            neighbors: vec![peer],
+            now_ms: 1_100,
+            unix_now_secs: 1,
+        });
+
+        assert!(s
+            .handle(MeshInput::PeerScopeObserved {
+                peer,
+                scoped: true,
+                now_ms: 1_200,
+            })
+            .is_empty());
+
+        for t in [2_000u64, 20_000, 100_000] {
+            let fx = s.handle(MeshInput::PeerStateDigest {
+                from: peer,
+                remote_digest: [0xAA; 32],
+                local_digest: [0xBB; 32],
+                now_ms: t,
+            });
+            assert!(fx.is_empty(), "known scoped peer must not trigger out-of-sync");
+        }
+
+        // NeighborDown evicts the peer scope entry; subsequent digest is processed normally.
+        s.handle(MeshInput::NeighborDown {
+            peer,
+            neighbors: vec![],
+            now_ms: 101_000,
+            unix_now_secs: 101,
+        });
+        let fx_after = s.handle(MeshInput::PeerStateDigest {
+            from: peer,
+            remote_digest: [0xAA; 32],
+            local_digest: [0xBB; 32],
+            now_ms: 102_000,
+        });
+        assert!(fx_after.iter().any(|e| matches!(e, MeshEffect::PublishHello { .. })));
+    }
+
+    #[test]
+    fn peer_scope_table_clears_when_unscoped_and_enforces_cap() {
+        let mut table = PeerScopeTable::default();
+        let p0 = [0; 32];
+        table.observe(p0, true, 10);
+        assert!(table.is_scoped(&p0));
+        table.observe(p0, false, 20);
+        assert!(!table.is_scoped(&p0));
+
+        // Insert PEER_SCOPE_MAX_PEERS + 10 distinct peers with monotonically increasing timestamps.
+        for i in 0..(PEER_SCOPE_MAX_PEERS + 10) {
+            let mut pid = [0u8; 32];
+            pid[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            table.observe(pid, true, 1_000 + i as u64);
+        }
+        assert_eq!(table.scoped.len(), PEER_SCOPE_MAX_PEERS);
+        // Oldest 10 (0..10) were evicted; newest survive.
+        let mut oldest = [0u8; 32];
+        oldest[..4].copy_from_slice(&0u32.to_be_bytes());
+        assert!(!table.is_scoped(&oldest));
+        let mut newest = [0u8; 32];
+        newest[..4].copy_from_slice(&((PEER_SCOPE_MAX_PEERS + 9) as u32).to_be_bytes());
+        assert!(table.is_scoped(&newest));
+    }
+
+    #[test]
+    fn neighbor_up_catchup_in_mode_emits_scoped_hello_for_scoped_mode() {
+        let auth = AuthSession::new(AuthConfig::native());
+        let mut syncer = Syncer::new("peer");
+        let _ = syncer.local_text("in/a.md", "hi\n").unwrap();
+
+        let rw = neighbor_up_catchup_in_mode(
+            &auth,
+            &syncer,
+            [1; 32],
+            false,
+            false,
+            false,
+            false,
+            |_| false,
+            &SyncMode::ReadWrite,
+        );
+        assert!(rw.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
+
+        let scoped_mode = SyncMode::scoped(["in/"], ["out/"]);
+        let scoped = neighbor_up_catchup_in_mode(
+            &auth,
+            &syncer,
+            [1; 32],
+            false,
+            false,
+            false,
+            false,
+            |_| false,
+            &scoped_mode,
+        );
+        assert!(scoped
+            .iter()
+            .any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::ScopedHello { .. }))));
+        assert!(!scoped
+            .iter()
+            .any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
     }
 }
