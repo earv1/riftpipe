@@ -149,3 +149,173 @@ fn telemetry_collector_init_and_status_cli() {
 
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn telemetry_collector_run_flag_validation() {
+    let base = temp_dir("run-flags");
+    let cfg = base.join("cfg");
+    let collector_dir = base.join("collector");
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    // 1. --help documents the new flags and env var.
+    let (_help_out, help_err, help_code) = run_cli(&cfg, &["telemetry", "collector", "--help"]);
+    assert_eq!(help_code, Some(0), "stderr: {help_err}");
+    for needle in [
+        "--postgres",
+        "--postgres-url",
+        "--pg-schema",
+        "--pg-table",
+        "--auto-init",
+        "--health-port",
+        "RIFTPIPE_TELEMETRY_ALLOW_DEVICES",
+    ] {
+        assert!(
+            help_err.contains(needle),
+            "expected {needle:?} in --help output:\n{help_err}"
+        );
+    }
+
+    // 2. Conflicting sink flags exit 2.
+    for args in [
+        vec![
+            "telemetry",
+            "collector",
+            "run",
+            collector_dir.to_str().unwrap(),
+            "--postgres",
+            "--stdout",
+        ],
+        vec![
+            "telemetry",
+            "collector",
+            "run",
+            collector_dir.to_str().unwrap(),
+            "--postgres-url",
+            "postgres://u@localhost:5432/db?sslmode=disable",
+            "--out",
+            "/tmp/out.ndjson",
+        ],
+        vec![
+            "telemetry",
+            "collector",
+            "run",
+            collector_dir.to_str().unwrap(),
+            "--stdout",
+            "--out",
+            "/tmp/out.ndjson",
+        ],
+        vec![
+            "telemetry",
+            "collector",
+            "run",
+            collector_dir.to_str().unwrap(),
+            "--noop",
+            "--stdout",
+        ],
+    ] {
+        let (_, err, code) = run_cli(&cfg, &args);
+        assert_eq!(code, Some(2), "expected exit 2 for {args:?}, stderr: {err}");
+        assert!(
+            err.contains("conflicting sink flags"),
+            "unexpected stderr for {args:?}: {err}"
+        );
+    }
+
+    // 3. Invalid --health-port exits 2.
+    let (_, err, code) = run_cli(
+        &cfg,
+        &[
+            "telemetry",
+            "collector",
+            "run",
+            collector_dir.to_str().unwrap(),
+            "--health-port",
+            "not-a-port",
+        ],
+    );
+    assert_eq!(code, Some(2));
+    assert!(err.contains("--health-port"), "stderr: {err}");
+
+    // 4. Invalid RIFTPIPE_TELEMETRY_ALLOW_DEVICES env var exits 2.
+    let out = Command::new(env!("CARGO_BIN_EXE_riftpipe"))
+        .args([
+            "telemetry",
+            "collector",
+            "run",
+            collector_dir.to_str().unwrap(),
+        ])
+        .env("RIFTPIPE_CONFIG_DIR", &cfg)
+        .env("RIFTPIPE_KEYSTORE", "file")
+        .env("RIFTPIPE_TELEMETRY_ALLOW_DEVICES", "not-64-hex")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let env_err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        env_err.contains("RIFTPIPE_TELEMETRY_ALLOW_DEVICES"),
+        "stderr: {env_err}"
+    );
+
+    // 5. Feature-gated --postgres / --postgres-url behavior.
+    #[cfg(not(feature = "telemetry-postgres"))]
+    {
+        for extra in [
+            vec!["--postgres"],
+            vec![
+                "--postgres-url",
+                "postgres://u@localhost:5432/db?sslmode=disable",
+            ],
+        ] {
+            let mut args = vec![
+                "telemetry",
+                "collector",
+                "run",
+                collector_dir.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            let (_, err, code) = run_cli(&cfg, &args);
+            assert_eq!(code, Some(2), "stderr: {err}");
+            assert!(
+                err.contains("telemetry-postgres"),
+                "expected feature hint in stderr: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "telemetry-postgres")]
+    {
+        // Invalid schema identifier rejected with exit 2.
+        let (_, err, code) = run_cli(
+            &cfg,
+            &[
+                "telemetry",
+                "collector",
+                "run",
+                collector_dir.to_str().unwrap(),
+                "--postgres-url",
+                "postgres://u@localhost:5432/db?sslmode=disable",
+                "--pg-schema",
+                "Bad-Schema!",
+            ],
+        );
+        assert_eq!(code, Some(2), "stderr: {err}");
+        assert!(err.contains("postgres identifier"), "stderr: {err}");
+
+        // Unsupported sslmode=require rejected with exit 2.
+        let (_, err, code) = run_cli(
+            &cfg,
+            &[
+                "telemetry",
+                "collector",
+                "run",
+                collector_dir.to_str().unwrap(),
+                "--postgres-url",
+                "postgres://u@localhost:5432/db?sslmode=require",
+            ],
+        );
+        assert_eq!(code, Some(2), "stderr: {err}");
+        assert!(err.contains("sslmode"), "stderr: {err}");
+    }
+
+    let _ = std::fs::remove_dir_all(base);
+}

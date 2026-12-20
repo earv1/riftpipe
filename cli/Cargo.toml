@@ -9,6 +9,10 @@ description = "Thin CLI binary for riftpipe (depends only on the public riftpipe
 name = "riftpipe"
 path = "src/main.rs"
 
+[features]
+default = []
+telemetry-postgres = ["riftpipe/telemetry-postgres"]
+
 [dependencies]
 riftpipe = { path = ".." }
 riftpipe-core = { path = "../core" }

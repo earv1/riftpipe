@@ -212,6 +212,12 @@ The collector lives outside `riftpipe` core (e.g. `homeserver` / `pi-kit` deploy
    - Convergence & anti-entropy (`rate(hello_diff_bytes_total)`, `rate(mismatch_resends_total)`, `rate(resync_req_sent_total)`, `confirm.lag_ms`).
    - Throughput (`rate(bytes_sent_total)`, `rate(bytes_recv_total)`).
 
+### 5.1 Optional Built-in PostgreSQL / TimescaleDB Sink & Container
+- **Feature gate:** compile with `--features telemetry-postgres` (off by default) to enable `riftpipe::sync::telemetry_postgres::PostgresTelemetrySink` and the CLI `--postgres` / `--postgres-url` / `--pg-schema` / `--pg-table` flags.
+- **Connection config:** pass `--postgres-url <url>` or set `DATABASE_URL` or standard libpq env vars (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PGSSLMODE` with `disable`/`prefer`/`allow`). Schema/table identifiers are validated strictly (`[a-z_][a-z0-9_]*`, max 63 bytes) and DDL initializes `riftpipe.telemetry_snapshots` idempotently (with TimescaleDB hypertable, compression, and retention policies when the extension is installed, falling back cleanly on plain PostgreSQL).
+- **Container & probes:** `deploy/telemetry-collector.Dockerfile` builds `riftpipe` with `--features telemetry-postgres` running as uid/gid `1000` with `--auto-init` and `--health-port 8080` (`/livez`, `/readyz`, `/healthz`). Pre-authorized devices can be supplied via `--allow-device` or `RIFTPIPE_TELEMETRY_ALLOW_DEVICES`.
+- **Grafana dashboard:** import `docs/grafana/riftpipe-telemetry.json` and bind `${DS_POSTGRES}` to your PostgreSQL / TimescaleDB datasource.
+
 ---
 
 ## 6. Implementation Slices & Open Decisions
