@@ -124,6 +124,8 @@ Each WAL `Frame` payload (wrapped in `riftpipe_core::file_types::wal::Frame` wit
     "len": 0,
     "bytes": 0,
     "bulk_bytes": 0,
+    "max_bytes": 4194304,
+    "buildup_pct": 0.0,
     "shed_total": 0,
     "coalesced_total": 14
   },
@@ -144,6 +146,16 @@ Each WAL `Frame` payload (wrapped in `riftpipe_core::file_types::wal::Frame` wit
   "confirm": {
     "lag_ms": 420,
     "unconfirmed_paths": 0
+  },
+  "wal": {
+    "bytes": 131072,
+    "unconfirmed_bytes": 0,
+    "cap_bytes": 1073741824,
+    "buildup_pct": 0.0122,
+    "unconfirmed_pct": 0.0,
+    "segments": 2,
+    "pruned_total": 0,
+    "pruned_unconfirmed_total": 0
   }
 }
 ```
@@ -155,18 +167,21 @@ Each WAL `Frame` payload (wrapped in `riftpipe_core::file_types::wal::Frame` wit
   - `sync.conn_kind`: `ConnKind` (`"direct"` | `"relay"` | `"unknown"`).
   - `*_total` fields are monotonic per-process counters so Grafana `rate()` / `increase()` handles missed intervals and restarts cleanly.
   - `confirm.lag_ms`: `now_ms.saturating_sub(min_confirmed_ts_ms)` across tracked paths in `SyncConfirmSnapshot` (or `null` when idle/no peers).
+  - `out_queue.max_bytes` / `out_queue.buildup_pct`: configured outbound queue byte cap and `bytes / max_bytes * 100.0` (`0.0` when `max_bytes == 0`); backward-compatible with v1 snapshots via `#[serde(default)]`.
+  - `wal` (optional, omitted when `None`): local WAL retention and backlog summary (`bytes`, `unconfirmed_bytes`, `cap_bytes`, `buildup_pct`, `unconfirmed_pct`, `segments`, `pruned_total`, `pruned_unconfirmed_total`).
 
 ### 3.3 Sampling Cadence & Bounded Overhead
 - **Periodic:** default every `15 s` (clamped by peer to `[10 s, 300 s]` regardless of manifest `interval_ms`). Skip emission when the board is completely idle (zero counter deltas and unchanged `sync` state) except for a `60 s` heartbeat.
 - **Event-triggered anomaly snapshots:** emit immediately (debounced to at most `1 / 5 s` per board) on any increment of `lagged_total`, `shed_total`, `assembler_evicted_total`, `mismatch_resends_total`, `resync_req_sent_total`, or any `link_state` / `health` transition.
 - **Overhead bound:** ~600 B/frame × 1–4 frames/min ≈ `36–144 KiB/hour` per active board-peer; in-process writes append directly into the telemetry `Syncer` / `WalDbSyncer` (zero external watcher races, incremental `WalApplyDelta::Append`).
 
-### 3.4 Two-Layer Confirmed Local WAL Pruning
-Producers prune old local telemetry segments using the exact two-layer safety gate already proven in `pi-kit/metrics-daemon`:
-1. **Never prune today's UTC date** (`segment_date < today_utc`), preventing races with active appends or rollover.
-2. **Layer 1 (`SyncConfirmSnapshot`):** `SyncConfirmTracker` confirms at least one peer's `Hello`/`ScopedHello` digest covers the segment's final `seq` and matching `prefix_hash`.
-3. **Layer 2 (`ConsumerCheckpoint`):** `checkpoints/aggregator.json` contains a `CommittedOffset` covering the segment's final `frame_seq` (and `prefix_hash` when present).
-4. **Hard local safety cap (offline valve):** if a collector is permanently unreachable, cap total unpruned local telemetry WAL disk usage per board (default `16 MiB` native, `4 MiB` browser OPFS) by dropping oldest segments first and recording a `pruned_unconfirmed_total` counter.
+### 3.4 Bounded Local WAL Retention & Two-Layer Confirmed Eviction
+Producers retain local `.wal` segments on disk for redundancy up to a configurable local retention cap (default `1 GiB` native via `DEFAULT_LOCAL_WAL_CAP_BYTES`, `64 MiB` browser OPFS via `DEFAULT_WEB_WAL_CAP_BYTES`). When total local WAL bytes exceed `cap_bytes`, segments are evicted oldest-first using explicit local-only eviction (`TreePeer::evict_local_wal` -> `Syncer::forget_wal`, never emitting network `Delete` tombstones or triggering rewrite-back):
+1. **Keep while under cap:** while total retained bytes `<= cap_bytes`, keep closed segments on disk for redundancy and rewind even after confirmation.
+2. **Pass 1 — Confirmed & strictly older than today (`segment_date < today_utc`):** evict oldest segments first that satisfy BOTH:
+   - **Layer 1 (`SyncConfirmSnapshot`):** `SyncConfirmTracker` confirms at least one peer's `Hello`/`ScopedHello` digest covers the segment's final `seq` and matching `prefix_hash`.
+   - **Layer 2 (`ConsumerCheckpoint`):** `checkpoints/aggregator.json` contains a `CommittedOffset` covering the segment's final `frame_seq` (and `byte_offset` when present).
+3. **Pass 2 — Hard-cap fallback (offline valve):** if total local WAL bytes still exceed `cap_bytes` after Pass 1 (e.g., collector unreachable), evict oldest remaining segments (preferring `segment_date < today_utc` and never evicting the active tip) and increment `pruned_unconfirmed_total` for any segment evicted without full Layer 1 + Layer 2 confirmation.
 
 ---
 

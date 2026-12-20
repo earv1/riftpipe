@@ -7,6 +7,18 @@
 //! It's order-independent + idempotent, so two replicas holding the same frame set
 //! produce the identical sequence — convergence for N writers, like the CRDT.
 
+pub mod segments;
+
+pub use segments::{
+    combined_frame_seq, inspect_replica, inspect_wal_bytes, is_segment_confirmed,
+    is_segment_layer1_confirmed, is_segment_layer2_confirmed, is_valid_utc_date,
+    parse_wal_date, parse_wal_segment, plan_wal_retention, utc_date_from_ms,
+    wal_segment_filename, wal_segment_path, wal_telemetry_stats, EvictionReason,
+    ParsedWalSegment, PlannedEviction, RetentionPlan, WalProgress, WalSegmentEntry,
+    WalSegmentInspection, DEFAULT_LOCAL_WAL_CAP_BYTES, DEFAULT_WAL_SEGMENT_MAX_BYTES,
+    DEFAULT_WEB_WAL_CAP_BYTES,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};

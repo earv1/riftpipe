@@ -530,6 +530,20 @@ impl Syncer {
         self.wal_watermark(path, &writer)
     }
 
+    /// Explicitly forget a `.wal` path from local in-memory state WITHOUT emitting
+    /// a `SyncMsg::Delete` or recording any tombstone.
+    ///
+    /// Used by bounded local retention / segment eviction: the segment stays valid on
+    /// peers and collectors while freeing local memory and disk without triggering
+    /// rewrite-back or network deletion.
+    pub fn forget_wal(&mut self, path: &str) -> bool {
+        let removed = self.wals.remove(path).is_some();
+        if removed {
+            self.generation += 1;
+        }
+        removed
+    }
+
     /// Take in a peer's `WalFrames`: valid frames are merged (at most
     /// `WAL_MAX_FRAMES_PER_MSG`); the file is rewritten only when the agreed order changed
     /// (frames still waiting on a dep change nothing visible).

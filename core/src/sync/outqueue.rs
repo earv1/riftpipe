@@ -230,12 +230,22 @@ impl OutQueue {
         self.coalesced
     }
 
-    /// Read-only snapshot of queue depth, byte usage, and cumulative shed/coalesce counters.
+    /// Read-only snapshot of queue depth, byte usage, capacity buildup percentage,
+    /// and cumulative shed/coalesce counters.
     pub fn stats(&self) -> OutQueueStats {
+        let bytes = self.bytes();
+        let max_bytes = self.max_bytes;
+        let buildup_pct = if max_bytes == 0 {
+            0.0
+        } else {
+            (bytes as f64 / max_bytes as f64) * 100.0
+        };
         OutQueueStats {
             len: self.len(),
-            bytes: self.bytes(),
+            bytes,
             bulk_bytes: self.bulk_bytes(),
+            max_bytes,
+            buildup_pct,
             shed_total: self.shed(),
             coalesced_total: self.coalesced(),
         }
