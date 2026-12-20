@@ -1847,6 +1847,13 @@ async fn run_inner(
                                             confirm_dirty = true;
                                         }
                                     }
+                                    if let (Some(author), Some(scoped)) = (ob.author, ob.hello_scoped) {
+                                        let _ = session.handle(MeshInput::PeerScopeObserved {
+                                            peer: author,
+                                            scoped,
+                                            now_ms: now,
+                                        });
+                                    }
                                     if direct {
                                         if let Some(cmp) = ob.hello {
                                             let _ = session.handle(MeshInput::HelloObserved {
@@ -1865,8 +1872,9 @@ async fn run_inner(
                                     }
                                     if let Some(remote_digest) = ob.state_digest {
                                         let local_digest = peer.syncer().sync_digest();
+                                        let digest_peer = ob.author.unwrap_or(from);
                                         let resync_effects = session.handle(MeshInput::PeerStateDigest {
-                                            from,
+                                            from: digest_peer,
                                             remote_digest,
                                             local_digest,
                                             now_ms: now,
@@ -3121,5 +3129,260 @@ mod tests {
                 .any(|(_, _, m)| matches!(m, MeshMsg::AuthComplete { .. })),
             "caught-up server answers AuthCompleteRequest"
         );
+    }
+
+    #[test]
+    fn scoped_peer_hello_does_not_trigger_wal_swarm_storm_claimed_board() {
+        use riftpipe_core::security::epoch::AccessMode;
+        use riftpipe_core::security::identity::DeviceKey;
+        use riftpipe_core::sync::SyncMode;
+
+        let df = dir("scoped-claimed-full");
+        let ds = dir("scoped-claimed-worker");
+
+        // Full peer holds a large (~512 KiB) out-of-scope WAL and a small in-scope WAL.
+        let big_line = "x".repeat(512);
+        let other_wal: String = (0..1024).map(|i| format!("{i}:{big_line}\n")).collect();
+        std::fs::write(df.join("other.wal"), &other_wal).unwrap();
+        std::fs::write(df.join("mine.wal"), "entry-1\nentry-2\n").unwrap();
+
+        let founder_key = || DeviceKey::from_seed(&[31; 32]);
+        let worker_key = || DeviceKey::from_seed(&[32; 32]);
+        let binding = BoardBinding::legacy([7; 32]);
+
+        let mut founder = TreePeer::new();
+        founder.set_identity(founder_key(), true);
+        founder.set_board(binding);
+        let genesis = founder_key().genesis();
+        let access = founder_key().set_access(AccessMode::LinkEditor, 1, [3; 16]);
+        founder.add_trust(genesis.clone());
+        founder.add_trust(access.clone());
+        founder.startup();
+        founder.seed(&df);
+
+        let mut worker = TreePeer::new();
+        worker.set_identity(worker_key(), false);
+        worker.set_board(binding);
+        worker.set_sync_mode(SyncMode::scoped(["mine.wal"], ["mine.wal"]));
+        worker.authorize_and_apply_paced(MeshMsg::Trust(genesis), &ds);
+        worker.authorize_and_apply_paced(MeshMsg::Trust(access), &ds);
+        worker.startup();
+        worker.seed(&ds);
+
+        // Exchange epoch wrap if needed: worker sends ScopedHello.
+        let hello = worker.hello();
+        assert!(matches!(hello, SyncMsg::ScopedHello { .. }));
+        let signed = worker.sign_mesh(hello).expect("worker signs ScopedHello");
+
+        let ob = founder.authorize_and_apply_paced(signed, &df);
+        assert_eq!(ob.hello_scoped, Some(true));
+        assert_eq!(ob.author, Some(worker_key().id()));
+        assert!(
+            ob.bulk.iter().any(|m| matches!(m, SyncMsg::WalFrames { path, .. } if path == "mine.wal")),
+            "founder must reply with in-scope mine.wal"
+        );
+        assert!(
+            !ob.bulk.iter().any(|m| matches!(m, SyncMsg::WalFrames { path, .. } if path == "other.wal")),
+            "founder must not send out-of-scope other.wal"
+        );
+
+        // Deliver the replies to worker so it catches up on mine.wal.
+        for reply in ob.bulk {
+            if let Some(mm) = founder.sign_mesh(reply) {
+                worker.authorize_and_apply_paced(mm, &ds);
+            }
+        }
+        let synced_wal = std::fs::read_to_string(ds.join("mine.wal")).unwrap();
+        assert_eq!(synced_wal, std::fs::read_to_string(df.join("mine.wal")).unwrap());
+        assert!(synced_wal.contains("entry-1") && synced_wal.contains("entry-2"));
+        assert!(!ds.join("other.wal").exists());
+
+        // Second anti-entropy ScopedHello must be consistent and emit zero replies.
+        let hello2 = worker.sign_mesh(worker.hello()).unwrap();
+        let ob2 = founder.authorize_and_apply_paced(hello2, &df);
+        assert!(ob2.bulk.is_empty(), "caught-up scoped peer must receive 0 bulk replies");
+        assert!(ob2.swarm.is_empty(), "caught-up scoped peer must receive 0 swarm replies");
+        assert!(
+            ob2.hello.as_ref().is_some_and(|c| c.consistent()),
+            "founder compare_hello must see caught-up scoped peer as consistent"
+        );
+
+        std::fs::remove_dir_all(&df).ok();
+        std::fs::remove_dir_all(&ds).ok();
+    }
+
+    #[test]
+    fn scoped_peer_relayed_hello_open_board_filters_without_poisoning_relay() {
+        use riftpipe_core::sync::SyncMode;
+
+        let df = dir("scoped-open-full");
+        let ds = dir("scoped-open-worker");
+        let dr = dir("scoped-open-relay");
+
+        std::fs::write(df.join("other.wal"), "big-1\nbig-2\n").unwrap();
+        std::fs::write(df.join("mine.wal"), "small-1\n").unwrap();
+
+        let mut full = TreePeer::new();
+        full.seed(&df);
+
+        let mut scoped = TreePeer::new();
+        scoped.set_sync_mode(SyncMode::scoped(["mine.wal"], ["mine.wal"]));
+        scoped.seed(&ds);
+
+        let mut relay = TreePeer::new();
+        relay.seed(&dr);
+
+        let mut session = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [1; 32],
+                bootstrap: None,
+                seed: 1,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([0; 32]),
+        );
+        let relay_id = [9; 32];
+        let _ = session.handle(MeshInput::NeighborUp {
+            peer: relay_id,
+            neighbors: vec![relay_id],
+            now_ms: 1_000,
+            unix_now_secs: 1,
+        });
+
+        // Relayed ScopedHello arrives on open board (author is None).
+        let ob_scoped = full.authorize_and_apply_paced(MeshMsg::Sync(scoped.hello()), &df);
+        assert_eq!(ob_scoped.author, None);
+        assert_eq!(ob_scoped.hello_scoped, Some(true));
+        // Because ob_scoped.author is None, driver does NOT record PeerScopeObserved for relay_id.
+        assert!(
+            ob_scoped.bulk.iter().any(|m| matches!(m, SyncMsg::WalFrames { path, .. } if path == "mine.wal"))
+        );
+        assert!(
+            !ob_scoped.bulk.iter().any(|m| matches!(m, SyncMsg::WalFrames { path, .. } if path == "other.wal"))
+        );
+
+        // Relay's own unscoped Hello still receives BOTH files.
+        let ob_relay = full.authorize_and_apply_paced(MeshMsg::Sync(relay.hello()), &df);
+        assert_eq!(ob_relay.hello_scoped, Some(false));
+        assert!(
+            ob_relay.bulk.iter().any(|m| matches!(m, SyncMsg::WalFrames { path, .. } if path == "mine.wal"))
+        );
+        assert!(
+            ob_relay.bulk.iter().any(|m| matches!(m, SyncMsg::WalFrames { path, .. } if path == "other.wal"))
+        );
+
+        // Relay's StateDigest is NOT suppressed (relay was never poisoned in PeerScopeTable).
+        let eff = session.handle(MeshInput::PeerStateDigest {
+            from: relay_id,
+            remote_digest: [0xAA; 32],
+            local_digest: full.syncer().sync_digest(),
+            now_ms: 2_000,
+        });
+        assert!(eff.iter().any(|e| matches!(e, MeshEffect::PublishHello { .. })));
+
+        std::fs::remove_dir_all(&df).ok();
+        std::fs::remove_dir_all(&ds).ok();
+        std::fs::remove_dir_all(&dr).ok();
+    }
+
+    #[test]
+    fn scoped_and_full_peers_never_false_trigger_out_of_sync() {
+        use riftpipe_core::sync::SyncMode;
+
+        let df = dir("scoped-oos-full");
+        let ds = dir("scoped-oos-worker");
+        std::fs::write(df.join("other.wal"), "a\nb\n").unwrap();
+        std::fs::write(df.join("mine.wal"), "c\n").unwrap();
+
+        let mut full = TreePeer::new();
+        full.seed(&df);
+
+        let mut scoped = TreePeer::new();
+        scoped.set_sync_mode(SyncMode::scoped(["mine.wal"], ["mine.wal"]));
+        scoped.seed(&ds);
+
+        let mut full_session = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [1; 32],
+                bootstrap: None,
+                seed: 1,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([0; 32]),
+        );
+        full_session.set_sync_mode(full.sync_mode().clone());
+
+        let mut scoped_session = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [2; 32],
+                bootstrap: None,
+                seed: 2,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([0; 32]),
+        );
+        scoped_session.set_sync_mode(scoped.sync_mode().clone());
+
+        let _ = full_session.handle(MeshInput::NeighborUp {
+            peer: [2; 32],
+            neighbors: vec![[2; 32]],
+            now_ms: 1_000,
+            unix_now_secs: 1,
+        });
+        let _ = scoped_session.handle(MeshInput::NeighborUp {
+            peer: [1; 32],
+            neighbors: vec![[1; 32]],
+            now_ms: 1_000,
+            unix_now_secs: 1,
+        });
+
+        // Full peer observes that peer [2; 32] is scoped (e.g. from signed ScopedHello).
+        let _ = full_session.handle(MeshInput::PeerScopeObserved {
+            peer: [2; 32],
+            scoped: true,
+            now_ms: 1_100,
+        });
+
+        // Run repeated digest ticks and cross-deliveries: neither side triggers resync/full-resend.
+        for step in 1..=6u64 {
+            let now = step * 35_000;
+            let s_tick = scoped_session.handle(MeshInput::AeTick {
+                now_ms: now,
+                generation: 0,
+                neighbors: vec![[1; 32]],
+                external_shed: Some(0),
+            });
+            assert!(
+                !s_tick.iter().any(|e| matches!(e, MeshEffect::SendStateDigest)),
+                "scoped peer must never emit StateDigest"
+            );
+
+            // Even if full peer emits StateDigest to scoped peer, scoped peer ignores it.
+            let s_rx = scoped_session.handle(MeshInput::PeerStateDigest {
+                from: [1; 32],
+                remote_digest: full.syncer().sync_digest(),
+                local_digest: scoped.syncer().sync_digest(),
+                now_ms: now + 100,
+            });
+            assert!(s_rx.is_empty(), "scoped peer must ignore full peer's StateDigest");
+
+            // Even if a stale digest arrived from the known scoped peer, full peer ignores it.
+            let f_rx = full_session.handle(MeshInput::PeerStateDigest {
+                from: [2; 32],
+                remote_digest: scoped.syncer().sync_digest(),
+                local_digest: full.syncer().sync_digest(),
+                now_ms: now + 200,
+            });
+            assert!(f_rx.is_empty(), "full peer must ignore known scoped peer's StateDigest");
+        }
+
+        std::fs::remove_dir_all(&df).ok();
+        std::fs::remove_dir_all(&ds).ok();
     }
 }

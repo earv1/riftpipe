@@ -404,7 +404,7 @@ impl MeshText {
     }
 
     fn receive(&self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool, notify: &mut Vec<Delivery>) {
-        let is_hello = matches!(msg, SyncMsg::Hello { .. });
+        let is_hello = matches!(msg, SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. });
         let applied = self
             .sy
             .borrow_mut()

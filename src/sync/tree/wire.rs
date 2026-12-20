@@ -24,7 +24,12 @@ impl TreePeer {
             return Outbound::default();
         }
         let view_only = self.view_only();
-        let is_hello = matches!(inner, SyncMsg::Hello { .. });
+        let hello_scoped = match &inner {
+            SyncMsg::Hello { .. } => Some(false),
+            SyncMsg::ScopedHello { .. } => Some(true),
+            _ => None,
+        };
+        let is_hello = hello_scoped.is_some();
         let hello = self.syncer.compare_hello_in_mode(&inner, &self.mode).and_then(|c| c.from_reader(view_only));
         let replies = match &inner {
             SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
@@ -35,7 +40,7 @@ impl TreePeer {
                 .into_iter()
                 .filter_map(|r| self.publishable_outbound(r))
                 .collect();
-            return Outbound { bulk, hello, hello_msg: None, author, ..Outbound::default() };
+            return Outbound { bulk, hello, hello_msg: None, hello_scoped, author, ..Outbound::default() };
         }
         let (swarm_keys, swarm) = replies
             .into_iter()
@@ -45,7 +50,7 @@ impl TreePeer {
             })
             .unzip();
         // Never trust an unauthorized/revoked LinkViewer's Hello for Layer 1 sync confirmation.
-        Outbound { swarm, swarm_keys, hello, hello_msg: None, author, ..Outbound::default() }
+        Outbound { swarm, swarm_keys, hello, hello_msg: None, hello_scoped, author, ..Outbound::default() }
     }
 
     /// Apply + persist one admitted content message; replies wrapped for the wire.
@@ -59,12 +64,24 @@ impl TreePeer {
             }
             _ => {}
         }
-        let is_hello = matches!(inner, SyncMsg::Hello { .. });
+        let hello_scoped = match &inner {
+            SyncMsg::Hello { .. } => Some(false),
+            SyncMsg::ScopedHello { .. } => Some(true),
+            _ => None,
+        };
+        let is_hello = hello_scoped.is_some();
         let hello_msg = match &inner {
             SyncMsg::Hello { versions, lww_versions } => self.publishable(SyncMsg::Hello {
                 versions: versions.clone(),
                 lww_versions: lww_versions.clone(),
             }),
+            SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
+                self.publishable(SyncMsg::ScopedHello {
+                    inbound: inbound.clone(),
+                    versions: versions.clone(),
+                    lww_versions: lww_versions.clone(),
+                })
+            }
             _ => None,
         };
         let hello = hello_msg
@@ -76,7 +93,7 @@ impl TreePeer {
                 .into_iter()
                 .filter_map(|r| self.publishable_outbound(r))
                 .collect();
-            return Outbound { bulk, hello, hello_msg, ..Outbound::default() };
+            return Outbound { bulk, hello, hello_msg, hello_scoped, ..Outbound::default() };
         }
         let (swarm_keys, swarm) = replies
             .into_iter()
@@ -85,7 +102,7 @@ impl TreePeer {
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
-        Outbound { swarm, swarm_keys, hello, hello_msg, ..Outbound::default() }
+        Outbound { swarm, swarm_keys, hello, hello_msg, hello_scoped, ..Outbound::default() }
     }
 
     /// Execute pure [`AuthEffects`] produced by [`AuthSession`]: emit notices,
@@ -121,6 +138,9 @@ impl TreePeer {
                 if ob.hello_msg.is_some() {
                     out.hello_msg = ob.hello_msg;
                 }
+                if ob.hello_scoped.is_some() {
+                    out.hello_scoped = ob.hello_scoped;
+                }
                 if ob.state_digest.is_some() {
                     out.state_digest = ob.state_digest;
                 }
@@ -137,6 +157,9 @@ impl TreePeer {
                 }
                 if ob.hello_msg.is_some() {
                     out.hello_msg = ob.hello_msg;
+                }
+                if ob.hello_scoped.is_some() {
+                    out.hello_scoped = ob.hello_scoped;
                 }
                 if ob.state_digest.is_some() {
                     out.state_digest = ob.state_digest;
@@ -226,7 +249,7 @@ impl TreePeer {
     /// one-sided reconnect becomes bidirectional (the peer replies with
     /// exactly what we lack).
     pub(crate) fn hello(&self) -> SyncMsg {
-        self.publishable(self.syncer.hello()).expect("filtering Hello keeps the envelope")
+        self.publishable(self.syncer.hello_for_mode(&self.mode)).expect("filtering Hello keeps the envelope")
     }
 }
 

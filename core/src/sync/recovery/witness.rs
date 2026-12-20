@@ -507,10 +507,15 @@ pub fn checked_publication(msg: SyncMsg, blocked: &BTreeSet<String>) -> Option<S
 
 /// Whether a `Hello` inventory names any path in `paths`.
 pub fn hello_names_any(hello: &SyncMsg, paths: &BTreeSet<String>) -> bool {
-    let SyncMsg::Hello {
+    let (SyncMsg::Hello {
         versions,
         lww_versions,
-    } = hello
+    }
+    | SyncMsg::ScopedHello {
+        versions,
+        lww_versions,
+        ..
+    }) = hello
     else {
         return false;
     };

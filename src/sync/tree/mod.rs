@@ -81,6 +81,9 @@ pub(crate) struct Outbound {
     /// Filtered `SyncMsg::Hello` digest observed on receive, for Layer 1 per-peer sync
     /// confirmation when delivered directly from a neighbor.
     pub(crate) hello_msg: Option<SyncMsg>,
+    /// Whether an applied Hello was a `SyncMsg::ScopedHello` (`Some(true)`) or plain
+    /// `SyncMsg::Hello` (`Some(false)`).
+    pub(crate) hello_scoped: Option<bool>,
     /// Verified author of an admitted `SignedSync` (or `Sealed(SignedSync)`).
     pub(crate) author: Option<DeviceId>,
     /// Remote peer's `SyncMsg::StateDigest` observed on receive.
