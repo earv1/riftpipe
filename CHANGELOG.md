@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-20
+
+### Added
+- Native filesystem event-log store (`riftpipe::sync::events`, gated behind the `events` Cargo feature, enabled in `default` and `tree`) built on `riftpipe_core::sync::events`: `install_id`, `device_id_for`, `with_file_lock`, `append_event` (16 KiB rotation + exclusive segments), and `read_events` (`tk_39e8c209`).
+- Cargo feature gates (`mesh`, `tree`, `events`, `dht`, `webrtc`, `http-server`, `ws`, `server`, `manifest`) so slim headless library consumers can build with `--no-default-features --features mesh,tree` or `--features events` (`tk_aff00cdd`).
+- First-class read-only / sink sync mode with optional outbound path allow-list (`tk_9465ddb7`).
+- Layer 1 `Hello` sync confirmation (`sync_confirmed`) and Layer 2 consumer checkpoints (`tk_bfb2b670`).
+- Optional scoped / upstream-only peer sync mode for hub-and-spoke deployments (`tk_917813ae`).
+
 ## [0.1.18] - 2026-12-18
 
 ### Added
