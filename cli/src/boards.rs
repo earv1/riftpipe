@@ -940,7 +940,7 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
     s
 }
 
-fn resolve_board_binding(
+pub(crate) fn resolve_board_binding(
     entry: &BoardEntry,
 ) -> Result<riftpipe_core::security::identity::BoardBinding, String> {
     use riftpipe_core::security::identity::BoardBinding;

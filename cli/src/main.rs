@@ -1348,12 +1348,10 @@ fn spawn_board_telemetry(
     Option<tokio::sync::oneshot::Sender<()>>,
     Option<tokio::task::JoinHandle<()>>,
 ) {
-    use riftpipe::boards::list::Role;
     use riftpipe::sync::mesh;
     use riftpipe::sync::telemetry_producer::{
         load_telemetry_ticket, TelemetryProducer, TelemetryProducerConfig, TelemetryStopReason,
     };
-    use riftpipe_core::security::identity::BoardBinding;
 
     let telemetry_ticket = match load_telemetry_ticket(&entry.dir) {
         Ok(Some(t)) => t,
@@ -1373,24 +1371,11 @@ fn spawn_board_telemetry(
         }
     };
 
-    let board_binding = match entry.role {
-        Role::Host => match mesh::load_or_create_host(&entry.dir, false) {
-            Ok(host) => BoardBinding::from_secret(&host.board),
-            Err(e) => {
-                eprintln!("[telemetry] {}: could not load host board key: {e}", entry.slug);
-                return (None, None, None);
-            }
-        },
-        Role::Join => {
-            let link = entry.link.as_deref().unwrap_or("");
-            let raw = link.rsplit('#').next().unwrap_or(link);
-            match mesh::decode_ticket(raw) {
-                Some(decoded) => BoardBinding::from_secret(&decoded.board),
-                None => {
-                    eprintln!("[telemetry] {}: could not decode main board ticket", entry.slug);
-                    return (None, None, None);
-                }
-            }
+    let board_binding = match boards::resolve_board_binding(entry) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[telemetry] {}: {e}", entry.slug);
+            return (None, None, None);
         }
     };
 
