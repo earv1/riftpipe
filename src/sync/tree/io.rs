@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use riftpipe_core::sync::recovery::valid_text_path;
@@ -11,7 +13,7 @@ use crate::sync::recovery;
 use super::fs_watch::{
     escapes, hidden, load_records, now_ms, prune_empty_dirs, record_path, rel_of, scan_files,
 };
-use super::TreePeer;
+use super::{TreePeer, WalFileState};
 
 impl TreePeer {
     /// The push decision for one local file, shared by every driver (link +
@@ -57,10 +59,11 @@ impl TreePeer {
         self.failed_removes.remove(&rel);
         if is_wal_path(&rel) {
             if self.failed_writes.contains(&rel) {
-                return self.write_wal_merged(dir, rel).into_iter().collect();
+                return self.write_wal_merged(dir, rel, None).into_iter().collect();
             }
             let Ok(text) = String::from_utf8(bytes) else {
                 eprintln!("[tree] {rel}: a .wal log must be UTF-8 lines — ignored");
+                self.wal_state.remove(&rel);
                 self.seen.insert(rel, hash);
                 return Vec::new();
             };
@@ -79,8 +82,10 @@ impl TreePeer {
                 );
             }
             if obs.rewrite {
-                self.write_wal_file(dir, &rel, obs.text);
+                self.write_wal_file(dir, &rel, obs.text.as_bytes());
             } else {
+                let meta = std::fs::metadata(path).ok();
+                self.wal_state.insert(rel.clone(), WalFileState::from_bytes(text.as_bytes(), meta.as_ref()));
                 self.seen.insert(rel.clone(), hash);
             }
             self.save_record(dir, &rel); // durable() is None for .wal: drops any pre-v7 record
@@ -222,10 +227,15 @@ impl TreePeer {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
                 if is_wal_path(&path) {
-                    replies.extend(self.write_wal_merged(dir, path));
+                    replies.extend(self.write_wal_merged(dir, path, Some(bytes)));
                 } else {
                     self.write_merged(dir, path, bytes); // saves the record only on success
                 }
+            }
+            Some(Change::WalAppend { path, bytes }) if !escapes(&path) && !hidden(&path) => {
+                self.failed_removes.remove(&path);
+                saved_by_change = Some(path.clone());
+                replies.extend(self.append_wal_in_place(dir, path, &bytes));
             }
             Some(Change::Remove { path }) if !escapes(&path) && !hidden(&path) => {
                 saved_by_change = Some(path.clone());
@@ -266,7 +276,7 @@ impl TreePeer {
 
     fn retry_current_write(&mut self, dir: &Path, path: String) -> Vec<SyncMsg> {
         if is_wal_path(&path) {
-            return self.write_wal_merged(dir, path).into_iter().collect();
+            return self.write_wal_merged(dir, path, None).into_iter().collect();
         }
         let mut replies = Vec::new();
         if (is_record_path(&path) || riftpipe_core::sync::is_image_path(&path)) && self.mode.allows_outbound_path(&path) {
@@ -308,25 +318,29 @@ impl TreePeer {
         }
     }
 
-    /// Write a `.wal` log's full text: tmp + rename so an appender or reader never sees a
-    /// half-written log; the dot-named tmp never syncs. On failure the text waits in
+    /// Write a `.wal` log's full bytes: tmp + rename so an appender or reader never sees a
+    /// half-written log; the dot-named tmp never syncs. On failure the path waits in
     /// `failed_writes` for a retry (`write_wal_merged`).
-    fn write_wal_file(&mut self, dir: &Path, rel: &str, text: String) -> bool {
+    fn write_wal_file(&mut self, dir: &Path, rel: &str, bytes: &[u8]) -> bool {
         let full = dir.join(rel);
         if let Some(parent) = full.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = full.with_file_name(format!(".{name}.riftpipe-tmp"));
-        match std::fs::write(&tmp, text.as_bytes()).and_then(|_| std::fs::rename(&tmp, &full)) {
+        match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &full)) {
             Ok(()) => {
-                self.seen.insert(rel.to_string(), *blake3::hash(text.as_bytes()).as_bytes());
+                let meta = std::fs::metadata(&full).ok();
+                let state = WalFileState::from_bytes(bytes, meta.as_ref());
+                self.seen.insert(rel.to_string(), state.hash());
+                self.wal_state.insert(rel.to_string(), state);
                 self.failed_writes.remove(rel);
                 true
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 eprintln!("[sync] writing {rel} failed: {e} — retrying on the next message");
+                self.wal_state.remove(rel);
                 self.failed_writes.insert(rel.to_string());
                 false
             }
@@ -336,23 +350,53 @@ impl TreePeer {
     /// Rewrite `path`'s `.wal` file from the syncer's frames, first observing the file as it
     /// is now so raw lines appended but not yet reported are framed (and returned to send)
     /// rather than overwritten. Prints `SYNCED:{path}` on success.
-    fn write_wal_merged(&mut self, dir: &Path, path: String) -> Option<SyncMsg> {
-        let (msg, text) = if self.mode.allows_outbound_path(&path) {
+    ///
+    /// When `!self.mode.allows_outbound_path(&path)` and `precomputed` is `Some(bytes)`, uses
+    /// `bytes` directly without re-running `syncer.wal_canonical_bytes(&path)`.
+    fn write_wal_merged(&mut self, dir: &Path, path: String, precomputed: Option<Vec<u8>>) -> Option<SyncMsg> {
+        let (msg, bytes) = if self.mode.allows_outbound_path(&path) {
             let current = std::fs::read(dir.join(&path)).ok().and_then(|b| String::from_utf8(b).ok());
             match current {
                 Some(text) => {
                     let obs = self.syncer.wal_observe(&path, &text);
-                    (obs.msg, obs.text)
+                    (obs.msg, obs.text.into_bytes())
                 }
-                None => (None, self.syncer.wal_text(&path).unwrap_or_default()),
+                None => (
+                    None,
+                    precomputed.unwrap_or_else(|| self.syncer.wal_canonical_bytes(&path).unwrap_or_default()),
+                ),
             }
         } else {
-            (None, self.syncer.wal_text(&path).unwrap_or_default())
+            (
+                None,
+                precomputed.unwrap_or_else(|| self.syncer.wal_canonical_bytes(&path).unwrap_or_default()),
+            )
         };
-        if self.write_wal_file(dir, &path, text) {
+        if self.write_wal_file(dir, &path, &bytes) {
             println!("SYNCED:{path}");
         }
         msg
+    }
+
+    /// Append pure-tail `.wal` bytes directly to the open file descriptor when on-disk metadata
+    /// (`len`, `mtime`, unix `ino`, and trailing `\n`) matches our last synced state. Updates the
+    /// incremental `blake3` hasher in O(delta). Falls back to [`write_wal_merged`](Self::write_wal_merged)
+    /// on any mismatch, missing file, external local write, or partial write error.
+    fn append_wal_in_place(&mut self, dir: &Path, path: String, append_bytes: &[u8]) -> Option<SyncMsg> {
+        if append_bytes.is_empty() {
+            return None;
+        }
+        if !self.failed_writes.contains(&path) {
+            if let Some(state) = self.wal_state.get_mut(&path) {
+                if let Ok(new_hash) = try_append_wal(&dir.join(&path), state, append_bytes) {
+                    self.seen.insert(path.clone(), new_hash);
+                    println!("SYNCED:{path}");
+                    return None;
+                }
+            }
+        }
+        self.wal_state.remove(&path);
+        self.write_wal_merged(dir, path, None)
     }
 
     /// A remote `Remove`: if the file on disk differs from what we last synced, it holds an
@@ -382,6 +426,7 @@ impl TreePeer {
         match std::fs::remove_file(&full) {
             Ok(()) => {
                 self.seen.remove(&path);
+                self.wal_state.remove(&path);
                 prune_empty_dirs(&full, dir);
                 println!("DELETED:{path}");
                 self.save_record(dir, &path);
@@ -389,6 +434,7 @@ impl TreePeer {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.seen.remove(&path);
+                self.wal_state.remove(&path);
                 self.save_record(dir, &path);
                 true
             }
@@ -535,14 +581,16 @@ impl TreePeer {
             }
             if is_wal_path(&rel) {
                 self.seen.remove(&rel);
-                if let Some(t) = self.syncer.wal_text(&rel) {
-                    if self.write_wal_file(dir, &rel, t) {
+                self.wal_state.remove(&rel);
+                if let Some(bytes) = self.syncer.wal_canonical_bytes(&rel) {
+                    if self.write_wal_file(dir, &rel, &bytes) {
                         eprintln!("[tree] {rel}: a .wal log is append-only — rewrote it from the synced frames");
                     }
                 }
                 continue;
             }
             self.seen.remove(&rel);
+            self.wal_state.remove(&rel);
             self.failed_writes.remove(&rel);
             if let Some(m) = self.syncer.local_delete(&rel) {
                 self.save_record(dir, &rel);
@@ -612,9 +660,12 @@ impl TreePeer {
                 if self.mode.allows_outbound_path(&rel) {
                     let _ = self.local_changes_for_rel(&p, dir, rel);
                 } else if let Ok(bytes) = std::fs::read(&p) {
-                    let hash = *blake3::hash(&bytes).as_bytes();
+                    let meta = std::fs::metadata(&p).ok();
+                    let state = WalFileState::from_bytes(&bytes, meta.as_ref());
+                    let hash = state.hash();
                     if let Ok(text) = String::from_utf8(bytes) {
                         self.syncer.wal_seed_frames(&rel, &text);
+                        self.wal_state.insert(rel.clone(), state);
                     }
                     self.seen.insert(rel, hash);
                 }
@@ -703,4 +754,50 @@ impl TreePeer {
         }
         self.parked_reported = now;
     }
+}
+
+/// Attempt an in-place tail append on an existing `.wal` file, verifying fd metadata
+/// (`len`, `mtime`, unix `ino`), trailing newline, and exact seek position before writing.
+/// Rolls back partial writes via `set_len` on error.
+fn try_append_wal(full_path: &Path, state: &mut WalFileState, append_bytes: &[u8]) -> Result<[u8; 32], ()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(full_path).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    if meta.len() != state.len {
+        return Err(());
+    }
+    if state.mtime.is_none() || meta.modified().ok() != state.mtime {
+        return Err(());
+    }
+    #[cfg(unix)]
+    if state.ino != Some(std::os::unix::fs::MetadataExt::ino(&meta)) {
+        return Err(());
+    }
+    if state.len > 0 {
+        file.seek(SeekFrom::Start(state.len - 1)).map_err(|_| ())?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last).map_err(|_| ())?;
+        if last[0] != b'\n' {
+            return Err(());
+        }
+    }
+    let end = file.seek(SeekFrom::End(0)).map_err(|_| ())?;
+    if end != state.len {
+        return Err(());
+    }
+    if file.write_all(append_bytes).and_then(|()| file.flush()).is_err() {
+        let _ = file.set_len(state.len);
+        return Err(());
+    }
+    let new_meta = file.metadata().map_err(|_| ())?;
+    if new_meta.len() != state.len + append_bytes.len() as u64 {
+        return Err(());
+    }
+    state.hasher.update(append_bytes);
+    state.len = new_meta.len();
+    state.mtime = new_meta.modified().ok();
+    #[cfg(unix)]
+    {
+        state.ino = Some(std::os::unix::fs::MetadataExt::ino(&new_meta));
+    }
+    Ok(state.hash())
 }

@@ -116,6 +116,29 @@ fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], text_installed: 
                 // mesh driver, is written AFTER this file — see `opfs::queue_merged_file`.
                 crate::storage::opfs::queue_merged_file(board, path, bytes, after);
             }
+            Change::WalAppend { path, bytes } => {
+                let p = path.clone();
+                let after = move || {
+                    crate::storage::events::log_merge(&p);
+                    dispatch_file_changed(&p);
+                    let _ = cb.call0(&JsValue::NULL);
+                };
+                let q = path.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let full = observe_wal_live(board, &q, "")
+                        .map(|(_, out)| out.into_bytes())
+                        .unwrap_or(bytes);
+                    let q2 = q.clone();
+                    land_wal_merge(
+                        board,
+                        path,
+                        full,
+                        move |t| observe_wal_live(board, &q2, t).map(|(_, out)| out),
+                        after,
+                    )
+                    .await;
+                });
+            }
             Change::Remove { path } => {
                 let p = path.clone();
                 let after = move || {

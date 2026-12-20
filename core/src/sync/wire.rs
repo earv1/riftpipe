@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::file_types::record::Field;
 
+use super::mode::WirePathFilter;
+
 /// The riftpipe wire-protocol version, announced to peers so a mismatch can
 /// be SURFACED (a warning in the app / on stderr) instead of silently
 /// degrading. Bump on any protocol change worth telling users about.
@@ -151,6 +153,15 @@ pub enum SyncMsg {
     /// Request a paced full-state resend after a confirmed out-of-sync digest mismatch or manual
     /// resync. APPENDED (wire index 13, v10): older peers fail to decode it and skip it.
     ResyncRequest,
+    /// Sent instead of `Hello` by peers whose [`super::SyncMode`] restricts inbound paths.
+    /// Carries `inbound` atomically with the inventory so both direct and relayed receivers
+    /// filter replies without ordering races or relay-ID confusion.
+    /// APPENDED (wire index 14): older peers fail to decode it and skip it.
+    ScopedHello {
+        inbound: WirePathFilter,
+        versions: Vec<(String, Vv)>,
+        lww_versions: Vec<(String, u64)>,
+    },
 }
 
 impl SyncMsg {
@@ -158,13 +169,15 @@ impl SyncMsg {
     /// Anyone-with-link Viewer board a non-member may send these — answered via
     /// [`super::Syncer::receive_untrusted_read`] — but nothing else it sends is applied.
     pub fn is_read_request(&self) -> bool {
-        matches!(self, SyncMsg::Hello { .. } | SyncMsg::Resync { .. })
+        matches!(self, SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. } | SyncMsg::Resync { .. })
     }
 
     /// Final publication filter, including the inventory of a Hello. Use it before signing
     /// or enqueueing, for both unsolicited messages and direct/read-only replies.
     pub fn without_blocked_paths(mut self, mut blocked: impl FnMut(&str) -> bool) -> Option<Self> {
-        if let Self::Hello { versions, lww_versions } = &mut self {
+        if let Self::Hello { versions, lww_versions }
+            | Self::ScopedHello { versions, lww_versions, .. } = &mut self
+        {
             versions.retain(|(path, _)| !blocked(path));
             lww_versions.retain(|(path, _)| !blocked(path));
         } else if self.path().is_some_and(&mut blocked) {
@@ -181,6 +194,7 @@ impl SyncMsg {
             | Self::Delete { path, .. } | Self::Restore { path, .. } | Self::WalFrames { path, .. }
             | Self::Record { path, .. } => Some(path),
             Self::Hello { .. }
+            | Self::ScopedHello { .. }
             | Self::Version { .. }
             | Self::StateDigest { .. }
             | Self::ResyncRequest => None,

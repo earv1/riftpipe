@@ -81,6 +81,9 @@ pub(crate) struct Outbound {
     /// Filtered `SyncMsg::Hello` digest observed on receive, for Layer 1 per-peer sync
     /// confirmation when delivered directly from a neighbor.
     pub(crate) hello_msg: Option<SyncMsg>,
+    /// Whether an applied Hello was a `SyncMsg::ScopedHello` (`Some(true)`) or plain
+    /// `SyncMsg::Hello` (`Some(false)`).
+    pub(crate) hello_scoped: Option<bool>,
     /// Verified author of an admitted `SignedSync` (or `Sealed(SignedSync)`).
     pub(crate) author: Option<DeviceId>,
     /// Remote peer's `SyncMsg::StateDigest` observed on receive.
@@ -179,6 +182,43 @@ pub struct TreePeer {
     mode: SyncMode,
     /// Per-peer `Hello` digest tracker for Layer 1 sync confirmation.
     confirm: SyncConfirmTracker,
+    /// Per-`.wal` incremental on-disk state for safe append-in-place writes.
+    wal_state: HashMap<String, WalFileState>,
+}
+
+/// Incremental on-disk state for a synced `.wal` file.
+///
+/// Tracks an incremental `blake3::Hasher` plus file metadata (`len`, `mtime`,
+/// and unix `ino`) so pure tail appends can write directly to the open file
+/// descriptor and compute the new full-file hash in O(delta) without re-reading
+/// or rewriting the entire `.wal`.
+#[derive(Clone)]
+pub(crate) struct WalFileState {
+    pub(super) hasher: blake3::Hasher,
+    pub(super) len: u64,
+    pub(super) mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    pub(super) ino: Option<u64>,
+}
+
+impl WalFileState {
+    pub(crate) fn from_bytes(bytes: &[u8], meta: Option<&std::fs::Metadata>) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(bytes);
+        #[cfg(unix)]
+        let ino = meta.map(std::os::unix::fs::MetadataExt::ino);
+        Self {
+            hasher,
+            len: bytes.len() as u64,
+            mtime: meta.and_then(|m| m.modified().ok()),
+            #[cfg(unix)]
+            ino,
+        }
+    }
+
+    pub(crate) fn hash(&self) -> [u8; 32] {
+        *self.hasher.finalize().as_bytes()
+    }
 }
 
 impl TreePeer {
@@ -218,6 +258,7 @@ impl TreePeer {
             text: TextRecovery::default(),
             mode: SyncMode::ReadWrite,
             confirm: SyncConfirmTracker::new(),
+            wal_state: HashMap::new(),
         }
     }
 

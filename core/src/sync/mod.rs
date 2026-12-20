@@ -38,7 +38,10 @@ mod tests;
 pub(crate) use paths::deletable_path;
 pub use checkpoint::{CommittedOffset, ConsumerCheckpoint, CHECKPOINT_VERSION};
 pub use confirm::{PathConfirm, PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker};
-pub use mode::{OutboundAllowList, PathAllowList, SyncMode};
+pub use mode::{
+    InboundFilter, OutboundAllowList, PathAllowList, SyncMode, WirePathFilter,
+    WIRE_FILTER_MAX_PATH_LEN, WIRE_FILTER_MAX_RULES,
+};
 pub use paths::{
     fingerprint, is_image_path, is_record_path, is_text_path, is_wal_path, record_name,
     DurableKind, DurablePath, Restored,

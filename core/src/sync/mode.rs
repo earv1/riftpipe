@@ -4,7 +4,14 @@
 //! policy controlling which outbound [`SyncMsg`]s may leave this peer and which paths count as
 //! `we_ahead` during anti-entropy comparison.
 
+use serde::{Deserialize, Serialize};
+
 use super::wire::SyncMsg;
+
+/// Maximum total rules (`exact.len() + prefixes.len()`) accepted in a wire [`WirePathFilter`].
+pub const WIRE_FILTER_MAX_RULES: usize = 256;
+/// Maximum byte length of any single path pattern in a wire [`WirePathFilter`].
+pub const WIRE_FILTER_MAX_PATH_LEN: usize = 512;
 
 /// One normalized allow-list entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +156,112 @@ impl OutboundAllowList {
     pub fn patterns(&self) -> Vec<&str> {
         self.rules.iter().map(AllowRule::as_str).collect()
     }
+
+    /// Encode this allow-list as a wire-serializable [`WirePathFilter`].
+    pub fn to_wire_filter(&self) -> WirePathFilter {
+        if self.rules.is_empty() {
+            return WirePathFilter::None;
+        }
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        for rule in &self.rules {
+            match rule {
+                AllowRule::Exact(p) => exact.push(p.clone()),
+                AllowRule::DirPrefix(p) => prefixes.push(p.clone()),
+            }
+        }
+        WirePathFilter::Allow { exact, prefixes }
+    }
+}
+
+/// Bounded wire representation of a peer's inbound path filter, carried inside
+/// [`SyncMsg::ScopedHello`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WirePathFilter {
+    /// Peer accepts all inbound paths (unscoped).
+    All,
+    /// Peer accepts zero inbound paths (upstream-only).
+    None,
+    /// Peer accepts only exact paths and/or directory prefixes (ending with `'/'`).
+    Allow {
+        exact: Vec<String>,
+        prefixes: Vec<String>,
+    },
+}
+
+/// Validated inbound path filter decoded from a [`SyncMsg::Hello`] or [`SyncMsg::ScopedHello`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundFilter {
+    /// All inbound paths are accepted.
+    All,
+    /// Only paths matching this allow-list are accepted.
+    Allow(PathAllowList),
+}
+
+impl InboundFilter {
+    /// Whether `path` is accepted by this inbound filter.
+    pub fn allows(&self, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Allow(list) => list.allows(path),
+        }
+    }
+}
+
+impl WirePathFilter {
+    /// Validate bounds and normalize into an [`InboundFilter`].
+    ///
+    /// Returns `None` if the filter exceeds [`WIRE_FILTER_MAX_RULES`], contains an empty /
+    /// oversized / NUL-containing / traversal pattern, or puts a directory prefix in `exact`
+    /// (or vice versa).
+    pub fn into_inbound_filter(self) -> Option<InboundFilter> {
+        match self {
+            Self::All => Some(InboundFilter::All),
+            Self::None => Some(InboundFilter::Allow(PathAllowList::empty())),
+            Self::Allow { exact, prefixes } => {
+                if exact.len().saturating_add(prefixes.len()) > WIRE_FILTER_MAX_RULES {
+                    return None;
+                }
+                let mut rules = Vec::with_capacity(exact.len() + prefixes.len());
+                for raw in exact {
+                    if raw.is_empty() || raw.len() > WIRE_FILTER_MAX_PATH_LEN || raw.contains('\0')
+                    {
+                        return None;
+                    }
+                    let Some(rule @ AllowRule::Exact(_)) = normalize_rule(&raw) else {
+                        return None;
+                    };
+                    if !rules.contains(&rule) {
+                        rules.push(rule);
+                    }
+                }
+                for raw in prefixes {
+                    if raw.is_empty() || raw.len() > WIRE_FILTER_MAX_PATH_LEN || raw.contains('\0')
+                    {
+                        return None;
+                    }
+                    let Some(rule @ AllowRule::DirPrefix(_)) = normalize_rule(&raw) else {
+                        return None;
+                    };
+                    if !rules.contains(&rule) {
+                        rules.push(rule);
+                    }
+                }
+                Some(InboundFilter::Allow(PathAllowList { rules }))
+            }
+        }
+    }
+
+    /// Approximate serialized byte footprint for pacing estimates.
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::All | Self::None => 4,
+            Self::Allow { exact, prefixes } => {
+                16 + exact.iter().map(|s| s.len() + 4).sum::<usize>()
+                    + prefixes.iter().map(|s| s.len() + 4).sum::<usize>()
+            }
+        }
+    }
 }
 
 /// Normalized relative-path allow-list used by [`SyncMode::Sink`] and [`SyncMode::Scoped`].
@@ -273,6 +386,11 @@ impl SyncMode {
         }
     }
 
+    /// True when this mode accepts all inbound paths (`ReadWrite` or `Sink`).
+    pub fn allows_all_inbound(&self) -> bool {
+        self.inbound_allow_list().is_none()
+    }
+
     /// Whether inbound data mutations/deletes for `path` are accepted in this mode.
     pub fn allows_inbound_path(&self, path: &str) -> bool {
         match self {
@@ -301,6 +419,7 @@ impl SyncMode {
         }
         match &msg {
             SyncMsg::Hello { .. }
+            | SyncMsg::ScopedHello { .. }
             | SyncMsg::Resync { .. }
             | SyncMsg::Version { .. }
             | SyncMsg::StateDigest { .. }
@@ -329,6 +448,7 @@ impl SyncMode {
         }
         match &msg {
             SyncMsg::Hello { .. }
+            | SyncMsg::ScopedHello { .. }
             | SyncMsg::Resync { .. }
             | SyncMsg::Version { .. }
             | SyncMsg::StateDigest { .. }

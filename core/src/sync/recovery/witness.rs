@@ -471,7 +471,7 @@ pub enum PublicationCheckScope<'a> {
 /// publication gate.
 pub fn publication_check_scope(msg: &SyncMsg) -> PublicationCheckScope<'_> {
     match msg {
-        SyncMsg::Hello { .. } => PublicationCheckScope::AllCachedText,
+        SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. } => PublicationCheckScope::AllCachedText,
         SyncMsg::Resync { path } if is_text_path(path) => PublicationCheckScope::SinglePath(path),
         _ => PublicationCheckScope::BlockedOnly,
     }
@@ -507,10 +507,15 @@ pub fn checked_publication(msg: SyncMsg, blocked: &BTreeSet<String>) -> Option<S
 
 /// Whether a `Hello` inventory names any path in `paths`.
 pub fn hello_names_any(hello: &SyncMsg, paths: &BTreeSet<String>) -> bool {
-    let SyncMsg::Hello {
+    let (SyncMsg::Hello {
         versions,
         lww_versions,
-    } = hello
+    }
+    | SyncMsg::ScopedHello {
+        versions,
+        lww_versions,
+        ..
+    }) = hello
     else {
         return false;
     };

@@ -317,7 +317,9 @@ impl SyncConfirmTracker {
     /// Record a direct (or cryptographically signed) `SyncMsg::Hello` received from `peer` at `now_ms`.
     /// Non-`Hello` messages are ignored and return `false`.
     pub fn observe_hello(&mut self, peer: [u8; 32], msg: &SyncMsg, now_ms: u64) -> bool {
-        let SyncMsg::Hello { versions, lww_versions } = msg else {
+        let (SyncMsg::Hello { versions, lww_versions }
+        | SyncMsg::ScopedHello { versions, lww_versions, .. }) = msg
+        else {
             return false;
         };
         self.digests.insert(peer, PeerHelloDigest::from_hello(versions, lww_versions, now_ms));
@@ -328,7 +330,9 @@ impl SyncConfirmTracker {
     /// (`direct == false`, e.g. across a plumtree-pruned edge in an N-peer mesh).
     /// Merged monotonically so another spoke's empty `Hello` cannot erase a sink's confirmation.
     pub fn observe_relayed_hello(&mut self, msg: &SyncMsg, now_ms: u64) -> bool {
-        let SyncMsg::Hello { versions, lww_versions } = msg else {
+        let (SyncMsg::Hello { versions, lww_versions }
+        | SyncMsg::ScopedHello { versions, lww_versions, .. }) = msg
+        else {
             return false;
         };
         let digest = PeerHelloDigest::from_hello(versions, lww_versions, now_ms);

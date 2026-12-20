@@ -63,6 +63,13 @@ impl MeshText {
                     (Some(_), SyncMsg::Hello { versions, lww_versions }) => {
                         Some(SyncMsg::Hello { versions: versions.clone(), lww_versions: lww_versions.clone() })
                     }
+                    (Some(_), SyncMsg::ScopedHello { inbound, versions, lww_versions }) => {
+                        Some(SyncMsg::ScopedHello {
+                            inbound: inbound.clone(),
+                            versions: versions.clone(),
+                            lww_versions: lww_versions.clone(),
+                        })
+                    }
                     _ => None,
                 };
                 if let SyncMsg::StateDigest { digest } = msg {
@@ -101,7 +108,7 @@ impl MeshText {
             let Some(msg) = msg.without_blocked_paths(blocked) else {
                 continue;
             };
-            let is_hello = matches!(msg, SyncMsg::Hello { .. });
+            let is_hello = matches!(msg, SyncMsg::Hello { .. } | SyncMsg::ScopedHello { .. });
             comparisons.extend(
                 self.sy
                     .borrow()

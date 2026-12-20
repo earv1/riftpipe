@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::file_types::record;
 
-use super::super::mode::SyncMode;
+use super::super::mode::{InboundFilter, SyncMode};
 use super::super::paths::{is_image_path, is_record_path, is_wal_path};
 use super::super::wal_wire::{
     wal_batches, wal_capped, wal_equivocated, wal_wm, WAL_DIGEST_HASH, WAL_REPLY_MAX_BYTES,
@@ -38,6 +38,23 @@ impl Syncer {
         SyncMsg::Hello { versions, lww_versions }
     }
 
+    /// Build a connect/anti-entropy Hello tailored to `mode`:
+    /// - Unscoped inbound modes (`ReadWrite`, `Sink`) emit plain [`SyncMsg::Hello`].
+    /// - Scoped inbound modes emit [`SyncMsg::ScopedHello`] carrying the inbound filter.
+    pub fn hello_for_mode(&self, mode: &SyncMode) -> SyncMsg {
+        let SyncMsg::Hello { versions, lww_versions } = self.hello() else {
+            unreachable!("Syncer::hello always returns SyncMsg::Hello");
+        };
+        match mode.inbound_allow_list() {
+            None => SyncMsg::Hello { versions, lww_versions },
+            Some(inbound) => SyncMsg::ScopedHello {
+                inbound: inbound.to_wire_filter(),
+                versions,
+                lww_versions,
+            },
+        }
+    }
+
 
     /// How `msg` (expected to be a `Hello`) compares to our own state —
     /// `None` unless `msg` is a `Hello`. A tombstoned path they still hold counts as `we_ahead`
@@ -68,7 +85,15 @@ impl Syncer {
         excluded: impl Fn(&str) -> bool,
         mode: &SyncMode,
     ) -> Option<HelloCmp> {
-        let SyncMsg::Hello { versions, lww_versions } = msg else { return None };
+        let (peer_inbound, versions, lww_versions) = match msg {
+            SyncMsg::Hello { versions, lww_versions } => (InboundFilter::All, versions, lww_versions),
+            SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
+                let filter = inbound.clone().into_inbound_filter()?;
+                (filter, versions, lww_versions)
+            }
+            _ => return None,
+        };
+        let can_send = |path: &str| mode.allows_outbound_path(path) && peer_inbound.allows(path);
         let mut cmp = HelloCmp::default();
         let their: HashMap<String, Vv> = versions.iter().cloned().collect();
 
@@ -81,7 +106,7 @@ impl Syncer {
                 continue;
             }
             if let Some(tomb) = self.tombs.get(path) {
-                if mode.allows_outbound_path(path) {
+                if can_send(path) {
                     cmp.we_ahead = true;
                 }
                 if mode.allows_inbound_path(path) {
@@ -111,7 +136,7 @@ impl Syncer {
             }
         }
         // Text, our side.
-        for (path, doc) in self.docs.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
+        for (path, doc) in self.docs.iter().filter(|(p, _)| !excluded(p) && can_send(p)) {
             let their_vv = their.get(path).cloned().unwrap_or_default();
             if doc.has_ops_since(&their_vv) {
                 cmp.we_ahead = true;
@@ -129,7 +154,7 @@ impl Syncer {
             // records (a join, so one round each way equalizes them).
             if is_record_path(path) {
                 if self.tombs.contains_key(path) {
-                    if mode.allows_outbound_path(path) {
+                    if can_send(path) {
                         cmp.we_ahead = true;
                     }
                     if mode.allows_inbound_path(path) {
@@ -143,7 +168,7 @@ impl Syncer {
                 match self.records.get(path) {
                     None => cmp.they_ahead = true,
                     Some(r) if record::digest(r) != *v => {
-                        if mode.allows_outbound_path(path) {
+                        if can_send(path) {
                             cmp.we_ahead = true;
                         }
                         cmp.they_ahead = true;
@@ -153,7 +178,7 @@ impl Syncer {
                 continue;
             }
             if let Some(tomb) = self.tombs.get(path) {
-                if mode.allows_outbound_path(path) {
+                if can_send(path) {
                     cmp.we_ahead = true;
                 }
                 if mode.allows_inbound_path(path) {
@@ -166,13 +191,13 @@ impl Syncer {
             }
         }
         // LWW, our side.
-        for (path, (mine, _)) in self.lww.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
+        for (path, (mine, _)) in self.lww.iter().filter(|(p, _)| !excluded(p) && can_send(p)) {
             if their_lww.get(path).is_none_or(|t| mine > t) {
                 cmp.we_ahead = true;
             }
         }
         // Records, our side.
-        for (path, r) in self.records.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
+        for (path, r) in self.records.iter().filter(|(p, _)| !excluded(p) && can_send(p)) {
             if their_lww.get(path) != Some(&record::digest(r)) {
                 cmp.we_ahead = true;
             }
@@ -191,12 +216,12 @@ impl Syncer {
                 if mode.allows_inbound_path(path) {
                     cmp.they_ahead = true;
                 }
-                if mode.allows_outbound_path(path) {
+                if can_send(path) {
                     cmp.we_ahead = true;
                 }
             }
         }
-        for (path, r) in self.wals.iter().filter(|(p, _)| !excluded(p) && mode.allows_outbound_path(p)) {
+        for (path, r) in self.wals.iter().filter(|(p, _)| !excluded(p) && can_send(p)) {
             let theirs = their.get(path).map(wal_wm).unwrap_or_default();
             if r.watermarks().iter().any(|(w, s)| theirs.get(w).is_none_or(|t| s > t)) {
                 cmp.we_ahead = true;
@@ -211,18 +236,24 @@ impl Syncer {
     /// doesn't beat its local version, so a newer local file is never regressed.
     /// Then every record whose digest differs from theirs (or that they lack), sorted by path, as
     /// a full `Record` — the receiver joins it, so it never regresses a field either.
-    pub(super) fn lww_updates_for(&self, their: &HashMap<String, u64>) -> Vec<SyncMsg> {
+    pub(super) fn lww_updates_for(
+        &self,
+        their: &HashMap<String, u64>,
+        inbound: &InboundFilter,
+    ) -> Vec<SyncMsg> {
         let mut lww_paths: Vec<&String> = self
             .lww
             .iter()
-            .filter(|(path, (version, _))| their.get(*path).is_none_or(|tv| *version > *tv))
+            .filter(|(path, (version, _))| {
+                inbound.allows(path) && their.get(*path).is_none_or(|tv| *version > *tv)
+            })
             .map(|(path, _)| path)
             .collect();
         lww_paths.sort();
         let mut record_paths: Vec<&String> = self
             .records
             .iter()
-            .filter(|(p, r)| their.get(*p) != Some(&record::digest(r)))
+            .filter(|(p, r)| inbound.allows(p) && their.get(*p) != Some(&record::digest(r)))
             .map(|(p, _)| p)
             .collect();
         record_paths.sort();
@@ -247,7 +278,7 @@ impl Syncer {
     /// logs contribute their lowest-seq frames up to `WAL_REPLY_MAX_BYTES`; `Hello` rounds bring
     /// the rest.
     pub fn full_state(&self) -> Vec<SyncMsg> {
-        let mut msgs = self.lww_updates_for(&HashMap::new());
+        let mut msgs = self.lww_updates_for(&HashMap::new(), &InboundFilter::All);
         let mut doc_paths: Vec<&String> = self.docs.keys().collect();
         doc_paths.sort();
         msgs.extend(doc_paths.into_iter().filter_map(|path| {

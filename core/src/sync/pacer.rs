@@ -110,6 +110,9 @@ fn estimate_sync_msg_bytes(msg: &SyncMsg) -> usize {
         SyncMsg::Hello { versions, lww_versions } => {
             64 + versions.len() * 48 + lww_versions.len() * 32
         }
+        SyncMsg::ScopedHello { inbound, versions, lww_versions } => {
+            64 + inbound.estimated_bytes() + versions.len() * 48 + lww_versions.len() * 32
+        }
         SyncMsg::TextDelta { path, ops, vv, .. } => 64 + path.len() + ops.len() + vv.len() * 16,
         SyncMsg::Resync { path } => 32 + path.len(),
         SyncMsg::Lww { path, bytes, .. } => 64 + path.len() + bytes.len(),
@@ -193,5 +196,22 @@ mod tests {
         assert_eq!(pacer.pending_len(), 1);
         let batch = pacer.drain_tick(0);
         assert!(matches!(&batch[0].2, SyncMsg::Lww { path, .. } if path == "b.bin"));
+    }
+
+    #[test]
+    fn wal_frames_chunks_never_coalesce_and_swarm_supersedes_neighbors() {
+        let mut pacer = BulkPacer::new();
+        let wal_chunk_1 = SyncMsg::WalFrames { path: "events.wal".into(), frames: vec![] };
+        let wal_chunk_2 = SyncMsg::WalFrames { path: "events.wal".into(), frames: vec![] };
+        pacer.enqueue(Scope::Swarm, [wal_chunk_1, wal_chunk_2]);
+        assert_eq!(pacer.pending_len(), 2, "distinct WalFrames chunks must not coalesce");
+
+        pacer.clear();
+        pacer.enqueue(Scope::Neighbors, [lww("a.bin", 1024, 1)]);
+        pacer.enqueue(Scope::Swarm, [lww("a.bin", 1024, 2)]);
+        assert_eq!(pacer.pending_len(), 1);
+        let batch = pacer.drain_tick(0);
+        assert_eq!(batch[0].0, Scope::Swarm);
+        assert!(matches!(&batch[0].2, SyncMsg::Lww { version: 2, .. }));
     }
 }
