@@ -123,6 +123,21 @@ impl Syncer {
             sv: img.sv_digest_from(&self.agent),
             reply: true,
         }));
+        if !replies.is_empty() {
+            let mut distinct_paths: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            let mut reply_bytes: u64 = 0;
+            for msg in &replies {
+                if let Some(p) = msg.path() {
+                    distinct_paths.insert(p);
+                }
+                if let Ok(encoded) = postcard::to_allocvec(msg) {
+                    reply_bytes += encoded.len() as u64;
+                }
+            }
+            self.hello_diff_files_total += distinct_paths.len() as u64;
+            self.hello_diff_bytes_total += reply_bytes;
+        }
         Applied { replies, ..Default::default() }
     }
     /// The live-state merge (no tombstones involved): returns `(bytes to persist, messages to send

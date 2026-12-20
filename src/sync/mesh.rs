@@ -66,6 +66,11 @@ use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::sync::pacer::PACE_TICK_MS;
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
+use riftpipe_core::sync::status::{sync_health, SyncHealthInputs};
+use riftpipe_core::sync::telemetry::{
+    confirm_lag_stats, NetTelemetryStats, OutQueueStats, SyncStateSnapshot, SyncTelemetrySnapshot,
+    TelemetryClient, TelemetryKind, TELEMETRY_SCHEMA_VERSION,
+};
 pub use riftpipe_core::sync::{
     CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
@@ -75,7 +80,7 @@ use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::net::rendezvous::{self, DiscoveryConfig, Rendezvous};
-use crate::net::{anyerr, Result};
+use crate::net::{anyerr, Counters, Result};
 use crate::sync::tree::{scan_files, AuthRestore, TreePeer};
 
 /// The gossip topic for a board secret — `H(secret)`, so it's underivable
@@ -900,6 +905,9 @@ pub struct RunOpts {
     /// Optional reactive watch channel updated whenever Layer 1 sync confirmation changes
     /// (on direct `Hello` receipt from a neighbor or when local state advances).
     pub confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
+    /// Optional reactive watch channel updated with structured [`SyncTelemetrySnapshot`]s
+    /// on periodic anti-entropy ticks, link transitions, and backpressure/resync anomalies.
+    pub telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -910,6 +918,16 @@ pub fn confirm_channel(
     tokio::sync::watch::Receiver<SyncConfirmSnapshot>,
 ) {
     tokio::sync::watch::channel(SyncConfirmSnapshot::default())
+}
+
+/// Create a reactive watch channel pair for structured [`SyncTelemetrySnapshot`] updates.
+/// Pass the sender to [`RunOpts::with_telemetry`] to observe telemetry from a running mesh session.
+pub fn telemetry_channel(
+) -> (
+    tokio::sync::watch::Sender<SyncTelemetrySnapshot>,
+    tokio::sync::watch::Receiver<SyncTelemetrySnapshot>,
+) {
+    tokio::sync::watch::channel(SyncTelemetrySnapshot::default())
 }
 
 impl RunOpts {
@@ -980,6 +998,12 @@ impl RunOpts {
     /// Attach a Layer 1 sync-confirmation watch sender (see [`confirm_channel`]).
     pub fn with_confirm(mut self, tx: tokio::sync::watch::Sender<SyncConfirmSnapshot>) -> Self {
         self.confirm_tx = Some(tx);
+        self
+    }
+
+    /// Attach a structured telemetry snapshot watch sender (see [`telemetry_channel`]).
+    pub fn with_telemetry(mut self, tx: tokio::sync::watch::Sender<SyncTelemetrySnapshot>) -> Self {
+        self.telemetry_tx = Some(tx);
         self
     }
 }
@@ -1213,6 +1237,9 @@ impl Out {
     pub(crate) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
+    pub(crate) fn stats(&self) -> OutQueueStats {
+        self.q.lock().unwrap().stats()
+    }
     #[cfg(feature = "server")]
     pub(crate) fn shed(&self) -> u64 {
         self.q.lock().unwrap().shed()
@@ -1290,9 +1317,19 @@ fn handle_sync_effects(
 /// read/inject. A failed send must not kill the session (anti-entropy repairs
 /// it), but it must be VISIBLE — a silently dropped broadcast reads as
 /// "synced" when it isn't.
+#[cfg(test)]
 pub(crate) fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Out) -> AbortOnDrop {
+    spawn_drain_with_counters(sender, cipher, out, None)
+}
+
+pub(crate) fn spawn_drain_with_counters(
+    sender: GossipSender,
+    cipher: Arc<MeshCipher>,
+    out: Out,
+    counters: Option<Arc<Counters>>,
+) -> AbortOnDrop {
     spawn_drain_with(out, move |scope, b| {
-        let (sender, cipher) = (sender.clone(), cipher.clone());
+        let (sender, cipher, counters) = (sender.clone(), cipher.clone(), counters.clone());
         async move {
             let sealed = cipher.seal(&b);
             let n = sealed.len();
@@ -1302,6 +1339,8 @@ pub(crate) fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Ou
             };
             if let Err(e) = r {
                 eprintln!("[mesh] broadcast of {n} bytes failed: {e}");
+            } else if let Some(c) = counters {
+                c.sent.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
     })
@@ -1356,11 +1395,12 @@ pub async fn run(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    run_inner(conn, dir, peer, Some(rx), poll, None, None, None).await
+    run_inner(conn, dir, peer, Some(rx), poll, None, None, None, None).await
 }
 
 /// Drive an already-joined [`MeshConn`] over `dir` using [`RunOpts`] (outbound [`SyncMode`],
-/// optional watcher/polling, optional Layer 1 sync-confirmation watch, and programmatic shutdown).
+/// optional watcher/polling, optional Layer 1 sync-confirmation watch, optional telemetry watch,
+/// and programmatic shutdown).
 pub async fn run_with(
     conn: MeshConn,
     dir: &Path,
@@ -1376,6 +1416,7 @@ pub async fn run_with(
         Some(opts.mode),
         opts.shutdown,
         opts.confirm_tx,
+        opts.telemetry_tx,
     )
     .await
 }
@@ -1397,6 +1438,83 @@ fn publish_confirm(
     }
 }
 
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+async fn sample_conn_kind(
+    telemetry_tx: &Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
+    endpoint: &Endpoint,
+    neighbor_ids: &[EndpointId],
+) -> riftpipe_core::sync::telemetry::ConnKind {
+    if telemetry_tx.is_none() {
+        return riftpipe_core::sync::telemetry::ConnKind::Unknown;
+    }
+    crate::monitor::metrics::mesh_connection_kind(endpoint, neighbor_ids).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_telemetry(
+    telemetry_tx: &Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
+    kind: TelemetryKind,
+    board_fp: &str,
+    device_id: &str,
+    conn_kind: riftpipe_core::sync::telemetry::ConnKind,
+    session: &MeshSession,
+    sync: &crate::sync::status::SyncTracker,
+    peer: &TreePeer,
+    out: &Out,
+    net_counters: &Counters,
+    clock_ms: u64,
+) {
+    let Some(tx) = telemetry_tx else { return };
+    let status = sync.status();
+    let health = sync_health(&SyncHealthInputs {
+        board: board_fp,
+        listed: true,
+        peer_running: true,
+        file: Some(status),
+        run_alive: true,
+        run_board: None,
+        now: crate::sync::control::unix_now_secs(),
+    })
+    .state;
+    let (out_queue, mesh) = {
+        let q = out.q.lock().unwrap();
+        (
+            q.stats(),
+            session.telemetry_counters_with(&q, Some(peer.syncer())).mesh_stats(),
+        )
+    };
+    let snap = SyncTelemetrySnapshot {
+        v: TELEMETRY_SCHEMA_VERSION,
+        kind,
+        ts_ms: unix_now_ms(),
+        board_fp: board_fp.to_string(),
+        device_id: device_id.to_string(),
+        client: TelemetryClient::Native,
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        sync: SyncStateSnapshot {
+            health,
+            link_state: status.state.clone(),
+            write_block: status.blocked.clone(),
+            peers: session.neighbors().len(),
+            conn_kind,
+        },
+        out_queue,
+        mesh,
+        net: NetTelemetryStats {
+            bytes_sent_total: net_counters.sent.load(std::sync::atomic::Ordering::Relaxed),
+            bytes_recv_total: net_counters.recv.load(std::sync::atomic::Ordering::Relaxed),
+        },
+        confirm: confirm_lag_stats(&peer.confirm_snapshot(), clock_ms),
+    };
+    let _ = tx.send(snap);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     conn: MeshConn,
@@ -1407,6 +1525,7 @@ async fn run_inner(
     mode: Option<SyncMode>,
     shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
+    telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1430,7 +1549,8 @@ async fn run_inner(
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
-    let _drain = spawn_drain(sender.clone(), cipher.clone(), out.clone());
+    let net_counters = Arc::new(Counters::default());
+    let _drain = spawn_drain_with_counters(sender.clone(), cipher.clone(), out.clone(), Some(net_counters.clone()));
     peer.lock_mesh_tree(dir)?;
     peer.set_board(binding);
     if let Some(mode) = mode {
@@ -1513,6 +1633,24 @@ async fn run_inner(
     session.set_sync_mode(peer.sync_mode().clone());
     let (init_state, init_peers) = session.status();
     eprintln!("[mesh] status={} peers={init_peers}", init_state.as_str());
+    let board_fp = data_encoding::HEXLOWER.encode(&binding.topic[..4]);
+    let device_id_bytes = peer.device_id().unwrap_or(my_id_bytes);
+    let device_id_hex = data_encoding::HEXLOWER.encode(&device_id_bytes[..8]);
+    let init_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+    let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &init_neighbors).await;
+    publish_telemetry(
+        &telemetry_tx,
+        TelemetryKind::Periodic,
+        &board_fp,
+        &device_id_hex,
+        conn_kind,
+        &session,
+        &sync,
+        peer,
+        &out,
+        &net_counters,
+        clock_ms(),
+    );
 
     let mut rejoin_tick = interval(Duration::from_secs(1));
     rejoin_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1780,7 +1918,31 @@ async fn run_inner(
                     neighbors,
                     external_shed: Some(shed),
                 });
+                let anomaly = effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        MeshEffect::LogAssemblerEvicted { .. }
+                            | MeshEffect::LogOutboundShed { .. }
+                            | MeshEffect::SendResyncRequest
+                            | MeshEffect::TriggerPacedFullResend
+                    )
+                });
                 handle_sync_effects(effects, &mut session, peer, &out);
+                let ae_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+                let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &ae_neighbors).await;
+                publish_telemetry(
+                    &telemetry_tx,
+                    if anomaly { TelemetryKind::Anomaly } else { TelemetryKind::Periodic },
+                    &board_fp,
+                    &device_id_hex,
+                    conn_kind,
+                    &session,
+                    &sync,
+                    peer,
+                    &out,
+                    &net_counters,
+                    clock_ms(),
+                );
             }
             // Mesh events: remote edits → disk, membership → catch-up + presence.
             ev = receiver.next() => {
@@ -1797,6 +1959,9 @@ async fn run_inner(
                             continue;
                         }
                         let from = *m.delivered_from.as_bytes();
+                        net_counters
+                            .recv
+                            .fetch_add(m.content.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         let Some(plain) = cipher.open(&m.content) else { continue };
                         let can_answer = bootstrap.is_none()
                             && !peer.auth_recovery_blocked()
@@ -1815,6 +1980,9 @@ async fn run_inner(
                                 MeshEffect::PersistPeerBook => save_peer_book(dir, session.book()),
                                 MeshEffect::AnswerAuthComplete { .. } => {
                                     for (scope, key, msg) in auth_complete_answer(peer, my_id_bytes, bootstrap.is_none()) {
+                                        if is_catchup_hello(&msg) {
+                                            session.record_hello_sent();
+                                        }
                                         out.push(scope, key, &msg);
                                     }
                                 }
@@ -1910,6 +2078,9 @@ async fn run_inner(
                             match eff {
                                 MeshEffect::PublishNeighborCatchup { .. } => {
                                     for (scope, key, m) in neighbor_up_catchup(peer, my_id_bytes, bootstrap.is_none()) {
+                                        if is_catchup_hello(&m) {
+                                            session.record_hello_sent();
+                                        }
                                         out.push(scope, key, &m);
                                     }
                                     if peer.founder().is_some() {
@@ -1935,6 +2106,21 @@ async fn run_inner(
                         }
                         sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         sync.save();
+                        let up_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+                        let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &up_neighbors).await;
+                        publish_telemetry(
+                            &telemetry_tx,
+                            TelemetryKind::Anomaly,
+                            &board_fp,
+                            &device_id_hex,
+                            conn_kind,
+                            &session,
+                            &sync,
+                            peer,
+                            &out,
+                            &net_counters,
+                            clock_ms(),
+                        );
                     }
                     Event::NeighborDown(id) => {
                         eprintln!("[mesh] neighbor down: {id}");
@@ -1961,6 +2147,21 @@ async fn run_inner(
                         }
                         sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         sync.save();
+                        let down_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+                        let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &down_neighbors).await;
+                        publish_telemetry(
+                            &telemetry_tx,
+                            TelemetryKind::Anomaly,
+                            &board_fp,
+                            &device_id_hex,
+                            conn_kind,
+                            &session,
+                            &sync,
+                            peer,
+                            &out,
+                            &net_counters,
+                            clock_ms(),
+                        );
                     }
                     Event::Lagged => {
                         for eff in session.handle(MeshInput::Lagged { now_ms: clock_ms() }) {
@@ -1968,6 +2169,21 @@ async fn run_inner(
                                 eprintln!("[mesh] receiver lagged — gossip dropped messages; anti-entropy will repair");
                             }
                         }
+                        let lag_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+                        let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &lag_neighbors).await;
+                        publish_telemetry(
+                            &telemetry_tx,
+                            TelemetryKind::Anomaly,
+                            &board_fp,
+                            &device_id_hex,
+                            conn_kind,
+                            &session,
+                            &sync,
+                            peer,
+                            &out,
+                            &net_counters,
+                            clock_ms(),
+                        );
                     }
                     // `Event` is non_exhaustive; a future variant carries nothing we act on.
                     _ => {}
@@ -2018,6 +2234,21 @@ pub(crate) fn auth_complete_answer(peer: &TreePeer, my_id: [u8; 32], hosts: bool
         peer.auth_recovery_blocked(),
         |path| peer.blocks_path(path),
         peer.sync_mode(),
+    )
+}
+
+/// Returns true if a message emitted by [`neighbor_up_catchup`] or [`auth_complete_answer`]
+/// is an outbound `Hello` / `ScopedHello` (plain `Sync`, `SignedSync`, or `Sealed`).
+/// Auth catch-up messages (`Version`, `Trust`, `Epoch`, `Request`, `ReadRequest`, `AuthComplete`)
+/// are never wrapped in `SignedSync` or `Sealed`.
+pub(crate) fn is_catchup_hello(msg: &MeshMsg) -> bool {
+    matches!(
+        msg,
+        MeshMsg::Sync(
+            riftpipe_core::sync::SyncMsg::Hello { .. }
+                | riftpipe_core::sync::SyncMsg::ScopedHello { .. }
+        ) | MeshMsg::SignedSync(_)
+            | MeshMsg::Sealed(_)
     )
 }
 
@@ -3384,5 +3615,174 @@ mod tests {
 
         std::fs::remove_dir_all(&df).ok();
         std::fs::remove_dir_all(&ds).ok();
+    }
+
+    #[test]
+    fn telemetry_snapshot_json_round_trip_matches_schema() {
+        use riftpipe_core::sync::status::SyncHealthState;
+        use riftpipe_core::sync::telemetry::{
+            ConfirmLagStats, ConnKind, MeshTelemetryStats, NetTelemetryStats, OutQueueStats,
+            SyncStateSnapshot, SyncTelemetrySnapshot, TelemetryClient, TelemetryKind,
+            TELEMETRY_SCHEMA_VERSION,
+        };
+
+        let (tx, rx) = telemetry_channel();
+        let _opts = RunOpts::default().with_telemetry(tx.clone());
+        let snap = SyncTelemetrySnapshot {
+            v: TELEMETRY_SCHEMA_VERSION,
+            kind: TelemetryKind::Periodic,
+            ts_ms: 1_760_000_000_000,
+            board_fp: "9a3f21bc".to_string(),
+            device_id: "0123456789abcdef".to_string(),
+            client: TelemetryClient::Native,
+            client_version: "0.1.21".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            sync: SyncStateSnapshot {
+                health: SyncHealthState::Synced,
+                link_state: "connected".to_string(),
+                write_block: None,
+                peers: 2,
+                conn_kind: ConnKind::Direct,
+            },
+            out_queue: OutQueueStats {
+                len: 3,
+                bytes: 4_096,
+                bulk_bytes: 1_024,
+                shed_total: 1,
+                coalesced_total: 7,
+            },
+            mesh: MeshTelemetryStats {
+                lagged_total: 2,
+                assembler_evicted_total: 1,
+                hello_sent_total: 5,
+                hello_diff_files_total: 4,
+                hello_diff_bytes_total: 8_192,
+                state_digest_sent_total: 3,
+                resync_req_sent_total: 1,
+                mismatch_resends_total: 1,
+            },
+            net: NetTelemetryStats {
+                bytes_sent_total: 12_345,
+                bytes_recv_total: 67_890,
+            },
+            confirm: ConfirmLagStats {
+                lag_ms: Some(420),
+                unconfirmed_paths: 0,
+            },
+        };
+        let _ = tx.send(snap.clone());
+        assert_eq!(*rx.borrow(), snap);
+
+        let val = serde_json::to_value(&snap).expect("serialize telemetry snapshot");
+        assert_eq!(val["v"], 1);
+        assert_eq!(val["kind"], "periodic");
+        assert_eq!(val["client"], "native");
+        assert_eq!(val["protocol_version"], 10);
+        assert_eq!(val["sync"]["health"], "synced");
+        assert_eq!(val["sync"]["conn_kind"], "direct");
+        assert_eq!(val["out_queue"]["shed_total"], 1);
+        assert_eq!(val["mesh"]["mismatch_resends_total"], 1);
+        assert_eq!(val["net"]["bytes_sent_total"], 12_345);
+        assert_eq!(val["confirm"]["lag_ms"], 420);
+
+        let back: SyncTelemetrySnapshot =
+            serde_json::from_value(val).expect("deserialize telemetry snapshot");
+        assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn telemetry_hello_sent_counts_signed_and_sealed_catchup_and_auth_complete() {
+        use riftpipe_core::security::epoch::AccessMode;
+        use riftpipe_core::sync::session::{MeshSession, MeshSessionConfig};
+
+        let make_session = || {
+            MeshSession::new(
+                MeshSessionConfig {
+                    my_id: [7; 32],
+                    bootstrap: None,
+                    online: true,
+                    rejoin_max_ms: None,
+                    now_ms: 0,
+                    seed: 1,
+                },
+                PeerBook::new([7; 32]),
+            )
+        };
+
+        // 1. Unsigned (LinkEditor) board: plain MeshMsg::Sync(SyncMsg::Hello).
+        let mut open = TreePeer::new();
+        open.startup();
+        let mut open_session = make_session();
+        let open_catchup = neighbor_up_catchup(&open, [7; 32], true);
+        assert!(open_catchup.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
+        for (_, _, m) in &open_catchup {
+            if is_catchup_hello(m) {
+                open_session.record_hello_sent();
+            }
+        }
+        let open_answer = auth_complete_answer(&open, [7; 32], true);
+        assert!(open_answer.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sync(SyncMsg::Hello { .. }))));
+        for (_, _, m) in &open_answer {
+            if is_catchup_hello(m) {
+                open_session.record_hello_sent();
+            }
+        }
+        assert_eq!(open_session.telemetry_counters().hello_sent_total, 2);
+
+        // 2. Claimed (LinkViewer) board: Hello is wrapped in MeshMsg::SignedSync(_).
+        let d_signed = dir("telemetry-hello-signed");
+        let host_signed = load_or_create_host(&d_signed, false).unwrap();
+        let binding_signed = BoardBinding::from_secret(&host_signed.board);
+        found_restricted_host(&d_signed, AccessMode::LinkViewer).unwrap();
+        let mut claimed = TreePeer::new();
+        claimed.set_identity(load_or_create_device(&d_signed).unwrap(), true);
+        claimed.set_board(binding_signed);
+        let _ = claimed.restore_auth(&d_signed);
+        claimed.startup();
+        let mut claimed_session = make_session();
+        let claimed_catchup = neighbor_up_catchup(&claimed, [7; 32], true);
+        assert!(claimed_catchup.iter().any(|(_, _, m)| matches!(m, MeshMsg::SignedSync(_))));
+        for (_, _, m) in &claimed_catchup {
+            if is_catchup_hello(m) {
+                claimed_session.record_hello_sent();
+            }
+        }
+        let claimed_answer = auth_complete_answer(&claimed, [7; 32], true);
+        assert!(claimed_answer.iter().any(|(_, _, m)| matches!(m, MeshMsg::SignedSync(_))));
+        for (_, _, m) in &claimed_answer {
+            if is_catchup_hello(m) {
+                claimed_session.record_hello_sent();
+            }
+        }
+        assert_eq!(claimed_session.telemetry_counters().hello_sent_total, 2);
+        std::fs::remove_dir_all(&d_signed).ok();
+
+        // 3. Restricted board: Hello is wrapped in MeshMsg::Sealed(_).
+        let d = dir("telemetry-hello-sealed");
+        let host = load_or_create_host(&d, false).unwrap();
+        let binding = BoardBinding::from_secret(&host.board);
+        found_restricted_host(&d, AccessMode::Restricted).unwrap();
+        let mut restricted = TreePeer::new();
+        restricted.set_identity(load_or_create_device(&d).unwrap(), true);
+        restricted.set_board(binding);
+        let _ = restricted.restore_auth(&d);
+        restricted.startup();
+        let mut restricted_session = make_session();
+        let restricted_catchup = neighbor_up_catchup(&restricted, [7; 32], true);
+        assert!(restricted_catchup.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sealed(_))));
+        for (_, _, m) in &restricted_catchup {
+            if is_catchup_hello(m) {
+                restricted_session.record_hello_sent();
+            }
+        }
+        let restricted_answer = auth_complete_answer(&restricted, [7; 32], true);
+        assert!(restricted_answer.iter().any(|(_, _, m)| matches!(m, MeshMsg::Sealed(_))));
+        for (_, _, m) in &restricted_answer {
+            if is_catchup_hello(m) {
+                restricted_session.record_hello_sent();
+            }
+        }
+        assert_eq!(restricted_session.telemetry_counters().hello_sent_total, 2);
+        std::fs::remove_dir_all(&d).ok();
     }
 }

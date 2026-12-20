@@ -24,6 +24,7 @@
 //! variants for `.png` tile images, v7), folder the strategy-channel dialect
 //! (`StratAdvert`/`StratDelta`).
 
+pub use riftpipe_core::sync::telemetry;
 pub use riftpipe_core::sync::{
     CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
